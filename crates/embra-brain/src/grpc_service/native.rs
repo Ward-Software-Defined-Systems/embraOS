@@ -17,6 +17,13 @@
 //! command that names such a model is told so with the policy's notice; the
 //! model question asks (`provider_setup.rs`, the wizard). The updater and
 //! embrad hold the same rule for every way in.
+//!
+//! A load that takes more memory than the machine has free is asked for
+//! twice (`native_model::ask`): the pick of a model and a larger window are
+//! told so the first time and change nothing, and the same ask once more is
+//! made. `/native use <model> <tokens>` loads a model with a window of its
+//! own, which is how one that does not fit at its default is loaded without
+//! being loaded at the default first.
 
 use super::*;
 use crate::native_model::jobs::{JobEnd, JobEvent, JobKind, Jobs};
@@ -33,6 +40,9 @@ use tokio::sync::broadcast;
 pub(crate) struct NativeHands {
     pub(super) env: Env,
     pub(super) jobs: Jobs,
+    /// The load a console was last told takes more than the machine has
+    /// free, and that was not made (`native_model::ask`).
+    pub(super) told: native_model::Told,
     /// The mark of a turn in flight. A model that had to be downloaded
     /// first is asked for between turns: embrad ends the server that holds
     /// the model before it, and a turn on that one would be cut.
@@ -49,7 +59,13 @@ impl std::fmt::Debug for NativeHands {
 impl NativeHands {
     /// The machine's own.
     pub(super) fn in_force(in_turn: &Arc<AtomicBool>, session_mgr: &Arc<RwLock<SessionManager>>) -> Self {
-        NativeHands { env: Env::in_force(), jobs: Jobs::shared().clone(), in_turn: in_turn.clone(), session_mgr: session_mgr.clone() }
+        NativeHands {
+            env: Env::in_force(),
+            jobs: Jobs::shared().clone(),
+            told: native_model::Told::shared().clone(),
+            in_turn: in_turn.clone(),
+            session_mgr: session_mgr.clone(),
+        }
     }
 }
 
@@ -110,11 +126,14 @@ pub(super) enum Loaded {
     Restarted,
 }
 
-/// Ask for `model` to be kept loaded: the stored configuration names it,
-/// the record embrad follows is written from it, and the health probe is
-/// asked to look. Returns the configuration and what the asking came to.
+/// Ask for `model` to be kept loaded, with a window of `window` tokens when
+/// one is asked for with it: the stored configuration names the model and
+/// keeps the window as the model's own, the record embrad follows is
+/// written from it, and the health probe is asked to look. Returns the
+/// configuration and what the asking came to.
 pub(super) async fn load_native_model(
     model: &'static NativeModel,
+    window: Option<u32>,
     db: &Arc<WardsonDbClient>,
     env: &Env,
 ) -> Result<(config::SystemConfig, Loaded), String> {
@@ -125,15 +144,27 @@ pub(super) async fn load_native_model(
         return Err(contract::terms_open_words(model).unwrap_or_else(|| format!("the terms of {} are not accepted on this machine", model.id)));
     }
     let mut cfg = config::load_config(db).await.map_err(|e| format!("the configuration could not be read ({e})"))?;
-    let changed = cfg.openai_compat.native_model != model.id;
-    if changed {
+    // The window the model is kept loaded with until now, when it is the
+    // model kept loaded.
+    let was = (cfg.openai_compat.native_model == model.id).then(|| cfg.openai_compat.native_context(model));
+    let mut save = was.is_none();
+    if was.is_none() {
         cfg.openai_compat.set_model(OpenAiCompatPreset::Native, model.id);
+    }
+    if let Some(tokens) = window
+        && cfg.openai_compat.native_context_by_model.insert(model.id.to_string(), tokens) != Some(tokens)
+    {
+        save = true;
+    }
+    if save {
         config::save_config(db, &cfg).await.map_err(|e| format!("the configuration could not be saved ({e})"))?;
     }
     // The record also when the configuration said it already: one that was
     // lost is written again.
     native_model::follow(env, &cfg.openai_compat)?;
-    let loaded = match changed {
+    // Another model than before, or the same one with another window:
+    // either is another record, and embrad loads anew.
+    let loaded = match was != Some(cfg.openai_compat.native_context(model)) {
         true => Loaded::Changed,
         false if native_model::ask_again_if_halted(env).await? => Loaded::Restarted,
         false => Loaded::AsItWas,
@@ -142,18 +173,21 @@ pub(super) async fn load_native_model(
     Ok((cfg, loaded))
 }
 
-/// What a load says, by whether a native model leads the session.
-fn loaded_words(cfg: &config::SystemConfig, model: &NativeModel, loaded: Loaded) -> String {
+/// What a load says, by whether a native model leads the session; with the
+/// window, when one was asked for with the model.
+fn loaded_words(cfg: &config::SystemConfig, model: &NativeModel, loaded: Loaded, window: Option<u32>) -> String {
     let leads = ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native);
     let switch = "Switch to it with /provider native when ready.";
+    let with = window.map(|tokens| format!(" with a context window of {tokens} tokens")).unwrap_or_default();
+    let also = window.map(|tokens| format!(", with a context window of {tokens} tokens")).unwrap_or_default();
     match (leads, loaded) {
         (true, Loaded::Changed) => format!(
-            "Native model set to {} (experimental). embrad loads it within seconds, and your next message waits for it.",
+            "Native model set to {}{with} (experimental). embrad loads it within seconds, and your next message waits for it.",
             model.id
         ),
-        (true, Loaded::AsItWas) => format!("{} is the native model already.", model.id),
-        (false, Loaded::Changed) => format!("{} is asked for (experimental): embrad loads it within seconds. {switch}", model.id),
-        (false, Loaded::AsItWas) => format!("{} is asked for already. {switch}", model.id),
+        (true, Loaded::AsItWas) => format!("{} is the native model already{also}.", model.id),
+        (false, Loaded::Changed) => format!("{} is asked for{with} (experimental): embrad loads it within seconds. {switch}", model.id),
+        (false, Loaded::AsItWas) => format!("{} is asked for already{also}. {switch}", model.id),
         (leads, Loaded::Restarted) => format!(
             "{} is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now{}",
             model.id,
@@ -162,39 +196,25 @@ fn loaded_words(cfg: &config::SystemConfig, model: &NativeModel, loaded: Loaded)
     }
 }
 
-/// What is said of memory when `model` is asked for with a window, on a
-/// machine that is short for it (`native_model::memory_note`), as a warning.
-async fn say_of_memory(
-    model: &NativeModel,
-    context: u32,
-    machine: Option<native_model::MachineMemory>,
-    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
-    env: &Env,
-) {
-    if let Some(note) = native_model::memory_note(model, context, native_model::would_read_images(model, env), machine, true) {
-        say(tx, note.text, SystemMessageType::Warning).await;
-    }
-}
-
 /// Load, and say it; the status bar gets the new Brain when a native model
-/// leads the session. With `of_memory` a machine that is short for the
-/// model is told so; a load that follows an install was told when the
-/// install began.
+/// leads the session. `of_memory` is what the console is told of memory
+/// after the load's own sentence, as a warning, when the machine is short
+/// for the model (`native_model::ask`): a load that follows an install was
+/// told when the install began, and one that was asked for twice was told
+/// the first time.
 async fn load_and_say(
     model: &'static NativeModel,
+    window: Option<u32>,
+    of_memory: Option<String>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     db: &Arc<WardsonDbClient>,
     hands: &NativeHands,
-    of_memory: bool,
 ) {
-    // Read before the load is asked for: the model server that runs now
-    // still holds what the next one gets.
-    let machine = native_model::machine_memory(&hands.env);
-    match load_native_model(model, db, &hands.env).await {
+    match load_native_model(model, window, db, &hands.env).await {
         Ok((cfg, loaded)) => {
-            say(tx, loaded_words(&cfg, model, loaded), SystemMessageType::Info).await;
-            if of_memory {
-                say_of_memory(model, cfg.openai_compat.native_context(model), machine, tx, &hands.env).await;
+            say(tx, loaded_words(&cfg, model, loaded, window), SystemMessageType::Info).await;
+            if let Some(note) = of_memory {
+                say(tx, note, SystemMessageType::Warning).await;
             }
             if loaded == Loaded::Changed && ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native) {
                 send_brain_status(tx, &cfg, &hands.session_mgr, model.id).await;
@@ -211,44 +231,78 @@ pub(super) async fn until_no_turn(in_turn: Arc<AtomicBool>) {
     }
 }
 
-/// The pick of a native model. One whose file is on the machine and checked
-/// is loaded now. Any other is installed first by the updater (a file that
-/// is there is checked, a download that stopped goes on, a missing one is
-/// downloaded), the console follows the job's lines, and the model is
-/// loaded when the job is done: between turns, and whether or not the
-/// console is still there.
+/// The pick of a native model, with a window of `window` tokens when one is
+/// asked for with it (`/native use <model> <tokens>`); else with the window
+/// the configuration keeps for the model, or its default. One whose file is
+/// on the machine and checked is loaded now. Any other is installed first
+/// by the updater (a file that is there is checked, a download that stopped
+/// goes on, a missing one is downloaded), the console follows the job's
+/// lines, and the model is loaded when the job is done: between turns, and
+/// whether or not the console is still there.
+///
+/// A pick whose load takes more than the machine has free is told so and
+/// changes nothing; the same pick once more is made (`native_model::ask`).
 pub(super) async fn pick_native_model(
     model: &'static NativeModel,
+    window: Option<u32>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     db: &Arc<WardsonDbClient>,
     hands: &NativeHands,
 ) {
+    let env = &hands.env;
     // A model that comes with a policy on its use: its notice, and the way
     // to accept it, before anything is installed or loaded.
-    if let Some(refusal) = native_model::terms_refusal(model, &hands.env, "loaded") {
+    if let Some(refusal) = native_model::terms_refusal(model, env, "loaded") {
         return say(tx, refusal, SystemMessageType::Error).await;
     }
-    if contract::installed(model, &hands.env.models) == Installed::Verified {
-        load_and_say(model, tx, db, hands, true).await;
-        return;
+    if let Some(tokens) = window
+        && let Err(why) = model.context_ok(tokens)
+    {
+        return say(tx, format!("{why}. Nothing was changed."), SystemMessageType::Error).await;
     }
-    let events = match hands.jobs.start(&hands.env, JobKind::Install, model) {
-        Ok(events) => events,
-        Err(running) => {
-            let how_far = running.last_line.map(|line| format!(" ({line})")).unwrap_or_default();
-            say(
-                tx,
-                format!(
-                    "{} was not installed: the {} of {} runs{how_far}, and one job runs at a time. Pick again when it is done.",
-                    model.id,
-                    running.kind.noun(),
-                    running.model.id
-                ),
-                SystemMessageType::Error,
-            )
-            .await;
-            return;
+    let installed = contract::installed(model, &env.models) == Installed::Verified;
+    let busy = |running: native_model::jobs::Running| {
+        let how_far = running.last_line.map(|line| format!(" ({line})")).unwrap_or_default();
+        format!(
+            "{} was not installed: the {} of {} runs{how_far}, and one job runs at a time. Pick again when it is done.",
+            model.id,
+            running.kind.noun(),
+            running.model.id
+        )
+    };
+    // Before anything is said of memory: a pick that cannot begin is not
+    // asked for twice.
+    if !installed
+        && let Some(running) = hands.jobs.running()
+    {
+        return say(tx, busy(running), SystemMessageType::Error).await;
+    }
+    // Read before anything is asked for: the model server that runs now
+    // still holds what the next one gets.
+    let machine = native_model::machine_memory(env);
+    let context = match window {
+        Some(tokens) => tokens,
+        None => config::load_config(db).await.map(|cfg| cfg.openai_compat.native_context(model)).unwrap_or(model.default_context),
+    };
+    let images = native_model::would_read_images(model, env);
+    // A model that is not installed is loaded when its install is done, so
+    // its pick is a load as well. An ask the record makes already loads
+    // nothing, and is told as it always was.
+    let of_memory = if !installed || native_model::asks_for_a_load(env, model, context) {
+        match native_model::ask(&hands.told, model, context, images, machine, native_model::Place::IN_A_SESSION) {
+            native_model::Asked::Held(note) => return say(tx, note, SystemMessageType::Warning).await,
+            native_model::Asked::Made(note) => note,
+            native_model::Asked::MadeWhenAskedAgain => None,
         }
+    } else {
+        native_model::memory_note(model, context, images, machine, native_model::Place::InASession { kept_with: Some(context) }).map(|note| note.text)
+    };
+    if installed {
+        return load_and_say(model, window, of_memory, tx, db, hands).await;
+    }
+    let events = match hands.jobs.start(env, JobKind::Install, model) {
+        Ok(events) => events,
+        Err(running) => return say(tx, busy(running), SystemMessageType::Error).await,
     };
     say(
         tx,
@@ -263,15 +317,17 @@ pub(super) async fn pick_native_model(
     .await;
     // Said now, while the download can still be stopped (/native cancel),
     // and not again when it is done.
-    let context = config::load_config(db).await.map(|cfg| cfg.openai_compat.native_context(model)).unwrap_or(model.default_context);
-    say_of_memory(model, context, native_model::machine_memory(&hands.env), tx, &hands.env).await;
+    if let Some(note) = of_memory {
+        say(tx, note, SystemMessageType::Warning).await;
+    }
     let (tx, db, hands) = (tx.clone(), db.clone(), hands.clone());
-    tokio::spawn(async move { after_install(model, events, &tx, &db, &hands).await });
+    tokio::spawn(async move { after_install(model, window, events, &tx, &db, &hands).await });
 }
 
 /// Follow an install to its end, then load the model or say why not.
 async fn after_install(
     model: &'static NativeModel,
+    window: Option<u32>,
     mut events: broadcast::Receiver<JobEvent>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     db: &Arc<WardsonDbClient>,
@@ -291,7 +347,7 @@ async fn after_install(
     match end {
         JobEnd::Done | JobEnd::Nothing(_) => {
             until_no_turn(hands.in_turn.clone()).await;
-            load_and_say(model, tx, db, hands, false).await;
+            load_and_say(model, window, None, tx, db, hands).await;
         }
         JobEnd::Refused(why) | JobEnd::Failed(why) => {
             say(tx, format!("{} was not installed: {why}. The model in use is unchanged.", model.id), SystemMessageType::Error).await
@@ -325,7 +381,7 @@ pub(super) async fn handle_native_model_command(
         return;
     }
     match native_model_choice(wanted) {
-        Ok(model) => pick_native_model(model, tx, db, &hands).await,
+        Ok(model) => pick_native_model(model, None, tx, db, &hands).await,
         Err(why) => say(tx, why, SystemMessageType::Error).await,
     }
 }
@@ -438,13 +494,14 @@ fn catalogue_ids() -> String {
 /// What `/native help` answers.
 pub(super) fn native_usage() -> String {
     format!(
-        "Usage: /native | /native install <model> | /native import | /native use <model> | /native off | /native context [<tokens>|reset] | /native terms [<model>] | /native accept <model> | /native remove <model> | /native cancel\n  \
+        "Usage: /native | /native install <model> | /native import | /native use <model> [<tokens>] | /native off | /native context [<tokens>|reset] | /native terms [<model>] | /native accept <model> | /native remove <model> | /native cancel\n  \
          A native model (experimental) runs on this machine; the catalogue: {}. /native shows the models, what is kept loaded, the model server and the job that runs. \
          install downloads a model's two files, the model file and the file it reads images through, and checks them; \
          import says how a file comes in through the web console, for a machine that cannot reach the source. \
-         use loads a model, installing it first when it is not there, and off frees its memory: \
+         use loads a model, installing it first when it is not there, with a context window of its own when a number of tokens follows the model, and off frees its memory: \
          both whichever provider leads the session, and /provider native switches to a loaded model. \
          context is the window the loaded model is given. \
+         A load that takes more memory than the machine has free is told so and changes nothing: asked for once more, it is made. \
          terms shows the licence each model keeps and the policy on its use a model comes with, and accept accepts such a policy on this machine: \
          a model that comes with one is installed, imported and loaded after that. \
          remove deletes a model's files. cancel stops the job that runs.",
@@ -507,7 +564,8 @@ pub(super) enum MachineAction {
 /// The forms that change what the stored configuration keeps loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoredAction {
-    Use(&'static NativeModel),
+    /// A model, and the window it is loaded with when one follows it.
+    Use(&'static NativeModel, Option<u32>),
     Off,
     Context(ContextAction),
 }
@@ -531,8 +589,12 @@ pub(super) enum NativeAction {
 pub(super) fn parse_native(args: &str) -> NativeAction {
     let mut words = args.split_whitespace();
     let verb = words.next().unwrap_or("").to_ascii_lowercase();
-    let (first, more) = (words.next(), words.next().is_some());
+    let (first, second) = (words.next(), words.next());
+    // Whether more than one word follows the form's own, and more than two.
+    let (more, still_more) = (second.is_some(), words.next().is_some());
     let refused = |what: String| NativeAction::Refused(format!("{what} /native help shows the forms."));
+    // 65536, or 65,536 as a figure is written.
+    let tokens_of = |word: &str| word.replace([',', '_'], "").parse::<u32>().map_err(|_| format!("'{}' is not a number of tokens.", word.chars().take(40).collect::<String>()));
     // A form that takes nothing after its word.
     let alone = |action: NativeAction| match first {
         None => action,
@@ -558,14 +620,23 @@ pub(super) fn parse_native(args: &str) -> NativeAction {
         "terms" if first.is_none() => NativeAction::Machine(MachineAction::Terms(None)),
         "terms" => model(|m| NativeAction::Machine(MachineAction::Terms(Some(m)))),
         "remove" => model(|m| NativeAction::Machine(MachineAction::Remove(m))),
-        "use" => model(|m| NativeAction::Stored(StoredAction::Use(m))),
+        // One model, and after it the window it is loaded with, when the
+        // model gets one of its own.
+        "use" => match (second, still_more) {
+            (None, _) => model(|m| NativeAction::Stored(StoredAction::Use(m, None))),
+            (Some(word), false) => match (first.and_then(|name| contract::CATALOGUE.iter().find(|m| m.id.eq_ignore_ascii_case(name))), tokens_of(word)) {
+                (None, _) => refused(format!("'{}' is not a native model; the catalogue: {}.", first.unwrap_or_default(), catalogue_ids())),
+                (Some(_), Err(why)) => refused(why),
+                (Some(model), Ok(tokens)) => NativeAction::Stored(StoredAction::Use(model, Some(tokens))),
+            },
+            (Some(_), true) => refused("/native use takes one model and, after it, one number of tokens.".to_string()),
+        },
         "context" => match (first, more) {
             (None, _) => NativeAction::Stored(StoredAction::Context(ContextAction::Show)),
             (Some(word), false) if word.eq_ignore_ascii_case("reset") => NativeAction::Stored(StoredAction::Context(ContextAction::Reset)),
-            // 65536, or 65,536 as a figure is written.
-            (Some(word), false) => match word.replace([',', '_'], "").parse::<u32>() {
+            (Some(word), false) => match tokens_of(word) {
                 Ok(tokens) => NativeAction::Stored(StoredAction::Context(ContextAction::Set(tokens))),
-                Err(_) => refused(format!("'{}' is not a number of tokens.", word.chars().take(40).collect::<String>())),
+                Err(why) => refused(why),
             },
             (Some(_), true) => refused("/native context takes one number of tokens, or reset.".to_string()),
         },
@@ -797,8 +868,13 @@ async fn native_off(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db:
 }
 
 /// `/native context`: the window the model kept loaded is given. A change
-/// is a new record: embrad ends the model server and starts it again.
-async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db: &Arc<WardsonDbClient>, env: &Env) {
+/// is a new record: embrad ends the model server and starts it again. A
+/// larger window whose load takes more than the machine has free is told so
+/// and changes nothing; the same window once more is set
+/// (`native_model::ask`). A smaller one takes less than what is kept loaded
+/// now, and is set at once.
+async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db: &Arc<WardsonDbClient>, hands: &NativeHands) {
+    let env = &hands.env;
     let mut cfg = match config::load_config(db).await {
         Ok(cfg) => cfg,
         Err(e) => return say(tx, format!("/native context: the configuration could not be read ({e}). Nothing was changed."), SystemMessageType::Error).await,
@@ -839,6 +915,19 @@ async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<Conversa
     // Read before the record changes: the model server that runs now still
     // holds what the next one gets.
     let machine = native_model::machine_memory(env);
+    let images = native_model::would_read_images(model, env);
+    let place = native_model::Place::InASession { kept_with: Some(current) };
+    let of_memory = if wanted > current {
+        match native_model::ask(&hands.told, model, wanted, images, machine, place) {
+            native_model::Asked::Held(note) => return say(tx, note, SystemMessageType::Warning).await,
+            native_model::Asked::Made(note) => note,
+            native_model::Asked::MadeWhenAskedAgain => None,
+        }
+    } else if wanted < current {
+        native_model::memory_note(model, wanted, images, machine, place).map(|note| note.text)
+    } else {
+        None
+    };
     match keep {
         Some(tokens) => cfg.openai_compat.native_context_by_model.insert(model.id.to_string(), tokens),
         None => cfg.openai_compat.native_context_by_model.remove(model.id),
@@ -860,18 +949,39 @@ async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<Conversa
         )
     };
     say(tx, said, SystemMessageType::Info).await;
-    if wanted != current {
-        say_of_memory(model, wanted, machine, tx, env).await;
+    if let Some(note) = of_memory {
+        say(tx, note, SystemMessageType::Warning).await;
     }
+}
+
+/// `/native use <model> [<tokens>]`. A window given for the model that is
+/// kept loaded with another one is a change of its window, with that
+/// change's own sentence (`native_context`); any other ask is a pick.
+async fn use_native_model(
+    model: &'static NativeModel,
+    window: Option<u32>,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    db: &Arc<WardsonDbClient>,
+    hands: &NativeHands,
+) {
+    if let Some(tokens) = window
+        && model.context_ok(tokens).is_ok()
+        && config::load_config(db).await.is_ok_and(|cfg| {
+            cfg.openai_compat.chosen_native_model().is_some_and(|kept| kept.id == model.id) && cfg.openai_compat.native_context(model) != tokens
+        })
+    {
+        return native_context(ContextAction::Set(tokens), tx, db, hands).await;
+    }
+    pick_native_model(model, window, tx, db, hands).await
 }
 
 /// `/native` in a session.
 pub(super) async fn handle_native_command(args: &str, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db: &Arc<WardsonDbClient>, hands: &NativeHands) {
     match parse_native(args) {
         NativeAction::Refused(why) => say(tx, why, SystemMessageType::Error).await,
-        NativeAction::Stored(StoredAction::Use(model)) => pick_native_model(model, tx, db, hands).await,
+        NativeAction::Stored(StoredAction::Use(model, window)) => use_native_model(model, window, tx, db, hands).await,
         NativeAction::Stored(StoredAction::Off) => native_off(tx, db, &hands.env).await,
-        NativeAction::Stored(StoredAction::Context(action)) => native_context(action, tx, db, &hands.env).await,
+        NativeAction::Stored(StoredAction::Context(action)) => native_context(action, tx, db, hands).await,
         NativeAction::Machine(action) => {
             let cfg = config::load_config(db).await.ok();
             machine_action(action, tx, &hands.env, &hands.jobs, cfg.as_ref()).await
@@ -961,6 +1071,7 @@ mod tests {
         NativeHands {
             env: env.clone(),
             jobs: Jobs::default(),
+            told: native_model::Told::default(),
             in_turn: Arc::new(AtomicBool::new(false)),
             session_mgr: Arc::new(RwLock::new(SessionManager::new(WardsonDbClient::from_url("http://127.0.0.1:1")))),
         }
@@ -1038,7 +1149,7 @@ mod tests {
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
         let (tx, mut rx) = mpsc::channel(16);
-        pick_native_model(four(), &tx, &db, &hands(&env)).await;
+        pick_native_model(four(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(told(&mut rx).await, "qwen3.5-4b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
         assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"]);
         assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
@@ -1048,7 +1159,7 @@ mod tests {
         install(nine(), &env);
         let db_server = config_db("native", "qwen3.5-4b").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
-        pick_native_model(nine(), &tx, &db, &hands(&env)).await;
+        pick_native_model(nine(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(told(&mut rx).await, "Native model set to qwen3.5-9b (experimental). embrad loads it within seconds, and your next message waits for it.");
         assert_eq!(told(&mut rx).await, "[status] Operational — Name: Embra — Session: <none> — TZ: Etc/UTC — Brain: qwen3.5-9b");
         assert_eq!(saved_models(&db_server).await, ["qwen3.5-9b"]);
@@ -1056,56 +1167,40 @@ mod tests {
 
         // The model it has already: nothing is saved, and a record that was lost is written again.
         std::fs::remove_file(&env.settings).unwrap();
-        pick_native_model(four(), &tx, &db, &hands(&env)).await;
+        pick_native_model(four(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(told(&mut rx).await, "qwen3.5-4b is the native model already.");
         assert_eq!(saved_models(&db_server).await, ["qwen3.5-9b"], "no second save");
         assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
     }
 
-    /// On a machine that is short of memory for a model, a load and a
-    /// change of its window say so after their own sentence, as a warning,
-    /// and are done all the same; with the room nothing is said.
+    /// What a console was told last, and how: the kind and the words.
+    fn heard(rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>) -> (i32, String) {
+        let frame = rx.try_recv().expect("something was said").unwrap();
+        match frame.response_type {
+            Some(conversation_response::ResponseType::System(m)) => (m.msg_type, m.content),
+            other => panic!("not a message: {other:?}"),
+        }
+    }
+
+    /// On a machine where a model fits at its load and its server may
+    /// outgrow what is free, the load is made and says so after its own
+    /// sentence, as a warning. With the room, and on a machine whose memory
+    /// the kernel does not say, nothing is said.
     #[tokio::test]
-    async fn a_load_and_a_window_say_when_the_machine_is_short_of_memory_and_are_done_all_the_same() {
+    async fn a_load_whose_server_may_outgrow_the_machine_is_made_with_a_warning() {
         let (_root, env) = machine("pick-memory");
         install(four(), &env);
         let (tx, mut rx) = mpsc::channel(16);
-        let heard = |rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>| {
-            let frame = rx.try_recv().expect("something was said").unwrap();
-            match frame.response_type {
-                Some(conversation_response::ResponseType::System(m)) => (m.msg_type, m.content),
-                other => panic!("not a message: {other:?}"),
-            }
-        };
         // 8 GB: the 4B fits at its load (4.7 GB of 7.1 free) and may outgrow it.
         native_model::test_support::memory(&env, 7_700, 7_300);
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
-        pick_native_model(four(), &tx, &db, &hands(&env)).await;
+        pick_native_model(four(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(heard(&mut rx).0, SystemMessageType::Info as i32);
-        let (kind, said) = heard(&mut rx);
-        assert_eq!(kind, SystemMessageType::Warning as i32);
-        assert_eq!(
-            said,
-            "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and its model server can grow by up to 5.3 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 7.1 GB free for it (7.5 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>)."
-        );
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"], "it is asked for all the same");
+        assert_eq!(heard(&mut rx), (SystemMessageType::Warning as i32, "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and its model server can grow by up to 5.3 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 7.1 GB free for it (7.5 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>).".to_string()));
+        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"], "it is asked for at once");
         assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
         assert!(rx.try_recv().is_err());
-
-        // 4 GB: what it takes at its load is itself more than is free.
-        native_model::test_support::memory(&env, 3_900, 3_400);
-        let cfg = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b"}));
-        let server = db_with(&cfg).await;
-        native_context(ContextAction::Set(32_768), &tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &env).await;
-        assert!(heard(&mut rx).1.starts_with("qwen3.5-4b gets a context window of 32768 tokens (experimental): "));
-        let (kind, said) = heard(&mut rx);
-        assert_eq!(kind, SystemMessageType::Warning as i32);
-        assert_eq!(
-            said,
-            "Memory: Qwen3.5 4B with a context window of 32768 tokens takes about 3.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>)."
-        );
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 32_768, ..Wanted::new(four()) })), "the window is set all the same");
 
         // A machine with the room, and one whose memory the kernel does not say: the sentence alone.
         for roomy in [true, false] {
@@ -1114,10 +1209,154 @@ mod tests {
                 false => std::fs::remove_dir_all(&env.proc).unwrap(),
             }
             let db_server = config_db("anthropic", "").await;
-            pick_native_model(four(), &tx, &Arc::new(WardsonDbClient::from_url(&db_server.uri())), &hands(&env)).await;
+            pick_native_model(four(), None, &tx, &Arc::new(WardsonDbClient::from_url(&db_server.uri())), &hands(&env)).await;
             assert_eq!(heard(&mut rx).0, SystemMessageType::Info as i32);
             assert!(rx.try_recv().is_err(), "nothing of memory: roomy {roomy}");
         }
+    }
+
+    /// A load that takes more when it is made than the machine has free is
+    /// told so and changes nothing, and the same ask once more is made. So
+    /// are a larger window, and the pick of a model that is installed
+    /// first. A window given with the model loads it with that window; a
+    /// smaller window is set at once; an ask the record makes already loads
+    /// nothing, and is told as it always was.
+    #[tokio::test]
+    async fn a_load_that_takes_more_than_is_free_waits_until_it_is_asked_for_once_more() {
+        const INFO: i32 = SystemMessageType::Info as i32;
+        const WARNING: i32 = SystemMessageType::Warning as i32;
+        let (root, mut env) = machine("use-held");
+        install(four(), &env);
+        env.updater = stand_in(&root, "echo \"$2: installed and verified\"");
+        // 4 GB: what the 4B takes at its default window is more than is free.
+        native_model::test_support::memory(&env, 3_900, 3_400);
+        let hands = hands(&env);
+        let (tx, mut rx) = mpsc::channel(16);
+        let db_server = config_db("anthropic", "").await;
+        let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
+
+        handle_native_command("use qwen3.5-4b", &tx, &db, &hands).await;
+        assert_eq!(
+            heard(&mut rx),
+            (
+                WARNING,
+                "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens: with 16384 tokens about 3.2 GB (/native use qwen3.5-4b 16384). Nothing was changed. Ask once more to load it all the same."
+                    .to_string()
+            )
+        );
+        assert!(rx.try_recv().is_err(), "the warning alone");
+        assert!(saved_models(&db_server).await.is_empty(), "the configuration is as it was");
+        assert_eq!(contract::read_settings(&env.settings), Ok(None), "nothing is asked of embrad");
+        // A look at the models in between ends nothing of it.
+        handle_native_command("", &tx, &db, &hands).await;
+        assert_eq!(heard(&mut rx).0, INFO);
+        // The same once more: made, and nothing more is said of memory.
+        handle_native_command("use qwen3.5-4b", &tx, &db, &hands).await;
+        assert_eq!(
+            heard(&mut rx),
+            (INFO, "qwen3.5-4b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.".to_string())
+        );
+        assert!(rx.try_recv().is_err(), "it was told the first time");
+        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"]);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
+
+        // A window with the model: the one the note named fits at its load, and is made at once.
+        let db_server = config_db("anthropic", "").await;
+        let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
+        handle_native_command("use qwen3.5-4b 16384", &tx, &db, &hands).await;
+        assert_eq!(
+            heard(&mut rx),
+            (
+                INFO,
+                "qwen3.5-4b is asked for with a context window of 16384 tokens (experimental): embrad loads it within seconds. Switch to it with /provider native when ready."
+                    .to_string()
+            )
+        );
+        let (kind, grows) = heard(&mut rx);
+        assert_eq!(kind, WARNING);
+        assert!(
+            grows.starts_with("Memory: Qwen3.5 4B with a context window of 16384 tokens takes about 3.2 GB when it is loaded, as measured, and its model server can grow by up to ")
+                && !grows.contains(native_model::HELD),
+            "{grows}"
+        );
+        let with_window = saved(&db_server).await;
+        assert_eq!(with_window.len(), 1);
+        assert_eq!((&with_window[0]["native_model"], &with_window[0]["native_context_by_model"]["qwen3.5-4b"]), (&serde_json::json!("qwen3.5-4b"), &serde_json::json!(16384)));
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 16_384, ..Wanted::new(four()) })));
+        // A window the model does not take.
+        handle_native_command("use qwen3.5-4b 12", &tx, &db, &hands).await;
+        assert_eq!(heard(&mut rx).1, "12 is not a context window for Qwen3.5 4B: 1024 to 262144 tokens. Nothing was changed.");
+        assert_eq!(saved(&db_server).await.len(), 1);
+
+        // A larger window for the model kept loaded is a load as well. The
+        // window it has now is the one that fits, and is not named as another.
+        let narrowed = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b", "native_context_by_model": {"qwen3.5-4b": 16384}}));
+        let server = db_with(&narrowed).await;
+        let db = Arc::new(WardsonDbClient::from_url(&server.uri()));
+        handle_native_command("context 32768", &tx, &db, &hands).await;
+        assert_eq!(
+            heard(&mut rx),
+            (
+                WARNING,
+                "Memory: Qwen3.5 4B with a context window of 32768 tokens takes about 3.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>). Nothing was changed. Ask once more to load it all the same."
+                    .to_string()
+            )
+        );
+        assert!(rx.try_recv().is_err() && saved(&server).await.is_empty());
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 16_384, ..Wanted::new(four()) })), "the window is as it was");
+        // The same window asked for with the model is the same ask: made, with the window's own sentence.
+        handle_native_command("use qwen3.5-4b 32768", &tx, &db, &hands).await;
+        assert_eq!(
+            heard(&mut rx),
+            (
+                INFO,
+                "qwen3.5-4b gets a context window of 32768 tokens (experimental): embrad ends the model server and loads the model again within seconds. A turn in flight on it is cut, and /continue sends its last call again."
+                    .to_string()
+            )
+        );
+        assert!(rx.try_recv().is_err(), "it was told the first time");
+        assert_eq!(saved(&server).await[0]["native_context_by_model"]["qwen3.5-4b"], 32768);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 32_768, ..Wanted::new(four()) })));
+
+        // A smaller window takes less than what is kept loaded now: set at
+        // once, and told that it is still more than is free, without the wait.
+        let at_default = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b"}));
+        let server = db_with(&at_default).await;
+        let db = Arc::new(WardsonDbClient::from_url(&server.uri()));
+        handle_native_command("context 32768", &tx, &db, &hands).await;
+        assert!(heard(&mut rx).1.starts_with("qwen3.5-4b gets a context window of 32768 tokens (experimental): "));
+        let (kind, still_short) = heard(&mut rx);
+        assert_eq!(kind, WARNING);
+        assert!(
+            still_short.ends_with("A smaller window takes less, about 32 MB for every 1,024 tokens: with 16384 tokens about 3.2 GB (/native use qwen3.5-4b 16384)."),
+            "{still_short}"
+        );
+        assert_eq!(saved(&server).await.len(), 1, "set at once");
+
+        // An ask the record makes already loads nothing and waits for nothing.
+        contract::write_settings(&env.settings, Some(&Wanted::new(four()))).unwrap();
+        handle_native_command("use qwen3.5-4b", &tx, &db, &hands).await;
+        assert_eq!(heard(&mut rx), (INFO, "qwen3.5-4b is asked for already. Switch to it with /provider native when ready.".to_string()));
+        let (kind, as_always) = heard(&mut rx);
+        assert_eq!(kind, WARNING);
+        assert!(as_always.starts_with("Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB ") && !as_always.contains(native_model::HELD), "{as_always}");
+        assert!(rx.try_recv().is_err());
+
+        // A model that is installed first is asked for twice before anything is downloaded.
+        handle_native_command("use qwen3.5-9b", &tx, &db, &hands).await;
+        let (kind, before_install) = heard(&mut rx);
+        assert_eq!(kind, WARNING);
+        assert!(
+            before_install.ends_with(
+                "No window makes it fit this machine: with the smallest, 1024 tokens, it takes about 5.8 GB. Nothing was changed. Ask once more to load it all the same."
+            ),
+            "{before_install}"
+        );
+        assert!(rx.try_recv().is_err() && hands.jobs.running().is_none(), "no install began");
+        handle_native_command("use qwen3.5-9b", &tx, &db, &hands).await;
+        assert!(told(&mut rx).await.starts_with("qwen3.5-9b is not ready on this machine: "));
+        assert_eq!(told(&mut rx).await, "qwen3.5-9b: installed and verified");
+        assert_eq!(told(&mut rx).await, "qwen3.5-9b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
     }
 
     /// A model whose file is not on the machine is installed first: the
@@ -1138,7 +1377,7 @@ mod tests {
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
         let hands = hands(&env);
         let (tx, mut rx) = mpsc::channel(16);
-        pick_native_model(nine(), &tx, &db, &hands).await;
+        pick_native_model(nine(), None, &tx, &db, &hands).await;
         assert_eq!(
             told(&mut rx).await,
             "qwen3.5-9b is not ready on this machine: its files (5561 MB, and 875 MB to read images) are installed and checked first, and the lines below follow the updater. The session stays usable; the model is loaded when the job is done."
@@ -1150,7 +1389,7 @@ mod tests {
 
         // A second pick while it runs: one job at a time, and how far that one is.
         let (other, mut other_rx) = mpsc::channel(4);
-        pick_native_model(nine(), &other, &db, &hands).await;
+        pick_native_model(nine(), None, &other, &db, &hands).await;
         assert_eq!(
             told(&mut other_rx).await,
             "qwen3.5-9b was not installed: the download of qwen3.5-9b runs (qwen3.5-9b: received 270 of 5561 MB (5%)), and one job runs at a time. Pick again when it is done."
@@ -1176,7 +1415,7 @@ mod tests {
         let hands = hands(&env);
         let (tx, rx) = mpsc::channel(16);
         drop(rx);
-        pick_native_model(four(), &tx, &db, &hands).await;
+        pick_native_model(four(), None, &tx, &db, &hands).await;
         // Nobody is told; the end is found in the brain's jobs, as a console that asks would.
         let mut follow = hands.jobs.follow();
         if let Some(events) = &mut follow {
@@ -1195,7 +1434,7 @@ mod tests {
         env.updater = stand_in(&root, "echo 'the source answered 404 for the file' >&2; exit 1");
         let failing = NativeHands { env: env.clone(), ..hands.clone() };
         let (tx, mut rx) = mpsc::channel(16);
-        pick_native_model(nine(), &tx, &db, &failing).await;
+        pick_native_model(nine(), None, &tx, &db, &failing).await;
         assert!(told(&mut rx).await.starts_with("qwen3.5-9b is not ready on this machine:"));
         assert_eq!(told(&mut rx).await, "qwen3.5-9b was not installed: the source answered 404 for the file. The model in use is unchanged.");
         assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"], "no save for the model that did not come");
@@ -1204,7 +1443,7 @@ mod tests {
         let pid_file = root.join("pid");
         env.updater = stand_in(&root, &format!("echo $$ > '{}'\necho \"$2: received 270 of 5561 MB (5%)\"\nwhile :; do sleep 0.02; done", pid_file.display()));
         let stopping = NativeHands { env: env.clone(), ..hands.clone() };
-        pick_native_model(nine(), &tx, &db, &stopping).await;
+        pick_native_model(nine(), None, &tx, &db, &stopping).await;
         assert!(told(&mut rx).await.starts_with("qwen3.5-9b is not ready on this machine:"));
         assert_eq!(told(&mut rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
         assert!(stopping.jobs.stop().is_some());
@@ -1403,7 +1642,9 @@ mod tests {
         assert_eq!(parse_native("accept inkling-2-mini"), machine(M::Accept(inkling())));
         assert_eq!(parse_native("remove QWEN3.5-9B"), machine(M::Remove(nine())));
         assert_eq!(parse_native("cancel"), machine(M::Cancel));
-        assert_eq!(parse_native("use qwen3.5-9b"), stored(S::Use(nine())));
+        assert_eq!(parse_native("use qwen3.5-9b"), stored(S::Use(nine(), None)));
+        assert_eq!(parse_native("use qwen3.5-9b 32768"), stored(S::Use(nine(), Some(32_768))));
+        assert_eq!(parse_native("USE Qwen3.5-9B 16,384"), stored(S::Use(nine(), Some(16_384))));
         assert_eq!(parse_native("off"), stored(S::Off));
         assert_eq!(parse_native("context"), stored(S::Context(ContextAction::Show)));
         assert_eq!(parse_native("context 32768"), stored(S::Context(ContextAction::Set(32_768))));
@@ -1411,7 +1652,11 @@ mod tests {
         assert_eq!(parse_native("Context Reset"), stored(S::Context(ContextAction::Reset)));
         for (bad, why) in [
             ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
-            ("use qwen3.5-4b qwen3.5-9b", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("use qwen3.5-4b qwen3.5-9b", "'qwen3.5-9b' is not a number of tokens."),
+            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("use qwen3.5-4b 4096 now", "/native use takes one model and, after it, one number of tokens."),
             ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
             ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
             ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
@@ -1432,7 +1677,7 @@ mod tests {
             }
             assert!(native_usage().contains(model.id), "{}", model.id);
         }
-        assert!(native_usage().starts_with("Usage: /native | /native install <model> | /native import | /native use <model> | /native off | /native context [<tokens>|reset] | /native terms [<model>] | /native accept <model> | /native remove <model> | /native cancel\n"));
+        assert!(native_usage().starts_with("Usage: /native | /native install <model> | /native import | /native use <model> [<tokens>] | /native off | /native context [<tokens>|reset] | /native terms [<model>] | /native accept <model> | /native remove <model> | /native cancel\n"));
     }
 
     /// `/native import` says how and where from, and prints no address of
@@ -1661,11 +1906,12 @@ mod tests {
         let (_root, env) = machine("native-context");
         contract::write_settings(&env.settings, Some(&Wanted::new(four()))).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
+        let hands = hands(&env);
         let run = |cfg: config::SystemConfig, action: ContextAction| {
-            let (tx, env) = (tx.clone(), env.clone());
+            let (tx, hands) = (tx.clone(), hands.clone());
             async move {
                 let server = db_with(&cfg).await;
-                native_context(action, &tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &env).await;
+                native_context(action, &tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &hands).await;
                 saved(&server).await
             }
         };
@@ -1719,15 +1965,15 @@ mod tests {
     fn a_load_says_when_a_halted_server_is_started_again() {
         let leads = config_of("native", serde_json::json!({"native_model": "qwen3.5-4b"}));
         assert_eq!(
-            loaded_words(&leads, four(), Loaded::Restarted),
+            loaded_words(&leads, four(), Loaded::Restarted, None),
             "qwen3.5-4b is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now, and your next message waits for it."
         );
         let other = config_of("gemini", serde_json::json!({"native_model": "qwen3.5-4b"}));
         assert_eq!(
-            loaded_words(&other, four(), Loaded::Restarted),
+            loaded_words(&other, four(), Loaded::Restarted, None),
             "qwen3.5-4b is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now. Switch to it with /provider native when ready."
         );
-        assert_eq!(loaded_words(&leads, four(), Loaded::AsItWas), "qwen3.5-4b is the native model already.");
+        assert_eq!(loaded_words(&leads, four(), Loaded::AsItWas, None), "qwen3.5-4b is the native model already.");
     }
 
     /// In a session every form is answered; before one, the forms that
@@ -1848,17 +2094,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let notice = inkling().use_policy.expect("it comes with a policy").notice;
 
-        pick_native_model(inkling(), &tx, &db, &hands(&env)).await;
+        pick_native_model(inkling(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(told(&mut rx).await, format!("{notice}\n\nNot loaded: {INKLING_OPEN}. Nothing was changed."));
         // Whatever led there: the load itself names no such model.
-        assert_eq!(load_native_model(inkling(), &db, &env).await.unwrap_err(), INKLING_OPEN);
+        assert_eq!(load_native_model(inkling(), None, &db, &env).await.unwrap_err(), INKLING_OPEN);
         assert!(saved_models(&db_server).await.is_empty(), "no configuration was saved");
         assert!(!env.settings.exists(), "nothing was asked of embrad");
 
         // An acceptance of another date of the policy is not this release's, and is said.
         std::fs::create_dir_all(env.terms()).unwrap();
         std::fs::write(contract::terms_path(&env.terms(), inkling()), "policy=Model Acceptable Use Policy\nreviewed=March 1, 2026\nat=5\nby=command\n").unwrap();
-        pick_native_model(inkling(), &tx, &db, &hands(&env)).await;
+        pick_native_model(inkling(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(
             told(&mut rx).await,
             format!(
@@ -1869,7 +2115,7 @@ mod tests {
 
         // Accepted: loaded as any installed model.
         native_model::accept_terms(inkling(), &env, native_model::ACCEPTED_BY_COMMAND).unwrap().expect("a record");
-        pick_native_model(inkling(), &tx, &db, &hands(&env)).await;
+        pick_native_model(inkling(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(told(&mut rx).await, "inkling-2-mini is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
         assert_eq!(saved_models(&db_server).await, ["inkling-2-mini"]);
         assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(inkling()))));

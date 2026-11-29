@@ -527,7 +527,7 @@ pub async fn run_native_subflow(
         if told_of != Some(model.id) {
             let machine = crate::native_model::machine_memory(env);
             let images = crate::native_model::would_read_images(model, env);
-            if let Some(note) = crate::native_model::memory_note(model, model.default_context, images, machine, false) {
+            if let Some(note) = crate::native_model::memory_note(model, model.default_context, images, machine, crate::native_model::Place::BeforeASession) {
                 told_of = Some(model.id);
                 if note.at_the_load {
                     send_system(tx, format!("{} Pick {} again to keep it, or pick another model.", note.text, model.id), SystemMessageType::Warning).await;
@@ -1420,7 +1420,7 @@ mod tests {
             user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
             assert_eq!(
                 said(&mut resp_rx).await,
-                "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 6.9 GB when it is loaded, as measured, and this machine has 6.3 GB free for it (7.5 GB in all). Without the room its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>, once the setup is done). Pick qwen3.5-9b again to keep it, or pick another model."
+                "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 6.9 GB when it is loaded, as measured, and this machine has 6.3 GB free for it (7.5 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>, once the setup is done). Pick qwen3.5-9b again to keep it, or pick another model."
             );
             assert_eq!(question(&mut resp_rx).await.prompt, asked.prompt);
             assert_eq!(native::read_settings(&env.settings), Ok(None), "nothing is asked of embrad yet");

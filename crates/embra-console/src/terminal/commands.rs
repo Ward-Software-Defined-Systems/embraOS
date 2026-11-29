@@ -56,7 +56,7 @@ Model:
   /native                                Native models (experimental): the models' files, what is kept loaded, the model server, the job that runs
   /native install <model>                Download a model's two files and check them (qwen3.5-4b|qwen3.5-9b|qwen3.8-27b|inkling-2-mini); /native cancel stops the job that runs
   /native import                         How a model's files come in through the web console, for a machine that cannot reach the source
-  /native use <model> | off              Keep a model loaded, installing it first when needed, or free its memory; whichever provider leads
+  /native use <model> [<tokens>] | off   Keep a model loaded, installing it first when needed (tokens: with a context window of its own), or free its memory; whichever provider leads
   /native context [<tokens>|reset]       The context window the loaded model is given
   /native terms [<model>]                The licence each model keeps, and the policy on its use a model comes with
   /native accept <model>                 Accept such a policy on this machine: the model is installed, imported and loaded after that

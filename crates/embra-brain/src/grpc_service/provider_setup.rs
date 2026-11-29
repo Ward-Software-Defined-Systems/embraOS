@@ -1265,7 +1265,7 @@ pub(super) async fn complete_openai_compat_setup(
                 .await;
             return SetupStepOutcome::Error;
         };
-        super::native::pick_native_model(picked, tx, db, hands).await;
+        super::native::pick_native_model(picked, None, tx, db, hands).await;
         return SetupStepOutcome::Complete;
     }
     // 1. Persist endpoint + model on config; api_provider untouched.

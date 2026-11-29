@@ -17,11 +17,18 @@
 //! - **The jobs on a model's file** (a download, a check, a removal) are
 //!   runs of the OS's updater, one at a time, kept where every console can
 //!   ask for them ([`jobs`]).
+//! - **A load that takes more than the machine has free is asked for
+//!   twice.** What a model takes when it is loaded is measured
+//!   (`NativeModel::loaded_mib`). When that is more than the kernel says is
+//!   free, the command that asks for the load is told so and changes
+//!   nothing, and the same ask once more is made ([`ask`], [`Told`]).
+//!   Nothing is refused on a figure.
 
 pub(crate) mod jobs;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use embra_boot::native_model::{self as contract, ServiceState, Status, Wanted};
@@ -164,7 +171,7 @@ pub(crate) fn would_read_images(model: &contract::NativeModel, env: &Env) -> boo
 /// What is said of memory when a model is asked for on a machine that is
 /// short of it, by the measured figures (`NativeModel::loaded_mib`,
 /// `growth_mib`) against what the kernel says is free. Nothing is refused
-/// on a figure: the model is loaded, and the operator knows.
+/// on a figure: the operator knows, and decides ([`ask`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryNote {
     /// Whether what the model takes when it is loaded is itself more than
@@ -173,15 +180,43 @@ pub(crate) struct MemoryNote {
     pub(crate) text: String,
 }
 
+/// Where a note is said. It decides the remedy the note names: a command
+/// that is answered there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Before a session (the wizard): the commands that change what is
+    /// loaded are not answered yet.
+    BeforeASession,
+    /// In a session. `kept_with` is the window the model is kept loaded
+    /// with now, when it is the model kept loaded: a window the note names
+    /// is another one.
+    InASession { kept_with: Option<u32> },
+}
+
+impl Place {
+    /// In a session, of a model that is not the one kept loaded.
+    pub(crate) const IN_A_SESSION: Place = Place::InASession { kept_with: None };
+}
+
+/// The largest window below `context`, of 1,024 tokens doubled, whose load
+/// the machine has free: the example a note names. `None` when not even
+/// the smallest is free.
+fn window_that_fits(model: &contract::NativeModel, context: u32, images: bool, free: u64) -> Option<u32> {
+    std::iter::successors(Some(contract::SMALLEST_CONTEXT), |tokens| tokens.checked_mul(2))
+        .take_while(|tokens| *tokens < context && *tokens <= model.largest_context && model.loaded_mib(*tokens, images) <= free)
+        .last()
+}
+
 /// The note for `model` with a window of `context` tokens, when the machine
-/// is short for it. `in_session` says whether the commands that change what
-/// is loaded are answered now: before a session they are not.
-pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: bool, machine: Option<MachineMemory>, in_session: bool) -> Option<MemoryNote> {
+/// is short for it. `place` says which commands are answered where it is
+/// said: before a session the ones that change what is loaded are not.
+pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: bool, machine: Option<MachineMemory>, place: Place) -> Option<MemoryNote> {
     let machine = machine?;
     let loaded = model.loaded_mib(context, images);
     let growth = model.growth_mib(context, images);
     let with_images = if images { ", its image file included" } else { "" };
     let has = format!("this machine has {} GB free for it ({} GB in all)", gb(machine.free), gb(machine.total));
+    let in_session = matches!(place, Place::InASession { .. });
     let window = if in_session { "/native context <tokens>" } else { "/native context <tokens>, once the setup is done" };
     if loaded > machine.free {
         // A smaller window is advice only where one is small enough: a
@@ -203,12 +238,24 @@ pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: b
                 gb(least)
             )
         } else {
-            format!(" A smaller window takes less, about {} MB for every 1,024 tokens ({window}).", model.memory.per_32768 / 32)
+            let rate = format!(" A smaller window takes less, about {} MB for every 1,024 tokens", model.memory.per_32768 / 32);
+            // In a session a window that fits is named with the command
+            // that loads the model with it, whether or not the model is the
+            // one kept loaded: `/native context` is answered for that one
+            // alone. The window the model has now is not named as another.
+            let fits = match place {
+                Place::InASession { kept_with } => window_that_fits(model, context, images, machine.free).filter(|fits| Some(*fits) != kept_with),
+                Place::BeforeASession => None,
+            };
+            match fits {
+                Some(fits) => format!("{rate}: with {fits} tokens about {} GB (/native use {} {fits}).", gb(model.loaded_mib(fits, images)), model.id),
+                None => format!("{rate} ({window})."),
+            }
         };
         return Some(MemoryNote {
             at_the_load: true,
             text: format!(
-                "Memory: {} with a context window of {context} tokens takes about {} GB when it is loaded{with_images}, as measured, and {has}. Without the room its answers come very slowly, or the kernel ends the model server.{smaller}",
+                "Memory: {} with a context window of {context} tokens takes about {} GB when it is loaded{with_images}, as measured, and {has}. Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server.{smaller}",
                 model.label,
                 gb(loaded)
             ),
@@ -227,6 +274,89 @@ pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: b
         });
     }
     None
+}
+
+/// The load that was last asked for and not made, because it takes more
+/// than the machine had free: the model and its window. One for the brain
+/// ([`Told::shared`]), kept in memory: asked for once more the load is
+/// made, whichever console asks, and a restart of the brain forgets it, so
+/// the next ask is told again.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Told(Arc<Mutex<Option<(&'static str, u32)>>>);
+
+impl Told {
+    /// The brain's own: every console asks the same one.
+    pub(crate) fn shared() -> &'static Told {
+        static SHARED: OnceLock<Told> = OnceLock::new();
+        SHARED.get_or_init(Told::default)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<(&'static str, u32)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What becomes of a load that is asked for in a session ([`ask`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// It is made. The note, when there is one, is of what the model's
+    /// server may grow to, and is said after the load's own sentence.
+    Made(Option<String>),
+    /// It takes more than the machine has free, the console was told so,
+    /// and this is the same ask once more: it is made, and nothing more is
+    /// said of memory.
+    MadeWhenAskedAgain,
+    /// It takes more than the machine has free and is not made: the note,
+    /// which ends with how it is made all the same ([`HELD`]).
+    Held(String),
+}
+
+/// What a load that is not made is told after its note.
+pub(crate) const HELD: &str = "Nothing was changed. Ask once more to load it all the same.";
+
+/// A load of `model` with a window of `context` tokens is asked for in a
+/// session. One that takes more when it is loaded than the machine has free
+/// is not made the first time: the console is told so, with the figures and
+/// a window that fits when one does, and the same ask once more is made.
+/// With little memory the kernel first takes back the pages it can read
+/// again from a file, every program's and the model's own, and ends a
+/// process only when none is left to take. Until then the whole machine
+/// waits for its disk, and the mark embrad gives the model server
+/// (`oom_score_adj`: the first process the kernel ends) has nothing to act
+/// on. Nothing is refused on a figure, and a machine whose memory the
+/// kernel does not say is asked nothing twice.
+pub(crate) fn ask(told: &Told, model: &contract::NativeModel, context: u32, images: bool, machine: Option<MachineMemory>, place: Place) -> Asked {
+    let this = (model.id, context);
+    let mut last = told.lock();
+    match memory_note(model, context, images, machine, place) {
+        Some(note) if note.at_the_load && *last == Some(this) => {
+            *last = None;
+            Asked::MadeWhenAskedAgain
+        }
+        Some(note) if note.at_the_load => {
+            *last = Some(this);
+            Asked::Held(format!("{} {HELD}", note.text))
+        }
+        // A load that is made ends what was told of another: the machine
+        // is not as it was, and that one is told again when it is asked for.
+        note => {
+            *last = None;
+            Asked::Made(note.map(|note| note.text))
+        }
+    }
+}
+
+/// Whether asking for `model` with a window of `context` tokens asks embrad
+/// for anything the record does not ask already: another model, another
+/// window, or a model server embrad no longer starts, which the ask starts
+/// again ([`ask_again_if_halted`]). An ask that changes nothing loads
+/// nothing.
+pub(crate) fn asks_for_a_load(env: &Env, model: &contract::NativeModel, context: u32) -> bool {
+    let (wanted, status) = env.records();
+    let asked_already = wanted.is_ok_and(|wanted| wanted.is_some_and(|wanted| wanted.model.id == model.id && wanted.context == context));
+    let halted =
+        status.is_some_and(|status| status.state == ServiceState::Halted && status.model.is_some_and(|of| of.id == model.id) && status.context == Some(context));
+    !asked_already || halted
 }
 
 /// The question that offers the catalogue's models, and its options: the
@@ -1005,33 +1135,63 @@ mod tests {
     /// The note of memory: at the load when the model itself does not fit
     /// what is free, of its growth when it fits and what its server may
     /// grow to does not, and none with the room or without the kernel's
-    /// figures. Before a session it names no command that is not answered
-    /// there.
+    /// figures. In a session it names a window whose load is free, with the
+    /// command that loads the model with it; before a session it names no
+    /// command that is not answered there.
     #[test]
     fn a_machine_short_of_memory_for_a_model_is_told_at_its_load_or_of_its_growth() {
+        const IN: Place = Place::IN_A_SESSION;
+        const EARLY: Place = Place::BeforeASession;
         let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
         let machine = |total, free| Some(MachineMemory { total, free });
         // The 9B on 12.6 GB, as it was run: it loads, and its server may grow past what is free.
-        let note = memory_note(nine, 65_536, true, machine(12_900, 11_800), true).expect("a note");
+        let note = memory_note(nine, 65_536, true, machine(12_900, 11_800), IN).expect("a note");
         assert!(!note.at_the_load);
         assert_eq!(
             note.text,
             "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 7.8 GB when it is loaded, its image file included, as measured, and its model server can grow by up to 5.6 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 11.5 GB free for it (12.6 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>)."
         );
-        // The same on 8 GB: the load itself is more than is free.
-        let note = memory_note(nine, 65_536, true, machine(7_700, 7_000), true).expect("a note");
+        // The same on 8 GB: the load itself is more than is free, and the
+        // note names a window whose load is free.
+        let note = memory_note(nine, 65_536, true, machine(7_700, 7_000), IN).expect("a note");
         assert!(note.at_the_load);
         assert_eq!(
             note.text,
-            "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 7.8 GB when it is loaded, its image file included, as measured, and this machine has 6.8 GB free for it (7.5 GB in all). Without the room its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>)."
+            "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 7.8 GB when it is loaded, its image file included, as measured, and this machine has 6.8 GB free for it (7.5 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens: with 32768 tokens about 6.8 GB (/native use qwen3.5-9b 32768)."
         );
-        // Before a session the window's command is for later, and off and use are not named.
-        let early = memory_note(nine, 65_536, true, machine(7_700, 7_000), false).unwrap().text;
-        assert!(early.ends_with("about 32 MB for every 1,024 tokens (/native context <tokens>, once the setup is done)."), "{early}");
-        let early = memory_note(four, 65_536, false, machine(7_700, 7_000), false).unwrap().text;
+        // The window named is the largest below the one asked for, of 1,024
+        // tokens doubled, whose load is free.
+        for free in [5_926, 6_000, 6_405, 6_406, 6_918, 6_919, 7_944] {
+            let text = memory_note(nine, 65_536, true, machine(7_700, free), IN).unwrap().text;
+            let fits = window_that_fits(nine, 65_536, true, free).expect("the smallest is free");
+            assert!(fits.is_power_of_two() && fits < 65_536 && nine.loaded_mib(fits, true) <= free, "{free}: {fits}");
+            assert!(fits == 32_768 || nine.loaded_mib(fits * 2, true) > free, "{free}: {fits} is the largest");
+            assert!(text.ends_with(&format!("tokens about {} GB (/native use qwen3.5-9b {fits}).", gb(nine.loaded_mib(fits, true)))), "{free}: {text}");
+        }
+        assert_eq!(
+            [5_926, 6_405, 6_406, 6_919].map(|free| window_that_fits(nine, 65_536, true, free)),
+            [Some(1_024), Some(8_192), Some(16_384), Some(32_768)]
+        );
+        assert_eq!(window_that_fits(nine, 65_536, true, 5_925), None, "not even the smallest is free");
+        assert_eq!(window_that_fits(nine, contract::SMALLEST_CONTEXT, true, 64_000), None, "none is below the smallest");
+        assert_eq!(window_that_fits(four, u32::MAX, false, u64::MAX), Some(four.largest_context), "none is above the model's largest");
+        // The window the model is kept loaded with now is not named as
+        // another one: a larger was asked for, and the rate alone is said.
+        let raised = |kept_with| memory_note(four, 131_072, false, machine(7_700, 6_000), Place::InASession { kept_with }).unwrap().text;
+        assert!(raised(None).ends_with("about 32 MB for every 1,024 tokens: with 65536 tokens about 4.7 GB (/native use qwen3.5-4b 65536)."), "{}", raised(None));
+        assert!(raised(Some(32_768)).ends_with("(/native use qwen3.5-4b 65536)."), "{}", raised(Some(32_768)));
+        assert!(raised(Some(65_536)).ends_with("or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>)."), "{}", raised(Some(65_536)));
+        // Before a session the window's command is for later, no window is named, and off and use are not named.
+        let early = memory_note(nine, 65_536, true, machine(7_700, 7_000), EARLY).unwrap().text;
+        assert!(
+            early.ends_with("or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>, once the setup is done)."),
+            "{early}"
+        );
+        assert!(!early.contains("/native use"), "{early}");
+        let early = memory_note(four, 65_536, false, machine(7_700, 7_000), EARLY).unwrap().text;
         assert!(!early.contains("/native off") && early.ends_with("A smaller window lowers both figures (/native context <tokens>, once the setup is done)."), "{early}");
         // The smallest window has no smaller one to name.
-        let smallest = memory_note(four, contract::SMALLEST_CONTEXT, false, machine(3_900, 2_500), true).unwrap();
+        let smallest = memory_note(four, contract::SMALLEST_CONTEXT, false, machine(3_900, 2_500), IN).unwrap();
         assert!(smallest.at_the_load && smallest.text.ends_with("or the kernel ends the model server."), "{}", smallest.text);
         // A smaller window is named only where one is small enough. The 27B
         // on a machine of 16 GB, as one was asked: its file alone is more
@@ -1039,7 +1199,7 @@ mod tests {
         let big = contract::by_id("qwen3.8-27b").unwrap();
         let least = big.loaded_mib(contract::SMALLEST_CONTEXT, true);
         assert!(least > 15_798, "the 27B at its smallest window takes {least} MiB");
-        let note = memory_note(big, 65_536, true, machine(15_798, 13_700), true).unwrap();
+        let note = memory_note(big, 65_536, true, machine(15_798, 13_700), IN).unwrap();
         assert!(note.at_the_load);
         assert!(
             note.text.ends_with(&format!(
@@ -1052,26 +1212,103 @@ mod tests {
         assert!(!note.text.contains("A smaller window"), "{}", note.text);
         // The same model on a machine that could hold it, with too little
         // of its memory free now: no window fits what is free.
-        let note = memory_note(big, 65_536, true, machine(64_000, least - 1), true).unwrap();
+        let note = memory_note(big, 65_536, true, machine(64_000, least - 1), IN).unwrap();
         assert!(
             note.text.ends_with(&format!("No window makes it fit what is free: with the smallest, 1024 tokens, it takes about {} GB.", gb(least))),
             "{}",
             note.text
         );
-        // One megabyte more free, and the smallest window fits: the advice is back.
-        let note = memory_note(big, 65_536, true, machine(64_000, least), true).unwrap();
-        assert!(note.at_the_load && note.text.contains(" A smaller window takes less, about "), "{}", note.text);
+        // One megabyte more free, and the smallest window fits: the advice is back, with that window.
+        let note = memory_note(big, 65_536, true, machine(64_000, least), IN).unwrap();
+        assert!(note.at_the_load && note.text.contains(" A smaller window takes less, about ") && note.text.ends_with("(/native use qwen3.8-27b 1024)."), "{}", note.text);
         // Before a session too: the sentence names no command.
-        let early = memory_note(big, 65_536, true, machine(15_798, 13_700), false).unwrap().text;
+        let early = memory_note(big, 65_536, true, machine(15_798, 13_700), EARLY).unwrap().text;
         assert!(early.contains("No window makes it fit this machine") && !early.contains("/native"), "{early}");
         // The edges: what is free is exactly the load, then exactly the load and its growth.
         let (loaded, growth) = (four.loaded_mib(65_536, false), four.growth_mib(65_536, false));
-        assert!(memory_note(four, 65_536, false, machine(64_000, loaded - 1), true).unwrap().at_the_load);
-        assert!(!memory_note(four, 65_536, false, machine(64_000, loaded), true).unwrap().at_the_load);
-        assert!(memory_note(four, 65_536, false, machine(64_000, loaded + growth - 1), true).is_some());
-        assert_eq!(memory_note(four, 65_536, false, machine(64_000, loaded + growth), true), None);
+        assert!(memory_note(four, 65_536, false, machine(64_000, loaded - 1), IN).unwrap().at_the_load);
+        assert!(!memory_note(four, 65_536, false, machine(64_000, loaded), IN).unwrap().at_the_load);
+        assert!(memory_note(four, 65_536, false, machine(64_000, loaded + growth - 1), IN).is_some());
+        assert_eq!(memory_note(four, 65_536, false, machine(64_000, loaded + growth), IN), None);
         // No figures of the machine, nothing said.
-        assert_eq!(memory_note(nine, 65_536, true, None, true), None);
+        assert_eq!(memory_note(nine, 65_536, true, None, IN), None);
+    }
+
+    /// A load that takes more than the machine has free is not made the
+    /// first time it is asked for: the console is told, with how it is made
+    /// all the same, and the same ask once more is made. A load with the
+    /// room, and one on a machine whose memory the kernel does not say, is
+    /// made at once.
+    #[test]
+    fn a_load_that_takes_more_than_is_free_is_made_when_it_is_asked_for_once_more() {
+        const IN: Place = Place::IN_A_SESSION;
+        let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
+        let held = |asked: Asked| matches!(asked, Asked::Held(note) if note.ends_with(HELD));
+        let told = Told::default();
+        // 4 GB: the 4B at its default window takes more than is free.
+        let short = Some(MachineMemory { total: 3_900, free: 3_400 });
+        let Asked::Held(note) = ask(&told, four, 65_536, false, short, IN) else { panic!("not made the first time") };
+        assert_eq!(
+            note,
+            "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens: with 16384 tokens about 3.2 GB (/native use qwen3.5-4b 16384). Nothing was changed. Ask once more to load it all the same."
+        );
+        // The same ask once more is made, and that ends it: a third is told again.
+        assert_eq!(ask(&told, four, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
+        assert!(held(ask(&told, four, 65_536, false, short, IN)));
+        // Another window and another model are other asks: each is told once itself.
+        assert!(held(ask(&told, four, 32_768, false, short, IN)));
+        assert!(held(ask(&told, four, 65_536, false, short, IN)), "the one told last was another window");
+        assert!(held(ask(&told, nine, 65_536, false, short, IN)), "and then another model");
+        assert_eq!(ask(&told, nine, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
+        // A load whose model fits is made at once, with the note on what its
+        // server may grow to, which holds nothing.
+        assert!(held(ask(&told, four, 65_536, false, short, IN)));
+        let Asked::Made(Some(growth)) = ask(&told, four, 16_384, false, short, IN) else { panic!("the window that was named is made at once") };
+        assert!(
+            growth.starts_with("Memory: Qwen3.5 4B with a context window of 16384 tokens takes about 3.2 GB when it is loaded, as measured, and its model server can grow by up to "),
+            "{growth}"
+        );
+        assert!(!growth.contains(HELD), "{growth}");
+        // It ends what was told of the other load, which is told again.
+        assert!(held(ask(&told, four, 65_536, false, short, IN)), "another load was made in between");
+        // With the room, and without the kernel's figures: made, and nothing is said.
+        assert_eq!(ask(&told, four, 65_536, false, Some(MachineMemory { total: 64_000, free: 60_000 }), IN), Asked::Made(None));
+        assert_eq!(ask(&told, four, 65_536, false, None, IN), Asked::Made(None));
+        // Every console asks the same one: told on one, made on another.
+        let other = told.clone();
+        assert!(held(ask(&told, four, 65_536, false, short, IN)));
+        assert_eq!(ask(&other, four, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
+        // The brain's own is one.
+        assert!(Arc::ptr_eq(&Told::shared().0, &Told::shared().clone().0));
+    }
+
+    /// An ask the record makes already loads nothing. Another model, another
+    /// window, a record that was lost and a model server embrad no longer
+    /// starts each make a load of it.
+    #[test]
+    fn an_ask_the_record_makes_already_is_no_load() {
+        let (_root, env) = machine("asks-for-a-load");
+        let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
+        assert!(asks_for_a_load(&env, four, 65_536), "no record asks for it");
+        contract::write_settings(&env.settings, Some(&Wanted::new(four))).unwrap();
+        assert!(!asks_for_a_load(&env, four, 65_536), "asked already, and embrad has not said anything yet");
+        assert!(asks_for_a_load(&env, four, 32_768), "another window");
+        assert!(asks_for_a_load(&env, nine, 65_536), "another model");
+        for (state, load) in [
+            (ServiceState::Loading, false),
+            (ServiceState::Ready, false),
+            (ServiceState::Unavailable, false),
+            (ServiceState::Off, false),
+            (ServiceState::Halted, true),
+        ] {
+            contract::write_status(&env.status, &status(state, Some(Wanted::new(four)), "")).unwrap();
+            assert_eq!(asks_for_a_load(&env, four, 65_536), load, "{state:?}");
+        }
+        // Halted on what was asked before: the record asks for another window now.
+        contract::write_settings(&env.settings, Some(&Wanted { context: 32_768, ..Wanted::new(four) })).unwrap();
+        assert!(!asks_for_a_load(&env, four, 32_768), "the halted server was another window's");
+        std::fs::remove_file(&env.settings).unwrap();
+        assert!(asks_for_a_load(&env, four, 32_768), "the record was lost");
     }
 
     /// An install brings both files, so a model that is not installed is
