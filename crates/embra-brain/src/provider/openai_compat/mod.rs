@@ -438,8 +438,10 @@ fn request_error(base_url: &str, e: reqwest::Error) -> ProviderError {
 ///   `o3-pro`/`o4-mini`), `-thinking`/`_thinking` variants, and
 ///   `deepseek-r1`/`deepseek-r2` → `"high"`.
 /// - Everything else → `None`. Of the models under evaluation that is
-///   Qwen3.6, Gemma 4 and Nemotron 3.5 Super: with nothing sent they
-///   think at their highest setting, and no level sits above it.
+///   Qwen3.6, Gemma 4 and Nemotron 3.5 Super, which with nothing sent
+///   think at their highest setting, no level above it; and Inkling 2
+///   Mini on Ollama, which then thinks at `high`, below its `xhigh` and
+///   `max` (`model/renderers/inkling2.go` in Ollama's source).
 pub(crate) fn reasoning_effort_for_model(model_id: &str) -> Option<&'static str> {
     let lower = model_id.to_lowercase();
     if OLLAMA_CLOUD_MAX_FAMILIES.iter().any(|f| lower.contains(f)) {
