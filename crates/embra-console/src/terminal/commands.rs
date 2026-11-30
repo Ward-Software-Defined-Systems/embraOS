@@ -126,6 +126,10 @@ System:
   /theme                         Show the web console's themes and the one in use; /theme <name> sets it for the whole
                                  machine: every browser, the phone's page and the display console follow, and this
                                  serial console keeps its terminal's colours; /theme reset goes back to the default
+  /font                          Show the web console's fonts, the one in use and the size of its text; /font <name>
+                                 sets the font for the whole machine and /font size <12-32> the terminal's text in
+                                 pixels: every browser, the phone's page and the display console follow, and this
+                                 serial console keeps its terminal's font; /font reset goes back to the default
   /feedback-loop                 Trigger Phase 2 Continuity Engine self-evaluation (experimental)
 
 Keyboard:

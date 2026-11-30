@@ -12,6 +12,7 @@ mod provider_setup;
 mod slash;
 mod turn;
 mod theme;
+mod font;
 mod update;
 mod web_token;
 #[cfg(test)]

@@ -490,6 +490,9 @@ pub(super) enum SetupCommand {
     /// The provider gateway's certificate authority goes in before the
     /// provider is set up.
     Ca,
+    /// The font and the size of the console the setup is answered in are
+    /// chosen without waiting for the setup to end.
+    Font,
     /// The licence's text: the first boot's first question is about it.
     License,
     /// A native model's file (experimental) is installed, watched and
@@ -514,6 +517,7 @@ pub(super) fn setup_command(command: &str) -> SetupCommand {
     match command.trim() {
         "/backup" => SetupCommand::Backup,
         "/ca" => SetupCommand::Ca,
+        "/font" => SetupCommand::Font,
         "/license" => SetupCommand::License,
         "/native" => SetupCommand::Native,
         "/network" => SetupCommand::Network,
@@ -528,7 +532,7 @@ pub(super) fn setup_command(command: &str) -> SetupCommand {
 /// the command but that it was not run: the word may be one no command has.
 pub(super) fn later_notice(command: &str) -> String {
     let shown: String = command.trim().chars().take(40).collect();
-    format!("Not run: {shown}. Commands are answered once setup is complete (the configuration, then Learning Mode); until then /backup, /ca, /license, /native, /network, /reboot, /theme and /web-token are.")
+    format!("Not run: {shown}. Commands are answered once setup is complete (the configuration, then Learning Mode); until then /backup, /ca, /font, /license, /native, /network, /reboot, /theme and /web-token are.")
 }
 
 /// What the stages before a session do with a client's frame: the
@@ -542,11 +546,12 @@ pub(super) fn later_notice(command: &str) -> String {
 /// DHCP is given its address there (`/network static`), and a console URL
 /// that someone else has seen is replaced there (`/web-token rotate`), and
 /// the look of the console all of that is done in is chosen there
-/// (`/theme`), and a native model's file is installed and watched there
-/// (`/native`: the setup's own question may wait for a download), and the
-/// licence's text is read there, which the first question is about
-/// (`/license`). So `/backup`, `/ca`, `/license`, `/native`, `/network`,
-/// `/reboot`, `/theme` and `/web-token` are answered as in a session (of `/native`, the forms that
+/// (`/theme`, and its font and the size of its text, `/font`), and a native
+/// model's file is installed and watched there (`/native`: the setup's own
+/// question may wait for a download), and the licence's text is read there,
+/// which the first question is about (`/license`). So `/backup`, `/ca`,
+/// `/font`, `/license`, `/native`, `/network`, `/reboot`, `/theme` and
+/// `/web-token` are answered as in a session (of `/native`, the forms that
 /// change no stored configuration), the confirmation of a restore is taken,
 /// and any other command gets one line.
 #[derive(Clone)]
@@ -588,6 +593,7 @@ impl SetupCommands {
                 match setup_command(&cmd.command) {
                     SetupCommand::Backup => handle_backup_command(&cmd.args, &self.tx, &self.pending_restore).await,
                     SetupCommand::Ca => super::ca::handle_ca_command(&cmd.args, &self.tx).await,
+                    SetupCommand::Font => super::font::handle_font_command(&cmd.args, &self.tx).await,
                     SetupCommand::License => {
                         super::license::handle_license_command(&cmd.args, &self.tx, &crate::license::License::machine()).await;
                     }
@@ -652,9 +658,9 @@ mod backup_tests {
     }
 
     /// Before a session the operator's messages go to the stage, `/backup`,
-    /// `/ca`, `/native`, `/network`, `/reboot`, `/theme` and `/web-token`
-    /// are answered, and any other command gets its one line: none is
-    /// dropped without a word.
+    /// `/ca`, `/font`, `/license`, `/native`, `/network`, `/reboot`, `/theme`
+    /// and `/web-token` are answered, and any other command gets its one
+    /// line: none is dropped without a word.
     #[tokio::test]
     async fn before_a_session_backup_ca_native_network_reboot_theme_and_web_token_are_answered_and_any_other_command_is_told_to_wait() {
         let (tx, mut rx) = mpsc::channel(16);
@@ -724,11 +730,17 @@ mod backup_tests {
         assert_eq!(theme.len(), 1);
         assert!(theme[0].starts_with("No theme is called 'no-such-theme'. The themes: ember, "), "{theme:?}");
 
+        // `/font` the same way.
+        assert_eq!(door.take(command("/font", "no-such-font")).await, None);
+        let font = said(&mut rx);
+        assert_eq!(font.len(), 1);
+        assert!(font[0].starts_with("No font is called 'no-such-font'. The fonts: system, "), "{font:?}");
+
         for other in ["/status", "/sessions", "/provider", "/frobnicate"] {
             assert_eq!(door.take(command(other, "now")).await, None);
             let line = said(&mut rx);
             assert_eq!(line, vec![later_notice(other)], "{other}");
-            assert!(line[0].starts_with(&format!("Not run: {other}.")) && line[0].contains("/backup, /ca, /license, /native, /network, /reboot, /theme and /web-token are"), "{line:?}");
+            assert!(line[0].starts_with(&format!("Not run: {other}.")) && line[0].contains("/backup, /ca, /font, /license, /native, /network, /reboot, /theme and /web-token are"), "{line:?}");
         }
 
         // A frame the stages never read is still not theirs, and says nothing.
@@ -769,6 +781,8 @@ mod backup_tests {
         assert_eq!(setup_command("/web-token"), SetupCommand::WebToken);
         assert_eq!(setup_command("/theme"), SetupCommand::Theme);
         assert_eq!(setup_command("/themes"), SetupCommand::Later);
+        assert_eq!(setup_command("/font"), SetupCommand::Font);
+        assert_eq!(setup_command("/fonts"), SetupCommand::Later);
         assert_eq!(setup_command("/web-tokens"), SetupCommand::Later);
         assert_eq!(setup_command("/ca"), SetupCommand::Ca);
         assert_eq!(setup_command("/license"), SetupCommand::License);
@@ -776,7 +790,7 @@ mod backup_tests {
         assert_eq!(setup_command("/cas"), SetupCommand::Later);
         assert_eq!(setup_command("/backups"), SetupCommand::Later);
         assert_eq!(setup_command(""), SetupCommand::Later);
-        assert!(later_notice(&"/x".repeat(100)).len() < 232, "a long word is cut");
+        assert!(later_notice(&"/x".repeat(100)).len() < 240, "a long word is cut");
     }
 
     /// The stages before a session read the stream in two places: the
