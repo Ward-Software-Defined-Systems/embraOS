@@ -191,3 +191,15 @@ BR2_PACKAGE_COG=y
 BR2_PACKAGE_COG_PROGRAMS_HOME_URI=""
 # BR2_PACKAGE_COG_PLATFORM_FDO is not set
 BR2_PACKAGE_COG_PLATFORM_DRM=y
+
+# Documents: Poppler reads the PDFs the brain is given (pdfinfo, pdftotext
+# and pdftoppm, which the brain runs without root with the file on stdin:
+# crates/embra-brain/src/media/documents/), and openjpeg draws the JPEG 2000
+# pictures scanned pages are often made of. buildroot/external.mk keeps out
+# what Poppler's recipe would take from the tree beside it (GLib, its C++
+# binding, curl) and openjpeg's own programs; post_build.sh removes the
+# utilities the brain does not run; assert_document_readers
+# (scripts/lib/image-common.sh) reads the result back.
+BR2_PACKAGE_POPPLER=y
+BR2_PACKAGE_POPPLER_UTILS=y
+BR2_PACKAGE_OPENJPEG=y

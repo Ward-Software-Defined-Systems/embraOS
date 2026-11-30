@@ -22,6 +22,37 @@ WPEWEBKIT_CONF_OPTS += \
 	-DCMAKE_C_FLAGS="$(TARGET_CFLAGS) $(EMBRAOS_BUILD_DIR_MAP)" \
 	-DCMAKE_CXX_FLAGS="$(TARGET_CXXFLAGS) $(EMBRAOS_BUILD_DIR_MAP)"
 
+# Poppler, the brain's PDF reader, and openjpeg, which draws the JPEG 2000
+# pictures of a scanned page: the library and three of Poppler's utilities
+# are what the brain runs (crates/embra-brain/src/media/documents/). Poppler's
+# recipe switches on what it finds in the tree, and this tree has GLib (for
+# WPE) and curl (for git): neither reads a PDF, so both stay out of it, with
+# the C++ binding nothing links. openjpeg's own programs are not built. Both
+# are compiled with the stand-in for the build directory, as WebKit is, and
+# each installs its licence text beside its files (LICENSE, section 4).
+# assert_document_readers (scripts/lib/image-common.sh) reads all of it back.
+# An option changed here after a build needs `make poppler-dirclean` (or
+# openjpeg's): Buildroot rebuilds nothing whose options changed.
+POPPLER_CONF_OPTS += \
+	-DENABLE_GLIB=OFF \
+	-DENABLE_CPP=OFF \
+	-DENABLE_LIBCURL=OFF \
+	-DCMAKE_C_FLAGS="$(TARGET_CFLAGS) $(EMBRAOS_BUILD_DIR_MAP)" \
+	-DCMAKE_CXX_FLAGS="$(TARGET_CXXFLAGS) $(POPPLER_CXXFLAGS) $(EMBRAOS_BUILD_DIR_MAP)"
+OPENJPEG_CONF_OPTS += \
+	-DBUILD_CODEC=OFF \
+	-DCMAKE_C_FLAGS="$(TARGET_CFLAGS) $(EMBRAOS_BUILD_DIR_MAP)"
+
+define EMBRAOS_POPPLER_LICENSE
+	$(INSTALL) -D -m 0644 $(@D)/COPYING $(TARGET_DIR)/usr/share/licenses/poppler/COPYING
+endef
+POPPLER_POST_INSTALL_TARGET_HOOKS += EMBRAOS_POPPLER_LICENSE
+
+define EMBRAOS_OPENJPEG_LICENSE
+	$(INSTALL) -D -m 0644 $(@D)/LICENSE $(TARGET_DIR)/usr/share/licenses/openjpeg/LICENSE
+endef
+OPENJPEG_POST_INSTALL_TARGET_HOOKS += EMBRAOS_OPENJPEG_LICENSE
+
 # The kernel's banner (the first line of its log, /proc/version) names who
 # built it: the login that ran the build and the host's name, unless its
 # build is told another (scripts/mkcompile_h in the kernel's tree). An image

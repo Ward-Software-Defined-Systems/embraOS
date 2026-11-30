@@ -240,6 +240,23 @@ install -D -m 0644 "${REPO_ROOT}/LICENSE" "${TARGET_DIR}/usr/share/licenses/embr
 # scripts/lib/image-common.sh).
 [ -x "${TARGET_DIR}/usr/bin/llama-server" ] || { echo "ERROR: /usr/bin/llama-server is missing from the root filesystem (BR2_PACKAGE_EMBRA_LLAMA_CPP in the defconfig)" >&2; exit 1; }
 [ -s "${TARGET_DIR}/usr/share/licenses/llama.cpp/LICENSE" ] || { echo "ERROR: /usr/share/licenses/llama.cpp/LICENSE is missing from the target (the embra-llama-cpp recipe installs it)" >&2; exit 1; }
+# Poppler reads the PDFs the brain is given, with three of its utilities
+# (pdfinfo, pdftotext, pdftoppm: crates/embra-brain/src/media/documents/);
+# no tool and no command reaches the others, so they are not shipped. The
+# three and both licence texts must be there (buildroot/external.mk installs
+# the texts); the image scripts read it all back against the build
+# (assert_document_readers, scripts/lib/image-common.sh), which refuses any
+# other pdf* program, so a Poppler that brings a new utility names it there.
+rm -f "${TARGET_DIR}/usr/bin/pdfattach" "${TARGET_DIR}/usr/bin/pdfdetach" "${TARGET_DIR}/usr/bin/pdffonts" \
+      "${TARGET_DIR}/usr/bin/pdfimages" "${TARGET_DIR}/usr/bin/pdfseparate" "${TARGET_DIR}/usr/bin/pdfsig" \
+      "${TARGET_DIR}/usr/bin/pdftocairo" "${TARGET_DIR}/usr/bin/pdftohtml" "${TARGET_DIR}/usr/bin/pdftops" \
+      "${TARGET_DIR}/usr/bin/pdfunite"
+for prog in pdfinfo pdftotext pdftoppm; do
+    [ -x "${TARGET_DIR}/usr/bin/${prog}" ] || { echo "ERROR: /usr/bin/${prog} is missing from the root filesystem (BR2_PACKAGE_POPPLER_UTILS in the defconfig)" >&2; exit 1; }
+done
+for text in poppler/COPYING openjpeg/LICENSE; do
+    [ -s "${TARGET_DIR}/usr/share/licenses/${text}" ] || { echo "ERROR: /usr/share/licenses/${text} is missing from the target (buildroot/external.mk installs it)" >&2; exit 1; }
+done
 # What the two recipes install beside the programs, and nothing here uses.
 # The supplicant's example configuration joins any open network; embrad
 # renders the configuration it runs with (crates/embra-boot/src/wifi.rs),

@@ -932,6 +932,7 @@ assert_rootfs_invariants() {
         echo "release signing keys: none yet (scripts/update-signing.pub holds no key; the updater refuses every manifest until one is added)"
     fi
     assert_native_model_runtime "$tgt" "$triple"
+    assert_document_readers "$tgt"
     assert_imported_cas
     assert_rootfs_names_no_builder_dir
 
@@ -1061,6 +1062,87 @@ NEEDED
     [ "$have" -eq "$count" ] \
         || reject_image "/usr/share/licenses/llama.cpp in the rootfs holds $have files; the recipe installs $count"
     echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | wc -l) CPU backends${baseline:+ with $baseline}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"
+}
+
+# assert_document_readers <target directory>: the programs the brain reads a
+# PDF with (crates/embra-brain/src/media/documents/; their paths are
+# embra_boot::documents::PROGRAMS) are in the root filesystem as the two
+# defconfigs and buildroot/external.mk ask. A package symbol Buildroot
+# dropped is silent, and so is an option Poppler's recipe takes from the tree
+# beside it: the brain would refuse every PDF, on every machine. Checked:
+# pdfinfo, pdftotext and pdftoppm, and no other pdf* program (post_build.sh
+# removes the rest); no program of openjpeg's; the Poppler library and
+# openjpeg's, the library loading openjpeg's (the JPEG 2000 pictures of a
+# scanned page); every library the five files name is in the root filesystem,
+# none of them a TLS, signature, transfer or GLib library, and neither of
+# Poppler's bindings is there; no run path; the two licence texts are the
+# build's own.
+assert_document_readers() {
+    local tgt="$1" readelf poppler openjpeg f dyn name n
+    local -a files
+    # no match is an empty answer, refused by name below, never a silent stop
+    readelf="$(ls "$BUILDROOT_DIR"/output/host/bin/*-buildroot-linux-musl-readelf 2>/dev/null | head -n 1 || true)"
+    { [ -n "$readelf" ] && [ -x "$readelf" ]; } \
+        || reject_image "Buildroot's readelf is not under $BUILDROOT_DIR/output/host/bin: the document readers' files cannot be read back"
+    poppler="$(sed -n 's/^POPPLER_VERSION = \([^[:space:]]*\)$/\1/p' "$BUILDROOT_DIR/package/poppler/poppler.mk" 2>/dev/null)"
+    openjpeg="$(sed -n 's/^OPENJPEG_VERSION = \([^[:space:]]*\)$/\1/p' "$BUILDROOT_DIR/package/openjpeg/openjpeg.mk" 2>/dev/null)"
+    { [ -n "$poppler" ] && [ -n "$openjpeg" ]; } \
+        || reject_image "Buildroot's poppler and openjpeg recipes name no version ($BUILDROOT_DIR/package/{poppler,openjpeg})"
+
+    files=()
+    for name in pdfinfo pdftotext pdftoppm; do
+        [ -x "$tgt/usr/bin/$name" ] \
+            || reject_image "/usr/bin/$name is missing from the rootfs (BR2_PACKAGE_POPPLER_UTILS in the defconfig): the brain reads PDFs with it"
+        files+=("$tgt/usr/bin/$name")
+    done
+    for f in "$tgt"/usr/bin/pdf* "$tgt"/usr/bin/opj_*; do
+        [ -e "$f" ] || continue
+        case "${f##*/}" in
+            pdfinfo|pdftotext|pdftoppm) ;;
+            *) reject_image "/usr/bin/${f##*/} is in the rootfs: of Poppler's and openjpeg's programs the brain runs pdfinfo, pdftotext and pdftoppm alone (post_build.sh removes Poppler's others; buildroot/external.mk builds none of openjpeg's)" ;;
+        esac
+    done
+    for f in "$tgt"/usr/lib/libpoppler-glib.so* "$tgt"/usr/lib/libpoppler-cpp.so*; do
+        [ ! -e "$f" ] || reject_image "/usr/lib/${f##*/} is in the rootfs: Poppler is built without its GLib and C++ bindings (buildroot/external.mk)"
+    done
+    n=0
+    for f in "$tgt"/usr/lib/libpoppler.so.* "$tgt"/usr/lib/libopenjp2.so.*; do
+        # the file, not the link its soname names
+        if [ -f "$f" ] && [ ! -L "$f" ]; then files+=("$f"); n=$((n + 1)); fi
+    done
+    [ "$n" -eq 2 ] \
+        || reject_image "the rootfs holds $n of the document readers' two libraries (libpoppler and libopenjp2 under /usr/lib)"
+
+    n=0
+    for f in "${files[@]}"; do
+        dyn="$("$readelf" -d "$f" 2>/dev/null)" || reject_image "/${f#"$tgt"/} in the rootfs could not be read as a program or a library"
+        if printf '%s\n' "$dyn" | grep -q -E '\((RPATH|RUNPATH)\)'; then
+            reject_image "/${f#"$tgt"/} in the rootfs carries a run path: $(printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' | head -n 1 | sed 's/.*\[\(.*\)\].*/\1/')"
+        fi
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            case "$name" in
+                libssl*|libcrypto*|libcurl*|libgnutls*|libnss*|libsmime*|libgpgme*)
+                    reject_image "/${f#"$tgt"/} in the rootfs loads $name: the document readers are built without TLS, signatures and a download client (buildroot/external.mk)" ;;
+                libglib*|libgio*|libgobject*)
+                    reject_image "/${f#"$tgt"/} in the rootfs loads $name: Poppler is built without GLib (buildroot/external.mk)" ;;
+                libopenjp2*)
+                    case "${f##*/}" in libpoppler.so.*) n=$((n + 1)) ;; esac ;;
+            esac
+            { [ -e "$tgt/usr/lib/$name" ] || [ -e "$tgt/lib/$name" ]; } \
+                || reject_image "/${f#"$tgt"/} in the rootfs loads $name, which is not in the rootfs: the document readers would end at their start"
+        done <<NEEDED
+$(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+NEEDED
+    done
+    [ "$n" -eq 1 ] \
+        || reject_image "the Poppler library in the rootfs does not load openjpeg's: the JPEG 2000 pictures of a scanned page would not be drawn (BR2_PACKAGE_OPENJPEG in the defconfig)"
+
+    cmp -s "$BUILDROOT_DIR/output/build/poppler-$poppler/COPYING" "$tgt/usr/share/licenses/poppler/COPYING" \
+        || reject_image "/usr/share/licenses/poppler/COPYING in the rootfs is missing or is not COPYING of Poppler $poppler: the licence text travels with the programs"
+    cmp -s "$BUILDROOT_DIR/output/build/openjpeg-$openjpeg/LICENSE" "$tgt/usr/share/licenses/openjpeg/LICENSE" \
+        || reject_image "/usr/share/licenses/openjpeg/LICENSE in the rootfs is missing or is not LICENSE of openjpeg $openjpeg: the licence text travels with the library"
+    echo "document readers: pdfinfo, pdftotext and pdftoppm of Poppler $poppler and no other of its programs, openjpeg $openjpeg loaded by Poppler's library, every library they load in the rootfs, no TLS, transfer or GLib library, no run path, the two licence texts"
 }
 
 # clean_packages_that_name_the_builder <buildroot dir>: a package whose file
