@@ -158,7 +158,9 @@ pub fn phase_label(phase: &LearningPhase) -> &'static str {
 // running release; it applies nothing: 120. System went 4 → 5 with
 // `native_ask` (2026-11-22, experimental): one question to the model that
 // runs on the machine, from a session another provider leads; the calls it
-// asks for are reported and never run: 121.
+// asks for are reported and never run: 121. Filesystem went 13 → 14 with
+// `document_read` (2026-11-29): the text of a PDF, Word, Excel, PowerPoint or
+// OpenDocument file as Markdown, read by confined readers: 122.
 const CATEGORY_COUNTS: &[(&str, &str, usize)] = &[
     ("system", "System", 5),
     ("memory_knowledge", "Memory & Knowledge", 7),
@@ -167,7 +169,7 @@ const CATEGORY_COUNTS: &[(&str, &str, usize)] = &[
     ("utility", "Utility", 2),
     ("security", "Security", 6),
     ("engineering", "Engineering", 48),
-    ("filesystem", "Filesystem", 13),
+    ("filesystem", "Filesystem", 14),
     ("scheduling", "Scheduling", 4),
     ("sessions", "Sessions", 10),
     ("knowledge_graph", "Knowledge Graph", 13),

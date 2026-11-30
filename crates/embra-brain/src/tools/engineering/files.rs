@@ -21,7 +21,7 @@ use crate::tools::registry::DispatchContext;
 /// apply_max_size amputated the continuation trailer (replacing it with the
 /// generic `[truncated: N bytes total]` marker, whose N is the result
 /// length, not the file size — actively misleading on big files).
-const FILE_READ_MAX: usize =
+pub(crate) const FILE_READ_MAX: usize =
     crate::tools::registry::MAX_TOOL_RESULT_SIZE - crate::tools::registry::TOOL_RESULT_ENVELOPE;
 
 /// Entry cap for file_read's directory-listing branch. Raised from the
@@ -186,16 +186,32 @@ where
         None
     };
 
+    // A PDF is read with document_read: one that begins with its header
+    // holds no NUL in its first KiB as often as not, and its bytes read as
+    // text tell the model nothing. Only a window that begins at the file's
+    // start with `%PDF-` is one: a text that mentions the header is text.
+    if offset == 0 && buf.starts_with(b"%PDF-") {
+        return match size {
+            Some(size) => format!(
+                "{} is a PDF ({} bytes): document_read reads its text and image_view with page shows a page",
+                path, size
+            ),
+            None => format!("{} is a PDF: document_read reads its text and image_view with page shows a page", path),
+        };
+    }
     // Preserve the existing binary-file detection: a null byte in the first
     // 1KB strongly suggests non-text content.
     let head = &buf[..buf.len().min(1024)];
     if head.contains(&0u8) {
         return match size {
             Some(size) => format!(
-                "{} is a binary file ({} bytes); for images use image_view",
+                "{} is a binary file ({} bytes); image_view shows an image, document_read a PDF, Word, Excel, PowerPoint or OpenDocument file",
                 path, size
             ),
-            None => format!("{} is a binary file; for images use image_view", path),
+            None => format!(
+                "{} is a binary file; image_view shows an image, document_read a PDF, Word, Excel, PowerPoint or OpenDocument file",
+                path
+            ),
         };
     }
 
@@ -642,7 +658,7 @@ pub(crate) async fn dir_delete_in(root: &str, raw_path: &str, force: bool) -> St
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "file_read",
-    description = "Read a file or list a directory. A directory listing shows every entry, hidden ones (names starting with a dot) included. path may be absolute (`/etc`, `/var/log` and the service logs all work; refused by their real path: `/proc`, the operator's STATE partition except its drop-in directories, the database files and the workspace SSH key) or workspace-relative (resolves under /embra/workspace/, matching file_write / mkdir / etc.). Read files WHOLE by default: omit offset and limit — one call returns up to the per-call ceiling (~2 MiB), and a larger file ends with a continuation trailer naming the exact offset to resume from. Pass offset (byte position) and limit (byte count) only when resuming from that trailer or when you deliberately need a specific slice — reading in small chunks wastes turns."
+    description = "Read a file or list a directory. A directory listing shows every entry, hidden ones (names starting with a dot) included. A PDF, Word, Excel, PowerPoint or OpenDocument file is read with document_read, an image with image_view. path may be absolute (`/etc`, `/var/log` and the service logs all work; refused by their real path: `/proc`, the operator's STATE partition except its drop-in directories, the database files and the workspace SSH key) or workspace-relative (resolves under /embra/workspace/, matching file_write / mkdir / etc.). Read files WHOLE by default: omit offset and limit — one call returns up to the per-call ceiling (~2 MiB), and a larger file ends with a continuation trailer naming the exact offset to resume from. Pass offset (byte position) and limit (byte count) only when resuming from that trailer or when you deliberately need a specific slice — reading in small chunks wastes turns."
 )]
 pub struct FileReadArgs {
     pub path: String,
@@ -1404,6 +1420,25 @@ mod file_io_caps_tests {
         assert_eq!(emptied, "=== /probe (0 bytes, showing 0..0) ===\n");
     }
 
+    /// A PDF is named as one and pointed to the tools that read it; a text
+    /// that mentions the header, and a PDF's bytes past its start, are read
+    /// as they are.
+    #[tokio::test]
+    async fn a_pdf_is_pointed_to_document_read_and_a_text_that_mentions_its_header_is_text() {
+        let pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n";
+        assert_eq!(
+            window_of(pdf, pdf.len() as u64, 0, FILE_READ_MAX).await,
+            format!("/probe is a PDF ({} bytes): document_read reads its text and image_view with page shows a page", pdf.len())
+        );
+        let note = b"The header is %PDF-1.7 at the start.\n";
+        assert_eq!(
+            window_of(note, note.len() as u64, 0, FILE_READ_MAX).await,
+            "=== /probe (37 bytes, showing 0..37) ===\nThe header is %PDF-1.7 at the start.\n"
+        );
+        let later = window_of(b"%PDF-1.4\nrest\n", 14, 9, FILE_READ_MAX).await;
+        assert_eq!(later, "=== /probe (14 bytes, showing 9..14) ===\nrest\n");
+    }
+
     /// A binary file is named with the size the read found, or the size it
     /// reports when it goes on past the window.
     #[tokio::test]
@@ -1411,13 +1446,16 @@ mod file_io_caps_tests {
         let data = [b'E', b'L', b'F', 0, 1, 2, 3, 4];
         assert_eq!(
             window_of(&data, 4096, 0, FILE_READ_MAX).await,
-            "/probe is a binary file (8 bytes); for images use image_view"
+            "/probe is a binary file (8 bytes); image_view shows an image, document_read a PDF, Word, Excel, PowerPoint or OpenDocument file"
         );
         assert_eq!(
             window_of(&data, 4096, 0, 4).await,
-            "/probe is a binary file (4096 bytes); for images use image_view"
+            "/probe is a binary file (4096 bytes); image_view shows an image, document_read a PDF, Word, Excel, PowerPoint or OpenDocument file"
         );
-        assert_eq!(window_of(&data, 0, 0, 4).await, "/probe is a binary file; for images use image_view");
+        assert_eq!(
+            window_of(&data, 0, 0, 4).await,
+            "/probe is a binary file; image_view shows an image, document_read a PDF, Word, Excel, PowerPoint or OpenDocument file"
+        );
     }
 
     #[tokio::test]

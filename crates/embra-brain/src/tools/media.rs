@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::registry::DispatchContext;
 use crate::media::store::{self, MediaOrigin, MediaStore};
-use crate::media::{ingest, tiles, MEDIA_LONG_EDGE_MAX, MEDIA_TILES_PER_VIEW, MEDIA_UPLOAD_MAX};
+use crate::media::{documents, ingest, tiles, MEDIA_LONG_EDGE_MAX, MEDIA_TILES_PER_VIEW, MEDIA_UPLOAD_MAX};
 use crate::provider::image::{self as image_provider, ImageGenError, ImageGenRequest, ImageProvider};
 
 /// Reference images accepted per generation call.
@@ -25,7 +25,7 @@ const _: () = assert!(MEDIA_TILES_PER_VIEW <= super::registry::MAX_TOOL_RESULT_I
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "image_view",
-    description = "Look at an image file (PNG, JPEG, GIF or WebP) — the image itself is returned to you as an image block, not text. Use this instead of file_read for any image: screenshots, diagrams, photos, rendered charts, images the operator mentioned by path. path may be absolute or workspace-relative (/embra/workspace), under file_read's read rule (/proc, the operator's STATE partition and the database files are refused by their real path). The file is normalized to the vision tier before you see it (long edge ≤ 2576 px, ≤ 1.5 MiB; originals untouched; the header names the source size when it was shrunk). A long image, such as a full-page screenshot with a long edge over 5152 px, is cut along that axis into tiles that keep full scale, four tiles per call, the cuts on blank lines where there are any: the header names each tile's coordinates and the parts; part counts from 1 and part=2, 3, … shows the next group; on an image shown whole, part is ignored and the header says so. Images over 64 megapixels are refused. Images already in /embra/workspace/MEDIA keep their id; any other file gets a content-addressed view-<hash> copy there (one per tile) so the operator's UI can show what you looked at (viewing the same file twice reuses the copy). Files over 12 MiB and non-image files are refused with an explanation."
+    description = "Look at an image file (PNG, JPEG, GIF or WebP) — the image itself is returned to you as an image block, not text. Use this instead of file_read for any image: screenshots, diagrams, photos, rendered charts, images the operator mentioned by path. A PDF's page is shown as a picture with page=n (drawn at 150 dpi, a large page at 24 megapixels at most): a scanned page, a figure, a chart; document_read reads a PDF's text. path may be absolute or workspace-relative (/embra/workspace), under file_read's read rule (/proc, the operator's STATE partition and the database files are refused by their real path). The file is normalized to the vision tier before you see it (long edge ≤ 2576 px, ≤ 1.5 MiB; originals untouched; the header names the source size when it was shrunk). A long image, such as a full-page screenshot with a long edge over 5152 px, is cut along that axis into tiles that keep full scale, four tiles per call, the cuts on blank lines where there are any: the header names each tile's coordinates and the parts; part counts from 1 and part=2, 3, … shows the next group; on an image shown whole, part is ignored and the header says so. Images over 64 megapixels are refused. Images already in /embra/workspace/MEDIA keep their id; any other file gets a content-addressed view-<hash> copy there (one per tile) so the operator's UI can show what you looked at (viewing the same file twice reuses the copy). Files over 12 MiB and non-image files are refused with an explanation."
 )]
 pub struct ImageViewArgs {
     /// Path to the image file — absolute, or relative to /embra/workspace.
@@ -34,13 +34,116 @@ pub struct ImageViewArgs {
     #[serde(default)]
     #[schemars(range(min = 1))]
     pub part: Option<u32>,
+    /// For a PDF: the page to show as a picture, counting from 1. Ignored on an image.
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub page: Option<u32>,
 }
 
 impl ImageViewArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<ToolOutput, DispatchError> {
         let part = self.part.map_or(1, |p| p as usize);
-        image_view(&MediaStore::default_store(), &self.path, part, ctx.session_name).await
+        let store = MediaStore::default_store();
+        if let Ok(opened) = super::document_read::open_document(&self.path, "image_view").await
+            && opened.container == Some(documents::Container::Pdf)
+        {
+            return pdf_page_view(&store, &documents::pdf::Poppler::system(), &self.path, &opened.file, self.page, part, ctx.session_name).await;
+        }
+        let mut out = image_view(&store, &self.path, part, ctx.session_name).await?;
+        if self.page.is_some() {
+            out.text.push_str("\n(page applies to a PDF; this file is shown as the image it is.)");
+        }
+        Ok(out)
     }
+}
+
+/// A PDF's page as `image_view` shows an image: drawn by Poppler at
+/// `pdf::PICTURE_DPI` (or at the resolution that keeps a large page within
+/// `pdf::PICTURE_PIXELS_MAX`), as a PNG, or as a JPEG when the PNG is heavier
+/// than the store takes; then shown whole or in tiles, a `Viewed` copy in
+/// the store as any image. Without `page`, the answer says how to ask.
+pub(crate) async fn pdf_page_view(
+    store: &MediaStore,
+    poppler: &documents::pdf::Poppler,
+    path: &str,
+    file: &std::fs::File,
+    page: Option<u32>,
+    part: usize,
+    session: &str,
+) -> Result<ToolOutput, DispatchError> {
+    use documents::pdf::{picture_dpi, Picture};
+    use documents::Input;
+    let Some(n) = page else {
+        return Ok(ToolOutput::text(format!(
+            "image_view: {path} is a PDF: ask with page=n for one of its pages as a picture (page=1 is the first); document_read reads its text"
+        )));
+    };
+    if n == 0 {
+        return Ok(ToolOutput::text(format!("image_view: {path} — page counts from 1; page=1 is the first")));
+    }
+    let info = match poppler.info(path, Input::File(file), Some(n)).await {
+        Ok(info) => info,
+        Err(refusal) => return Ok(ToolOutput::text(format!("image_view: {refusal}"))),
+    };
+    if n > info.pages {
+        return Ok(ToolOutput::text(format!("image_view: {path} has {} pages; page={n} is past the last", info.pages)));
+    }
+    let dpi = picture_dpi(info.page_size);
+    let mut drawn = None;
+    for jpeg in [false, true] {
+        match poppler.picture(path, Input::File(file), n, dpi, jpeg, crate::media::MEDIA_GENERATED_RAW_MAX).await {
+            Ok(Some(Picture::Png(b) | Picture::Jpeg(b))) if b.len() <= MEDIA_UPLOAD_MAX => {
+                drawn = Some(b);
+                break;
+            }
+            Ok(_) => {}
+            Err(refusal) => return Ok(ToolOutput::text(format!("image_view: {refusal}"))),
+        }
+    }
+    let Some(bytes) = drawn else {
+        return Ok(ToolOutput::text(format!(
+            "image_view: {path}: page {n} drawn at {dpi} dpi is heavier than the {} MiB a picture may be, as a PNG and as a JPEG",
+            MEDIA_UPLOAD_MAX >> 20
+        )));
+    };
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+    let name = format!("{stem} page {n}");
+    let label = std::path::PathBuf::from(format!("{path}, page {n} of {} at {dpi} dpi", info.pages));
+    let (normalized, source) = match tiles::view(bytes, part).await {
+        Ok(tiles::View::Whole { image, source_width, source_height }) => (image, (source_width, source_height)),
+        Ok(tiles::View::Tiled(tiled)) => return tiled_output(store, &label, &name, session, tiled).await,
+        Err(e) => return Ok(ToolOutput::text(format!("image_view: {} — {e}", label.display()))),
+    };
+    let data = normalized.bytes.clone();
+    let meta = store
+        .put(MediaOrigin::Viewed, &name, session, normalized)
+        .await
+        .map_err(|e| DispatchError::Handler(format!("image_view: store copy failed: {e}")))?;
+    let (sw, sh) = source;
+    let size = if (sw, sh) == (meta.width, meta.height) {
+        format!("{}×{}", meta.width, meta.height)
+    } else {
+        format!("{sw}×{sh} px, shown at {}×{}, {}%", meta.width, meta.height, percent(meta.width.max(meta.height), sw.max(sh)))
+    };
+    let mut header = format!(
+        "=== image {} ({size}; {} bytes, {}; media id {}) ===\nThe page follows as an image block.",
+        label.display(),
+        data.len(),
+        meta.media_type,
+        meta.id
+    );
+    if part > 1 {
+        header.push_str("\n(part applies to a long image shown in tiles; this page is shown whole.)");
+    }
+    let image = ToolImage {
+        media_type: meta.media_type.clone(),
+        width: meta.width,
+        height: meta.height,
+        name: meta.name.clone(),
+        media_ref: Some(store::to_ref_meta(&meta, store.dir(), "")),
+        data,
+    };
+    Ok(ToolOutput::text(header).with_image(image))
 }
 
 /// A GIF stored before uploads became PNG goes to the model as the PNG of
@@ -531,6 +634,40 @@ mod tests {
     /// A GIF stored before uploads became PNG (put as a GIF here, the old
     /// way) is shown to the model as PNG; a GIF file outside the store is
     /// normalized like any image and comes back as PNG too.
+    /// A PDF's page drawn by Poppler (a stand-in here) is shown as any
+    /// image; a PDF without page says how to ask, and a page past the last
+    /// is refused with the count.
+    #[tokio::test]
+    async fn image_view_shows_a_pdfs_page_as_a_picture_and_says_how_to_ask_for_one() {
+        let dir = TempDir::new();
+        let store = MediaStore::at(dir.0.join("MEDIA"));
+        let stand_ins = crate::media::documents::pdf::tests::StandIns::new();
+        let poppler = stand_ins.poppler();
+        let pdf = dir.0.join("scan.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let path = pdf.display().to_string();
+        let file = std::fs::File::open(&pdf).unwrap();
+        stand_ins.answer("pdfinfo", b"Pages:           2\nPage    1 size:  612 x 792 pts (letter)\n", "", 0);
+        stand_ins.answer("pdftoppm", &crate::media::ingest::tests::png_fixture(40, 52), "", 0);
+
+        let out = pdf_page_view(&store, &poppler, &path, &file, Some(1), 1, "s").await.unwrap();
+        assert_eq!(out.images.len(), 1);
+        assert_eq!((out.images[0].width, out.images[0].height), (40, 52));
+        assert!(out.text.starts_with(&format!("=== image {path}, page 1 of 2 at 150 dpi (40×52; ")), "{}", out.text);
+        assert_eq!(stand_ins.args("pdftoppm"), ["-f", "1", "-l", "1", "-r", "150", "-png", "-"]);
+        assert_eq!(stand_ins.args("pdfinfo"), ["-enc", "UTF-8", "-f", "1", "-l", "1", "-"]);
+
+        let out = pdf_page_view(&store, &poppler, &path, &file, None, 1, "s").await.unwrap();
+        assert!(out.images.is_empty());
+        assert_eq!(out.text, format!("image_view: {path} is a PDF: ask with page=n for one of its pages as a picture (page=1 is the first); document_read reads its text"));
+        let out = pdf_page_view(&store, &poppler, &path, &file, Some(3), 1, "s").await.unwrap();
+        assert_eq!(out.text, format!("image_view: {path} has 2 pages; page=3 is past the last"));
+        // A protected PDF is said as Poppler says it.
+        stand_ins.answer("pdfinfo", b"", "Command Line Error: Incorrect password\n", 1);
+        let out = pdf_page_view(&store, &poppler, &path, &file, Some(1), 1, "s").await.unwrap();
+        assert_eq!(out.text, format!("image_view: {path} is protected by a password; embraOS does not open protected documents. Save a copy without the password"));
+    }
+
     #[tokio::test]
     async fn image_view_shows_a_gif_as_png() {
         let dir = TempDir::new();

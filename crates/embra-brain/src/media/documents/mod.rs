@@ -15,7 +15,7 @@
 //! ([`DocumentRefusal`]), which reach the operator and the model alike.
 
 pub mod child;
-mod docx;
+pub(crate) mod docx;
 mod odf;
 pub mod office;
 pub mod pdf;
@@ -243,7 +243,20 @@ pub async fn run(
             Some(bytes)
         }
     };
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let uid = crate::tools::confined_uid();
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+    // One line a reader: what ran, as whom, under which bounds.
+    tracing::info!(
+        target: "documents",
+        program = %program,
+        pid = child.id().unwrap_or(0),
+        uid,
+        address_space_mib = READER_LIMITS.address_space >> 20,
+        cpu_seconds = READER_LIMITS.cpu_seconds,
+        wall_seconds = wall.as_secs(),
+        "a document reader started"
+    );
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");

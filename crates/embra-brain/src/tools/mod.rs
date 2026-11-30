@@ -15,6 +15,7 @@ use crate::knowledge;
 
 mod calc;
 pub mod cron;
+pub mod document_read;
 pub mod engineering;
 pub mod express;
 pub mod file_copy;
@@ -49,12 +50,17 @@ pub(crate) fn subprocess(program: impl AsRef<std::ffi::OsStr>) -> tokio::process
 /// The user and the group a [`confined`] child runs as when the brain runs
 /// as root: `nobody`'s ids, which own nothing on the root filesystem, on
 /// STATE or on DATA.
-#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
 pub(crate) const UNPRIVILEGED_ID: u32 = 65534;
+
+/// The user a [`confined`] child runs as: nobody when the brain runs as
+/// root, else the brain's own (a development host's, a test's).
+pub(crate) fn confined_uid() -> u32 {
+    // SAFETY: geteuid and getuid have no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 { UNPRIVILEGED_ID } else { unsafe { libc::getuid() } }
+}
 
 /// What a [`confined`] child may use; the kernel ends it past each
 /// (`setrlimit`).
-#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChildLimits {
     /// Bytes of address space (`RLIMIT_AS`): an allocation past it fails.
@@ -78,7 +84,6 @@ pub(crate) struct ChildLimits {
 /// brain's own reader, each with the document on its stdin and never a
 /// path. It separates privilege; it is not a sandbox, since the child
 /// reads what its ids may read.
-#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
 pub(crate) fn confined(program: impl AsRef<std::ffi::OsStr>, limits: ChildLimits) -> tokio::process::Command {
     let mut cmd = subprocess(program);
     cmd.env_clear().current_dir("/");
