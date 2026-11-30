@@ -8,6 +8,7 @@
 
 pub use serde_json::Value as JsonValue;
 
+pub mod font;
 pub mod json_tokens;
 pub mod mask;
 pub mod theme;
