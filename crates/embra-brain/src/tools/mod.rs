@@ -45,6 +45,72 @@ pub(crate) fn subprocess(program: impl AsRef<std::ffi::OsStr>) -> tokio::process
     cmd.kill_on_drop(true);
     cmd
 }
+
+/// The user and the group a [`confined`] child runs as when the brain runs
+/// as root: `nobody`'s ids, which own nothing on the root filesystem, on
+/// STATE or on DATA.
+#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
+pub(crate) const UNPRIVILEGED_ID: u32 = 65534;
+
+/// What a [`confined`] child may use; the kernel ends it past each
+/// (`setrlimit`).
+#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChildLimits {
+    /// Bytes of address space (`RLIMIT_AS`): an allocation past it fails.
+    pub address_space: u64,
+    /// Seconds of processor time (`RLIMIT_CPU`): SIGXCPU at the limit.
+    pub cpu_seconds: u64,
+    /// Open files at once (`RLIMIT_NOFILE`).
+    pub open_files: u64,
+    /// Bytes of any file it writes (`RLIMIT_FSIZE`): 0 for a reader,
+    /// which writes no file.
+    pub file_size: u64,
+}
+
+/// A child that reads what it is handed and leaves nothing behind: built
+/// on [`subprocess`] (killed with the future that owns it), with no
+/// environment and `/` as its directory, `nobody`'s ids when the brain
+/// runs as root (std drops the supplementary groups with them), no way
+/// back to more privilege (`PR_SET_NO_NEW_PRIVS`), no core file, and the
+/// limits given. The document
+/// readers run this way (`media::documents`): Poppler's programs and the
+/// brain's own reader, each with the document on its stdin and never a
+/// path. It separates privilege; it is not a sandbox, since the child
+/// reads what its ids may read.
+#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
+pub(crate) fn confined(program: impl AsRef<std::ffi::OsStr>, limits: ChildLimits) -> tokio::process::Command {
+    let mut cmd = subprocess(program);
+    cmd.env_clear().current_dir("/");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        cmd.uid(UNPRIVILEGED_ID).gid(UNPRIVILEGED_ID);
+    }
+    // SAFETY: the closure runs in the child between fork and exec and calls
+    // prctl and setrlimit alone, both async-signal-safe; it allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The resource's type differs between glibc and musl: inferred.
+            for (resource, value) in [
+                (libc::RLIMIT_AS, limits.address_space),
+                (libc::RLIMIT_CPU, limits.cpu_seconds),
+                (libc::RLIMIT_FSIZE, limits.file_size),
+                (libc::RLIMIT_NOFILE, limits.open_files),
+                (libc::RLIMIT_CORE, 0),
+            ] {
+                let limit = libc::rlimit { rlim_cur: value as libc::rlim_t, rlim_max: value as libc::rlim_t };
+                if libc::setrlimit(resource, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
 #[cfg(test)]
 pub(crate) use status::ProviderStatus;
 // Reached as `super::…` by sibling modules and by a test of this one.
