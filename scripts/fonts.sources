@@ -1,0 +1,32 @@
+# The fonts bundled with the web console (crates/embra-web-ui/assets/fonts/):
+# files of Google's fonts repository at one commit, unmodified, each with its
+# sha256, the place it takes here and its path there. scripts/fetch-fonts.sh
+# fetches them again and checks each against this list; --check checks the
+# committed files, offline. Each family's OFL.txt (the SIL Open Font License
+# 1.1) is among them: the licence travels with its files, in the repository,
+# in the web console (/assets/fonts/<family>/OFL.txt) and in the image
+# (/usr/share/licenses/fonts/<family>/OFL.txt, buildroot/board/embraos/post_build.sh).
+# The font contract (crates/embra-web/src/font_contract.rs) holds the files to it.
+commit 5026800714d07231937d92eb4cceabf06e05d74e
+1ebb31cf7393164f20d10c1d48406cddb5314feff8465531cf1e4ba37e9dd740  atkinson-hyperlegible-mono/OFL.txt  ofl/atkinsonhyperlegiblemono/OFL.txt
+e18f523877530e4abe229df6a36d394326254da488a7f5abb9b7b5ea8f780cd4  atkinson-hyperlegible-mono/atkinson-hyperlegible-mono-italic.ttf  ofl/atkinsonhyperlegiblemono/AtkinsonHyperlegibleMono-Italic[wght].ttf
+5ce8b1698d1ded7dff2178c1a3ad159470085a58ea239e8b2cb88f4fb4a6f646  atkinson-hyperlegible-mono/atkinson-hyperlegible-mono.ttf  ofl/atkinsonhyperlegiblemono/AtkinsonHyperlegibleMono[wght].ttf
+aca6a428580965d2297d1b718042dd427c2a9443ece3b0d02d758e161e0c4030  atkinson-hyperlegible-next/OFL.txt  ofl/atkinsonhyperlegiblenext/OFL.txt
+5a455d1cfa099b601ab70751bb9673e8fe1854dc4500c80e1a220d0d75e31745  atkinson-hyperlegible-next/atkinson-hyperlegible-next.ttf  ofl/atkinsonhyperlegiblenext/AtkinsonHyperlegibleNext[wght].ttf
+7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da  ibm-plex-mono/OFL.txt  ofl/ibmplexmono/OFL.txt
+af4e05a761e98c1adf064c48a6352c9bec1a6ad70982cd2a544149323391f98e  ibm-plex-mono/ibm-plex-mono-bold-italic.ttf  ofl/ibmplexmono/IBMPlexMono-BoldItalic.ttf
+ac27abd6450a64dd94467580a02fe6235156d5b92f2926ebbc8e7489df64e0be  ibm-plex-mono/ibm-plex-mono-bold.ttf  ofl/ibmplexmono/IBMPlexMono-Bold.ttf
+3362fc791b0652193328b862c1c5f23a789bc7288b1617fa63302f88689a2a34  ibm-plex-mono/ibm-plex-mono-italic.ttf  ofl/ibmplexmono/IBMPlexMono-Italic.ttf
+6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46  ibm-plex-mono/ibm-plex-mono-regular.ttf  ofl/ibmplexmono/IBMPlexMono-Regular.ttf
+7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da  ibm-plex-sans/OFL.txt  ofl/ibmplexsans/OFL.txt
+3b031aa4216174205bd8471f88a49b91f093169e9e87bd5262242bc5967fe2e3  ibm-plex-sans/ibm-plex-sans.ttf  ofl/ibmplexsans/IBMPlexSans[wdth,wght].ttf
+5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57  inter/OFL.txt  ofl/inter/OFL.txt
+29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031  inter/inter.ttf  ofl/inter/Inter[opsz,wght].ttf
+b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d  jetbrains-mono/OFL.txt  ofl/jetbrainsmono/OFL.txt
+85ae2a5cd3f56baf1ce1c21a851322c58e3d8fbe8e8ad4a4d090a820dd7fe558  jetbrains-mono/jetbrains-mono-italic.ttf  ofl/jetbrainsmono/JetBrainsMono-Italic[wght].ttf
+48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda  jetbrains-mono/jetbrains-mono.ttf  ofl/jetbrainsmono/JetBrainsMono[wght].ttf
+cb30d3086a8b3ce0b9e3690bf48d6620402b61160bc658076f95180ccd9e9dae  source-code-pro/OFL.txt  ofl/sourcecodepro/OFL.txt
+6db77d25aa7b30eff449305b5c998e475694c74d398421127ea5a60f536413cd  source-code-pro/source-code-pro-italic.ttf  ofl/sourcecodepro/SourceCodePro-Italic[wght].ttf
+b400fc584e10aff25d0e775ce181b4fc1c5ea1b5dc37b81aeb2084375b945790  source-code-pro/source-code-pro.ttf  ofl/sourcecodepro/SourceCodePro[wght].ttf
+09746787287a289323b0ec3cff4d1a4a801331b82b7207c1e186f5d26619a392  source-sans-3/OFL.txt  ofl/sourcesans3/OFL.txt
+042fe2cc0b933e328410d7acbd0aa6a1873dca5aef81875f4bc214b08825c7b9  source-sans-3/source-sans-3.ttf  ofl/sourcesans3/SourceSans3[wght].ttf

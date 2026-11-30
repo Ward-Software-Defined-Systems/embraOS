@@ -234,6 +234,19 @@ done
 [ -s "${REPO_ROOT}/LICENSE" ] || { echo "ERROR: ${REPO_ROOT}/LICENSE is missing: the licence text travels with the image" >&2; exit 1; }
 install -D -m 0644 "${REPO_ROOT}/LICENSE" "${TARGET_DIR}/usr/share/licenses/embraos/LICENSE"
 
+# The fonts the web console bundles (crates/embra-web-ui/assets/fonts/, the
+# list scripts/fonts.sources) ride in its binary; each family's licence, the
+# SIL Open Font License 1.1, travels with them in the image.
+fonts_src="${REPO_ROOT}/crates/embra-web-ui/assets/fonts"
+font_licences=0
+for licence in "${fonts_src}"/*/OFL.txt; do
+    [ -f "${licence}" ] || continue
+    family="$(basename "$(dirname "${licence}")")"
+    install -D -m 0644 "${licence}" "${TARGET_DIR}/usr/share/licenses/fonts/${family}/OFL.txt"
+    font_licences=$((font_licences + 1))
+done
+[ "${font_licences}" -gt 0 ] || { echo "ERROR: no font licence under ${fonts_src}: the web console bundles fonts and their licences travel with them" >&2; exit 1; }
+
 # The model server of native models (experimental) is a package of both
 # defconfigs, and its licence texts travel with it; the image scripts read
 # all of its files back after the build (assert_native_model_runtime,

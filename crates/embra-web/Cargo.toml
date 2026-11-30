@@ -33,3 +33,7 @@ libc = "0.2"
 [dev-dependencies]
 # tls.rs tests mint a certificate the way embra-trustd does.
 rcgen = { workspace = true }
+# font_contract.rs holds the bundled fonts to the sha256 of their list
+# (scripts/fonts.sources). In the tree already (the brain, trustd): an edge
+# in the lock, no package.
+sha2 = { workspace = true }

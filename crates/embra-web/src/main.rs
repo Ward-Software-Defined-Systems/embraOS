@@ -31,6 +31,8 @@ mod stop;
 mod theme;
 #[cfg(test)]
 mod theme_contract;
+#[cfg(test)]
+mod font_contract;
 mod state;
 mod status;
 mod tls;

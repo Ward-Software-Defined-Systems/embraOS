@@ -36,6 +36,9 @@ fn content_type(path: &str) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
+        // The fonts the page bundles, and the licence beside each family.
+        Some("ttf") => "font/ttf",
+        Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -78,9 +81,11 @@ fn respond(path: &str, body: Body) -> Response {
                 // others will happily serve a cached HTML (and thus a
                 // stale SRI → stale wasm) across iterations. `no-store`
                 // is heavier than `no-cache` w/ revalidation, but the
-                // embra-web bundle is small (<500 KB) and served over
-                // LAN, so the bandwidth cost is negligible compared to
-                // the time spent debugging stale-cache mysteries.
+                // page is served over the LAN: its code, under 1 MB, and
+                // the fonts of the one pair a page uses (`/font`; at most
+                // about 1.2 MB, none for the default), so the bandwidth
+                // cost is negligible against the time spent debugging
+                // stale-cache mysteries.
                 (header::CACHE_CONTROL, "no-store"),
                 (header::CONTENT_SECURITY_POLICY, FRAME_ANCESTORS_NONE),
                 (header::X_FRAME_OPTIONS, "DENY"),
@@ -191,6 +196,8 @@ mod tests {
             ("assets/logo.svg", "image/svg+xml"),
             ("assets/icon.png", "image/png"),
             ("favicon.ico", "image/x-icon"),
+            ("assets/fonts/inter/inter.ttf", "font/ttf"),
+            ("assets/fonts/inter/OFL.txt", "text/plain; charset=utf-8"),
             ("README", "application/octet-stream"),
             ("archive.tar.gz", "application/octet-stream"),
         ] {
