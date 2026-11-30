@@ -1,6 +1,7 @@
 mod activity;
 mod app;
 mod chat;
+mod font;
 mod json_view;
 mod status;
 mod term;

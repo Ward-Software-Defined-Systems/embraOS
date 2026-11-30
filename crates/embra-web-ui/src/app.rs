@@ -66,7 +66,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("System", &[
         ("/status", "overview"), ("/help", "help"), ("/reboot", "reboot"), ("/backup", "backups"),
         ("/ca", "CA certificates"), ("/network", "network"), ("/update", "OS update"),
-        ("/web-token", "access token"), ("/theme", "theme"), ("/license", "license"), ("/feedback-loop", "experimental"),
+        ("/web-token", "access token"), ("/theme", "theme"), ("/font", "font"), ("/license", "license"), ("/feedback-loop", "experimental"),
     ]),
 ];
 
@@ -585,6 +585,7 @@ pub fn App() -> impl IntoView {
     // the bottom-sheet variant in the chat UI branch).
     let takeover_open = RwSignal::new(false);
     let theme_open = RwSignal::new(false);
+    let font_open = RwSignal::new(false);
     // Sidebar: expanded groups (remembered per browser; everything starts
     // collapsed) + the filter box.
     let expanded = RwSignal::new(load_expanded());
@@ -621,6 +622,12 @@ pub fn App() -> impl IntoView {
         if c == "/theme" {
             modal.set(None);
             theme_open.set(true);
+            return;
+        }
+        // The font and the size the same way.
+        if c == "/font" {
+            modal.set(None);
+            font_open.set(true);
             return;
         }
         match spec_idx(c) {
@@ -677,6 +684,7 @@ pub fn App() -> impl IntoView {
                         editor_open.set(false);
                         takeover_open.set(false);
                         theme_open.set(false);
+                        font_open.set(false);
                         tool_open.set(None);
                     }
                 },
@@ -699,6 +707,7 @@ pub fn App() -> impl IntoView {
             || editor_open.get()
             || takeover_open.get()
             || theme_open.get()
+            || font_open.get()
             || tool_open.get().is_some();
         if prev == Some(true) && !any_open {
             term::focus();
@@ -1162,6 +1171,7 @@ pub fn App() -> impl IntoView {
 
             // ── Takeover confirmation sheet ───────────────────────────
             {move || theme_open.get().then(|| view! { <crate::theme::ThemePicker open=theme_open /> })}
+            {move || font_open.get().then(|| view! { <crate::font::FontPicker open=font_open /> })}
             {move || takeover_open.get().then(|| view! {
                 <div class="palette-bg"
                     on:click=move |_| takeover_open.set(false)>

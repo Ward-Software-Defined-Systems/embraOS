@@ -227,6 +227,17 @@ Every row is the 4B (`qwen3.5-4b`) on the machine's processor, unless it names t
 | The themes on the display console: each one drawn, a change followed within a few seconds, the stored theme at the first paint after a boot | QEMU; bare metal (HDMI) | |
 | The picker (a press, a status poll while it is open, Escape, the keyboard's ring, Apply from a browser that observes) and `/theme` (the list, a name, `reset`, a word that is no theme, and a name at the first-boot wizard's question for the name) | QEMU, in Chrome 156; bare metal (the picker on the display console, with its mouse) | the picker on a phone |
 
+## Fonts
+
+| What | Validated on | TBD |
+|---|---|---|
+| The five fonts on the desktop page and the phone's page: the page's text in the pair's sans-serif face, code and the terminal in its monospace one, the terminal's bold and italic; at the default the page drawn as before, with no bundled file fetched | | a run in a browser: Chrome, Firefox and a phone's |
+| The size at 12 and at 32 pixels: the terminal measured again and fitted, the resize sent by the writer, the page's text, top bar and sidebar grown, the console's expression panel and picture band where the rows allow them | | a run in a browser |
+| The picker (a press, a step of the size, a status poll while it is open, Escape, Apply from a browser that observes) and `/font` (the list, a name, a size, `reset`, a word that is no font, a size out of bounds, and a name at the first-boot wizard's question for the name) | | a run in the OS |
+| A page loaded again: the stored font and size at its first paint | | a run in the OS |
+| The fonts on the display console: each pair drawn (variable fonts through WPE's FreeType), the stored font and size at the first paint after a boot, a change followed within a few seconds | | a run on the display console |
+| The image: the eight families' licence texts under `/usr/share/licenses/fonts/`, installed by `post_build.sh` from the web console's font folders | | an image build |
+
 ## Turns and the model wait
 
 | What | Validated on | TBD |

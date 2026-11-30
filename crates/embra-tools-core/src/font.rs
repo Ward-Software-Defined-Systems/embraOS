@@ -190,13 +190,13 @@ impl Look {
     /// size, and the two variables the stylesheet and the terminal read
     /// before anything is drawn.
     pub fn root_attributes(&self) -> String {
-        format!(
-            "data-font=\"{}\" data-font-size=\"{}\" style=\"--term-fs:{}px;--font-scale:{}\"",
-            self.font.name,
-            self.size,
-            self.size,
-            scale_text(page_scale(self.size))
-        )
+        format!("data-font=\"{}\" data-font-size=\"{}\" style=\"{}\"", self.font.name, self.size, self.root_style())
+    }
+
+    /// The root's `style`: the two variables, the terminal's size and the
+    /// page's scale. The page writes it again when it shows another size.
+    pub fn root_style(&self) -> String {
+        format!("--term-fs:{}px;--font-scale:{}", self.size, scale_text(page_scale(self.size)))
     }
 }
 

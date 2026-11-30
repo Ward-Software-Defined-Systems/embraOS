@@ -712,6 +712,7 @@ pub fn ChatApp() -> impl IntoView {
     let slashes_open = RwSignal::new(false);
     let services_open = RwSignal::new(false);
     let theme_open = RwSignal::new(false);
+    let font_open = RwSignal::new(false);
     // Phase 3b — live reasoning shard accumulator + sheet toggle.
     // Cleared on Done / Error / Mode / user submit / reconnect (matches
     // the TUI expression-panel contract; never persisted client-side per
@@ -1011,10 +1012,14 @@ pub fn ChatApp() -> impl IntoView {
                                             <div class="sheet-row slash"
                                                 on:click=move |_| {
                                                     slashes_open.set(false);
-                                                    // The theme has a picker of its own, which
-                                                    // types nothing.
+                                                    // The theme and the font each have a picker
+                                                    // of their own, which types nothing.
                                                     if cmd == "/theme" {
                                                         theme_open.set(true);
+                                                        return;
+                                                    }
+                                                    if cmd == "/font" {
+                                                        font_open.set(true);
                                                         return;
                                                     }
                                                     input.set(format!("{cmd} "));
@@ -1034,6 +1039,7 @@ pub fn ChatApp() -> impl IntoView {
 
             // ── Theme sheet ────────────────────────────────────────
             {move || theme_open.get().then(|| view! { <crate::theme::ThemePicker open=theme_open sheet=true /> })}
+            {move || font_open.get().then(|| view! { <crate::font::FontPicker open=font_open sheet=true /> })}
 
             // ── Services sheet ─────────────────────────────────────
             {move || services_open.get().then(|| view! {

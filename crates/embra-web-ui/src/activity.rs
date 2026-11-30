@@ -279,6 +279,27 @@ impl Lettering {
     }
 }
 
+/// A face of the page's font arrives after the strip has drawn with the one
+/// that stood in for it (a canvas draws with what is loaded and starts no
+/// load). When the browser has loaded fonts (`document.fonts`,
+/// `loadingdone`) the page's look is counted as changed, so the strip reads
+/// its lettering again and draws once more, the display console's idle
+/// strip included.
+fn watch_font_loads() {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(fonts) = js_sys::Reflect::get(&document, &wasm_bindgen::JsValue::from_str("fonts")) else {
+        return;
+    };
+    let Ok(fonts) = fonts.dyn_into::<web_sys::EventTarget>() else {
+        return;
+    };
+    let counted = Closure::<dyn FnMut()>::new(crate::theme::look_changed);
+    let _ = fonts.add_event_listener_with_callback("loadingdone", counted.as_ref().unchecked_ref());
+    counted.forget();
+}
+
 #[derive(Default)]
 struct Viz {
     /// The socket is open.
@@ -1037,6 +1058,7 @@ pub fn ActivityStrip(running: RwSignal<Option<String>>) -> impl IntoView {
             started.set(true);
             start_ws(state.clone(), aria, running);
             start_raf(canvas, state.clone());
+            watch_font_loads();
         });
     }
 

@@ -1306,3 +1306,33 @@ body.kiosk .emoji { display: none; }
 .themes .m-error { padding: 0 16px 10px; color: var(--bad); font-size: var(--text-xs); }
 .sheet .theme-actions { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; }
 .sheet .theme-actions .m-hint { flex: 1; font-size: var(--text-xs); color: var(--txt-dim); }
+
+/* ── The font picker ──────────────────────────────────────── */
+/* One card a font. A card carries its font's `data-font`, so the two
+   sample lines inside it are drawn in the pair it offers; the card's own
+   words stay in the page's font. */
+.modal.fonts { width: min(820px, 94vw); }
+.font-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(230px * var(--font-scale)), 1fr));
+  gap: 10px; }
+.sheet .font-grid { padding: 10px 14px 4px; grid-template-columns: minmax(0, 1fr); }
+.font-card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px 12px;
+  font: inherit; text-align: left; cursor: pointer; border-radius: 10px;
+  background: var(--bg); color: var(--txt); border: 2px solid var(--control-line); }
+.font-card[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.font-card .fc-name { font-weight: 600; font-size: var(--text-sm); }
+.font-card .fc-sans { font-family: var(--font-ui); font-size: var(--fs-16); }
+.font-card .fc-mono { font-family: var(--font-code); font-size: var(--fs-15); overflow-wrap: anywhere; }
+.font-card .fc-note { font-size: var(--text-xs); color: var(--txt); }
+.font-card .fc-mark { font-size: var(--text-xs); color: var(--accent); min-height: 1.2em; }
+/* The size: a step down, the pixels, a step up. Buttons, never a range or a
+   list: the display console draws neither. */
+.font-size { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sheet .font-size { padding: 10px 14px 0; }
+.font-size .fs-label { font-weight: 600; font-size: var(--text-sm); }
+.font-size .fs-step { min-width: calc(36px * var(--font-scale)); padding: 4px 10px; font-size: var(--text-md); }
+.font-size .fs-step:disabled { opacity: .45; cursor: default; }
+.font-size .fs-value { min-width: 4.5em; text-align: center; font-variant-numeric: tabular-nums; font-size: var(--text-sm); }
+.font-size .fs-mark { font-size: var(--text-xs); color: var(--accent); }
+.fonts .m-error { padding: 0 16px 10px; color: var(--bad); font-size: var(--text-xs); }
+.sheet .font-actions { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; }
+.sheet .font-actions .m-hint { flex: 1; font-size: var(--text-xs); color: var(--txt-dim); }

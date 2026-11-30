@@ -62,6 +62,12 @@ pub struct StatusData {
     /// The machine's theme. A web console from before the themes names none.
     #[serde(default)]
     pub theme: Option<String>,
+    /// The machine's font and the size of its text. A web console from
+    /// before the fonts names neither.
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<u16>,
 }
 
 /// Create the status signal and start the 5 s poll loop.
@@ -74,6 +80,9 @@ pub fn use_status() -> RwSignal<StatusData> {
             {
                 if let Some(theme) = data.theme.as_deref() {
                     crate::theme::follow(theme);
+                }
+                if let (Some(font), Some(size)) = (data.font.as_deref(), data.font_size) {
+                    crate::font::follow(font, size);
                 }
                 sig.set(data);
             }

@@ -37,9 +37,16 @@ thread_local! {
     static PREVIEWING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A count that moves each time the page's theme changes.
+/// A count that moves each time the page's look changes: its theme, its
+/// font or its size (`crate::font`), or a face of its font that arrives.
 pub fn epoch() -> u32 {
     EPOCH.with(Cell::get)
+}
+
+/// Count a change of the page's look: the activity strip reads its colours
+/// and its lettering again at its next frame.
+pub fn look_changed() {
+    EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
 }
 
 fn root() -> Option<web_sys::Element> {
@@ -62,7 +69,7 @@ pub fn show(theme: &Theme) {
     }
     let _ = root.set_attribute("data-theme", theme.name);
     apply_to_terminal();
-    EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+    look_changed();
 }
 
 /// Follow the machine's theme as a status answer names it. Not while the
