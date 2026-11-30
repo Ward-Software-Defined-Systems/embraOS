@@ -114,8 +114,20 @@ fn listen_addr(bind: Option<&str>, port: u16) -> String {
     format!("{}:{}", bind.unwrap_or("127.0.0.1"), port)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // The brain's binary is also its own document reader, started as a
+    // confined child (media/documents/child.rs): it answers before any part
+    // of the service exists, with no tracing, no flags and no runtime.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == media::documents::child::ARG) {
+        std::process::exit(media::documents::child::main(&args));
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve())
+}
+
+/// The service: what `main` runs unless the binary was started as the
+/// document reader.
+async fn serve() -> anyhow::Result<()> {
     init_tracing();
 
     // Parse service args through the one flag parser of the services

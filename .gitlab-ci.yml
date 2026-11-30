@@ -165,10 +165,15 @@ audit:
       set -eu
       # An id waiting on William's decision goes here as one line,
       #   ignore="$ignore --ignore RUSTSEC-YYYY-NNNN"   # <crate> <version in the lock>: <defect>; fix >=<version>
-      # and the line goes when the bump lands. None at the moment: the six
-      # the job opened with went with the bumps of 2026-10-24, and
-      # RUSTSEC-2026-0418 (libz-sys) with the bump of 2026-10-29.
+      # and the line goes when the bump lands. The six the job opened with
+      # went with the bumps of 2026-10-24, and RUSTSEC-2026-0418 (libz-sys)
+      # with the bump of 2026-10-29. RUSTSEC-2026-0548 (2026-11-29): every
+      # release of zip with the fix names nix 0.31.3, which needs libc
+      # 0.2.186, past the 0.2.185 of the database's tree. The document reader
+      # opens an archive through ZipArchive alone, by its central directory,
+      # and never with ZipStreamReader (crates/embra-brain/src/media/documents/).
       ignore=""
+      ignore="$ignore --ignore RUSTSEC-2026-0548"   # zip 9.0.0: ZipStreamReader extracts entries under local-header names that can differ from the central directory; fix >=9.0.5
       # shellcheck disable=SC2086
       cargo audit $ignore
     - cargo audit --file crates/embra-web-ui/Cargo.lock

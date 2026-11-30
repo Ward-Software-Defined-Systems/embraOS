@@ -14,7 +14,13 @@
 //! ([`Format`]); how many readers run at once; and the words of a refusal
 //! ([`DocumentRefusal`]), which reach the operator and the model alike.
 
+pub mod child;
+mod docx;
+mod odf;
+pub mod office;
 pub mod pdf;
+mod pptx;
+mod sheet;
 
 use std::io::{Seek, SeekFrom};
 use std::process::{ExitStatus, Stdio};
@@ -171,6 +177,9 @@ pub enum DocumentRefusal {
     /// A bound against hostile files, met: `what` names it.
     #[error("{name} {what}")]
     Bound { name: String, what: String },
+    /// A range of parts the document does not have.
+    #[error("{name} {what}")]
+    Range { name: String, what: String },
     /// The reader ended without an answer: `how` says what ended it.
     #[error("{name} was not read: the reader {how}")]
     Stopped { name: String, how: String },
@@ -401,14 +410,30 @@ mod tests {
     /// no other builder appears in the readers' code.
     #[test]
     fn every_child_of_the_document_readers_is_confined() {
-        let files = [("mod.rs", include_str!("mod.rs")), ("pdf.rs", include_str!("pdf.rs"))];
+        let files = [
+            ("mod.rs", include_str!("mod.rs")),
+            ("pdf.rs", include_str!("pdf.rs")),
+            ("child.rs", include_str!("child.rs")),
+            ("office.rs", include_str!("office.rs")),
+            ("docx.rs", include_str!("docx.rs")),
+            ("pptx.rs", include_str!("pptx.rs")),
+            ("odf.rs", include_str!("odf.rs")),
+            ("sheet.rs", include_str!("sheet.rs")),
+        ];
         for (file, text) in files {
             let code = text.split(concat!("mod ", "tests {")).next().unwrap();
             for builder in [concat!("subprocess", "("), concat!("Command", "::new")] {
                 assert!(!code.contains(builder), "{file} starts a child by {builder}");
             }
+            // An archive is opened by its central directory alone: never
+            // streamed by its local headers, whose names can differ
+            // (RUSTSEC-2026-0548 is of the streaming reader).
+            for streamed in [concat!("ZipStream", "Reader"), concat!("read_zipfile", "_from_stream")] {
+                assert!(!code.contains(streamed), "{file} streams an archive by {streamed}");
+            }
         }
         assert!(include_str!("pdf.rs").contains(concat!("tools::confined", "(")));
+        assert!(include_str!("child.rs").contains(concat!("tools::confined", "(")));
     }
 
     #[test]
