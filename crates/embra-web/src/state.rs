@@ -59,6 +59,9 @@ pub struct AppState {
     pub trust_addr: String,
     /// The file that names the machine's theme (`embra_tools_core::theme`).
     pub theme_file: Arc<std::path::Path>,
+    /// The file that names the machine's font and size
+    /// (`embra_tools_core::font`).
+    pub font_file: Arc<std::path::Path>,
 }
 
 impl AppState {
@@ -79,6 +82,8 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn stub() -> (Self, tokio::sync::mpsc::Receiver<Vec<u8>>) {
         let (bridge, input_rx) = PtyBridge::stub();
+        // The theme's and the font's files, in one directory of the test's own.
+        let theme_file = Self::scratch_theme_file();
         let state = AppState {
             bridge,
             arbiter: Arbiter::new(),
@@ -94,7 +99,8 @@ impl AppState {
             model_terms: Arc::from(std::path::Path::new("/nonexistent/embra-web-model-terms")),
             model_upload: Arc::new(tokio::sync::Mutex::new(())),
             trust_addr: "http://127.0.0.1:1".to_string(),
-            theme_file: Arc::from(Self::scratch_theme_file().as_path()),
+            font_file: Arc::from(theme_file.with_file_name("font").as_path()),
+            theme_file: Arc::from(theme_file.as_path()),
         };
         (state, input_rx)
     }

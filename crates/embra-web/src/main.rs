@@ -29,6 +29,7 @@ mod server;
 mod sessions;
 mod stop;
 mod theme;
+mod font;
 #[cfg(test)]
 mod theme_contract;
 #[cfg(test)]
@@ -110,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         token,
         backups_root: Arc::from(std::path::Path::new(backups::BACKUPS_ROOT)),
         theme_file: Arc::from(std::path::Path::new(embra_tools_core::theme::STATE_FILE)),
+        font_file: Arc::from(std::path::Path::new(embra_tools_core::font::STATE_FILE)),
         updater: Arc::from(std::path::Path::new(backups::UPDATER)),
         backup_upload: Arc::new(tokio::sync::Mutex::new(())),
         models_root: Arc::from(std::path::Path::new(models::MODELS_ROOT)),

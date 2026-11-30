@@ -48,14 +48,28 @@ fn serve(path: &str) -> Option<Response> {
     Some(respond(path, Body::from(file.data)))
 }
 
-/// The app page with the machine's theme on its root element, so that the
-/// first paint is in that theme on every browser and on the display, and no
-/// script has to run first. `theme` is a name of
-/// `embra_tools_core::theme::THEMES`.
-fn serve_app(theme: &str) -> Option<Response> {
+/// The app page with the machine's theme, font and size on its root
+/// element, so that the first paint is in that theme, in that font and at
+/// that size on every browser and on the display, and no script has to run
+/// first. `theme` is a name of `embra_tools_core::theme::THEMES`. The theme
+/// is written last, so it is the root's first attribute.
+fn serve_app(theme: &str, look: &embra_tools_core::font::Look) -> Option<Response> {
     let file = Assets::get("index.html")?;
-    let page = with_theme(&String::from_utf8_lossy(&file.data), theme);
+    let page = with_theme(&with_font(&String::from_utf8_lossy(&file.data), look), theme);
     Some(respond("index.html", Body::from(page)))
+}
+
+/// `page` with the font's attributes (`Look::root_attributes`) on its
+/// `<html>` element. A page with no such element is returned as it is.
+fn with_font(page: &str, look: &embra_tools_core::font::Look) -> String {
+    const ROOT: &str = "<html";
+    match page.find(ROOT) {
+        Some(at) => {
+            let (head, rest) = page.split_at(at + ROOT.len());
+            format!("{head} {}{rest}", look.root_attributes())
+        }
+        None => page.to_string(),
+    }
 }
 
 /// `page` with `data-theme="<theme>"` on its `<html>` element. A page with
@@ -123,7 +137,7 @@ pub fn route(path: &str) -> Route {
 pub async fn static_handler(State(st): State<AppState>, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let served = match route(path) {
-        Route::App => serve_app(embra_tools_core::theme::read(&st.theme_file).name),
+        Route::App => serve_app(embra_tools_core::theme::read(&st.theme_file).name, &embra_tools_core::font::read(&st.font_file)),
         Route::Lookup => serve(path),
         Route::NotFound => None,
     };
@@ -150,6 +164,17 @@ mod tests {
         );
         assert_eq!(with_theme("<html>", "ember"), "<html data-theme=\"ember\">");
         assert_eq!(with_theme("no page here", "ember"), "no page here");
+    }
+
+    #[test]
+    fn the_font_goes_onto_the_pages_root_after_the_theme_and_a_page_without_one_is_left_alone() {
+        use embra_tools_core::font::{Look, find};
+        let look = Look { font: find("source").unwrap(), size: 32 };
+        assert_eq!(
+            with_theme(&with_font("<!doctype html>\n<html lang=\"en\">\n<head></head></html>", &look), "nebula"),
+            "<!doctype html>\n<html data-theme=\"nebula\" data-font=\"source\" data-font-size=\"32\" style=\"--term-fs:32px;--font-scale:2.1333\" lang=\"en\">\n<head></head></html>"
+        );
+        assert_eq!(with_font("no page here", &look), "no page here");
     }
 
     /// The handler over the embedded `dist/`: the app page at `/embraOS` and

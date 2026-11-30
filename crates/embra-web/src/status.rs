@@ -159,6 +159,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         .unwrap_or(0);
 
     let system = collect_system_metrics(&state);
+    let look = embra_tools_core::font::read(&state.font_file);
 
     Json(json!({
         "services": services,
@@ -167,6 +168,9 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "system": system,
         // The machine's theme: an open page follows it at its next poll.
         "theme": embra_tools_core::theme::read(&state.theme_file).name,
+        // The machine's font and size, followed the same way.
+        "font": look.font.name,
+        "font_size": look.size,
     }))
 }
 
