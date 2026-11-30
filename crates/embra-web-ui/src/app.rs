@@ -814,9 +814,10 @@ pub fn App() -> impl IntoView {
             </div>
 
             <div class="nav">
-                // Two tabs in the fixed 248 px column: the command list and
-                // the tool calls. Switching never changes the column's
-                // width, so the terminal never resizes.
+                // Two tabs in the fixed column (248 px times the page's
+                // scale, `/font size`): the command list and the tool calls.
+                // Switching never changes the column's width, so the
+                // terminal never resizes.
                 <div class="nav-tabs" role="tablist">
                     <button class="nav-tab" role="tab"
                         class:active=move || tab.get() == NavTab::Commands

@@ -509,6 +509,57 @@
     term.options.minimumContrastRatio = embraTermFloor();
   };
 
+  // The terminal's font and size are the page's (`/font`, app.css): the
+  // family `--font-term` names and the pixels of `--term-fs`, which the
+  // page's root carries from its first paint. The default's family is the
+  // one the terminal always had, written as the stylesheet writes it.
+  const TERM_FAMILY_DEFAULT = "'JetBrains Mono','Fira Code',ui-monospace,monospace";
+  function embraTermFamily() {
+    return embraToken("--font-term") || TERM_FAMILY_DEFAULT;
+  }
+  function embraTermSize() {
+    return parseInt(embraToken("--term-fs"), 10) || 15;
+  }
+  // The faces the console draws with: upright and bold, italic and bold italic.
+  function embraTermFaces(family, size) {
+    return ["400 ", "700 ", "italic 400 ", "italic 700 "].map((face) => face + size + "px " + family);
+  }
+  // xterm measures its cells when it is built and when its font or its size
+  // changes, never when a web font arrives. A family whose faces are not in
+  // yet is taken once they are; until then the terminal draws with the
+  // default's family, measured as it draws. The default names no face the
+  // page bundles: nothing loads for it, and it is taken at once.
+  function embraTermFacesReady(family, size) {
+    if (!document.fonts || typeof document.fonts.check !== "function") return true;
+    return embraTermFaces(family, size).every((face) => {
+      try { return document.fonts.check(face); } catch (e) { return true; }
+    });
+  }
+  function embraTermFacesLoaded(family, size) {
+    if (!document.fonts || typeof document.fonts.load !== "function") return Promise.resolve();
+    return Promise.all(embraTermFaces(family, size).map((face) => document.fonts.load(face).catch(() => [])));
+  }
+  // The page calls this when the font or the size on its root has changed,
+  // and the terminal's start when its font was not in yet. Once the faces
+  // are in, the terminal takes the font and the size, measures its cells
+  // again and fits its grid to its box; a writer then tells the console the
+  // new size, whose cells' pixels the console sizes its pictures by (a
+  // change of font changes them even where the grid keeps its columns and
+  // rows). The latest call wins; a call that changes nothing does nothing.
+  let fontGeneration = 0;
+  window.embraTermApplyFont = function () {
+    if (!term) return Promise.resolve();
+    const generation = ++fontGeneration;
+    const family = embraTermFamily(), size = embraTermSize();
+    return embraTermFacesLoaded(family, size).then(() => {
+      if (generation !== fontGeneration || !term) return;
+      if (term.options.fontFamily === family && term.options.fontSize === size) return;
+      term.options.fontFamily = family;
+      term.options.fontSize = size;
+      requestAnimationFrame(() => { try { fit.fit(); } catch (e) {} sendResize(); });
+    });
+  };
+
   window.embraTermInit = function (elId) {
     if (term) return; // once
     // The display console (cog on the machine's own display, `?kiosk=1`):
@@ -521,16 +572,14 @@
     const kiosk = /(?:^\?|&)kiosk=1(?:&|$)/.test(window.location.search);
     window.embraKiosk = kiosk;
     if (kiosk) embraKioskSetup();
-    // fontSize is pulled from the shell's --term-fs CSS variable so
-    // app.css is the single source of truth for the font-size
-    // hierarchy. Falls back to 15 (xterm.js's own default) if the
-    // variable can't be parsed.
-    const termFs = parseInt(
-      getComputedStyle(document.documentElement).getPropertyValue("--term-fs"),
-      10
-    ) || 15;
+    // The font and its size are the page's (`--font-term`, `--term-fs`:
+    // app.css and the root's inline style are the one source); 15 when the
+    // size cannot be read. A font whose faces are not in yet is taken when
+    // they are (embraTermApplyFont, after the renderer below).
+    const termFs = embraTermSize(), termFamily = embraTermFamily();
+    const termFamilyReady = embraTermFacesReady(termFamily, termFs);
     term = new Terminal({
-      fontFamily: "'JetBrains Mono','Fira Code',ui-monospace,monospace",
+      fontFamily: termFamilyReady ? termFamily : TERM_FAMILY_DEFAULT,
       // scrollback: 0 — the TUI is full-screen ratatui drawn on the
       // normal buffer (no alt-screen, for QEMU serial parity) and owns
       // every cell: it re-diffs every ~200ms and repaints in full on
@@ -578,6 +627,7 @@
     // wrapped in try/catch so a missing/incompatible addon degrades to
     // the DOM renderer rather than a blank terminal.
     try { term.loadAddon(new CanvasAddon.CanvasAddon()); } catch (e) {}
+    if (!termFamilyReady) window.embraTermApplyFont();
     // Download links. The console prints `web: /api/files/<path>` (a file
     // card), `web: /api/media/<id>` (an image card) and
     // `web: /api/backups/<name>` (`/backup list`) on a row of its own; the

@@ -20,12 +20,12 @@
 use embra_tools_core::theme::{self, THEMES};
 use std::collections::BTreeMap;
 
-const CSS: &str = include_str!("../../embra-web-ui/assets/app.css");
+pub(crate) const CSS: &str = include_str!("../../embra-web-ui/assets/app.css");
 /// The activity strip: it draws on a canvas, so no rule of the stylesheet
 /// sets its text.
-const STRIP: &str = include_str!("../../embra-web-ui/src/activity.rs");
+pub(crate) const STRIP: &str = include_str!("../../embra-web-ui/src/activity.rs");
 /// The two places the web console writes lines of its own into the terminal.
-const TERMINAL_PAGE: &str = include_str!("../../embra-web-ui/assets/embra-term.js");
+pub(crate) const TERMINAL_PAGE: &str = include_str!("../../embra-web-ui/assets/embra-term.js");
 const PTY_BRIDGE: &str = include_str!("pty_bridge.rs");
 
 /// The grounds a text is read on, and the tokens that are read as text.
@@ -193,7 +193,7 @@ fn the_terminals_colours_hold_theirs() {
 
 /// The rules of the stylesheet, outside the theme blocks: a selector and
 /// its declarations, with the at-rule it sits in.
-fn rules() -> Vec<(String, String, String)> {
+pub(crate) fn rules() -> Vec<(String, String, String)> {
     let body = &CSS[CSS.find(":root {").expect("the block of sizes after the themes")..];
     let mut clean = String::new();
     let mut rest = body;
@@ -285,14 +285,47 @@ fn the_keyboards_place_is_shown_and_no_rule_hides_it() {
     }
 }
 
+/// The size tokens of the block of sizes (`:root {` after the themes):
+/// each `--text-*` and `--fs-*` with the pixels it is at the scale of 1.
+pub(crate) fn size_tokens() -> BTreeMap<String, f64> {
+    let rule = rules().into_iter().find(|(at, selector, _)| at.is_empty() && selector == ":root").expect("the block of sizes");
+    let mut sizes = BTreeMap::new();
+    for declaration in rule.2.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else { continue };
+        let (name, value) = (name.trim(), value.trim());
+        if !(name.starts_with("--text-") || name.starts_with("--fs-")) {
+            continue;
+        }
+        let px = value
+            .strip_prefix("calc(")
+            .and_then(|v| v.strip_suffix("px * var(--font-scale))"))
+            .unwrap_or_else(|| panic!("{name} is a size times the page's scale: {value}"));
+        sizes.insert(name.to_string(), px.parse::<f64>().unwrap_or_else(|_| panic!("{name}: {value}")));
+    }
+    sizes
+}
+
+/// No text is drawn under twelve pixels: a size of the page is a token of
+/// the block of sizes (or, where a rule keeps one, a literal), and the
+/// smallest it is drawn at, at the scale of 1, is twelve pixels or more.
 #[test]
 fn no_text_is_set_under_twelve_pixels() {
+    let tokens = size_tokens();
+    assert!(!tokens.is_empty(), "the sizes were read");
+    for (name, px) in &tokens {
+        assert!(*px >= 12.0, "{name} sets text at {px}px");
+    }
     for (_, selector, declarations) in rules() {
         for declaration in declarations.split(';') {
-            if let Some(size) = declaration.trim().strip_prefix("font-size:").and_then(|v| v.trim().strip_suffix("px")) {
-                let size: f64 = size.parse().unwrap_or_else(|_| panic!("`{selector}`: font-size {size}px"));
-                assert!(size >= 12.0, "`{selector}` sets text at {size}px");
-            }
+            let Some(value) = declaration.trim().strip_prefix("font-size:").map(str::trim) else { continue };
+            let size = match value.strip_suffix("px") {
+                Some(px) => px.parse::<f64>().unwrap_or_else(|_| panic!("`{selector}`: font-size {value}")),
+                None => {
+                    let name = value.strip_prefix("var(").and_then(|v| v.strip_suffix(')')).unwrap_or_else(|| panic!("`{selector}`: font-size {value}"));
+                    *tokens.get(name).unwrap_or_else(|| panic!("`{selector}`: {name} is no size of the block of sizes"))
+                }
+            };
+            assert!(size >= 12.0, "`{selector}` sets text at {size}px");
         }
     }
 }
@@ -318,8 +351,10 @@ fn the_strips_words_keep_their_size_and_their_contrast() {
     let lines: Vec<&str> = STRIP.lines().collect();
     let mut fonts = 0;
     for line in &lines {
-        if let Some(at) = line.find("set_font(\"") {
-            let size = &line[at + 10..];
+        // A literal font, or one written with the page's family.
+        let at = line.find("set_font(\"").map(|at| at + 10).or_else(|| line.find("set_font(&format!(\"").map(|at| at + 19));
+        if let Some(at) = at {
+            let size = &line[at..];
             let size: f64 = size[..size.find("px").expect("a size in pixels")].parse().expect("a number of pixels");
             assert!(size >= 12.0, "the strip sets text at {size}px: {}", line.trim());
             fonts += 1;

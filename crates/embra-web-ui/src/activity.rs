@@ -251,6 +251,34 @@ struct RateSample {
     db_ops: f64,
 }
 
+/// The strip's words, as the page's: its family (`--font-ui`) and the scale
+/// of its sizes (`--font-scale`, `/font size`), read with the palette when
+/// the page's look changes. The strip draws at its own sizes under that
+/// scale, in a space `scale` times narrower, so its layout holds at any size.
+struct Lettering {
+    family: String,
+    scale: f64,
+}
+
+impl Default for Lettering {
+    fn default() -> Self {
+        Self { family: "Inter, system-ui, sans-serif".to_string(), scale: 1.0 }
+    }
+}
+
+impl Lettering {
+    fn from_page() -> Self {
+        let family = crate::theme::token("--font-ui");
+        let scale = crate::theme::token("--font-scale")
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|s| (1.0..=4.0).contains(s))
+            .unwrap_or(1.0);
+        Self { family: if family.trim().is_empty() { Self::default().family } else { family.trim().to_string() }, scale }
+    }
+}
+
 #[derive(Default)]
 struct Viz {
     /// The socket is open.
@@ -278,8 +306,10 @@ struct Viz {
     /// A frame is owed: the feed or the socket changed since the last draw
     /// (the display console draws nothing while idle and unchanged).
     dirty: bool,
-    /// The theme's colours, and the count of theme changes they were read at.
+    /// The theme's colours and the page's lettering, and the count of
+    /// changes of the page's look they were read at.
     palette: Palette,
+    lettering: Lettering,
     palette_epoch: Option<u32>,
 }
 
@@ -722,7 +752,7 @@ fn draw(ctx: &CanvasRenderingContext2d, w: f64, h: f64, v: &Viz, now: f64) {
 
     // Chips rise from the brain and fade. No text of the page is under
     // twelve pixels, and a chip's name is text.
-    ctx.set_font("12px Inter, system-ui, sans-serif");
+    ctx.set_font(&format!("12px {}", v.lettering.family));
     ctx.set_text_align("center");
     ctx.set_text_baseline("middle");
     for (i, chip) in v.chips.iter().enumerate() {
@@ -746,7 +776,7 @@ fn draw(ctx: &CanvasRenderingContext2d, w: f64, h: f64, v: &Viz, now: f64) {
     if w < READOUT_MIN_WIDTH {
         return;
     }
-    ctx.set_font("13px Inter, system-ui, sans-serif");
+    ctx.set_font(&format!("13px {}", v.lettering.family));
     ctx.set_text_baseline("alphabetic");
     let snap = v.snapshot.as_ref();
     let text = rgba(readout_ink(&pal, v.dimmed()), 1.0);
@@ -927,6 +957,7 @@ fn start_raf(canvas: HtmlCanvasElement, state: Rc<RefCell<Viz>>) {
             let mut v = state.borrow_mut();
             if v.palette_epoch != Some(epoch) {
                 v.palette = Palette::from_page();
+                v.lettering = Lettering::from_page();
                 v.palette_epoch = Some(epoch);
                 v.dirty = true;
             }
@@ -948,8 +979,11 @@ fn start_raf(canvas: HtmlCanvasElement, state: Rc<RefCell<Viz>>) {
                 canvas.set_width(pw);
                 canvas.set_height(ph);
             }
-            let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
-            draw(&ctx, w, h, &state.borrow(), now);
+            // The page's scale: the strip draws at its own sizes in a space
+            // that many times narrower and lower, which fills the canvas.
+            let s = state.borrow().lettering.scale;
+            let _ = ctx.set_transform(dpr * s, 0.0, 0.0, dpr * s, 0.0, 0.0);
+            draw(&ctx, w / s, h / s, &state.borrow(), now);
         }
         if let Some(cb) = holder.borrow().as_ref() {
             if kiosk {
@@ -1013,7 +1047,9 @@ pub fn ActivityStrip(running: RwSignal<Option<String>>) -> impl IntoView {
         };
         let w = f64::from(canvas.client_width());
         let x = f64::from(ev.offset_x());
-        let next = hit_test(x, w).map(|station| {
+        // In the space the strip is drawn in (`Lettering::scale`).
+        let s = hover_state.borrow().lettering.scale;
+        let next = hit_test(x / s, w / s).map(|station| {
             let text = tooltip_text(station, &hover_state.borrow());
             let style = match station {
                 Station::Model => "left:0".to_string(),
