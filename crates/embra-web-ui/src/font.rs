@@ -194,15 +194,18 @@ pub fn FontPicker(open: RwSignal<bool>, #[prop(optional)] sheet: bool) -> impl I
             })
             .collect_view()
     };
+    // The bounds' comparisons are in braces: a view ends a tag at its first
+    // `>`, and an unbraced `>=` cut the + button there (embra-web's
+    // view_contract.rs).
     let sizes = move || {
         view! {
             <div class="font-size" role="group" aria-label="Size of the text">
                 <span class="fs-label">"Size"</span>
                 <button type="button" class="btn ghost fs-step" aria-label="Smaller"
-                    disabled=move || size.get() <= SIZE_MIN on:click=move |_| step(-1)>"−"</button>
+                    disabled={move || size.get() <= SIZE_MIN} on:click=move |_| step(-1)>"−"</button>
                 <span class="fs-value" aria-live="polite">{move || format!("{} px", size.get())}</span>
                 <button type="button" class="btn ghost fs-step" aria-label="Larger"
-                    disabled=move || size.get() >= SIZE_MAX on:click=move |_| step(1)>"+"</button>
+                    disabled={move || size.get() >= SIZE_MAX} on:click=move |_| step(1)>"+"</button>
                 <span class="fs-mark">{move || size_mark(before.size, size.get())}</span>
             </div>
         }

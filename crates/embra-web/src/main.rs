@@ -34,6 +34,8 @@ mod font;
 mod theme_contract;
 #[cfg(test)]
 mod font_contract;
+#[cfg(test)]
+mod view_contract;
 mod state;
 mod status;
 mod tls;

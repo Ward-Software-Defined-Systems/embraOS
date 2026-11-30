@@ -1651,6 +1651,7 @@ dependencies = [
  "futures-util",
  "libc",
  "portable-pty",
+ "proc-macro2",
  "prost",
  "rcgen",
  "rust-embed",

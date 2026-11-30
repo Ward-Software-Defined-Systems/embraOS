@@ -37,3 +37,6 @@ rcgen = { workspace = true }
 # (scripts/fonts.sources). In the tree already (the brain, trustd): an edge
 # in the lock, no package.
 sha2 = { workspace = true }
+# view_contract.rs reads the UI's views with its lexer. In the tree already
+# (every derive's): an edge in the lock, no package.
+proc-macro2 = "1"
