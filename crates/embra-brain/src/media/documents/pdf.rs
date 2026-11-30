@@ -267,6 +267,17 @@ pub(crate) mod tests {
                     }
                 }
             }
+            // The stand-ins run as the readers' user: `nobody` when the tests
+            // run as root, as CI's do. The directory is that user's, so they
+            // write their records whatever the umask; the records of the
+            // warm-up above, written as the tests' own user, go. Not as
+            // root, the user is the tests' own and nothing changes hands.
+            std::os::unix::fs::chown(&dir, Some(crate::tools::confined_uid()), None).unwrap();
+            for name in ["pdfinfo", "pdftotext", "pdftoppm"] {
+                for record in ["args", "stdin"] {
+                    let _ = std::fs::remove_file(dir.join(format!("{name}.{record}")));
+                }
+            }
             Self { dir }
         }
 
