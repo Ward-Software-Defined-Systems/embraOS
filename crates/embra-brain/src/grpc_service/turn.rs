@@ -453,7 +453,7 @@ async fn handle_turn(
                             if !seen_paths.insert(path.clone()) {
                                 continue;
                             }
-                            media::text::read_text_file(&path).await.map_err(|e| e.to_string())
+                            media::text::read_attached(&path).await
                         }
                         Err(e) => Err(e),
                     };
@@ -2634,7 +2634,7 @@ pub(super) fn text_status(e: media::text::TextError) -> Status {
     match e {
         TextError::TooLarge(..) => Status::resource_exhausted(e.to_string()),
         TextError::NotText => Status::invalid_argument(
-            "not an image (PNG, JPEG, GIF, WebP) and not UTF-8 text; binaries are refused",
+            "not an image (PNG, JPEG, GIF, WebP), not a document (PDF, Word, Excel, PowerPoint, OpenDocument) and not UTF-8 text; other binaries are refused",
         ),
         TextError::Io(_) => Status::internal(e.to_string()),
     }

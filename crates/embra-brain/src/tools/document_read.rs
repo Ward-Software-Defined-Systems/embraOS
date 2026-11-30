@@ -15,10 +15,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::registry::DispatchContext;
-use crate::media::documents::child::OfficeReader;
 use crate::media::documents::office::{range_of, Op, Out, Rendered, Request};
 use crate::media::documents::pdf::Poppler;
-use crate::media::documents::{container, Container, DocumentRefusal, Format, Input, HEAD_BYTES};
+use crate::media::documents::{container, Container, DocumentRefusal, Format, Input, Readers, HEAD_BYTES};
 
 /// Bytes of Markdown a call returns when it names no limit: about 16K
 /// tokens, a short paper whole. My estimate, chosen so that one read fits
@@ -59,18 +58,6 @@ impl DocumentReadArgs {
         Ok(ToolOutput::text(
             document_read(&readers, &self.path, self.first, self.last, self.offset.unwrap_or(0), self.limit).await,
         ))
-    }
-}
-
-/// The two readers a call can use.
-pub(crate) struct Readers {
-    pub poppler: Poppler,
-    pub office: OfficeReader,
-}
-
-impl Readers {
-    pub(crate) fn system() -> Self {
-        Self { poppler: Poppler::system(), office: OfficeReader::system() }
     }
 }
 
@@ -265,6 +252,7 @@ fn part_at(text: &str, at: usize, kind: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::documents::child::OfficeReader;
     use crate::media::documents::pdf::tests::StandIns;
 
     struct TempDir(std::path::PathBuf);

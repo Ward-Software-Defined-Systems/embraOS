@@ -222,9 +222,11 @@ enum Uploaded {
     File(FileCard),
 }
 
-/// The text extensions browsers leave untyped; with the types in
-/// `app::ACCEPT`, what the picker, a drop or a paste may upload.
-const TEXT_EXTENSIONS: &[&str] = &[".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pem", ".crt"];
+/// The extensions an upload is taken by whatever type the browser gives
+/// it: the text files browsers leave untyped, and the documents the brain
+/// reads (or refuses by name); with the types in `app::ACCEPT`, what the
+/// picker, a drop or a paste may upload.
+const ATTACH_EXTENSIONS: &[&str] = &[".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".xls", ".pptx", ".pptm", ".odt", ".ods", ".odp", ".doc", ".ppt", ".pem", ".crt"];
 
 fn accepts_file(file: &web_sys::File) -> bool {
     let t = file.type_();
@@ -233,7 +235,7 @@ fn accepts_file(file: &web_sys::File) -> bool {
         || t.starts_with("text/")
         || t == "application/json"
         || t.is_empty()
-        || TEXT_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
+        || ATTACH_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
 }
 
 /// Upload one picked file to the store. Raw body (the browser streams the
@@ -323,7 +325,7 @@ fn queue_files(
                     preview: String::new(),
                     media: None,
                     file: None,
-                    error: Some("not an image or a text file".into()),
+                    error: Some("not an image, a document or a text file".into()),
                 })
             });
             continue;

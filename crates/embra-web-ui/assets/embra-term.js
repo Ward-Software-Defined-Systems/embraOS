@@ -689,13 +689,14 @@
   };
 
   // What the picker, a drop or a paste may upload: an image, a text file
-  // by type or by extension, or a file the browser cannot type (the brain
-  // then decides). Anything else is said so and skipped.
-  const TEXT_EXT = [".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pem", ".crt"];
+  // by type or by extension, a document by extension, or a file the
+  // browser cannot type (the brain then decides, by the content).
+  // Anything else is said so and skipped.
+  const ATTACH_EXT = [".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".xls", ".pptx", ".pptm", ".odt", ".ods", ".odp", ".doc", ".ppt", ".pem", ".crt"];
   function embraAcceptsFile(f) {
     const name = f.name.toLowerCase();
     return f.type.startsWith("image/") || f.type.startsWith("text/") ||
-      f.type === "application/json" || f.type === "" || TEXT_EXT.some((e) => name.endsWith(e));
+      f.type === "application/json" || f.type === "" || ATTACH_EXT.some((e) => name.endsWith(e));
   }
 
   // What an uploaded certificate file asks for: the `/ca import` of the
@@ -718,7 +719,7 @@
   window.embraUploadFiles = async function (files) {
     for (const f of Array.from(files)) {
       if (!embraAcceptsFile(f)) {
-        if (term) term.write("\r\n\x1b[90m[embra-web] attach skipped: " + f.name + " is not an image or a text file\x1b[0m\r\n");
+        if (term) term.write("\r\n\x1b[90m[embra-web] attach skipped: " + f.name + " is not an image, a document or a text file\x1b[0m\r\n");
         continue;
       }
       try {

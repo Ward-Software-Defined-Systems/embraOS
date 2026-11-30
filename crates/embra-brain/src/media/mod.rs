@@ -10,6 +10,9 @@
 //!   `/embra/workspace/uploads/`, handled by path.
 //! - `offer`: a workspace file handed to the operator as a download
 //!   (`file_offer`, `/download`, the `GetFile` RPC).
+//! - `documents`: PDF, Word, Excel, PowerPoint and OpenDocument files,
+//!   told by their content and read by confined readers (`document_read`,
+//!   `image_view`'s `page`, the uploads).
 //!
 //! Images NEVER ride a `String` path: not the tool-result text (the 2 MiB
 //! byte cap would cut a base64 payload silently), not the persisted turn
@@ -18,7 +21,6 @@
 //! per-provider wire blocks, and persist as `AttachmentRef`s pointing at
 //! the store.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the document_read tool and the uploads use it; they come in the commits that follow"))]
 pub mod documents;
 pub mod ingest;
 pub mod offer;

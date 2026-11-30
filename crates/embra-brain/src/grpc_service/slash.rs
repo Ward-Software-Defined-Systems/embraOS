@@ -1565,13 +1565,14 @@ pub(super) async fn handle_attach_command(
         }
         arg => {
             let is_id = media::store::parse_media_id(arg).is_ok();
-            // A path that does not start like an image is a text file:
-            // staged by its path, read again when the turn is sent. The
-            // read is not jailed, like an image path or `file_read`.
+            // A path that does not start like an image is a document (its
+            // reader probes it) or a text file: staged by its path, read
+            // again when the turn is sent. The read is not jailed, like an
+            // image path or `file_read`.
             if !is_id {
                 let resolved = media::store::resolve_read_path(arg);
                 if !media::text::looks_like_an_image(&resolved).await {
-                    match media::text::read_text_file(&resolved).await {
+                    match media::text::read_attached(&resolved).await {
                         Ok((upload, _)) => {
                             let (count, images) = {
                                 let mut mgr = session_mgr.write().await;
@@ -1583,13 +1584,15 @@ pub(super) async fn handle_attach_command(
                                     media::text::file_ref_frame(&upload, "attached", false, "", ""),
                                 )),
                             })).await;
-                            info!(target: "media", session = %session, path = %upload.path.display(), staged = count, "text file staged via /attach");
+                            info!(target: "media", session = %session, path = %upload.path.display(), staged = count, "file staged via /attach");
+                            let kind = media::documents::Format::of_media_type(&upload.media_type)
+                                .map_or(upload.media_type.as_str(), |f| f.name());
                             send(
                                 format!(
                                     "Attached {} ({} KB, {}) — {} attachment(s) will be sent with your next message. /attach list · /attach clear",
                                     upload.name,
                                     upload.bytes / 1024,
-                                    upload.media_type,
+                                    kind,
                                     count + images
                                 ),
                                 SystemMessageType::Info,

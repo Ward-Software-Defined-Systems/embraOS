@@ -59,8 +59,22 @@ pub enum OfficeReader {
 }
 
 impl OfficeReader {
-    /// The brain's own binary, by the path the kernel ran it from.
+    /// The reader the brain uses: its own binary. In a unit test of the
+    /// brain, which has no binary of the brain's to start, the readers run
+    /// in the test's process.
     pub fn system() -> Self {
+        #[cfg(test)]
+        {
+            OfficeReader::InProcess
+        }
+        #[cfg(not(test))]
+        {
+            Self::this_binary()
+        }
+    }
+
+    /// The brain's own binary, by the path the kernel ran it from.
+    pub fn this_binary() -> Self {
         Self::with_program(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/embra-brain")))
     }
 
@@ -122,7 +136,7 @@ mod tests {
 
     #[test]
     fn the_reader_the_os_starts_is_the_brains_own_binary() {
-        let OfficeReader::Child { program, limits, wall } = OfficeReader::system() else { panic!("a child") };
+        let OfficeReader::Child { program, limits, wall } = OfficeReader::this_binary() else { panic!("a child") };
         assert_eq!(program, std::env::current_exe().unwrap());
         assert_eq!((limits, wall), (READER_LIMITS, READER_WALL));
     }

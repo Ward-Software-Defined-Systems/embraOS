@@ -148,6 +148,22 @@ impl Format {
         }
     }
 
+    /// The extension a stored upload of the format is named with when its
+    /// name gives none.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Pdf => "pdf",
+            Format::Docx => "docx",
+            Format::Xlsx => "xlsx",
+            Format::Xlsb => "xlsb",
+            Format::Xls => "xls",
+            Format::Pptx => "pptx",
+            Format::Odt => "odt",
+            Format::Ods => "ods",
+            Format::Odp => "odp",
+        }
+    }
+
     /// The format a recorded media type names.
     pub fn of_media_type(media_type: &str) -> Option<Format> {
         Format::ALL.into_iter().find(|f| f.media_type() == media_type)
@@ -186,6 +202,55 @@ pub enum DocumentRefusal {
     /// The reader cannot run here (a development host without Poppler).
     #[error("{name} was not read: {what}")]
     Unavailable { name: String, what: String },
+}
+
+/// The two readers: Poppler for a PDF, the brain's own for the rest.
+pub struct Readers {
+    pub poppler: pdf::Poppler,
+    pub office: child::OfficeReader,
+}
+
+/// What a probe says of a document: its format, its count of pages,
+/// slides or sheets, its title.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Probed {
+    pub format: Format,
+    pub parts: Option<u32>,
+    pub title: Option<String>,
+}
+
+impl Probed {
+    /// The caption an upload's frame carries: "PDF, 34 pages".
+    pub fn caption(&self) -> String {
+        match (self.parts, self.format.parts()) {
+            (Some(n), Some(kind)) => format!("{}, {n} {}", self.format.name(), if n == 1 { kind.trim_end_matches('s') } else { kind }),
+            _ => self.format.name().to_string(),
+        }
+    }
+}
+
+impl Readers {
+    /// The image's programs and the brain's own binary.
+    pub fn system() -> Self {
+        Self { poppler: pdf::Poppler::system(), office: child::OfficeReader::system() }
+    }
+
+    /// What the document on `input` is, read no further than it takes to
+    /// say so, or why it is not read: a `.doc`, a `.ppt`, a protected or a
+    /// damaged file.
+    pub async fn probe(&self, name: &str, input: Input<'_>, container: Container) -> Result<Probed, DocumentRefusal> {
+        match container {
+            Container::Pdf => {
+                let info = self.poppler.info(name, input, None).await?;
+                Ok(Probed { format: Format::Pdf, parts: Some(info.pages), title: info.title })
+            }
+            Container::Zip | Container::Ole => {
+                let request = office::Request { op: office::Op::Probe, first: None, last: None, stop_after: 0 };
+                let r = self.office.ask(name, input, &request).await?;
+                Ok(Probed { format: r.format, parts: r.parts, title: r.title })
+            }
+        }
+    }
 }
 
 /// What a reader is handed on its stdin.

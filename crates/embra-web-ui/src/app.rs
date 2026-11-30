@@ -134,10 +134,12 @@ const fn sel(label: &'static str, choices: &'static [&'static str], req: bool) -
 
 // Choices beginning with '(' are sentinels → treated as "no argument"
 // (e.g. show current status) rather than a literal value.
-/// What the pickers offer: images, text by type, and the text extensions
-/// browsers leave untyped (`.md` comes with an empty type). Mirrored by
+/// What the pickers offer: images, text by type, the text extensions
+/// browsers leave untyped (`.md` comes with an empty type), and the
+/// documents the brain reads (and the two it refuses by name, `.doc` and
+/// `.ppt`, so that its sentence reaches the operator). Mirrored by
 /// `embra-term.js` for drops and pastes and by the chat composer.
-pub const ACCEPT: &str = "image/*,text/*,application/json,.md,.markdown,.txt,.csv,.json,.jsonl,.yaml,.yml,.toml,.pem,.crt";
+pub const ACCEPT: &str = "image/*,text/*,application/json,.md,.markdown,.txt,.csv,.json,.jsonl,.yaml,.yml,.toml,.pdf,.docx,.docm,.xlsx,.xlsm,.xlsb,.xls,.pptx,.pptm,.odt,.ods,.odp,.doc,.ppt,.pem,.crt";
 
 /// What an uploaded certificate file asks for: not an attachment to a
 /// message, but the `/ca import` of the file where it landed, which shows

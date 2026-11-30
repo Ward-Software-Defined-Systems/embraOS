@@ -168,7 +168,7 @@ pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body:
     if body.len() > MEDIA_UPLOAD_MAX {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("image is {} bytes; the limit is {} bytes", body.len(), MEDIA_UPLOAD_MAX),
+            format!("the upload is {} bytes; the limit is {} bytes", body.len(), MEDIA_UPLOAD_MAX),
         );
     }
     let name: String = percent_decode(header_str(&headers, "x-embra-name"))
@@ -351,10 +351,11 @@ mod tests {
 
     /// The attach list lives in three places of the UI: the picker's
     /// `accept` (`app::ACCEPT`), the composer's check (`chat.rs`
-    /// `TEXT_EXTENSIONS`) and the terminal's drop handler (`embra-term.js`
-    /// `TEXT_EXT`). A browser leaves these extensions untyped, so a name
-    /// missing from one copy is refused on that surface and taken on the
-    /// others. The three name the same extensions, in the same order.
+    /// `ATTACH_EXTENSIONS`) and the terminal's drop handler (`embra-term.js`
+    /// `ATTACH_EXT`). A browser leaves the text extensions untyped and types
+    /// a document as neither image nor text, so a name missing from one copy
+    /// is refused on that surface and taken on the others. The three name
+    /// the same extensions, in the same order.
     #[test]
     fn the_three_copies_of_the_attach_list_name_the_same_extensions() {
         let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-web-ui");
@@ -375,11 +376,14 @@ mod tests {
             .filter(|s| s.starts_with('.'))
             .map(str::to_string)
             .collect();
-        let composer = quoted(line_with(&read("src/chat.rs"), "const TEXT_EXTENSIONS: &[&str]"));
-        let terminal = quoted(line_with(&read("assets/embra-term.js"), "const TEXT_EXT = ["));
+        let composer = quoted(line_with(&read("src/chat.rs"), "const ATTACH_EXTENSIONS: &[&str]"));
+        let terminal = quoted(line_with(&read("assets/embra-term.js"), "const ATTACH_EXT = ["));
         assert_eq!(picker, composer, "the picker and the composer");
         assert_eq!(composer, terminal, "the composer and the terminal");
         assert!(composer.iter().any(|e| e == ".jsonl"), "a knowledge dump part attaches");
+        for e in [".pdf", ".docx", ".xlsx", ".xls", ".pptx", ".odt", ".ods", ".odp", ".doc", ".ppt"] {
+            assert!(composer.iter().any(|c| c == e), "{e} attaches, read or refused by the brain");
+        }
     }
 }
 

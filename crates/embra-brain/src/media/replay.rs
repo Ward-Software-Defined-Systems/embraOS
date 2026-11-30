@@ -15,7 +15,10 @@
 //! [`TEXT_HISTORY_MAX_BYTES`], counting what goes inline (at most
 //! [`TEXT_INLINE_MAX`] per file): a file inside it is read again and
 //! rendered as on the turn it arrived; one past it, or gone, becomes a
-//! placeholder that names `file_read`.
+//! placeholder that names `file_read`. A document's ref replays as the
+//! block it rode in on, rendered from the ref alone: no file is read and no
+//! reader runs, and the block is outside the text ceiling (it holds none of
+//! the document's text).
 //!
 //! Assistant turns never get image blocks (the APIs reject them); their
 //! refs are display/transcript state only.
@@ -94,6 +97,8 @@ pub async fn history_to_api(
                     count += 1;
                     bytes += r.bytes;
                 }
+            } else if super::documents::is_document_media_type(&r.media_type) {
+                inline[ti][ri] = true;
             } else if text_bytes + inline_text_cost(r) <= TEXT_HISTORY_MAX_BYTES {
                 inline[ti][ri] = true;
                 text_bytes += inline_text_cost(r);
@@ -113,6 +118,18 @@ pub async fn history_to_api(
         let mut has_image_ref = false;
         for (ri, r) in m.attachment_refs().iter().enumerate() {
             if !r.is_image() {
+                if super::documents::is_document_media_type(&r.media_type) {
+                    files.push((
+                        TextUpload {
+                            name: r.name.clone(),
+                            path: std::path::PathBuf::from(&r.path),
+                            bytes: r.bytes,
+                            media_type: r.media_type.clone(),
+                        },
+                        String::new(),
+                    ));
+                    continue;
+                }
                 if inline[ti][ri] {
                     match text::read_text_file(std::path::Path::new(&r.path)).await {
                         Ok(read) => files.push(read),
@@ -394,6 +411,31 @@ mod tests {
                 .join("|"),
             other => user_text(other),
         }
+    }
+
+    /// A document's ref replays as the block it rode in on, from the ref
+    /// alone: the file is not read (here it does not exist), no reader runs,
+    /// and the block, which holds none of the document's text, is outside
+    /// the text ceiling.
+    #[tokio::test]
+    async fn history_to_api_replays_a_document_as_its_block_without_reading_it() {
+        let tmp = TempDir::new();
+        let store = MediaStore::at(&tmp.0);
+        let doc = AttachmentRef {
+            id: String::new(),
+            name: "paper.pdf".into(),
+            media_type: crate::media::documents::Format::Pdf.media_type().into(),
+            width: 0,
+            height: 0,
+            bytes: 900 * 1024 * 1024,
+            path: tmp.0.join("not-there.pdf").display().to_string(),
+        };
+        let out = history_to_api(&store, &[Message::user_with_attachments("summarize", vec![doc.clone()])], MEDIA_HISTORY_MAX_BYTES).await;
+        let t = user_text(&out[0]);
+        let upload = TextUpload { name: doc.name.clone(), path: doc.path.clone().into(), bytes: doc.bytes, media_type: doc.media_type.clone() };
+        let block = text::render_attached_files(&[(upload, String::new())]);
+        assert_eq!(t, format!("{block}\nsummarize"), "the block, as on the turn it arrived, ahead of the words");
+        assert!(!t.contains("not inlined"), "{t}");
     }
 
     #[tokio::test]

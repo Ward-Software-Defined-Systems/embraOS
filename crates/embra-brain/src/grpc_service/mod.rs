@@ -579,15 +579,38 @@ impl BrainService for BrainGrpcService {
         let req = request.into_inner();
         if req.data.len() > media::MEDIA_UPLOAD_MAX {
             return Err(Status::resource_exhausted(format!(
-                "image is {} bytes; the limit is {} bytes",
+                "the upload is {} bytes; the limit is {} bytes",
                 req.data.len(),
                 media::MEDIA_UPLOAD_MAX
             )));
         }
         if media::ingest::sniff(&req.data).is_none() {
-            // Not an image: a text file lands in uploads/ under its name,
-            // or the upload is refused with the reason.
+            // Not an image: a document its reader probes (and refuses with
+            // the reason when it is a .doc, a .ppt, protected or damaged)
+            // or a text file lands in uploads/ under its name; anything else
+            // is refused with the reason.
             let dir = media::text::UploadsDir::default_dir();
+            if let Some(kind) = media::documents::container(&req.data) {
+                let name = req.name.trim();
+                let shown = if name.is_empty() { "the upload" } else { name };
+                let probed = media::documents::Readers::system()
+                    .probe(shown, media::documents::Input::Bytes(&req.data), kind)
+                    .await
+                    .map_err(|refusal| Status::invalid_argument(refusal.to_string()))?;
+                let upload = dir.store_document(name, &req.data, probed.format).await.map_err(text_status)?;
+                info!(
+                    target: "media",
+                    path = %upload.path.display(),
+                    session = %req.session_name,
+                    bytes = upload.bytes,
+                    format = probed.format.name(),
+                    "document upload stored"
+                );
+                return Ok(Response::new(PutMediaResponse {
+                    media: None,
+                    file: Some(media::text::file_ref_frame(&upload, "attached", false, "", &probed.caption())),
+                }));
+            }
             let name = if req.name.trim().is_empty() {
                 media::text::FALLBACK_NAME
             } else {
