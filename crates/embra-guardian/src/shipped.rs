@@ -109,6 +109,8 @@ pub const KNOWN_HTTP_REQUEST_SHA256: &[&str] = &[
     "68df41916507b6b8e82837ac4ca3350ab7884edd28f710d63da30b469f9b96f2",
     // 2026-10-31 (Embra #24): the inject helper's ingestion class; the source names the build
     "3d4814a3b865fae984f0d6f32fdcc806f0e2218c7011f6072682be1cbc674de0",
+    // 2026-12-01: save_to's file named for document_read beside image_view and file_offer
+    "d69322f64bf5115b0f6aa464ba54948496c433f9acf9b500b3cc4cda2964e250",
 ];
 
 /// Every version of the `websocket` module the project has shipped,
