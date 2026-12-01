@@ -642,6 +642,12 @@ mod tests {
         let note = tmp.0.join("note.md");
         std::fs::write(&note, "# hi\n").unwrap();
         assert_eq!(read_attached(&note).await.unwrap().1, "# hi\n");
+        // A note that names a PDF's header near its start is read as the
+        // text it is, and no reader is asked.
+        let about = tmp.0.join("about-pdf.md");
+        std::fs::write(&about, "# PDFs\n\nA PDF's first line is %PDF-1.7.\n").unwrap();
+        let (u, text) = read_attached(&about).await.unwrap();
+        assert_eq!((u.media_type.as_str(), text.as_str()), ("text/markdown", "# PDFs\n\nA PDF's first line is %PDF-1.7.\n"));
         // An old Word file is refused by name; a binary that is neither is refused.
         let ole = {
             use std::io::Write;

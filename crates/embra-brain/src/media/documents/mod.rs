@@ -32,7 +32,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::tools::ChildLimits;
 
 /// How much of a file's head a container is told from: a PDF's header may
-/// stand anywhere in its first KiB, as Poppler takes it.
+/// stand anywhere in its first KiB, as Poppler takes it (`container` says
+/// when it counts there).
 pub const HEAD_BYTES: usize = 1024;
 
 /// What a reader may use. My estimates, not requirements: a document that
@@ -64,10 +65,16 @@ pub enum Container {
     Ole,
 }
 
-/// The container a file's head says it is, or none.
+/// The container a file's head says it is, or none. A PDF's header counts
+/// at the start, and further into the first KiB (where Poppler takes it)
+/// only when that KiB is not plain text: a note or a program that names
+/// `%PDF-` near its start is text, and is read as text. A PDF behind a
+/// prefix of plain text whose first KiB holds no other byte is taken for
+/// text as well; a PDF's own bytes (the binary comment after its header,
+/// its streams) are not text.
 pub fn container(head: &[u8]) -> Option<Container> {
     let head = &head[..head.len().min(HEAD_BYTES)];
-    if head.windows(5).any(|w| w == b"%PDF-") {
+    if head.starts_with(b"%PDF-") || (head.windows(5).any(|w| w == b"%PDF-") && !plain_text(head)) {
         Some(Container::Pdf)
     } else if head.starts_with(b"PK\x03\x04") {
         Some(Container::Zip)
@@ -76,6 +83,17 @@ pub fn container(head: &[u8]) -> Option<Container> {
     } else {
         None
     }
+}
+
+/// A head that reads as UTF-8 without a NUL byte, as the text gate takes a
+/// file (`media::text::classify_text`); a character cut by the end of the
+/// window is allowed, since the window ends where it ends.
+fn plain_text(head: &[u8]) -> bool {
+    !head.contains(&0)
+        && match std::str::from_utf8(head) {
+            Ok(_) => true,
+            Err(e) => e.error_len().is_none(),
+        }
 }
 
 /// A format embraOS reads. A macro-enabled twin (.docm, .xlsm, .pptm) is
@@ -420,10 +438,16 @@ mod tests {
     #[test]
     fn a_container_is_told_by_its_first_bytes_and_never_by_its_name() {
         assert_eq!(container(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"), Some(Container::Pdf));
-        // Poppler takes a header anywhere in the first KiB.
+        // At the start, a header is a PDF's whatever follows it.
+        assert_eq!(container(b"%PDF-1.4\nplain text after the header\n"), Some(Container::Pdf));
+        // Poppler takes a header anywhere in the first KiB: behind a
+        // prefix, with a PDF's binary comment after it.
         let mut late = vec![b' '; 1000];
-        late.extend_from_slice(b"%PDF-1.4\n");
+        late.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
         assert_eq!(container(&late), Some(Container::Pdf));
+        let mut behind_bytes = vec![0u8, 0xff, 0x10];
+        behind_bytes.extend_from_slice(b"%PDF-1.4\n");
+        assert_eq!(container(&behind_bytes), Some(Container::Pdf));
         let mut too_late = vec![b' '; HEAD_BYTES];
         too_late.extend_from_slice(b"%PDF-1.4\n");
         assert_eq!(container(&too_late), None);
@@ -434,6 +458,27 @@ mod tests {
         assert_eq!(container(b"\x89PNG\r\n\x1a\n"), None);
         assert_eq!(container(b"# notes\n"), None);
         assert_eq!(container(b""), None);
+    }
+
+    /// A text that names a PDF's header in its first KiB (a note on the
+    /// format, a program that writes PDFs) is text: before, it was taken
+    /// for a PDF, handed to Poppler and refused as a damaged one at an
+    /// upload, at `/attach` and by `document_read`.
+    #[test]
+    fn a_text_that_names_a_pdf_header_is_text_and_not_a_pdf() {
+        assert_eq!(container(b"# How a PDF begins\n\nIts first line is %PDF-1.7, then a comment of binary bytes.\n"), None);
+        assert_eq!(container(b"#!/usr/bin/env python3\nHEADER = b\"%PDF-1.4\\n\"\n"), None);
+        assert_eq!(container("Un PDF commence par « %PDF- ».\n".as_bytes()), None);
+        // The window's last character cut in two is still text.
+        let mut cut = b"%PDF- is named here; ".to_vec();
+        cut.insert(0, b'#');
+        cut.resize(HEAD_BYTES - 1, b'.');
+        cut.extend_from_slice("é and more".as_bytes());
+        assert!(std::str::from_utf8(&cut[..HEAD_BYTES]).is_err(), "the window ends inside the é");
+        assert_eq!(container(&cut), None);
+        // A NUL byte or a byte that is no UTF-8 makes the head a PDF's.
+        assert_eq!(container(b"# a note\x00 %PDF-1.4\n"), Some(Container::Pdf));
+        assert_eq!(container(b"# a note \xff %PDF-1.4\n"), Some(Container::Pdf));
     }
 
     #[test]
