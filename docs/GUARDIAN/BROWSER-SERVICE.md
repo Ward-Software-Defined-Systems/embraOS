@@ -178,8 +178,8 @@ Ask in plain language; these are the inputs Embra sends:
   picture.
 - **A PDF** (`/pdf`):
   `{"url":"https://browser.example.lan/pdf","method":"POST","json":{"url":"https://example.com/","options":{"printBackground":true,"format":"A4"}},"save_to":"files/example.pdf"}`,
-  then `file_offer` on that path for a download in the web console. Nothing
-  reads a PDF for the model.
+  then `document_read` on that path for its text, `image_view` with `page`
+  for a page as a picture, or `file_offer` for a download in the web console.
 
 ### A session over several calls
 
