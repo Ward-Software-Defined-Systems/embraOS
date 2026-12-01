@@ -8,7 +8,8 @@
 //! And the stylesheet to the list: a block for every font in the list's
 //! order, the default the look the page always had, an `@font-face` for
 //! every face and no other, every family named through a token, every size
-//! a token of the page's scale, the terminal's size the list's default.
+//! a token of the page's scale, the terminal's size the list's default. And
+//! the terminal's box to the screen, whatever the size.
 
 use crate::theme_contract::{rules, size_tokens, CSS, STRIP, TERMINAL_PAGE};
 use embra_tools_core::font::{Style, DEFAULT_SIZE, FONTS, TYPEFACES};
@@ -203,4 +204,42 @@ fn every_text_size_is_a_token_of_the_pages_scale_and_the_terminals_is_the_lists_
     let sizes = rules().into_iter().find(|(at, s, _)| at.is_empty() && s == ":root").expect("the block of sizes").2;
     assert_eq!(token(&sizes, "--font-scale"), Some("1"), "the page's own sizes at the default");
     assert_eq!(token(&sizes, "--term-fs"), Some(format!("{DEFAULT_SIZE}px").as_str()), "the terminal's default is the list's");
+}
+
+/// The value a rule gives a property: its last declaration of it.
+fn declared<'a>(declarations: &'a str, property: &str) -> Option<&'a str> {
+    declarations.split(';').rev().find_map(|d| d.split_once(':').filter(|(p, _)| p.trim() == property).map(|(_, v)| v.trim()))
+}
+
+/// The terminal's box is the screen's at every size, and never grows with
+/// what it holds. The fit gives the terminal as many rows and columns as
+/// its box holds (`addon-fit.js`, `proposeDimensions`: the computed size of
+/// `#embra-term`), which is all of `.term-wrap`, the flex item that takes
+/// what `.main` leaves, and `.main` is the shell's `1fr` row and column. A
+/// `1fr` track and a flex item are never smaller than what they hold unless
+/// they say `min-height: 0` (`min-width: 0` across). Without it a terminal
+/// larger than its box (a size raised while the page stands, until the fit
+/// has run) grows the row, the page scrolls, and the fit, measuring a box
+/// that grew around the terminal, keeps the rows it had. A page loaded
+/// again fitted, since xterm starts at 24 rows.
+#[test]
+fn the_terminals_box_is_the_screens_and_never_grows_with_what_it_holds() {
+    let rules = rules();
+    let rule = |selector: &str| {
+        rules
+            .iter()
+            .find(|(at, s, _)| at.is_empty() && s == selector)
+            .map(|(_, _, declarations)| declarations.as_str())
+            .unwrap_or_else(|| panic!("a rule for `{selector}`"))
+    };
+    for (selector, property, value) in [
+        (".main", "min-height", "0"),
+        (".main", "min-width", "0"),
+        (".term-wrap", "flex", "1"),
+        (".term-wrap", "min-height", "0"),
+        ("#embra-term", "height", "100%"),
+        ("#embra-term", "width", "100%"),
+    ] {
+        assert_eq!(declared(rule(selector), property), Some(value), "`{selector}` says `{property}: {value}`, or the terminal's box grows with the terminal");
+    }
 }

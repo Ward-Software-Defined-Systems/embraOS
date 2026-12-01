@@ -384,8 +384,14 @@ button.btn.ghost:hover { border-color: var(--accent); color: var(--accent); }
   box-shadow: 0 6px 18px color-mix(in srgb, var(--shadow) 45%, transparent); }
 
 /* ── Main / terminal ───────────────────────────────────── */
+/* `.main` is the shell's `1fr` row and column, and a `1fr` track is never
+   smaller than what its item holds unless the item says `min-height: 0`
+   (`min-width: 0` across). Without it a terminal larger than its box (a
+   size raised while the page stands, until the fit has run) grows the row
+   and scrolls the page, and the fit, measuring a box that grew around the
+   terminal, keeps the rows it had (font_contract.rs). */
 .main { grid-area: main; display: flex; flex-direction: column;
-  padding: 14px; gap: 12px; min-width: 0; position: relative; }
+  padding: 14px; gap: 12px; min-width: 0; min-height: 0; position: relative; }
 /* The tool sheet: the call the operator opened, over the left part of the
    terminal. Absolute inside `.main`, so the grid and the PTY keep their
    size; under the palette (50) and the strip's tooltip (40). */
