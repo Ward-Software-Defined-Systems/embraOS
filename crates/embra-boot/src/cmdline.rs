@@ -57,19 +57,20 @@ impl KioskMode {
         }
     }
 }
-/// How the display console's page is drawn. WebKit's own default is Skia's
-/// GPU backend, with painting threads of its own; in this image the GL under
-/// it is software (`kms_swrast`), and the display console asks WebKit for
-/// Skia's CPU code instead. `embra.kioskpaint=gpu` is WebKit's default for
-/// one boot.
+/// How the display console's page is drawn. The display console leaves
+/// WebKit its default: the page's layers painted by CPU threads and by GPU
+/// threads beside them, on a GL that is software in this image
+/// (`kms_swrast`). `embra.kioskpaint=cpu` asks WebKit for its CPU painting
+/// alone for one boot. A 2D canvas is drawn through Skia's GPU backend
+/// either way: WebKit accelerates a canvas whatever that switch says.
 pub const KIOSK_PAINT_KEY: &str = "embra.kioskpaint";
 
 /// What `embra.kioskpaint=` asks of the display console's drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KioskPaint {
-    /// Skia's CPU code: what the display console draws with.
+    /// The layers painted by Skia's CPU code alone.
     Cpu,
-    /// Skia's GPU backend: WebKit's default.
+    /// WebKit's default: what the display console draws with.
     Gpu,
 }
 
@@ -386,9 +387,9 @@ impl Cmdline {
     }
 
     /// `embra.kioskpaint=cpu|gpu`, how the display console's page is drawn;
-    /// the last value that is one of the two, and Skia's CPU code without one.
+    /// the last value that is one of the two, and WebKit's default without one.
     pub fn kiosk_paint(&self) -> KioskPaint {
-        self.values(KIOSK_PAINT_KEY).filter_map(KioskPaint::parse).last().unwrap_or(KioskPaint::Cpu)
+        self.values(KIOSK_PAINT_KEY).filter_map(KioskPaint::parse).last().unwrap_or(KioskPaint::Gpu)
     }
 }
 
@@ -655,22 +656,22 @@ mod display_console_tests {
         for key in [KIOSK_KEY, KEYBOARD_KEY, KIOSK_MODE_KEY, KIOSK_SCALE_KEY, KIOSK_PAINT_KEY] {
             assert!(list.lines().any(|l| l.trim_start().starts_with(&format!("echo \"  {key}="))), "the list has no line for {key}");
         }
-        assert!(list.contains(&format!("echo \"  {KIOSK_PAINT_KEY}=gpu ")), "the one value that asks for something");
+        assert!(list.contains(&format!("echo \"  {KIOSK_PAINT_KEY}=cpu ")), "the one value that asks for something");
     }
 
-    /// The display console draws with Skia's CPU code unless the line asks
-    /// for WebKit's default, and a value that is neither word asks nothing.
+    /// The display console draws as WebKit does by default unless the line
+    /// asks for the CPU painting, and a value that is neither word asks nothing.
     #[test]
     fn the_drawing_knob_takes_cpu_or_gpu_and_the_last_well_formed_one_wins() {
-        assert_eq!(Cmdline::parse("embra.web=1").kiosk_paint(), KioskPaint::Cpu, "without the knob");
+        assert_eq!(Cmdline::parse("embra.web=1").kiosk_paint(), KioskPaint::Gpu, "without the knob");
         assert_eq!(Cmdline::parse("embra.kioskpaint=gpu").kiosk_paint(), KioskPaint::Gpu);
         assert_eq!(Cmdline::parse("embra.kioskpaint=cpu").kiosk_paint(), KioskPaint::Cpu);
         assert_eq!(Cmdline::parse("embra.kioskpaint=gpu embra.kioskpaint=cpu").kiosk_paint(), KioskPaint::Cpu, "the last occurrence");
         assert_eq!(Cmdline::parse("embra.kioskpaint=cpu embra.kioskpaint=gpu").kiosk_paint(), KioskPaint::Gpu);
-        for line in ["embra.kioskpaint=GPU", "embra.kioskpaint=1", "embra.kioskpaint=", "embra.kioskpaint=gpu,cpu", "embra.kioskpaint=hardware"] {
-            assert_eq!(Cmdline::parse(line).kiosk_paint(), KioskPaint::Cpu, "{line}");
+        for line in ["embra.kioskpaint=CPU", "embra.kioskpaint=1", "embra.kioskpaint=", "embra.kioskpaint=cpu,gpu", "embra.kioskpaint=software"] {
+            assert_eq!(Cmdline::parse(line).kiosk_paint(), KioskPaint::Gpu, "{line}");
         }
-        assert_eq!(Cmdline::parse("embra.kioskpaint=gpu embra.kioskpaint=fast").kiosk_paint(), KioskPaint::Gpu, "a word that is neither is passed over");
+        assert_eq!(Cmdline::parse("embra.kioskpaint=cpu embra.kioskpaint=fast").kiosk_paint(), KioskPaint::Cpu, "a word that is neither is passed over");
     }
 
     #[test]

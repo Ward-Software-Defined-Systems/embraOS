@@ -462,8 +462,8 @@ impl Supervisor {
                     let width = mode.map_or_else(|| display_width_px(drm), |(w, _)| w);
                     let scale = self.cmdline.kiosk_scale().unwrap_or_else(|| device_scale(width));
                     let paint = self.cmdline.kiosk_paint();
-                    if paint == KioskPaint::Gpu {
-                        info!("Display console: the page is drawn by Skia's GPU backend, WebKit's default (embra.kioskpaint=gpu)");
+                    if paint == KioskPaint::Cpu {
+                        info!("Display console: the page's layers are painted by Skia's CPU code alone (embra.kioskpaint=cpu)");
                     }
                     self.add_service(ServiceDef {
                         name: "embra-kiosk".to_string(),
@@ -1403,7 +1403,8 @@ fn banner_token_note(stored: bool, kiosk: bool) -> String {
 /// the web process down a path the nested display does not serve), the
 /// writable homes on the ephemeral tmpfs, the keyboard layout, the video
 /// mode when the display console asks for one (`kiosk_video_mode`), and
-/// how the page is drawn (`KIOSK_CPU_PAINT_ENV`).
+/// WebKit's CPU painting when the kernel line asks for it
+/// (`KIOSK_CPU_PAINT_ENV`).
 fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint: KioskPaint) -> Vec<(String, String)> {
     let mut env = vec![
         (KIOSK_URL_ENV.to_string(), kiosk_url(token)),
@@ -1425,14 +1426,17 @@ fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint:
     env
 }
 
-/// WebKit's switch for Skia's CPU code (`WebProcessGLib.cpp`: any value but
-/// `0` turns accelerated buffers off in the web process). WebKit's default
-/// is Skia's GPU backend with painting threads of its own, and in this
-/// image the GL under it is software: GPU code with no GPU. That backend's
-/// resource cache is where a display console's renderer died on a machine
-/// (a bounds check in `GrResourceCache::refAndMakeResourceMRU`), so the
-/// display console draws with the CPU code; the screen is still composed
-/// through GL. `embra.kioskpaint=gpu` leaves the variable out for one boot.
+/// WebKit's switch for Skia's CPU painting (`WebProcessGLib.cpp`: any value
+/// but `0` turns accelerated buffers off in the web process, and with them
+/// the GPU painting threads). WebKit's default, which the display console
+/// keeps, paints a page's layers with CPU threads and with GPU threads beside
+/// them; in this image the GL under the GPU ones is software. A 2D canvas
+/// stays on Skia's GPU backend with the switch or without it (WebKit
+/// accelerates a canvas whatever it says, `ImageBufferSkiaAcceleratedBackend.cpp`),
+/// and the terminal and the activity strip are canvases. A display console's
+/// renderer was lost in that backend's resource cache on a machine (a bounds
+/// check in `GrResourceCache::refAndMakeResourceMRU`, on the main thread).
+/// `embra.kioskpaint=cpu` sets the switch for one boot.
 const KIOSK_CPU_PAINT_ENV: &str = "WEBKIT_SKIA_ENABLE_CPU_RENDERING";
 
 /// A service's log for the run that starts now, with the log of the run
@@ -2742,21 +2746,22 @@ mod display_console_tests {
         assert!(forces("video=efifb:mode=3"));
     }
 
-    /// The page is drawn by Skia's CPU code: WebKit is told so in the
-    /// display console's environment on every boot, and `embra.kioskpaint=gpu`
-    /// leaves WebKit its own default for the one boot that carries it.
+    /// The page is drawn as WebKit draws it by default: the display console's
+    /// environment carries no switch, and `embra.kioskpaint=cpu` asks WebKit
+    /// for its CPU painting in the one boot that carries it.
     #[test]
-    fn the_display_console_draws_with_skias_cpu_code_unless_the_line_asks_for_webkits_default() {
+    fn the_display_console_draws_as_webkit_does_by_default_unless_the_line_asks_for_the_cpu_painting() {
         let paint = |line: &str| {
             let sup = registered(line, true, true);
             let kiosk = sup.services.iter().find(|s| s.def.name == "embra-kiosk").expect("the kiosk");
             kiosk.def.env.iter().find(|(k, _)| k == "WEBKIT_SKIA_ENABLE_CPU_RENDERING").map(|(_, v)| v.clone())
         };
-        assert_eq!(paint("embra.web=1").as_deref(), Some("1"), "without the knob");
+        assert_eq!(paint("embra.web=1"), None, "without the knob: WebKit's default, the variable is not there at all");
         assert_eq!(paint("embra.web=1 embra.kioskpaint=cpu").as_deref(), Some("1"));
-        assert_eq!(paint("embra.web=1 embra.kioskpaint=gpu"), None, "WebKit's default: the variable is not there at all");
-        assert_eq!(paint("embra.web=1 embra.kioskpaint=fast").as_deref(), Some("1"), "a word that is neither asks nothing");
+        assert_eq!(paint("embra.web=1 embra.kioskpaint=gpu"), None);
+        assert_eq!(paint("embra.web=1 embra.kioskpaint=fast"), None, "a word that is neither asks nothing");
         assert_eq!(paint("embra.web=1 embra.kioskpaint=gpu embra.kioskpaint=cpu").as_deref(), Some("1"), "the last occurrence");
+        assert_eq!(paint("embra.web=1 embra.kioskpaint=cpu embra.kioskpaint=gpu"), None);
         // WebKit reads any value but "0" as the switch: the value given is "1".
         assert_eq!(KIOSK_CPU_PAINT_ENV, "WEBKIT_SKIA_ENABLE_CPU_RENDERING");
         // The other variables are the same either way.
