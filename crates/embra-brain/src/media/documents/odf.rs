@@ -410,5 +410,16 @@ mod tests {
         let answer = read_document(&doc, &Request { op: Op::Read, first: Some(2), last: None, stop_after: 1 << 20 });
         let Answer::Read(r) = answer else { panic!("{answer:?}") };
         assert_eq!(r.text, "## Slide 2: Extra (hidden)\n- Spare\n");
+        // Its template, whose media type extends the presentation's.
+        assert_eq!(rendered(&odf("application/vnd.oasis.opendocument.presentation-template", &body)).parts, Some(2));
+    }
+
+    /// A text template is read as the text it extends: its media type
+    /// begins with the text's.
+    #[test]
+    fn an_opendocument_text_template_reads_as_a_text() {
+        let r = rendered(&odf("application/vnd.oasis.opendocument.text-template", "<office:text><text:p>A template</text:p></office:text>"));
+        assert_eq!(r.text, "A template\n");
+        assert_eq!(r.title.as_deref(), Some("Field notes"));
     }
 }

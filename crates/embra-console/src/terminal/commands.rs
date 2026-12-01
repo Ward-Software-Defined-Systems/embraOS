@@ -69,7 +69,7 @@ Model:
   /embeddings backfill [--force]         Embed nodes that need it (local, ~55ms/node)
 
 Media:
-  /attach <id|path>              Attach an image or a text file (uploaded id, uploads/ path or any workspace path) to your next message
+  /attach <id|path>              Attach an image, a document or a text file (uploaded id, uploads/ path or any workspace path) to your next message
   /attach list | clear           Show or drop the staged attachments
   /download <path>               Hand a workspace file to your browser as a download
   /media                         Show the last image in the media pane (console-local)

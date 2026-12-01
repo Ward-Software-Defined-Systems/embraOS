@@ -519,6 +519,36 @@ pub(crate) mod tests {
         w.finish().unwrap().into_inner()
     }
 
+    /// The twins, the templates and the slide shows are read as their base
+    /// format, told by the content type `[Content_Types].xml` gives the main
+    /// part, never by an extension; the web console's attach list names
+    /// their extensions (embra-web
+    /// `the_three_copies_of_the_attach_list_name_the_same_extensions`).
+    #[test]
+    fn a_twin_a_template_and_a_slide_show_are_read_as_their_base_format() {
+        let types = |t: &str| format!(r#"<Types><Override PartName="/main.xml" ContentType="application/{t}"/></Types>"#);
+        for (t, format) in [
+            ("vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml", Format::Docx),
+            ("vnd.ms-word.document.macroEnabled.main+xml", Format::Docx),
+            ("vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml", Format::Docx),
+            ("vnd.ms-word.template.macroEnabledTemplate.main+xml", Format::Docx),
+            ("vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml", Format::Xlsx),
+            ("vnd.ms-excel.sheet.macroEnabled.main+xml", Format::Xlsx),
+            ("vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml", Format::Xlsx),
+            ("vnd.ms-excel.template.macroEnabled.main+xml", Format::Xlsx),
+            ("vnd.ms-excel.sheet.binary.macroEnabled.main", Format::Xlsb),
+            ("vnd.openxmlformats-officedocument.presentationml.presentation.main+xml", Format::Pptx),
+            ("vnd.ms-powerpoint.presentation.macroEnabled.main+xml", Format::Pptx),
+            ("vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml", Format::Pptx),
+            ("vnd.ms-powerpoint.slideshow.macroEnabled.main+xml", Format::Pptx),
+            ("vnd.openxmlformats-officedocument.presentationml.template.main+xml", Format::Pptx),
+            ("vnd.ms-powerpoint.template.macroEnabled.main+xml", Format::Pptx),
+        ] {
+            assert_eq!(office_format(&types(t)), Some(format), "{t}");
+        }
+        assert_eq!(office_format(&types("vnd.openxmlformats-officedocument.drawingml.chart+xml")), None);
+    }
+
     pub(crate) fn read_all(bytes: &[u8]) -> Answer {
         read_document(bytes, &Request { op: Op::Read, first: None, last: None, stop_after: 1 << 20 })
     }

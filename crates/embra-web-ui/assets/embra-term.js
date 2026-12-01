@@ -742,7 +742,7 @@
   // by type or by extension, a document by extension, or a file the
   // browser cannot type (the brain then decides, by the content).
   // Anything else is said so and skipped.
-  const ATTACH_EXT = [".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".xls", ".pptx", ".pptm", ".odt", ".ods", ".odp", ".doc", ".ppt", ".pem", ".crt"];
+  const ATTACH_EXT = [".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls", ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".odt", ".ott", ".ods", ".ots", ".odp", ".otp", ".doc", ".ppt", ".pem", ".crt"];
   function embraAcceptsFile(f) {
     const name = f.name.toLowerCase();
     return f.type.startsWith("image/") || f.type.startsWith("text/") ||

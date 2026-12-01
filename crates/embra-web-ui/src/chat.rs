@@ -229,7 +229,7 @@ enum Uploaded {
 /// it: the text files browsers leave untyped, and the documents the brain
 /// reads (or refuses by name); with the types in `app::ACCEPT`, what the
 /// picker, a drop or a paste may upload.
-const ATTACH_EXTENSIONS: &[&str] = &[".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".xls", ".pptx", ".pptm", ".odt", ".ods", ".odp", ".doc", ".ppt", ".pem", ".crt"];
+const ATTACH_EXTENSIONS: &[&str] = &[".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls", ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".odt", ".ott", ".ods", ".ots", ".odp", ".otp", ".doc", ".ppt", ".pem", ".crt"];
 
 fn accepts_file(file: &web_sys::File) -> bool {
     let t = file.type_();
@@ -527,7 +527,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("/embeddings backfill", "embed nodes that need it"),
     ]),
     ("Media", &[
-        ("/attach", "attach a workspace image or text file to your next message (needs id or path)"),
+        ("/attach", "attach a workspace image, document or text file to your next message (needs id or path)"),
         ("/attach list", "show the attachments staged for your next message"),
         ("/attach clear", "drop the staged attachments"),
         ("/download", "download a workspace file to this device (needs path)"),
@@ -2073,7 +2073,7 @@ where
                 title="Slash commands"
                 on:click=move |_| slashes_open.set(true)>"/"</button>
             <button class="ci-attach"
-                title="Attach an image or a text file"
+                title="Attach an image, a document or a text file"
                 disabled=move || !connected.get()
                 on:click=open_picker>"📎"</button>
             <input node_ref=file_ref type="file" accept=crate::app::ACCEPT multiple class="ci-file" on:change=on_files />

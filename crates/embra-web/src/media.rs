@@ -397,7 +397,15 @@ mod tests {
         assert_eq!(picker, composer, "the picker and the composer");
         assert_eq!(composer, terminal, "the composer and the terminal");
         assert!(composer.iter().any(|e| e == ".jsonl"), "a knowledge dump part attaches");
-        for e in [".pdf", ".docx", ".xlsx", ".xls", ".pptx", ".odt", ".ods", ".odp", ".doc", ".ppt"] {
+        // Every extension of a file the brain's readers take, by the content
+        // types and the OpenDocument media types they name
+        // (`embra-brain/src/media/documents/office.rs`: the macro-enabled
+        // twins, the templates and the slide shows among them), and the two
+        // it refuses by name: a name the list lacks is skipped by the page.
+        for e in [
+            ".pdf", ".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls", ".pptx", ".pptm",
+            ".ppsx", ".ppsm", ".potx", ".potm", ".odt", ".ott", ".ods", ".ots", ".odp", ".otp", ".doc", ".ppt",
+        ] {
             assert!(composer.iter().any(|c| c == e), "{e} attaches, read or refused by the brain");
         }
     }

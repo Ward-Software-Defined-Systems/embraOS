@@ -309,6 +309,20 @@ pub(crate) mod tests {
 
     const TYPES: &[u8] = br#"<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
 
+    /// An OpenDocument spreadsheet and its template are read by calamine:
+    /// the template's media type extends the spreadsheet's, and calamine
+    /// compares the spreadsheet's 46 bytes.
+    #[test]
+    fn an_opendocument_spreadsheet_and_its_template_read_as_sheets() {
+        let content = br#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:spreadsheet><table:table table:name="Counts"><table:table-row><table:table-cell office:value-type="string"><text:p>Site</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="3"><text:p>3</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        for mimetype in ["application/vnd.oasis.opendocument.spreadsheet", "application/vnd.oasis.opendocument.spreadsheet-template"] {
+            let manifest = format!(r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="{mimetype}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#);
+            let r = rendered(&zip_of(&[("mimetype", mimetype.as_bytes()), ("content.xml", content), ("META-INF/manifest.xml", manifest.as_bytes())]));
+            assert_eq!((r.format, r.parts), (Format::Ods, Some(1)), "{mimetype}");
+            assert!(r.text.contains("## Sheet 1: Counts") && r.text.contains("Site") && r.text.contains('3'), "{mimetype}: {}", r.text);
+        }
+    }
+
     /// A workbook of two sheets, the second hidden; dates by the built-in
     /// format 14; a sparse cell far out.
     pub(crate) fn xlsx() -> Vec<u8> {

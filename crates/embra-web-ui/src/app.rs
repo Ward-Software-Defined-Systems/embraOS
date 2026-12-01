@@ -139,7 +139,7 @@ const fn sel(label: &'static str, choices: &'static [&'static str], req: bool) -
 /// documents the brain reads (and the two it refuses by name, `.doc` and
 /// `.ppt`, so that its sentence reaches the operator). Mirrored by
 /// `embra-term.js` for drops and pastes and by the chat composer.
-pub const ACCEPT: &str = "image/*,text/*,application/json,.md,.markdown,.txt,.csv,.json,.jsonl,.yaml,.yml,.toml,.pdf,.docx,.docm,.xlsx,.xlsm,.xlsb,.xls,.pptx,.pptm,.odt,.ods,.odp,.doc,.ppt,.pem,.crt";
+pub const ACCEPT: &str = "image/*,text/*,application/json,.md,.markdown,.txt,.csv,.json,.jsonl,.yaml,.yml,.toml,.pdf,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.xlsb,.xls,.pptx,.pptm,.ppsx,.ppsm,.potx,.potm,.odt,.ott,.ods,.ots,.odp,.otp,.doc,.ppt,.pem,.crt";
 
 /// What an uploaded certificate file asks for: not an attachment to a
 /// message, but the `/ca import` of the file where it landed, which shows
@@ -290,8 +290,8 @@ const SPECS: &[Spec] = &[
         note: "Route every provider request through WSDS Local AI Gateway's unified listener. Blank = show. A URL is stored and turned on once the listener answers with its x-local-ai-gateway header; 'on' (checked the same way), 'off' (keeps the URL), 'reset'.",
         join: " ", guided: false,
         fields: &[t("URL / on / off / reset", "http(s)://host:4000 (blank = show)", false)] },
-    Spec { cmd: "/attach", title: "Attach an image or a text file",
-        note: "Stage an image or a text file for your next message: an uploaded media id or uploads/ path (📎 / drop / paste does this for you), or any workspace path. Blank = list staged; 'clear' = drop them.",
+    Spec { cmd: "/attach", title: "Attach an image, a document or a text file",
+        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (📎 / drop / paste does this for you), or any workspace path. Blank = list staged; 'clear' = drop them.",
         join: " ", guided: false,
         fields: &[t("Id or path", "att-… | uploads/notes.md | /embra/workspace/repos/x/shot.png | list | clear", false)] },
     Spec { cmd: "/download", title: "Download a workspace file",
@@ -755,11 +755,11 @@ pub fn App() -> impl IntoView {
                         on:click=move |_| palette_open.update(|b| *b = !*b)>
                         "⌘ Commands"
                     </button>
-                    // Media wave: pick an image or a text file → upload →
+                    // Media wave: pick an image, a document or a text file → upload →
                     // `/attach <id|path>` typed into the console. Drop/paste
                     // on the terminal do the same (embra-term.js).
                     <button class="btn ghost"
-                        title="Attach an image or a text file (or drop / paste one on the terminal)"
+                        title="Attach an image, a document or a text file (or drop / paste one on the terminal)"
                         on:click=move |_| {
                             if let Some(el) = attach_input.get() {
                                 el.click();
