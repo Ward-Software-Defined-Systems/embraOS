@@ -1486,7 +1486,22 @@ pub(super) async fn handle_download_command(args: &str, tx: &mpsc::Sender<Result
     }
 }
 
-/// `/attach <id|path>` — stage an image for the session's next message;
+/// What `/attach` answers when it staged a file: its name and size, and
+/// what it is: a document as its reader says it (`caption`, "PDF, 34
+/// pages"), a text file by its media type.
+fn attached_line(upload: &media::text::TextUpload, caption: &str, staged: usize) -> String {
+    let kind = if caption.is_empty() { upload.media_type.as_str() } else { caption };
+    format!(
+        "Attached {} ({} KB, {}) — {} attachment(s) will be sent with your next message. /attach list · /attach clear",
+        upload.name,
+        upload.bytes / 1024,
+        kind,
+        staged
+    )
+}
+
+/// `/attach <id|path>` — stage an image, a document or a text file for the
+/// session's next message;
 /// `/attach` / `/attach list` — show the staging + store usage;
 /// `/attach clear` — drop the staging. Refused pre-seal (learning mode
 /// dispatches no tools and runs its own loop). Uploaded ids come from
@@ -1575,8 +1590,8 @@ pub(super) async fn handle_attach_command(
             if !is_id {
                 let resolved = media::store::resolve_read_path(arg);
                 if !media::text::looks_like_an_image(&resolved).await {
-                    match media::text::read_attached(&resolved).await {
-                        Ok((upload, _)) => {
+                    match media::text::read_attached_described(&resolved).await {
+                        Ok((upload, _, caption)) => {
                             let (count, images) = {
                                 let mut mgr = session_mgr.write().await;
                                 let n = mgr.stage_file(&session, upload.clone());
@@ -1584,23 +1599,11 @@ pub(super) async fn handle_attach_command(
                             };
                             let _ = tx.send(Ok(ConversationResponse {
                                 response_type: Some(conversation_response::ResponseType::File(
-                                    media::text::file_ref_frame(&upload, "attached", false, "", ""),
+                                    media::text::file_ref_frame(&upload, "attached", false, "", &caption),
                                 )),
                             })).await;
                             info!(target: "media", session = %session, path = %upload.path.display(), staged = count, "file staged via /attach");
-                            let kind = media::documents::Format::of_media_type(&upload.media_type)
-                                .map_or(upload.media_type.as_str(), |f| f.name());
-                            send(
-                                format!(
-                                    "Attached {} ({} KB, {}) — {} attachment(s) will be sent with your next message. /attach list · /attach clear",
-                                    upload.name,
-                                    upload.bytes / 1024,
-                                    kind,
-                                    count + images
-                                ),
-                                SystemMessageType::Info,
-                            )
-                            .await;
+                            send(attached_line(&upload, &caption, count + images), SystemMessageType::Info).await;
                         }
                         Err(e) => {
                             send(format!("attach failed: {}", e), SystemMessageType::Error).await;
@@ -2662,5 +2665,32 @@ mod slash_catalogue_tests {
         let (sidebar_titles, _) = titles_and_commands(table(&app, "GROUPS"));
         assert!(!sidebar_titles.is_empty(), "the sidebar's GROUPS were not read");
         assert_eq!(picker_titles, sidebar_titles, "the picker mirrors the sidebar's group titles in order");
+    }
+}
+
+#[cfg(test)]
+mod attach_line_tests {
+    use super::attached_line;
+    use crate::media::text::TextUpload;
+
+    /// `/attach` says what it staged: a document as its reader says it,
+    /// with the count of its pages, slides or sheets, and a text file by
+    /// its media type.
+    #[test]
+    fn the_attach_line_names_a_documents_count_and_a_text_files_type() {
+        let upload = |name: &str, media_type: &str| TextUpload {
+            name: name.into(),
+            path: std::path::PathBuf::from(format!("/embra/workspace/uploads/{name}")),
+            bytes: 40 * 1024,
+            media_type: media_type.into(),
+        };
+        assert_eq!(
+            attached_line(&upload("paper.pdf", "application/pdf"), "PDF, 34 pages", 1),
+            "Attached paper.pdf (40 KB, PDF, 34 pages) — 1 attachment(s) will be sent with your next message. /attach list · /attach clear"
+        );
+        assert_eq!(
+            attached_line(&upload("notes.md", "text/markdown"), "", 2),
+            "Attached notes.md (40 KB, text/markdown) — 2 attachment(s) will be sent with your next message. /attach list · /attach clear"
+        );
     }
 }

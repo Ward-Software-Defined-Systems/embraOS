@@ -184,6 +184,9 @@ struct UploadResponse {
     bytes: u64,
     #[serde(default)]
     url: String,
+    /// What the brain's reader said of a document ("PDF, 34 pages").
+    #[serde(default)]
+    caption: String,
     #[serde(default)]
     error: String,
 }
@@ -282,7 +285,7 @@ async fn upload_file(file: web_sys::File, session: String) -> Result<Uploaded, S
             byte_size: parsed.bytes,
             media_type: parsed.media_type,
             origin: "attached".into(),
-            caption: String::new(),
+            caption: parsed.caption,
             url: String::new(),
         }));
     }

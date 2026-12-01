@@ -20,7 +20,7 @@ mod odf;
 pub mod office;
 pub mod pdf;
 mod pptx;
-mod sheet;
+pub(crate) mod sheet;
 
 use std::io::{Seek, SeekFrom};
 use std::process::{ExitStatus, Stdio};

@@ -126,8 +126,8 @@ impl UploadsDir {
     }
 
     /// Store a document its reader has probed, as its bytes, under its name
-    /// (the format's extension when the name gives none), recorded with the
-    /// format's media type.
+    /// as it came (`document.<ext>` when it came without one), recorded with
+    /// the format's media type.
     pub async fn store_document(&self, name: &str, bytes: &[u8], format: super::documents::Format) -> Result<TextUpload, TextError> {
         let mut base = sanitize_name(name, "");
         if base.is_empty() || base == "." || base == ".." {
@@ -252,6 +252,12 @@ pub async fn read_text_file(path: &Path) -> Result<(TextUpload, String), TextErr
 /// read as text (`read_text_file`). An unreadable file, a refused document
 /// and a binary that is neither abort the turn with the reason.
 pub async fn read_attached(path: &Path) -> Result<(TextUpload, String), String> {
+    read_attached_described(path).await.map(|(upload, text, _)| (upload, text))
+}
+
+/// [`read_attached`], with what the reader says of a document as its card
+/// shows it (`Probed::caption`: "PDF, 34 pages"); empty for a text file.
+pub async fn read_attached_described(path: &Path) -> Result<(TextUpload, String, String), String> {
     use super::documents::{container, Input, Readers, HEAD_BYTES};
     let head = {
         use tokio::io::AsyncReadExt;
@@ -269,7 +275,7 @@ pub async fn read_attached(path: &Path) -> Result<(TextUpload, String), String> 
         head
     };
     let Some(kind) = container(&head) else {
-        return read_text_file(path).await.map_err(|e| e.to_string());
+        return read_text_file(path).await.map(|(upload, text)| (upload, text, String::new())).map_err(|e| e.to_string());
     };
     let md = tokio::fs::metadata(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
     if !md.is_file() {
@@ -281,6 +287,7 @@ pub async fn read_attached(path: &Path) -> Result<(TextUpload, String), String> 
     Ok((
         TextUpload { name, path: path.to_path_buf(), bytes: md.len(), media_type: probed.format.media_type().to_string() },
         String::new(),
+        probed.caption(),
     ))
 }
 
@@ -639,9 +646,16 @@ mod tests {
         assert_eq!(u.media_type, Format::Docx.media_type());
         assert_eq!(u.name, "draft.docx");
         assert_eq!(text, "", "a document rides in with no text");
+        // What the reader says of a document, as `/attach` and a card show
+        // it: the format, and the count of its parts where it has them.
+        assert_eq!(read_attached_described(&docx).await.unwrap().2, "Word document (.docx)");
+        let book = tmp.0.join("results.xlsx");
+        std::fs::write(&book, crate::media::documents::sheet::tests::xlsx()).unwrap();
+        assert_eq!(read_attached_described(&book).await.unwrap().2, "Excel workbook (.xlsx), 2 sheets");
         let note = tmp.0.join("note.md");
         std::fs::write(&note, "# hi\n").unwrap();
         assert_eq!(read_attached(&note).await.unwrap().1, "# hi\n");
+        assert_eq!(read_attached_described(&note).await.unwrap().2, "", "a text file has no caption");
         // A note that names a PDF's header near its start is read as the
         // text it is, and no reader is asked.
         let about = tmp.0.join("about-pdf.md");

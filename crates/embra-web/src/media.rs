@@ -148,8 +148,9 @@ pub fn media_json(m: &brain::MediaRef) -> Value {
     })
 }
 
-/// The answer for a text upload: no id and no serving URL, the path is
-/// what the next message names.
+/// The answer for a text or document upload: no id and no serving URL,
+/// the path is what the next message names; a document's caption is what
+/// its reader says of it ("PDF, 34 pages"), empty for a text file.
 pub fn file_json(f: &brain::FileRef) -> Value {
     json!({
         "kind": "file",
@@ -158,6 +159,7 @@ pub fn file_json(f: &brain::FileRef) -> Value {
         "name": f.name,
         "media_type": f.media_type,
         "bytes": f.byte_size,
+        "caption": f.caption,
     })
 }
 
@@ -274,9 +276,23 @@ mod tests {
                 "path": "/embra/workspace/uploads/notes.md",
                 "name": "notes.md",
                 "media_type": "text/markdown",
-                "bytes": 1234
+                "bytes": 1234,
+                "caption": ""
             })
         );
+        // A document's answer carries what its reader said of it, for the
+        // card the page shows.
+        let d = file_json(&brain::FileRef {
+            path: "/embra/workspace/uploads/paper.pdf".into(),
+            name: "paper.pdf".into(),
+            byte_size: 512 * 1024,
+            media_type: "application/pdf".into(),
+            origin: "attached".into(),
+            caption: "PDF, 34 pages".into(),
+            tool_use_id: String::new(),
+            replay: false,
+        });
+        assert_eq!((d["kind"].as_str(), d["caption"].as_str()), (Some("file"), Some("PDF, 34 pages")));
         let m = media_json(&brain::MediaRef {
             id: "att-20260820T153012Z-1a2b3c4d".into(),
             media_type: "image/png".into(),

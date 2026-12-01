@@ -302,7 +302,7 @@ pub fn read(bytes: &[u8], format: Format, request: &Request) -> Result<Rendered,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::office::tests::{rendered, zip_of};
     use super::super::office::{read_document, Answer, Op, Request};
     use super::*;
@@ -311,7 +311,7 @@ mod tests {
 
     /// A workbook of two sheets, the second hidden; dates by the built-in
     /// format 14; a sparse cell far out.
-    fn xlsx() -> Vec<u8> {
+    pub(crate) fn xlsx() -> Vec<u8> {
         let workbook = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Results" sheetId="1" r:id="rId1"/><sheet name="Raw" sheetId="2" state="hidden" r:id="rId2"/></sheets></workbook>"#;
         let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
         let strings = br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Site</t></si><si><t>Date</t></si><si><t>a|b</t></si></sst>"#;
