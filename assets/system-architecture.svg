@@ -75,7 +75,7 @@
 <text x="72" y="435" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">headless AI runtime: providers (Anthropic, Gemini, Ollama,</text>
 <text x="72" y="447" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">LM Studio, native) · 122 tools · sessions · Learning Mode</text>
 <text x="72" y="459" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">knowledge graph + in-OS embeddings (tract · bge-small)</text>
-<text x="72" y="471" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">proactive: reminders, cron · media (images in and out)</text>
+<text x="72" y="471" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">proactive: reminders, cron · images in and out, documents in</text>
 <text x="72" y="483" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">tools write under /embra/workspace only · read everything</text>
 <text x="72" y="495" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">but the operator's secrets · a stored secret never leaves</text>
 <text x="72" y="507" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">SSH to private only · prompt and manifest fixed between turns</text>
@@ -128,7 +128,7 @@
 <text x="892" y="312.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-boot · the boot contract: the kernel line,</text>
 <text x="892" y="323.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">partitions by GPT name, grubenv, the release stamp,</text>
 <text x="892" y="334.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the network's and clock's records, the web token,</text>
-<text x="892" y="345.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">native models' catalogue and records, the licence</text>
+<text x="892" y="345.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">native models, the PDF readers' paths, the licence</text>
 <text x="892" y="356.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-update · backups, restores, signed releases,</text>
 <text x="892" y="367.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the installer, DATA's growth, a native model's files</text>
 <text x="892" y="378.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">wardsondb · vendored fork, reached over REST only</text>

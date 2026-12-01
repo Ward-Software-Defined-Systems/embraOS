@@ -205,7 +205,7 @@ You're dropped into a conversational session — no shell, no command line. All 
 
 Sessions are named, stored in WardSONDB, and survive disconnection. Reconnect and the full history is restored with an auto-generated briefing on what changed while you were away.
 
-Day-to-day operation, the session model, keyboard shortcuts, themes and accessibility, and current limitations: **[docs/OPERATIONS/OPERATION.md](docs/OPERATIONS/OPERATION.md)**.
+Day-to-day operation, the session model, keyboard shortcuts, themes, fonts and accessibility, and current limitations: **[docs/OPERATIONS/OPERATION.md](docs/OPERATIONS/OPERATION.md)**.
 
 ---
 
@@ -231,7 +231,7 @@ The runtime services that implement those layers:
 | `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y, service certs 1y). |
 | `embra-apid` | 50000 / 8443 | gRPC + REST gateway, proxies brain RPCs. |
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 122 tools, session manager, knowledge graph, Learning Mode. |
-| `embra-web` | 3345 | HTTPS web console (default UI); wraps embra-console in xterm.js over a PTY→WebSocket bridge. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. |
+| `embra-web` | 3345 | HTTPS web console (default UI); wraps embra-console in xterm.js over a PTY→WebSocket bridge. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
 | `udevd` | — | eudev, for the display console's keyboard and mouse. Not essential: a boot goes on without it. |
 | `embra-kiosk` | — | The display console: the web console rendered on the machine's own display by cog (WPE WebKit), drawn in software. Started where the machine has a display; not essential. |
 | `embra-console` | — | Conversational TUI (serial; PTY-child of embra-web in default mode). |
@@ -273,7 +273,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Roadmap](docs/ROADMAP.md)** | Phase 0–5 delivery status, the post-Sprint-5 embra-web / embra-guardian v1 increments, Sprint 6 — the final Phase 1 sprint — the code-review pit stop, and Phase 2 |
 | **[Change Log](docs/CHANGE-LOG.md)** | Merge log, anchored on tagged releases |
 | **[Validation Status](docs/VALIDATION-STATUS.md)** | What embraOS has been run on, platform by platform, and what is still TBD |
-| **[Operation](docs/OPERATIONS/OPERATION.md)** | The session model, keyboard shortcuts, themes and accessibility, current limitations |
+| **[Operation](docs/OPERATIONS/OPERATION.md)** | The session model, keyboard shortcuts, themes, fonts and accessibility, current limitations |
 | **[Command Reference](docs/OPERATIONS/COMMAND-REFERENCE.md)** | Every slash command |
 | **[Updates and Backups](docs/OPERATIONS/UPDATES-AND-BACKUPS.md)** | The two OS slots and GRUB's A/B state, in-OS backups and restores, the signed OS update |
 | **[Tool Reference](docs/OPERATIONS/TOOL-REFERENCE.md)** | All 122 built-in tools by category, plus workspace / GitHub / SSH safety notes |
