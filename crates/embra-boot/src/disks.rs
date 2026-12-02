@@ -16,6 +16,10 @@ pub struct Disk {
     pub removable: bool,
     /// Why this disk is not offered; `None` offers it.
     pub excluded: Option<String>,
+    /// Not offered for its size alone: smaller than the layout, and neither
+    /// the medium's disk nor mounted. The installer still upgrades such a
+    /// disk in place when it holds an installation.
+    pub too_small: bool,
 }
 
 impl Disk {
@@ -67,16 +71,16 @@ pub fn list(sys_block: &Path, mounts: &str, media_source: Option<&str>, min_byte
                 (false, false) => format!("{vendor} {model}"),
             };
             let removable = read("removable") == "1";
-            let excluded = if media_disk.as_deref() == Some(name.as_str()) {
-                Some("holds the installation medium".to_string())
+            let (excluded, too_small) = if media_disk.as_deref() == Some(name.as_str()) {
+                (Some("holds the installation medium".to_string()), false)
             } else if mounted.iter().any(|m| parent_disk_in(sys_block, m) == name) {
-                Some("mounted".to_string())
+                (Some("mounted".to_string()), false)
             } else if bytes < min_bytes {
-                Some(format!("too small: embraOS needs at least {} MiB", min_bytes / (1024 * 1024)))
+                (Some(format!("too small: embraOS needs at least {} MiB", min_bytes / (1024 * 1024))), true)
             } else {
-                None
+                (None, false)
             };
-            Disk { name, bytes, model, bus, removable, excluded }
+            Disk { name, bytes, model, bus, removable, excluded, too_small }
         })
         .collect()
 }
@@ -184,6 +188,10 @@ mod tests {
         assert_eq!(by("sdb").excluded.as_deref(), Some("holds the installation medium"));
         assert!(by("sdb").removable && by("sdb").bus == "usb");
         assert_eq!(by("sdc").excluded.as_deref(), Some("too small: embraOS needs at least 6466 MiB"));
+        // The size alone is flagged: the medium's disk and a mounted one are
+        // never a target, whatever their size.
+        assert!(by("sdc").too_small);
+        assert!(!by("sdb").too_small && !by("nvme0n1").too_small && !by("sda").too_small);
         assert!(by("vda").offered());
         assert_eq!(by("vda").model, "virtio disk");
         assert_eq!(by("mmcblk0").bus, "mmc");

@@ -63,6 +63,7 @@ x86_64 under QEMU on Linux is the reference platform: what the manual describes 
 | A stick that attaches as UAS | QEMU, from the medium's kernel on (OVMF reads no such stick) | a UAS stick booted by a machine's firmware |
 | The upgrade in place | QEMU (at the prompt and unattended, into either slot; the trial boot, its snapshot and the confirmation; the slot before it booted again after three failed tries); bare metal; the stick (from a USB stick, a medium built on an Intel Mac); the laptop, the Beelink and the Minisforum (from a USB stick); Fusion (aarch64, from an ISO built on the Mac that hosts it: STATE, DATA and the native models' files kept); Parallels (unattended) | |
 | A medium of the other storage engine is refused | Bare metal | |
+| A disk smaller than a clean install needs that holds an installation: the upgrade in place offered alone, with the reason, and an unattended clean install of it refused | | a run of the installer in QEMU on such a disk |
 
 ## The display console
 

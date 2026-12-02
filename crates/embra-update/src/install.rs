@@ -501,6 +501,30 @@ fn confirm_upgrade(disk: &disks::Disk, inst: &Installed, m: &InstallManifest, ki
     }
 }
 
+/// A disk under the layout's size that holds an installation is a target
+/// still: the upgrade in place writes one of its slots and nothing else, and
+/// `plan` offers it nothing more. A disk excluded for anything but its size
+/// (the medium's, a mounted one) stays out.
+fn offer_small_installations(found: &mut [disks::Disk], holds_an_installation: impl Fn(&str) -> bool) {
+    for d in found.iter_mut().filter(|d| d.too_small) {
+        if holds_an_installation(&d.name) {
+            d.excluded = None;
+        }
+    }
+}
+
+/// Whether `disk` takes a clean install: the layout's smallest disk. A
+/// smaller disk that holds an installation is still upgraded in place,
+/// which writes one of its own slots and nothing else.
+fn takes_a_clean_install(disk: &disks::Disk) -> bool {
+    disk.bytes >= layout::MIN_DISK_MIB * layout::MIB
+}
+
+/// Why `disk` takes no clean install.
+fn too_small_for_a_clean_install(disk: &disks::Disk) -> String {
+    format!("{} is {}, and a clean install needs at least {} MiB", disk.name, disk.size_text(), layout::MIN_DISK_MIB)
+}
+
 /// What to do with `disk`, from what it holds and what was asked: the
 /// questions are put here and nothing is written. A disk without an
 /// installation gets the clean install and its confirmation. One with an
@@ -508,8 +532,10 @@ fn confirm_upgrade(disk: &disks::Disk, inst: &Installed, m: &InstallManifest, ki
 /// the operator chooses between the upgrade and the clean install, with no
 /// default, and confirms the one chosen; when it cannot, the reason is said
 /// and the clean install's confirmation follows. `--upgrade` is the upgrade
-/// or a refusal; `--yes` without it is the clean install it always was.
+/// or a refusal; `--yes` without it is the clean install it always was. A
+/// disk smaller than the layout is offered the upgrade alone, and says why.
 pub fn plan(disk: &disks::Disk, found: &Found, m: &InstallManifest, wanted: Wanted<'_>, op: &mut Operator) -> Result<Plan, Outcome> {
+    let clean_fits = takes_a_clean_install(disk);
     let inst = match found {
         Found::Installed(inst) => inst,
         other => {
@@ -522,6 +548,9 @@ pub fn plan(disk: &disks::Disk, found: &Found, m: &InstallManifest, wanted: Want
                     _ => "it holds no embraOS installation",
                 };
                 return Err(Outcome::Refused(format!("refused: {} is not upgraded in place: {why}; nothing was changed", disk.name)));
+            }
+            if !clean_fits {
+                return Err(Outcome::Refused(format!("refused: {}; nothing was changed", too_small_for_a_clean_install(disk))));
             }
             if !wanted.yes {
                 confirm_erase(disk, op)?;
@@ -545,6 +574,13 @@ pub fn plan(disk: &disks::Disk, found: &Found, m: &InstallManifest, wanted: Want
         return Ok(Plan::Upgrade { target });
     }
     if wanted.yes {
+        if !clean_fits {
+            return Err(Outcome::Refused(format!(
+                "refused: --yes without --upgrade erases {} for a clean install, and {}; --upgrade upgrades its installation in place; nothing was changed",
+                disk.name,
+                too_small_for_a_clean_install(disk)
+            )));
+        }
         op.line(&format!("--yes without --upgrade: the installation on {} is erased", disk.name));
         return Ok(Plan::Clean);
     }
@@ -552,11 +588,19 @@ pub fn plan(disk: &disks::Disk, found: &Found, m: &InstallManifest, wanted: Want
         Ok(kind) => kind,
         Err(why) => {
             op.line(&format!("An upgrade in place is not offered: {why}."));
+            if !clean_fits {
+                return Err(Outcome::Refused(format!("refused: {}; nothing was changed", too_small_for_a_clean_install(disk))));
+            }
             confirm_erase(disk, op)?;
             return Ok(Plan::Clean);
         }
     };
     op.line(&medium_line(kind));
+    if !clean_fits {
+        op.line(&format!("A clean install is not offered: {}.", too_small_for_a_clean_install(disk)));
+        confirm_upgrade(disk, inst, m, kind, op)?;
+        return Ok(Plan::Upgrade { target });
+    }
     op.line(&format!(
         "  [u] upgrade in place: the medium's OS goes into slot {} and is tried at the next boot, slot {} stays as the fallback; STATE and DATA (the identity, the memories, the knowledge graph, the workspace) are not touched",
         up(target),
@@ -698,7 +742,8 @@ pub fn install_command(media: &Path, wanted: Wanted<'_>, force: bool, op: &mut O
     if let Err(refused) = license_question(std::fs::read_to_string(embra_boot::license::PATH), wanted, op) {
         return refused;
     }
-    let found = disks::list(Path::new("/sys/block"), &mounts, source.as_deref(), layout::MIN_DISK_MIB * layout::MIB);
+    let mut found = disks::list(Path::new("/sys/block"), &mounts, source.as_deref(), layout::MIN_DISK_MIB * layout::MIB);
+    offer_small_installations(&mut found, |name| matches!(probe(name, media), Found::Installed(_)));
     let disk = match pick_disk(&found, wanted.disk, wanted.yes, op) {
         Ok(d) => d,
         Err(o) => return o,
@@ -1042,7 +1087,7 @@ mod tests {
     use super::*;
 
     fn disk(name: &str, gib: u64, excluded: Option<&str>) -> disks::Disk {
-        disks::Disk { name: name.into(), bytes: gib << 30, model: format!("{name} model"), bus: "ata".into(), removable: false, excluded: excluded.map(str::to_string) }
+        disks::Disk { name: name.into(), bytes: gib << 30, model: format!("{name} model"), bus: "ata".into(), removable: false, excluded: excluded.map(str::to_string), too_small: false }
     }
 
     /// Records the phases; fails the one it is told to.
@@ -1108,12 +1153,67 @@ mod tests {
 
     /// `plan` with the answers given; what it came to and what was said.
     fn planned(found: &Found, wanted: Wanted<'_>, answers: &[&str]) -> (Result<Plan, String>, String) {
+        planned_on(&disk("vda", 20, None), found, wanted, answers)
+    }
+
+    /// `planned` on another disk.
+    fn planned_on(on: &disks::Disk, found: &Found, wanted: Wanted<'_>, answers: &[&str]) -> (Result<Plan, String>, String) {
         let mut op = Operator::scripted(answers);
-        let out = plan(&disk("vda", 20, None), found, &medium(), wanted, &mut op).map_err(|o| match o {
+        let out = plan(on, found, &medium(), wanted, &mut op).map_err(|o| match o {
             Outcome::Refused(why) => why,
             _ => "an outcome other than a refusal".to_string(),
         });
         (out, op.transcript())
+    }
+
+    /// A disk smaller than the layout that holds an installation is upgraded
+    /// in place and never installed clean: the upgrade is the one choice, the
+    /// clean install's absence is said with the sizes, `--yes` alone and an
+    /// upgrade that is not offered are refused with nothing changed, and an
+    /// empty small disk is no target at all.
+    #[test]
+    fn a_disk_smaller_than_the_layout_is_upgraded_in_place_and_never_installed_clean() {
+        let small = disk("vda", 4, None);
+        assert!(!takes_a_clean_install(&small) && takes_a_clean_install(&disk("vda", 20, None)));
+        let floor = format!("vda is 4.0 GiB, and a clean install needs at least {} MiB", layout::MIN_DISK_MIB);
+        let older = found(installed(release("0.23.0", "old0000000")));
+
+        // At the console: the upgrade's own confirmation, with the reason there is no other choice.
+        let (out, said) = planned_on(&small, &older, interactive(), &["y"]);
+        assert_eq!(out, Ok(Plan::Upgrade { target: Slot::B }));
+        assert!(said.contains(&format!("A clean install is not offered: {floor}.")), "{said}");
+        assert!(said.contains("Write 0.23.1 (build new0000000) into slot B of vda?"), "{said}");
+        assert!(!said.contains("[c] clean install") && !said.contains("Everything on vda"), "{said}");
+        let (out, _) = planned_on(&small, &older, interactive(), &["n"]);
+        assert_eq!(out, Err("install: the upgrade was not confirmed; nothing was changed".to_string()));
+
+        // Unattended: the upgrade as asked, and the clean install refused.
+        let (out, _) = planned_on(&small, &older, Wanted { upgrade: true, yes: true, ..Default::default() }, &[]);
+        assert_eq!(out, Ok(Plan::Upgrade { target: Slot::B }));
+        let (out, _) = planned_on(&small, &older, Wanted { yes: true, ..Default::default() }, &[]);
+        assert_eq!(out, Err(format!("refused: --yes without --upgrade erases vda for a clean install, and {floor}; --upgrade upgrades its installation in place; nothing was changed")));
+
+        // An upgrade that is not offered leaves nothing to do.
+        let newer = found(installed(release("0.24.0", "new1111111")));
+        let (out, said) = planned_on(&small, &newer, interactive(), &["vda"]);
+        assert_eq!(out, Err(format!("refused: {floor}; nothing was changed")));
+        assert!(said.contains("An upgrade in place is not offered:"), "{said}");
+        // A small disk with no installation is no target.
+        let (out, _) = planned_on(&small, &Found::Nothing, interactive(), &["vda"]);
+        assert_eq!(out, Err(format!("refused: {floor}; nothing was changed")));
+    }
+
+    /// A disk left out for its size alone is offered again when it holds an
+    /// installation; an empty small disk, the medium's disk and a mounted one
+    /// stay out, whatever they hold.
+    #[test]
+    fn a_small_disk_with_an_installation_is_offered_again_and_no_other_left_out_disk_is() {
+        let small = |name: &str| disks::Disk { too_small: true, ..disk(name, 4, Some("too small: embraOS needs at least 8514 MiB")) };
+        let mut found = vec![small("vda"), small("vdb"), disk("sdb", 4, Some("holds the installation medium")), disk("nvme0n1", 4, Some("mounted")), disk("sda", 40, None)];
+        offer_small_installations(&mut found, |name| ["vda", "sdb", "nvme0n1"].contains(&name));
+        let offered: Vec<&str> = found.iter().filter(|d| d.offered()).map(|d| d.name.as_str()).collect();
+        assert_eq!(offered, ["vda", "sda"]);
+        assert_eq!(found[1].excluded.as_deref(), Some("too small: embraOS needs at least 8514 MiB"));
     }
 
     /// The repository's licence: the text an image carries (the image build
