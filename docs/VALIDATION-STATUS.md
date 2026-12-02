@@ -114,6 +114,7 @@ x86_64 under QEMU on Linux is the reference platform: what the manual describes 
 | The same from the boot menu's Update entry | QEMU | |
 | A slot that does not come up: three tries, then the slot before it | QEMU | |
 | A manifest that was changed, or signed with another key, is refused | QEMU | |
+| A newer release larger than the disk's slots: the check's `does_not_fit` with the way onto it, and an apply's refusal in the same sentence | | a check and an apply against a manifest larger than the slots (a test release signed with a throwaway key) |
 | The automatic check: the `update` block, the notice of a newer release, `/update auto` | QEMU; bare metal (the block, the notice); Fusion (the notice) | |
 | `/update rollback` | QEMU (after a trial boot that confirmed: the slot before it the default again, and booted at the next reboot); Parallels (after the update to `v0.29.0-phase2`: `v0.28.0-phase2` booted at the next reboot) | |
 | `--tag`; `--allow-downgrade` | | a run of each |

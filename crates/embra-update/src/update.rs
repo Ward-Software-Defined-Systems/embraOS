@@ -25,6 +25,51 @@ pub struct Checked {
     pub source: Source,
     /// The release this machine runs, as the verdict compared it.
     pub release: Release,
+    /// The slot an apply would write and its size, when it could be read.
+    pub room: Option<Room>,
+}
+
+impl Checked {
+    /// The sentence that a newer release does not fit this disk's slots,
+    /// when it does not. `None` when it fits, when the room could not be
+    /// read, and for every other verdict, which offers nothing to apply.
+    pub fn does_not_fit(&self) -> Option<String> {
+        let room = self.room?;
+        (self.verdict == Verdict::Newer && self.manifest.rootfs.size > room.bytes)
+            .then(|| too_large_for_slot(self.manifest.rootfs.size, room.slot, room.bytes))
+    }
+}
+
+/// The slot an apply writes, and the size of its partition: the room a
+/// release has on this disk. A slot's size is fixed on the disk that carries
+/// it, set when the disk was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub slot: Slot,
+    pub bytes: u64,
+}
+
+/// The room of the slot that is not running. `None` where it cannot be
+/// read (a boot with no slot on its kernel line, no partition of that name,
+/// a size that could not be read): the check then says nothing of the fit,
+/// and an apply reads the partition itself before it writes.
+fn room_of_other_slot() -> Option<Room> {
+    let slot = BootStatus::read()?.slot?.other();
+    let dev = partitions::find_partition_beside_root(slot.partition_name())?;
+    let bytes = partitions::size_bytes(&dev).ok()?;
+    Some(Room { slot, bytes })
+}
+
+/// Why a release cannot go into a slot of this disk, and the way onto it:
+/// the one sentence of the check and of an apply's refusal. A clean install
+/// erases STATE and DATA, so the backup goes off the machine before it and
+/// comes back after.
+pub fn too_large_for_slot(image: u64, slot: Slot, room: u64) -> String {
+    format!(
+        "the release's image is {image} bytes and slot {slot} is {room}: this disk's slots are too small for it. \
+         It goes onto this machine by a clean install from its installer medium: download a backup of STATE and DATA \
+         first (/backup), then upload it and restore it at the first boot"
+    )
 }
 
 pub fn keys() -> Vec<[u8; 32]> {
@@ -64,21 +109,26 @@ pub fn check(source_flag: Option<&str>, tag: Option<&str>, out: &mut impl Write)
     if !manifest.notes_url.is_empty() {
         let _ = writeln!(out, "notes: {}", manifest.notes_url);
     }
-    Ok(Checked { manifest, verdict, source, release })
+    let room = room_of_other_slot();
+    Ok(Checked { manifest, verdict, source, release, room })
 }
 
 /// The check as one object, the form the brain reads (`check --json`): the
 /// verdict by a word, the release this machine runs, the one the source
-/// publishes, and the source without any credentials it carries. It exists
-/// only for a manifest whose signature was verified: a check that fails
-/// before that prints no object, and its reason is the last stderr line.
+/// publishes, and the source without any credentials it carries. A newer
+/// release larger than the slot an apply would write is `does_not_fit`,
+/// with the sentence an apply refuses it with. The object exists only for a
+/// manifest whose signature was verified: a check that fails before that
+/// prints no object, and its reason is the last stderr line.
 pub fn check_json(checked: &Checked) -> serde_json::Value {
-    let (verdict, reason) = match &checked.verdict {
-        Verdict::Newer => ("newer", None),
-        Verdict::SameBuild => ("same_build", None),
-        Verdict::SameVersionOtherBuild => ("same_version_other_build", None),
-        Verdict::Older => ("older", None),
-        Verdict::Mismatch(why) => ("mismatch", Some(why.as_str())),
+    let too_large = checked.does_not_fit();
+    let (verdict, reason) = match (&checked.verdict, &too_large) {
+        (_, Some(why)) => ("does_not_fit", Some(why.as_str())),
+        (Verdict::Newer, None) => ("newer", None),
+        (Verdict::SameBuild, None) => ("same_build", None),
+        (Verdict::SameVersionOtherBuild, None) => ("same_version_other_build", None),
+        (Verdict::Older, None) => ("older", None),
+        (Verdict::Mismatch(why), None) => ("mismatch", Some(why.as_str())),
     };
     serde_json::json!({
         "verdict": verdict,
@@ -101,8 +151,8 @@ pub fn check_json(checked: &Checked) -> serde_json::Value {
 
 /// `check` as a command: the verdict and the next action, and its exit code.
 /// With `json` the object is all that is printed, under the same exit codes:
-/// 0 for a newer release, 3 for nothing to do, 2 for a release that is not
-/// this machine's.
+/// 0 for a newer release this disk can take, 3 for nothing to do, 2 for a
+/// release that is not this machine's or does not fit its slots.
 pub fn check_command(source_flag: Option<&str>, tag: Option<&str>, json: bool, out: &mut impl Write) -> Outcome {
     if json {
         let checked = match check(source_flag, tag, &mut std::io::sink()) {
@@ -110,17 +160,33 @@ pub fn check_command(source_flag: Option<&str>, tag: Option<&str>, json: bool, o
             Err(o) => return o,
         };
         let _ = writeln!(out, "{}", check_json(&checked));
-        return match checked.verdict {
-            Verdict::Newer => Outcome::Done,
-            Verdict::Mismatch(why) => Outcome::Refused(format!("refused: {why}")),
-            Verdict::SameBuild | Verdict::SameVersionOtherBuild | Verdict::Older => Outcome::Nothing(String::new()),
-        };
+        return json_outcome(&checked);
     }
     let checked = match check(source_flag, tag, out) {
         Ok(c) => c,
         Err(o) => return o,
     };
-    match checked.verdict {
+    verdict_outcome(&checked, out)
+}
+
+/// The exit code beside the object of `check --json`.
+fn json_outcome(checked: &Checked) -> Outcome {
+    if let Some(why) = checked.does_not_fit() {
+        return Outcome::Refused(format!("refused: {why}"));
+    }
+    match &checked.verdict {
+        Verdict::Newer => Outcome::Done,
+        Verdict::Mismatch(why) => Outcome::Refused(format!("refused: {why}")),
+        Verdict::SameBuild | Verdict::SameVersionOtherBuild | Verdict::Older => Outcome::Nothing(String::new()),
+    }
+}
+
+/// The verdict as the command says it, with the next action.
+fn verdict_outcome(checked: &Checked, out: &mut impl Write) -> Outcome {
+    if let Some(why) = checked.does_not_fit() {
+        return Outcome::Refused(format!("refused: {why}"));
+    }
+    match &checked.verdict {
         Verdict::Newer => {
             let _ = writeln!(out, "verdict: an update is available — embra-update apply (or /update apply) stages it into the inactive slot");
             Outcome::Done
@@ -194,10 +260,7 @@ pub fn apply_command(
         Err(e) => return Outcome::Refused(format!("refused: the size of {} could not be read: {e}", target.dev.display())),
     };
     if checked.manifest.rootfs.size > slot_bytes {
-        return Outcome::Refused(format!(
-            "refused: the release's image is {} bytes and slot {} is {slot_bytes}; this disk's slots are too small for it",
-            checked.manifest.rootfs.size, target.other
-        ));
+        return Outcome::Refused(format!("refused: {}", too_large_for_slot(checked.manifest.rootfs.size, target.other, slot_bytes)));
     }
     if !yes && !console {
         return Outcome::Refused(format!(
@@ -338,7 +401,7 @@ mod tests {
         let manifest = manifest::verify(&bytes, &sign_b64(&kp, &bytes), &[public]).unwrap();
         let release = Release::parse(&format!("VERSION={}\nBUILD_ID={}\nARCH=x86_64\nENGINE=fjall\nBUILT=now\n", running.0, running.1)).unwrap();
         let verdict = manifest::compare(&release, None, &manifest);
-        Checked { manifest, verdict, source: Source { base: base.to_string() }, release }
+        Checked { manifest, verdict, source: Source { base: base.to_string() }, release, room: None }
     }
 
     /// The brain reads this object and nothing else of a check: each verdict
@@ -368,6 +431,61 @@ mod tests {
         let object = check_json(&other);
         assert_eq!(object["verdict"], "mismatch");
         assert!(object["reason"].as_str().unwrap().contains("aarch64"), "{object}");
+    }
+
+    /// A newer release larger than the slot an apply would write is no
+    /// "newer": the check names it by its own word, with the sentence an
+    /// apply refuses it with, exits 2, and offers no apply. A release that
+    /// fills the slot exactly fits; a room that could not be read says
+    /// nothing of the fit; the verdicts that offer nothing keep their words.
+    #[test]
+    fn a_newer_release_larger_than_the_slot_does_not_fit_and_the_way_onto_it_is_said() {
+        let base = "https://github.com/Ward-Software-Defined-Systems/embraOS/releases/latest/download";
+        let mut c = checked(("0.24.0-phase2", "aaa"), ("0.25.0-phase2", "bbb"), base);
+        let image = c.manifest.rootfs.size;
+        c.room = Some(Room { slot: Slot::B, bytes: image - 1 });
+        let object = check_json(&c);
+        assert_eq!(object["verdict"], "does_not_fit");
+        let reason = object["reason"].as_str().unwrap().to_string();
+        assert_eq!(reason, too_large_for_slot(image, Slot::B, image - 1));
+        for words in [format!("{image} bytes"), format!("slot {} is {}", Slot::B, image - 1), "clean install".into(), "installer medium".into(), "backup".into(), "restore".into()] {
+            assert!(reason.contains(&words), "{words:?} not in {reason}");
+        }
+        assert!(!reason.contains("apply"), "the way onto it is no apply: {reason}");
+        assert!(matches!(json_outcome(&c), Outcome::Refused(m) if m == format!("refused: {reason}")));
+        let mut said = Vec::new();
+        assert!(matches!(verdict_outcome(&c, &mut said), Outcome::Refused(m) if m == format!("refused: {reason}")));
+        assert!(said.is_empty(), "nothing offers an apply: {}", String::from_utf8_lossy(&said));
+
+        // The image that fills the slot exactly fits.
+        c.room = Some(Room { slot: Slot::B, bytes: image });
+        assert_eq!(check_json(&c)["verdict"], "newer");
+        assert!(matches!(json_outcome(&c), Outcome::Done));
+        let mut said = Vec::new();
+        assert!(matches!(verdict_outcome(&c, &mut said), Outcome::Done));
+        assert!(String::from_utf8_lossy(&said).contains("an update is available"));
+        // A room that could not be read says nothing of the fit.
+        c.room = None;
+        assert_eq!(check_json(&c)["verdict"], "newer");
+
+        // The verdicts that offer nothing keep their words, too large or not.
+        for (running, word) in [(("0.25.0-phase2", "bbb"), "same_build"), (("0.25.0-phase2", "ccc"), "same_version_other_build"), (("0.26.0-phase2", "ddd"), "older")] {
+            let mut c = checked(running, ("0.25.0-phase2", "bbb"), base);
+            c.room = Some(Room { slot: Slot::A, bytes: 1 });
+            assert_eq!(check_json(&c)["verdict"], word, "{running:?}");
+            assert!(matches!(json_outcome(&c), Outcome::Nothing(_)), "{running:?}");
+        }
+    }
+
+    /// An apply refuses a release larger than the slot it would write with
+    /// the check's own sentence, read from the partition it writes.
+    #[test]
+    fn an_apply_refuses_a_release_larger_than_its_slot_with_the_checks_sentence() {
+        let source = include_str!("update.rs");
+        let apply = &source[source.find("pub fn apply_command(").unwrap()..];
+        let apply = &apply[..apply.find("\n}\n").unwrap()];
+        assert!(apply.contains("partitions::size_bytes(&target.dev)"), "{apply}");
+        assert!(apply.contains("too_large_for_slot(checked.manifest.rootfs.size, target.other, slot_bytes)"), "{apply}");
     }
 
     /// The object goes to the model through the brain's status and its tool:
