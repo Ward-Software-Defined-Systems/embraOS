@@ -6,7 +6,9 @@
 //! (`/update auto`), and whenever the `update_check` tool is called. It
 //! keeps the last answer for `system_status` and `/status`; when a newer
 //! release is first seen it tells the operator once, and one line rides the
-//! next turn of each session and a resume briefing.
+//! next turn of each session and a resume briefing. A newer release that
+//! does not fit this disk's slots is seen and said the same way, with the
+//! way onto it in place of an apply: its words never name one.
 //!
 //! Nothing is downloaded or staged here: a release is applied by
 //! `/update apply`, the operator's command, which no tool reaches. The
@@ -51,6 +53,9 @@ const FRESH_FOR: Duration = Duration::from_secs(60);
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Verdict {
     Newer,
+    /// A newer release whose image is larger than this disk's slots: it
+    /// reaches the machine by a clean install alone, never by an apply.
+    DoesNotFit,
     SameBuild,
     SameVersionOtherBuild,
     Older,
@@ -59,8 +64,9 @@ pub(crate) enum Verdict {
 
 impl Verdict {
     /// The words of the updater's object, one per verdict.
-    const WORDS: [(&'static str, Verdict); 5] = [
+    const WORDS: [(&'static str, Verdict); 6] = [
         ("newer", Verdict::Newer),
+        ("does_not_fit", Verdict::DoesNotFit),
         ("same_build", Verdict::SameBuild),
         ("same_version_other_build", Verdict::SameVersionOtherBuild),
         ("older", Verdict::Older),
@@ -89,7 +95,9 @@ pub(crate) struct Published {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Answer {
     pub verdict: Verdict,
-    /// Why the release is not this machine's (`Verdict::Mismatch`).
+    /// Why the release is not this machine's (`Verdict::Mismatch`), or why
+    /// it does not fit its slots and the way onto it (`Verdict::DoesNotFit`):
+    /// the updater's sentence.
     pub reason: Option<String>,
     pub running_version: String,
     pub running_build: String,
@@ -163,6 +171,9 @@ struct Sighting {
     build_id: String,
     running: String,
     at: DateTime<Utc>,
+    /// Whether this disk's slots take it. One that does not fit is said with
+    /// the way onto it, a clean install, and never with an apply.
+    fits: bool,
     /// Whether the operator's notice was handed over.
     noticed: bool,
 }
@@ -170,18 +181,32 @@ struct Sighting {
 impl Sighting {
     /// The operator's notice, shown once in the console.
     fn notice(&self) -> String {
-        format!(
-            "embraOS {} is published; this machine runs {}. /update shows it, and /update apply stages it into the inactive slot.",
-            self.version, self.running
-        )
+        if self.fits {
+            format!(
+                "embraOS {} is published; this machine runs {}. /update shows it, and /update apply stages it into the inactive slot.",
+                self.version, self.running
+            )
+        } else {
+            format!(
+                "embraOS {} is published; this machine runs {}. Its image is larger than this disk's OS slots, so it is not applied as an update: a clean install from its installer medium brings it here, with a backup of STATE and DATA downloaded before it (/backup) and restored at the first boot. /update shows the sizes.",
+                self.version, self.running
+            )
+        }
     }
 
     /// The line a turn or a briefing carries for the intelligence.
     fn line(&self) -> String {
-        format!(
-            "embraOS {} is published; this machine runs {}. Only the operator applies it (/update apply).",
-            self.version, self.running
-        )
+        if self.fits {
+            format!(
+                "embraOS {} is published; this machine runs {}. Only the operator applies it (/update apply).",
+                self.version, self.running
+            )
+        } else {
+            format!(
+                "embraOS {} is published; this machine runs {}. It does not fit this disk's OS slots: only a clean install from its installer medium brings it here, with a backup of STATE and DATA downloaded before and restored after, and that is the operator's decision.",
+                self.version, self.running
+            )
+        }
     }
 }
 
@@ -200,23 +225,29 @@ struct State {
 }
 
 impl State {
-    /// Keep one check's result. A newer release is a sighting when it is
-    /// the first of this boot or another release than the one seen; a
-    /// verdict that is not `Newer` ends the sighting (the machine caught
-    /// up, or the release is gone).
+    /// Keep one check's result. A newer release, fitting or not, is a
+    /// sighting when it is the first of this boot, another release than the
+    /// one seen, or the same one with the other answer about the fit; any
+    /// other verdict ends the sighting (the machine caught up, or the release
+    /// is gone).
     fn keep(&mut self, now: DateTime<Utc>, at: Instant, result: Result<Answer, String>) {
         self.attempted = Some((at, result.is_ok()));
         match result {
             Ok(answer) => {
                 self.failure = None;
-                if answer.verdict == Verdict::Newer {
-                    let same = self.sighting.as_ref().is_some_and(|s| s.build_id == answer.available.build_id && s.version == answer.available.version);
+                if matches!(answer.verdict, Verdict::Newer | Verdict::DoesNotFit) {
+                    let fits = answer.verdict == Verdict::Newer;
+                    let same = self
+                        .sighting
+                        .as_ref()
+                        .is_some_and(|s| s.build_id == answer.available.build_id && s.version == answer.available.version && s.fits == fits);
                     if !same {
                         self.sighting = Some(Sighting {
                             version: answer.available.version.clone(),
                             build_id: answer.available.build_id.clone(),
                             running: answer.running_version.clone(),
                             at: now,
+                            fits,
                             noticed: false,
                         });
                     }
@@ -294,6 +325,12 @@ fn summary(automatic_check: bool, answer: Option<&Answer>, failure: Option<&str>
             Verdict::Newer => format!(
                 "embraOS {} is published and this machine runs {}. The operator stages it with /update apply and boots it with /reboot now; nothing is downloaded before that.",
                 a.available.version, a.running_version
+            ),
+            Verdict::DoesNotFit => format!(
+                "embraOS {} is published and this machine runs {}, but the release does not fit this disk: {}.",
+                a.available.version,
+                a.running_version,
+                a.reason.as_deref().unwrap_or("the updater gave no reason")
             ),
             Verdict::SameBuild => format!("This machine runs the published release, {}.", a.available.version),
             Verdict::SameVersionOtherBuild => format!(
@@ -506,6 +543,7 @@ mod tests {
         );
         assert!(answer.source.ends_with("/releases/latest/download"));
         for (word, code, verdict) in [
+            ("does_not_fit", 2, Verdict::DoesNotFit),
             ("same_build", 3, Verdict::SameBuild),
             ("same_version_other_build", 3, Verdict::SameVersionOtherBuild),
             ("older", 3, Verdict::Older),
@@ -590,6 +628,55 @@ mod tests {
         assert_eq!(state.take_notice(), None);
     }
 
+    /// The updater's sentence for a release larger than this disk's slots
+    /// (`too_large_for_slot` in `embra-update/src/update.rs`).
+    const TOO_LARGE: &str = "the release's image is 2400000000 bytes and slot b is 2147483648: this disk's slots are too small for it. It goes onto this machine by a clean install from its installer medium: download a backup of STATE and DATA first (/backup), then upload it and restore it at the first boot";
+
+    fn does_not_fit(published: &str, build: &str) -> Answer {
+        let object = object("does_not_fit", "0.24.0-phase2", published, build).replace("\"reason\":null", &format!("\"reason\":{}", serde_json::json!(TOO_LARGE)));
+        read_run(Some(2), &object, &format!("refused: {TOO_LARGE}")).unwrap()
+    }
+
+    /// A newer release that does not fit this disk's slots is seen and said
+    /// once, like one that fits, in words of its own: the way onto it, a
+    /// clean install with the backup around it, and never an apply. The
+    /// same release with the other answer about the fit is said anew.
+    #[test]
+    fn a_release_that_does_not_fit_is_said_once_with_the_way_onto_it_and_never_an_apply() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let answer = does_not_fit("0.31.0-phase2", "bbb");
+        assert_eq!((answer.verdict, answer.reason.as_deref()), (Verdict::DoesNotFit, Some(TOO_LARGE)));
+        state.keep(t("2026-12-02T10:00:00Z"), start, Ok(answer));
+        let notice = state.take_notice().unwrap();
+        let line = state.seen_since(t("2026-12-02T09:00:00Z")).unwrap();
+        let block = state.block(true);
+        assert_eq!(block.verdict, Some(Verdict::DoesNotFit));
+        assert_eq!(serde_json::to_value(&block).unwrap()["verdict"], "does_not_fit");
+        for said in [&notice, &line, &block.summary] {
+            assert!(said.contains("0.31.0-phase2") && said.contains("0.24.0-phase2") && said.contains("clean install") && said.contains("installer medium"), "{said}");
+            assert!(!said.contains("apply"), "a release that does not fit names no apply: {said}");
+        }
+        assert!(notice.contains("larger than this disk's OS slots") && notice.contains("(/backup)"), "{notice}");
+        assert!(line.contains("the operator's decision"), "{line}");
+        assert_eq!(block.summary, format!("embraOS 0.31.0-phase2 is published and this machine runs 0.24.0-phase2, but the release does not fit this disk: {TOO_LARGE}."));
+        // Said once.
+        assert_eq!(state.take_notice(), None);
+        state.keep(t("2026-12-03T10:00:00Z"), start, Ok(does_not_fit("0.31.0-phase2", "bbb")));
+        assert_eq!(state.take_notice(), None);
+        assert_eq!(state.sighting.as_ref().map(|s| s.at), Some(t("2026-12-02T10:00:00Z")));
+        // The same release with the other answer about the fit is said anew,
+        // with its own words; and back.
+        state.keep(t("2026-12-03T11:00:00Z"), start, Ok(newer("0.31.0-phase2", "bbb")));
+        assert!(state.take_notice().unwrap().contains("/update apply stages it"));
+        state.keep(t("2026-12-03T12:00:00Z"), start, Ok(does_not_fit("0.31.0-phase2", "bbb")));
+        assert!(state.take_notice().unwrap().contains("not applied as an update"));
+        // The machine caught up: nothing is ahead any more.
+        state.keep(t("2026-12-04T10:00:00Z"), start, Ok(read_run(Some(3), &object("same_build", "0.31.0-phase2", "0.31.0-phase2", "bbb"), "x").unwrap()));
+        assert_eq!(state.take_notice(), None);
+        assert_eq!(state.sighting, None);
+    }
+
     #[test]
     fn a_release_seen_after_the_cutoff_is_one_line_and_one_seen_before_it_is_none() {
         let mut state = State::default();
@@ -662,6 +749,10 @@ mod tests {
             summary(true, Some(&answer), None)
         };
         assert_eq!(said("same_build", 3, "0.25.0-phase2", "0.25.0-phase2"), "This machine runs the published release, 0.25.0-phase2.");
+        assert_eq!(
+            summary(true, Some(&does_not_fit("0.31.0-phase2", "bbb")), None),
+            format!("embraOS 0.31.0-phase2 is published and this machine runs 0.24.0-phase2, but the release does not fit this disk: {TOO_LARGE}.")
+        );
         assert_eq!(
             said("same_version_other_build", 3, "0.25.0-phase2", "0.25.0-phase2"),
             "The published release is 0.25.0-phase2, the version this machine runs, in another build (bbb); nothing newer is published."
