@@ -413,6 +413,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Both image scripts build Buildroot's toolchain before cargo runs, since
+    /// it links the Rust programs against the image's glibc: on Linux only
+    /// (a Mac is turned to scripts/build-image-mac.sh), the stand-ins and
+    /// trunk, then the pinned kernel tarball (the toolchain's headers are
+    /// its), the configuration and `make toolchain`, then the toolchain
+    /// handed to cargo, the programs, embra-init alone and static, the
+    /// read-back, the initramfs, the in-OS toolchain, and the rest of
+    /// Buildroot last.
+    #[test]
+    fn the_image_scripts_build_buildroots_toolchain_before_cargo_and_embra_init_static() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+            let text = std::fs::read_to_string(repo.join(name)).unwrap();
+            let at = |needle: &str| {
+                assert_eq!(text.matches(needle).count(), 1, "{name}: `{needle}` once");
+                text.find(needle).unwrap()
+            };
+            let order = [
+                at("\nif [ \"$(uname)\" = \"Darwin\" ]; then\n"),
+                at("\n    export_builder_path_remaps "),
+                at("trunk build --release --locked)"),
+                at("\nstage_kernel_tarball \"$BUILDROOT_DIR\"\n"),
+                at("\n    make BR2_EXTERNAL=\"$(pwd)/../buildroot\" "),
+                at("\n    make -j\"$JOBS\" BR2_JLEVEL=\"$JOBS\" toolchain)\n"),
+                at("\n    export_image_toolchain \"$RUST_TARGET\"\n"),
+                at("\n    cargo build --release --locked --target \"$RUST_TARGET\" --workspace --exclude embra-init\n"),
+                at("\n    cargo rustc --release --locked --target \"$RUST_TARGET\" -p embra-init --bin embra-init -- -C target-feature=+crt-static\n"),
+                at("\n    assert_programs_name_no_builder_dir "),
+                at("\n    assert_init_is_static \"target/$RUST_TARGET/release/embra-init\" \"$RUST_TARGET\"\n"),
+                at("./scripts/create_initramfs.sh\n"),
+                at("\nstage_rust_toolchain \"$PWD/vendor/rust-toolchain\" \"$RUST_TARGET\"\n"),
+                at("\n(cd \"$BUILDROOT_DIR\" && make -j\"$JOBS\" BR2_JLEVEL=\"$JOBS\")\n"),
+                at("\nassert_rootfs_invariants \"$RUST_TARGET\"\n"),
+            ];
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "{name}: {order:?}");
+            assert_eq!(text.matches("BR2_JLEVEL=\"$JOBS\"").count(), 2, "{name}: two makes, the toolchain's and the rest");
+            assert!(text.contains("build-image-mac.sh"), "{name}: a Mac is told where to go");
+        }
+    }
+
+    /// scripts/build-image-mac.sh, run from a stand-in checkout with stand-in
+    /// `docker`, `trunk` and `rustup`: the web bundle is built on the Mac and
+    /// read back there, then the image script of the architecture runs in
+    /// ubuntu:24.04 with the checkout at /work, the four named volumes, and
+    /// EMBRA_WEB_UI_BUILT=1; a checkout that is a git worktree has its
+    /// repository's directory mounted at its own path as well, and a clone
+    /// nothing more; `--buildroot-only` builds no bundle; a bundle that names
+    /// the checkout stops the build before the container starts, and so does
+    /// an architecture it does not know.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mac_build_makes_the_bundle_on_the_mac_and_the_image_in_a_linux_container() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("embra-mac-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (co, bin, log) = (root.join("co"), root.join("bin"), root.join("calls"));
+        for d in ["scripts", "crates/embra-web-ui", "buildroot/board/embraos"] {
+            std::fs::create_dir_all(co.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&bin).unwrap();
+        let cp = |from: &str, to: &str| assert!(Command::new("cp").arg("-a").arg(repo.join(from)).arg(co.join(to)).status().unwrap().success());
+        cp("scripts/build-image-mac.sh", "scripts/");
+        cp("scripts/lib", "scripts/lib");
+        cp("buildroot/board/embraos/layout.sh", "buildroot/board/embraos/");
+        let stand_in = |name: &str, body: &str| {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stand_in("docker", "echo docker >> \"$CALLS\"; for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done > \"$CALLS.docker\"");
+        stand_in("trunk", "mkdir -p dist && printf '<html>%s</html>\\n' \"${BUNDLE_SAYS:-bundle}\" > dist/index.html && echo \"trunk $*\" >> \"$CALLS\"");
+        stand_in("rustup", "echo \"rustup $*\" >> \"$CALLS\"");
+        let run = |args: &[&str], says: &str| -> (Option<i32>, String, String) {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(log.with_extension("docker"));
+            let _ = std::fs::remove_dir_all(co.join("crates/embra-web-ui/dist"));
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            let out = Command::new("bash").arg("scripts/build-image-mac.sh").args(args).current_dir(&co).env("PATH", path).env("CALLS", &log).env("BUNDLE_SAYS", says).env_remove("JOBS").output().unwrap();
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            let docker = std::fs::read_to_string(log.with_extension("docker")).unwrap_or_default();
+            (out.status.code(), calls, docker + &String::from_utf8_lossy(&out.stderr))
+        };
+        let words = |docker: &str| -> Vec<String> { docker.split("]\n[").map(|w| w.trim_matches(|c| c == '[' || c == ']' || c == '\n').to_string()).collect() };
+        let at_in = |w: &[String], x: &str| w.iter().position(|v| v == x).unwrap_or_else(|| panic!("no `{x}` in {w:?}"));
+
+        let (code, calls, docker) = run(&["x86_64", "--storage-engine", "fjall"], "bundle");
+        assert_eq!(code, Some(0), "{docker}");
+        assert_eq!(calls, "rustup target add wasm32-unknown-unknown\ntrunk build --release --locked\ndocker\n", "the bundle on the Mac, then the container");
+        let w = words(&docker);
+        let at = |x: &str| w.iter().position(|v| v == x).unwrap_or_else(|| panic!("no `{x}` in {w:?}"));
+        for (flag, value) in [("-v", format!("{}:/work", co.display())), ("-w", "/work".to_string()), ("-e", "EMBRA_WEB_UI_BUILT=1".into()), ("-e", "FORCE_UNSAFE_CONFIGURE=1".into()), ("-e", "JOBS=".into())] {
+            assert_eq!(w[at(&value) - 1], flag, "{value}");
+        }
+        for volume in ["embraos-br-x86_64:/work/buildroot-src", "embraos-target-x86_64:/work/target", "embraos-cargo:/root/.cargo", "embraos-rustup:/root/.rustup"] {
+            assert_eq!(w[at(volume) - 1], "-v", "{volume}");
+        }
+        let image = at("ubuntu:24.04");
+        assert_eq!(&w[image + 1..image + 3], ["bash", "-c"]);
+        let inner = &w[image + 3];
+        assert!(inner.contains("git config --global --add safe.directory /work\n") && inner.ends_with("exec \"./scripts/$script\" ${1+\"$@\"}"), "{inner}");
+        assert_eq!(&w[image + 4..], ["build", "build-image.sh", "--storage-engine", "fjall"]);
+        assert_eq!(w.iter().filter(|v| *v == "-v").count(), 5, "a clone's checkout and the four volumes: {w:?}");
+
+        std::fs::write(co.join(".git"), "gitdir: /repo of a worktree/.git/worktrees/co\n").unwrap();
+        stand_in("git", "echo \"git $*\" >> \"$CALLS.git\"; echo '/repo of a worktree/.git'");
+        let (code, _, docker) = run(&["x86_64", "--storage-engine", "fjall"], "bundle");
+        let asked = std::fs::read_to_string(log.with_extension("git")).unwrap_or_default();
+        std::fs::remove_file(co.join(".git")).unwrap();
+        std::fs::remove_file(bin.join("git")).unwrap();
+        assert_eq!(code, Some(0), "{docker}");
+        assert_eq!(asked, format!("git -C {} rev-parse --path-format=absolute --git-common-dir\n", co.display()));
+        let w = words(&docker);
+        assert_eq!(w[at_in(&w, "/repo of a worktree/.git:/repo of a worktree/.git") - 1], "-v", "a worktree's repository at its own path: {w:?}");
+        assert!(at_in(&w, "/repo of a worktree/.git:/repo of a worktree/.git") < at_in(&w, "ubuntu:24.04"));
+
+        let (code, calls, docker) = run(&["aarch64", "--buildroot-only"], "bundle");
+        assert_eq!((code, calls.as_str()), (Some(0), "docker\n"), "no bundle with --buildroot-only: {docker}");
+        let w = words(&docker);
+        assert!(w.iter().any(|v| v == "embraos-br-aarch64:/work/buildroot-src") && w.ends_with(&["build".into(), "build-image-aarch64.sh".into(), "--buildroot-only".into()]), "{w:?}");
+
+        let named = format!("{}/crates/embra-web-ui/src", co.display());
+        let (code, calls, said) = run(&["x86_64", "--storage-engine", "fjall"], &named);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(!calls.contains("docker") && said.contains("ERROR: a directory of this build host is in the web bundle:"), "{calls} {said}");
+
+        let (code, calls, said) = run(&["riscv64", "--storage-engine", "fjall"], "bundle");
+        assert_eq!((code, calls.as_str()), (Some(2), ""), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every place that names the image's Rust target names the same C
+    /// library, and it is the one the defconfigs build: the two scripts'
+    /// RUST_TARGET, the recipes' EMBRAOS_RUST_TARGET (external.mk), the
+    /// initramfs script's default, the installer ISO's release directory and
+    /// the targets the toolchain file installs.
+    #[test]
+    fn the_image_triple_names_the_c_library_the_defconfigs_build() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap();
+        let target_of = |script: &str| -> String {
+            let text = read(script);
+            let v: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("RUST_TARGET=\"")).filter_map(|v| v.strip_suffix('"')).map(String::from).collect();
+            assert_eq!(v.len(), 1, "{script}");
+            v[0].clone()
+        };
+        let (x86, arm) = (target_of("scripts/build-image.sh"), target_of("scripts/build-image-aarch64.sh"));
+        let env = x86.strip_prefix("x86_64-unknown-linux-").expect("an x86_64 Linux triple").to_string();
+        assert_eq!(arm, format!("aarch64-unknown-linux-{env}"), "both architectures, one C library");
+        let symbol = match env.as_str() {
+            "gnu" => "BR2_TOOLCHAIN_BUILDROOT_GLIBC=y",
+            "musl" => "BR2_TOOLCHAIN_BUILDROOT_MUSL=y",
+            other => panic!("no Buildroot toolchain for {other}"),
+        };
+        for defconfig in ["buildroot/configs/embraos_x86_64_defconfig", "buildroot/configs/embraos_aarch64_defconfig"] {
+            assert!(read(defconfig).lines().any(|l| l == symbol), "{defconfig}: {symbol}");
+        }
+        assert!(read("buildroot/external.mk").contains(&format!("\nEMBRAOS_RUST_TARGET = $(if $(BR2_aarch64),{arm},{x86})\n")));
+        assert!(read("scripts/create_initramfs.sh").contains(&format!("\nRUST_TARGET=\"${{RUST_TARGET:-{x86}}}\"\n")));
+        assert!(read("scripts/lib/image-common.sh").contains(&format!(" triple=\"${{arch}}-unknown-linux-{env}\"\n")), "the installer ISO's release directory");
+        let toolchain = read("rust-toolchain.toml");
+        for t in [&x86, &arm] {
+            assert!(toolchain.contains(&format!("\n    \"{t}\",")), "rust-toolchain.toml installs {t}");
+        }
+    }
+
     /// `stage_rust_toolchain` (scripts/lib/image-common.sh), run on stand-in
     /// tarballs served from a directory (`RUST_DIST_BASE=file://…`) and
     /// pinned in a stand-in pin file: the stage for the image's triple is

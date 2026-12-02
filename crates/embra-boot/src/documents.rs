@@ -91,7 +91,7 @@ mod tests {
         write(&buildroot.join("package/openjpeg/openjpeg.mk"), "OPENJPEG_VERSION = 2.5.4\n");
         write(&buildroot.join("output/build/poppler-25.10.0/COPYING"), "GNU GENERAL PUBLIC LICENSE\nVersion 2\n");
         write(&buildroot.join("output/build/openjpeg-2.5.4/LICENSE"), "BSD-2-Clause\n");
-        let readelf = buildroot.join("output/host/bin/x86_64-buildroot-linux-musl-readelf");
+        let readelf = buildroot.join("output/host/bin/x86_64-buildroot-linux-gnu-readelf");
         write(&readelf, "#!/bin/sh\n[ \"$1\" = -d ] || exit 2\ncat \"$2\"\n");
         executable(&readelf);
         let needed = |names: &[&str]| -> String {
@@ -107,16 +107,16 @@ mod tests {
             let tgt = root.join(name);
             for program in ["pdfinfo", "pdftotext", "pdftoppm"] {
                 let path = tgt.join("usr/bin").join(program);
-                write(&path, &needed(&["libpoppler.so.152", "libstdc++.so.6", "libc.so"]));
+                write(&path, &needed(&["libpoppler.so.152", "libstdc++.so.6", "libc.so.6"]));
                 executable(&path);
             }
-            write(&tgt.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libopenjp2.so.7", "libfreetype.so.6", "libstdc++.so.6", "libc.so"]));
+            write(&tgt.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libopenjp2.so.7", "libfreetype.so.6", "libstdc++.so.6", "libc.so.6"]));
             symlink("libpoppler.so.152.0.0", tgt.join("usr/lib/libpoppler.so.152")).unwrap();
-            write(&tgt.join("usr/lib/libopenjp2.so.2.5.4"), &needed(&["libc.so"]));
+            write(&tgt.join("usr/lib/libopenjp2.so.2.5.4"), &needed(&["libc.so.6"]));
             symlink("libopenjp2.so.2.5.4", tgt.join("usr/lib/libopenjp2.so.7")).unwrap();
             write(&tgt.join("usr/lib/libstdc++.so.6"), "");
             write(&tgt.join("usr/lib/libfreetype.so.6"), "");
-            write(&tgt.join("lib/libc.so"), "");
+            write(&tgt.join("lib/libc.so.6"), "");
             // Another program of the image that starts with neither prefix.
             write(&tgt.join("usr/bin/llama-server"), "");
             write(&tgt.join(POPPLER_LICENSE.trim_start_matches('/')), "GNU GENERAL PUBLIC LICENSE\nVersion 2\n");
@@ -162,15 +162,15 @@ mod tests {
             ("glib-binding", Box::new(move |t: &Path| write(&t.join("usr/lib/libpoppler-glib.so.8"), "")),
              "/usr/lib/libpoppler-glib.so.8 is in the rootfs"),
             ("curl", Box::new(move |t: &Path| {
-                write(&t.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libopenjp2.so.7", "libcurl.so.4", "libc.so"]));
+                write(&t.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libopenjp2.so.7", "libcurl.so.4", "libc.so.6"]));
                 write(&t.join("usr/lib/libcurl.so.4"), "");
             }), "usr/lib/libpoppler.so.152.0.0 in the rootfs loads libcurl.so.4"),
             ("glib", Box::new(move |t: &Path| {
-                write(&t.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libopenjp2.so.7", "libglib-2.0.so.0", "libc.so"]));
+                write(&t.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libopenjp2.so.7", "libglib-2.0.so.0", "libc.so.6"]));
                 write(&t.join("usr/lib/libglib-2.0.so.0"), "");
             }), "loads libglib-2.0.so.0: Poppler is built without GLib"),
             ("no-openjpeg-link", Box::new(move |t: &Path| {
-                write(&t.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libstdc++.so.6", "libc.so"]));
+                write(&t.join("usr/lib/libpoppler.so.152.0.0"), &needed(&["libstdc++.so.6", "libc.so.6"]));
             }), "does not load openjpeg's"),
             ("no-openjpeg", Box::new(|t: &Path| {
                 std::fs::remove_file(t.join("usr/lib/libopenjp2.so.7")).unwrap();
@@ -179,7 +179,7 @@ mod tests {
             ("absent-library", Box::new(|t: &Path| std::fs::remove_file(t.join("usr/lib/libstdc++.so.6")).unwrap()),
              "loads libstdc++.so.6, which is not in the rootfs"),
             ("run-path", Box::new(move |t: &Path| {
-                let mut text = needed(&["libpoppler.so.152", "libc.so"]);
+                let mut text = needed(&["libpoppler.so.152", "libc.so.6"]);
                 text += " 0x000000000000001d (RUNPATH)            Library runpath: [/home/someone/lib]\n";
                 write(&t.join("usr/bin/pdfinfo"), &text);
             }), "usr/bin/pdfinfo in the rootfs carries a run path: /home/someone/lib"),

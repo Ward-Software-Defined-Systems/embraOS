@@ -9,25 +9,24 @@
 > [VALIDATION-STATUS.md](../VALIDATION-STATUS.md). embra-guardian-v1 is an
 > **experimental** feature project-wide, not on an Intel Mac alone.
 >
-> **Buildroot in a named volume.** The Docker pass mounts a named volume over
-> `buildroot-src`: bind-mount Buildroot trees exhaust the Docker runtime's
-> macOS-side file-provider fd pool (`Too many open files`).
->
-> **Why a separate guide:** `scripts/build-image.sh` is shaped around a Linux
-> host (auto-detects musl.cc's `/opt/x86_64-linux-musl-cross`, expects `xz` and
-> `sha256sum` on PATH). On Intel Mac you stage equivalent toolchain bits from
-> Homebrew + GNU coreutils via a one-time env-var prelude. The Apple-Silicon flow
-> (`build-image-aarch64.sh` + `docs/BUILD/AARCH64-BUILD.md`) automates the same
-> staging; Intel Mac uses the canonical script directly.
+> **The build runs in a Linux container.** The image's programs link against
+> its own glibc with the toolchain Buildroot builds first, so cargo runs where
+> Buildroot runs: `scripts/build-image-mac.sh` builds the web console's bundle
+> on the Mac with trunk and runs `scripts/build-image.sh` in Docker's
+> `linux/amd64` `ubuntu:24.04` container. Four named volumes keep what the build
+> writes on the Docker VM's own filesystem (the Buildroot tree, cargo's target
+> directory, cargo's and rustup's homes): bind-mount Buildroot trees exhaust the
+> Docker runtime's macOS-side file-provider fd pool (`Too many open files`). A
+> checkout that is a git worktree gets its repository's directory mounted too, at
+> its own path, so that the release stamp names its commit.
 
 ---
 
 ## Quick Start
 
-Builds the x86_64 embraOS image that runs natively on Intel Mac via HVF. Steps
-0.5–3.6 (frontend + Rust cross-compile + initramfs + the in-OS Rust toolchain and
-embedding-model stages) run on macOS; Step 4 (Buildroot) runs in a `linux/amd64`
-Docker container.
+Builds the x86_64 embraOS image that runs natively on Intel Mac via HVF. The web
+console's bundle (Step 0.5) is built on the Mac; the rest of the build runs in a
+`linux/amd64` Docker container (`scripts/build-image-mac.sh`).
 
 > **Default UI is the browser console.** `run-qemu.sh` boots the **embra-web**
 > console by default, served over HTTPS at
@@ -54,10 +53,10 @@ Docker container.
 ```bash
 # Rust via rustup — NOT Homebrew (brew uninstall rust first if present).
 # The checkout pins its compiler in rust-toolchain.toml; rustup installs
-# that version on the first cargo run inside the repository.
+# that version on the first cargo run inside the repository. On the Mac it
+# builds the web console's bundle (Step 0.5); the container has its own.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source ~/.cargo/env
-rustup target add x86_64-unknown-linux-musl     # this build
 rustup target add wasm32-unknown-unknown        # embra-web frontend (Step 0.5)
 cargo install trunk --locked                    # Step 0.5 aborts if trunk is missing
 which -a cargo                                  # only ~/.cargo/bin/cargo: see the note below
@@ -69,75 +68,19 @@ which -a cargo                                  # only ~/.cargo/bin/cargo: see t
 > `up to date` (it looks at the pinned 1.98.1 toolchain), and Trunk's `cargo`
 > fails a moment later with `can't find crate for core` and
 > `the wasm32-unknown-unknown target may not be installed` (Homebrew's Rust
-> ships only the host's standard library; Step 1's musl target is missing from
-> it as well). `which -a cargo` listing `/usr/local/bin/cargo` first is the
+> ships only the host's standard library). `which -a cargo` listing `/usr/local/bin/cargo` first is the
 > tell; `brew uninstall rust` (or `~/.cargo/bin` first on PATH) is the fix.
 
 ```bash
-# QEMU + cross-toolchain + protoc + cmake + GNU coreutils (Homebrew)
-brew install qemu protobuf cmake xz coreutils
-brew install filosottile/musl-cross/musl-cross
+# QEMU (Homebrew)
+brew install qemu
 
 # Docker runtime — OrbStack recommended (faster/lighter than Docker Desktop);
 # both default to linux/amd64 containers on Intel Mac, no platform flag needed
 brew install orbstack
 ```
 
-Add Homebrew's GNU coreutils to PATH so Step 3.5 finds `sha256sum`. macOS ships
-`shasum -a 256`, not `sha256sum`; coreutils' `gnubin` directory aliases all GNU
-tools under their native (non-`g`-prefixed) names:
-
-```bash
-export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
-# add the line to ~/.zshrc or ~/.bash_profile for persistence
-```
-
-### 2. Cross-build environment — one-time per shell
-
-`build-image.sh`'s native x86_64 path expects musl.cc's
-`/opt/x86_64-linux-musl-cross` (Linux convention). On Intel Mac you point the
-same set of env vars at Homebrew's `musl-cross` keg. The aarch64 script
-automates this for Apple Silicon; on Intel Mac you paste the block below into
-your shell once per session before invoking `build-image.sh`:
-
-```bash
-# Auto-discover Homebrew's musl-cross (Intel Mac prefix: /usr/local/Cellar)
-MUSL_CROSS_BIN="$(ls -d /usr/local/Cellar/musl-cross/*/libexec/bin | head -n1)"
-MUSL_CROSS_ROOT="$(dirname "$MUSL_CROSS_BIN")"
-MUSL_SYSROOT="$MUSL_CROSS_ROOT/x86_64-linux-musl"
-
-# build-image.sh checks $MUSL_CROSS/bin/x86_64-linux-musl-gcc (default: Linux
-# musl.cc layout /opt/x86_64-linux-musl-cross); Homebrew lays it out under
-# libexec/, so point MUSL_CROSS at the libexec root so the sanity check resolves.
-export MUSL_CROSS="$MUSL_CROSS_ROOT"
-
-export PATH="$MUSL_CROSS_BIN:$PATH"
-export CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc
-export CXX_x86_64_unknown_linux_musl=x86_64-linux-musl-g++
-export AR_x86_64_unknown_linux_musl=x86_64-linux-musl-ar
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
-
-# Plain AR/RANLIB for deps whose build.rs invokes configure/make directly
-# (e.g. tikv-jemalloc-sys). Without these, jemalloc's ./configure picks up
-# macOS's BSD ar and produces a 96-byte empty libjemalloc.a — the wardsondb
-# link later fails with `undefined reference to _rjem_malloc`.
-export AR=x86_64-linux-musl-ar
-export RANLIB=x86_64-linux-musl-ranlib
-export RANLIB_x86_64_unknown_linux_musl=x86_64-linux-musl-ranlib
-
-# Point bindgen/clang at the musl sysroot — required for rust-librocksdb-sys, the crate that runs bindgen.
-# Without this, clang picks up Xcode's headers and fails with
-# `fatal error: 'stddef.h' file not found`.
-export BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_musl="--sysroot=${MUSL_SYSROOT} -I${MUSL_SYSROOT}/include"
-```
-
-> **Don't simplify the glob to `$(brew --prefix musl-cross)`.** `brew --prefix`
-> returns the versionless symlink root, where the toolchain binaries live in
-> `bin/` — but the `x86_64-linux-musl/` sysroot only exists under the versioned
-> `Cellar/` directory used here. Without the sysroot, the bindgen-based crate
-> (rust-librocksdb-sys) fails.
-
-### 3. Clone & build the image
+### 2. Clone & build the image
 
 Clone embraOS and build. WardSONDB is vendored in-tree at `crates/wardsondb` —
 no sibling repo is needed. The canonical build scripts ship committed in-tree.
@@ -148,23 +91,15 @@ mkdir -p ~/projects && cd ~/projects
 git clone https://github.com/Ward-Software-Defined-Systems/embraOS.git
 cd ~/projects/embraOS
 
-# Steps 0.5–3.6 on macOS: Trunk/WASM → Rust cross-compile → initramfs → the in-OS
-# Rust toolchain and the embedding model staged. Exits at the Step 4 guard printing
-# the Docker command — that's expected on macOS.
-./scripts/build-image.sh --storage-engine rocksdb     # or: fjall
-
-# Step 4 (Buildroot) in Docker (linux/amd64 by default on Intel Mac). The
-# Buildroot tree lives in the named volume embraos-br-x86_64 — the Docker VM's
-# native filesystem. Building it on the bind mount instead exhausts the macOS
-# file provider's fd pool ("Too many open files") — see the note below.
-docker run --rm -v "$PWD":/work -v embraos-br-x86_64:/work/buildroot-src \
-  -w /work ubuntu:24.04 bash -c \
-  "apt-get update && apt-get install -y build-essential gcc g++ \
-   unzip bc cpio rsync wget curl xz-utils python3 file git dosfstools qemu-utils libelf-dev && \
-   FORCE_UNSAFE_CONFIGURE=1 ./scripts/build-image.sh --buildroot-only"
+# The web console's bundle on the Mac (Step 0.5), then the build in Docker's
+# linux/amd64 ubuntu:24.04 container: Buildroot's toolchain (Step 0.7), the
+# Rust programs linked with it (Step 1), the initramfs (Step 3), the in-OS
+# Rust toolchain and the embedding model (Steps 3.5, 3.6) and Buildroot (Step
+# 4). The images land in output/images.
+./scripts/build-image-mac.sh x86_64 --storage-engine rocksdb     # or: fjall
 ```
 
-### 4. Boot
+### 3. Boot
 
 ```bash
 ./scripts/run-qemu.sh                  # web console (default) — the URL printed at boot (https://localhost:3345/embraOS?token=…)
@@ -261,11 +196,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > hands it to the make-based packages through make's jobserver and to the
 > cmake ones, WebKit and LLVM, as `BR2_JLEVEL`):
 > ```bash
-> docker run --rm -e JOBS=2 -v "$PWD":/work \
->   -v embraos-br-x86_64:/work/buildroot-src -w /work ubuntu:24.04 bash -c \
->   "apt-get update && apt-get install -y build-essential gcc g++ \
->    unzip bc cpio rsync wget curl xz-utils python3 file git dosfstools qemu-utils libelf-dev && \
->    FORCE_UNSAFE_CONFIGURE=1 ./scripts/build-image.sh --buildroot-only"
+> JOBS=2 ./scripts/build-image-mac.sh x86_64 --storage-engine rocksdb
 > ```
 > `JOBS` defaults to all cores (unchanged from canonical) — only set it when
 > memory-constrained.
@@ -275,19 +206,18 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > macOS-side file provider holds a file descriptor per accessed inode (one host
 > process, capped by `kern.maxfilesperproc` ≈ 138k), and a cold Buildroot tree
 > touches 300k+ inodes; no in-container `--ulimit` can prevent it. The named
-> volume in the commands above keeps the tree on the Docker VM's native
+> volumes `build-image-mac.sh` mounts keep the tree on the Docker VM's native
 > filesystem, bypassing the provider entirely. Mechanism + bind-mount stopgap
 > detailed in [AARCH64-BUILD.md](AARCH64-BUILD.md)'s Step-4 troubleshooting —
 > identical on Intel.
 
 > **In-OS Rust toolchain (Step 3.5):** Downloads a SHA-256-verified
-> `rust-1.98.1-x86_64-unknown-linux-musl` (host triple = guest arch, not
-> build-host arch) + `rust-std-1.98.1-wasm32-unknown-unknown` into
+> `rust-1.98.1-x86_64-unknown-linux-gnu` (host triple = the image's own: the
+> compiler runs in the guest) + `rust-std-1.98.1-wasm32-unknown-unknown` into
 > `vendor/rust-toolchain`, baked into the rootfs at `/opt/rust` for
-> embra-guardian-v1. Needs `xz` + `sha256sum` on PATH — `brew install xz
-> coreutils` + the gnubin PATH from step 1 satisfies both. First build needs
-> network for this. The toolchain and the firmware are the two largest items in the image: the toolchain is about
-> 320 MiB of a root filesystem of about 920 MiB, as compressed in the SquashFS (the firmware, the Wi-Fi cards' included, is about 310 MiB of that, the copy of the built-in drivers' blobs in the boot archive about 40 MiB more, and the display console's stack about 90 MiB)
+> embra-guardian-v1. It runs in the container, beside the checkout's
+> `vendor/` on the bind mount. First build needs network for this. The firmware and the toolchain are the two largest items in the image: as compressed in the
+> SquashFS, the firmware, the Wi-Fi cards' included, is about 310 MiB of a root filesystem of about 850 MiB and the toolchain about 235 MiB (the copy of the built-in drivers' blobs in the boot archive is about 40 MiB more, and the display console's stack about 90 MiB)
 > (measured on the x86_64 Linux build).
 > The pin moves with its hash lines in `scripts/rust-toolchain.sha256`
 > ([QUICK-START.md](QUICK-START.md)); `RUST_TOOLCHAIN_VERSION` alone stops the
@@ -297,8 +227,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 
 > **Embedding model (Step 3.6):** Downloads `BAAI/bge-small-en-v1.5` (~133 MB, SHA-256-verified) into
 > `vendor/embedding-model` and bakes it into the rootfs for in-process semantic KG retrieval.
-> Runs **natively on macOS** like Step 3.5 — only Step 4 (Buildroot) goes to Docker — so it needs
-> Homebrew's GNU coreutils on `PATH` for `sha256sum`, the same prerequisite Step 3.5 already has.
+> Runs in the container, like Step 3.5.
 > The build fails if the model is missing from the rootfs rather than shipping an image whose
 > retrieval silently falls back to keyword-only.
 

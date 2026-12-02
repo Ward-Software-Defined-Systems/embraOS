@@ -9,7 +9,9 @@ BR2_aarch64=y
 # upstream and the bump arrives.
 BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_EMBRAOS_PATH)/patches"
 
-BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+# glibc, the C library of every program of the image; its toolchain also links
+# the Rust programs (export_image_toolchain, scripts/lib/image-common.sh).
+BR2_TOOLCHAIN_BUILDROOT_GLIBC=y
 
 # Kernel — the 6.18 longterm line, pinned (LINUX_KERNEL_VERSION in
 # scripts/lib/image-common.sh names the same version, and the image scripts

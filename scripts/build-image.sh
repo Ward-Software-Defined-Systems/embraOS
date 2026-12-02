@@ -9,21 +9,11 @@
 # The choice is locked into the DATA partition on first boot via WardSONDB's
 # .engine marker file — switching engines later requires wiping DATA.
 #
-# NOTE: Steps 0.5-3.5 (frontend + Rust cross-compile + initramfs + in-OS Rust
-#       toolchain stage) work on macOS. Step 4 (Buildroot) requires a Linux
-#       host. On macOS (Intel or Apple Silicon — Apple Silicon uses the
-#       parallel build-image-aarch64.sh flow), use Docker:
+# The whole build runs on Linux: Buildroot builds its toolchain first (Step
+# 0.7), and that toolchain links the Rust programs against the image's glibc
+# (Step 1). A Mac runs this script in a Linux container:
 #
-#   ./scripts/build-image.sh --storage-engine rocksdb   # outer call bakes engine
-#   docker run --rm -v "$PWD":/work -v embraos-br-x86_64:/work/buildroot-src \
-#     -w /work ubuntu:24.04 bash -c \
-#     "apt-get update && apt-get install -y build-essential gcc g++ \
-#      unzip bc cpio rsync wget curl xz-utils python3 file git dosfstools qemu-utils libelf-dev && \
-#      FORCE_UNSAFE_CONFIGURE=1 ./scripts/build-image.sh --buildroot-only"
-#
-#   (The named volume keeps the Buildroot tree on the Docker VM's native
-#    filesystem: building it on the bind mount exhausts the macOS file
-#    provider's fd pool — "Too many open files".)
+#   ./scripts/build-image-mac.sh x86_64 --storage-engine <fjall|rocksdb>
 #
 # libelf-dev is needed for the kernel's tools/objtool (ORC unwinder + stack
 # validation, mostly x86_64). A typical dev Ubuntu host has it system-wide,
@@ -35,7 +25,7 @@ set -euo pipefail
 # The image's Rust target: every program of the OS is built for it, the
 # in-OS toolchain is staged for it, and the initramfs and Buildroot's
 # recipes read its release directory (buildroot/external.mk names it too).
-RUST_TARGET="x86_64-unknown-linux-musl"
+RUST_TARGET="x86_64-unknown-linux-gnu"
 
 # Buildroot release pin. The tree builds on this release alone: the firmware
 # family check, the kernel-headers series the defconfigs name and the patches
@@ -54,7 +44,7 @@ nproc_compat() {
 }
 
 # Parallel build jobs for Buildroot. Defaults to all cores. Lower it on a
-# memory-constrained host: Buildroot's GCC + musl toolchain bootstrap can
+# memory-constrained host: Buildroot's GCC + glibc toolchain bootstrap can
 # OOM with many concurrent compilers in a small Docker VM (e.g. OrbStack's
 # 4 GB default), and WPE WebKit's compile is heavier still (a WebCore
 # unified-source bundle compiles in a 3 GiB process, the heaviest in 5;
@@ -125,23 +115,17 @@ if [ "$BUILDROOT_ONLY" = true ] && [ ! -f "target/$RUST_TARGET/release/embraos-r
     exit 1
 fi
 
+# This script runs on Linux: Buildroot builds the toolchain that links the
+# Rust programs against the image's C library (Step 0.7), then the kernel
+# and the root filesystem. A Mac runs it in a Linux container
+# (scripts/build-image-mac.sh).
+if [ "$(uname)" = "Darwin" ]; then
+    echo "ERROR: build-image.sh runs on Linux. On a Mac:" >&2
+    echo "       ./scripts/build-image-mac.sh x86_64 --storage-engine <fjall|rocksdb>" >&2
+    exit 1
+fi
+
 if [ "$BUILDROOT_ONLY" = false ]; then
-    # Musl cross-toolchain. Ubuntu's musl-tools wraps the host gcc and pulls in
-    # a glibc-linked libstdc++ that won't link against musl — we need the self-
-    # contained musl.cc toolchain for both C and C++ compilation.
-    MUSL_CROSS="${MUSL_CROSS:-/opt/x86_64-linux-musl-cross}"
-    if [ ! -x "$MUSL_CROSS/bin/x86_64-linux-musl-gcc" ]; then
-        echo "ERROR: musl cross-toolchain not found at $MUSL_CROSS" >&2
-        echo "  Install it with:" >&2
-        echo "    cd /tmp && curl -LO https://musl.cc/x86_64-linux-musl-cross.tgz" >&2
-        echo "    sudo tar -xzf x86_64-linux-musl-cross.tgz -C /opt" >&2
-        exit 1
-    fi
-    export PATH="$MUSL_CROSS/bin:$PATH"
-    export CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc
-    export CXX_x86_64_unknown_linux_musl=x86_64-linux-musl-g++
-    export AR_x86_64_unknown_linux_musl=x86_64-linux-musl-ar
-    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
     # The build host's directories stay out of the programs and the web
     # bundle: rustc is handed a stand-in for each, by trunk's cargo and by
     # the cross-build alike (scripts/lib/build-paths.sh).
@@ -150,109 +134,37 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # Build the Leptos/WASM frontend BEFORE the cargo cross-build so
     # embra-web can embed crates/embra-web-ui/dist via rust-embed. This
     # is host/CI-only (no Node in the image; assets ride inside the
-    # static musl binary).
-    echo "=== Step 0.5: Build embra-web frontend (Trunk → WASM) ==="
-    if ! command -v trunk &>/dev/null; then
-        echo "ERROR: trunk not found (needed for the embra-web frontend)" >&2
-        echo "  Install it with:" >&2
-        echo "    rustup target add wasm32-unknown-unknown" >&2
-        echo "    cargo install trunk --locked" >&2
-        exit 1
+    # embra-web binary). scripts/build-image-mac.sh builds it on the Mac,
+    # reads it back there and runs this script in a Linux container, which
+    # has no trunk: EMBRA_WEB_UI_BUILT=1.
+    if [ "${EMBRA_WEB_UI_BUILT:-}" = 1 ]; then
+        echo "=== Step 0.5: embra-web frontend built before this run (EMBRA_WEB_UI_BUILT=1) ==="
+        [ -f crates/embra-web-ui/dist/index.html ] || {
+            echo "ERROR: EMBRA_WEB_UI_BUILT=1 and no crates/embra-web-ui/dist/index.html" >&2
+            exit 1
+        }
+    else
+        echo "=== Step 0.5: Build embra-web frontend (Trunk → WASM) ==="
+        if ! command -v trunk &>/dev/null; then
+            echo "ERROR: trunk not found (needed for the embra-web frontend)" >&2
+            echo "  Install it with:" >&2
+            echo "    rustup target add wasm32-unknown-unknown" >&2
+            echo "    cargo install trunk --locked" >&2
+            exit 1
+        fi
+        rustup target add wasm32-unknown-unknown
+        # --locked: the frontend has a lockfile of its own
+        # (crates/embra-web-ui/Cargo.lock). When it no longer matches its
+        # manifest the build stops here; commit the lock first.
+        (cd crates/embra-web-ui && trunk build --release --locked)
     fi
-    rustup target add wasm32-unknown-unknown
-    # --locked: the frontend has a lockfile of its own
-    # (crates/embra-web-ui/Cargo.lock). When it no longer matches its
-    # manifest the build stops here; commit the lock first.
-    (cd crates/embra-web-ui && trunk build --release --locked)
-
-    echo "=== Step 1: Build Rust binaries ($RUST_TARGET) ==="
-    rustup target add "$RUST_TARGET"
-    # --locked: the image is built from the committed Cargo.lock. A lock
-    # that no longer matches a manifest stops the build instead of being
-    # re-resolved here (the storage pins ride on it).
-    cargo build --release --locked --target "$RUST_TARGET"
-    # The stand-ins read back: no program and no file of the bundle names a
-    # directory of this host, or the build stops here.
-    assert_programs_name_no_builder_dir "$(cd "$(dirname "$0")/.." && pwd)" \
-        "target/$RUST_TARGET/release" crates/embra-web-ui/dist
-    # embra-init is the initramfs's /init: static, or the build stops here.
-    assert_init_is_static "target/$RUST_TARGET/release/embra-init" "$RUST_TARGET"
-    # The release stamp beside the binaries: /etc/embraos-release in the image
-    # and GRUB's slot line come from it (scripts/lib/image-common.sh).
-    write_release_file "$RUST_TARGET" "$STORAGE_ENGINE"
-    # wardsondb is a workspace member (crates/wardsondb, vendored 2026-07-17)
-    # and builds in Step 1 with the other binaries. The former Step 2
-    # sibling-repo build/copy is gone; Buildroot's wardsondb.mk picks the
-    # binary up from target/${RUST_TARGET}/release/ as before.
-    # (Step numbering keeps the gap deliberately — Steps 3/3.5/4/5 are
-    # referenced by name across the build guides.)
-
-    echo "=== Step 3: Create initramfs ==="
-    RUST_TARGET="$RUST_TARGET" ./scripts/create_initramfs.sh
 fi
 
-# Runs unconditionally (also under --buildroot-only): Buildroot's local
-# SITE rsync needs vendor/rust-toolchain present before Step 4.
-echo "=== Step 3.5: Stage in-OS Rust toolchain (embra-guardian-v1) ==="
-stage_rust_toolchain "$PWD/vendor/rust-toolchain" "$RUST_TARGET"
-
-# SITE rsync needs vendor/embedding-model present before Step 4.
-echo "=== Step 3.6: Stage the embedding model (KG-02) ==="
-EMBED_MODEL_NAME="${EMBED_MODEL_NAME:-bge-small-en-v1.5}"
-EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-BAAI/bge-small-en-v1.5}"
-EMBED_STAGE="$PWD/vendor/embedding-model"
-# Pinned by sha256 (EMBED_ONNX_SHA, EMBED_TOKENIZER_SHA in
-# scripts/lib/image-common.sh), like CI's Bootlin SDK: the payload is fetched,
-# never committed, and a changed upstream file fails the build instead of
-# silently shipping different weights.
-
-if [ -s "$EMBED_STAGE/model.onnx" ] && [ -s "$EMBED_STAGE/tokenizer.json" ] && \
-   echo "$EMBED_ONNX_SHA  $EMBED_STAGE/model.onnx" | sha256sum -c --status - 2>/dev/null; then
-    echo "embedding model already staged ($EMBED_MODEL_NAME) — skipping"
-else
-    EMBED_BASE="${EMBED_BASE:-https://huggingface.co}/${EMBED_MODEL_REPO}/resolve/main"
-    EMBED_TMP="$(mktemp -d)"
-    echo "  downloading $EMBED_MODEL_REPO (~133 MB)"
-    curl -fSL --retry 3 -o "$EMBED_TMP/model.onnx" "$EMBED_BASE/onnx/model.onnx" \
-        || { echo "ERROR: download of model.onnx failed" >&2; rm -rf "$EMBED_TMP"; exit 1; }
-    curl -fSL --retry 3 -o "$EMBED_TMP/tokenizer.json" "$EMBED_BASE/tokenizer.json" \
-        || { echo "ERROR: download of tokenizer.json failed" >&2; rm -rf "$EMBED_TMP"; exit 1; }
-    # config.json is not read at runtime; it is staged so an operator can see
-    # what the baked model actually is without consulting this script.
-    curl -fSL --retry 3 -o "$EMBED_TMP/config.json" "$EMBED_BASE/config.json" || true
-    echo "$EMBED_ONNX_SHA  $EMBED_TMP/model.onnx" | sha256sum -c --status - \
-        || { echo "ERROR: sha256 mismatch for model.onnx (upstream changed — verify before repinning)" >&2; rm -rf "$EMBED_TMP"; exit 1; }
-    echo "$EMBED_TOKENIZER_SHA  $EMBED_TMP/tokenizer.json" | sha256sum -c --status - \
-        || { echo "ERROR: sha256 mismatch for tokenizer.json" >&2; rm -rf "$EMBED_TMP"; exit 1; }
-    rm -rf "$EMBED_STAGE"
-    mkdir -p "$(dirname "$EMBED_STAGE")"
-    mv "$EMBED_TMP" "$EMBED_STAGE"
-    chmod -R a+rX "$EMBED_STAGE"
-    echo "staged $EMBED_MODEL_NAME -> $EMBED_STAGE"
-fi
-
-echo "=== Step 4: Buildroot ==="
-# Buildroot requires a Linux host (compiles Linux kernel, uses Linux-specific tools)
-if [ "$(uname)" = "Darwin" ]; then
-    echo "ERROR: Buildroot cannot build natively on macOS."
-    echo ""
-    echo "Steps 1-3 (Rust cross-compilation + initramfs) completed successfully."
-    echo "Storage engine '${EMBRA_STORAGE_ENGINE:-<unset>}' was baked into the embrad binary."
-    echo "To build the disk image, run Buildroot in Docker (no engine flag needed inside):"
-    echo ""
-    echo "  docker run --rm -v \"\$PWD\":/work -v embraos-br-x86_64:/work/buildroot-src \\"
-    echo "    -w /work ubuntu:24.04 bash -c \\"
-    echo "    \"apt-get update && apt-get install -y build-essential gcc g++ \\"
-    echo "     unzip bc cpio rsync wget curl xz-utils python3 file git dosfstools qemu-utils libelf-dev && \\"
-    echo "     FORCE_UNSAFE_CONFIGURE=1 ./scripts/build-image.sh --buildroot-only\""
-    echo ""
-    echo "(The named volume keeps the Buildroot tree on the Docker VM's filesystem:"
-    echo " building it on the bind mount exhausts macOS file-provider fds — EMFILE.)"
-    echo ""
-    echo "Or run this script on a Linux machine."
-    exit 1
-fi
-
+echo "=== Step 0.7: Buildroot's tree and its toolchain ==="
+# Buildroot's toolchain is built before cargo runs: it links the Rust
+# programs against the image's glibc and libstdc++ (Step 1). Its kernel
+# headers are the pinned kernel's, so the tarball is verified before it
+# (Step 4a).
 # fd preflight: raise the soft fd limit to the hard cap and report state.
 # Docker containers (OrbStack: soft 20480 / hard 1048576) default well below
 # what a full Buildroot build can demand. Per-process only — macOS-side
@@ -367,10 +279,87 @@ relink_kernel_that_names_its_builder "$BUILDROOT_DIR"
 echo "=== Step 4a: Stage the Linux kernel $LINUX_KERNEL_VERSION (pinned) ==="
 stage_kernel_tarball "$BUILDROOT_DIR"
 
-# Configure and build
+# Configure, and build the toolchain alone.
 (cd "$BUILDROOT_DIR" && \
     make BR2_EXTERNAL="$(pwd)/../buildroot" embraos_x86_64_defconfig && \
-    make -j"$JOBS" BR2_JLEVEL="$JOBS")
+    make -j"$JOBS" BR2_JLEVEL="$JOBS" toolchain)
+
+if [ "$BUILDROOT_ONLY" = false ]; then
+    echo "=== Step 1: Build Rust binaries ($RUST_TARGET) ==="
+    # Linked by Buildroot's toolchain (Step 0.7) against the image's own
+    # glibc and libstdc++ (export_image_toolchain, scripts/lib/image-common.sh).
+    export_image_toolchain "$RUST_TARGET"
+    rustup target add "$RUST_TARGET"
+    # --locked: the image is built from the committed Cargo.lock. A lock
+    # that no longer matches a manifest stops the build instead of being
+    # re-resolved here (the storage pins ride on it).
+    cargo build --release --locked --target "$RUST_TARGET" --workspace --exclude embra-init
+    # embra-init is the initramfs's /init, which runs before any loader or
+    # library exists: linked static (crt-static; a static PIE under glibc),
+    # alone, so that the flag reaches no other program.
+    cargo rustc --release --locked --target "$RUST_TARGET" -p embra-init --bin embra-init -- -C target-feature=+crt-static
+    # The stand-ins read back: no program and no file of the bundle names a
+    # directory of this host, or the build stops here.
+    assert_programs_name_no_builder_dir "$(cd "$(dirname "$0")/.." && pwd)" \
+        "target/$RUST_TARGET/release" crates/embra-web-ui/dist
+    # embra-init is the initramfs's /init: static, or the build stops here.
+    assert_init_is_static "target/$RUST_TARGET/release/embra-init" "$RUST_TARGET"
+    # The release stamp beside the binaries: /etc/embraos-release in the image
+    # and GRUB's slot line come from it (scripts/lib/image-common.sh).
+    write_release_file "$RUST_TARGET" "$STORAGE_ENGINE"
+    # wardsondb is a workspace member (crates/wardsondb, vendored 2026-07-17)
+    # and builds in Step 1 with the other binaries. The former Step 2
+    # sibling-repo build/copy is gone; Buildroot's wardsondb.mk picks the
+    # binary up from target/${RUST_TARGET}/release/ as before.
+    # (Step numbering keeps the gap deliberately — Steps 3/3.5/4/5 are
+    # referenced by name across the build guides.)
+
+    echo "=== Step 3: Create initramfs ==="
+    RUST_TARGET="$RUST_TARGET" ./scripts/create_initramfs.sh
+fi
+
+# Runs unconditionally (also under --buildroot-only): Buildroot's local
+# SITE rsync needs vendor/rust-toolchain present before Step 4.
+echo "=== Step 3.5: Stage in-OS Rust toolchain (embra-guardian-v1) ==="
+stage_rust_toolchain "$PWD/vendor/rust-toolchain" "$RUST_TARGET"
+
+# SITE rsync needs vendor/embedding-model present before Step 4.
+echo "=== Step 3.6: Stage the embedding model (KG-02) ==="
+EMBED_MODEL_NAME="${EMBED_MODEL_NAME:-bge-small-en-v1.5}"
+EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-BAAI/bge-small-en-v1.5}"
+EMBED_STAGE="$PWD/vendor/embedding-model"
+# Pinned by sha256 (EMBED_ONNX_SHA, EMBED_TOKENIZER_SHA in
+# scripts/lib/image-common.sh), like CI's Bootlin SDK: the payload is fetched,
+# never committed, and a changed upstream file fails the build instead of
+# silently shipping different weights.
+
+if [ -s "$EMBED_STAGE/model.onnx" ] && [ -s "$EMBED_STAGE/tokenizer.json" ] && \
+   echo "$EMBED_ONNX_SHA  $EMBED_STAGE/model.onnx" | sha256sum -c --status - 2>/dev/null; then
+    echo "embedding model already staged ($EMBED_MODEL_NAME) — skipping"
+else
+    EMBED_BASE="${EMBED_BASE:-https://huggingface.co}/${EMBED_MODEL_REPO}/resolve/main"
+    EMBED_TMP="$(mktemp -d)"
+    echo "  downloading $EMBED_MODEL_REPO (~133 MB)"
+    curl -fSL --retry 3 -o "$EMBED_TMP/model.onnx" "$EMBED_BASE/onnx/model.onnx" \
+        || { echo "ERROR: download of model.onnx failed" >&2; rm -rf "$EMBED_TMP"; exit 1; }
+    curl -fSL --retry 3 -o "$EMBED_TMP/tokenizer.json" "$EMBED_BASE/tokenizer.json" \
+        || { echo "ERROR: download of tokenizer.json failed" >&2; rm -rf "$EMBED_TMP"; exit 1; }
+    # config.json is not read at runtime; it is staged so an operator can see
+    # what the baked model actually is without consulting this script.
+    curl -fSL --retry 3 -o "$EMBED_TMP/config.json" "$EMBED_BASE/config.json" || true
+    echo "$EMBED_ONNX_SHA  $EMBED_TMP/model.onnx" | sha256sum -c --status - \
+        || { echo "ERROR: sha256 mismatch for model.onnx (upstream changed — verify before repinning)" >&2; rm -rf "$EMBED_TMP"; exit 1; }
+    echo "$EMBED_TOKENIZER_SHA  $EMBED_TMP/tokenizer.json" | sha256sum -c --status - \
+        || { echo "ERROR: sha256 mismatch for tokenizer.json" >&2; rm -rf "$EMBED_TMP"; exit 1; }
+    rm -rf "$EMBED_STAGE"
+    mkdir -p "$(dirname "$EMBED_STAGE")"
+    mv "$EMBED_TMP" "$EMBED_STAGE"
+    chmod -R a+rX "$EMBED_STAGE"
+    echo "staged $EMBED_MODEL_NAME -> $EMBED_STAGE"
+fi
+
+echo "=== Step 4: Buildroot ==="
+(cd "$BUILDROOT_DIR" && make -j"$JOBS" BR2_JLEVEL="$JOBS")
 
 # The post-Buildroot checks, shared with the aarch64 script
 # (scripts/lib/image-common.sh): the embedding model, the in-OS toolchain at

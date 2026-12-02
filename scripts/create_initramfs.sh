@@ -2,20 +2,22 @@
 # Create initramfs cpio archive containing embra-init
 #
 # Supports both x86_64 and aarch64 builds via RUST_TARGET env var:
-#   RUST_TARGET=aarch64-unknown-linux-musl ./scripts/create_initramfs.sh
+#   RUST_TARGET=aarch64-unknown-linux-gnu ./scripts/create_initramfs.sh
 #
-# Defaults to x86_64-unknown-linux-musl if not set.
+# Defaults to x86_64-unknown-linux-gnu if not set. embra-init is a static
+# program (the image scripts build it with crt-static and check it): the
+# initramfs carries no loader and no library.
 
 set -euo pipefail
 
-RUST_TARGET="${RUST_TARGET:-x86_64-unknown-linux-musl}"
+RUST_TARGET="${RUST_TARGET:-x86_64-unknown-linux-gnu}"
 INITRAMFS_DIR=$(mktemp -d)
 EMBRA_INIT="target/${RUST_TARGET}/release/embra-init"
 
 if [ ! -f "$EMBRA_INIT" ]; then
     echo "ERROR: embra-init not found at ${EMBRA_INIT}"
     echo "Build it first:"
-    echo "  cargo build --release --bin embra-init --target ${RUST_TARGET}"
+    echo "  cargo rustc --release -p embra-init --bin embra-init --target ${RUST_TARGET} -- -C target-feature=+crt-static"
     exit 1
 fi
 

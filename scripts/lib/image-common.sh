@@ -465,6 +465,40 @@ buildroot_tool() {
     return 0
 }
 
+# export_image_toolchain <triple>: cargo builds the image's programs with
+# Buildroot's own toolchain (make toolchain, before cargo), so they link
+# against the glibc and the libstdc++ the image carries and need no newer
+# version of either (assert_rootfs_programs_load). The C and C++ compilers,
+# ar and ranlib of <triple> are the cc crate's (CC_<triple> and the rest);
+# bindgen reads the sysroot's headers; the linker reaches rustc through
+# CARGO_ENCODED_RUSTFLAGS, which with --target is handed to the image's
+# programs alone (CARGO_TARGET_<T>_LINKER would also link the build scripts
+# and proc-macros when <triple> is the build host's own, and those run on
+# the build host). pkg-config finds nothing for <triple>: each C library the
+# programs use is built from its crate's own source and linked in, as under
+# musl; with <triple> the build host's, libz-sys and bzip2-sys would take the
+# build host's libraries, or the sysroot's once a full build has staged
+# them (`false` fails every probe, and each crate falls back to its copy).
+export_image_toolchain() {
+    local triple="$1" gcc prefix sysroot var sep
+    gcc="$(buildroot_tool gcc)"
+    [ -n "$gcc" ] || {
+        echo "ERROR: no Buildroot cross-compiler under $BUILDROOT_DIR/output/host/bin:" >&2
+        echo "       Buildroot's toolchain is built before cargo runs (make toolchain)." >&2
+        exit 1
+    }
+    gcc="$(cd "$(dirname "$gcc")" && pwd)/$(basename "$gcc")"
+    prefix="${gcc%gcc}"
+    sysroot="$("$gcc" -print-sysroot)"
+    var="$(printf '%s' "$triple" | tr '-' '_')"
+    export "CC_$var=${prefix}gcc" "CXX_$var=${prefix}g++" "AR_$var=${prefix}ar" "RANLIB_$var=${prefix}ranlib"
+    export "BINDGEN_EXTRA_CLANG_ARGS_$var=--sysroot=$sysroot"
+    export "PKG_CONFIG_$var=false" LIBZ_SYS_STATIC=1
+    sep="$(printf '\037')"
+    export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$sep}-Clinker=${prefix}gcc"
+    echo "  the image's toolchain links the programs: ${prefix}gcc (sysroot $sysroot)"
+}
+
 # assert_rootfs_programs_load <target dir> <triple>: every program and
 # library of the root filesystem starts there. Each is of the image's
 # machine, its interpreter is in the tree and is the one /bin/busybox names,
@@ -1731,7 +1765,7 @@ write_installer_iso() {
         aarch64) grub_platform="arm64-efi";  loader="BOOTAA64.EFI"; serial="ttyAMA0" ;;
         *) echo "ERROR: installer ISO: no loader for the architecture '$arch' (x86_64 or aarch64)" >&2; return 1 ;;
     esac
-    local host="$br/output/host" images="$br/output/images" triple="${arch}-unknown-linux-musl"
+    local host="$br/output/host" images="$br/output/images" triple="${arch}-unknown-linux-gnu"
     local xorriso="$host/bin/xorriso" mkimage="$host/bin/grub-mkimage" lint="$host/bin/grub-script-check"
     local mcopy="$host/bin/mcopy" mmd="$host/bin/mmd" mkfsfat
     # `|| true`: under the callers' `set -e -o pipefail` a listing that finds

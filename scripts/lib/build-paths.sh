@@ -200,6 +200,32 @@ EOF
     echo "build paths: none of this host's directories in the ${#programs[@]} programs under $release or in the web bundle"
 }
 
+# assert_bundle_names_no_builder_dir <checkout> <directory of the web
+# bundle>: the bundle alone, read back where it was built.
+# scripts/build-image-mac.sh builds it on the Mac and the programs in a
+# Linux container, which knows none of the Mac's directories; the
+# container's image script reads the programs back.
+assert_bundle_names_no_builder_dir() {
+    local root="$1" bundle="$2" found f looked
+    [ -d "$bundle" ] || { echo "ERROR: no web bundle at $bundle to read back" >&2; exit 1; }
+    looked="$(builder_needles "$root" | grep -c . || true)"
+    if [ "$looked" -eq 0 ]; then
+        echo "build paths: nothing to look for in the web bundle (every directory of this build is directly under /)"
+        return 0
+    fi
+    found="$(files_naming_builder_dirs "$root" "$bundle")" || exit 1
+    if [ -n "$found" ]; then
+        echo "ERROR: a directory of this build host is in the web bundle:" >&2
+        printf '%s\n' "$found" | while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            printf '       %s\n         %s\n' "$f" "$(builder_strings "$root" "$f" | head -n 1)" >&2
+        done
+        echo "       rustc was handed a stand-in for each of these directories (scripts/lib/build-paths.sh)." >&2
+        exit 1
+    fi
+    echo "build paths: none of this host's directories in the web bundle"
+}
+
 # remove_build_records <target directory>: what a root filesystem carries of
 # its own build and nothing reads at run time, each of them naming the
 # directories the build ran in. Called by post_build.sh on every build.
@@ -293,7 +319,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ $# -ge 1 ]; then
     set -euo pipefail
     fn="$1"; shift
     case "$fn" in
-        builder_dirs|builder_needles|files_naming_builder_dirs|builder_strings|assert_programs_name_no_builder_dir|remove_build_records|package_that_compiled|packages_naming_builder_dirs|kernel_banner_builder)
+        builder_dirs|builder_needles|files_naming_builder_dirs|builder_strings|assert_programs_name_no_builder_dir|assert_bundle_names_no_builder_dir|remove_build_records|package_that_compiled|packages_naming_builder_dirs|kernel_banner_builder)
             "$fn" "$@" ;;
         export_builder_path_remaps)
             "$fn" "$@"; printf '%s\n' "$CARGO_ENCODED_RUSTFLAGS" | tr '\037' '\n' ;;
