@@ -1,0 +1,9 @@
+# wayland-protocols as buildroot/override.mk sets it. The tarball's signature
+# was checked against its release manager's key
+# (A66D805F7C9329B4C5D82767CCC4F07FAC641EFF); the sha256 is the one the
+# release publishes beside the tarball, the sha512 taken from that tarball:
+# From https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50
+sha256  4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5  wayland-protocols-1.50.tar.xz
+sha512  12cdc1c1d45e547f4216445f8f21a58cf3979bcf291ebc0270eda716af2fa39e482eb37c88edce9768a299b8da832421ef3cac64eb3abd5b2230a5d5f488f171  wayland-protocols-1.50.tar.xz
+# License
+sha256  f1a2b233e8a9a71c40f4aa885be08a0842ac85bb8588703c1dd7e6e6502e3124  COPYING

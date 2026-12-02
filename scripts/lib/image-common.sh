@@ -316,7 +316,7 @@ clean_packages_with_changed_patches() {
 # clean_buildroot_package <buildroot dir> <package>: make <package>-dirclean,
 # which removes the build directory of the version the recipe names, and then
 # every build directory of the package still there: a version before left
-# one (a version bump), which `make <package>-dirclean`
+# one (a version bump, buildroot/override.mk), which `make <package>-dirclean`
 # does not know, and the package builds again from its tarball either way. A
 # package this configuration does not build has no build directory, and its
 # dirclean removes nothing.
@@ -331,9 +331,9 @@ clean_buildroot_package() {
     return 0
 }
 
-# The packages whose options this tree moves through a defconfig or
-# buildroot/external.mk, and whose builds carry them: Mesa (its host build
-# too) and what it is built with.
+# The packages whose options this tree moves through a defconfig,
+# buildroot/override.mk or buildroot/external.mk, and whose builds carry them:
+# Mesa (its host build too) and what it is built with.
 EMBRAOS_CONFIG_STAMPED="mesa3d host-mesa3d llvm host-llvm libdrm libglvnd"
 
 # clean_packages_with_changed_config <buildroot dir>: Buildroot rebuilds no
@@ -1161,6 +1161,7 @@ assert_rootfs_invariants() {
     fi
     assert_native_model_runtime "$tgt" "$triple"
     assert_document_readers "$tgt"
+    assert_mesa_runtime "$tgt"
     assert_imported_cas
     assert_rootfs_names_no_builder_dir
 
@@ -1371,6 +1372,75 @@ NEEDED
     cmp -s "$BUILDROOT_DIR/output/build/openjpeg-$openjpeg/LICENSE" "$tgt/usr/share/licenses/openjpeg/LICENSE" \
         || reject_image "/usr/share/licenses/openjpeg/LICENSE in the rootfs is missing or is not LICENSE of openjpeg $openjpeg: the licence text travels with the library"
     echo "document readers: pdfinfo, pdftotext and pdftoppm of Poppler $poppler and no other of its programs, openjpeg $openjpeg loaded by Poppler's library, every library they load in the rootfs, no TLS, transfer or GLib library, no run path, the two licence texts"
+}
+
+# assert_mesa_runtime <target dir>: Mesa is in the root filesystem as
+# buildroot/override.mk, the defconfig and buildroot/external.mk ask. A driver
+# a build left out is silent (meson builds what it is asked for, a symbol
+# Buildroot dropped asks for nothing), and the display console draws on
+# llvmpipe whatever else is there: nothing would say that a machine's own GPU
+# has no driver until the machine needed it. Checked: one Gallium library, of
+# the version override.mk names; Mesa's own record of the options it was
+# built with (meson-info/intro-buildoptions.json in its build directory): the
+# Gallium and the Vulkan drivers of this architecture, glvnd, and on x86_64
+# the OpenCL kernels compiled by the host's mesa_clc; glvnd's libEGL with
+# Mesa's vendor file and the library that file names; on x86_64 the Vulkan
+# loader and each Vulkan driver's manifest with the library it names; and
+# none of the OpenCL compiler's files for the target (clang, libclc, SPIR-V,
+# an OpenCL loader), which Kconfig's iris and ANV would have built. The
+# libraries each of these loads are assert_rootfs_programs_load's.
+assert_mesa_runtime() {
+    local tgt="$1" arch version f n opts gallium vulkan clc vendor lib
+    version="$(sed -n 's/^override MESA3D_VERSION = \([0-9][0-9.]*\)$/\1/p' "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/override.mk" 2>/dev/null)"
+    [ -n "$version" ] || reject_image "buildroot/override.mk names no Mesa version (override MESA3D_VERSION = <x.y.z>)"
+    if grep -q '^BR2_x86_64=y$' "$BUILDROOT_DIR/.config"; then
+        arch=x86_64 gallium="llvmpipe,radeonsi,iris" vulkan="intel,amd" clc=system
+    elif grep -q '^BR2_aarch64=y$' "$BUILDROOT_DIR/.config"; then
+        arch=aarch64 gallium="llvmpipe" vulkan="" clc=""
+    else
+        reject_image "$BUILDROOT_DIR/.config is neither x86_64 nor aarch64: Mesa's drivers cannot be checked"
+    fi
+    n=0
+    for f in "$tgt"/usr/lib/libgallium-*.so; do
+        [ -e "$f" ] && n=$((n + 1))
+    done
+    { [ "$n" -eq 1 ] && [ -f "$tgt/usr/lib/libgallium-$version.so" ]; } \
+        || reject_image "the rootfs holds $n Gallium libraries, not libgallium-$version.so alone (Mesa $version, buildroot/override.mk)"
+    opts="$BUILDROOT_DIR/output/build/mesa3d-$version/buildroot-build/meson-info/intro-buildoptions.json"
+    [ -f "$opts" ] || reject_image "Mesa's record of its build options is missing ($opts): the build of Mesa $version cannot be read back"
+    python3 -I - "$opts" "$gallium" "$vulkan" "$clc" <<'CHECK' || reject_image "Mesa $version was not built with the drivers and options this tree asks for ($arch; buildroot/external.mk, the defconfig)"
+import json, sys
+path, gallium, vulkan, clc = sys.argv[1:5]
+options = {o["name"]: o["value"] for o in json.load(open(path, encoding="utf-8"))}
+want = {"gallium-drivers": [d for d in gallium.split(",") if d], "vulkan-drivers": [d for d in vulkan.split(",") if d], "glvnd": "enabled"}
+if clc:
+    want["mesa-clc"] = clc
+    want["precomp-compiler"] = clc
+bad = [f"{k}: {options.get(k)!r}, not {v!r}" for k, v in want.items() if (sorted(options.get(k) or []) != sorted(v) if isinstance(v, list) else options.get(k) != v)]
+for line in bad:
+    print("ERROR: Mesa's " + line, file=sys.stderr)
+sys.exit(1 if bad else 0)
+CHECK
+    vendor="$tgt/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    [ -f "$tgt/usr/lib/libEGL.so.1" ] && [ -f "$vendor" ] \
+        || reject_image "the rootfs lacks glvnd's libEGL.so.1 or Mesa's vendor file ${vendor#"$tgt"}: EGL would find no driver (BR2_PACKAGE_LIBGLVND)"
+    lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$vendor" 2>/dev/null)"
+    [ -n "$lib" ] && [ -e "$tgt/usr/lib/$lib" ] \
+        || reject_image "${vendor#"$tgt"} names '${lib}', which is not under /usr/lib in the rootfs"
+    if [ "$arch" = x86_64 ]; then
+        [ -e "$tgt/usr/lib/libvulkan.so.1" ] || reject_image "the rootfs has no Vulkan loader (/usr/lib/libvulkan.so.1, BR2_PACKAGE_VULKAN_LOADER)"
+        for f in radeon intel; do
+            vendor="$tgt/usr/share/vulkan/icd.d/${f}_icd.json"
+            [ -f "$vendor" ] || reject_image "the rootfs has no Vulkan manifest ${vendor#"$tgt"} (buildroot/external.mk: -Dvulkan-drivers, -Dvulkan-manifest-per-architecture=false)"
+            lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$vendor" 2>/dev/null)"
+            case "$lib" in /*) ;; *) lib="/usr/lib/$lib" ;; esac
+            [ -f "$tgt$lib" ] || reject_image "${vendor#"$tgt"} names $lib, which is not in the rootfs"
+        done
+    fi
+    for f in "$tgt"/usr/lib/libclang* "$tgt"/usr/lib/libLLVMSPIRV* "$tgt"/usr/lib/libOpenCL* "$tgt"/usr/lib/libMesaOpenCL* "$tgt"/usr/lib/libRusticlOpenCL* "$tgt"/usr/share/clc "$tgt"/etc/OpenCL; do
+        [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in the rootfs: the OpenCL compiler stays on the build host (buildroot/external.mk)"
+    done
+    echo "mesa: $version, Gallium $gallium${vulkan:+, Vulkan $vulkan}, EGL through glvnd to Mesa's vendor file, no OpenCL compiler in the rootfs"
 }
 
 # clean_packages_that_name_the_builder <buildroot dir>: a package whose file

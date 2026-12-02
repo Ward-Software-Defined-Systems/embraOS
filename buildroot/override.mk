@@ -1,0 +1,21 @@
+# Packages whose version this tree sets over Buildroot's own: the file both
+# defconfigs name as BR2_PACKAGE_OVERRIDE_FILE. Buildroot reads it before the
+# package recipes (its Makefile, PACKAGE_OVERRIDE_FILE), so an `override`
+# here beats the recipe's own assignment. A version set here needs the
+# tarball's hashes in buildroot/patches/<package>/<package>.hash, which
+# Buildroot reads beside the recipe's own hash file, and every patch of the
+# package, Buildroot's and this tree's, has to apply to it. Guard
+# each_version_override_mk_sets_has_its_tarballs_hashes (embra-boot).
+#
+# Mesa 26.3.1 over Buildroot 2026.02's 26.0.1: the fixes from 26.0.4 on that
+# the GPU work needs (RADV on the Radeon 8060S among them), and Mesa's own
+# EGL change of 26.0.8, 26.1.1 and 26.2.0, which offers a software GBM device
+# (no render node) no EGL_WL_bind_wayland_display. Guard
+# the_tree_carries_mesa_at_the_version_its_override_names (embra-boot).
+override MESA3D_VERSION = 26.3.1
+#
+# What Mesa 26.3 asks of two of its dependencies (its meson.build), over
+# Buildroot's 2.4.131 and 1.45: libdrm 2.4.133 for radeonsi and RADV, and
+# wayland-protocols 1.49 for its Wayland platform, which both images build.
+override LIBDRM_VERSION = 2.4.134
+override WAYLAND_PROTOCOLS_VERSION = 1.50

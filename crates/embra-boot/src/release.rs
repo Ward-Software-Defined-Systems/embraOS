@@ -780,6 +780,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Mesa is the version buildroot/override.mk names, over Buildroot's own:
+    /// both defconfigs read the file, the version carries the fixes from
+    /// 26.0.4 on and Mesa's own EGL change (26.0.8, 26.1.1, 26.2.0 on), the
+    /// image's check reads the same line, and the host tools of the x86_64
+    /// drivers are prerequisites of Mesa's configure step by a rule of their
+    /// own (an append to MESA3D_DEPENDENCIES in external.mk orders nothing:
+    /// Buildroot expands a recipe's dependencies into prerequisites when it
+    /// reads it), and the host's build of Mesa takes the RTTI of the LLVM it
+    /// is built with (Mesa refuses another, and the recipe passes it to the
+    /// target's build alone). The tarball's hashes are
+    /// each_version_override_mk_sets_has_its_tarballs_hashes's.
+    #[test]
+    fn the_tree_carries_mesa_at_the_version_its_override_names() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let override_mk = read("buildroot/override.mk");
+        let versions: Vec<&str> = override_mk.lines().filter_map(|l| l.strip_prefix("override MESA3D_VERSION = ")).collect();
+        assert_eq!(versions.len(), 1, "one Mesa version in override.mk: {versions:?}");
+        let version = versions[0].trim();
+        let parts: Vec<u32> = version.split('.').map(|n| n.parse().expect("a numeric version")).collect();
+        assert_eq!(parts.len(), 3, "Mesa {version}: major.minor.patch");
+        // The GPU work needs 26.0.4's fixes, and the software display console
+        // Mesa's own EGL change, which reached 26.0.8, 26.1.1 and 26.2.0: a
+        // software GBM device has no render node and is offered no
+        // EGL_WL_bind_wayland_display, whose bind crashed in strdup(NULL).
+        let carried = match (parts[0], parts[1]) {
+            (26, 0) => parts[2] >= 8,
+            (26, 1) => parts[2] >= 1,
+            (major, minor) => (major, minor) >= (26, 2),
+        };
+        assert!(carried, "Mesa {version}: 26.0.4's fixes and the EGL change of 26.0.8, 26.1.1 and 26.2.0");
+        for defconfig in ["buildroot/configs/embraos_x86_64_defconfig", "buildroot/configs/embraos_aarch64_defconfig"] {
+            assert!(read(defconfig).lines().any(|l| l == "BR2_PACKAGE_OVERRIDE_FILE=\"$(BR2_EXTERNAL_EMBRAOS_PATH)/override.mk\""), "{defconfig} reads override.mk");
+            assert!(read(defconfig).lines().any(|l| l == "BR2_PACKAGE_LIBGLVND=y"), "{defconfig}: EGL through glvnd");
+        }
+        assert!(read("scripts/lib/image-common.sh").contains("s/^override MESA3D_VERSION = \\([0-9][0-9.]*\\)$/\\1/p"), "the image's check reads override.mk's line");
+        let external = read("buildroot/external.mk");
+        assert!(external.contains("\n$(MESA3D_TARGET_CONFIGURE): | $(EMBRAOS_MESA3D_HOST_TOOLS)\n"), "the host tools order Mesa's configure step");
+        assert!(external.contains("\nEMBRAOS_MESA3D_HOST_TOOLS = host-mesa3d "), "host-mesa3d is among them");
+        assert!(
+            external.contains("\nHOST_MESA3D_CONF_OPTS += -Dcpp_rtti=$(if $(BR2_PACKAGE_LLVM_RTTI),true,false)\n"),
+            "the host's Mesa is built with the RTTI of the LLVM it is built with"
+        );
+        assert!(external.contains("\t-Dvulkan-manifest-per-architecture=false\n"), "one Vulkan manifest a driver, named without the architecture");
+    }
+
+    /// Each version buildroot/override.mk sets over Buildroot's own has its
+    /// tarball's sha256 and sha512 in the hash file Buildroot reads beside the
+    /// recipe's, buildroot/patches/<package>/<package>.hash (the package's
+    /// directory is its variable's name in lower case, `_` as `-`): without
+    /// them the build stops at the download, hours in. The file sets versions
+    /// and nothing else, so a misspelt line cannot pass unchecked.
+    #[test]
+    fn each_version_override_mk_sets_has_its_tarballs_hashes() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let mut packages = Vec::new();
+        for line in read("buildroot/override.mk").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (name, version) = line
+                .strip_prefix("override ")
+                .and_then(|l| l.split_once("_VERSION = "))
+                .unwrap_or_else(|| panic!("override.mk sets versions alone: {line:?}"));
+            assert!(version.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())), "{name}: a dotted numeric version, not {version:?}");
+            let package = name.to_ascii_lowercase().replace('_', "-");
+            let hashes = read(&format!("buildroot/patches/{package}/{package}.hash"));
+            let tarball = format!("-{version}.tar.");
+            for (kind, len) in [("sha256", 64), ("sha512", 128)] {
+                let found: Vec<&str> = hashes
+                    .lines()
+                    .filter_map(|l| {
+                        let f: Vec<&str> = l.split_whitespace().collect();
+                        (f.len() == 3 && f[0] == kind && f[2].contains(&tarball)).then_some(f[1])
+                    })
+                    .collect();
+                assert!(found.len() == 1 && found[0].len() == len && found[0].chars().all(|c| c.is_ascii_hexdigit()), "{kind} of {package} {version} in {package}.hash: {found:?}");
+            }
+            packages.push(package);
+        }
+        assert!(packages.iter().any(|p| p == "mesa3d"), "override.mk sets Mesa: {packages:?}");
+    }
+
     /// `clean_packages_with_changed_config` (scripts/lib/image-common.sh), run
     /// on a stand-in Buildroot tree whose make answers printvars and dirclean:
     /// a built package with no stamp is cleaned once, a directory another
@@ -846,5 +927,67 @@ mod tests {
         let (ok, said) = run();
         assert!(!ok && said.contains("names no version of libglvnd"), "{said}");
         let _ = std::fs::remove_dir_all(&br);
+    }
+
+    /// `assert_mesa_runtime` (scripts/lib/image-common.sh), run on a stand-in
+    /// x86_64 root filesystem and Mesa's record of its options: the tree as
+    /// the build makes it passes, and each missing or extra piece stops the
+    /// image with its reason.
+    #[cfg(unix)]
+    #[test]
+    fn the_image_check_wants_mesas_drivers_glvnd_and_no_opencl_compiler() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; assert_mesa_runtime "$3""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let version = std::fs::read_to_string(repo.join("buildroot/override.mk")).unwrap().lines().find_map(|l| l.strip_prefix("override MESA3D_VERSION = ").map(|v| v.trim().to_string())).unwrap();
+        let root = std::env::temp_dir().join(format!("embra-mesa-check-{}", std::process::id()));
+        let (br, tgt) = (root.join("br"), root.join("target"));
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let options = |gallium: &[&str]| {
+            let list = gallium.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(",");
+            let o = format!(
+                r#"[{{"name":"gallium-drivers","value":[{list}]}},{{"name":"vulkan-drivers","value":["intel","amd"]}},{{"name":"glvnd","value":"enabled"}},{{"name":"mesa-clc","value":"system"}},{{"name":"precomp-compiler","value":"system"}}]"#
+            );
+            write(&br.join(format!("output/build/mesa3d-{version}/buildroot-build/meson-info/intro-buildoptions.json")), &o);
+        };
+        let tree = || {
+            let _ = std::fs::remove_dir_all(&root);
+            write(&br.join(".config"), "BR2_x86_64=y\n");
+            options(&["llvmpipe", "radeonsi", "iris"]);
+            for lib in [format!("libgallium-{version}.so"), "libEGL.so.1".into(), "libEGL_mesa.so.0".into(), "libvulkan.so.1".into(), "libvulkan_radeon.so".into(), "libvulkan_intel.so".into()] {
+                write(&tgt.join("usr/lib").join(lib), "");
+            }
+            write(&tgt.join("usr/share/glvnd/egl_vendor.d/50_mesa.json"), r#"{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}"#);
+            for (icd, lib) in [("radeon", "libvulkan_radeon.so"), ("intel", "libvulkan_intel.so")] {
+                write(&tgt.join(format!("usr/share/vulkan/icd.d/{icd}_icd.json")), &format!(r#"{{"ICD":{{"api_version":"1.4","library_path":"/usr/lib/{lib}"}},"file_format_version":"1.0.1"}}"#));
+            }
+        };
+        let run = || {
+            let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).arg(&tgt).output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        tree();
+        let (ok, said) = run();
+        assert!(ok && said.contains(&format!("mesa: {version}, Gallium llvmpipe,radeonsi,iris, Vulkan intel,amd")), "{said}");
+
+        let refused: [(&str, &dyn Fn()); 6] = [
+            ("not built with the drivers", &|| options(&["llvmpipe", "radeonsi"])),
+            ("no Vulkan manifest", &|| std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/radeon_icd.json")).unwrap()),
+            ("which is not in the rootfs", &|| std::fs::remove_file(tgt.join("usr/lib/libvulkan_intel.so")).unwrap()),
+            ("Gallium libraries", &|| write(&tgt.join("usr/lib/libgallium-25.3.0.so"), "")),
+            ("the OpenCL compiler stays on the build host", &|| write(&tgt.join("usr/lib/libclang-cpp.so.21.1"), "")),
+            ("glvnd's libEGL.so.1 or Mesa's vendor file", &|| std::fs::remove_file(tgt.join("usr/share/glvnd/egl_vendor.d/50_mesa.json")).unwrap()),
+        ];
+        for (reason, change) in refused {
+            tree();
+            change();
+            let (ok, said) = run();
+            assert!(!ok && said.contains(reason), "{reason}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
