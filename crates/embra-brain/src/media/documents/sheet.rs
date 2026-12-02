@@ -44,6 +44,10 @@ fn datetime_text(e: &ExcelDateTime) -> String {
         return format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
     }
     match e.as_datetime() {
+        // A time of day is a serial below 1, the fraction of a day: its
+        // datetime falls on the epoch's day (1899-12-31), which no cell
+        // means, so it is said as the time alone, midnight included.
+        Some(t) if (0.0..1.0).contains(&e.as_f64()) => t.format("%H:%M:%S").to_string(),
         Some(t) if t.time() == chrono::NaiveTime::MIN => t.format("%Y-%m-%d").to_string(),
         Some(t) => t.format("%Y-%m-%dT%H:%M:%S").to_string(),
         None => e.as_f64().to_string(),
@@ -306,6 +310,22 @@ pub(crate) mod tests {
     use super::super::office::tests::{rendered, zip_of};
     use super::super::office::{read_document, Answer, Op, Request};
     use super::*;
+
+    /// A time of day (a serial below 1) is said as the time alone, midnight
+    /// included, in the 1900 system and the 1904 one; a date keeps its day,
+    /// a date with a time both, and a duration stays a duration.
+    #[test]
+    fn a_time_of_day_is_said_as_a_time_and_a_date_keeps_its_day() {
+        use calamine::ExcelDateTimeType::{DateTime, TimeDelta};
+        let at = |v: f64, is_1904: bool| datetime_text(&ExcelDateTime::new(v, DateTime, is_1904));
+        assert_eq!(at(0.25, false), "06:00:00");
+        assert_eq!(at(0.0, false), "00:00:00", "midnight keeps its time");
+        assert_eq!(at(23.5 / 24.0, false), "23:30:00");
+        assert_eq!(at(0.5, true), "12:00:00");
+        assert_eq!(at(45658.0, false), "2025-01-01");
+        assert_eq!(at(46022.5, false), "2025-12-31T12:00:00");
+        assert_eq!(datetime_text(&ExcelDateTime::new(1.5, TimeDelta, false)), "36:00:00");
+    }
 
     const TYPES: &[u8] = br#"<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
 
