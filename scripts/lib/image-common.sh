@@ -25,7 +25,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/imported-cas.sh"
 # shellcheck source=scripts/lib/build-paths.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build-paths.sh"
 
-# embra-guardian-v1 in-OS Rust toolchain pin (musl host + wasm32 std).
+# embra-guardian-v1 in-OS Rust toolchain pin (the compiler for the image's
+# own triple + the wasm32 std; stage_rust_toolchain).
 # Staged into vendor/rust-toolchain by Step 3.5 and installed at /opt/rust.
 # Kept at the host compiler's version (rust-toolchain.toml) as a convention,
 # but a separate setting: the brain loads a Guardian tool only when it was
@@ -102,6 +103,63 @@ verify_toolchain_tarball() {
     }
     ( cd "$dir" && printf '%s\n' "$pin" | sha256sum -c - ) \
         || { echo "ERROR: ${tb}.tar.xz does not match its pin in $TOOLCHAIN_PINS" >&2; exit 1; }
+}
+
+# stage_rust_toolchain <stage directory> <triple>: the in-OS Rust toolchain
+# of RUST_TOOLCHAIN_VERSION into the stage directory, which Buildroot's
+# embra-rust-toolchain copies to /opt/rust: the compiler and cargo built for
+# the image's own triple (they run on the image, and one built for another
+# C library finds no loader there) and the wasm32 standard library. A stage
+# of this version for this triple is kept. Any other is replaced: another
+# version, or another triple (lib/rustlib/<triple> is the host's standard
+# library, which every install of a compiler for <triple> carries). Each
+# tarball is verified against its pin before the stage is touched.
+stage_rust_toolchain() {
+    local stage="$1" triple="$2" tool tb host wasm
+    if [ -x "$stage/bin/cargo" ] \
+       && [ "$(cat "$stage/RUST_VERSION" 2>/dev/null || true)" = "$RUST_TOOLCHAIN_VERSION" ] \
+       && [ -d "$stage/lib/rustlib/$triple" ]; then
+        echo "in-OS Rust toolchain already staged ($RUST_TOOLCHAIN_VERSION for $triple) — skipping"
+        return 0
+    fi
+    if [ -d "$stage/lib/rustlib" ] && [ ! -d "$stage/lib/rustlib/$triple" ]; then
+        echo "  the staged toolchain is not the one for $triple: staging it again"
+    fi
+    for tool in xz sha256sum curl; do
+        command -v "$tool" &>/dev/null || {
+            echo "ERROR: $tool is required to stage the in-OS Rust toolchain" >&2
+            echo "  (Linux: apt-get install -y xz-utils curl coreutils)" >&2
+            exit 1
+        }
+    done
+    RUST_DIST_BASE="${RUST_DIST_BASE:-https://static.rust-lang.org/dist}"
+    host="rust-${RUST_TOOLCHAIN_VERSION}-${triple}"
+    wasm="rust-std-${RUST_TOOLCHAIN_VERSION}-wasm32-unknown-unknown"
+    # Global, not local: the EXIT trap reads it when the script ends.
+    RUST_TMP="$(mktemp -d)"
+    trap 'rm -rf "$RUST_TMP"' EXIT
+    for tb in "$host" "$wasm"; do
+        echo "  downloading ${tb}.tar.xz"
+        curl -fSL --retry 3 -o "$RUST_TMP/${tb}.tar.xz" \
+            "$RUST_DIST_BASE/${tb}.tar.xz" \
+            || { echo "ERROR: download of ${tb}.tar.xz failed" >&2; exit 1; }
+        verify_toolchain_tarball "$tb" "$RUST_TMP"
+        tar -xf "$RUST_TMP/${tb}.tar.xz" -C "$RUST_TMP" \
+            || { echo "ERROR: extract of ${tb}.tar.xz failed" >&2; exit 1; }
+    done
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    "$RUST_TMP/$host/install.sh" --prefix="$stage" \
+        --disable-ldconfig --without=rust-docs >/dev/null \
+        || { echo "ERROR: Rust host install failed" >&2; exit 1; }
+    "$RUST_TMP/$wasm/install.sh" --prefix="$stage" \
+        --disable-ldconfig >/dev/null \
+        || { echo "ERROR: wasm32 std install failed" >&2; exit 1; }
+    rm -rf "$stage/share/doc" "$stage/share/man" \
+           "$stage/lib/rustlib/src" 2>/dev/null || true
+    echo "$RUST_TOOLCHAIN_VERSION" > "$stage/RUST_VERSION"
+    rm -rf "$RUST_TMP"; trap - EXIT
+    echo "  staged Rust $RUST_TOOLCHAIN_VERSION for $triple ($(du -sh "$stage" 2>/dev/null | cut -f1)) → $stage"
 }
 
 # assert_kernel_pin_in_defconfig <defconfig>: the defconfig names the pinned
@@ -901,6 +959,13 @@ assert_rootfs_invariants() {
        || [ ! -x "$RUST_IN_TARGET/bin/cargo" ]; then
         echo "ERROR: in-OS Rust toolchain $RUST_TOOLCHAIN_VERSION missing from the rootfs: $RUST_IN_TARGET" >&2
         echo "       Guardian tools could not be built or rebuilt on this image." >&2
+        reject_image
+    fi
+    # The compiler is the one built for the image's own triple: one built
+    # for another C library finds no loader on this image.
+    if [ -n "$triple" ] && [ ! -d "$RUST_IN_TARGET/lib/rustlib/$triple" ]; then
+        echo "ERROR: the in-OS Rust toolchain in the rootfs is not the one for $triple" >&2
+        echo "       (no lib/rustlib/$triple in $RUST_IN_TARGET)" >&2
         reject_image
     fi
     RUST_CORE_COUNT=$(find "$RUST_IN_TARGET/lib/rustlib/wasm32-unknown-unknown/lib" \

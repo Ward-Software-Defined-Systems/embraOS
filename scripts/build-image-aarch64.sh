@@ -229,7 +229,7 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # manifest the build stops here; commit the lock first.
     (cd crates/embra-web-ui && trunk build --release --locked)
 
-    echo "=== Step 1: Build Rust binaries (aarch64 musl static) ==="
+    echo "=== Step 1: Build Rust binaries ($RUST_TARGET) ==="
     rustup target add "$RUST_TARGET"
     # --locked: the image is built from the committed Cargo.lock. A lock
     # that no longer matches a manifest stops the build instead of being
@@ -270,46 +270,7 @@ if [ "$(uname)" = "Darwin" ]; then
     echo "=== Step 3.5: in-OS Rust toolchain — deferred to the Docker Buildroot pass (macOS) ==="
 else
     echo "=== Step 3.5: Stage in-OS Rust toolchain (embra-guardian-v1) ==="
-    RUST_STAGE="$PWD/vendor/rust-toolchain"
-    if [ -x "$RUST_STAGE/bin/cargo" ] && \
-       [ "$(cat "$RUST_STAGE/RUST_VERSION" 2>/dev/null || true)" = "$RUST_TOOLCHAIN_VERSION" ]; then
-        echo "in-OS Rust toolchain already staged ($RUST_TOOLCHAIN_VERSION) — skipping"
-    else
-        for tool in xz sha256sum curl; do
-            command -v "$tool" &>/dev/null || {
-                echo "ERROR: $tool is required to stage the in-OS Rust toolchain" >&2
-                echo "  (Linux: apt-get install -y xz-utils curl coreutils)" >&2
-                exit 1
-            }
-        done
-        RUST_DIST_BASE="${RUST_DIST_BASE:-https://static.rust-lang.org/dist}"
-        RUST_HOST="rust-${RUST_TOOLCHAIN_VERSION}-aarch64-unknown-linux-musl"
-        RUST_WASM="rust-std-${RUST_TOOLCHAIN_VERSION}-wasm32-unknown-unknown"
-        RUST_TMP="$(mktemp -d)"
-        trap 'rm -rf "$RUST_TMP"' EXIT
-        for tb in "$RUST_HOST" "$RUST_WASM"; do
-            echo "  downloading ${tb}.tar.xz"
-            curl -fSL --retry 3 -o "$RUST_TMP/${tb}.tar.xz" \
-                "$RUST_DIST_BASE/${tb}.tar.xz" \
-                || { echo "ERROR: download of ${tb}.tar.xz failed" >&2; exit 1; }
-            verify_toolchain_tarball "$tb" "$RUST_TMP"
-            tar -xf "$RUST_TMP/${tb}.tar.xz" -C "$RUST_TMP" \
-                || { echo "ERROR: extract of ${tb}.tar.xz failed" >&2; exit 1; }
-        done
-        rm -rf "$RUST_STAGE"
-        mkdir -p "$RUST_STAGE"
-        "$RUST_TMP/$RUST_HOST/install.sh" --prefix="$RUST_STAGE" \
-            --disable-ldconfig --without=rust-docs >/dev/null \
-            || { echo "ERROR: Rust host install failed" >&2; exit 1; }
-        "$RUST_TMP/$RUST_WASM/install.sh" --prefix="$RUST_STAGE" \
-            --disable-ldconfig >/dev/null \
-            || { echo "ERROR: wasm32 std install failed" >&2; exit 1; }
-        rm -rf "$RUST_STAGE/share/doc" "$RUST_STAGE/share/man" \
-               "$RUST_STAGE/lib/rustlib/src" 2>/dev/null || true
-        echo "$RUST_TOOLCHAIN_VERSION" > "$RUST_STAGE/RUST_VERSION"
-        rm -rf "$RUST_TMP"; trap - EXIT
-        echo "  staged Rust $RUST_TOOLCHAIN_VERSION ($(du -sh "$RUST_STAGE" 2>/dev/null | cut -f1)) → $RUST_STAGE"
-    fi
+    stage_rust_toolchain "$PWD/vendor/rust-toolchain" "$RUST_TARGET"
 fi
 
 # Step 3.6: stage the embedding model (KG-02). Architecture-INDEPENDENT —

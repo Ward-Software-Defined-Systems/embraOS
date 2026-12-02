@@ -32,6 +32,11 @@
 
 set -euo pipefail
 
+# The image's Rust target: every program of the OS is built for it, the
+# in-OS toolchain is staged for it, and the initramfs and Buildroot's
+# recipes read its release directory (buildroot/external.mk names it too).
+RUST_TARGET="x86_64-unknown-linux-musl"
+
 # Buildroot release pin. The tree builds on this release alone: the firmware
 # family check, the kernel-headers series the defconfigs name and the patches
 # under buildroot/patches/ are written for it. BUILDROOT_VERSION names another
@@ -114,9 +119,9 @@ assert_kernel_pin_in_defconfig buildroot/configs/embraos_x86_64_defconfig
 imported_cas_check "$(cd "$(dirname "$0")/.." && pwd)" "$(command -v openssl || true)"
 # --buildroot-only reuses the binaries and the release stamp of the last full
 # build; without the stamp post_build.sh would stop inside Buildroot.
-if [ "$BUILDROOT_ONLY" = true ] && [ ! -f target/x86_64-unknown-linux-musl/release/embraos-release ]; then
+if [ "$BUILDROOT_ONLY" = true ] && [ ! -f "target/$RUST_TARGET/release/embraos-release" ]; then
     echo "ERROR: --buildroot-only needs the release stamp of a full build:" >&2
-    echo "       target/x86_64-unknown-linux-musl/release/embraos-release (run with --storage-engine first)" >&2
+    echo "       target/$RUST_TARGET/release/embraos-release (run with --storage-engine first)" >&2
     exit 1
 fi
 
@@ -160,72 +165,36 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # manifest the build stops here; commit the lock first.
     (cd crates/embra-web-ui && trunk build --release --locked)
 
-    echo "=== Step 1: Build Rust binaries (musl static) ==="
-    rustup target add x86_64-unknown-linux-musl
+    echo "=== Step 1: Build Rust binaries ($RUST_TARGET) ==="
+    rustup target add "$RUST_TARGET"
     # --locked: the image is built from the committed Cargo.lock. A lock
     # that no longer matches a manifest stops the build instead of being
     # re-resolved here (the storage pins ride on it).
-    cargo build --release --locked --target x86_64-unknown-linux-musl
+    cargo build --release --locked --target "$RUST_TARGET"
     # The stand-ins read back: no program and no file of the bundle names a
     # directory of this host, or the build stops here.
     assert_programs_name_no_builder_dir "$(cd "$(dirname "$0")/.." && pwd)" \
-        target/x86_64-unknown-linux-musl/release crates/embra-web-ui/dist
+        "target/$RUST_TARGET/release" crates/embra-web-ui/dist
     # embra-init is the initramfs's /init: static, or the build stops here.
-    assert_init_is_static target/x86_64-unknown-linux-musl/release/embra-init x86_64-unknown-linux-musl
+    assert_init_is_static "target/$RUST_TARGET/release/embra-init" "$RUST_TARGET"
     # The release stamp beside the binaries: /etc/embraos-release in the image
     # and GRUB's slot line come from it (scripts/lib/image-common.sh).
-    write_release_file x86_64-unknown-linux-musl "$STORAGE_ENGINE"
+    write_release_file "$RUST_TARGET" "$STORAGE_ENGINE"
     # wardsondb is a workspace member (crates/wardsondb, vendored 2026-07-17)
     # and builds in Step 1 with the other binaries. The former Step 2
     # sibling-repo build/copy is gone; Buildroot's wardsondb.mk picks the
-    # binary up from target/x86_64-unknown-linux-musl/release/ as before.
+    # binary up from target/${RUST_TARGET}/release/ as before.
     # (Step numbering keeps the gap deliberately — Steps 3/3.5/4/5 are
     # referenced by name across the build guides.)
 
     echo "=== Step 3: Create initramfs ==="
-    ./scripts/create_initramfs.sh
+    RUST_TARGET="$RUST_TARGET" ./scripts/create_initramfs.sh
 fi
 
 # Runs unconditionally (also under --buildroot-only): Buildroot's local
 # SITE rsync needs vendor/rust-toolchain present before Step 4.
 echo "=== Step 3.5: Stage in-OS Rust toolchain (embra-guardian-v1) ==="
-RUST_STAGE="$PWD/vendor/rust-toolchain"
-if [ -x "$RUST_STAGE/bin/cargo" ] && \
-   [ "$(cat "$RUST_STAGE/RUST_VERSION" 2>/dev/null || true)" = "$RUST_TOOLCHAIN_VERSION" ]; then
-    echo "in-OS Rust toolchain already staged ($RUST_TOOLCHAIN_VERSION) — skipping"
-else
-    if ! command -v xz &>/dev/null; then
-        echo "ERROR: xz is required to unpack the in-OS Rust toolchain" >&2
-        exit 1
-    fi
-    RUST_DIST_BASE="${RUST_DIST_BASE:-https://static.rust-lang.org/dist}"
-    RUST_HOST="rust-${RUST_TOOLCHAIN_VERSION}-x86_64-unknown-linux-musl"
-    RUST_WASM="rust-std-${RUST_TOOLCHAIN_VERSION}-wasm32-unknown-unknown"
-    RUST_TMP="$(mktemp -d)"
-    trap 'rm -rf "$RUST_TMP"' EXIT
-    for tb in "$RUST_HOST" "$RUST_WASM"; do
-        echo "  downloading ${tb}.tar.xz"
-        curl -fSL --retry 3 -o "$RUST_TMP/${tb}.tar.xz" \
-            "$RUST_DIST_BASE/${tb}.tar.xz" \
-            || { echo "ERROR: download of ${tb}.tar.xz failed" >&2; exit 1; }
-        verify_toolchain_tarball "$tb" "$RUST_TMP"
-        tar -xf "$RUST_TMP/${tb}.tar.xz" -C "$RUST_TMP" \
-            || { echo "ERROR: extract of ${tb}.tar.xz failed" >&2; exit 1; }
-    done
-    rm -rf "$RUST_STAGE"
-    mkdir -p "$RUST_STAGE"
-    "$RUST_TMP/$RUST_HOST/install.sh" --prefix="$RUST_STAGE" \
-        --disable-ldconfig --without=rust-docs >/dev/null \
-        || { echo "ERROR: Rust host install failed" >&2; exit 1; }
-    "$RUST_TMP/$RUST_WASM/install.sh" --prefix="$RUST_STAGE" \
-        --disable-ldconfig >/dev/null \
-        || { echo "ERROR: wasm32 std install failed" >&2; exit 1; }
-    rm -rf "$RUST_STAGE/share/doc" "$RUST_STAGE/share/man" \
-           "$RUST_STAGE/lib/rustlib/src" 2>/dev/null || true
-    echo "$RUST_TOOLCHAIN_VERSION" > "$RUST_STAGE/RUST_VERSION"
-    rm -rf "$RUST_TMP"; trap - EXIT
-    echo "  staged Rust $RUST_TOOLCHAIN_VERSION ($(du -sh "$RUST_STAGE" 2>/dev/null | cut -f1)) → $RUST_STAGE"
-fi
+stage_rust_toolchain "$PWD/vendor/rust-toolchain" "$RUST_TARGET"
 
 # SITE rsync needs vendor/embedding-model present before Step 4.
 echo "=== Step 3.6: Stage the embedding model (KG-02) ==="
@@ -408,7 +377,7 @@ stage_kernel_tarball "$BUILDROOT_DIR"
 # the pinned version and that version only, no SSH server, the slot's
 # contents; then the partition layout of the image. A check that fails
 # removes the image this build produced (reject_image).
-assert_rootfs_invariants x86_64-unknown-linux-musl
+assert_rootfs_invariants "$RUST_TARGET"
 assert_image_layout "$BUILDROOT_DIR/output/images/embraos.img"
 
 echo "=== Step 5: Copy outputs ==="
@@ -422,7 +391,7 @@ cp "$BUILDROOT_DIR/output/images/rootfs.squashfs" output/images/
 # vmware/ (embraos.ova, embraos.vmdk), hyper-v/ (embraos.vhdx) and parallels/
 # (embraos.vmx with its VMDK); the raw image and the installer medium stay
 # beside them (write_vm_images, scripts/lib/image-common.sh).
-IMAGE_ENGINE="${STORAGE_ENGINE:-$(sed -n 's/^ENGINE=//p' target/x86_64-unknown-linux-musl/release/embraos-release)}"
+IMAGE_ENGINE="${STORAGE_ENGINE:-$(sed -n 's/^ENGINE=//p' "target/$RUST_TARGET/release/embraos-release")}"
 write_vm_images output/images/embraos.img output/images x86_64 "$IMAGE_ENGINE"
 # The installer medium for bare metal and the hypervisors: embraos.iso,
 # the same build on a bootable ISO (write_installer_iso, image-common.sh).

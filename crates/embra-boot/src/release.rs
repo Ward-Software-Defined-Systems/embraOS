@@ -413,6 +413,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `stage_rust_toolchain` (scripts/lib/image-common.sh), run on stand-in
+    /// tarballs served from a directory (`RUST_DIST_BASE=file://…`) and
+    /// pinned in a stand-in pin file: the stage for the image's triple is
+    /// made, kept while it is there, and replaced, not merged, when the
+    /// triple or the version changes (a compiler built for musl finds no
+    /// loader on a glibc image, nor the other way round); a tarball that
+    /// does not match its pin, or has none, stops the staging before the
+    /// stage is touched. Both image scripts stage for their RUST_TARGET,
+    /// each has the pins it needs, and the rootfs's checks want the
+    /// compiler of the image's triple.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_in_os_toolchain_is_staged_for_the_images_triple_and_replaced_for_another() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let root = std::env::temp_dir().join(format!("embra-rust-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, dist, stage, pins) = (root.join("src"), root.join("dist"), root.join("stage"), root.join("pins"));
+        std::fs::create_dir_all(&dist).unwrap();
+        // Each stand-in's install.sh makes what a real one makes under its
+        // prefix: cargo and the triple's standard library, or wasm32's.
+        let tarball = |name: &str, dirs: &[&str]| {
+            let dir = src.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut script = String::from("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --prefix=*) p=\"${a#--prefix=}\" ;; esac; done\n");
+            for d in dirs {
+                script.push_str(&format!("mkdir -p \"$p/{d}\"\n"));
+            }
+            if dirs.contains(&"bin") {
+                script.push_str("printf '#!/bin/sh\\n' > \"$p/bin/cargo\"; chmod +x \"$p/bin/cargo\"\n");
+            }
+            std::fs::write(dir.join("install.sh"), script).unwrap();
+            std::fs::set_permissions(dir.join("install.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = Command::new("tar").arg("-cJf").arg(dist.join(format!("{name}.tar.xz"))).arg("-C").arg(&src).arg(name).output().unwrap();
+            assert!(out.status.success(), "tar: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let (gnu, musl, wasm) = ("rust-9.99.9-x86_64-unknown-linux-gnu", "rust-9.99.9-x86_64-unknown-linux-musl", "rust-std-9.99.9-wasm32-unknown-unknown");
+        tarball(gnu, &["bin", "lib/rustlib/x86_64-unknown-linux-gnu/lib", "lib/rustlib/src/rust", "share/doc/rust", "share/man/man1"]);
+        tarball(musl, &["bin", "lib/rustlib/x86_64-unknown-linux-musl/lib", "share/doc/rust"]);
+        tarball(wasm, &["lib/rustlib/wasm32-unknown-unknown/lib"]);
+        let sums = Command::new("sha256sum").args([format!("{gnu}.tar.xz"), format!("{musl}.tar.xz"), format!("{wasm}.tar.xz")]).current_dir(&dist).output().unwrap();
+        assert!(sums.status.success());
+        std::fs::write(&pins, &sums.stdout).unwrap();
+        // Served, never pinned.
+        tarball("rust-9.99.9-aarch64-unknown-linux-gnu", &["bin", "lib/rustlib/aarch64-unknown-linux-gnu/lib"]);
+        let stage_for = |triple: &str| -> (bool, String) {
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(r#"set -euo pipefail; BUILDROOT_DIR="$2"; RUST_TOOLCHAIN_VERSION=9.99.9; source "$1"; TOOLCHAIN_PINS="$3"; RUST_DIST_BASE="file://$4"; stage_rust_toolchain "$5" "$6""#)
+                .arg("stage")
+                .args([library.as_os_str(), root.as_os_str(), pins.as_os_str(), dist.as_os_str(), stage.as_os_str()])
+                .arg(triple)
+                .output()
+                .unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        let has = |rel: &str| stage.join(rel).exists();
+
+        let (ok, said) = stage_for("x86_64-unknown-linux-gnu");
+        assert!(ok && said.contains(&format!("downloading {gnu}.tar.xz")) && said.contains(&format!("downloading {wasm}.tar.xz")), "{said}");
+        assert!(has("bin/cargo") && has("lib/rustlib/x86_64-unknown-linux-gnu/lib") && has("lib/rustlib/wasm32-unknown-unknown/lib"), "{said}");
+        assert!(!has("share/doc") && !has("share/man") && !has("lib/rustlib/src"), "the docs, the man pages and the sources are left out");
+        assert_eq!(std::fs::read_to_string(stage.join("RUST_VERSION")).unwrap(), "9.99.9\n");
+
+        let (ok, said) = stage_for("x86_64-unknown-linux-gnu");
+        assert!(ok && said.contains("already staged (9.99.9 for x86_64-unknown-linux-gnu)") && !said.contains("downloading"), "kept: {said}");
+
+        let (ok, said) = stage_for("x86_64-unknown-linux-musl");
+        assert!(ok && said.contains("the staged toolchain is not the one for x86_64-unknown-linux-musl: staging it again") && said.contains(&format!("downloading {musl}.tar.xz")), "{said}");
+        assert!(has("lib/rustlib/x86_64-unknown-linux-musl/lib") && !has("lib/rustlib/x86_64-unknown-linux-gnu"), "replaced, not merged");
+
+        std::fs::write(stage.join("RUST_VERSION"), "9.99.8\n").unwrap();
+        let (ok, said) = stage_for("x86_64-unknown-linux-musl");
+        assert!(ok && said.contains(&format!("downloading {musl}.tar.xz")), "another version is staged again: {said}");
+
+        // A tarball that does not match its pin, and one with no pin, stop
+        // the staging and leave the stage as it was.
+        let mut bytes = std::fs::read(dist.join(format!("{gnu}.tar.xz"))).unwrap();
+        bytes.push(0);
+        std::fs::write(dist.join(format!("{gnu}.tar.xz")), bytes).unwrap();
+        let (ok, said) = stage_for("x86_64-unknown-linux-gnu");
+        assert!(!ok && said.contains(&format!("ERROR: {gnu}.tar.xz does not match its pin")), "{said}");
+        let (ok, said) = stage_for("aarch64-unknown-linux-gnu");
+        assert!(!ok && said.contains("ERROR: no pinned sha256 for rust-9.99.9-aarch64-unknown-linux-gnu.tar.xz"), "{said}");
+        assert!(has("lib/rustlib/x86_64-unknown-linux-musl/lib") && has("bin/cargo"), "the stage is untouched by a refused tarball");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Both scripts stage through the library for the triple they build,
+        // which the pin file has a line for, beside the wasm32 std.
+        let common = std::fs::read_to_string(&library).unwrap();
+        let version = common.lines().find_map(|l| l.strip_prefix("RUST_TOOLCHAIN_VERSION=\"${RUST_TOOLCHAIN_VERSION:-")).and_then(|v| v.strip_suffix("}\"")).expect("RUST_TOOLCHAIN_VERSION in the library");
+        let pinned = std::fs::read_to_string(repo.join("scripts/rust-toolchain.sha256")).unwrap();
+        let pinned_name = |name: &str| pinned.lines().any(|l| l.len() == 66 + name.len() && l.ends_with(&format!("  {name}")) && l[..64].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(pinned_name(&format!("rust-std-{version}-wasm32-unknown-unknown.tar.xz")));
+        for script in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+            let text = std::fs::read_to_string(repo.join(script)).unwrap();
+            let targets: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("RUST_TARGET=\"")).filter_map(|v| v.strip_suffix('"')).collect();
+            assert_eq!(targets.len(), 1, "{script}: the triple is named once");
+            assert!(pinned_name(&format!("rust-{version}-{}.tar.xz", targets[0])), "{script}: {} has its pin", targets[0]);
+            assert_eq!(text.matches("\n    stage_rust_toolchain \"$PWD/vendor/rust-toolchain\" \"$RUST_TARGET\"\n").count() + text.matches("\nstage_rust_toolchain \"$PWD/vendor/rust-toolchain\" \"$RUST_TARGET\"\n").count(), 1, "{script}: one staging, the library's");
+            assert!(!text.contains("RUST_HOST=") && !text.contains("install.sh\" --prefix"), "{script}: no staging of its own");
+            assert!(text.contains("\nassert_rootfs_invariants \"$RUST_TARGET\"\n"), "{script}: the rootfs is checked for its triple");
+            assert_eq!(text.matches(targets[0]).count(), 1, "{script}: the triple is written out once");
+        }
+        assert!(common.contains("\n    if [ -n \"$triple\" ] && [ ! -d \"$RUST_IN_TARGET/lib/rustlib/$triple\" ]; then\n"), "the rootfs's checks want the compiler of the image's triple");
+    }
+
     /// `clean_output_of_another_libc` (scripts/lib/image-common.sh), run on
     /// stand-in Buildroot trees: an output whose compiler was built for
     /// another C library than the defconfig names is removed whole and its
