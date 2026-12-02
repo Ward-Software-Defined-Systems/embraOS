@@ -73,6 +73,10 @@ fn slide_text(xml: &str, notes: bool) -> Result<Slide, Refusal> {
     let mut in_text = false;
     let mut table: Option<Vec<Vec<String>>> = None;
     let mut cell: Option<String> = None;
+    // A picture open (`p:pic`), and its description when its `cNvPr` gives
+    // one: named on the slide as the DOCX reader names one, so a slide of
+    // pictures does not read as an empty slide.
+    let mut picture: Option<Option<String>> = None;
     loop {
         let event = x.next()?;
         match event {
@@ -101,11 +105,30 @@ fn slide_text(xml: &str, notes: bool) -> Result<Slide, Refusal> {
                         }
                     }
                     b"tc" if !empty => cell = Some(String::new()),
+                    b"pic" if !empty => picture = Some(None),
+                    b"cNvPr" => {
+                        if let Some(alt) = picture.as_mut() {
+                            let descr = attr(e, b"descr").unwrap_or_default();
+                            let descr = descr.split_whitespace().collect::<Vec<_>>().join(" ");
+                            *alt = (!descr.is_empty()).then_some(descr);
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::End(ref e) => match local(e.name().as_ref()) {
                 b"t" => in_text = false,
+                b"pic" => {
+                    // A notes page's pictures are the slide's own thumbnail.
+                    if let Some(alt) = picture.take()
+                        && !notes
+                    {
+                        slide.lines.push(match alt {
+                            Some(alt) => format!("[picture: {alt}]"),
+                            None => "[picture]".to_string(),
+                        });
+                    }
+                }
                 b"sp" => kind = None,
                 b"p" => {
                     let Some((text, level)) = para.take() else { continue };
@@ -290,6 +313,30 @@ mod tests {
             "## Slide 1: Opening\n- Why it matters\nNotes: Say this slowly.\n\n## Slide 2: Methods\n- Sampled 40 sites\n  - by hand\n\n## Slide 3: Backup (hidden)\n- Spare\n"
         );
         assert_eq!(r.notes, ["1 of the slides shown hidden in the presentation"]);
+    }
+
+    /// A slide's pictures are named where they stand, with their
+    /// description when the file gives one: a slide of pictures does not
+    /// read as an empty slide.
+    #[test]
+    fn a_slides_pictures_are_named_with_their_descriptions() {
+        let presentation = br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let rels = br#"<Relationships><Relationship Id="rId2" Target="slides/slide1.xml"/></Relationships>"#;
+        let pic = |descr: &str| {
+            format!(r#"<p:pic><p:nvPicPr><p:cNvPr id="4" name="Picture 3"{descr}/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId9"/></p:blipFill></p:pic>"#)
+        };
+        let s1 = format!(
+            r#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Photos</a:t></a:r></a:p></p:txBody></p:sp>{}{}</p:spTree></p:cSld></p:sld>"#,
+            pic(r#" descr="A map of the  sites""#),
+            pic("")
+        );
+        let r = rendered(&zip_of(&[
+            ("[Content_Types].xml", TYPES),
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", rels),
+            ("ppt/slides/slide1.xml", s1.as_bytes()),
+        ]));
+        assert_eq!(r.text, "## Slide 1: Photos\n[picture: A map of the sites]\n[picture]\n");
     }
 
     #[test]
