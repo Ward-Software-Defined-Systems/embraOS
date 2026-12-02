@@ -374,6 +374,42 @@ clean_packages_with_changed_config() {
     done
 }
 
+# clean_modules_built_before_the_kernel <buildroot dir> <package>
+# <fragment>...: a module built outside the kernel's tree is built for one
+# build of the kernel, and Buildroot builds such a package once: a kernel
+# built again (its patches changed, its fragments merged again) would leave
+# the package's modules as they were, built against the kernel before, and
+# this kernel checks no symbol's version (no MODVERSIONS) to refuse them.
+# The package is cleaned here, before make, to build again after the kernel:
+# when the kernel has no build stamp (it builds in this run), when it was
+# built after the package, or when a fragment is newer than the kernel's
+# configuration (Buildroot merges the fragments again and builds the kernel
+# again). A package not built yet has nothing to clean. assert_gpu_modules
+# refuses an image whose modules are older than its kernel all the same.
+clean_modules_built_before_the_kernel() {
+    local br="$1" pkg="$2" kernel d why="" f
+    shift 2
+    kernel="$br/output/build/linux-$LINUX_KERNEL_VERSION"
+    for d in "$br/output/build/$pkg"-[0-9]*/; do
+        [ -d "$d" ] || continue
+        d="${d%/}"
+        if [ ! -e "$kernel/.stamp_built" ]; then
+            why="the kernel builds in this run"
+        elif [ ! -e "$d/.stamp_built" ] || [ "$kernel/.stamp_built" -nt "$d/.stamp_built" ]; then
+            why="the kernel was built after it"
+        else
+            for f in "$@"; do
+                [ "$f" -nt "$kernel/.config" ] && why="$f is newer than the kernel's configuration"
+            done
+        fi
+        [ -n "$why" ] || return 0
+        echo "modules: $pkg builds again after the kernel ($why)"
+        clean_buildroot_package "$br" "$pkg"
+        return 0
+    done
+    return 0
+}
+
 # remove_stale_package_dirs <buildroot dir> <package>...: a build directory
 # is named <package>-<recipe version>, and `make <package>-dirclean` knows
 # the version the recipe has now and no other. A directory of one of this
@@ -658,25 +694,29 @@ assert_kernel_fragments_applied() {
     [ -z "$missing" ] || reject_image "kernel fragment symbols not applied in the built configuration (a dependency the base config lacks: name the subsystem in the fragment):${missing}"
     echo "kernel fragments applied: $count symbols of ${fragments// / + } are in the built configuration"
     # The modules. The wireless drivers and the 802.11 stack under them are
-    # modules on both architectures, the only ones the OS loads (embrad, from
-    # /usr/share/embra/wireless.alias). On x86_64 nothing else may be one:
-    # the ten the base config built as modules are built in by the fragments,
-    # so every module in the rootfs is part of that stack or something it
-    # depends on (modules.dep, followed to its end). The arm64 base config
-    # keeps its own modules (1383 of them, 71 MB under lib/modules, on the
-    # Apple Silicon build of 2026-11-09). Its own wireless drivers are on
-    # embrad's list like the fragment's, and the build holds them to their
-    # firmware the same way; nothing loads the others.
+    # modules on both architectures, and on x86_64 the GPU modules too (xe,
+    # NVIDIA's): the ones the OS loads (embrad, from
+    # /usr/share/embra/wireless.alias and gpu.alias). On x86_64 nothing else
+    # may be one: the ten the base config built as modules are built in by
+    # the fragments, so every module in the rootfs is one of those or
+    # something one depends on (modules.dep, followed to its end). The arm64
+    # base config keeps its own modules (1383 of them, 71 MB under
+    # lib/modules, on the Apple Silicon build of 2026-11-09). Its own wireless
+    # drivers are on embrad's list like the fragment's, and the build holds
+    # them to their firmware the same way; nothing loads the others.
     local moddir="$BUILDROOT_DIR/output/target/lib/modules/$LINUX_KERNEL_VERSION" wireless
     # shellcheck source=/dev/null
     . buildroot/board/embraos/wireless.sh
+    # shellcheck source=/dev/null
+    . buildroot/board/embraos/gpu.sh
     wireless="$(embraos_wireless_modules "$moddir" | wc -l)"
     [ "$wireless" -gt 0 ] || reject_image "the rootfs carries no wireless driver module under lib/modules/$LINUX_KERNEL_VERSION (the Wi-Fi block of board/embraos/linux.fragment)"
     if [ "$arch" = "x86_64" ]; then
-        local others
-        others="$(embraos_modules_outside_wireless "$moddir" | tr '\n' ' ')"
-        [ -z "$others" ] || reject_image "the x86_64 rootfs carries kernel modules that are no wireless driver and nothing one depends on: ${others% } (a base-config module the fragments do not build in; nothing loads it)"
-        echo "kernel modules: $(find "$moddir" -name '*.ko' | wc -l) on x86_64, each a wireless driver or something one depends on ($wireless drivers)"
+        local others gpus
+        others="$(embraos_modules_outside "$moddir" "$EMBRAOS_WIRELESS_ROOTS $EMBRAOS_GPU_ROOTS" | tr '\n' ' ')"
+        [ -z "$others" ] || reject_image "the x86_64 rootfs carries kernel modules that are no wireless driver, no GPU module and nothing one depends on: ${others% } (a base-config module the fragments do not build in; nothing loads it)"
+        gpus="$(embraos_gpu_modules "$moddir" | wc -l)"
+        echo "kernel modules: $(find "$moddir" -name '*.ko' | wc -l) on x86_64, each a wireless driver, a GPU module or something one depends on ($wireless wireless drivers, $gpus GPU modules)"
     else
         echo "kernel modules: $wireless wireless drivers among the base configuration's modules"
     fi
@@ -1170,6 +1210,7 @@ assert_rootfs_invariants() {
     assert_native_model_runtime "$tgt" "$triple"
     assert_document_readers "$tgt"
     assert_mesa_runtime "$tgt"
+    assert_gpu_modules "$tgt"
     assert_imported_cas
     assert_rootfs_names_no_builder_dir
 
@@ -1435,6 +1476,10 @@ CHECK
     lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$vendor" 2>/dev/null)"
     [ -n "$lib" ] && [ -e "$tgt/usr/lib/$lib" ] \
         || reject_image "${vendor#"$tgt"} names '${lib}', which is not under /usr/lib in the rootfs"
+    # libgbm's own backend, which the display console names (GBM_BACKEND=dri,
+    # embrad's kiosk_gl_env): Mesa loads it from /usr/lib/gbm like any other.
+    [ -f "$tgt/usr/lib/gbm/dri_gbm.so" ] \
+        || reject_image "the rootfs has no /usr/lib/gbm/dri_gbm.so: Mesa's libgbm would find no backend for the display console"
     if [ "$arch" = x86_64 ]; then
         [ -e "$tgt/usr/lib/libvulkan.so.1" ] || reject_image "the rootfs has no Vulkan loader (/usr/lib/libvulkan.so.1, BR2_PACKAGE_VULKAN_LOADER)"
         for f in radeon intel; do
@@ -1449,6 +1494,93 @@ CHECK
         [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in the rootfs: the OpenCL compiler stays on the build host (buildroot/external.mk)"
     done
     echo "mesa: $version, Gallium $gallium${vulkan:+, Vulkan $vulkan}, EGL through glvnd to Mesa's vendor file, no OpenCL compiler in the rootfs"
+}
+
+# modinfo_field <module file> <field>: a field of a module's .modinfo, the
+# first one (vermagic=, version=), read from the file as the kernel's strings.
+modinfo_field() {
+    tr '\0' '\n' < "$1" | sed -n "s/^$2=//p" | head -n1
+}
+
+# nvidia_version: the release package/embra-nvidia pins, from its recipe's
+# version line.
+nvidia_version() {
+    sed -n 's/^EMBRA_NVIDIA_VERSION = \([0-9][0-9.]*\)$/\1/p' \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/package/embra-nvidia/embra-nvidia.mk"
+}
+
+# assert_gpu_modules <target dir>: the GPU modules embrad loads, as the build
+# made them (board/embraos/gpu.sh, package/embra-nvidia). On x86_64: the list
+# /usr/share/embra/gpu.alias names xe and nvidia and no other module; xe and
+# NVIDIA's four modules are built for this kernel (vermagic), NVIDIA's at the
+# release the recipe pins and after the kernel was built
+# (clean_modules_built_before_the_kernel); every firmware file nvidia names
+# is on the rootfs; NVIDIA's libraries are under /usr/lib with the links their
+# sonames ask for; glvnd's vendor file and EGL's platform files name a
+# library that is there; Mesa's libgbm finds NVIDIA's backend for a card of
+# nvidia-drm; nvidia-smi is there; NVIDIA's licence is the installer's. On
+# aarch64 the list is empty and no file of NVIDIA's is in the rootfs. What the
+# libraries load in turn is assert_rootfs_programs_load's.
+assert_gpu_modules() {
+    local tgt="$1" moddir list names version ko vermagic v fw name f lib json built kernel
+    # shellcheck source=/dev/null
+    . buildroot/board/embraos/gpu.sh
+    moddir="$tgt/lib/modules/$LINUX_KERNEL_VERSION"
+    list="$tgt/usr/share/embra/gpu.alias"
+    [ -f "$list" ] || reject_image "the rootfs has no /usr/share/embra/gpu.alias (post_build.sh writes it, empty where no GPU module is built)"
+    if ! grep -q '^BR2_x86_64=y$' "$BUILDROOT_DIR/.config"; then
+        [ ! -s "$list" ] || reject_image "/usr/share/embra/gpu.alias names modules on an architecture that builds no GPU module"
+        for f in "$tgt/usr/share/licenses/nvidia" "$tgt/usr/bin/nvidia-smi" "$tgt/lib/firmware/nvidia"; do
+            [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in a rootfs that does not carry NVIDIA's driver"
+        done
+        echo "GPU modules: none on this architecture (an empty list)"
+        return 0
+    fi
+    names="$(awk '{print $3}' "$list" | LC_ALL=C sort -u | tr '\n' ' ')"
+    [ -n "$names" ] || names="no module "
+    [ "$names" = "nvidia xe " ] || reject_image "/usr/share/embra/gpu.alias names ${names% }, not xe and nvidia alone (board/embraos/gpu.sh)"
+    version="$(nvidia_version)"
+    [ -n "$version" ] || reject_image "buildroot/package/embra-nvidia/embra-nvidia.mk names no version (EMBRA_NVIDIA_VERSION = <x.y.z>)"
+    for ko in kernel/drivers/gpu/drm/xe/xe.ko extra/nvidia/nvidia.ko extra/nvidia/nvidia-modeset.ko extra/nvidia/nvidia-drm.ko extra/nvidia/nvidia-uvm.ko; do
+        [ -f "$moddir/$ko" ] || reject_image "lib/modules/$LINUX_KERNEL_VERSION/$ko is not in the rootfs"
+        vermagic="$(modinfo_field "$moddir/$ko" vermagic)"
+        case "$vermagic" in
+            "$LINUX_KERNEL_VERSION "*) ;;
+            *) reject_image "$ko is built for '${vermagic:-no kernel}', not for $LINUX_KERNEL_VERSION" ;;
+        esac
+        case "$ko" in
+            extra/nvidia/*)
+                v="$(modinfo_field "$moddir/$ko" version)"
+                [ "$v" = "$version" ] || reject_image "$ko is NVIDIA's ${v:-unversioned} module, not $version (the recipe's version)"
+                ;;
+        esac
+    done
+    built="$BUILDROOT_DIR/output/build/embra-nvidia-$version/.stamp_built"
+    kernel="$BUILDROOT_DIR/output/build/linux-$LINUX_KERNEL_VERSION/.stamp_built"
+    { [ -e "$built" ] && [ -e "$kernel" ] && ! [ "$kernel" -nt "$built" ]; } \
+        || reject_image "NVIDIA's modules were built before this kernel: build again (clean_modules_built_before_the_kernel cleans them before make)"
+    fw="$(embraos_module_firmware "$moddir/extra/nvidia/nvidia.ko")"
+    [ -n "$fw" ] || reject_image "nvidia.ko names no firmware: its GSP firmware cannot be checked"
+    while read -r name; do
+        [ -f "$tgt/lib/firmware/$name" ] || reject_image "nvidia.ko asks for /lib/firmware/$name, which is not in the rootfs (package/embra-nvidia, EMBRA_NVIDIA_FIRMWARE)"
+    done <<< "$fw"
+    for lib in libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-ml.so.1 libEGL_nvidia.so.0 libGLESv2_nvidia.so.2 \
+               libnvidia-allocator.so.1 libnvidia-egl-gbm.so.1 libnvidia-egl-wayland.so.1 libnvidia-egl-wayland2.so.1 \
+               "libnvidia-gpucomp.so.$version" "libnvidia-eglcore.so.$version" "libnvidia-glsi.so.$version" "libnvidia-glvkspirv.so.$version"; do
+        [ -f "$tgt/usr/lib/$lib" ] || reject_image "/usr/lib/$lib is not in the rootfs, or names nothing that is (package/embra-nvidia)"
+    done
+    for json in usr/share/glvnd/egl_vendor.d/10_nvidia.json usr/share/egl/egl_external_platform.d/15_nvidia_gbm.json \
+                usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json usr/share/egl/egl_external_platform.d/09_nvidia_wayland2.json; do
+        [ -f "$tgt/$json" ] || reject_image "/$json is not in the rootfs (package/embra-nvidia)"
+        lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$tgt/$json" 2>/dev/null)"
+        [ -n "$lib" ] && [ -f "$tgt/usr/lib/$lib" ] || reject_image "/$json names '${lib}', which is not under /usr/lib in the rootfs"
+    done
+    [ -f "$tgt/usr/lib/gbm/nvidia-drm_gbm.so" ] \
+        || reject_image "/usr/lib/gbm/nvidia-drm_gbm.so does not lead to NVIDIA's GBM backend: Mesa's libgbm would find none for a card of nvidia-drm"
+    [ -x "$tgt/usr/bin/nvidia-smi" ] || reject_image "/usr/bin/nvidia-smi is not in the rootfs: the GPU meter reads NVIDIA's GPUs through it"
+    cmp -s "$tgt/usr/share/licenses/nvidia/LICENSE" "$BUILDROOT_DIR/output/build/embra-nvidia-$version/LICENSE" \
+        || reject_image "/usr/share/licenses/nvidia/LICENSE is not the licence inside NVIDIA's installer of $version"
+    echo "GPU modules: xe and NVIDIA's $version (nvidia, nvidia-modeset, nvidia-drm, nvidia-uvm) for $LINUX_KERNEL_VERSION, $(echo "$fw" | wc -l) firmware files, CUDA, NVML, EGL and GBM with NVIDIA's licence"
 }
 
 # clean_packages_that_name_the_builder <buildroot dir>: a package whose file

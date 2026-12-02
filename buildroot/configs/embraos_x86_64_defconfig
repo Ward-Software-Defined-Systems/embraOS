@@ -167,12 +167,15 @@ BR2_PACKAGE_EMBRA_INTEL_MICROCODE=y
 
 
 # The display console (Phase 2): the web console rendered on the machine's
-# display by WPE WebKit through cog's DRM platform, drawn in software (Mesa's
-# kms_swrast/llvmpipe on LLVM), input through libinput over eudev, which
-# embrad starts (no hardware database, no module loading: the wireless drivers, the
-# only modules of this image, are loaded by embrad). No compositor: cog's Wayland platform needs a DRM render node,
-# and the displays this image boots on (simpledrm, bochs, hyperv_drm) have
-# none, so cage and cog's Wayland platform could never show a frame. The C++
+# display by WPE WebKit through cog's DRM platform, drawn on the card's GPU
+# where the image has a driver for it (Mesa's radeonsi and iris, NVIDIA's of
+# package/embra-nvidia) and in software elsewhere (Mesa's kms_swrast/llvmpipe
+# on LLVM; crates/embrad/src/display.rs chooses), input through libinput over
+# eudev, which embrad starts (no hardware database, no module loading: the
+# modules of this image, the wireless drivers and the GPU modules, are loaded
+# by embrad). No compositor: cog's Wayland platform needs a DRM render node,
+# which a card without a GPU (simpledrm, bochs, hyperv_drm) does not have, so
+# cage and cog's Wayland platform could never show a frame there. The C++
 # toolchain is for this stack and for sgdisk; switching it on rebuilds the
 # tree once. Sandbox, multimedia and WebDriver stay off; libsoup3 gets HTTPS
 # (not selected by wpewebkit); DejaVu Sans and Sans Mono are the fonts.
@@ -192,9 +195,15 @@ BR2_PACKAGE_LIBGLVND=y
 # AMDGPU backend and libdrm's amdgpu), and the Vulkan loader. iris and the
 # Vulkan drivers RADV and ANV are enabled in buildroot/external.mk: Kconfig
 # would build iris and ANV with clang, libclc and SPIR-V for the target, and
-# has no RADV. The display console does not use them yet.
+# has no RADV. The display console draws with radeonsi and iris on their
+# cards.
 BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_RADEONSI=y
 BR2_PACKAGE_VULKAN_LOADER=y
+# NVIDIA's GPUs from Turing on: the open kernel modules, their firmware, CUDA's
+# driver library, NVML with nvidia-smi, EGL and GBM, at the release
+# package/embra-nvidia pins, with NVIDIA's licence. embrad loads the modules
+# for an NVIDIA display controller.
+BR2_PACKAGE_EMBRA_NVIDIA=y
 BR2_PACKAGE_XKEYBOARD_CONFIG=y
 BR2_PACKAGE_DEJAVU=y
 # BR2_PACKAGE_DEJAVU_SERIF is not set

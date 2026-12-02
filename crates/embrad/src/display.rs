@@ -11,10 +11,14 @@
 //! takes the same card from the same directory and from sysfs, to know the
 //! card's driver before the console starts.
 //!
-//! The console is drawn on the GPU when the card's kernel driver has a Mesa
-//! driver in this image ([`GPU_DRIVERS`], the x86_64 image's): cog's GLES
-//! renderer on the card's own GL, and WebKit's web process on the GPU beside
-//! it. Any other card, every card of the aarch64 image, and every card under
+//! The console is drawn on the GPU when the card's kernel driver has a GL in
+//! this image ([`GPU_DRIVERS`], the x86_64 image's: Mesa's for AMD's and
+//! Intel's GPUs, NVIDIA's own for NVIDIA's): cog's GLES renderer on the card's
+//! own GL, and WebKit's web process on the GPU beside it. Each profile names
+//! its EGL vendor and its GBM backend to the console (the supervisor's
+//! `kiosk_gl_env`), so NVIDIA's libraries are never loaded for another card
+//! and the software path is Mesa's on every card. Any other card, every card
+//! of the aarch64 image, and every card under
 //! `embra.kioskgpu=off`, is drawn in software, Mesa's kms_swrast under cog's
 //! modeset renderer. A console on the GPU that stops within its first
 //! seconds is drawn in software for the rest of the boot
@@ -31,13 +35,40 @@ use std::time::Duration;
 /// any other is reached through its node alone.
 const LIBDRM_BUSES: &[&str] = &["pci", "usb", "platform", "virtio", "host1x", "faux"];
 
-/// The kernel drivers whose cards this image's Mesa draws on, each with the
-/// Mesa driver that does: radeonsi on AMD's GPUs, iris on Intel's from
-/// Broadwell on (an older Intel GPU has no driver here, and Mesa draws it on
-/// llvmpipe under the same renderer). `buildroot/external.mk` and the x86_64
-/// defconfig build them, and `assert_mesa_runtime` holds the image to them
-/// (guard `the_gpu_table_names_the_mesa_drivers_the_x86_64_image_is_held_to`).
-pub const GPU_DRIVERS: &[(&str, &str)] = &[("amdgpu", "radeonsi"), ("i915", "iris")];
+/// The GL a console on the GPU is drawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gl {
+    /// Mesa's driver of that name (`radeonsi`, `iris`).
+    Mesa(&'static str),
+    /// NVIDIA's own (`package/embra-nvidia`): its EGL through libglvnd and
+    /// its GBM backend.
+    Nvidia,
+}
+
+impl Gl {
+    /// What the banner and the log say of it.
+    pub fn words(self) -> String {
+        match self {
+            Gl::Mesa(mesa) => format!("Mesa's {mesa}"),
+            Gl::Nvidia => "NVIDIA's driver".to_string(),
+        }
+    }
+}
+
+/// The kernel drivers whose cards this image draws on with a GPU's own GL,
+/// each with that GL: radeonsi on AMD's GPUs, iris on Intel's from Broadwell
+/// on, under i915 and under xe (an older Intel GPU has no driver here, and
+/// Mesa draws it on llvmpipe under the same renderer), and NVIDIA's on
+/// NVIDIA's (nvidia-drm's card hangs on the PCI device that nvidia drives).
+/// `buildroot/external.mk` and the x86_64 defconfig build them, and
+/// `assert_mesa_runtime` and `assert_gpu_modules` hold the image to them
+/// (guard `the_gpu_table_names_the_gls_the_x86_64_image_is_held_to`).
+pub const GPU_DRIVERS: &[(&str, Gl)] = &[
+    ("amdgpu", Gl::Mesa("radeonsi")),
+    ("i915", Gl::Mesa("iris")),
+    ("xe", Gl::Mesa("iris")),
+    ("nvidia", Gl::Nvidia),
+];
 
 /// How long a console drawn on the GPU has to run before an exit is an
 /// ordinary one: a console that stops sooner is started again in software,
@@ -76,8 +107,8 @@ impl Card {
 /// How the display console is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// On the card's GPU, by the Mesa driver named (`radeonsi`, `iris`).
-    Gpu { mesa: &'static str },
+    /// On the card's GPU, with the GL named.
+    Gpu(Gl),
     /// In software, for the reason given.
     Software(Software),
 }
@@ -97,9 +128,9 @@ impl Profile {
     /// What the banner and the log say of it, after the card's label.
     pub fn words(self) -> String {
         match self {
-            Profile::Gpu { mesa } => format!("drawn on the GPU by Mesa's {mesa}"),
+            Profile::Gpu(gl) => format!("drawn on the GPU by {}", gl.words()),
             Profile::Software(Software::Asked) => "drawn in software (embra.kioskgpu=off)".to_string(),
-            Profile::Software(Software::NoDriver) => "drawn in software (no Mesa driver for this card in the image)".to_string(),
+            Profile::Software(Software::NoDriver) => "drawn in software (no GPU driver for this card in the image)".to_string(),
             Profile::Software(Software::FellBack) => {
                 format!("drawn in software for the rest of this boot (the console on the GPU stopped within {} s)", GPU_TRIAL.as_secs())
             }
@@ -190,9 +221,9 @@ fn profile_for(card: Option<&Card>, knob: KioskGpu, gpu_drivers_built: bool) -> 
     if knob == KioskGpu::Off {
         return Profile::Software(Software::Asked);
     }
-    let mesa = card.filter(|_| gpu_drivers_built).and_then(|c| GPU_DRIVERS.iter().find(|(kernel, _)| *kernel == c.driver)).map(|(_, mesa)| *mesa);
-    match mesa {
-        Some(mesa) => Profile::Gpu { mesa },
+    let gl = card.filter(|_| gpu_drivers_built).and_then(|c| GPU_DRIVERS.iter().find(|(kernel, _)| *kernel == c.driver)).map(|(_, gl)| *gl);
+    match gl {
+        Some(gl) => Profile::Gpu(gl),
         None => Profile::Software(Software::NoDriver),
     }
 }
@@ -324,32 +355,54 @@ mod tests {
         assert_eq!(display_card(&[]), None);
     }
 
-    /// The GPU where the image has the card's Mesa driver and the line does
-    /// not say `off`; software otherwise, with the reason.
+    /// The GPU where the image has the card's GL and the line does not say
+    /// `off`; software otherwise, with the reason.
     #[test]
-    fn a_card_with_a_mesa_driver_is_drawn_on_the_gpu_unless_the_line_says_off() {
+    fn a_card_with_a_gpu_driver_is_drawn_on_the_gpu_unless_the_line_says_off() {
         let amd = card("card0", "amdgpu", true, true);
         let intel = card("card1", "i915", true, true);
+        let lunar = card("card1", "xe", true, true);
+        let rtx = card("card1", "nvidia", true, true);
         let bochs = card("card0", "bochs-drm", true, true);
-        assert_eq!(profile_for(Some(&amd), KioskGpu::On, true), Profile::Gpu { mesa: "radeonsi" });
-        assert_eq!(profile_for(Some(&intel), KioskGpu::On, true), Profile::Gpu { mesa: "iris" });
+        assert_eq!(profile_for(Some(&amd), KioskGpu::On, true), Profile::Gpu(Gl::Mesa("radeonsi")));
+        assert_eq!(profile_for(Some(&intel), KioskGpu::On, true), Profile::Gpu(Gl::Mesa("iris")));
+        assert_eq!(profile_for(Some(&lunar), KioskGpu::On, true), Profile::Gpu(Gl::Mesa("iris")));
+        assert_eq!(profile_for(Some(&rtx), KioskGpu::On, true), Profile::Gpu(Gl::Nvidia));
         assert_eq!(profile_for(Some(&bochs), KioskGpu::On, true), Profile::Software(Software::NoDriver));
         assert_eq!(profile_for(Some(&amd), KioskGpu::Off, true), Profile::Software(Software::Asked));
+        assert_eq!(profile_for(Some(&rtx), KioskGpu::Off, true), Profile::Software(Software::Asked));
         assert_eq!(profile_for(Some(&amd), KioskGpu::On, false), Profile::Software(Software::NoDriver), "an image without the drivers");
         assert_eq!(profile_for(None, KioskGpu::On, true), Profile::Software(Software::NoDriver));
-        assert!(Profile::Gpu { mesa: "radeonsi" }.words().contains("radeonsi"));
+        assert!(Profile::Gpu(Gl::Mesa("radeonsi")).words().contains("Mesa's radeonsi"));
+        assert!(Profile::Gpu(Gl::Nvidia).words().contains("NVIDIA's driver"));
         assert!(Profile::Software(Software::FellBack).words().contains("30 s"));
     }
 
-    /// The table names only Mesa drivers the x86_64 image is built with and
-    /// checked for: `assert_mesa_runtime`'s list (scripts/lib/image-common.sh).
+    /// The table names only GLs the x86_64 image is built with and checked
+    /// for: Mesa's drivers of `assert_mesa_runtime`'s list, NVIDIA's EGL
+    /// vendor file and GBM backend of `assert_gpu_modules`
+    /// (scripts/lib/image-common.sh), and a kernel driver that the image's
+    /// kernel builds or NVIDIA's recipe installs.
     #[test]
-    fn the_gpu_table_names_the_mesa_drivers_the_x86_64_image_is_held_to() {
+    fn the_gpu_table_names_the_gls_the_x86_64_image_is_held_to() {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
         let line = script.lines().find(|l| l.contains("arch=x86_64 gallium=")).expect("assert_mesa_runtime's x86_64 line");
         let gallium = line.split("gallium=\"").nth(1).and_then(|r| r.split('"').next()).expect("its Gallium list");
-        for (kernel, mesa) in GPU_DRIVERS {
-            assert!(gallium.split(',').any(|d| d == *mesa), "{kernel}'s {mesa} is not in the x86_64 image's Gallium drivers ({gallium})");
+        let fragment = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/linux-x86_64.fragment")).unwrap();
+        for (kernel, gl) in GPU_DRIVERS {
+            match gl {
+                Gl::Mesa(mesa) => assert!(gallium.split(',').any(|d| d == *mesa), "{kernel}'s {mesa} is not in the x86_64 image's Gallium drivers ({gallium})"),
+                Gl::Nvidia => {
+                    for file in ["usr/share/glvnd/egl_vendor.d/10_nvidia.json", "usr/lib/gbm/nvidia-drm_gbm.so", "extra/nvidia/nvidia.ko"] {
+                        assert!(script.contains(file), "assert_gpu_modules does not hold the image to {file}");
+                    }
+                }
+            }
+        }
+        // The kernel drivers: amdgpu and xe by the fragment, i915 by the base
+        // configuration (it builds Intel's alone), nvidia by its recipe.
+        for symbol in ["CONFIG_DRM_AMDGPU=y", "CONFIG_DRM_XE=m"] {
+            assert!(fragment.lines().any(|l| l == symbol), "linux-x86_64.fragment lacks {symbol}");
         }
     }
 

@@ -1,0 +1,24 @@
+config BR2_PACKAGE_EMBRA_NVIDIA
+	bool "embra-nvidia"
+	depends on BR2_x86_64
+	depends on BR2_LINUX_KERNEL
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	depends on BR2_PACKAGE_MESA3D_GBM
+	select BR2_PACKAGE_LIBGLVND
+	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_WAYLAND
+	help
+	  NVIDIA's driver for its GPUs from Turing on, at the release
+	  embraOS pins (the version in embra-nvidia.mk, the installer's
+	  sha256 in the hash file beside it): the open kernel modules
+	  built against this image's kernel, the GSP firmware they load,
+	  and the userspace the OS uses. CUDA's driver library and NVML
+	  with nvidia-smi for the model server and the GPU meter; EGL
+	  through libglvnd, GBM, and EGL's GBM and Wayland platforms for
+	  the display console. NVIDIA's licence travels with them.
+
+	  embrad loads the modules for an NVIDIA display controller
+	  (crates/embrad/src/gpu.rs); nothing else of the image loads or
+	  runs these files.
+
+	  https://www.nvidia.com/en-us/drivers/unix/

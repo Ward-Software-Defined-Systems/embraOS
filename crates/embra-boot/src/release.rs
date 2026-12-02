@@ -962,6 +962,7 @@ mod tests {
                 write(&tgt.join("usr/lib").join(lib), "");
             }
             write(&tgt.join("usr/share/glvnd/egl_vendor.d/50_mesa.json"), r#"{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}"#);
+            write(&tgt.join("usr/lib/gbm/dri_gbm.so"), "");
             for (icd, lib) in [("radeon", "libvulkan_radeon.so"), ("intel", "libvulkan_intel.so")] {
                 write(&tgt.join(format!("usr/share/vulkan/icd.d/{icd}_icd.json")), &format!(r#"{{"ICD":{{"api_version":"1.4","library_path":"/usr/lib/{lib}"}},"file_format_version":"1.0.1"}}"#));
             }
@@ -974,13 +975,14 @@ mod tests {
         let (ok, said) = run();
         assert!(ok && said.contains(&format!("mesa: {version}, Gallium llvmpipe,radeonsi,iris, Vulkan intel,amd")), "{said}");
 
-        let refused: [(&str, &dyn Fn()); 6] = [
+        let refused: [(&str, &dyn Fn()); 7] = [
             ("not built with the drivers", &|| options(&["llvmpipe", "radeonsi"])),
             ("no Vulkan manifest", &|| std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/radeon_icd.json")).unwrap()),
             ("which is not in the rootfs", &|| std::fs::remove_file(tgt.join("usr/lib/libvulkan_intel.so")).unwrap()),
             ("Gallium libraries", &|| write(&tgt.join("usr/lib/libgallium-25.3.0.so"), "")),
             ("the OpenCL compiler stays on the build host", &|| write(&tgt.join("usr/lib/libclang-cpp.so.21.1"), "")),
             ("glvnd's libEGL.so.1 or Mesa's vendor file", &|| std::fs::remove_file(tgt.join("usr/share/glvnd/egl_vendor.d/50_mesa.json")).unwrap()),
+            ("no /usr/lib/gbm/dri_gbm.so", &|| std::fs::remove_file(tgt.join("usr/lib/gbm/dri_gbm.so")).unwrap()),
         ];
         for (reason, change) in refused {
             tree();
@@ -990,4 +992,158 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// `clean_modules_built_before_the_kernel` (scripts/lib/image-common.sh),
+    /// on a stand-in Buildroot tree: NVIDIA's package builds again when the
+    /// kernel builds in this run, when the kernel was built after it, and
+    /// when a fragment is newer than the kernel's configuration; it is kept
+    /// otherwise, and a package not built has nothing to clean.
+    #[cfg(unix)]
+    #[test]
+    fn a_module_built_before_the_kernel_builds_again_after_it() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; clean_modules_built_before_the_kernel "$2" embra-nvidia "$3""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let br = std::env::temp_dir().join(format!("embra-module-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&br);
+        let (kernel, package, fragment) = (br.join("output/build/linux-6.18.60"), br.join("output/build/embra-nvidia-620.85.02"), br.join("linux.fragment"));
+        let at = |path: &Path, when: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            assert!(Command::new("touch").arg("-d").arg(when).arg(path).status().unwrap().success());
+        };
+        let tree = |kernel_built: Option<&str>, fragment_at: &str| {
+            let _ = std::fs::remove_dir_all(&br);
+            std::fs::create_dir_all(&br).unwrap();
+            std::fs::write(br.join("Makefile"), "%-dirclean:\n\t@true\n").unwrap();
+            at(&kernel.join(".config"), "2026-12-01 10:00:00");
+            if let Some(when) = kernel_built {
+                at(&kernel.join(".stamp_built"), when);
+            }
+            at(&package.join(".stamp_built"), "2026-12-01 12:00:00");
+            at(&fragment, fragment_at);
+        };
+        let run = || {
+            let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).arg(&fragment).env("LINUX_KERNEL_VERSION", "6.18.60").output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+
+        tree(Some("2026-12-01 11:00:00"), "2026-12-01 09:00:00");
+        let (ok, said) = run();
+        assert!(ok && said.is_empty() && package.exists(), "built after the kernel, nothing newer: kept ({said})");
+
+        for (kernel_built, fragment_at, why) in [
+            (Some("2026-12-01 13:00:00"), "2026-12-01 09:00:00", "the kernel was built after it"),
+            (Some("2026-12-01 11:00:00"), "2026-12-01 10:30:00", "is newer than the kernel's configuration"),
+            (None, "2026-12-01 09:00:00", "the kernel builds in this run"),
+        ] {
+            tree(kernel_built, fragment_at);
+            let (ok, said) = run();
+            assert!(ok && said.contains("modules: embra-nvidia builds again after the kernel") && said.contains(why), "{why}: {said}");
+            assert!(!package.exists(), "{why}: the package's build directory is removed");
+        }
+
+        tree(Some("2026-12-01 13:00:00"), "2026-12-01 09:00:00");
+        std::fs::remove_dir_all(&package).unwrap();
+        let (ok, said) = run();
+        assert!(ok && said.is_empty(), "nothing built: nothing to clean ({said})");
+        let _ = std::fs::remove_dir_all(&br);
+    }
+
+    /// `assert_gpu_modules` (scripts/lib/image-common.sh), run on a stand-in
+    /// root filesystem: the x86_64 tree as the build makes it passes, each
+    /// missing or wrong piece stops the image with its reason, and the
+    /// aarch64 image carries an empty list and nothing of NVIDIA's.
+    #[cfg(unix)]
+    #[test]
+    fn the_image_check_wants_the_gpu_modules_for_this_kernel_and_nvidias_files() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; assert_gpu_modules "$3""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let recipe = std::fs::read_to_string(repo.join("buildroot/package/embra-nvidia/embra-nvidia.mk")).unwrap();
+        let v = recipe.lines().find_map(|l| l.strip_prefix("EMBRA_NVIDIA_VERSION = ")).expect("the recipe's version line").trim().to_string();
+        let root = std::env::temp_dir().join(format!("embra-gpu-check-{}", std::process::id()));
+        let (br, tgt) = (root.join("br"), root.join("target"));
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let at = |path: &Path, when: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            assert!(Command::new("touch").arg("-d").arg(when).arg(path).status().unwrap().success());
+        };
+        let modules = tgt.join("lib/modules/6.18.60");
+        let module = |path: &str, modinfo: &str| write(&modules.join(path), &format!("\u{7f}ELF\0{}\0", modinfo.replace('|', "\0")));
+        let firmware = ["gsp_ga10x.bin", "gsp_tu10x.bin", "ucodes_ga10x.bin", "ucodes_tu10x.bin"];
+        let tree = |arch: &str| {
+            let _ = std::fs::remove_dir_all(&root);
+            write(&br.join(".config"), &format!("BR2_{arch}=y\n"));
+            if arch == "aarch64" {
+                write(&tgt.join("usr/share/embra/gpu.alias"), "");
+                return;
+            }
+            write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n");
+            let magic = "vermagic=6.18.60 SMP preempt mod_unload";
+            module("kernel/drivers/gpu/drm/xe/xe.ko", magic);
+            let fw: Vec<String> = firmware.iter().map(|f| format!("firmware=nvidia/{v}/{f}")).collect();
+            module("extra/nvidia/nvidia.ko", &format!("{magic}|version={v}|{}", fw.join("|")));
+            for m in ["nvidia-modeset", "nvidia-drm", "nvidia-uvm"] {
+                module(&format!("extra/nvidia/{m}.ko"), &format!("{magic}|version={v}"));
+            }
+            for f in firmware {
+                write(&tgt.join(format!("lib/firmware/nvidia/{v}/{f}")), "fw");
+            }
+            for lib in ["libcuda.so.1", "libnvidia-ptxjitcompiler.so.1", "libnvidia-ml.so.1", "libEGL_nvidia.so.0", "libGLESv2_nvidia.so.2", "libnvidia-allocator.so.1", "libnvidia-egl-gbm.so.1", "libnvidia-egl-wayland.so.1", "libnvidia-egl-wayland2.so.1"]
+                .iter()
+                .map(|l| l.to_string())
+                .chain(["libnvidia-gpucomp", "libnvidia-eglcore", "libnvidia-glsi", "libnvidia-glvkspirv"].iter().map(|l| format!("{l}.so.{v}")))
+            {
+                write(&tgt.join("usr/lib").join(lib), "");
+            }
+            for (json, lib) in [("glvnd/egl_vendor.d/10_nvidia.json", "libEGL_nvidia.so.0"), ("egl/egl_external_platform.d/15_nvidia_gbm.json", "libnvidia-egl-gbm.so.1"), ("egl/egl_external_platform.d/10_nvidia_wayland.json", "libnvidia-egl-wayland.so.1"), ("egl/egl_external_platform.d/09_nvidia_wayland2.json", "libnvidia-egl-wayland2.so.1")] {
+                write(&tgt.join("usr/share").join(json), &format!(r#"{{"file_format_version":"1.0.0","ICD":{{"library_path":"{lib}"}}}}"#));
+            }
+            write(&tgt.join("usr/lib/gbm/nvidia-drm_gbm.so"), "");
+            write(&tgt.join("usr/bin/nvidia-smi"), "");
+            assert!(Command::new("chmod").arg("0755").arg(tgt.join("usr/bin/nvidia-smi")).status().unwrap().success());
+            write(&br.join(format!("output/build/embra-nvidia-{v}/LICENSE")), "NVIDIA Driver License Agreement\n");
+            write(&tgt.join("usr/share/licenses/nvidia/LICENSE"), "NVIDIA Driver License Agreement\n");
+            at(&br.join("output/build/linux-6.18.60/.stamp_built"), "2026-12-01 11:00:00");
+            at(&br.join(format!("output/build/embra-nvidia-{v}/.stamp_built")), "2026-12-01 12:00:00");
+        };
+        let run = || {
+            let out = Command::new("bash").current_dir(&repo).arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).arg(&tgt).env("LINUX_KERNEL_VERSION", "6.18.60").output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        tree("x86_64");
+        let (ok, said) = run();
+        assert!(ok && said.contains(&format!("GPU modules: xe and NVIDIA's {v}")) && said.contains("4 firmware files"), "{said}");
+
+        let refused: [(&str, &dyn Fn()); 8] = [
+            ("not xe and nvidia alone", &|| write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v00008086d00002723sv*sd*bc*sc*i* iwlwifi\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n")),
+            ("is built for '6.18.59", &|| module("kernel/drivers/gpu/drm/xe/xe.ko", "vermagic=6.18.59 SMP preempt mod_unload")),
+            ("(the recipe's version)", &|| module("extra/nvidia/nvidia-drm.ko", "vermagic=6.18.60 SMP preempt mod_unload|version=600.1.2")),
+            ("built before this kernel", &|| at(&br.join("output/build/linux-6.18.60/.stamp_built"), "2026-12-01 13:00:00")),
+            ("which is not in the rootfs (package/embra-nvidia, EMBRA_NVIDIA_FIRMWARE)", &|| std::fs::remove_file(tgt.join(format!("lib/firmware/nvidia/{v}/ucodes_tu10x.bin"))).unwrap()),
+            ("/usr/lib/libcuda.so.1 is not in the rootfs", &|| std::fs::remove_file(tgt.join("usr/lib/libcuda.so.1")).unwrap()),
+            ("names 'libnvidia-egl-gbm.so.9'", &|| write(&tgt.join("usr/share/egl/egl_external_platform.d/15_nvidia_gbm.json"), r#"{"ICD":{"library_path":"libnvidia-egl-gbm.so.9"}}"#)),
+            ("is not the licence inside NVIDIA's installer", &|| write(&tgt.join("usr/share/licenses/nvidia/LICENSE"), "another text\n")),
+        ];
+        for (reason, change) in refused {
+            tree("x86_64");
+            change();
+            let (ok, said) = run();
+            assert!(!ok && said.contains(reason), "{reason}: {said}");
+        }
+
+        tree("aarch64");
+        let (ok, said) = run();
+        assert!(ok && said.contains("none on this architecture"), "{said}");
+        write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n");
+        let (ok, said) = run();
+        assert!(!ok && said.contains("names modules on an architecture that builds no GPU module"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

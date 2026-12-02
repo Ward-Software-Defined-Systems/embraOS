@@ -8,14 +8,18 @@
 //! 3. Verify partition mounts
 //! 4. Scrub the environment the kernel handed over (PID 1 only), read the
 //!    kernel line once, set the environment every service inherits (one
-//!    thread, no runtime yet); then the network: every card asked for a
-//!    lease, a wait for a first address, a thread that keeps the cards from
-//!    then on (PID 1 only, `net.rs`); then the time from a time server (PID
-//!    1 only), before anything dates a file or a certificate
+//!    thread, no runtime yet); start the loads of the GPU modules a display
+//!    controller asks for (a normal boot of PID 1, `gpu.rs`); then the
+//!    network: every card asked for a lease, a wait for a first address, a
+//!    thread that keeps the cards from then on (PID 1 only, `net.rs`); then
+//!    the time from a time server (PID 1 only), before anything dates a file
+//!    or a certificate
 //! 5. A maintenance mode (`embra.mode=`) runs its job and reboots; a job a
 //!    session scheduled (`/embra/state/next-boot`) runs first; otherwise
 //!    start services in dependency order
-//!    A trial boot (`embra.trial=1`) snapshots STATE and DATA first
+//!    A trial boot (`embra.trial=1`) snapshots STATE and DATA first; the
+//!    GPU modules' loads are waited for, 30 seconds at most, and NVIDIA's
+//!    device nodes made, before the display console looks for a card
 //! 6. Verify soul (HALT on failure)
 //! 7. Confirm a trial boot on the ESP, publish the boot status
 //! 8. Enter reconciliation loop
@@ -33,6 +37,7 @@ mod ca_bundle;
 mod clock;
 mod console;
 mod display;
+mod gpu;
 mod modes;
 mod mount;
 mod native_model;
@@ -80,6 +85,24 @@ fn main() -> Result<()> {
         Err(e) => return Err(e),
     };
 
+    // The boot mode: a menu entry's job, or the services. An unknown value
+    // is a normal boot under an error line, never a halt.
+    let mode = match cmdline.mode() {
+        Ok(m) => m,
+        Err(e) => {
+            error!("{e}; booting normally");
+            BootMode::Normal
+        }
+    };
+
+    // Step 4.1: the GPU modules a display controller of the machine asks
+    // for (NVIDIA's, Intel's xe), started now and waited for before the
+    // services, so that the display console finds the card they bring; the
+    // network and the clock come up meanwhile. A normal boot of PID 1
+    // only; `embra.gpu=0` loads none (`gpu.rs`).
+    let mut gpus = gpu::ThisMachine::new();
+    let gpu_loading = if gpu::loads_at_this_boot(pid == 1, mode, cmdline.gpu_modules()) { gpu::start(&mut gpus) } else { None };
+
     // Step 4.2: the network. Every card the kernel has is brought up and
     // asked for a lease, and the boot waits for a first address on any of
     // them, ten seconds at most; a keeper thread then follows the cards for
@@ -90,15 +113,6 @@ fn main() -> Result<()> {
     // loads no wireless driver.
     let network = if pid == 1 { net::bring_up(cmdline.wifi()) } else { net::Summary::default() };
 
-    // The boot mode: a menu entry's job, or the services. An unknown value
-    // is a normal boot under an error line, never a halt.
-    let mode = match cmdline.mode() {
-        Ok(m) => m,
-        Err(e) => {
-            error!("{e}; booting normally");
-            BootMode::Normal
-        }
-    };
     boot::write_status(&cmdline, mode, &boot::Confirmed::Pending, None, release.as_ref());
 
     let mut clock_at_boot = None;
@@ -183,6 +197,14 @@ fn main() -> Result<()> {
     // of its own). A maintenance boot has done its job and restarted by now.
     if let Some((status, kernel, network_events)) = clock_at_boot {
         clock::keep_checked(status, kernel, built, network_events);
+    }
+
+    // Step 5.7: the GPU modules started at step 4.1 have loaded and their
+    // cards are there, or the wait has run out (`embra_boot::gpu::SETTLE`
+    // from their start); NVIDIA's device nodes are made. Before the
+    // services: the display console takes its card when it is registered.
+    if let Some(loading) = gpu_loading {
+        gpu::settle(&mut gpus, loading);
     }
 
     // The runtime is built by hand, so a failure is a halt with its reason

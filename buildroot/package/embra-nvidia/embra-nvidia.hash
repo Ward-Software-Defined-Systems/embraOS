@@ -1,0 +1,6 @@
+# The installer's sha256 as NVIDIA publishes it beside the file
+# (NVIDIA-Linux-x86_64-620.85.02.run.sha256sum on download.nvidia.com),
+# compared with the downloaded file's. The licence text is the one inside
+# the installer of that release.
+sha256  7e4d8a1e690ca3d4b9bd5650d19450b864ef970eb4d0a8b3a74dfcb84395e534  NVIDIA-Linux-x86_64-620.85.02.run
+sha256  c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad  LICENSE

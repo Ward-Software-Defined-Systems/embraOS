@@ -405,6 +405,23 @@ impl Cmdline {
         wifi
     }
 
+    /// `embra.gpu=0`: no GPU module is loaded in this boot (NVIDIA's, xe;
+    /// `embra_boot::gpu`), the way out when one misbehaves on some card: the
+    /// display console then finds the card the firmware's framebuffer gives,
+    /// or none. The last `1` or `0` wins, any other value is ignored, and
+    /// without one the modules are loaded.
+    pub fn gpu_modules(&self) -> bool {
+        let mut gpu = true;
+        for t in &self.tokens {
+            match t.as_str() {
+                "embra.gpu=1" => gpu = true,
+                "embra.gpu=0" => gpu = false,
+                _ => {}
+            }
+        }
+        gpu
+    }
+
     /// `embra.native=0`: no model server is started in this boot (native
     /// models, experimental), the way out when a native model takes the
     /// machine's memory or stops on its processor. The last `1` or `0` wins,
@@ -542,6 +559,14 @@ mod tests {
         assert!(Cmdline::parse("embra.wifi=0 embra.wifi=1").wifi());
         assert!(!Cmdline::parse("embra.wifi=1 quiet embra.wifi=0").wifi());
         assert!(Cmdline::parse("embra.wifi=no embra.wifi=").wifi(), "any other value is ignored");
+    }
+
+    #[test]
+    fn embra_gpu_0_loads_no_gpu_module_and_the_last_word_wins() {
+        assert!(Cmdline::parse("quiet").gpu_modules(), "without the knob the GPU modules load");
+        assert!(!Cmdline::parse("embra.gpu=0").gpu_modules());
+        assert!(Cmdline::parse("embra.gpu=0 embra.gpu=1").gpu_modules(), "the last word wins");
+        assert!(Cmdline::parse("embra.gpu=off").gpu_modules(), "a value that is neither is ignored");
     }
 
     #[test]

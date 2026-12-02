@@ -22,6 +22,7 @@ pub mod console;
 pub mod disks;
 pub mod documents;
 pub mod esp;
+pub mod gpu;
 pub mod grubenv;
 pub mod layout;
 pub mod license;

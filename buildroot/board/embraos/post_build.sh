@@ -217,6 +217,22 @@ WL_TABLE="$(embraos_wireless_firmware_table "${TARGET_DIR}/lib/firmware" "$WL_MO
     exit 1
 }
 echo "post_build.sh: Wi-Fi: $(wc -l < "$WL_ALIAS") device patterns of $(awk '{print $3}' "$WL_ALIAS" | LC_ALL=C sort -u | wc -l) drivers in /usr/share/embra/wireless.alias; firmware is served for each of the $(echo "$WL_TABLE" | wc -l) modules that name any"
+# The GPU modules (gpu.sh has the functions and the reasons): Intel's xe and
+# NVIDIA's, which embrad loads for a display controller from this list before
+# the display console looks for a card. An image without them (aarch64)
+# carries an empty list, and embrad loads nothing. Their firmware is on the
+# rootfs already: xe's from linux-firmware (the xe and i915 families),
+# NVIDIA's from its recipe. The table fails the build on a module none of
+# whose firmware names is served.
+. "${BOARD_DIR}/gpu.sh"
+GPU_ALIAS="${TARGET_DIR}/usr/share/embra/gpu.alias"
+embraos_gpu_alias "$WL_MODDIR" "$GPU_ALIAS"
+GPU_TABLE="$(embraos_gpu_firmware_table "${TARGET_DIR}/lib/firmware" "$WL_MODDIR")" || {
+    echo "$GPU_TABLE" | tail -n1 >&2
+    echo "ERROR: a GPU module has none of the firmware it names under /lib/firmware (the line above)" >&2
+    exit 1
+}
+echo "post_build.sh: GPUs: $(wc -l < "$GPU_ALIAS") device patterns of $(awk '{print $3}' "$GPU_ALIAS" | LC_ALL=C sort -u | tr '\n' ' ')in /usr/share/embra/gpu.alias; firmware served: $(echo "$GPU_TABLE" | tr '\n' ' ')"
 # The supplicant, the regulatory database and the mode-switch tool are
 # packages of both defconfigs.
 for f in usr/sbin/wpa_supplicant usr/sbin/usb_modeswitch lib/firmware/regulatory.db lib/firmware/regulatory.db.p7s; do

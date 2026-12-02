@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tracing::{info, warn, error};
 
-use crate::display::{GPU_TRIAL, Profile, Software};
+use crate::display::{Gl, GPU_TRIAL, Profile, Software};
 use embra_boot::{Cmdline, KioskMode, KioskPaint};
 
 /// WardSONDB's data directory on DATA: the `--data-dir` the database is
@@ -973,16 +973,17 @@ impl Supervisor {
     /// and both consoles say so. Once a boot: the console in software is
     /// then restarted as any service is.
     fn kiosk_exited(&mut self, index: usize, ran: Option<Duration>) {
-        let Some(Profile::Gpu { mesa }) = self.kiosk_profile else { return };
+        let Some(Profile::Gpu(gl)) = self.kiosk_profile else { return };
         if ran.is_some_and(|ran| ran >= GPU_TRIAL) {
             return;
         }
         let Some(svc) = self.services.get_mut(index) else { return };
         kiosk_to_software(&mut svc.def);
         self.kiosk_profile = Some(Profile::Software(Software::FellBack));
-        warn!("embra-kiosk on the GPU ({mesa}) stopped after {ran:?}: drawn in software for the rest of this boot");
+        let gl = gl.words();
+        warn!("embra-kiosk on the GPU ({gl}) stopped after {ran:?}: drawn in software for the rest of this boot");
         embra_boot::console::BootConsole::open().line(&format!(
-            "[embrad] the display console on the GPU (Mesa's {mesa}) stopped within {} s; it is drawn in software for the rest of this boot (embra.kioskgpu=off asks for that from the start)",
+            "[embrad] the display console on the GPU ({gl}) stopped within {} s; it is drawn in software for the rest of this boot (embra.kioskgpu=off asks for that from the start)",
             GPU_TRIAL.as_secs()
         ));
     }
@@ -1401,7 +1402,7 @@ fn kiosk_args(scale: u8, profile: Profile) -> Vec<String> {
         format!("--webprocess-failure={KIOSK_FAILURE_ACTION}"),
         format!("--device-scale={scale}"),
     ];
-    if let Profile::Gpu { .. } = profile {
+    if let Profile::Gpu(_) = profile {
         args.push(KIOSK_GPU_ARG.to_string());
     }
     args
@@ -1418,11 +1419,36 @@ const KIOSK_GPU_ARG: &str = "--platform-params=renderer=gles";
 /// the web process down a path the nested display does not serve).
 const KIOSK_SOFTWARE_ENV: [(&str, &str); 2] = [("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast"), ("GBM_ALWAYS_SOFTWARE", "1")];
 
+/// libglvnd's vendor files, one of which a profile names
+/// (`__EGL_VENDOR_LIBRARY_FILENAMES`): Mesa's, and NVIDIA's of
+/// `package/embra-nvidia`. The image is held to both (`assert_mesa_runtime`,
+/// `assert_gpu_modules`).
+const MESA_EGL_VENDOR: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+const NVIDIA_EGL_VENDOR: &str = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
+
+/// The EGL vendor and the GBM backend a profile draws with, named to the
+/// console and through it to its web process: Mesa's (libgbm's own backend,
+/// `dri`) on AMD's and Intel's GPUs and on every software path, NVIDIA's on
+/// NVIDIA's. Named, not found: glvnd would try NVIDIA's vendor first on any
+/// card, and libgbm takes the backend named after the card's kernel driver,
+/// so a console in software on nvidia-drm's card would get NVIDIA's.
+fn kiosk_gl_env(profile: Profile) -> Vec<(&'static str, &'static str)> {
+    let mut env = match profile {
+        Profile::Gpu(Gl::Nvidia) => vec![("__EGL_VENDOR_LIBRARY_FILENAMES", NVIDIA_EGL_VENDOR), ("GBM_BACKEND", "nvidia-drm")],
+        Profile::Gpu(Gl::Mesa(_)) | Profile::Software(_) => vec![("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR), ("GBM_BACKEND", "dri")],
+    };
+    if let Profile::Software(_) = profile {
+        env.extend(KIOSK_SOFTWARE_ENV);
+    }
+    env
+}
+
 /// A display console's definition moved to the software profile: the
-/// software path's environment, and no GLES renderer.
+/// software path's environment, Mesa's vendor and backend in place of the
+/// GPU's, and no GLES renderer.
 fn kiosk_to_software(def: &mut ServiceDef) {
     def.args.retain(|a| a != KIOSK_GPU_ARG);
-    for (key, value) in KIOSK_SOFTWARE_ENV {
+    for (key, value) in kiosk_gl_env(Profile::Software(Software::FellBack)) {
         set_env(&mut def.env, key, value.to_string());
     }
 }
@@ -1432,7 +1458,7 @@ fn kiosk_to_software(def: &mut ServiceDef) {
 fn banner_kiosk_line(card: Option<&crate::display::Card>, profile: Option<Profile>) -> String {
     let card = card.map_or_else(|| "a display".to_string(), |c| c.label());
     match profile {
-        Some(p @ Profile::Gpu { .. }) => format!("Display console: {card}, {} (embra.kioskgpu=off draws it in software).", p.words()),
+        Some(p @ Profile::Gpu(_)) => format!("Display console: {card}, {} (embra.kioskgpu=off draws it in software).", p.words()),
         Some(p) => format!("Display console: {card}, {}.", p.words()),
         None => format!("Display console: {card}."),
     }
@@ -1508,17 +1534,15 @@ fn banner_token_note(stored: bool, kiosk: bool) -> String {
 
 /// The display console's environment: the console URL with the access
 /// token in `COG_URL` (never an argument: `ps` shows those; `?kiosk=1` tells
-/// the page it is on the display), Mesa's software path on the card under
-/// the software profile (`KIOSK_SOFTWARE_ENV`; the GPU profile leaves Mesa
-/// the card's own driver), the writable homes on the ephemeral tmpfs, the
+/// the page it is on the display), the profile's EGL vendor and GBM backend
+/// with Mesa's software path on the card under the software profile
+/// (`kiosk_gl_env`), the writable homes on the ephemeral tmpfs, the
 /// keyboard layout, the video mode when the display console asks for one
 /// (`kiosk_video_mode`), and WebKit's CPU painting when the kernel line asks
 /// for it (`KIOSK_CPU_PAINT_ENV`).
 fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint: KioskPaint, profile: Profile) -> Vec<(String, String)> {
     let mut env = vec![(KIOSK_URL_ENV.to_string(), kiosk_url(token))];
-    if let Profile::Software(_) = profile {
-        env.extend(KIOSK_SOFTWARE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    }
+    env.extend(kiosk_gl_env(profile).into_iter().map(|(k, v)| (k.to_string(), v.to_string())));
     env.extend([
         ("XDG_RUNTIME_DIR".to_string(), XDG_RUNTIME_DIR.to_string()),
         ("HOME".to_string(), KIOSK_HOME.to_string()),
@@ -2694,7 +2718,7 @@ mod display_console_tests {
     fn a_card_with_a_mesa_driver_gets_the_gles_renderer_and_its_own_driver_and_the_knob_takes_it_back() {
         let amd = one_card("amd", "amdgpu");
         let sup = registered_with_card("embra.web=1", &amd);
-        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu { mesa: "radeonsi" }));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Mesa("radeonsi"))));
         assert_eq!(sup.kiosk_card.as_ref().map(|c| c.label()).as_deref(), Some("card0 (amdgpu, 0000:c5:00.0)"));
         let def = kiosk_def(&sup);
         assert!(def.args.contains(&KIOSK_GPU_ARG.to_string()), "{:?}", def.args);
@@ -2724,7 +2748,7 @@ mod display_console_tests {
         let mut sup = registered_with_card("embra.web=1", &amd);
         let index = sup.services.iter().position(|s| s.def.name == "embra-kiosk").expect("the kiosk");
         sup.kiosk_exited(index, Some(GPU_TRIAL + Duration::from_secs(1)));
-        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu { mesa: "radeonsi" }), "past its trial: an ordinary exit");
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Mesa("radeonsi"))), "past its trial: an ordinary exit");
         assert!(kiosk_def(&sup).args.contains(&KIOSK_GPU_ARG.to_string()));
         sup.kiosk_exited(index, Some(Duration::from_secs(5)));
         assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::FellBack)));
@@ -2737,12 +2761,47 @@ mod display_console_tests {
         let _ = std::fs::remove_dir_all(&amd);
     }
 
+    /// Each profile names its EGL vendor and its GBM backend: NVIDIA's on
+    /// NVIDIA's card, Mesa's on AMD's, and Mesa's with the software path once
+    /// NVIDIA's console has fallen back, on the same nvidia-drm card. The
+    /// files named are the ones the image is held to.
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn each_profile_names_its_egl_vendor_and_gbm_backend_and_software_is_mesas_on_any_card() {
+        let env_of = |def: &ServiceDef, key: &str| def.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let rtx = one_card("rtx", "nvidia");
+        let mut sup = registered_with_card("embra.web=1", &rtx);
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Nvidia)));
+        let def = kiosk_def(&sup);
+        assert!(def.args.contains(&KIOSK_GPU_ARG.to_string()));
+        assert_eq!(env_of(def, "__EGL_VENDOR_LIBRARY_FILENAMES").as_deref(), Some(NVIDIA_EGL_VENDOR));
+        assert_eq!(env_of(def, "GBM_BACKEND").as_deref(), Some("nvidia-drm"));
+        assert!(KIOSK_SOFTWARE_ENV.iter().all(|(key, _)| !has_env(def, key)));
+        let index = sup.services.iter().position(|s| s.def.name == "embra-kiosk").expect("the kiosk");
+        sup.kiosk_exited(index, Some(Duration::from_secs(3)));
+        let def = kiosk_def(&sup);
+        assert_eq!(env_of(def, "__EGL_VENDOR_LIBRARY_FILENAMES").as_deref(), Some(MESA_EGL_VENDOR), "software is Mesa's on NVIDIA's card too");
+        assert_eq!(env_of(def, "GBM_BACKEND").as_deref(), Some("dri"));
+        assert!(KIOSK_SOFTWARE_ENV.iter().all(|(key, value)| env_of(def, key).as_deref() == Some(*value)));
+        assert_eq!(def.env.iter().filter(|(k, _)| k == "GBM_BACKEND").count(), 1, "replaced, not added");
+        let amd = one_card("amd-gl", "amdgpu");
+        let def = kiosk_def(&registered_with_card("embra.web=1", &amd)).clone();
+        assert_eq!(env_of(&def, "__EGL_VENDOR_LIBRARY_FILENAMES").as_deref(), Some(MESA_EGL_VENDOR));
+        assert_eq!(env_of(&def, "GBM_BACKEND").as_deref(), Some("dri"));
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
+        for file in [MESA_EGL_VENDOR, NVIDIA_EGL_VENDOR, "/usr/lib/gbm/dri_gbm.so", "/usr/lib/gbm/nvidia-drm_gbm.so"] {
+            assert!(script.contains(file.trim_start_matches('/')), "the image check does not hold the rootfs to {file}");
+        }
+        let _ = std::fs::remove_dir_all(&rtx);
+        let _ = std::fs::remove_dir_all(&amd);
+    }
+
     /// The banner names the card and how it is drawn, and on the GPU the
     /// knob that asks for software.
     #[test]
     fn the_banner_names_the_display_consoles_card_and_how_it_is_drawn() {
         let card = crate::display::Card { name: "card1".into(), driver: "amdgpu".into(), pci: Some("0000:c5:00.0".into()), listed: true, display: true };
-        let gpu = banner_kiosk_line(Some(&card), Some(Profile::Gpu { mesa: "radeonsi" }));
+        let gpu = banner_kiosk_line(Some(&card), Some(Profile::Gpu(Gl::Mesa("radeonsi"))));
         assert!(gpu.contains("card1 (amdgpu, 0000:c5:00.0)") && gpu.contains("radeonsi") && gpu.contains("embra.kioskgpu=off"), "{gpu}");
         let soft = banner_kiosk_line(Some(&card), Some(Profile::Software(Software::Asked)));
         assert!(soft.contains("in software (embra.kioskgpu=off)"), "{soft}");

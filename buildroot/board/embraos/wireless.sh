@@ -5,8 +5,8 @@
 #
 #   wireless.sh <function> <arguments>
 #
-# The wireless drivers are the only kernel modules this image loads
-# (linux.fragment says why). embrad loads the one a card asks for, from a
+# The wireless drivers are kernel modules (linux.fragment says why), as are
+# the GPU drivers of gpu.sh. embrad loads the one a card asks for, from a
 # list of the wireless drivers' device patterns that is written here, and the
 # driver then asks for its firmware, which is completed here: Buildroot's
 # linux-firmware package installs the files its own lists name, and the lists
@@ -65,9 +65,16 @@ embraos_wireless_alias() {
 # them depends on (modules.dep, followed to its end), one a line. Nothing on
 # a tree that carries wireless modules alone.
 embraos_modules_outside_wireless() {
+    embraos_modules_outside "$1" "$EMBRAOS_WIRELESS_ROOTS"
+}
+
+# embraos_modules_outside <module tree> <directories>: the modules that are
+# under none of the directories (a space between two) nor something a module
+# under one depends on (modules.dep, followed to its end), one a line.
+embraos_modules_outside() {
     local moddir="${1%/}"
     [ -f "$moddir/modules.dep" ] || return 0
-    awk -v roots="$EMBRAOS_WIRELESS_ROOTS" '
+    awk -v roots="$2" '
         BEGIN { n = split(roots, root, " ") }
         {
             mod = $1; sub(/:$/, "", mod)
@@ -189,7 +196,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ $# -ge 1 ]; then
     set -euo pipefail
     fn="$1"; shift
     case "$fn" in
-        embraos_wireless_modules|embraos_wireless_alias|embraos_modules_outside_wireless|embraos_module_firmware|embraos_wireless_firmware|embraos_firmware_name_present|embraos_wireless_firmware_table) "$fn" "$@" ;;
+        embraos_wireless_modules|embraos_wireless_alias|embraos_modules_outside_wireless|embraos_modules_outside|embraos_module_firmware|embraos_wireless_firmware|embraos_firmware_name_present|embraos_wireless_firmware_table) "$fn" "$@" ;;
         *) echo "wireless.sh: no function $fn" >&2; exit 2 ;;
     esac
 fi

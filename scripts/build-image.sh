@@ -263,16 +263,23 @@ remove_stale_package_dirs "$BUILDROOT_DIR" embrad embra-apid embra-trustd embra-
 clean_packages_with_changed_patches "$BUILDROOT_DIR" "$(cd "$(dirname "$0")/.." && pwd)/buildroot/patches"
 
 # The model server builds again from its tarball when its recipe changed,
-# and the MT7922's firmware is taken again from its files: Buildroot rebuilds
-# nothing whose options changed (clean_package_with_changed_recipe,
-# scripts/lib/image-common.sh).
+# the MT7922's firmware is taken again from its files, and NVIDIA's driver
+# from its installer: Buildroot rebuilds nothing whose options changed
+# (clean_package_with_changed_recipe, scripts/lib/image-common.sh).
 clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-llama-cpp
 clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-mt7922-firmware
+clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-nvidia
 
 # A kernel built before its build was told what to name in its banner names
 # who built it: its build step runs again, a link
 # (relink_kernel_that_names_its_builder, scripts/lib/image-common.sh).
 relink_kernel_that_names_its_builder "$BUILDROOT_DIR"
+
+# NVIDIA's modules are built for one build of the kernel: they build again
+# after it when the kernel builds again in this run, or was built after them
+# (clean_modules_built_before_the_kernel, scripts/lib/image-common.sh).
+clean_modules_built_before_the_kernel "$BUILDROOT_DIR" embra-nvidia \
+    buildroot/board/embraos/linux.fragment buildroot/board/embraos/linux-x86_64.fragment
 
 # The kernel tarball, verified against its pin before Buildroot runs: Buildroot
 # checks no hash for a custom kernel version (scripts/lib/image-common.sh).

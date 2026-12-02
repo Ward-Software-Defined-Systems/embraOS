@@ -219,8 +219,10 @@ CONFIG_BLK_DEV_SR=y
 # mounted (crates/embrad/src/wifi.rs, from /usr/share/embra/wireless.alias,
 # which post_build.sh writes from modules.alias: wireless drivers and no
 # other), the firmware is read from /lib/firmware like any file, and
-# cfg80211 finds the regulatory database the same way. On x86_64 these are
-# the only modules in the image (assert_kernel_fragments_applied).
+# cfg80211 finds the regulatory database the same way. On x86_64 these and
+# the GPU modules (xe of linux-x86_64.fragment, NVIDIA's of
+# package/embra-nvidia; board/embraos/gpu.sh) are the only modules in the
+# image (assert_kernel_fragments_applied).
 # embra.wifi=0 on the kernel line loads none of them for that boot.
 CONFIG_CFG80211=m
 CONFIG_MAC80211=m
