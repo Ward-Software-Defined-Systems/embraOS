@@ -1562,14 +1562,17 @@ pub(crate) fn fold_refusal(message: String, name: &str, refusal: Option<&str>) -
     }
 }
 
-/// What PID 1 keeps of the environment the kernel handed it: the three
-/// variables the kernel sets itself. The rest is whatever `KEY=value` the
-/// boot line carried (the kernel passes every undotted one to init), and
-/// embrad reads `EMBRA_PROVIDER`, the API keys and the bearers from its
+/// What PID 1 keeps of the environment the kernel handed it: the two
+/// variables the kernel sets itself, `HOME` and `TERM` (`envp_init` in its
+/// `init/main.c`). The rest is whatever `KEY=value` the boot line carried
+/// (the kernel passes every undotted one to init), a `PATH` among them,
+/// which the kernel never sets: none is kept, and a program started by its
+/// name alone is looked for in the C library's default directories. embrad
+/// reads `EMBRA_PROVIDER`, the API keys and the bearers from its
 /// environment: scrubbed, the boot line is a channel for `embra.*` knobs
 /// and nothing else.
 pub(crate) fn kept_at_boot(name: &str) -> bool {
-    matches!(name, "PATH" | "HOME" | "TERM")
+    matches!(name, "HOME" | "TERM")
 }
 
 /// An environment split by [`kept_at_boot`]: the variables kept, in their
@@ -1995,11 +1998,11 @@ mod boot_environment_tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
-    fn pid_one_keeps_path_home_and_term_from_the_boot_line_and_drops_the_rest() {
-        for kept in ["PATH", "HOME", "TERM"] {
+    fn pid_one_keeps_home_and_term_and_drops_the_rest_of_the_boot_line() {
+        for kept in ["HOME", "TERM"] {
             assert!(kept_at_boot(kept), "{kept} is the kernel's own");
         }
-        for dropped in ["EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra", "=a", ""] {
+        for dropped in ["PATH", "EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra", "=a", ""] {
             assert!(!kept_at_boot(dropped), "{dropped} never reaches a service from the boot line");
         }
     }
@@ -2015,9 +2018,10 @@ mod boot_environment_tests {
             (os("=a"), os("b")),
             (OsString::from_vec(b"N\xffAME".to_vec()), os("v")),
             (os("HOME"), os("/")),
+            (os("PATH"), os("/embra/workspace/bin:/bin")),
         ]);
         assert_eq!(kept, vec![(os("TERM"), OsString::from_vec(b"linux\xff".to_vec())), (os("HOME"), os("/"))]);
-        assert_eq!(dropped, vec![os("EMBRA_PROVIDER"), os("=a"), OsString::from_vec(b"N\xffAME".to_vec())]);
+        assert_eq!(dropped, vec![os("EMBRA_PROVIDER"), os("=a"), OsString::from_vec(b"N\xffAME".to_vec()), os("PATH")]);
     }
 
     /// The scrub clears the environment and sets the kept variables again:
