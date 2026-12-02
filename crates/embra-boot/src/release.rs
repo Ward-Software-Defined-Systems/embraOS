@@ -779,4 +779,72 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// `clean_packages_with_changed_config` (scripts/lib/image-common.sh), run
+    /// on a stand-in Buildroot tree whose make answers printvars and dirclean:
+    /// a built package with no stamp is cleaned once, a directory another
+    /// version left goes with it, a package whose options stand is kept, one
+    /// whose configure options changed builds again, one not built gets its
+    /// stamp and nothing else, and a name Buildroot has no package of stops
+    /// the run (printvars gives every recipe's version, selected or not).
+    #[cfg(unix)]
+    #[test]
+    fn a_package_whose_options_changed_builds_again_and_one_whose_options_stand_is_kept() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; clean_packages_with_changed_config "$2""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let br = std::env::temp_dir().join(format!("embra-config-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&br);
+        std::fs::create_dir_all(br.join("output/build")).unwrap();
+        std::fs::write(
+            br.join("Makefile"),
+            "include opts.mk\nprintvars:\n\t@printf '%s\\n' $(foreach v,$(VARS),\"$(v)='$($(v))'\")\nmesa3d-dirclean:\n\trm -rf output/build/mesa3d-$(MESA3D_VERSION)\nllvm-dirclean:\n\trm -rf output/build/llvm-$(LLVM_VERSION)\n%-dirclean:\n\t@true\n",
+        )
+        .unwrap();
+        let opts = |mesa_opts: &str, glvnd_version: &str| {
+            std::fs::write(
+                br.join("opts.mk"),
+                format!(
+                    "MESA3D_VERSION = 26.0.8\nMESA3D_CONF_OPTS = {mesa_opts}\nMESA3D_DEPENDENCIES = llvm libdrm\nHOST_MESA3D_VERSION = 26.0.8\nLLVM_VERSION = 21.1.8\nLLVM_CONF_OPTS = -DLLVM_TARGETS_TO_BUILD=X86;AMDGPU\nHOST_LLVM_VERSION = 21.1.8\nLIBDRM_VERSION = 2.4.131\nLIBGLVND_VERSION = {glvnd_version}\n"
+                ),
+            )
+            .unwrap()
+        };
+        let dir = |name: &str| br.join("output/build").join(name);
+        let run = || {
+            let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+
+        // Built before the stamps: Mesa of an earlier version, LLVM; both clean once.
+        opts("-Dgallium-drivers=llvmpipe", "1.7.0");
+        std::fs::create_dir_all(dir("mesa3d-26.0.1")).unwrap();
+        std::fs::create_dir_all(dir("llvm-21.1.8")).unwrap();
+        let (ok, said) = run();
+        assert!(ok, "{said}");
+        assert!(said.contains("options: mesa3d is not built with") && said.contains("options: llvm is not built with"), "{said}");
+        assert!(said.contains("mesa3d-26.0.1 outlived make mesa3d-dirclean"), "{said}");
+        assert!(!dir("mesa3d-26.0.1").exists() && !dir("llvm-21.1.8").exists());
+        assert!(!said.contains("options: libglvnd") && br.join("output/build/.embraos-config-libglvnd").exists(), "not built: a stamp alone");
+
+        // Rebuilt with the same options: nothing is cleaned.
+        std::fs::create_dir_all(dir("mesa3d-26.0.8")).unwrap();
+        std::fs::create_dir_all(dir("llvm-21.1.8")).unwrap();
+        let (ok, said) = run();
+        assert!(ok && !said.contains("options:"), "{said}");
+        assert!(dir("mesa3d-26.0.8").exists() && dir("llvm-21.1.8").exists());
+
+        // Mesa's configure options change: Mesa builds again, LLVM stays.
+        opts("-Dgallium-drivers=llvmpipe,radeonsi", "1.7.0");
+        let (ok, said) = run();
+        assert!(ok && said.contains("options: mesa3d is not built with") && !said.contains("options: llvm"), "{said}");
+        assert!(!dir("mesa3d-26.0.8").exists() && dir("llvm-21.1.8").exists());
+
+        // A stamped name with no recipe behind it stops the run.
+        opts("-Dgallium-drivers=llvmpipe,radeonsi", "");
+        let (ok, said) = run();
+        assert!(!ok && said.contains("names no version of libglvnd"), "{said}");
+        let _ = std::fs::remove_dir_all(&br);
+    }
 }

@@ -284,6 +284,12 @@ stage_kernel_tarball "$BUILDROOT_DIR"
     make BR2_EXTERNAL="$(pwd)/../buildroot" embraos_x86_64_defconfig && \
     make -j"$JOBS" BR2_JLEVEL="$JOBS" toolchain)
 
+# Mesa, the LLVM it is built with, libdrm and libglvnd build again when their
+# version, configure options or dependencies are not what they were built
+# with: Buildroot rebuilds nothing whose options changed
+# (clean_packages_with_changed_config, scripts/lib/image-common.sh).
+clean_packages_with_changed_config "$BUILDROOT_DIR"
+
 if [ "$BUILDROOT_ONLY" = false ]; then
     echo "=== Step 1: Build Rust binaries ($RUST_TARGET) ==="
     # Linked by Buildroot's toolchain (Step 0.7) against the image's own

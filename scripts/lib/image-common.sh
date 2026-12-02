@@ -314,16 +314,63 @@ clean_packages_with_changed_patches() {
 }
 
 # clean_buildroot_package <buildroot dir> <package>: make <package>-dirclean,
-# and the check that it worked. A package this configuration does not build
-# has no such target and no build directory, which is fine; a build directory
-# still there afterwards would keep the old patches, and stops the build.
+# which removes the build directory of the version the recipe names, and then
+# every build directory of the package still there: a version before left
+# one (a version bump), which `make <package>-dirclean`
+# does not know, and the package builds again from its tarball either way. A
+# package this configuration does not build has no build directory, and its
+# dirclean removes nothing.
 clean_buildroot_package() {
     local br="$1" pkg="$2" d
     ( cd "$br" && make "${pkg}-dirclean" ) >/dev/null 2>&1 || true
     for d in "$br/output/build/$pkg"-[0-9]*/; do
         [ -d "$d" ] || continue
-        echo "ERROR: $pkg was not cleaned (${d%/} is still there): run 'make ${pkg}-dirclean' in $br, then build again" >&2
-        exit 1
+        echo "build directory ${d%/} outlived make ${pkg}-dirclean (another version's): removed"
+        rm -rf "${d%/}"
+    done
+    return 0
+}
+
+# The packages whose options this tree moves through a defconfig or
+# buildroot/external.mk, and whose builds carry them: Mesa (its host build
+# too) and what it is built with.
+EMBRAOS_CONFIG_STAMPED="mesa3d host-mesa3d llvm host-llvm libdrm libglvnd"
+
+# clean_packages_with_changed_config <buildroot dir>: Buildroot rebuilds no
+# package whose options changed: a package configured once keeps the version,
+# the configure options and the dependencies it was configured with, and a
+# change of them never reaches the build directory there. Each package of
+# EMBRAOS_CONFIG_STAMPED therefore has a stamp beside the build directories,
+# the sha256 over those three of its variables as Buildroot computes them for
+# this configuration (`make printvars`), and a package whose stamp differs, or
+# that has none yet, is cleaned here, after the defconfig and before make, to
+# build again with the options of this checkout. A package not built yet has
+# nothing to clean, and its stamp is written. Both image scripts call it.
+clean_packages_with_changed_config() {
+    local br="$1" pkg var vars="" values sum stamp built d
+    for pkg in $EMBRAOS_CONFIG_STAMPED; do
+        var="$(printf '%s' "$pkg" | tr 'a-z-' 'A-Z_')"
+        vars="$vars ${var}_VERSION ${var}_CONF_OPTS ${var}_DEPENDENCIES"
+    done
+    values="$(cd "$br" && make -s printvars VARS="${vars# }" QUOTED_VARS=YES 2>/dev/null)" \
+        || { echo "ERROR: make printvars failed in $br: the options of $EMBRAOS_CONFIG_STAMPED cannot be compared with their builds" >&2; exit 1; }
+    mkdir -p "$br/output/build"
+    for pkg in $EMBRAOS_CONFIG_STAMPED; do
+        var="$(printf '%s' "$pkg" | tr 'a-z-' 'A-Z_')"
+        printf '%s\n' "$values" | grep -q "^${var}_VERSION='[^']" \
+            || { echo "ERROR: make printvars in $br names no version of $pkg: Buildroot has no package of that name (EMBRAOS_CONFIG_STAMPED, scripts/lib/image-common.sh)" >&2; exit 1; }
+        sum="$(printf '%s\n' "$values" | grep -E "^${var}_(VERSION|CONF_OPTS|DEPENDENCIES)=" | sha256sum | cut -d' ' -f1)"
+        stamp="$br/output/build/.embraos-config-$pkg"
+        [ "$(cat "$stamp" 2>/dev/null || true)" = "$sum" ] && continue
+        built=""
+        for d in "$br/output/build/$pkg"-[0-9]*/; do
+            [ -d "$d" ] && { built="${d%/}"; break; }
+        done
+        if [ -n "$built" ]; then
+            echo "options: $pkg is not built with this checkout's version, configure options and dependencies; it builds again"
+            clean_buildroot_package "$br" "$pkg"
+        fi
+        printf '%s\n' "$sum" > "$stamp"
     done
 }
 
