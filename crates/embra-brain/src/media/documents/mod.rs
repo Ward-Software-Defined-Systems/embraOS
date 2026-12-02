@@ -241,9 +241,21 @@ impl Probed {
     /// The caption an upload's frame carries: "PDF, 34 pages".
     pub fn caption(&self) -> String {
         match (self.parts, self.format.parts()) {
-            (Some(n), Some(kind)) => format!("{}, {n} {}", self.format.name(), if n == 1 { kind.trim_end_matches('s') } else { kind }),
+            (Some(n), Some(kind)) => format!("{}, {}", self.format.name(), counted(n, kind)),
             _ => self.format.name().to_string(),
         }
+    }
+}
+
+/// `n` of a document's parts in words, `kind` the plural `Format::parts`
+/// names: "1 page", "34 pages", "1 sheet". Every count a reader or a tool
+/// says goes through it: the upload's caption, `document_read`'s header and
+/// its range refusals, `image_view`'s page refusal.
+pub fn counted(n: u32, kind: &str) -> String {
+    if n == 1 {
+        format!("1 {}", kind.strip_suffix('s').unwrap_or(kind))
+    } else {
+        format!("{n} {kind}")
     }
 }
 
@@ -434,6 +446,15 @@ pub fn refusal_of_run(name: &str, program: &std::path::Path, e: RunError) -> Doc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_of_one_names_its_part_in_the_singular() {
+        assert_eq!(counted(1, "pages"), "1 page");
+        assert_eq!(counted(1, "sheets"), "1 sheet");
+        assert_eq!(counted(1, "slides"), "1 slide");
+        assert_eq!(counted(0, "slides"), "0 slides");
+        assert_eq!(counted(34, "pages"), "34 pages");
+    }
 
     #[test]
     fn a_container_is_told_by_its_first_bytes_and_never_by_its_name() {

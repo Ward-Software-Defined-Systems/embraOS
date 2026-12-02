@@ -86,7 +86,10 @@ pub(crate) async fn pdf_page_view(
         Err(refusal) => return Ok(ToolOutput::text(format!("image_view: {refusal}"))),
     };
     if n > info.pages {
-        return Ok(ToolOutput::text(format!("image_view: {path} has {} pages; page={n} is past the last", info.pages)));
+        return Ok(ToolOutput::text(format!(
+            "image_view: {path} has {}; page={n} is past the last",
+            documents::counted(info.pages, "pages")
+        )));
     }
     let dpi = picture_dpi(info.page_size);
     let mut drawn = None;

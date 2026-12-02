@@ -194,7 +194,7 @@ fn window(path: &str, r: &Rendered, offset: usize, limit: usize) -> String {
 
     let mut about = vec![r.format.name().to_string()];
     if let (Some(count), Some(kind)) = (r.parts, r.format.parts()) {
-        about.push(format!("{count} {kind}"));
+        about.push(crate::media::documents::counted(count, kind));
     }
     if let Some(title) = &r.title {
         about.push(format!("title \"{}\"", title.replace('"', "'")));
@@ -305,6 +305,13 @@ mod tests {
         assert_eq!(said, format!("document_read: {path} has 3 pages; first=4 is past the last"));
         let said = document_read(&readers(&stand_ins), &path, None, None, 500, None).await;
         assert!(said.contains("offset=500 is at or past the end"), "{said}");
+        // One page is one page, in the header and in a refusal.
+        stand_ins.answer("pdfinfo", b"Pages:           1\n", "", 0);
+        stand_ins.answer("pdftotext", b"Only page\n\x0c", "", 0);
+        let said = document_read(&readers(&stand_ins), &path, None, None, 0, None).await;
+        assert!(said.starts_with(&format!("=== document {path} (PDF; 1 page; page 1; ")), "{said}");
+        let said = document_read(&readers(&stand_ins), &path, Some(2), None, 0, None).await;
+        assert_eq!(said, format!("document_read: {path} has 1 page; first=2 is past the last"));
     }
 
     #[tokio::test]
