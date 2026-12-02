@@ -1572,22 +1572,46 @@ pub(crate) fn kept_at_boot(name: &str) -> bool {
     matches!(name, "PATH" | "HOME" | "TERM")
 }
 
+/// An environment split by [`kept_at_boot`]: the variables kept, in their
+/// order and with their values as they are, and the names of the rest (a
+/// name that is not UTF-8 is one of the rest).
+pub(crate) fn split_boot_environment<I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>>(
+    vars: I,
+) -> (Vec<(std::ffi::OsString, std::ffi::OsString)>, Vec<std::ffi::OsString>) {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for (name, value) in vars {
+        if name.to_str().is_some_and(kept_at_boot) {
+            kept.push((name, value));
+        } else {
+            dropped.push(name);
+        }
+    }
+    (kept, dropped)
+}
+
 /// Drop every inherited variable but the kept ones; the names (never the
-/// values) of what was dropped go to the log. PID 1 only, before the
-/// runtime: one thread runs, which is what makes `remove_var` sound.
+/// values) of what was dropped go to the log. The environment is cleared
+/// and the kept variables set again, never removed by name:
+/// `std::env::remove_var` panics on a name the C library refuses, and a
+/// boot line's ` =a=b` reaches init as the name `=a` (the kernel's
+/// `next_arg` takes a leading `=` for none). PID 1 only, before the
+/// runtime: one thread runs, which is what makes `clearenv` and `set_var`
+/// sound.
 pub fn scrub_boot_environment() {
-    let dropped: Vec<String> = std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| !kept_at_boot(k))
-        .collect();
-    for name in &dropped {
-        // SAFETY: one thread runs — `main` calls this before it builds the
-        // runtime — so no other thread reads the environment meanwhile.
-        unsafe { std::env::remove_var(name) };
+    let (kept, dropped) = split_boot_environment(std::env::vars_os());
+    if dropped.is_empty() {
+        return;
     }
-    if !dropped.is_empty() {
-        info!("boot environment scrubbed: {} variable(s) dropped ({})", dropped.len(), dropped.join(", "));
+    // SAFETY: one thread runs — `main` calls this before it builds the
+    // runtime — so no other thread reads the environment meanwhile.
+    unsafe {
+        libc::clearenv();
+        for (name, value) in &kept {
+            std::env::set_var(name, value);
+        }
     }
+    let names: Vec<String> = dropped.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+    info!("boot environment scrubbed: {} variable(s) dropped ({})", names.len(), names.join(", "));
 }
 
 /// Where a halt leaves its reason, on STATE: a soul verification failure, a
@@ -1966,16 +1990,46 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod boot_environment_tests {
-    use super::kept_at_boot;
+    use super::{kept_at_boot, split_boot_environment};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn pid_one_keeps_path_home_and_term_from_the_boot_line_and_drops_the_rest() {
         for kept in ["PATH", "HOME", "TERM"] {
             assert!(kept_at_boot(kept), "{kept} is the kernel's own");
         }
-        for dropped in ["EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra"] {
+        for dropped in ["EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra", "=a", ""] {
             assert!(!kept_at_boot(dropped), "{dropped} never reaches a service from the boot line");
         }
+    }
+
+    /// The kept variables in their order, their values as they are; the
+    /// names of the rest, `=a` and a name that is not UTF-8 among them.
+    #[test]
+    fn an_environment_is_split_into_the_kept_variables_in_order_and_the_names_of_the_rest() {
+        let os = |s: &str| OsString::from(s);
+        let (kept, dropped) = split_boot_environment(vec![
+            (os("EMBRA_PROVIDER"), os("anthropic")),
+            (os("TERM"), OsString::from_vec(b"linux\xff".to_vec())),
+            (os("=a"), os("b")),
+            (OsString::from_vec(b"N\xffAME".to_vec()), os("v")),
+            (os("HOME"), os("/")),
+        ]);
+        assert_eq!(kept, vec![(os("TERM"), OsString::from_vec(b"linux\xff".to_vec())), (os("HOME"), os("/"))]);
+        assert_eq!(dropped, vec![os("EMBRA_PROVIDER"), os("=a"), OsString::from_vec(b"N\xffAME".to_vec())]);
+    }
+
+    /// The scrub clears the environment and sets the kept variables again:
+    /// it removes no variable by name, since `remove_var("=a")` panics and
+    /// a boot line's ` =a=b` hands init that name.
+    #[test]
+    fn the_scrub_clears_the_environment_and_removes_no_variable_by_name() {
+        let source = include_str!("supervisor.rs");
+        let body = &source[source.find("pub fn scrub_boot_environment() {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("libc::clearenv();") && body.contains("std::env::set_var(name, value);"), "{body}");
+        assert!(!body.contains("remove_var"), "{body}");
     }
 }
 
