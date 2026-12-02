@@ -12,8 +12,8 @@
 //! dependency cycle, mirrors the `embra-tools-core` dependency-light rule).
 //! It depends only on `embra-tools-core` for the shared dispatch error type.
 //!
-//! Build order is gated on R1: `host` must compile + link for
-//! `x86_64-unknown-linux-musl` (static) before the rest is fleshed out.
+//! Build order was gated on R1: `host` had to compile and link for the
+//! image's target before the rest was fleshed out.
 
 pub mod abi;
 pub mod build;

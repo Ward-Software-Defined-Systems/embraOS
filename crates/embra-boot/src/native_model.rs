@@ -68,8 +68,8 @@ pub const BACKEND_FILE_SUFFIX: &str = ".so";
 /// writes `load_backend: loaded CPU backend from <file>`, lists no device
 /// (the build has none but the processor) and ends; no model is read. The
 /// server itself runs a step below that verbosity and never writes the
-/// line, and its memory map names every backend the loader looked at: a C
-/// library that never unloads keeps them all.
+/// line, and its memory map is no answer either: a C library that never
+/// unloads (musl's) keeps every backend the loader looked at mapped.
 pub const BACKEND_QUESTION: [&str; 3] = ["-lv", "4", "--list-devices"];
 /// The words of the loader's line that stand before the file's path.
 const BACKEND_LOADED: &str = "loaded CPU backend from ";

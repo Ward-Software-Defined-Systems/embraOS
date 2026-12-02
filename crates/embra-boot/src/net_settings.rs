@@ -25,7 +25,8 @@ pub const SETTINGS_DIR: &str = "/embra/state/network";
 /// The settings file.
 pub const SETTINGS_PATH: &str = "/embra/state/network/settings";
 
-/// How many resolvers a card's setting names at most (musl reads three).
+/// How many resolvers a card's setting names at most (the C library reads
+/// three, MAXNS).
 const RESOLVERS_MAX: usize = 3;
 /// How many time servers the operator names at most.
 const TIME_SERVERS_MAX: usize = 4;

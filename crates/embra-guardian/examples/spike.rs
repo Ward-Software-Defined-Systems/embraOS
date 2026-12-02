@@ -1,7 +1,7 @@
 //! R1 + capability-broker gate spike. Proves, offline:
 //!   1. `embra-guardian` (wasmtime + cranelift + reqwest/rustls) compiles
-//!      AND links for `x86_64-unknown-linux-musl` (static) — build this
-//!      example for that target; a successful binary is the gate.
+//!      AND links for the image's x86_64 target — build this example for
+//!      that target; a successful binary is the gate.
 //!   2. A pure-compute guest round-trips JSON through `host::call`.
 //!   3. A guest that imports the Guardian-mediated `guardian::http_get`
 //!      capability round-trips through the `Caller` → guest-`galloc`

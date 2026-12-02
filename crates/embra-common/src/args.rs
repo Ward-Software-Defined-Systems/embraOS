@@ -6,8 +6,8 @@
 //! that is not a known flag is skipped, and a known flag at the end of the
 //! line with nothing after it is an error naming the flag, so a service
 //! stops on a bad command line instead of guessing. No `clap`: the
-//! services are static musl binaries with a handful of flags each, and
-//! embrad writes the lines they read.
+//! services are small binaries with a handful of flags each, and embrad
+//! writes the lines they read.
 
 /// The `--name value` pairs of a command line, by the names a service
 /// knows. The last value given for a name wins, as the loops' overwrites

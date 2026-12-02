@@ -401,7 +401,7 @@ fn render_tree_report(
 
 /// Bytes available to an unprivileged writer on the filesystem holding `dir`.
 /// One `statvfs(2)` call — the shape embra-web's `metrics::read_disk_info`
-/// already ships on musl; re-implemented because embra-web is not in this
+/// already ships in the image; re-implemented because embra-web is not in this
 /// crate's dependency tree. `f_bavail` (not `f_bfree`, which includes the
 /// root reserve) in units of `f_frsize`.
 // The `as u64` casts are identity on x86_64/aarch64 (glibc and musl) but

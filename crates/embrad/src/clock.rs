@@ -148,8 +148,8 @@ impl Machine for ThisMachine {
         // SAFETY: a timespec is plain integers, and all zeroes is one (a
         // literal would not build where libc pads the struct).
         let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
-        // The fields' own types, unnamed: libc marks `time_t` deprecated
-        // under musl, which the image is built for.
+        // The fields' own types, unnamed, so the assignment builds against
+        // either C library (the libc crate marks `time_t` deprecated for musl).
         ts.tv_sec = to.secs as _;
         ts.tv_nsec = to.nanos as _;
         // SAFETY: clock_settime(2) reads the timespec it is handed and

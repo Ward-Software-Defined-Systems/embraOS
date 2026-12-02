@@ -3,7 +3,7 @@
 embraOS gives the intelligence no browser. The browser engine in the image
 (WPE WebKit under cog) is the display console: the web console on the
 machine's own display ([SYSTEM-DESIGN.md](../SYSTEM-DESIGN.md)). Buildroot
-has no Chromium for musl, a browser for the open web on the live OS would run
+packages no Chromium, a browser for the open web on the live OS would run
 untrusted JavaScript the egress guard never sees, and the VM has 4 GB. The
 browser runs as a service on your network instead, and
 Embra reaches it with two shipped tools. `http_request`

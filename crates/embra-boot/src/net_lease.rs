@@ -32,7 +32,8 @@ pub const QEMU_USER_IP: &str = "10.0.2.15";
 
 /// The metric a record without one sorts by: after every card embrad set up.
 const UNKNOWN_METRIC: u32 = 10_000;
-/// musl's resolver reads three servers; a lease may name more.
+/// The C library's resolver reads three servers (musl's and glibc's alike,
+/// MAXNS); a lease may name more.
 const RESOLVERS_MAX: usize = 3;
 /// How many of a lease's time servers are kept.
 const TIME_SERVERS_MAX: usize = 4;
@@ -180,9 +181,11 @@ pub fn read() -> Vec<Lease> {
 
 /// The resolver file's text for these records (best route first): the
 /// resolvers of the first card that has any, and its domain as the search
-/// list. One card's alone: musl asks every listed server at once and takes
-/// the first answer, a "no such name" included, so a second network's
-/// resolver beside the first would answer for names only the first knows.
+/// list. One card's alone: a "no such name" is an answer to the C library
+/// (musl asks every listed server at once and takes the first answer;
+/// glibc asks them in order and stops at the first that answers), so a
+/// second network's resolver beside the first would answer for names only
+/// the first knows.
 /// Empty when no card has a resolver.
 pub fn resolv_text(leases: &[Lease]) -> String {
     let Some(best) = leases.iter().find(|l| !l.dns.is_empty()) else { return String::new() };

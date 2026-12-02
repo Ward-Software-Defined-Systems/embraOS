@@ -1,7 +1,7 @@
 //! In-OS ONNX inference via `tract` — pure Rust, no C++ runtime.
 //!
-//! `ort` and `rust-bert` bind libonnxruntime, which cannot static-link into
-//! the musl ship binaries; `tract` is self-contained Rust (its only C is
+//! `ort` and `rust-bert` bind libonnxruntime, a C++ runtime the image would
+//! have to carry beside the brain; `tract` is self-contained Rust (its only C is
 //! `tract-linalg`'s SIMD assembly, built by `cc`, which the tree already
 //! pulls via ring/rustls). Everything below was established by measurement
 //! against `BAAI/bge-small-en-v1.5`, not inferred from documentation.

@@ -4,8 +4,9 @@
 //! Keeps `cargo test` self-contained — no in-OS toolchain needed.
 //!
 //! The fixture is what the in-OS toolchain pin produces: built with Rust
-//! 1.98.1, and the musl-host compiler the image carries emits the same
-//! bytes as a glibc-host 1.98.1. Regenerate it when the pin moves
+//! 1.98.1, whose wasm32 output does not depend on the C library its host
+//! build links (a glibc-host and a musl-host 1.98.1 emit the same bytes).
+//! Regenerate it when the pin moves
 //! (`RUST_TOOLCHAIN_VERSION` in scripts/build-image*.sh), so the sandbox
 //! tests load what the OS will build.
 //!

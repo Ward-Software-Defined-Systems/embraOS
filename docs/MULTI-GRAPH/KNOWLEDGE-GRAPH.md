@@ -410,7 +410,7 @@ Final: `score = base * source_mult`. Results are sorted descending by score (exa
 
 Retrieval's fifth candidate source, and the answer to a gap the decision doc measured but no lexical tuning could close: the node that literally answers *"what did we decide about vector embeddings for the KG"* says "vector similarity" and "ranking" while the query says "vector embeddings" and "knowledge graph". It ranked **282nd** under keyword retrieval, **47th** under the best lexical weighting tried, and **1st** with embeddings.
 
-**Everything runs in-OS.** `crates/embra-brain/src/embedding/` loads an ONNX sentence-embedding model through [`tract`](https://github.com/sonos/tract) — pure Rust, so it static-links into the musl ship binaries; `ort` and `rust-bert` bind libonnxruntime C++ and cannot. No API key, no per-query cost, no data egress, and retrieval works with the network down. The KG-02 spec assumed a first-party Anthropic embeddings endpoint and flagged the claim unverified; it is false — Anthropic publishes none and points at Voyage AI — so this takes the local branch the spec anticipated in its §5.2.
+**Everything runs in-OS.** `crates/embra-brain/src/embedding/` loads an ONNX sentence-embedding model through [`tract`](https://github.com/sonos/tract) — pure Rust, built into the brain; `ort` and `rust-bert` bind the libonnxruntime C++ runtime, which the image would have to carry beside it. No API key, no per-query cost, no data egress, and retrieval works with the network down. The KG-02 spec assumed a first-party Anthropic embeddings endpoint and flagged the claim unverified; it is false — Anthropic publishes none and points at Voyage AI — so this takes the local branch the spec anticipated in its §5.2.
 
 | | |
 |---|---|

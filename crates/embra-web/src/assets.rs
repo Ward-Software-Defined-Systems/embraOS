@@ -2,7 +2,7 @@
 //!
 //! `rust-embed` compiles the built `crates/embra-web-ui/dist` into the
 //! binary, so the OS image build stays a pure cargo + Buildroot flow —
-//! no Node or web assets in the rootfs. Release musl builds embed; host
+//! no Node or web assets in the rootfs. Release builds embed; host
 //! debug builds read the folder live (rust-embed default), which is fine
 //! for iteration.
 

@@ -1372,7 +1372,7 @@ fn trim_infobox(v: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 /// Default transport: `reqwest` blocking + rustls (the workspace already
-/// links this stack static-musl for the WardSONDB client). Redirects are
+/// links this stack for the WardSONDB client). Redirects are
 /// **not** followed here — an auto-followed 3xx is an SSRF bypass; the
 /// guard follows them itself, each hop checked (`MAX_REDIRECTS`), from the
 /// `location` this transport reports.
