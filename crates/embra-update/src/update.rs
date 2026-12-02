@@ -198,6 +198,13 @@ fn verdict_outcome(checked: &Checked, out: &mut impl Write) -> Outcome {
     }
 }
 
+/// Whether this boot is a trial that has not confirmed yet. A trial that
+/// confirmed in this boot (embrad's `confirmed=yes`) made its slot the
+/// default, and the next release is staged as from any boot.
+fn trial_unconfirmed(status: &BootStatus) -> bool {
+    status.trial && status.confirmed != "yes"
+}
+
 /// Where the inactive slot is and whether it may be written over.
 struct Target {
     booted: Slot,
@@ -212,7 +219,7 @@ fn target(status: &BootStatus) -> Result<Target, String> {
     if status.pending == Some(other) || status.status_of(other) == Some(SlotStatus::Pending) {
         return Err(format!("the slot you would overwrite ({other}) is staged and GRUB may fall back to it; confirm this boot first (every service healthy) or embra-update rollback"));
     }
-    if status.trial || status.pending == Some(booted) {
+    if trial_unconfirmed(status) || status.pending == Some(booted) {
         return Err("this boot is a trial of a staged slot; let it confirm (every service healthy) before staging another release".into());
     }
     let dev = partitions::find_partition_beside_root(other.partition_name()).ok_or_else(|| format!("no partition named {}", other.partition_name()))?;
@@ -486,6 +493,25 @@ mod tests {
         let apply = &apply[..apply.find("\n}\n").unwrap()];
         assert!(apply.contains("partitions::size_bytes(&target.dev)"), "{apply}");
         assert!(apply.contains("too_large_for_slot(checked.manifest.rootfs.size, target.other, slot_bytes)"), "{apply}");
+    }
+
+    /// A trial boot stages nothing until it confirms; once it has, in the same
+    /// boot, the next release is staged as from any boot (what refuses then
+    /// is the next check, here the partition this test host lacks).
+    #[test]
+    fn a_trial_blocks_an_apply_until_it_confirms_in_this_boot() {
+        let refusal = "this boot is a trial of a staged slot; let it confirm (every service healthy) before staging another release";
+        for confirmed in ["pending", "failed: no partition named esp"] {
+            let status = BootStatus::parse(&format!("slot=b\ntrial=1\nmode=normal\nconfirmed={confirmed}\n"));
+            assert!(trial_unconfirmed(&status), "{confirmed}");
+            assert_eq!(target(&status).err().as_deref(), Some(refusal), "{confirmed}");
+        }
+        let confirmed = BootStatus::parse("slot=b\ntrial=1\nmode=normal\nconfirmed=yes\nactive=b\nslot_a_status=ok\nslot_b_status=ok\n");
+        assert!(!trial_unconfirmed(&confirmed));
+        let why = target(&confirmed).err().unwrap_or_default();
+        assert!(why.starts_with("no partition named"), "{why}");
+        // A boot that was no trial never was blocked by this.
+        assert!(!trial_unconfirmed(&BootStatus::parse("slot=a\ntrial=0\nmode=normal\nconfirmed=not-needed\n")));
     }
 
     /// The object goes to the model through the brain's status and its tool:

@@ -103,7 +103,7 @@ The last answer is in `system_status`, in its `update` block, and `/status` prin
 
 `/update` reports the running release, the available one with its schema step and notes, and the verdict; a newer release larger than this disk's slots is refused there with the way onto it, and no apply is offered. `/update apply` runs the updater as a child of the brain, one at a time, its lines in the console:
 
-1. The manifest is fetched and verified again, and the inactive slot must not be the slot GRUB may still fall back to (a staged slot untried, or a trial boot in progress).
+1. The manifest is fetched and verified again, and the inactive slot must not be the slot GRUB may still fall back to (a staged slot untried, or a trial boot that has not confirmed yet; once it has, the next release is staged from the same boot).
 2. The image is streamed into the inactive slot's partition, hashed as it is written, refused past its declared size, synced, read back and hashed again; both digests must equal the signed one. The slot's previous content is gone from the first byte, the one sacrifice of two slots; a half-written slot is simply unmarked and never booted.
 3. `grubenv` is written: the slot staged with three tries. Nothing else moves; the running slot stays the default until the new one confirms.
 
