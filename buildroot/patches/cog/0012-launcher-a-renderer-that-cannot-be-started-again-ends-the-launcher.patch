@@ -1,0 +1,64 @@
+From: William Mangum <william@wsds.io>
+Subject: [PATCH] launcher: a renderer that cannot be started again ends the launcher
+
+With --webprocess-failure=restart-home a renderer that dies is started
+again on the launcher's page, up to five times within a second. Past that
+the handler rendered cog's error page, which needs a renderer of its own:
+a renderer that could not start at all was started again without end,
+thousands of web processes a second, and the launcher's supervisor saw
+nothing but a launcher that ran.
+
+The handler that loads the launcher's page now ends the program with a
+failure status instead (the plain handler keeps its error page). Whatever
+supervises the launcher sees the end and decides: embraOS's starts the
+display console again, or draws it in software when it was drawn on the
+GPU.
+
+Upstream: not yet submitted (embraOS carries this until it is).
+Signed-off-by: William Mangum <william@wsds.io>
+---
+--- a/core/cog-webkit-utils.c
++++ b/core/cog-webkit-utils.c
+@@ -278,6 +278,7 @@ struct RestartData {
+     unsigned try_window_ms;
+     unsigned tries_timeout_id;
+     char    *uri;
++    gboolean end_on_failure;
+ };
+ 
+ 
+@@ -308,6 +309,13 @@ on_web_process_terminated_restart (WebKitWebView                     *web_view,
+         g_critical ("Renderer process terminated (%s) and failed to recover within %ums",
+                     web_process_termination_reason_string (reason),
+                     restart->try_window_ms);
++        if (restart->end_on_failure) {
++            // The error page needs a renderer of its own: one that cannot
++            // start is started again without end. Whatever runs the
++            // launcher sees it end instead, and decides.
++            g_critical ("The launcher ends: its renderer cannot be started again");
++            exit (EXIT_FAILURE);
++        }
+         // Chain up to the handler that renders an error page.
+         return cog_handle_web_view_web_process_terminated (web_view, reason, NULL);
+     }
+@@ -390,6 +398,12 @@ cog_web_view_connect_web_process_terminated_restart_handler (WebKitWebView *web_
+  * a `SameSite=Strict` cookie does not travel with the reload a new Web
+  * process makes. The page the view was started with can be loaded again.
+  *
++ * Given a @uri, a Web process that cannot be started again within the
++ * retry window ends the program with a failure status, where the plain
++ * handler renders an error page: that page needs a Web process of its own, and one that cannot
++ * start is started again without end. Whatever supervises the launcher sees
++ * it end.
++ *
+  * Returns: Identifier of the installed signal handler.
+  */
+ gulong
+@@ -405,6 +419,7 @@ cog_web_view_connect_web_process_terminated_restart_handler_with_uri (WebKitWebV
+     restart->max_tries = max_tries;
+     restart->try_window_ms = try_window_ms;
+     restart->uri = g_strdup (uri);
++    restart->end_on_failure = (uri != NULL);
+ 
+     return g_signal_connect_data (web_view,
+                                   "web-process-terminated",

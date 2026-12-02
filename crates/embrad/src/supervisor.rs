@@ -2815,8 +2815,8 @@ mod display_console_tests {
         };
         let (cog, core, drm) = (
             format!("\0error-page\0exit\0restart\0{action}\0"),
-            "\0crashed\0exceeded the memory limit\0terminated by the API\0",
-            "\0a page flip was refused (%s): the mode was set again\0",
+            "\0crashed\0exceeded the memory limit\0terminated by the API\0The launcher ends: its renderer cannot be started again\0",
+            "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0",
         );
         let (ok, said, err, image) = check(&target("patched", Some(&cog), core, drm));
         assert!(ok && image, "{err}");
@@ -2827,7 +2827,9 @@ mod display_console_tests {
         for (name, cog, core, drm, why) in [
             ("no-action", "\0error-page\0exit\0restart\0", core, drm, "does not know the failure action embrad starts it with (restart-home"),
             ("no-reason", cog.as_str(), "\0crashed\0", drm, "does not say why a renderer stopped"),
-            ("no-mode", cog.as_str(), core, "\0failed to schedule a page flip: %s\0", "does not set the mode again after a refused commit"),
+            ("no-mode", cog.as_str(), core, "\0failed to schedule a page flip: %s\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0", "does not set the mode again after a refused commit"),
+            ("no-shm", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0", "does not draw a web process's software frames"),
+            ("no-end", cog.as_str(), "\0crashed\0exceeded the memory limit\0", drm, "does not end when its renderer cannot be started again"),
         ] {
             let (ok, _, err, image) = check(&target(name, Some(cog), core, drm));
             assert!(!ok, "{name} passed");

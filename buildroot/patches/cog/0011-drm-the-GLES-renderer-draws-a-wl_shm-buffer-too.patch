@@ -1,0 +1,247 @@
+From: William Mangum <william@wsds.io>
+Subject: [PATCH] drm: the GLES renderer draws a wl_shm buffer too
+
+The GLES renderer registered export_fdo_egl_image alone. A web process that
+draws in software (a card without a render node, a GL that cannot share its
+buffers with the launcher's) hands its frames over as wl_shm buffers, and
+WPEBackend-fdo calls the client's export_shm_buffer without a test
+(view-backend-exportable-fdo-egl.cpp): a call through a null pointer at the
+web process's first frame.
+
+The renderer takes those buffers too. Their pixels go into its texture
+(cog_gl_renderer_paint_pixels: BGRA as it is where GLES takes it, the rows
+packed, which GLES 2 wants), the buffer goes back to the web process at
+once, and the frame is presented as an EGL image's is. The renderer's
+presentation is one function both paths call.
+
+Upstream: not yet submitted (embraOS carries this until it is).
+Signed-off-by: William Mangum <william@wsds.io>
+---
+--- a/platform/common/cog-gl-utils.c
++++ b/platform/common/cog-gl-utils.c
+@@ -8,6 +8,7 @@
+ #include "cog-gl-utils.h"
+ 
+ #include "../../core/cog.h"
++#include <string.h>
+ 
+ void
+ cog_gl_shader_id_destroy(CogGLShaderId *shader_id)
+@@ -221,19 +222,10 @@ cog_gl_renderer_finalize(CogGLRenderer *self)
+     self->uniform_texture = 0;
+ }
+ 
+-void
+-cog_gl_renderer_paint(CogGLRenderer *self, EGLImage *image, CogGLRendererRotation rotation)
++/* The quad over the viewport, sampling the texture bound to unit 0. */
++static void
++cog_gl_renderer_draw(CogGLRenderer *self, CogGLRendererRotation rotation)
+ {
+-    g_assert(self);
+-    g_assert(image != EGL_NO_IMAGE);
+-    g_assert(eglGetCurrentContext() != EGL_NO_CONTEXT);
+-    g_assert(rotation == COG_GL_RENDERER_ROTATION_0 || rotation == COG_GL_RENDERER_ROTATION_90 ||
+-             rotation == COG_GL_RENDERER_ROTATION_180 || rotation <= COG_GL_RENDERER_ROTATION_270);
+-
+-    glUseProgram(self->program);
+-    glActiveTexture(GL_TEXTURE0);
+-    glBindTexture(GL_TEXTURE_2D, self->texture);
+-    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+     glUniform1i(self->uniform_texture, 0);
+ 
+     if (self->vao > 0)
+@@ -258,3 +250,83 @@ cog_gl_renderer_paint(CogGLRenderer *self, EGLImage *image, CogGLRendererRotatio
+     if (self->vao > 0)
+         glBindVertexArray(0);
+ }
++
++void
++cog_gl_renderer_paint(CogGLRenderer *self, EGLImage *image, CogGLRendererRotation rotation)
++{
++    g_assert(self);
++    g_assert(image != EGL_NO_IMAGE);
++    g_assert(eglGetCurrentContext() != EGL_NO_CONTEXT);
++    g_assert(rotation == COG_GL_RENDERER_ROTATION_0 || rotation == COG_GL_RENDERER_ROTATION_90 ||
++             rotation == COG_GL_RENDERER_ROTATION_180 || rotation <= COG_GL_RENDERER_ROTATION_270);
++
++    glUseProgram(self->program);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, self->texture);
++    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
++    cog_gl_renderer_draw(self, rotation);
++}
++
++/*
++ * Whether GLES takes B, G, R, A pixels as they are
++ * (GL_EXT_texture_format_BGRA8888, which Mesa offers on all its drivers).
++ */
++static bool
++cog_gl_has_bgra(void)
++{
++    static int has = -1;
++    if (has < 0)
++        has = epoxy_has_gl_extension("GL_EXT_texture_format_BGRA8888");
++    return has;
++}
++
++void
++cog_gl_renderer_paint_pixels(CogGLRenderer        *self,
++                             const void           *pixels,
++                             uint32_t              width,
++                             uint32_t              height,
++                             uint32_t              stride,
++                             CogGLRendererRotation rotation)
++{
++    g_assert(self);
++    g_assert(pixels);
++    g_assert(stride >= width * 4);
++    g_assert(eglGetCurrentContext() != EGL_NO_CONTEXT);
++    g_assert(rotation == COG_GL_RENDERER_ROTATION_0 || rotation == COG_GL_RENDERER_ROTATION_90 ||
++             rotation == COG_GL_RENDERER_ROTATION_180 || rotation <= COG_GL_RENDERER_ROTATION_270);
++
++    glUseProgram(self->program);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, self->texture);
++
++    /*
++     * GLES 2 takes rows packed (it has no GL_UNPACK_ROW_LENGTH) and, without
++     * the BGRA extension, R, G, B, A alone: rows with padding, or pixels in
++     * the other order, are copied packed and in the order GLES takes.
++     */
++    const bool   bgra = cog_gl_has_bgra();
++    const GLenum format = bgra ? GL_BGRA_EXT : GL_RGBA;
++    const void  *data = pixels;
++    g_autofree uint8_t *packed = NULL;
++    if (!bgra || stride != width * 4) {
++        packed = g_malloc((size_t) width * height * 4);
++        for (uint32_t y = 0; y < height; y++) {
++            const uint8_t *src = (const uint8_t *) pixels + (size_t) y * stride;
++            uint8_t       *dst = packed + (size_t) y * width * 4;
++            if (bgra) {
++                memcpy(dst, src, (size_t) width * 4);
++            } else {
++                for (uint32_t x = 0; x < width; x++) {
++                    dst[x * 4 + 0] = src[x * 4 + 2];
++                    dst[x * 4 + 1] = src[x * 4 + 1];
++                    dst[x * 4 + 2] = src[x * 4 + 0];
++                    dst[x * 4 + 3] = src[x * 4 + 3];
++                }
++            }
++        }
++        data = packed;
++    }
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, data);
++    cog_gl_renderer_draw(self, rotation);
++}
+--- a/platform/common/cog-gl-utils.h
++++ b/platform/common/cog-gl-utils.h
+@@ -10,6 +10,7 @@
+ #include <epoxy/egl.h>
+ #include <epoxy/gl.h>
+ #include <glib.h>
++#include <stdint.h>
+ 
+ G_BEGIN_DECLS
+ 
+@@ -84,4 +85,17 @@ bool cog_gl_renderer_initialize(CogGLRenderer *self, GError **error);
+ void cog_gl_renderer_finalize(CogGLRenderer *self);
+ void cog_gl_renderer_paint(CogGLRenderer *self, EGLImage *image, CogGLRendererRotation rotation);
+ 
++/*
++ * As cog_gl_renderer_paint(), with pixels in memory in place of an
++ * EGLImage: a wl_shm buffer's ARGB8888 or XRGB8888, which are B, G, R, A in
++ * memory, rows of @stride bytes. The pixels are in the renderer's texture
++ * when this returns, so their buffer may be released at once.
++ */
++void cog_gl_renderer_paint_pixels(CogGLRenderer        *self,
++                                  const void           *pixels,
++                                  uint32_t              width,
++                                  uint32_t              height,
++                                  uint32_t              stride,
++                                  CogGLRendererRotation rotation);
++
+ G_END_DECLS
+--- a/platform/drm/cog-drm-gles-renderer.c
++++ b/platform/drm/cog-drm-gles-renderer.c
+@@ -14,6 +14,7 @@
+ #include <errno.h>
+ #include <gbm.h>
+ #include <glib-unix.h>
++#include <wayland-server.h>
+ #include <wayland-util.h>
+ #include <wpe/fdo-egl.h>
+ #include <wpe/fdo.h>
+@@ -65,6 +66,10 @@ typedef struct {
+     } connector_props, crtc_props, plane_props;
+ } CogDrmGlesRenderer;
+ 
++/* The frame drawn into the surface's back buffer goes on screen: the buffer
++ * becomes a framebuffer, and a page flip shows it. */
++static void cog_drm_gles_renderer_present(CogDrmGlesRenderer *self);
++
+ static void
+ cog_drm_gles_renderer_handle_egl_image(void *data, struct wpe_fdo_egl_exported_image *image)
+ {
+@@ -87,7 +92,53 @@ cog_drm_gles_renderer_handle_egl_image(void *data, struct wpe_fdo_egl_exported_i
+     }
+ 
+     wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(self->exportable, image);
++    cog_drm_gles_renderer_present(self);
++}
++
++/* A web process that draws in software (no GPU of its own, or a GL that
++ * cannot share its buffers with this one) hands its frames over as wl_shm
++ * buffers: their pixels are drawn as an EGL image's would be. Without this
++ * WPEBackend-fdo called an export function the renderer did not have. */
++static void
++cog_drm_gles_renderer_handle_shm_buffer(void *data, struct wpe_fdo_shm_exported_buffer *buffer)
++{
++    CogDrmGlesRenderer   *self = data;
++    struct wl_shm_buffer *shm = wpe_fdo_shm_exported_buffer_get_shm_buffer(buffer);
++
++    uint32_t format = shm ? wl_shm_buffer_get_format(shm) : 0;
++    if (!shm || (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888)) {
++        g_warning("%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn", __func__);
++        wpe_view_backend_exportable_fdo_egl_dispatch_release_shm_exported_buffer(self->exportable, buffer);
++        return;
++    }
++
++    if (!eglMakeCurrent(self->egl_display, self->egl_surface, self->egl_surface, self->egl_context)) {
++        g_critical("%s: Cannot activate EGL context for rendering (%#04x)", __func__, eglGetError());
++        wpe_view_backend_exportable_fdo_egl_dispatch_release_shm_exported_buffer(self->exportable, buffer);
++        return;
++    }
+ 
++    glViewport(0, 0, self->mode.hdisplay, self->mode.vdisplay);
++    glClearColor(0, 0, 0, 0);
++    glClear(GL_COLOR_BUFFER_BIT);
++
++    wl_shm_buffer_begin_access(shm);
++    cog_gl_renderer_paint_pixels(&self->gl_render, wl_shm_buffer_get_data(shm), wl_shm_buffer_get_width(shm),
++                                 wl_shm_buffer_get_height(shm), wl_shm_buffer_get_stride(shm), self->rotation);
++    wl_shm_buffer_end_access(shm);
++    /* The pixels are in the texture: the buffer is the web process's again. */
++    wpe_view_backend_exportable_fdo_egl_dispatch_release_shm_exported_buffer(self->exportable, buffer);
++
++    if (G_UNLIKELY(!eglSwapBuffers(self->egl_display, self->egl_surface))) {
++        g_critical("%s: eglSwapBuffers failed (%#04x)", __func__, eglGetError());
++        return;
++    }
++    cog_drm_gles_renderer_present(self);
++}
++
++static void
++cog_drm_gles_renderer_present(CogDrmGlesRenderer *self)
++{
+     int drm_fd = gbm_device_get_fd(self->gbm_device);
+ 
+     struct gbm_bo *bo = gbm_surface_lock_front_buffer(self->gbm_surface);
+@@ -387,6 +438,7 @@ cog_drm_gles_renderer_create_exportable(CogDrmRenderer *renderer, uint32_t width
+ 
+     static const struct wpe_view_backend_exportable_fdo_egl_client client = {
+         .export_fdo_egl_image = cog_drm_gles_renderer_handle_egl_image,
++        .export_shm_buffer = cog_drm_gles_renderer_handle_shm_buffer,
+     };
+     return (self->exportable = wpe_view_backend_exportable_fdo_egl_create(&client, renderer, width, height));
+ }
