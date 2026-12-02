@@ -310,6 +310,24 @@ impl MediaStore {
         self.put(MediaOrigin::Attached, name, session, normalized).await
     }
 
+    /// An image staged in `session` (`/attach <id>`): a record that names
+    /// no session takes this one, so that an image can be traced to the
+    /// session it was attached in. The desktop page's upload names none
+    /// (the page does not know the console's session) and stages the image
+    /// with `/attach <id>`; a record that names a session keeps it.
+    pub async fn staged_in(&self, id: &str, session: &str) -> Result<MediaMeta, MediaError> {
+        let mut meta = self.meta(id).await?;
+        if !meta.session.is_empty() || session.is_empty() {
+            return Ok(meta);
+        }
+        meta.session = session.to_string();
+        let sidecar = serde_json::to_vec_pretty(&meta).map_err(|e| MediaError::Io(e.to_string()))?;
+        crate::tools::file_patch::write_atomic_create(&self.sidecar_path(id), &sidecar)
+            .await
+            .map_err(MediaError::Io)?;
+        Ok(meta)
+    }
+
     pub async fn meta(&self, id: &str) -> Result<MediaMeta, MediaError> {
         parse_media_id(id)?;
         let raw = match tokio::fs::read(self.sidecar_path(id)).await {
@@ -616,5 +634,13 @@ mod tests {
         let meta = store.import_path(ok.to_str().unwrap(), "s").await.unwrap();
         assert_eq!(meta.name, "ok.png");
         assert_eq!(meta.session, "s");
+        // An image stored with no session (the desktop page's upload) takes
+        // the one it is staged in; a session once named is kept.
+        let unassociated = store.import_path(ok.to_str().unwrap(), "").await.unwrap();
+        assert_eq!(unassociated.session, "");
+        assert_eq!(store.staged_in(&unassociated.id, "docs").await.unwrap().session, "docs");
+        assert_eq!(store.meta(&unassociated.id).await.unwrap().session, "docs", "the record on disk names it");
+        assert_eq!(store.staged_in(&unassociated.id, "other").await.unwrap().session, "docs");
+        assert_eq!(store.staged_in(&meta.id, "other").await.unwrap().session, "s");
     }
 }
