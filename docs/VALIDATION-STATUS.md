@@ -31,6 +31,7 @@ x86_64 under QEMU on Linux is the reference platform: what the manual describes 
 | What | Validated on | TBD |
 |---|---|---|
 | The disk image: UEFI, GRUB's menu, the two slots | QEMU; QEMU on an Intel Mac; QEMU on Apple Silicon | |
+| The layout with 4 GiB slots: the image of 12610 MiB with the backup GPT on its last sector, read back by the build, and booted | | an image build and its boot, on each architecture |
 | The image's C library is glibc: every program loads it and the libraries it names from the image, and `embra-init` is static | QEMU: the services up and a first boot to a sealed session; the three shipped Guardian tools built at boot by the in-OS compiler; a PDF read by Poppler; the display console on standard VGA and on virtio-gpu; a page over HTTPS and a time server, each found by name; an install from the installer medium; the 4B loaded on `haswell` with its image file, answering `native_ask`; an instance set up on `v0.29.0-phase2` with this image's root filesystem in its other slot: the trial boot confirmed, a memory from before it recalled, and back with `/update rollback` | the aarch64 image; a Wi-Fi card |
 | The disk on another bus, another kind of network card | QEMU: AHCI, IDE, NVMe and virtio-scsi disks, a pvscsi disk on the direct kernel path; e1000e and vmxnet3 cards | |
 | A bridged network card | QEMU on an Intel Mac and on Apple Silicon (`vmnet-bridged`) | |
@@ -60,10 +61,12 @@ x86_64 under QEMU on Linux is the reference platform: what the manual describes 
 | An unattended install | QEMU; QEMU on Apple Silicon; Parallels | |
 | The licence before an install: the notice with the text's version line and the question, before a disk is listed; `license` showing the text a screen at a time; an answer other than `accept` rebooting to the medium's menu with nothing changed; `accept` going on to the disks and the install; an unattended install refused without `embra.license=accept` (nothing asked, the blank disk untouched) and done with it; an unattended upgrade refused without it, and with it the installer's own verdict on the disk; `/LICENSE` at the medium's root, the repository's | QEMU, on the serial line, with a medium this branch's own script wrote from the last image build and this branch's programs. The Minisforum, with the medium of an image build of the operator's, whose two read-backs of the text passed: the question at the display, before a clean install and before an upgrade in place, accepted each time. The media of `v0.29.0-phase2`: an unattended install done with `embra.license=accept` on QEMU and on QEMU on Apple Silicon, both engines, and refused without it on QEMU with nothing changed; `/LICENSE` at the root of all four, the release commit's. Parallels: an unattended install and an unattended upgrade in place, each done with `embra.license=accept` | |
 | A second install over an installed disk | QEMU | |
+| The smallest disk for 4 GiB slots: a disk under 12610 MiB not offered, a larger one installed with them | | a run of the installer in QEMU, on a 10 GiB disk and a 20 GiB one |
 | A stick that attaches as UAS | QEMU, from the medium's kernel on (OVMF reads no such stick) | a UAS stick booted by a machine's firmware |
 | The upgrade in place | QEMU (at the prompt and unattended, into either slot; the trial boot, its snapshot and the confirmation; the slot before it booted again after three failed tries); bare metal; the stick (from a USB stick, a medium built on an Intel Mac); the laptop, the Beelink and the Minisforum (from a USB stick); Fusion (aarch64, from an ISO built on the Mac that hosts it: STATE, DATA and the native models' files kept); Parallels (unattended) | |
 | A medium of the other storage engine is refused | Bare metal | |
 | A disk smaller than a clean install needs that holds an installation: the upgrade in place offered alone, with the reason, and an unattended clean install of it refused | | a run of the installer in QEMU on such a disk |
+| A disk installed with 2 GiB slots, by a release built with 4 GiB slots: the upgrade in place, and an OS update | | a run of each in QEMU |
 
 ## The display console
 

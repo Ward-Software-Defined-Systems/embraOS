@@ -7,7 +7,10 @@
 use crate::slot::PARTITION_NAMES;
 
 pub const ESP_MIB: u64 = 64;
-pub const SLOT_MIB: u64 = 2048;
+/// Each OS slot as the installer lays it out. An installed disk keeps the
+/// slots it was installed with: the updater reads a slot's own size
+/// (`partitions::size_bytes`), never this.
+pub const SLOT_MIB: u64 = 4096;
 pub const STATE_MIB: u64 = 256;
 /// The image's DATA; an installed disk's DATA is the rest of the disk.
 pub const DATA_MIB: u64 = 4096;
@@ -102,7 +105,8 @@ mod tests {
 
     #[test]
     fn the_planned_starts_follow_the_layout_and_a_partition_is_named_after_its_disk() {
-        assert_eq!(planned_starts_mib(), [1, 65, 2113, 4161, 4417]);
+        assert_eq!(planned_starts_mib(), [1, 65, 4161, 8257, 8513]);
+        assert_eq!((IMAGE_MIB, MIN_DISK_MIB), (12610, 12610), "the image and the smallest disk the installer takes");
         assert_eq!(partition_dev("sda", 1), "sda1");
         assert_eq!(partition_dev("vda", 5), "vda5");
         assert_eq!(partition_dev("nvme0n1", 2), "nvme0n1p2");
