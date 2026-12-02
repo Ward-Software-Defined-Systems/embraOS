@@ -246,7 +246,7 @@ fn install_boot(console: &mut BootConsole, cmdline: &embra_boot::Cmdline) -> Res
 #[cfg(target_os = "linux")]
 fn switch_and_exec(console: &mut BootConsole) -> Result<(), Box<dyn std::error::Error>> {
     use nix::mount::{mount, MsFlags};
-    use nix::unistd::{chdir, execv};
+    use nix::unistd::{chdir, execve};
     use std::ffi::CString;
 
     // Step 5: Mount EPHEMERAL (tmpfs). size= is a CAP, not a reservation —
@@ -298,14 +298,39 @@ fn switch_and_exec(console: &mut BootConsole) -> Result<(), Box<dyn std::error::
     nix::unistd::chroot(".")?;
     chdir("/")?;
 
-    // Step 8: exec embrad
+    // Step 8: exec embrad, with the kernel's environment cut to the
+    // variables PID 1 keeps (embrad_environment): embrad's loader reads the
+    // environment before embrad's own code runs.
+    let (env, left) = embrad_environment(std::env::vars_os());
+    if !left.is_empty() {
+        say!(console, "The boot line's other variables stay behind: {}", left.join(", "));
+    }
     say!(console, "Executing /sbin/embrad");
     let embrad = CString::new("/sbin/embrad")?;
     let args = [embrad.clone()];
-    execv(&embrad, &args)?;
+    execve(&embrad, &args, &env)?;
 
-    // execv doesn't return on success
-    Err("execv returned unexpectedly".into())
+    // execve doesn't return on success
+    Err("execve returned unexpectedly".into())
+}
+
+/// The environment embrad is started with: the variables PID 1 keeps
+/// (`embra_boot::cmdline::kept_environment`), each as `KEY=value`, and the
+/// names of the rest for the console (never their values).
+#[cfg(target_os = "linux")]
+fn embrad_environment<I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>>(vars: I) -> (Vec<std::ffi::CString>, Vec<String>) {
+    use std::os::unix::ffi::OsStrExt;
+    let (kept, dropped) = embra_boot::cmdline::kept_environment(vars);
+    let env = kept
+        .iter()
+        .filter_map(|(name, value)| {
+            let mut entry = name.as_bytes().to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_bytes());
+            std::ffi::CString::new(entry).ok()
+        })
+        .collect();
+    (env, dropped.iter().map(|n| n.to_string_lossy().into_owned()).collect())
 }
 
 /// Remove everything of the initramfs under `root` except the new root's
@@ -468,5 +493,44 @@ mod free_initramfs_tests {
         }
         assert!(Path::new(&dir.join("mnt")).exists(), "the new root's parent stays");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod embrad_environment_tests {
+    use super::embrad_environment;
+    use std::ffi::{CString, OsString};
+
+    /// embrad starts with the kernel's HOME and TERM and a PATH, as
+    /// `KEY=value`, and with nothing else of what the boot line carried:
+    /// the loader's variables stay behind with the rest, named on the
+    /// console without their values.
+    #[test]
+    fn embrad_starts_with_the_kept_variables_alone() {
+        let os = |s: &str| OsString::from(s);
+        let (env, left) = embrad_environment(vec![
+            (os("HOME"), os("/")),
+            (os("LD_PRELOAD"), os("/embra/workspace/x.so")),
+            (os("TERM"), os("linux")),
+            (os("GLIBC_TUNABLES"), os("glibc.rtld.optional_static_tls=1")),
+            (os("ANTHROPIC_API_KEY"), os("not-a-key")),
+        ]);
+        assert_eq!(env, vec![CString::new("HOME=/").unwrap(), CString::new("TERM=linux").unwrap()]);
+        assert_eq!(left, ["LD_PRELOAD", "GLIBC_TUNABLES", "ANTHROPIC_API_KEY"]);
+        let (env, left) = embrad_environment(vec![(os("PATH"), os("/bin:/usr/bin"))]);
+        assert_eq!((env, left.len()), (vec![CString::new("PATH=/bin:/usr/bin").unwrap()], 0));
+    }
+
+    /// The exec hands embrad that environment, never its own: `execv`
+    /// would pass the whole of it on.
+    #[test]
+    fn the_exec_of_embrad_passes_the_kept_environment() {
+        let main = include_str!("main.rs");
+        let body = &main[main.find("fn switch_and_exec(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("let (env, left) = embrad_environment(std::env::vars_os());"));
+        assert!(body.contains("execve(&embrad, &args, &env)?;"));
+        // Split, so that this line is not the match.
+        assert!(!main.contains(concat!("exec", "v(&")), "no exec that hands on the whole environment");
     }
 }

@@ -4,10 +4,43 @@
 //! appends can both override GRUB's defaults.
 
 use crate::slot::Slot;
+use std::ffi::OsString;
 use std::fmt;
 
 /// Where the kernel publishes its command line.
 pub const PATH: &str = "/proc/cmdline";
+
+/// What PID 1 keeps of the environment the kernel hands init. The kernel
+/// sets `HOME` and `TERM` itself (`envp_init` in its `init/main.c`); every
+/// other `KEY=value` is one the boot line carried, since the kernel passes
+/// each undotted option with a value to init's environment, `PATH`
+/// included. embrad reads `EMBRA_PROVIDER`, the API keys and the bearers
+/// from its environment, and the C library's loader reads `LD_PRELOAD`,
+/// `LD_LIBRARY_PATH`, `LD_AUDIT` and `GLIBC_TUNABLES` before a dynamically
+/// linked program's own code runs. So embra-init starts embrad with these
+/// alone ([`kept_environment`]) and embrad scrubs its environment to them
+/// again: the boot line is a channel for `embra.*` knobs.
+pub const KEPT_AT_BOOT: [&str; 3] = ["PATH", "HOME", "TERM"];
+
+/// Whether PID 1 keeps the variable `name` ([`KEPT_AT_BOOT`]).
+pub fn kept_at_boot(name: &str) -> bool {
+    KEPT_AT_BOOT.contains(&name)
+}
+
+/// An environment split by [`kept_at_boot`]: the variables kept, in their
+/// order and with their values as they are, and the names of the rest
+/// (a name that is not UTF-8 is one of the rest).
+pub fn kept_environment<I: IntoIterator<Item = (OsString, OsString)>>(vars: I) -> (Vec<(OsString, OsString)>, Vec<OsString>) {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for (name, value) in vars {
+        if name.to_str().is_some_and(kept_at_boot) {
+            kept.push((name, value));
+        } else {
+            dropped.push(name);
+        }
+    }
+    (kept, dropped)
+}
 
 pub const SLOT_KEY: &str = "embra.slot";
 pub const MODE_KEY: &str = "embra.mode";
@@ -823,5 +856,44 @@ mod boot_partition_tests {
         // The medium's own menu boots the medium and names no disk.
         let medium = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub-installer.cfg.in")).unwrap();
         assert!(!medium.contains(ESP_KEY));
+    }
+}
+
+#[cfg(test)]
+mod boot_environment_tests {
+    use super::{kept_at_boot, kept_environment, KEPT_AT_BOOT};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn pid_one_keeps_path_home_and_term_from_the_boot_line_and_drops_the_rest() {
+        assert_eq!(KEPT_AT_BOOT, ["PATH", "HOME", "TERM"]);
+        for kept in KEPT_AT_BOOT {
+            assert!(kept_at_boot(kept), "{kept} is kept");
+        }
+        // The loader's variables, glibc's and musl's, are among the rest.
+        for dropped in [
+            "EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra",
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_BIND_NOW", "LD_DEBUG", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "path", "PATH ", "=a", "",
+        ] {
+            assert!(!kept_at_boot(dropped), "{dropped} never reaches a service from the boot line");
+        }
+    }
+
+    #[test]
+    fn an_environment_is_split_into_the_kept_variables_in_order_and_the_names_of_the_rest() {
+        let os = |s: &str| OsString::from(s);
+        let vars = vec![
+            (os("LD_PRELOAD"), os("/embra/workspace/x.so")),
+            (os("TERM"), OsString::from_vec(b"linux\xff".to_vec())),
+            (os("=a"), os("b")),
+            (OsString::from_vec(b"N\xffAME".to_vec()), os("v")),
+            (os("HOME"), os("/")),
+            (os("GLIBC_TUNABLES"), os("glibc.malloc.check=3")),
+            (os("PATH"), os("/bin")),
+        ];
+        let (kept, dropped) = kept_environment(vars);
+        assert_eq!(kept, vec![(os("TERM"), OsString::from_vec(b"linux\xff".to_vec())), (os("HOME"), os("/")), (os("PATH"), os("/bin"))], "in their order, the values as they are");
+        assert_eq!(dropped, vec![os("LD_PRELOAD"), os("=a"), OsString::from_vec(b"N\xffAME".to_vec()), os("GLIBC_TUNABLES")]);
     }
 }

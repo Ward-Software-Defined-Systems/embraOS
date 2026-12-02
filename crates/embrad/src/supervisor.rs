@@ -1562,32 +1562,29 @@ pub(crate) fn fold_refusal(message: String, name: &str, refusal: Option<&str>) -
     }
 }
 
-/// What PID 1 keeps of the environment the kernel handed it: the three
-/// variables the kernel sets itself. The rest is whatever `KEY=value` the
-/// boot line carried (the kernel passes every undotted one to init), and
-/// embrad reads `EMBRA_PROVIDER`, the API keys and the bearers from its
-/// environment: scrubbed, the boot line is a channel for `embra.*` knobs
-/// and nothing else.
-pub(crate) fn kept_at_boot(name: &str) -> bool {
-    matches!(name, "PATH" | "HOME" | "TERM")
-}
-
-/// Drop every inherited variable but the kept ones; the names (never the
-/// values) of what was dropped go to the log. PID 1 only, before the
-/// runtime: one thread runs, which is what makes `remove_var` sound.
+/// Drop every inherited variable but the ones PID 1 keeps
+/// (`embra_boot::cmdline::KEPT_AT_BOOT`; embra-init has already started
+/// embrad with those alone); the names (never the values) of what was
+/// dropped go to the log. The environment is cleared and the kept
+/// variables set again, never removed by name: `remove_var` panics on a
+/// name the C library refuses, and a boot line's ` =a=b` reaches init as
+/// the name `=a`. PID 1 only, before the runtime: one thread runs, which is
+/// what makes `clearenv` and `set_var` sound.
 pub fn scrub_boot_environment() {
-    let dropped: Vec<String> = std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| !kept_at_boot(k))
-        .collect();
-    for name in &dropped {
-        // SAFETY: one thread runs — `main` calls this before it builds the
-        // runtime — so no other thread reads the environment meanwhile.
-        unsafe { std::env::remove_var(name) };
+    let (kept, dropped) = embra_boot::cmdline::kept_environment(std::env::vars_os());
+    if dropped.is_empty() {
+        return;
     }
-    if !dropped.is_empty() {
-        info!("boot environment scrubbed: {} variable(s) dropped ({})", dropped.len(), dropped.join(", "));
+    // SAFETY: one thread runs — `main` calls this before it builds the
+    // runtime — so no other thread reads the environment meanwhile.
+    unsafe {
+        libc::clearenv();
+        for (name, value) in &kept {
+            std::env::set_var(name, value);
+        }
     }
+    let names: Vec<String> = dropped.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+    info!("boot environment scrubbed: {} variable(s) dropped ({})", names.len(), names.join(", "));
 }
 
 /// Where a halt leaves its reason, on STATE: a soul verification failure, a
@@ -1961,21 +1958,6 @@ mod refusal_tests {
             "embra-brain exited immediately with status: ExitStatus(1); embra-brain refused to start: the knowledge graph is at schema 15"
         );
         assert_eq!(fold_refusal("x".into(), "embra-brain", None), "x");
-    }
-}
-
-#[cfg(test)]
-mod boot_environment_tests {
-    use super::kept_at_boot;
-
-    #[test]
-    fn pid_one_keeps_path_home_and_term_from_the_boot_line_and_drops_the_rest() {
-        for kept in ["PATH", "HOME", "TERM"] {
-            assert!(kept_at_boot(kept), "{kept} is the kernel's own");
-        }
-        for dropped in ["EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra"] {
-            assert!(!kept_at_boot(dropped), "{dropped} never reaches a service from the boot line");
-        }
     }
 }
 
