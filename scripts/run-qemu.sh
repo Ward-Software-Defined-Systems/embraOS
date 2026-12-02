@@ -29,6 +29,10 @@
 #       (10.0.2.200 shows the banner's second URL on the leased address).
 #   EMBRA_USB_HOST=<vendor>:<product>   a USB device of this host handed to the
 #       VM, by the ids lsusb shows (a Wi-Fi adapter: 0bda:c811)
+#   EMBRA_PCI_HOST=<address>[,<address>]   PCI devices of this host handed to the
+#       VM through VFIO, by the addresses lspci -D shows (a GPU and its sound
+#       function: 0000:08:00.0,0000:08:00.1). Linux, KVM and the UEFI path; the
+#       host's side is root's, and scripts/lib/vfio.sh says what is missing.
 #   EMBRA_MEMORY=<size>         the VM's memory, a number and M or G (4G)
 #   EMBRA_CPUS=<n>              the VM's processors (4)
 #   EMBRA_CPU=<model>           the VM's processor model as QEMU names it (host, max, Nehalem).
@@ -227,6 +231,30 @@ if [ -n "${EMBRA_USB_HOST:-}" ]; then
     echo "  USB: this host's device $USB_VENDOR:$USB_PRODUCT is handed to the VM (EMBRA_USB_HOST)"
 fi
 
+# PCI devices of this host handed to the VM through VFIO (EMBRA_PCI_HOST):
+# a GPU and its sound function, each slot on a PCIe root port of its own.
+# Binding a device to vfio-pci is root's and is never done here; what the
+# host lacks is said with the commands that make it (scripts/lib/vfio.sh).
+PCI_HOST_ARGS=()
+if [ -n "${EMBRA_PCI_HOST:-}" ]; then
+    [ "$(uname)" = "Linux" ] || { echo "ERROR: EMBRA_PCI_HOST hands a device over through VFIO, which is Linux's" >&2; exit 2; }
+    [ "$ACCEL_NAME" = "KVM (Linux)" ] || { echo "ERROR: EMBRA_PCI_HOST needs KVM: /dev/kvm readable and writable for $(id -un)" >&2; exit 2; }
+    [ "$EMBRA_BOOT" = "uefi" ] || { echo "ERROR: EMBRA_PCI_HOST needs the UEFI path, whose firmware sets the devices up (EMBRA_BOOT=uefi)" >&2; exit 2; }
+    case "$MEMORY" in
+        *G) PCI_MEM_MIB=$(( ${MEMORY%G} * 1024 )) ;;
+        *) PCI_MEM_MIB="${MEMORY%M}" ;;
+    esac
+    # shellcheck source=scripts/lib/vfio.sh
+    . "$(cd "$(dirname "$0")" && pwd)/lib/vfio.sh"
+    PCI_LINES="$(vfio_qemu_args /sys /dev "$PCI_MEM_MIB" "$(ulimit -l)" "$EMBRA_PCI_HOST")" || exit 2
+    while IFS= read -r pci_line; do
+        [ -n "$pci_line" ] && PCI_HOST_ARGS+=("$pci_line")
+    done <<EOF
+$PCI_LINES
+EOF
+    echo "  PCI: this host's $EMBRA_PCI_HOST handed to the VM through VFIO (EMBRA_PCI_HOST)"
+fi
+
 # The display: none (the serial line on this terminal), or a VNC server on
 # the loopback beside it.
 # Headless: no VGA device at all, so the OS sees no display and starts no
@@ -406,5 +434,6 @@ qemu-system-x86_64 \
     -smbios "type=11,value=${SMBIOS_VALUE}" \
     "${DISPLAY_ARGS[@]}" \
     ${USB_HOST_ARGS[@]+"${USB_HOST_ARGS[@]}"} \
+    ${PCI_HOST_ARGS[@]+"${PCI_HOST_ARGS[@]}"} \
     -serial mon:stdio \
     -nic "$NIC"

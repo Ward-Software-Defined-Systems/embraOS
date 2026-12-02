@@ -113,6 +113,7 @@ EMBRA_ISO_AS=usb EMBRA_DISK_IF=ahci ...              # the medium as a USB stick
 ./scripts/run-qemu.sh disk.qcow2                     # the installed disk on its own (an image named *.qcow2 is opened as qcow2)
 EMBRA_DHCP_START=10.0.2.200 ./scripts/run-qemu.sh    # QEMU's DHCP leases this address: the banner's second URL
 EMBRA_USB_HOST=0bda:c811 ./scripts/run-qemu.sh       # hand a USB device of this host to the VM (a Wi-Fi adapter), by the ids lsusb shows
+EMBRA_PCI_HOST=0000:08:00.0,0000:08:00.1 ./scripts/run-qemu.sh   # hand a GPU and its sound function to the VM through VFIO (Linux, KVM); the launcher says what the host lacks
 EMBRA_MEMORY=12G EMBRA_CPUS=8 EMBRA_CPU=host ./scripts/run-qemu.sh   # the VM's memory (4G), processors (4) and processor model (QEMU's own, without AVX)
 ```
 

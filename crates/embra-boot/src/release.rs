@@ -1146,4 +1146,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `vfio_qemu_args` (scripts/lib/vfio.sh, run-qemu.sh's EMBRA_PCI_HOST),
+    /// on a stand-in `/sys` and `/dev`: a GPU and its sound function of one
+    /// slot go on one root port at their own function numbers; each step the
+    /// host lacks (the IOMMU, a device of the group on another driver, the
+    /// VFIO node, the locked-memory limit, an address) stops the launcher
+    /// with the commands that make it.
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_hands_a_gpu_over_through_vfio_and_says_what_the_host_lacks() {
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/vfio.sh");
+        let root = std::env::temp_dir().join(format!("embra-vfio-{}", std::process::id()));
+        let (sys, dev) = (root.join("sys"), root.join("dev"));
+        let link = |target: &Path, at: &Path| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(at);
+            std::os::unix::fs::symlink(target, at).unwrap();
+        };
+        let device = |addr: &str, driver: Option<&str>, group: Option<&str>| {
+            let d = sys.join("devices/pci0000:00").join(addr);
+            std::fs::create_dir_all(&d).unwrap();
+            link(&d, &sys.join("bus/pci/devices").join(addr));
+            let _ = std::fs::remove_file(d.join("driver"));
+            if let Some(driver) = driver {
+                link(&sys.join("bus/pci/drivers").join(driver), &d.join("driver"));
+            }
+            let _ = std::fs::remove_file(d.join("iommu_group"));
+            if let Some(group) = group {
+                let g = sys.join("kernel/iommu_groups").join(group);
+                link(&g, &d.join("iommu_group"));
+                link(&d, &g.join("devices").join(addr));
+            }
+        };
+        let tree = || {
+            let _ = std::fs::remove_dir_all(&root);
+            device("0000:08:00.0", Some("vfio-pci"), Some("16"));
+            device("0000:08:00.1", Some("vfio-pci"), Some("16"));
+            device("0000:00:01.1", Some("pcieport"), Some("16"));
+            std::fs::create_dir_all(dev.join("vfio")).unwrap();
+            std::fs::write(dev.join("vfio/16"), "").unwrap();
+        };
+        let run = |locked: &str, list: &str| {
+            let out = Command::new("bash").arg(&library).arg("vfio_qemu_args").arg(&sys).arg(&dev).arg("8192").arg(locked).arg(list).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+
+        tree();
+        let (ok, args, err) = run("unlimited", "08:00.0,0000:08:00.1");
+        assert!(ok, "{err}");
+        assert_eq!(
+            args,
+            "-device\npcie-root-port,id=embra-pci1,chassis=1,slot=1\n-device\nvfio-pci,host=0000:08:00.0,bus=embra-pci1,addr=00.0,multifunction=on\n-device\nvfio-pci,host=0000:08:00.1,bus=embra-pci1,addr=00.1\n"
+        );
+        let (ok, args, _) = run(&(8192 * 1024).to_string(), "0000:08:00.0");
+        assert!(ok && args.ends_with("vfio-pci,host=0000:08:00.0,bus=embra-pci1,addr=00.0\n"), "one function alone: no multifunction ({args})");
+
+        let refused: [(&str, &str, &dyn Fn(), &str); 6] = [
+            ("unlimited", "08:00", &|| (), "lspci -D shows them"),
+            ("unlimited", "0000:09:00.0", &|| (), "no PCI device 0000:09:00.0"),
+            ("unlimited", "08:00.0", &|| device("0000:08:00.0", Some("vfio-pci"), None), "intel_iommu=on"),
+            ("unlimited", "08:00.0", &|| device("0000:08:00.1", Some("snd_hda_intel"), Some("16")), "/sys/bus/pci/devices/0000:08:00.1/driver/unbind    # from snd_hda_intel"),
+            ("unlimited", "08:00.0", &|| std::fs::remove_file(dev.join("vfio/16")).unwrap(), "70-embraos-vfio.rules"),
+            ("65536", "08:00.0", &|| (), "memlock unlimited"),
+        ];
+        for (locked, list, change, said) in refused {
+            tree();
+            change();
+            let (ok, args, err) = run(locked, list);
+            assert!(!ok && args.is_empty() && err.contains(said), "{said}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
