@@ -45,9 +45,10 @@ use crate::tools::registry::DispatchContext;
 // Budgets (pinned by `caps_pinned`)
 // ---------------------------------------------------------------------------
 
-/// Bytes one call may write. DATA is a 2 GiB partition shared with
-/// WardSONDB; half a GiB per call keeps a runaway copy from taking the
-/// database down before the free-space reserve can.
+/// Bytes one call may write. DATA, shared with WardSONDB, is 4 GiB in the
+/// image as built and the rest of the disk once installed; half a GiB per
+/// call keeps a runaway copy from taking the database down before the
+/// free-space reserve can.
 pub(crate) const FILE_COPY_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Entries (files + dirs + links + skipped) one tree walk may visit. Bounds
