@@ -39,7 +39,7 @@
 <text x="884" y="125" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">every boot, until /web-token rotate makes a new one</text>
 <text x="884" y="138" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">the first visit sets a cookie · 401 without either</text>
 <rect x="40" y="172" width="1120" height="512" rx="12" fill="rgba(255,255,255,0.025)" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
-<text x="54" y="189" font-family="DejaVu Sans, sans-serif" font-size="9.2" font-weight="normal" fill="#6a6a7a" text-anchor="start" letter-spacing="1.6">SERVICES · ONE STATIC MUSL BINARY EACH · SUPERVISED BY EMBRAD</text>
+<text x="54" y="189" font-family="DejaVu Sans, sans-serif" font-size="9.2" font-weight="normal" fill="#6a6a7a" text-anchor="start" letter-spacing="1.6">SERVICES · ONE GLIBC BINARY EACH · SUPERVISED BY EMBRAD</text>
 <rect x="60" y="200" width="420" height="72" rx="8" fill="#14131a" stroke="#f59e0b" stroke-width="1.2"/>
 <circle cx="74" cy="215" r="7.5" fill="#0a0a0f" stroke="#f59e0b" stroke-width="1.2"/>
 <text x="74" y="218.4" font-family="DejaVu Sans, sans-serif" font-size="9" font-weight="bold" fill="#f59e0b" text-anchor="middle">5</text>

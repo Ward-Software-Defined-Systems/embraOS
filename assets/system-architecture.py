@@ -111,7 +111,7 @@ text(884, 125, "every boot, until /web-token rotate makes a new one", size=9.8, 
 text(884, 138, "the first visit sets a cookie · 401 without either", size=9.8, fill=DETAIL)
 
 # ------------------------------------------------------------ services band --
-band(40, 172, 1120, 512, "Services · one static musl binary each · supervised by embrad")
+band(40, 172, 1120, 512, "Services · one glibc binary each · supervised by embrad")
 # row A
 box(60, 200, 420, 72, "embra-web", [
     "web console server · TLS certificate minted by trustd at every start",
