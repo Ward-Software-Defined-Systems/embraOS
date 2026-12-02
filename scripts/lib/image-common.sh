@@ -985,8 +985,9 @@ assert_license_text() {
 # would say nothing. Each patch that leaves words in a program is looked for
 # by them: the action in the launcher, the reason of a renderer's end and the
 # launcher's end when its renderer cannot start (0012) in its core library,
-# the mode set again and the GLES renderer's software frames (0011) in the
-# DRM platform. An image without the launcher has nothing to check.
+# the mode set again, the GLES renderer's software frames (0011) and an
+# output nothing has lit (0013) in the DRM platform. An image without the
+# launcher has nothing to check.
 assert_display_console_launcher() {
     local tgt="$1" cog core drm
     cog="$tgt/usr/bin/cog"
@@ -1001,9 +1002,11 @@ assert_display_console_launcher() {
         || reject_image "the display console's DRM platform does not set the mode again after a refused commit (libcogplatform-drm.so, buildroot/patches/cog/0009): cog was built without this tree's patches"
     grep -a -q -F -- 'a shm buffer that is not 32-bit ARGB or XRGB is not drawn' "$drm" \
         || reject_image "the display console's GLES renderer does not draw a web process's software frames (libcogplatform-drm.so, buildroot/patches/cog/0011): on the GPU the launcher would end at the first such frame"
+    grep -a -q -F -- 'no encoder drives a CRTC; the connector' "$drm" \
+        || reject_image "the display console's DRM platform gives up on an output nothing has lit (libcogplatform-drm.so, buildroot/patches/cog/0013): the launcher would end at its first start on a card without the kernel's console"
     grep -a -q -F -- 'The launcher ends: its renderer cannot be started again' "$core" \
         || reject_image "the display console's launcher does not end when its renderer cannot be started again (libcogcore, buildroot/patches/cog/0012): such a renderer would be started again without end"
-    echo "display console: the launcher is built with this tree's patches (the failure action restart-home, the reason of a renderer's end, the mode set again, software frames on the GLES renderer, the launcher's end when its renderer cannot start)"
+    echo "display console: the launcher is built with this tree's patches (the failure action restart-home, the reason of a renderer's end, the mode set again, software frames on the GLES renderer, an output nothing has lit, the launcher's end when its renderer cannot start)"
 }
 
 assert_rootfs_invariants() {

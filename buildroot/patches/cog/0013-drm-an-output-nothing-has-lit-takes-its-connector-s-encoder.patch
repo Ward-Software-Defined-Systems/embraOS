@@ -1,0 +1,52 @@
+From: William Mangum <william@wsds.io>
+Subject: [PATCH] drm: an output nothing has lit takes its connector's encoder
+
+init_drm() took the CRTC an encoder drives at that moment, and looked for
+it among all the card's encoders: find_crtc_for_encoder() accepts a CRTC
+only when the encoder is bound to it. An output nothing has lit yet has an
+encoder and no CRTC: a display on a card the kernel's console is not on,
+a second display, one that was switched off. The launcher then gave up
+("no crtc for encoder found!") and ended, and the kernel's framebuffer
+helper, at the card's last close, lit the output with its own mode, so a
+second start worked: a launcher's first start failed on a machine with a
+display on a card without the console, every boot.
+
+When no encoder drives a CRTC, the connector's own encoder is taken with
+the first CRTC it can drive, and the renderer's first mode set lights it.
+An encoder that drives a CRTC is taken as before.
+
+Upstream: not yet submitted (embraOS carries this until it is).
+Signed-off-by: William Mangum <william@wsds.io>
+---
+--- a/platform/drm/cog-platform-drm.c
++++ b/platform/drm/cog-platform-drm.c
+@@ -620,6 +620,29 @@ init_drm(void)
+         g_clear_pointer (&drm_data.encoder, drmModeFreeEncoder);
+     }
+ 
++    /* No encoder drives a CRTC now: an output nothing has lit yet (a display
++     * on a card the kernel's console is not on, a second display, one that
++     * was switched off). The connector's own encoder is taken, with the first
++     * CRTC it can drive; the renderer's first mode set lights it. */
++    for (int i = 0; !drm_data.encoder && i < drm_data.connector.obj->count_encoders; ++i) {
++        drmModeEncoder *encoder = drmModeGetEncoder(drm_data.fd, drm_data.connector.obj->encoders[i]);
++        if (!encoder)
++            continue;
++
++        for (int j = 0; j < drm_data.base_resources->count_crtcs; ++j) {
++            if (encoder->possible_crtcs & (1u << j)) {
++                drm_data.crtc.obj_id = drm_data.base_resources->crtcs[j];
++                drm_data.encoder = encoder;
++                g_debug("init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u",
++                        encoder->encoder_id, drm_data.crtc.obj_id);
++                break;
++            }
++        }
++
++        if (!drm_data.encoder)
++            drmModeFreeEncoder(encoder);
++    }
++
+     if (!drm_data.encoder) {
+         fprintf(stderr, "no crtc for encoder found!\n");
+         return FALSE;
