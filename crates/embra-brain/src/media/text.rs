@@ -291,6 +291,13 @@ pub async fn read_attached_described(path: &Path) -> Result<(TextUpload, String,
     ))
 }
 
+/// Whether an upload is a document (its block names it and carries none of
+/// its text) rather than a text file inlined into the turn: its media type
+/// is one of the formats the readers take.
+pub fn is_document(upload: &TextUpload) -> bool {
+    super::documents::Format::ALL.iter().any(|f| f.media_type() == upload.media_type)
+}
+
 /// What a turn carries for its files: one `<attached_file>` block per
 /// text file under a sentence that says what they are, each cut at
 /// [`TEXT_INLINE_MAX`] on a character boundary with a note that names
@@ -409,6 +416,19 @@ pub fn file_ref_frame(u: &TextUpload, origin: &str, replay: bool, tool_use_id: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document is told from a text file by its media type: the formats
+    /// the readers take, and nothing else.
+    #[test]
+    fn a_document_upload_is_told_from_a_text_file_by_its_media_type() {
+        let upload = |media_type: &str| TextUpload { name: "f".into(), path: "/embra/workspace/uploads/f".into(), bytes: 9, media_type: media_type.into() };
+        for format in super::super::documents::Format::ALL {
+            assert!(is_document(&upload(format.media_type())), "{format:?}");
+        }
+        for text in ["text/plain", "text/markdown", "text/csv", "application/json"] {
+            assert!(!is_document(&upload(text)), "{text}");
+        }
+    }
 
     /// Minimal self-contained temp dir (no tempfile dep in the tree).
     struct TempDir(PathBuf);

@@ -535,12 +535,18 @@ async fn handle_turn(
                 turn_refs.push(media::text::to_attachment_ref(u));
             }
             if !turn_files.is_empty() {
+                // A text file rides the turn as its text (to TEXT_INLINE_MAX),
+                // a document as a block that names it: counted apart, the
+                // text by what the turn carries, a document by its file.
+                let (documents, texts): (Vec<_>, Vec<_>) = turn_files.iter().partition(|(u, _)| media::text::is_document(u));
                 info!(
                     target: "media",
                     session = %session_name,
-                    files = turn_files.len(),
-                    bytes = turn_files.iter().map(|(u, _)| u.bytes).sum::<u64>(),
-                    "text attachments on user turn"
+                    texts = texts.len(),
+                    inlined_bytes = texts.iter().map(|(_, t)| t.len().min(media::text::TEXT_INLINE_MAX)).sum::<usize>(),
+                    documents = documents.len(),
+                    document_file_bytes = documents.iter().map(|(u, _)| u.bytes).sum::<u64>(),
+                    "files attached on user turn"
                 );
             }
 
