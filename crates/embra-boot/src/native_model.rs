@@ -1934,6 +1934,14 @@ mod tests {
         assert!(job_running(&models) && job_running(&models));
         assert!(job_lock(&models).unwrap().is_none());
         drop(held);
+        // The lock is the open file description's, and the file is opened
+        // close-on-exec: a child another test forks at this moment holds a
+        // copy of it until its exec, and the lock goes with the last copy.
+        // Waited for, with a deadline no runner reaches.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while job_running(&models) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(!job_running(&models), "the lock goes with the file");
         let again = job_lock(&models).unwrap();
         assert!(again.is_some() && job_running(&models));

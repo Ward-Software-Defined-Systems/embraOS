@@ -1008,9 +1008,15 @@ mod tests {
         let br = std::env::temp_dir().join(format!("embra-module-stamp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&br);
         let (kernel, package, fragment) = (br.join("output/build/linux-6.18.60"), br.join("output/build/embra-nvidia-620.85.02"), br.join("linux.fragment"));
+        // A file at a time of the test's day, set here: no program is
+        // started for it (another test's lock is held by every child that
+        // forks while it is taken, until the child's exec).
         let at = |path: &Path, when: &str| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            assert!(Command::new("touch").arg("-d").arg(when).arg(path).status().unwrap().success());
+            let time: Vec<u64> = when.rsplit_once(' ').expect("a day and a time").1.split(':').map(|n| n.parse().unwrap()).collect();
+            let minute = time[0] * 60 + time[1];
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_764_547_200 + minute * 60)).unwrap();
         };
         let tree = |kernel_built: Option<&str>, fragment_at: &str| {
             let _ = std::fs::remove_dir_all(&br);
@@ -1069,9 +1075,15 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
+        // A file at a time of the test's day, set here: no program is
+        // started for it (another test's lock is held by every child that
+        // forks while it is taken, until the child's exec).
         let at = |path: &Path, when: &str| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            assert!(Command::new("touch").arg("-d").arg(when).arg(path).status().unwrap().success());
+            let time: Vec<u64> = when.rsplit_once(' ').expect("a day and a time").1.split(':').map(|n| n.parse().unwrap()).collect();
+            let minute = time[0] * 60 + time[1];
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_764_547_200 + minute * 60)).unwrap();
         };
         let modules = tgt.join("lib/modules/6.18.60");
         let module = |path: &str, modinfo: &str| write(&modules.join(path), &format!("\u{7f}ELF\0{}\0", modinfo.replace('|', "\0")));
@@ -1106,7 +1118,7 @@ mod tests {
             }
             write(&tgt.join("usr/lib/gbm/nvidia-drm_gbm.so"), "");
             write(&tgt.join("usr/bin/nvidia-smi"), "");
-            assert!(Command::new("chmod").arg("0755").arg(tgt.join("usr/bin/nvidia-smi")).status().unwrap().success());
+            std::fs::set_permissions(tgt.join("usr/bin/nvidia-smi"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             write(&br.join(format!("output/build/embra-nvidia-{v}/LICENSE")), "NVIDIA Driver License Agreement\n");
             write(&tgt.join("usr/share/licenses/nvidia/LICENSE"), "NVIDIA Driver License Agreement\n");
             at(&br.join("output/build/linux-6.18.60/.stamp_built"), "2026-12-01 11:00:00");
