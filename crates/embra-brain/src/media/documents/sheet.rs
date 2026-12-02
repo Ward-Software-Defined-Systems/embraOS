@@ -249,7 +249,11 @@ pub fn read(bytes: &[u8], format: Format, request: &Request) -> Result<Rendered,
         } else {
             let first_row = *grid.rows.keys().next().expect("a row");
             let last_row = *grid.rows.keys().next_back().expect("a row");
-            heading.push_str(&format!(" ({}{}:{}{})", column_name(min_col), first_row + 1, column_name(max_col), last_row + 1));
+            // A sheet read in part (the answer's room, or the bound of cells,
+            // was met) names the cells read and says so: the range is not
+            // the sheet's.
+            let part = if grid.full || grid.stopped_at_cells { " read so far" } else { "" };
+            heading.push_str(&format!(" ({}{}:{}{}{part})", column_name(min_col), first_row + 1, column_name(max_col), last_row + 1));
         }
         if is_hidden {
             heading.push_str(" (hidden)");
@@ -464,5 +468,17 @@ pub(crate) mod tests {
         let Answer::Read(r) = answer else { panic!("{answer:?}") };
         assert!(r.cut);
         assert!(r.text.len() <= 80);
+    }
+
+    /// A sheet read in part names the cells read and says so: its heading
+    /// is not taken for the sheet's extent (the whole sheet is A1:D9).
+    #[test]
+    fn a_sheet_read_in_part_says_its_range_is_what_was_read() {
+        let answer = read_document(&xlsx(), &Request { op: Op::Read, first: Some(1), last: None, stop_after: 50 });
+        let Answer::Read(r) = answer else { panic!("{answer:?}") };
+        assert!(r.cut && r.text.starts_with("## Sheet 1: Results (A1:C2 read so far)"), "{}", r.text);
+        let answer = read_document(&xlsx(), &Request { op: Op::Read, first: Some(1), last: Some(1), stop_after: 1 << 20 });
+        let Answer::Read(r) = answer else { panic!("{answer:?}") };
+        assert!(r.text.starts_with("## Sheet 1: Results (A1:D9)\n"), "{}", r.text);
     }
 }
