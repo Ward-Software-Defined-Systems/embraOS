@@ -1962,6 +1962,21 @@ mod refusal_tests {
 }
 
 #[cfg(test)]
+mod boot_environment_tests {
+    /// The scrub clears the environment and sets the kept variables again:
+    /// it removes no variable by name, since `remove_var("=a")` panics and
+    /// a boot line's ` =a=b` hands init that name.
+    #[test]
+    fn the_scrub_clears_the_environment_and_removes_no_variable_by_name() {
+        let source = include_str!("supervisor.rs");
+        let body = &source[source.find("pub fn scrub_boot_environment() {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("libc::clearenv();") && body.contains("std::env::set_var(name, value);"), "{body}");
+        assert!(!body.contains("remove_var"), "{body}");
+    }
+}
+
+#[cfg(test)]
 mod web_token_tests {
     use super::*;
 

@@ -1613,7 +1613,7 @@ pub(super) async fn handle_attach_command(
                 }
             }
             let result = if is_id {
-                store.meta(arg).await
+                store.staged_in(arg, &session).await
             } else {
                 store.import_path(arg, &session).await
             };

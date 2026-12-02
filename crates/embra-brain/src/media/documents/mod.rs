@@ -206,7 +206,7 @@ pub enum DocumentRefusal {
     Protected { name: String },
     #[error("{name} could not be read as a {format}: {reason}")]
     Damaged { name: String, format: String, reason: String },
-    #[error("{name} is not a document embraOS reads (PDF, .docx, .xlsx, .xls, .pptx, .odt, .ods, .odp)")]
+    #[error("{name} is not a document embraOS reads (PDF, .docx, .xlsx, .xlsb, .xls, .pptx, .odt, .ods, .odp)")]
     NotADocument { name: String },
     /// A bound against hostile files, met: `what` names it.
     #[error("{name} {what}")]
@@ -241,9 +241,21 @@ impl Probed {
     /// The caption an upload's frame carries: "PDF, 34 pages".
     pub fn caption(&self) -> String {
         match (self.parts, self.format.parts()) {
-            (Some(n), Some(kind)) => format!("{}, {n} {}", self.format.name(), if n == 1 { kind.trim_end_matches('s') } else { kind }),
+            (Some(n), Some(kind)) => format!("{}, {}", self.format.name(), counted(n, kind)),
             _ => self.format.name().to_string(),
         }
+    }
+}
+
+/// `n` of a document's parts in words, `kind` the plural `Format::parts`
+/// names: "1 page", "34 pages", "1 sheet". Every count a reader or a tool
+/// says goes through it: the upload's caption, `document_read`'s header and
+/// its range refusals, `image_view`'s page refusal.
+pub fn counted(n: u32, kind: &str) -> String {
+    if n == 1 {
+        format!("1 {}", kind.strip_suffix('s').unwrap_or(kind))
+    } else {
+        format!("{n} {kind}")
     }
 }
 
@@ -436,6 +448,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_count_of_one_names_its_part_in_the_singular() {
+        assert_eq!(counted(1, "pages"), "1 page");
+        assert_eq!(counted(1, "sheets"), "1 sheet");
+        assert_eq!(counted(1, "slides"), "1 slide");
+        assert_eq!(counted(0, "slides"), "0 slides");
+        assert_eq!(counted(34, "pages"), "34 pages");
+    }
+
+    #[test]
     fn a_container_is_told_by_its_first_bytes_and_never_by_its_name() {
         assert_eq!(container(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"), Some(Container::Pdf));
         // At the start, a header is a PDF's whatever follows it.
@@ -574,9 +595,15 @@ mod tests {
             DocumentRefusal::Protected { name: "a.pdf".into() }.to_string(),
             "a.pdf is protected by a password; embraOS does not open protected documents. Save a copy without the password"
         );
+        let not_a_document = DocumentRefusal::NotADocument { name: "x.bin".into() }.to_string();
+        // The list names every format a reader takes.
+        for format in Format::ALL {
+            let named = if format == Format::Pdf { "PDF".to_string() } else { format!(".{}", format.extension()) };
+            assert!(not_a_document.contains(&format!(" {named},")) || not_a_document.contains(&format!(" {named})")) || not_a_document.contains(&format!("({named},")), "{named}");
+        }
         assert_eq!(
-            DocumentRefusal::NotADocument { name: "x.bin".into() }.to_string(),
-            "x.bin is not a document embraOS reads (PDF, .docx, .xlsx, .xls, .pptx, .odt, .ods, .odp)"
+            not_a_document,
+            "x.bin is not a document embraOS reads (PDF, .docx, .xlsx, .xlsb, .xls, .pptx, .odt, .ods, .odp)"
         );
         assert_eq!(
             DocumentRefusal::Damaged { name: "a.pdf".into(), format: "PDF".into(), reason: "Couldn't read xref table".into() }.to_string(),

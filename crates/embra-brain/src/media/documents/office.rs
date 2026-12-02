@@ -356,7 +356,7 @@ pub fn range_of(request: &Request, count: u32, what: &str) -> Result<(u32, u32),
         return Err(Refusal::Range { what: format!("has no {what}") });
     }
     if first > count {
-        return Err(Refusal::Range { what: format!("has {count} {what}; first={first} is past the last") });
+        return Err(Refusal::Range { what: format!("has {}; first={first} is past the last", super::counted(count, what)) });
     }
     if last < first {
         return Err(Refusal::Range {
@@ -462,7 +462,15 @@ fn read_zip(bytes: &[u8], request: &Request) -> Result<Rendered, Refusal> {
             return Err(Refusal::Protected);
         }
         return match format {
-            Format::Ods => super::sheet::read(bytes, format, request),
+            // A spreadsheet's title is in its meta.xml, as a text's and a
+            // presentation's are (`odf::read` reads theirs).
+            Format::Ods => {
+                let mut rendered = super::sheet::read(bytes, format, request)?;
+                if let Some(meta) = archive.text("meta.xml")? {
+                    rendered.title = first_text(&meta, b"title", format)?;
+                }
+                Ok(rendered)
+            }
             _ => super::odf::read(&mut archive, format, request),
         };
     }
@@ -589,6 +597,7 @@ pub(crate) mod tests {
         assert_eq!(range_of(&req(Some(2), Some(9)), 5, "slides"), Ok((2, 5)));
         assert_eq!(range_of(&req(Some(0), None), 5, "slides"), Err(Refusal::Range { what: "counts its slides from 1; first=0 names none".into() }));
         assert_eq!(range_of(&req(Some(6), None), 5, "slides"), Err(Refusal::Range { what: "has 5 slides; first=6 is past the last".into() }));
+        assert_eq!(range_of(&req(Some(2), None), 1, "sheets"), Err(Refusal::Range { what: "has 1 sheet; first=2 is past the last".into() }));
         assert_eq!(
             range_of(&req(Some(4), Some(3)), 5, "slides"),
             Err(Refusal::Range { what: "is read from first to last; last=3 comes before first=4".into() })

@@ -59,6 +59,10 @@ enum Piece {
     PageEnd,
     /// A presentation frame's paragraph: title, notes or other.
     Frame { kind: Option<String>, notes: bool, depth: usize, text: String },
+    /// A picture that stands in no paragraph (a slide's): `[picture]`, or
+    /// `[picture: <its description>]`. One anchored in a paragraph goes
+    /// into the paragraph's text, as the DOCX reader writes it.
+    Picture { notes: bool, text: String },
 }
 
 /// The walk: every piece of `content.xml`'s body in order, and the notes
@@ -74,6 +78,11 @@ fn walk(xml: &str, format: Format, presentation: bool, mut sink: impl FnMut(Piec
     let mut note_text = String::new();
     let mut frame_kind: Option<String> = None;
     let mut in_notes_page = false;
+    // A picture open (`draw:image` in its `draw:frame`): its title and its
+    // description (`svg:title`, `svg:desc`), and which of the two is being
+    // read.
+    let mut picture: Option<(String, String)> = None;
+    let mut alt_in: Option<bool> = None;
     loop {
         let event = x.next()?;
         match event {
@@ -133,6 +142,8 @@ fn walk(xml: &str, format: Format, presentation: bool, mut sink: impl FnMut(Piec
                     }
                     b"notes" if presentation && !empty => in_notes_page = true,
                     b"frame" if presentation && !empty => frame_kind = attr(e, b"class"),
+                    b"image" => picture = Some((String::new(), String::new())),
+                    b"title" | b"desc" if !empty && picture.is_some() => alt_in = Some(local(e.name().as_ref()) == b"desc"),
                     _ => {}
                 }
             }
@@ -227,12 +238,29 @@ fn walk(xml: &str, format: Format, presentation: bool, mut sink: impl FnMut(Piec
                     }
                 }
                 b"notes" if presentation => in_notes_page = false,
-                b"frame" if presentation => frame_kind = None,
+                b"title" | b"desc" => alt_in = None,
+                b"frame" => {
+                    if presentation {
+                        frame_kind = None;
+                    }
+                    if let Some((title, desc)) = picture.take() {
+                        let alt = if desc.trim().is_empty() { title } else { desc };
+                        let alt = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let named = if alt.is_empty() { "[picture]".to_string() } else { format!("[picture: {alt}]") };
+                        if let Some(p) = paras.last_mut() {
+                            p.0.push_str(&format!(" {named} "));
+                        } else if !sink(Piece::Picture { notes: in_notes_page, text: named }) {
+                            return Ok(notes);
+                        }
+                    }
+                }
                 _ => {}
             },
             Event::Text(t) => {
                 let text = t.xml10_content();
-                if in_mark {
+                if let (Some(is_desc), Some((title, desc))) = (alt_in, picture.as_mut()) {
+                    if is_desc { desc.push_str(&text) } else { title.push_str(&text) }
+                } else if in_mark {
                     mark.push_str(&text);
                 } else if let Some(p) = paras.last_mut() {
                     p.0.push_str(&text);
@@ -240,7 +268,9 @@ fn walk(xml: &str, format: Format, presentation: bool, mut sink: impl FnMut(Piec
             }
             Event::GeneralRef(r) => {
                 let text = reference(&r);
-                if in_mark {
+                if let (Some(is_desc), Some((title, desc))) = (alt_in, picture.as_mut()) {
+                    if is_desc { desc.push_str(&text) } else { title.push_str(&text) }
+                } else if in_mark {
                     mark.push_str(&text);
                 } else if let Some(p) = paras.last_mut() {
                     p.0.push_str(&text);
@@ -298,6 +328,11 @@ pub fn read(archive: &mut Archive<'_>, format: Format, request: &Request) -> Res
                 slide.1.push(md);
                 true
             }
+            // A notes page's pictures are the slide's own thumbnail.
+            Piece::Picture { notes: false, text } if (first..=last).contains(&n) => {
+                slide.1.push(text);
+                true
+            }
             Piece::PageEnd if (first..=last).contains(&n) => {
                 let mut heading = format!("## Slide {n}");
                 if !slide.0.is_empty() {
@@ -344,6 +379,7 @@ pub fn read(archive: &mut Archive<'_>, format: Format, request: &Request) -> Res
                     (if last_was_item { out.line(&line) } else { out.block(&line) }, true)
                 }
                 Piece::Table(md) => (out.block(&md), false),
+                Piece::Picture { text, .. } => (out.block(&text), false),
                 _ => (true, last_was_item),
             };
             last_was_item = item;
@@ -412,6 +448,24 @@ mod tests {
         assert_eq!(r.text, "## Slide 2: Extra (hidden)\n- Spare\n");
         // Its template, whose media type extends the presentation's.
         assert_eq!(rendered(&odf("application/vnd.oasis.opendocument.presentation-template", &body)).parts, Some(2));
+    }
+
+    /// A picture is named where it stands, with its description, or its
+    /// title when it has none: on a slide as a line of its own, in a text
+    /// inside its paragraph; its words never join the paragraph's text.
+    #[test]
+    fn a_picture_is_named_on_a_slide_and_inside_a_texts_paragraph() {
+        let frame = |alt: &str| format!(r#"<draw:frame draw:name="Image1"><draw:image xlink:href="Pictures/1.png"/>{alt}</draw:frame>"#);
+        let slide = format!(
+            r#"<office:presentation><draw:page draw:name="p1"><draw:frame presentation:class="title"><draw:text-box><text:p>Photos</text:p></draw:text-box></draw:frame>{}{}</draw:page></office:presentation>"#,
+            frame("<svg:title>Map</svg:title><svg:desc>A map of the  sites &amp; roads</svg:desc>"),
+            frame("")
+        );
+        let r = rendered(&odf("application/vnd.oasis.opendocument.presentation", &slide));
+        assert_eq!(r.text, "## Slide 1: Photos\n[picture: A map of the sites & roads]\n[picture]\n");
+        let text = format!("<office:text><text:p>Before {} after</text:p>{}</office:text>", frame("<svg:title>A chart</svg:title>"), frame(""));
+        let r = rendered(&odf("application/vnd.oasis.opendocument.text", &text));
+        assert_eq!(r.text, "Before  [picture: A chart]  after\n\n[picture]\n");
     }
 
     /// A text template is read as the text it extends: its media type

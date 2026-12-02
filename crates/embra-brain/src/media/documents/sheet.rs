@@ -44,6 +44,10 @@ fn datetime_text(e: &ExcelDateTime) -> String {
         return format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
     }
     match e.as_datetime() {
+        // A time of day is a serial below 1, the fraction of a day: its
+        // datetime falls on the epoch's day (1899-12-31), which no cell
+        // means, so it is said as the time alone, midnight included.
+        Some(t) if (0.0..1.0).contains(&e.as_f64()) => t.format("%H:%M:%S").to_string(),
         Some(t) if t.time() == chrono::NaiveTime::MIN => t.format("%Y-%m-%d").to_string(),
         Some(t) => t.format("%Y-%m-%dT%H:%M:%S").to_string(),
         None => e.as_f64().to_string(),
@@ -245,7 +249,11 @@ pub fn read(bytes: &[u8], format: Format, request: &Request) -> Result<Rendered,
         } else {
             let first_row = *grid.rows.keys().next().expect("a row");
             let last_row = *grid.rows.keys().next_back().expect("a row");
-            heading.push_str(&format!(" ({}{}:{}{})", column_name(min_col), first_row + 1, column_name(max_col), last_row + 1));
+            // A sheet read in part (the answer's room, or the bound of cells,
+            // was met) names the cells read and says so: the range is not
+            // the sheet's.
+            let part = if grid.full || grid.stopped_at_cells { " read so far" } else { "" };
+            heading.push_str(&format!(" ({}{}:{}{}{part})", column_name(min_col), first_row + 1, column_name(max_col), last_row + 1));
         }
         if is_hidden {
             heading.push_str(" (hidden)");
@@ -307,6 +315,22 @@ pub(crate) mod tests {
     use super::super::office::{read_document, Answer, Op, Request};
     use super::*;
 
+    /// A time of day (a serial below 1) is said as the time alone, midnight
+    /// included, in the 1900 system and the 1904 one; a date keeps its day,
+    /// a date with a time both, and a duration stays a duration.
+    #[test]
+    fn a_time_of_day_is_said_as_a_time_and_a_date_keeps_its_day() {
+        use calamine::ExcelDateTimeType::{DateTime, TimeDelta};
+        let at = |v: f64, is_1904: bool| datetime_text(&ExcelDateTime::new(v, DateTime, is_1904));
+        assert_eq!(at(0.25, false), "06:00:00");
+        assert_eq!(at(0.0, false), "00:00:00", "midnight keeps its time");
+        assert_eq!(at(23.5 / 24.0, false), "23:30:00");
+        assert_eq!(at(0.5, true), "12:00:00");
+        assert_eq!(at(45658.0, false), "2025-01-01");
+        assert_eq!(at(46022.5, false), "2025-12-31T12:00:00");
+        assert_eq!(datetime_text(&ExcelDateTime::new(1.5, TimeDelta, false)), "36:00:00");
+    }
+
     const TYPES: &[u8] = br#"<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
 
     /// An OpenDocument spreadsheet and its template are read by calamine:
@@ -320,7 +344,36 @@ pub(crate) mod tests {
             let r = rendered(&zip_of(&[("mimetype", mimetype.as_bytes()), ("content.xml", content), ("META-INF/manifest.xml", manifest.as_bytes())]));
             assert_eq!((r.format, r.parts), (Format::Ods, Some(1)), "{mimetype}");
             assert!(r.text.contains("## Sheet 1: Counts") && r.text.contains("Site") && r.text.contains('3'), "{mimetype}: {}", r.text);
+            assert_eq!(r.title, None, "no meta.xml, no title");
         }
+        // Its title, from meta.xml, as an OpenDocument text's.
+        let meta = br#"<office:document-meta xmlns:office="o" xmlns:dc="dc"><office:meta><dc:title>Site counts</dc:title></office:meta></office:document-meta>"#;
+        let mimetype = "application/vnd.oasis.opendocument.spreadsheet";
+        let manifest = format!(r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="{mimetype}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#);
+        let r = rendered(&zip_of(&[("mimetype", mimetype.as_bytes()), ("content.xml", content), ("meta.xml", meta), ("META-INF/manifest.xml", manifest.as_bytes())]));
+        assert_eq!(r.title.as_deref(), Some("Site counts"));
+    }
+
+    /// A workbook's title is its core properties' (`docProps/core.xml`).
+    #[test]
+    fn a_workbooks_title_is_read_from_its_core_properties() {
+        let core = br#"<cp:coreProperties xmlns:cp="cp" xmlns:dc="dc"><dc:title>Quarterly results</dc:title></cp:coreProperties>"#;
+        let bytes = xlsx();
+        let mut parts: Vec<(String, Vec<u8>)> = {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            (0..archive.len())
+                .map(|i| {
+                    let mut f = archive.by_index(i).unwrap();
+                    let mut b = Vec::new();
+                    std::io::Read::read_to_end(&mut f, &mut b).unwrap();
+                    (f.name().expect("a part's name").to_string(), b)
+                })
+                .collect()
+        };
+        parts.push(("docProps/core.xml".to_string(), core.to_vec()));
+        let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        assert_eq!(rendered(&zip_of(&refs)).title.as_deref(), Some("Quarterly results"));
+        assert_eq!(rendered(&xlsx()).title, None);
     }
 
     /// A workbook of two sheets, the second hidden; dates by the built-in
@@ -444,5 +497,17 @@ pub(crate) mod tests {
         let Answer::Read(r) = answer else { panic!("{answer:?}") };
         assert!(r.cut);
         assert!(r.text.len() <= 80);
+    }
+
+    /// A sheet read in part names the cells read and says so: its heading
+    /// is not taken for the sheet's extent (the whole sheet is A1:D9).
+    #[test]
+    fn a_sheet_read_in_part_says_its_range_is_what_was_read() {
+        let answer = read_document(&xlsx(), &Request { op: Op::Read, first: Some(1), last: None, stop_after: 50 });
+        let Answer::Read(r) = answer else { panic!("{answer:?}") };
+        assert!(r.cut && r.text.starts_with("## Sheet 1: Results (A1:C2 read so far)"), "{}", r.text);
+        let answer = read_document(&xlsx(), &Request { op: Op::Read, first: Some(1), last: Some(1), stop_after: 1 << 20 });
+        let Answer::Read(r) = answer else { panic!("{answer:?}") };
+        assert!(r.text.starts_with("## Sheet 1: Results (A1:D9)\n"), "{}", r.text);
     }
 }
