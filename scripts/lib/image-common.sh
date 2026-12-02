@@ -392,6 +392,48 @@ reject_image() {
     exit 1
 }
 
+# buildroot_tool <tool>: Buildroot's cross <tool> (readelf, objdump, ...)
+# under output/host/bin, whichever C library its toolchain was built for
+# (<arch>-buildroot-linux-<gnu|musl>-<tool>); nothing when there is not
+# exactly one, which each caller refuses by name.
+buildroot_tool() {
+    local tool="$1" found="" n=0 f
+    for f in "$BUILDROOT_DIR"/output/host/bin/*-buildroot-linux-*-"$tool"; do
+        [ -x "$f" ] || continue
+        found="$f"
+        n=$((n + 1))
+    done
+    [ "$n" -eq 1 ] && printf '%s\n' "$found"
+    return 0
+}
+
+# assert_rootfs_programs_load <target dir> <triple>: every program and
+# library of the root filesystem starts there. Each is of the image's
+# machine, its interpreter is in the tree and is the one /bin/busybox names,
+# every library it NEEDs is found in its RUNPATH, /lib64, /lib, /usr/lib64 or
+# /usr/lib of the tree (links followed inside the tree, never on the build
+# host), and every version it needs of a library that defines versions is
+# defined (scripts/lib/elf_check.py, which reads the ELF files itself).
+# Firmware and kernel modules are passed over.
+assert_rootfs_programs_load() {
+    local tgt="$1" triple="$2" out
+    out="$(python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/elf_check.py" tree "$tgt" "${triple%%-*}" 2>&1)" \
+        || reject_image "a program of the rootfs would not start:
+$(printf '%s\n' "$out" | head -n 40)"
+    echo "$out"
+}
+
+# assert_init_is_static <file> <triple>: embra-init is the initramfs's /init,
+# which runs before any library or loader exists: no interpreter, nothing
+# NEEDed (a static PIE passes). Called on the build's embra-init right after
+# cargo and again with the rootfs's checks.
+assert_init_is_static() {
+    local file="$1" triple="$2" out
+    out="$(python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/elf_check.py" static "$file" "${triple%%-*}" 2>&1)" \
+        || reject_image "embra-init is not static: $out"
+    echo "$out"
+}
+
 # The target directory holds the files of this configuration and nothing
 # else. Buildroot never removes what a deselected package installed and never
 # rebuilds a cached package whose options changed, so both image scripts
@@ -823,6 +865,7 @@ assert_display_console_launcher() {
 assert_rootfs_invariants() {
     local triple="${1:-}"
     assert_target_is_clean
+    [ -n "$triple" ] && assert_rootfs_programs_load "$BUILDROOT_DIR/output/target" "$triple"
     [ -n "$triple" ] && assert_kernel_fragments_applied "$triple"
     assert_license_text "$BUILDROOT_DIR/output/target"
     assert_display_console_launcher "$BUILDROOT_DIR/output/target"
@@ -906,6 +949,7 @@ assert_rootfs_invariants() {
     }
     if [ -n "$triple" ] && [ -f "target/$triple/release/embra-init" ]; then
         local in_image built
+        assert_init_is_static "target/$triple/release/embra-init" "$triple"
         # create_initramfs.sh stores the member as `init`; an archive a BSD
         # cpio wrote before that (macOS) names it `./init`. Both are read.
         in_image="$(zcat "$tgt/boot/initramfs.cpio.gz" | cpio -i --quiet --to-stdout init ./init 2>/dev/null | sha256sum | cut -d' ' -f1)"
@@ -1017,8 +1061,8 @@ assert_native_model_runtime() {
         || reject_image "/usr/bin/llama-server is missing from the rootfs (BR2_PACKAGE_EMBRA_LLAMA_CPP in the defconfig; buildroot/Config.in sources the package)"
     [ -d "$bin" ] \
         || reject_image "the model server in the rootfs is not the build of the version its recipe names ($version): $bin is not there"
-    readelf="$(ls "$BUILDROOT_DIR"/output/host/bin/*-buildroot-linux-musl-readelf 2>/dev/null | head -n 1)"
-    objdump="$(ls "$BUILDROOT_DIR"/output/host/bin/*-buildroot-linux-musl-objdump 2>/dev/null | head -n 1)"
+    readelf="$(buildroot_tool readelf)"
+    objdump="$(buildroot_tool objdump)"
     { [ -n "$readelf" ] && [ -x "$readelf" ] && [ -n "$objdump" ] && [ -x "$objdump" ]; } \
         || reject_image "Buildroot's readelf and objdump are not under $BUILDROOT_DIR/output/host/bin: the model server's files cannot be read back"
 
@@ -1119,7 +1163,7 @@ assert_document_readers() {
     local tgt="$1" readelf poppler openjpeg f dyn name n
     local -a files
     # no match is an empty answer, refused by name below, never a silent stop
-    readelf="$(ls "$BUILDROOT_DIR"/output/host/bin/*-buildroot-linux-musl-readelf 2>/dev/null | head -n 1 || true)"
+    readelf="$(buildroot_tool readelf)"
     { [ -n "$readelf" ] && [ -x "$readelf" ]; } \
         || reject_image "Buildroot's readelf is not under $BUILDROOT_DIR/output/host/bin: the document readers' files cannot be read back"
     poppler="$(sed -n 's/^POPPLER_VERSION = \([^[:space:]]*\)$/\1/p' "$BUILDROOT_DIR/package/poppler/poppler.mk" 2>/dev/null)"

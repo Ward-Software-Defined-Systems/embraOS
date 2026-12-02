@@ -266,6 +266,153 @@ mod tests {
         assert!(post_build.contains("\nremove_build_records \"${TARGET_DIR}\"\n"));
     }
 
+    /// `scripts/lib/elf_check.py`, which the image checks run on the root
+    /// filesystem (`assert_rootfs_programs_load`) and on embra-init
+    /// (`assert_init_is_static`), on stand-in trees made of this host's own
+    /// glibc files: a program with its loader and its library passes, and
+    /// each rule is broken once (a missing library, a missing interpreter,
+    /// another loader than busybox's, a version the library does not
+    /// define, another machine, a link that leads out of the tree). Firmware
+    /// is passed over; a static program passes the static check and a
+    /// dynamic one does not.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn every_program_of_a_root_filesystem_finds_its_loader_its_libraries_and_their_versions() {
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+        use std::process::{Command, Output};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let checker = repo.join("scripts/lib/elf_check.py");
+        let root = std::env::temp_dir().join(format!("embra-elf-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // This host's glibc: /bin/true, its loader and libc.so.6, and a
+        // library that defines no GLIBC_ version (libgcc_s).
+        let host = |name: &str| -> PathBuf {
+            ["/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64"]
+                .iter()
+                .map(|d| Path::new(d).join(name))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("this host has no {name}"))
+                .canonicalize()
+                .unwrap()
+        };
+        let program = std::fs::read("/bin/true").unwrap();
+        let loader = std::fs::read(Path::new("/lib64/ld-linux-x86-64.so.2").canonicalize().unwrap()).unwrap();
+        let libc = std::fs::read(host("libc.so.6")).unwrap();
+        let libgcc = std::fs::read(host("libgcc_s.so.1")).unwrap();
+        let put = |tree: &Path, path: &str, bytes: &[u8]| {
+            let at = tree.join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, bytes).unwrap();
+        };
+        let tree = |name: &str| -> PathBuf {
+            let t = root.join(name);
+            put(&t, "/bin/busybox", &program);
+            put(&t, "/bin/true", &program);
+            put(&t, "/lib64/ld-linux-x86-64.so.2", &loader);
+            put(&t, "/lib/libc.so.6", &libc);
+            t
+        };
+        let run = |args: &[&str]| -> Output { Command::new("python3").arg("-I").arg(&checker).args(args).output().unwrap() };
+        let check = |t: &Path| -> (bool, String) {
+            let out = run(&["tree", t.to_str().unwrap(), "x86_64"]);
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        // Another machine: e_machine (bytes 18 and 19) set to AArch64's.
+        let mut foreign = program.clone();
+        foreign[18..20].copy_from_slice(&183u16.to_le_bytes());
+        // Another loader: the interpreter's path rewritten in place.
+        let mut other_loader = program.clone();
+        let interp = b"/lib64/ld-linux-x86-64.so.2";
+        let at = other_loader.windows(interp.len()).position(|w| w == interp).expect("/bin/true names its loader");
+        let musl = b"/lib/ld-musl-x86_64.so.1\0\0\0";
+        other_loader[at..at + interp.len()].copy_from_slice(musl);
+
+        let good = tree("good");
+        put(&good, "/lib/firmware/vendor/blob.bin", &foreign);
+        let (ok, said) = check(&good);
+        assert!(ok, "a program with its loader and its library starts: {said}");
+        assert!(said.starts_with("every program starts: "), "{said}");
+
+        let t = tree("no-library");
+        std::fs::remove_file(t.join("lib/libc.so.6")).unwrap();
+        let (ok, said) = check(&t);
+        assert!(!ok && said.contains("/bin/true: needs libc.so.6, which is in none of /lib64, /lib, /usr/lib64, /usr/lib in the tree"), "{said}");
+
+        let t = tree("no-loader");
+        std::fs::remove_file(t.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let (ok, said) = check(&t);
+        assert!(!ok && said.contains("/bin/true: its interpreter /lib64/ld-linux-x86-64.so.2 is not in the tree"), "{said}");
+
+        let t = tree("another-loader");
+        put(&t, "/usr/bin/stray", &other_loader);
+        put(&t, "/lib/ld-musl-x86_64.so.1", &loader);
+        let (ok, said) = check(&t);
+        assert!(!ok && said.contains("/usr/bin/stray: its interpreter /lib/ld-musl-x86_64.so.1 is not the image's loader (/bin/busybox's)"), "{said}");
+
+        let t = tree("old-library");
+        put(&t, "/lib/libc.so.6", &libgcc);
+        let (ok, said) = check(&t);
+        assert!(!ok && said.contains("of libc.so.6, which the tree's libc.so.6 does not define"), "{said}");
+
+        let t = tree("foreign");
+        put(&t, "/usr/bin/arm", &foreign);
+        let (ok, said) = check(&t);
+        assert!(!ok && said.contains("/usr/bin/arm: built for AArch64, not for the image's x86-64"), "{said}");
+
+        // Links are followed inside the tree, never on this host: an
+        // absolute link to the tree's /usr/lib passes, one to this host's
+        // own copy of the library does not.
+        let t = tree("links-inside");
+        std::fs::remove_file(t.join("lib/libc.so.6")).unwrap();
+        put(&t, "/usr/lib/libc.so.6", &libc);
+        symlink("/usr/lib/libc.so.6", t.join("lib/libc.so.6")).unwrap();
+        let (ok, said) = check(&t);
+        assert!(ok, "a link inside the tree is followed there: {said}");
+        let t = tree("links-outside");
+        std::fs::remove_file(t.join("lib/libc.so.6")).unwrap();
+        symlink(host("libc.so.6"), t.join("lib/libc.so.6")).unwrap();
+        let (ok, said) = check(&t);
+        assert!(!ok && said.contains("needs libc.so.6"), "a link to this host's library is not followed out of the tree: {said}");
+
+        // The static check: a program with no loader and no library passes.
+        let mut fixed = vec![0u8; 64 + 56];
+        fixed[..4].copy_from_slice(b"\x7fELF");
+        fixed[4] = 2; // 64-bit
+        fixed[5] = 1; // little-endian
+        fixed[6] = 1;
+        fixed[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        fixed[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+        fixed[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        fixed[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        fixed[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        fixed[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        let init = root.join("init");
+        std::fs::write(&init, &fixed).unwrap();
+        let out = run(&["static", init.to_str().unwrap(), "x86_64"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let out = run(&["static", "/bin/true", "x86_64"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("names the interpreter"));
+        let out = run(&["static", init.to_str().unwrap(), "aarch64"]);
+        assert!(!out.status.success(), "a static program of another machine is refused");
+
+        // Where the image build asks: the rootfs's checks and both scripts
+        // right after cargo; the readelf and objdump lookups name no C library.
+        let common = std::fs::read_to_string(repo.join("scripts/lib/image-common.sh")).unwrap();
+        assert!(common.contains("\n    [ -n \"$triple\" ] && assert_rootfs_programs_load \"$BUILDROOT_DIR/output/target\" \"$triple\"\n"));
+        assert!(common.contains("\n        assert_init_is_static \"target/$triple/release/embra-init\" \"$triple\"\n"));
+        assert!(!common.contains("-buildroot-linux-musl-readelf") && !common.contains("-buildroot-linux-musl-objdump"));
+        assert_eq!(common.matches("\"$(buildroot_tool readelf)\"").count(), 2);
+        for script in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+            let text = std::fs::read_to_string(repo.join(script)).unwrap();
+            let cargo = text.find("\n    cargo build ").unwrap();
+            let check = text.find("assert_init_is_static \"target/").or_else(|| text.find("assert_init_is_static target/")).unwrap();
+            assert!(cargo < check, "{script}: embra-init is checked right after cargo");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `clean_output_of_another_libc` (scripts/lib/image-common.sh), run on
     /// stand-in Buildroot trees: an output whose compiler was built for
     /// another C library than the defconfig names is removed whole and its

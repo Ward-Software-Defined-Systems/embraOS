@@ -170,6 +170,8 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # directory of this host, or the build stops here.
     assert_programs_name_no_builder_dir "$(cd "$(dirname "$0")/.." && pwd)" \
         target/x86_64-unknown-linux-musl/release crates/embra-web-ui/dist
+    # embra-init is the initramfs's /init: static, or the build stops here.
+    assert_init_is_static target/x86_64-unknown-linux-musl/release/embra-init x86_64-unknown-linux-musl
     # The release stamp beside the binaries: /etc/embraos-release in the image
     # and GRUB's slot line come from it (scripts/lib/image-common.sh).
     write_release_file x86_64-unknown-linux-musl "$STORAGE_ENGINE"

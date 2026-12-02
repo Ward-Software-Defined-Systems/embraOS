@@ -241,6 +241,10 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # a container.
     assert_programs_name_no_builder_dir "$(cd "$(dirname "$0")/.." && pwd)" \
         "target/$RUST_TARGET/release" crates/embra-web-ui/dist
+    # embra-init is the initramfs's /init: static, or the build stops here.
+    # A Mac has no python3 for certain; the rootfs's checks, which run in the
+    # container, read it again (assert_rootfs_invariants).
+    [ "$(uname -s)" = "Darwin" ] || assert_init_is_static "target/$RUST_TARGET/release/embra-init" "$RUST_TARGET"
     # The release stamp beside the binaries: /etc/embraos-release in the image
     # and GRUB's slot line come from it (scripts/lib/image-common.sh).
     write_release_file "$RUST_TARGET" "$STORAGE_ENGINE"
