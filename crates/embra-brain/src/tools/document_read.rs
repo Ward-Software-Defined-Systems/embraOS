@@ -190,6 +190,15 @@ fn window(path: &str, r: &Rendered, offset: usize, limit: usize) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    // A window that cuts the text ends at the end of its last whole line:
+    // a table's row, a heading or a line of prose is never split. A line
+    // longer than the window is cut at a character, as before.
+    if end < text.len()
+        && let Some(nl) = text[start..end].rfind('\n')
+        && nl > 0
+    {
+        end = start + nl + 1;
+    }
     let more = end < text.len() || r.cut;
 
     let mut about = vec![r.format.name().to_string()];
@@ -297,6 +306,12 @@ mod tests {
         // and the trailer names the page the cut is in.
         let said = document_read(&readers(&stand_ins), &path, None, None, 0, Some(30)).await;
         assert!(said.ends_with("\n[... more follows. Continue with offset=30; the cut is in page 1, which first=1 starts ]"), "{said}");
+        // A window that would split a line ends at the end of the last
+        // whole one; one inside a line longer than the window is cut at a
+        // character.
+        let said = document_read(&readers(&stand_ins), &path, None, None, 0, Some(28)).await;
+        assert!(said.contains("showing 0..24) ===\n"), "{said}");
+        assert!(said.ends_with("\n## Page 1\n\nIntroduction\n\n[... more follows. Continue with offset=24; the cut is in page 1, which first=1 starts ]"), "{said}");
         let said = document_read(&readers(&stand_ins), &path, None, None, 60, Some(30)).await;
         assert!(said.contains("showing 60..90) ===\n"), "{said}");
         assert!(said.ends_with("the cut is in page 2, which first=2 starts ]"), "{said}");
@@ -312,6 +327,30 @@ mod tests {
         assert!(said.starts_with(&format!("=== document {path} (PDF; 1 page; page 1; ")), "{said}");
         let said = document_read(&readers(&stand_ins), &path, Some(2), None, 0, None).await;
         assert_eq!(said, format!("document_read: {path} has 1 page; first=2 is past the last"));
+    }
+
+    /// A sheet's rows are lines: a window ends at the end of a row, so each
+    /// row it shows is whole, and the next window starts at the next row.
+    #[tokio::test]
+    async fn a_window_never_splits_a_row_of_a_sheet() {
+        let stand_ins = StandIns::new();
+        let dir = TempDir::new();
+        let path = dir.file("book.xlsx", &crate::media::documents::sheet::tests::xlsx());
+        let whole = document_read(&readers(&stand_ins), &path, Some(1), Some(1), 0, None).await;
+        let whole_text = whole.split_once(") ===\n").expect("a header").1.to_string();
+        let mut offset = 0;
+        let mut seen = String::new();
+        for _ in 0..20 {
+            let said = document_read(&readers(&stand_ins), &path, Some(1), Some(1), offset, Some(70)).await;
+            let body = said.split_once(") ===\n").expect("a header").1;
+            let (shown, rest) = body.split_once("\n[... ").map_or((body, None), |(a, b)| (a, Some(b)));
+            assert!(shown.ends_with('\n') || rest.is_none(), "a window that cuts ends at a line: {said}");
+            seen.push_str(shown);
+            let Some(rest) = rest else { break };
+            let next = rest.split("offset=").nth(1).expect("an offset").split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            offset = next.parse().unwrap();
+        }
+        assert_eq!(seen, whole_text, "the windows put back together are the sheet's text");
     }
 
     #[tokio::test]
