@@ -10,17 +10,20 @@ use std::fmt;
 /// Where the kernel publishes its command line.
 pub const PATH: &str = "/proc/cmdline";
 
-/// What PID 1 keeps of the environment the kernel hands init. The kernel
-/// sets `HOME` and `TERM` itself (`envp_init` in its `init/main.c`); every
-/// other `KEY=value` is one the boot line carried, since the kernel passes
-/// each undotted option with a value to init's environment, `PATH`
-/// included. embrad reads `EMBRA_PROVIDER`, the API keys and the bearers
-/// from its environment, and the C library's loader reads `LD_PRELOAD`,
-/// `LD_LIBRARY_PATH`, `LD_AUDIT` and `GLIBC_TUNABLES` before a dynamically
-/// linked program's own code runs. So embra-init starts embrad with these
-/// alone ([`kept_environment`]) and embrad scrubs its environment to them
-/// again: the boot line is a channel for `embra.*` knobs.
-pub const KEPT_AT_BOOT: [&str; 3] = ["PATH", "HOME", "TERM"];
+/// What PID 1 keeps of the environment the kernel hands init: the two
+/// variables the kernel sets itself, `HOME` and `TERM` (`envp_init` in its
+/// `init/main.c`). Every other `KEY=value` is one the boot line carried,
+/// since the kernel passes each undotted option with a value to init's
+/// environment. That includes a `PATH`, which the kernel never sets: none
+/// is kept, and a program started by its name alone is looked for in the C
+/// library's default directories. embrad reads `EMBRA_PROVIDER`, the API
+/// keys and the bearers from its environment, and the C library's loader
+/// reads `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` and `GLIBC_TUNABLES`
+/// before a dynamically linked program's own code runs. So embra-init
+/// starts embrad with these alone ([`kept_environment`]) and embrad scrubs
+/// its environment to them again: the boot line is a channel for `embra.*`
+/// knobs.
+pub const KEPT_AT_BOOT: [&str; 2] = ["HOME", "TERM"];
 
 /// Whether PID 1 keeps the variable `name` ([`KEPT_AT_BOOT`]).
 pub fn kept_at_boot(name: &str) -> bool {
@@ -866,15 +869,15 @@ mod boot_environment_tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
-    fn pid_one_keeps_path_home_and_term_from_the_boot_line_and_drops_the_rest() {
-        assert_eq!(KEPT_AT_BOOT, ["PATH", "HOME", "TERM"]);
+    fn pid_one_keeps_home_and_term_and_drops_the_rest_of_the_boot_line() {
+        assert_eq!(KEPT_AT_BOOT, ["HOME", "TERM"]);
         for kept in KEPT_AT_BOOT {
             assert!(kept_at_boot(kept), "{kept} is kept");
         }
         // The loader's variables, glibc's and musl's, are among the rest.
         for dropped in [
             "EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra",
-            "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_BIND_NOW", "LD_DEBUG", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "path", "PATH ", "=a", "",
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_BIND_NOW", "LD_DEBUG", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "PATH", "path", "HOME ", "=a", "",
         ] {
             assert!(!kept_at_boot(dropped), "{dropped} never reaches a service from the boot line");
         }
@@ -893,7 +896,7 @@ mod boot_environment_tests {
             (os("PATH"), os("/bin")),
         ];
         let (kept, dropped) = kept_environment(vars);
-        assert_eq!(kept, vec![(os("TERM"), OsString::from_vec(b"linux\xff".to_vec())), (os("HOME"), os("/")), (os("PATH"), os("/bin"))], "in their order, the values as they are");
-        assert_eq!(dropped, vec![os("LD_PRELOAD"), os("=a"), OsString::from_vec(b"N\xffAME".to_vec()), os("GLIBC_TUNABLES")]);
+        assert_eq!(kept, vec![(os("TERM"), OsString::from_vec(b"linux\xff".to_vec())), (os("HOME"), os("/"))], "in their order, the values as they are");
+        assert_eq!(dropped, vec![os("LD_PRELOAD"), os("=a"), OsString::from_vec(b"N\xffAME".to_vec()), os("GLIBC_TUNABLES"), os("PATH")]);
     }
 }

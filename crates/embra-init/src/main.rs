@@ -501,10 +501,10 @@ mod embrad_environment_tests {
     use super::embrad_environment;
     use std::ffi::{CString, OsString};
 
-    /// embrad starts with the kernel's HOME and TERM and a PATH, as
-    /// `KEY=value`, and with nothing else of what the boot line carried:
-    /// the loader's variables stay behind with the rest, named on the
-    /// console without their values.
+    /// embrad starts with the kernel's HOME and TERM, as `KEY=value`, and
+    /// with nothing else of what the boot line carried: the loader's
+    /// variables and a PATH stay behind with the rest, named on the console
+    /// without their values.
     #[test]
     fn embrad_starts_with_the_kept_variables_alone() {
         let os = |s: &str| OsString::from(s);
@@ -517,8 +517,8 @@ mod embrad_environment_tests {
         ]);
         assert_eq!(env, vec![CString::new("HOME=/").unwrap(), CString::new("TERM=linux").unwrap()]);
         assert_eq!(left, ["LD_PRELOAD", "GLIBC_TUNABLES", "ANTHROPIC_API_KEY"]);
-        let (env, left) = embrad_environment(vec![(os("PATH"), os("/bin:/usr/bin"))]);
-        assert_eq!((env, left.len()), (vec![CString::new("PATH=/bin:/usr/bin").unwrap()], 0));
+        let (env, left) = embrad_environment(vec![(os("PATH"), os("/embra/workspace/bin:/bin"))]);
+        assert_eq!((env.len(), left), (0, vec!["PATH".to_string()]), "a boot line's PATH is not kept");
     }
 
     /// The exec hands embrad that environment, never its own: `execv`
