@@ -206,7 +206,7 @@ pub enum DocumentRefusal {
     Protected { name: String },
     #[error("{name} could not be read as a {format}: {reason}")]
     Damaged { name: String, format: String, reason: String },
-    #[error("{name} is not a document embraOS reads (PDF, .docx, .xlsx, .xls, .pptx, .odt, .ods, .odp)")]
+    #[error("{name} is not a document embraOS reads (PDF, .docx, .xlsx, .xlsb, .xls, .pptx, .odt, .ods, .odp)")]
     NotADocument { name: String },
     /// A bound against hostile files, met: `what` names it.
     #[error("{name} {what}")]
@@ -595,9 +595,15 @@ mod tests {
             DocumentRefusal::Protected { name: "a.pdf".into() }.to_string(),
             "a.pdf is protected by a password; embraOS does not open protected documents. Save a copy without the password"
         );
+        let not_a_document = DocumentRefusal::NotADocument { name: "x.bin".into() }.to_string();
+        // The list names every format a reader takes.
+        for format in Format::ALL {
+            let named = if format == Format::Pdf { "PDF".to_string() } else { format!(".{}", format.extension()) };
+            assert!(not_a_document.contains(&format!(" {named},")) || not_a_document.contains(&format!(" {named})")) || not_a_document.contains(&format!("({named},")), "{named}");
+        }
         assert_eq!(
-            DocumentRefusal::NotADocument { name: "x.bin".into() }.to_string(),
-            "x.bin is not a document embraOS reads (PDF, .docx, .xlsx, .xls, .pptx, .odt, .ods, .odp)"
+            not_a_document,
+            "x.bin is not a document embraOS reads (PDF, .docx, .xlsx, .xlsb, .xls, .pptx, .odt, .ods, .odp)"
         );
         assert_eq!(
             DocumentRefusal::Damaged { name: "a.pdf".into(), format: "PDF".into(), reason: "Couldn't read xref table".into() }.to_string(),

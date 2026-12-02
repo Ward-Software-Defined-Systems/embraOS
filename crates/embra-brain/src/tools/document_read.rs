@@ -154,7 +154,7 @@ pub(crate) async fn document_read(readers: &Readers, path: &str, first: Option<u
     };
     let Some(kind) = opened.container else {
         return format!(
-            "document_read: {} file_read reads a text file and image_view an image.",
+            "document_read: {}. file_read reads a text file and image_view an image.",
             DocumentRefusal::NotADocument { name: path.to_string() }
         );
     };
@@ -343,7 +343,7 @@ mod tests {
         let text = dir.file("notes.md", b"# notes\n");
         assert_eq!(
             document_read(&readers(&stand_ins), &text, None, None, 0, None).await,
-            format!("document_read: {text} is not a document embraOS reads (PDF, .docx, .xlsx, .xls, .pptx, .odt, .ods, .odp) file_read reads a text file and image_view an image.")
+            format!("document_read: {text} is not a document embraOS reads (PDF, .docx, .xlsx, .xlsb, .xls, .pptx, .odt, .ods, .odp). file_read reads a text file and image_view an image.")
         );
         let said = document_read(&readers(&stand_ins), &dir.0.display().to_string(), None, None, 0, None).await;
         assert!(said.ends_with("is a directory; file_read lists it"), "{said}");
