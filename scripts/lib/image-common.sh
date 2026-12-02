@@ -290,6 +290,44 @@ remove_stale_package_dirs() {
     return 0
 }
 
+# clean_output_of_another_libc <buildroot dir> <defconfig>: Buildroot builds
+# its toolchain once, for the C library the configuration names, and every
+# package of the output against it; nothing in Buildroot notices that the
+# defconfig names another C library since, and the output would then hold a
+# toolchain and packages of one beside a configuration of the other. The C
+# library an output was built for is the one in its compiler's name
+# (output/host/bin/<arch>-buildroot-linux-<gnu|musl>-gcc). When that is not
+# the defconfig's, output/ is removed whole; the downloads (dl/) and the
+# checkout stay. An output without a compiler has built nothing against a C
+# library and is left as it is. A defconfig that names neither stops the
+# build, and nothing is removed.
+clean_output_of_another_libc() {
+    local br="$1" defconfig="$2" want have gcc
+    case "$(grep -E '^BR2_TOOLCHAIN_BUILDROOT_(GLIBC|MUSL)=y$' "$defconfig" 2>/dev/null)" in
+        BR2_TOOLCHAIN_BUILDROOT_GLIBC=y) want=gnu ;;
+        BR2_TOOLCHAIN_BUILDROOT_MUSL=y) want=musl ;;
+        *)
+            echo "ERROR: $defconfig names neither BR2_TOOLCHAIN_BUILDROOT_GLIBC=y nor BR2_TOOLCHAIN_BUILDROOT_MUSL=y" >&2
+            exit 1
+            ;;
+    esac
+    have=""
+    for gcc in "$br"/output/host/bin/*-buildroot-linux-*-gcc; do
+        [ -e "$gcc" ] || continue
+        case "${gcc##*/}" in
+            *-buildroot-linux-gnu-gcc) have="${have:+$have }gnu" ;;
+            *-buildroot-linux-musl-gcc) have="${have:+$have }musl" ;;
+            *) have="${have:+$have }other" ;;
+        esac
+    done
+    [ -n "$have" ] || return 0
+    if [ "$have" != "$want" ]; then
+        echo "=== Buildroot: the output was built for another C library ($have; the defconfig names $want): wiping output/ ==="
+        rm -rf "$br/output"
+    fi
+    return 0
+}
+
 # size_to_bytes <genimage size>: 64M, 1024M, 4G → bytes.
 size_to_bytes() {
     local s="$1" n unit

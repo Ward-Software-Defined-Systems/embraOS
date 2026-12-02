@@ -333,6 +333,10 @@ fi
     fi
 )
 
+# A defconfig that names another C library than the one the output's
+# toolchain was built for: the output is removed (scripts/lib/image-common.sh).
+clean_output_of_another_libc "$BUILDROOT_DIR" buildroot/configs/embraos_x86_64_defconfig
+
 # Clean stale Buildroot package caches so fresh binaries are picked up
 # Includes embraOS packages AND upstream packages whose config may have changed.
 # Then the target directory is repopulated from this configuration: Buildroot

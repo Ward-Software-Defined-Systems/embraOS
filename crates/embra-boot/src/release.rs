@@ -265,4 +265,96 @@ mod tests {
         let post_build = std::fs::read_to_string(repo.join("buildroot/board/embraos/post_build.sh")).unwrap();
         assert!(post_build.contains("\nremove_build_records \"${TARGET_DIR}\"\n"));
     }
+
+    /// `clean_output_of_another_libc` (scripts/lib/image-common.sh), run on
+    /// stand-in Buildroot trees: an output whose compiler was built for
+    /// another C library than the defconfig names is removed whole and its
+    /// downloads stay; an output of the same C library, and one with no
+    /// compiler yet, are left as they are; a defconfig that names neither
+    /// stops the build and removes nothing. Both image scripts call it.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_built_for_another_c_library_is_removed_and_one_built_for_the_same_is_kept() {
+        use std::path::PathBuf;
+        use std::process::{Command, Output};
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; clean_output_of_another_libc "$2" "$3""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let root = std::env::temp_dir().join(format!("embra-libc-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let defconfig = |name: &str, line: &str| -> PathBuf {
+            let path = root.join(name);
+            std::fs::write(&path, format!("BR2_x86_64=y\n{line}\nBR2_TOOLCHAIN_BUILDROOT_CXX=y\n")).unwrap();
+            path
+        };
+        let glibc = defconfig("glibc_defconfig", "BR2_TOOLCHAIN_BUILDROOT_GLIBC=y");
+        let musl = defconfig("musl_defconfig", "BR2_TOOLCHAIN_BUILDROOT_MUSL=y");
+        let neither = defconfig("neither_defconfig", "# BR2_TOOLCHAIN_BUILDROOT_GLIBC is not set");
+        let output = |name: &str, gcc: Option<&str>| -> PathBuf {
+            let br = root.join(name);
+            std::fs::create_dir_all(br.join("output/build/busybox-1.37.0")).unwrap();
+            std::fs::create_dir_all(br.join("dl/busybox")).unwrap();
+            std::fs::write(br.join("dl/busybox/busybox-1.37.0.tar.bz2"), "tarball").unwrap();
+            if let Some(gcc) = gcc {
+                std::fs::create_dir_all(br.join("output/host/bin")).unwrap();
+                std::fs::write(br.join("output/host/bin").join(gcc), "").unwrap();
+            }
+            br
+        };
+        let run = |br: &Path, defconfig: &Path| -> Output {
+            Command::new("bash")
+                .args(["-c", SHELL, "clean"])
+                .arg(&library)
+                .arg(br)
+                .arg(defconfig)
+                .output()
+                .unwrap()
+        };
+        let said = |out: &Output| format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+
+        let br = output("musl-output", Some("x86_64-buildroot-linux-musl-gcc"));
+        let out = run(&br, &glibc);
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(!br.join("output").exists(), "a musl output under a glibc defconfig is removed");
+        assert!(br.join("dl/busybox/busybox-1.37.0.tar.bz2").exists(), "the downloads stay");
+        assert!(said(&out).contains("built for another C library (musl; the defconfig names gnu)"), "{}", said(&out));
+
+        let br = output("gnu-output", Some("x86_64-buildroot-linux-gnu-gcc"));
+        let out = run(&br, &glibc);
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(br.join("output/build/busybox-1.37.0").exists(), "an output of the defconfig's C library stays");
+        assert_eq!(said(&out), "", "nothing is said when nothing is removed");
+        let out = run(&br, &musl);
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(!br.join("output").exists(), "the switch back removes the glibc output");
+
+        let br = output("aarch64-output", Some("aarch64-buildroot-linux-musl-gcc"));
+        assert!(run(&br, &glibc).status.success());
+        assert!(!br.join("output").exists(), "the aarch64 compiler's name is read the same way");
+
+        let br = output("no-compiler", None);
+        let out = run(&br, &glibc);
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(br.join("output/build/busybox-1.37.0").exists(), "an output with no compiler built nothing against a C library");
+
+        let br = output("unreadable-defconfig", Some("x86_64-buildroot-linux-gnu-gcc"));
+        let out = run(&br, &neither);
+        assert!(!out.status.success(), "a defconfig that names neither C library stops the build");
+        assert!(said(&out).contains("names neither BR2_TOOLCHAIN_BUILDROOT_GLIBC=y nor BR2_TOOLCHAIN_BUILDROOT_MUSL=y"), "{}", said(&out));
+        assert!(br.join("output/build/busybox-1.37.0").exists(), "and nothing is removed");
+
+        for (script, defconfig) in [
+            ("scripts/build-image.sh", "buildroot/configs/embraos_x86_64_defconfig"),
+            ("scripts/build-image-aarch64.sh", "\"buildroot/configs/$BUILDROOT_DEFCONFIG\""),
+        ] {
+            let text = std::fs::read_to_string(repo.join(script)).unwrap();
+            let call = format!("\nclean_output_of_another_libc \"$BUILDROOT_DIR\" {defconfig}\n");
+            let at = text.find(&call).unwrap_or_else(|| panic!("{script} calls clean_output_of_another_libc for its defconfig"));
+            let switch = text.find("git checkout \"$BUILDROOT_VERSION\"").unwrap();
+            let make = text.find("make BR2_EXTERNAL=\"$(pwd)/../buildroot\" ").unwrap();
+            assert!(switch < at && at < make, "{script}: after the version's checkout, before Buildroot's make");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
