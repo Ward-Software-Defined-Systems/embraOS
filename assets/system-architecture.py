@@ -261,7 +261,7 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
 ])
 slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initramfs /init = embra-init", KERNEL, [
     "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · Wi-Fi drivers as modules · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
-    "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console drawn in software",
+    "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console, on the GPU or in software",
     "on the kernel line: console=tty0 console=ttyS0 | ttyAMA0 · embra.slot=a|b",
     "embra-init (sync, no tokio): mounts proc, sys, dev → / from the slot's partition by GPT name (rootfs_a | rootfs_b), read-only → /embra/state from state → /embra/data from data → chroot → exec /sbin/embrad",
 ])
@@ -275,7 +275,7 @@ slab(Y_HOST, H_HOST, "Where it runs · one disk, converted or installed", QEMU, 
     "QEMU (run-qemu.sh, run-qemu-aarch64.sh): kvm | hvf · -m 4G · the firmware on pflash (EMBRA_BOOT=uefi, default) | -kernel + -initrd (direct) · -serial mon:stdio · EMBRA_VNC=1 gives the x86_64 VM a display",
     "-nic user: hostfwd 3345 → every host interface, 8443 → the host's loopback · QEMU's DHCP leases 10.0.2.15 · a bridged or a real NIC answers on 3345 and 8443; every other port listens on loopback alone",
     "hypervisors: vmware/embraos.ova and .vmdk (ESXi, Fusion) · hyper-v/embraos.vhdx (generation 2) · parallels/embraos.vmx with its VMDK · any of them, and bare metal: embraos.iso as a DVD or a USB stick",
-    "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 2 GiB each, an xz SquashFS with its kernel and initrds · state ext4 256 MiB · data ext4 4 GiB, grown at boot",
+    "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 4 GiB each, an xz SquashFS with its kernel and initrds · state ext4 256 MiB · data ext4 4 GiB, grown at boot",
 ])
 # embrad → trustd (the soul gate)
 arrow([(660, Y_EMBRAD), (660, 659)], "VerifySoul at boot", (668, 690), label_dy=0)
