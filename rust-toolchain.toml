@@ -11,7 +11,7 @@
 # `/guardian rebuild`), so it does not have to follow every bump here.
 #
 # Bump deliberately. A new compiler is a new clippy lint set, and CI denies
-# warnings: run the build, the tests, the musl cross-build, the Trunk build
+# warnings: run the build, the tests, the glibc cross-builds, the Trunk build
 # and clippy with `cargo +<new version>` before changing the number.
 [toolchain]
 channel = "1.98.1"
@@ -22,6 +22,4 @@ targets = [
     "wasm32-unknown-unknown",      # embra-web-ui (Trunk)
     "x86_64-unknown-linux-gnu",    # the OS binaries, x86_64 image
     "aarch64-unknown-linux-gnu",   # the OS binaries, aarch64 image
-    "x86_64-unknown-linux-musl",   # CI's musl cross-builds
-    "aarch64-unknown-linux-musl",  # CI's musl cross-builds
 ]

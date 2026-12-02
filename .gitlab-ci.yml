@@ -1,10 +1,11 @@
 # embraOS CI — Rust-level regression net.
 #
 # Ported from .github/workflows/ci.yml (2026-09-08) when the primary origin
-# moved to gitlab.ops.wsds. Scope: workspace tests, the musl static
-# cross-builds for both architectures (the ship path, minus Buildroot) with
-# the tests type-checked for those targets, the invariant guards and the
-# RustSec audit of both lockfiles. This complements —
+# moved to the internal GitLab. Scope: workspace tests, the cross-builds
+# against glibc for both architectures (the ship path minus Buildroot: the
+# programs linked by a toolchain with its own glibc, embra-init static) with
+# the tests type-checked for aarch64, the invariant guards and the RustSec
+# audit of both lockfiles. This complements —
 # never replaces — the local pipeline (build-image.sh → Buildroot → QEMU boot
 # against existing DATA), which remains the authority for image/runtime
 # validation.
@@ -20,8 +21,9 @@
 # because the port inherited three unstated dependencies on the old runner's
 # Ubuntu image: ~/.cargo on PATH, a preinstalled `file`, and LLVM packaged so
 # libclang could find its own builtin headers. The aarch64 job landed on
-# 2026-10-24 (#33) after a run of its commands on the build host; the musl.cc
-# toolchain-parity follow-up is still open.
+# 2026-10-24 (#33) after a run of its commands on the build host. The
+# cross-builds were musl's until the image's C library became glibc; each
+# glibc job's commands ran in this image on the build host before it landed.
 
 stages: [build, test]
 
@@ -208,142 +210,158 @@ test:
       n=$(cargo tree --locked -e features -i serde_json | grep -c preserve_order || true)
       test "$n" = "0" || { echo "serde_json preserve_order is enabled ($n mentions)" >&2; exit 1; }
 
-musl-cross:
+# The x86-64 ship path (scripts/build-image.sh Step 1, minus Buildroot): the
+# programs linked against glibc by a toolchain that carries its own, the way
+# export_image_toolchain (scripts/lib/image-common.sh) hands Buildroot's to
+# cargo. Bootlin's Buildroot-built toolchain stands in for the image's: gcc
+# 14.3.0 as there, glibc 2.41 where the image has 2.42. The compilers, ar and
+# ranlib of the triple go to the cc crate and the sysroot's headers to
+# bindgen; pkg-config finds nothing, so each C library is built from its
+# crate's source and linked in; the linker reaches rustc through
+# CARGO_ENCODED_RUSTFLAGS, which with --target is handed to the programs
+# alone (the triple is the runner's own, and the build scripts and
+# proc-macros run here). embra-init is built on its own and static, as the
+# initramfs's /init is. The tests are compiled and run for this triple by
+# `test`, so this job type-checks nothing.
+glibc-cross:
   stage: test
   timeout: 60m
   needs: [frontend]
   variables:
-    # Bootlin's Buildroot-built musl toolchain (gcc 14.3.0). The image builds
-    # use musl.cc instead; musl.cc refused GitHub's runner IPs, which is why
-    # CI diverged in the first place. On this self-hosted runner musl.cc is
-    # reachable, so exact-toolchain parity is now an open follow-up — land it
-    # only after this ported pipeline is proven green.
-    # Bump the sha256 AND the cache key together, deliberately.
-    BOOTLIN_SDK: "x86-64--musl--stable-2025.08-1"
-    BOOTLIN_SHA: "09fca3aa89540f1b01b5f4210d488cbeb00f522044c53e9989b1dd8a38076912"
-  # when: always mirrors the GitHub workflow's cache-on-failure intent. GitLab
-  # defaults to on_success, so a failed attempt saved nothing and re-downloaded
-  # the 78 MB SDK every iteration — which is exactly what the first two failed
-  # runs cost. A retry now starts from the previous attempt's progress.
+    # Bump the sha256 AND the cache key together, deliberately. Bootlin
+    # publishes <name>.sha256 beside each tarball; the pin is that file's
+    # value, and the download matched it when the pin was taken.
+    BOOTLIN_SDK: "x86-64--glibc--stable-2025.08-1"
+    BOOTLIN_SHA: "760acd5c3159448b618e237b61935335baada74fe0cdc0d7611826cb49b41c8c"
+    CROSS: "x86_64-buildroot-linux-gnu"
+  # when: always, so that a failed attempt keeps what it downloaded and built
+  # (GitLab saves a cache on success alone by default).
   cache:
-    - key: "musl-cargo-$CI_COMMIT_REF_SLUG"
+    - key: "glibc-cargo-$CI_COMMIT_REF_SLUG"
       paths: [.cargo/registry/index/, .cargo/registry/cache/, .cargo/git/db/]
       when: always
     - key:
         files: [Cargo.lock]
-        prefix: "musl-target-$RUST_TOOLCHAIN"
+        prefix: "glibc-target-$RUST_TOOLCHAIN"
       paths: [target/]
       when: always
-    - key: "bootlin-x86-64-musl-stable-2025.08-1"
+    - key: "bootlin-x86-64-glibc-stable-2025.08-1"
       paths: [.bootlin/]
       when: always
   script:
     - test -f crates/embra-web-ui/dist/index.html
-    # `file` is used by the shipped-binary check below and is NOT in the rust
-    # image's buildpack-deps:bookworm-scm base — without it that last step is a
-    # second exit-127 at the end of the longest job.
+    # `file` checks the programs below, and relocate-sdk.sh runs it; the rust
+    # image does not carry it.
     - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libclang-dev clang xz-utils curl file
-    - rustup target add x86_64-unknown-linux-musl
     - |
       set -eu
-      if [ ! -x ".bootlin/$BOOTLIN_SDK/bin/x86_64-buildroot-linux-musl-gcc" ]; then
+      if [ ! -x ".bootlin/$BOOTLIN_SDK/bin/$CROSS-gcc" ]; then
         url="https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/${BOOTLIN_SDK}.tar.xz"
         for i in 1 2 3; do
-          curl -fSL --connect-timeout 20 --max-time 600 -o /tmp/bootlin-musl.tar.xz "$url" && break
+          curl -fSL --connect-timeout 20 --max-time 600 -o /tmp/bootlin.tar.xz "$url" && break
           [ "$i" = 3 ] && exit 1
           echo "download attempt $i failed; retrying in $((i * 20))s"; sleep $((i * 20))
         done
-        echo "$BOOTLIN_SHA  /tmp/bootlin-musl.tar.xz" | sha256sum -c -
-        mkdir -p .bootlin && tar -xJf /tmp/bootlin-musl.tar.xz -C .bootlin
+        echo "$BOOTLIN_SHA  /tmp/bootlin.tar.xz" | sha256sum -c -
+        mkdir -p .bootlin && tar -xJf /tmp/bootlin.tar.xz -C .bootlin
       fi
       # Buildroot SDKs bake their build path into the compiler wrappers.
       # relocate-sdk.sh rewrites them for the extracted location; it is
-      # idempotent, so it runs on a cache hit too (CI_PROJECT_DIR is stable
-      # per runner+project, but re-running costs nothing and survives a move).
+      # idempotent, so it runs on a cache hit too.
       "./.bootlin/$BOOTLIN_SDK/relocate-sdk.sh"
     - |
       set -eu
-      # bindgen (run by rust-librocksdb-sys's build script) parses headers through
-      # libclang. stddef.h is a COMPILER BUILTIN living in clang's resource
-      # dir, not in any sysroot. For the HOST target clang falls back to GCC's
-      # include dir — which is why the `test` job builds this same crate
-      # fine — but targeting musl drops that fallback, and on Debian's layout
-      # libclang cannot resolve its own resource dir from the .so path. The
-      # Ubuntu image this was ported from happened to resolve it; bookworm
-      # does not. Point bindgen at the builtins explicitly, discovered rather
-      # than hardcoded so an image or LLVM bump does not silently re-break it.
+      # bindgen (run by rust-librocksdb-sys's build script) parses headers
+      # through libclang. stddef.h is a compiler builtin in clang's resource
+      # directory, which Debian's libclang does not find from its .so's path,
+      # so it is named, discovered rather than written out. The headers are
+      # the SDK's sysroot's, as the image build hands bindgen Buildroot's.
       RESOURCE_INC="$(clang -print-resource-dir)/include"
       test -f "$RESOURCE_INC/stddef.h" || {
         echo "clang builtin headers not found at $RESOURCE_INC" >&2; exit 1; }
-      export BINDGEN_EXTRA_CLANG_ARGS="-I$RESOURCE_INC"
+      SYSROOT="$CI_PROJECT_DIR/.bootlin/$BOOTLIN_SDK/$CROSS/sysroot"
+      # embra-init links static: glibc's static library, and the start file
+      # of a static PIE, which rustc makes it on x86-64.
+      for f in libc.a rcrt1.o; do
+        test -f "$SYSROOT/usr/lib/$f" || {
+          echo "no $f in the SDK's sysroot at $SYSROOT: embra-init links static" >&2; exit 1; }
+      done
+      export BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu="--sysroot=$SYSROOT -I$RESOURCE_INC"
     - |
       export PATH="$CI_PROJECT_DIR/.bootlin/$BOOTLIN_SDK/bin:$PATH"
-      export CC_x86_64_unknown_linux_musl=x86_64-buildroot-linux-musl-gcc
-      export CXX_x86_64_unknown_linux_musl=x86_64-buildroot-linux-musl-g++
-      export AR_x86_64_unknown_linux_musl=x86_64-buildroot-linux-musl-ar
-      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-buildroot-linux-musl-gcc
-      cargo build --release --target x86_64-unknown-linux-musl --locked
+      export CC_x86_64_unknown_linux_gnu="$CROSS-gcc"
+      export CXX_x86_64_unknown_linux_gnu="$CROSS-g++"
+      export AR_x86_64_unknown_linux_gnu="$CROSS-ar"
+      export RANLIB_x86_64_unknown_linux_gnu="$CROSS-ranlib"
+      export PKG_CONFIG_x86_64_unknown_linux_gnu=false LIBZ_SYS_STATIC=1
+      export CARGO_ENCODED_RUSTFLAGS="-Clinker=$CROSS-gcc"
+      cargo build --release --locked --target x86_64-unknown-linux-gnu --workspace --exclude embra-init
+      # The static link prints glibc's warnings that getaddrinfo and
+      # getpwuid_r, which std carries, need glibc's shared libraries when they
+      # are called: embra-init calls neither (no name lookup, no home
+      # directory), and neither do the parts of embra-boot it uses.
+      cargo rustc --release --locked --target x86_64-unknown-linux-gnu -p embra-init --bin embra-init -- -C target-feature=+crt-static
     - |
       set -eu
-      for bin in embra-init embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
-        p="target/x86_64-unknown-linux-musl/release/$bin"
+      d=target/x86_64-unknown-linux-gnu/release
+      test -x "$d/embra-init" || { echo "ERROR: missing binary: embra-init" >&2; exit 1; }
+      file "$d/embra-init" | grep -q -E 'static-pie linked|statically linked' || {
+        echo "ERROR: embra-init is not static: $(file "$d/embra-init")" >&2; exit 1; }
+      file "$d/embra-init"
+      for bin in embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
+        p="$d/$bin"
         test -x "$p" || { echo "ERROR: missing binary: $bin" >&2; exit 1; }
+        file "$p" | grep -q 'interpreter /lib64/ld-linux-x86-64.so.2' || {
+          echo "ERROR: $bin does not name glibc's loader: $(file "$p")" >&2; exit 1; }
         file "$p"
       done
-    # The tests are built and run under glibc (the `test` job), and the step
-    # above builds the programs alone, so a test that does not type-check
-    # under musl went unseen. Two did until 2026-11-22: libc's pthread_t is a
-    # pointer under musl and std's id of a thread an integer. The embra
-    # crates are therefore type-checked here with their tests, for the target
-    # the OS runs on. Checked, never run: the runner is not the target. The
-    # vendored database stays out: its tests are upstream's, and checking
-    # them would compile RocksDB once more, for the dev profile. The
-    # toolchain of the build above is still in the environment.
-    - cargo check --target x86_64-unknown-linux-musl --locked --all-targets --workspace --exclude wardsondb
 
-# The aarch64 ship path (scripts/build-image-aarch64.sh, minus Buildroot), with
-# Bootlin's aarch64 musl toolchain the way `musl-cross` uses the x86-64 one:
-# the same SDK family, the same relocation, the same bindgen resource dir, and
-# the SDK's sysroot for bindgen (the x86-64 job gets by on the host's headers;
-# an aarch64 cross-compile cannot). Validated once on the build host with these
-# exact commands before it landed (#33).
-musl-cross-aarch64:
+# The aarch64 ship path (scripts/build-image-aarch64.sh Step 1, minus
+# Buildroot), with Bootlin's aarch64 glibc toolchain the way `glibc-cross`
+# uses the x86-64 one: the same SDK family, relocation, bindgen resource
+# directory and sysroot, the same two-step build. The tests are compiled and
+# run for x86-64 alone (`test`), so the embra crates are type-checked here
+# with their tests for aarch64, where some of libc's types are not x86-64's
+# (`c_char` is unsigned): checked, never run, the runner not being the
+# target. The vendored database stays out: its tests are upstream's, and
+# checking them would compile RocksDB once more, for the dev profile.
+glibc-cross-aarch64:
   stage: test
   timeout: 90m
   needs: [frontend]
   variables:
-    # Bump the sha256 AND the cache key together, deliberately. Bootlin publishes
-    # no checksum file; this one was taken from the download on 2026-10-24.
-    BOOTLIN_SDK: "aarch64--musl--stable-2025.08-1"
-    BOOTLIN_SHA: "defba831ffa1175236f137069333e21ed46d4d19feb5080a90cf248b6fc2cb08"
-    CROSS: "aarch64-buildroot-linux-musl"
+    # Bump the sha256 AND the cache key together, deliberately; the pin is
+    # the value of Bootlin's <name>.sha256, which the download matched.
+    BOOTLIN_SDK: "aarch64--glibc--stable-2025.08-1"
+    BOOTLIN_SHA: "dfb47eee874eef9e8a7fc042eee4e0a183f444b6bcde6a82fef8f009918389c9"
+    CROSS: "aarch64-buildroot-linux-gnu"
   cache:
-    - key: "musl-aarch64-cargo-$CI_COMMIT_REF_SLUG"
+    - key: "glibc-aarch64-cargo-$CI_COMMIT_REF_SLUG"
       paths: [.cargo/registry/index/, .cargo/registry/cache/, .cargo/git/db/]
       when: always
     - key:
         files: [Cargo.lock]
-        prefix: "musl-aarch64-target-$RUST_TOOLCHAIN"
+        prefix: "glibc-aarch64-target-$RUST_TOOLCHAIN"
       paths: [target/]
       when: always
-    - key: "bootlin-aarch64-musl-stable-2025.08-1"
+    - key: "bootlin-aarch64-glibc-stable-2025.08-1"
       paths: [.bootlin/]
       when: always
   script:
     - test -f crates/embra-web-ui/dist/index.html
     - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libclang-dev clang xz-utils curl file
-    - rustup target add aarch64-unknown-linux-musl
+    - rustup target add aarch64-unknown-linux-gnu
     - |
       set -eu
       if [ ! -x ".bootlin/$BOOTLIN_SDK/bin/$CROSS-gcc" ]; then
         url="https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/${BOOTLIN_SDK}.tar.xz"
         for i in 1 2 3; do
-          curl -fSL --connect-timeout 20 --max-time 600 -o /tmp/bootlin-musl.tar.xz "$url" && break
+          curl -fSL --connect-timeout 20 --max-time 600 -o /tmp/bootlin.tar.xz "$url" && break
           [ "$i" = 3 ] && exit 1
           echo "download attempt $i failed; retrying in $((i * 20))s"; sleep $((i * 20))
         done
-        echo "$BOOTLIN_SHA  /tmp/bootlin-musl.tar.xz" | sha256sum -c -
-        mkdir -p .bootlin && tar -xJf /tmp/bootlin-musl.tar.xz -C .bootlin
+        echo "$BOOTLIN_SHA  /tmp/bootlin.tar.xz" | sha256sum -c -
+        mkdir -p .bootlin && tar -xJf /tmp/bootlin.tar.xz -C .bootlin
       fi
       "./.bootlin/$BOOTLIN_SDK/relocate-sdk.sh"
     - |
@@ -352,23 +370,37 @@ musl-cross-aarch64:
       test -f "$RESOURCE_INC/stddef.h" || {
         echo "clang builtin headers not found at $RESOURCE_INC" >&2; exit 1; }
       SYSROOT="$CI_PROJECT_DIR/.bootlin/$BOOTLIN_SDK/$CROSS/sysroot"
-      test -d "$SYSROOT/usr/include" || { echo "SDK sysroot not found at $SYSROOT" >&2; exit 1; }
-      export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="--sysroot=$SYSROOT -I$RESOURCE_INC"
+      # embra-init links static, a static executable on aarch64 (not a
+      # static PIE): glibc's static library.
+      test -f "$SYSROOT/usr/lib/libc.a" || {
+        echo "no libc.a in the SDK's sysroot at $SYSROOT: embra-init links static" >&2; exit 1; }
+      export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--sysroot=$SYSROOT -I$RESOURCE_INC"
     - |
       export PATH="$CI_PROJECT_DIR/.bootlin/$BOOTLIN_SDK/bin:$PATH"
-      export CC_aarch64_unknown_linux_musl="$CROSS-gcc"
-      export CXX_aarch64_unknown_linux_musl="$CROSS-g++"
-      export AR_aarch64_unknown_linux_musl="$CROSS-ar"
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$CROSS-gcc"
-      cargo build --release --target aarch64-unknown-linux-musl --locked
+      export CC_aarch64_unknown_linux_gnu="$CROSS-gcc"
+      export CXX_aarch64_unknown_linux_gnu="$CROSS-g++"
+      export AR_aarch64_unknown_linux_gnu="$CROSS-ar"
+      export RANLIB_aarch64_unknown_linux_gnu="$CROSS-ranlib"
+      export PKG_CONFIG_aarch64_unknown_linux_gnu=false LIBZ_SYS_STATIC=1
+      export CARGO_ENCODED_RUSTFLAGS="-Clinker=$CROSS-gcc"
+      cargo build --release --locked --target aarch64-unknown-linux-gnu --workspace --exclude embra-init
+      cargo rustc --release --locked --target aarch64-unknown-linux-gnu -p embra-init --bin embra-init -- -C target-feature=+crt-static
     - |
       set -eu
+      d=target/aarch64-unknown-linux-gnu/release
       for bin in embra-init embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
-        p="target/aarch64-unknown-linux-musl/release/$bin"
+        p="$d/$bin"
         test -x "$p" || { echo "ERROR: missing binary: $bin" >&2; exit 1; }
         file "$p" | grep -q 'ARM aarch64' || { echo "ERROR: $bin is not an aarch64 binary: $(file "$p")" >&2; exit 1; }
+      done
+      file "$d/embra-init" | grep -q -E 'static-pie linked|statically linked' || {
+        echo "ERROR: embra-init is not static: $(file "$d/embra-init")" >&2; exit 1; }
+      file "$d/embra-init"
+      for bin in embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
+        p="$d/$bin"
+        file "$p" | grep -q 'interpreter /lib/ld-linux-aarch64.so.1' || {
+          echo "ERROR: $bin does not name glibc's loader: $(file "$p")" >&2; exit 1; }
         file "$p"
       done
-    # As in `musl-cross`: the embra crates type-checked with their tests for
-    # this target, the vendored database left out.
-    - cargo check --target aarch64-unknown-linux-musl --locked --all-targets --workspace --exclude wardsondb
+    # The toolchain of the build above is still in the environment.
+    - cargo check --target aarch64-unknown-linux-gnu --locked --all-targets --workspace --exclude wardsondb
