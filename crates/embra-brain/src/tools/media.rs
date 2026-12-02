@@ -81,7 +81,10 @@ pub(crate) async fn pdf_page_view(
     if n == 0 {
         return Ok(ToolOutput::text(format!("image_view: {path} — page counts from 1; page=1 is the first")));
     }
-    let info = match poppler.info(path, Input::File(file), Some(n)).await {
+    // The count first, from pdfinfo asked for no page: asked for a page past
+    // the last, pdfinfo stops on its range ("Wrong page range given")
+    // before it counts anything.
+    let info = match poppler.info(path, Input::File(file), None).await {
         Ok(info) => info,
         Err(refusal) => return Ok(ToolOutput::text(format!("image_view: {refusal}"))),
     };
@@ -91,7 +94,18 @@ pub(crate) async fn pdf_page_view(
             documents::counted(info.pages, "pages")
         )));
     }
-    let dpi = picture_dpi(info.page_size);
+    // The page's own size sets its resolution: the first page's came with
+    // the count; another page's is asked for, and the first page's stands
+    // in when that answer has none.
+    let page_size = if n == 1 {
+        info.page_size
+    } else {
+        match poppler.info(path, Input::File(file), Some(n)).await {
+            Ok(page) => page.page_size.or(info.page_size),
+            Err(_) => info.page_size,
+        }
+    };
+    let dpi = picture_dpi(page_size);
     let mut drawn = None;
     for jpeg in [false, true] {
         match poppler.picture(path, Input::File(file), n, dpi, jpeg, crate::media::MEDIA_GENERATED_RAW_MAX).await {
@@ -639,7 +653,9 @@ mod tests {
     /// normalized like any image and comes back as PNG too.
     /// A PDF's page drawn by Poppler (a stand-in here) is shown as any
     /// image; a PDF without page says how to ask, and a page past the last
-    /// is refused with the count.
+    /// is refused with the count before pdfinfo is asked for that page: the
+    /// stand-in, as the real program does, stops on a page past the last
+    /// with "Wrong page range given" and status 99.
     #[tokio::test]
     async fn image_view_shows_a_pdfs_page_as_a_picture_and_says_how_to_ask_for_one() {
         let dir = TempDir::new();
@@ -650,21 +666,45 @@ mod tests {
         std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
         let path = pdf.display().to_string();
         let file = std::fs::File::open(&pdf).unwrap();
-        stand_ins.answer("pdfinfo", b"Pages:           2\nPage    1 size:  612 x 792 pts (letter)\n", "", 0);
+        stand_ins.answer("pdfinfo", b"Pages:           2\nPage size:      612 x 792 pts (letter)\n", "", 0);
         stand_ins.answer("pdftoppm", &crate::media::ingest::tests::png_fixture(40, 52), "", 0);
+        let past_the_last = |pages: u32| {
+            let d = stand_ins.dir.display();
+            format!(
+                "n=$(sed -n '/^-f$/{{n;p;}}' {d}/pdfinfo.args); if [ -n \"$n\" ] && [ \"$n\" -gt {pages} ]; then echo \"Command Line Error: Wrong page range given: the first page ($n) can not be after the last page ({pages}).\" >&2; exit 99; fi"
+            )
+        };
+        stand_ins.then_run("pdfinfo", &past_the_last(2));
 
         let out = pdf_page_view(&store, &poppler, &path, &file, Some(1), 1, "s").await.unwrap();
         assert_eq!(out.images.len(), 1);
         assert_eq!((out.images[0].width, out.images[0].height), (40, 52));
         assert!(out.text.starts_with(&format!("=== image {path}, page 1 of 2 at 150 dpi (40×52; ")), "{}", out.text);
         assert_eq!(stand_ins.args("pdftoppm"), ["-f", "1", "-l", "1", "-r", "150", "-png", "-"]);
-        assert_eq!(stand_ins.args("pdfinfo"), ["-enc", "UTF-8", "-f", "1", "-l", "1", "-"]);
+        assert_eq!(stand_ins.args("pdfinfo"), ["-enc", "UTF-8", "-"], "the first page's size came with the count");
+        // Another page: its own size is asked for.
+        let out = pdf_page_view(&store, &poppler, &path, &file, Some(2), 1, "s").await.unwrap();
+        assert!(out.text.starts_with(&format!("=== image {path}, page 2 of 2 at 150 dpi (40×52; ")), "{}", out.text);
+        assert_eq!(stand_ins.args("pdfinfo"), ["-enc", "UTF-8", "-f", "2", "-l", "2", "-"]);
+        assert_eq!(stand_ins.args("pdftoppm"), ["-f", "2", "-l", "2", "-r", "150", "-png", "-"]);
 
         let out = pdf_page_view(&store, &poppler, &path, &file, None, 1, "s").await.unwrap();
         assert!(out.images.is_empty());
         assert_eq!(out.text, format!("image_view: {path} is a PDF: ask with page=n for one of its pages as a picture (page=1 is the first); document_read reads its text"));
         let out = pdf_page_view(&store, &poppler, &path, &file, Some(3), 1, "s").await.unwrap();
         assert_eq!(out.text, format!("image_view: {path} has 2 pages; page=3 is past the last"));
+        assert_eq!(stand_ins.args("pdfinfo"), ["-enc", "UTF-8", "-"], "refused on the count: pdfinfo was not asked for page 3");
+        // One page is one page; a page whose size pdfinfo does not give is
+        // drawn at the first page's.
+        stand_ins.answer("pdfinfo", b"Pages:           1\nPage size:      612 x 792 pts (letter)\n", "", 0);
+        stand_ins.then_run("pdfinfo", &past_the_last(1));
+        let out = pdf_page_view(&store, &poppler, &path, &file, Some(2), 1, "s").await.unwrap();
+        assert_eq!(out.text, format!("image_view: {path} has 1 page; page=2 is past the last"));
+        stand_ins.answer("pdfinfo", b"Pages:           3\nPage size:      612 x 792 pts (letter)\n", "", 0);
+        stand_ins.then_run("pdfinfo", &past_the_last(1));
+        let out = pdf_page_view(&store, &poppler, &path, &file, Some(3), 1, "s").await.unwrap();
+        assert!(out.text.starts_with(&format!("=== image {path}, page 3 of 3 at 150 dpi (40×52; ")), "{}", out.text);
+        stand_ins.then_run("pdfinfo", ":");
         // A protected PDF is said as Poppler says it.
         stand_ins.answer("pdfinfo", b"", "Command Line Error: Incorrect password\n", 1);
         let out = pdf_page_view(&store, &poppler, &path, &file, Some(1), 1, "s").await.unwrap();
