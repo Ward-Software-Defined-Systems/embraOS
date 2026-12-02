@@ -499,7 +499,8 @@ fn pill_state_word(state: &str) -> &'static str {
 }
 
 /// Bar+number meter pill — used for CPU and memory utilization.
-fn meter_pill(label: &'static str, pct: f64, tooltip: String) -> impl IntoView {
+fn meter_pill(label: impl Into<String>, pct: f64, tooltip: String) -> impl IntoView {
+    let label = label.into();
     let sev = severity_pct(pct);
     view! {
         <span class=format!("pill meter {sev}") title=tooltip>
@@ -536,6 +537,52 @@ fn fs_tooltip(used: Option<u64>, total: Option<u64>, mount: &str) -> String {
         fmt_compact_bytes(used),
         fmt_compact_bytes(total)
     )
+}
+
+/// A GPU's pill's name: `GPU` on a machine with one, `GPU0`, `GPU1`… on a
+/// machine with several, in the order the meter sends them (PCI order).
+fn gpu_label(index: usize, count: usize) -> String {
+    if count == 1 { "GPU".to_string() } else { format!("GPU{index}") }
+}
+
+/// A GPU's pill's tooltip: its name where the driver gives one, the driver
+/// and the PCI address, its memory where the driver says, and the word
+/// `asleep` for one that was not read.
+fn gpu_tooltip(gpu: &crate::status::GpuMetric) -> String {
+    let mut parts = Vec::new();
+    if let Some(name) = gpu.name.as_deref().filter(|n| !n.is_empty()) {
+        parts.push(name.to_string());
+    }
+    parts.push(format!("{} at {}", gpu.driver, gpu.id));
+    if gpu.asleep {
+        parts.push("asleep (not read, so as not to wake it)".to_string());
+    }
+    if let (Some(used), Some(total)) = (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+        parts.push(format!("VRAM {} / {}", fmt_compact_bytes(used), fmt_compact_bytes(total)));
+    }
+    if let (Some(used), Some(total)) = (gpu.gtt_used_bytes, gpu.gtt_total_bytes) {
+        parts.push(format!("GTT {} / {}", fmt_compact_bytes(used), fmt_compact_bytes(total)));
+    }
+    parts.join(" · ")
+}
+
+/// A GPU's pill: the meter of how busy it is, or, for a GPU asleep or not
+/// yet read twice, its name and a word in the meter's own classes.
+fn gpu_pill(label: String, gpu: &crate::status::GpuMetric) -> AnyView {
+    let tooltip = gpu_tooltip(gpu);
+    match (gpu.asleep, gpu.busy_pct) {
+        (false, Some(pct)) => meter_pill(label, pct, tooltip).into_any(),
+        (asleep, _) => {
+            let word = if asleep { "asleep" } else { "…" };
+            view! {
+                <span class="pill meter" title=tooltip>
+                    <span class="meter-name">{label}</span>
+                    <span class="meter-num">{word}</span>
+                </span>
+            }
+            .into_any()
+        }
+    }
 }
 
 /// Dot pill for load average — no bar (load has no natural ceiling),
@@ -961,7 +1008,11 @@ pub fn App() -> impl IntoView {
                             sys.load15.unwrap_or(0.0),
                             sys.cpu_count,
                         ));
-                        Some(view! { <>{cpu}{mem}{data}{state_fs}{load}</> })
+                        let count = sys.gpus.len();
+                        let gpus = sys.gpus.iter().enumerate()
+                            .map(|(i, gpu)| gpu_pill(gpu_label(i, count), gpu))
+                            .collect_view();
+                        Some(view! { <>{cpu}{mem}{gpus}{data}{state_fs}{load}</> })
                     }}
                                 </div>
                 {move || guide.get().then(|| view! {
@@ -1241,6 +1292,36 @@ pub fn App() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU pill is `GPU` on a machine with one and numbered on one with
+    /// several.
+    #[test]
+    fn a_gpu_pill_is_named_gpu_alone_and_numbered_among_several() {
+        assert_eq!(gpu_label(0, 1), "GPU");
+        assert_eq!((gpu_label(0, 2), gpu_label(1, 2)), ("GPU0".to_string(), "GPU1".to_string()));
+    }
+
+    /// The tooltip names the GPU, its driver and PCI address, its memory
+    /// where the driver says, and says a sleeping GPU was not read.
+    #[test]
+    fn a_gpu_pills_tooltip_names_the_gpu_its_memory_and_its_sleep() {
+        let amd = crate::status::GpuMetric {
+            id: "0000:c5:00.0".into(),
+            driver: "amdgpu".into(),
+            name: Some("AMD Radeon 8060S".into()),
+            busy_pct: Some(12.0),
+            vram_used_bytes: Some(1 << 30),
+            vram_total_bytes: Some(16 << 30),
+            gtt_used_bytes: Some(256 << 20),
+            gtt_total_bytes: Some(64 << 30),
+            ..Default::default()
+        };
+        assert_eq!(gpu_tooltip(&amd), "AMD Radeon 8060S · amdgpu at 0000:c5:00.0 · VRAM 1.0 GB / 16.0 GB · GTT 256 MB / 64.0 GB");
+        let intel = crate::status::GpuMetric { id: "0000:00:02.0".into(), driver: "i915".into(), busy_pct: Some(3.0), ..Default::default() };
+        assert_eq!(gpu_tooltip(&intel), "i915 at 0000:00:02.0", "no memory figures: none said");
+        let asleep = crate::status::GpuMetric { id: "0000:03:00.0".into(), driver: "amdgpu".into(), asleep: true, ..Default::default() };
+        assert!(gpu_tooltip(&asleep).contains("asleep"));
+    }
 
     /// A name the machine takes (embra-web's `valid_backup_name`, and never
     /// an unfinished entry's).

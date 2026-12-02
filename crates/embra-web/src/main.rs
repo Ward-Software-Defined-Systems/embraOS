@@ -19,6 +19,7 @@ mod backups;
 mod ca;
 mod chat_bridge;
 mod files;
+mod gpu_meter;
 mod media;
 mod models;
 mod config;
@@ -110,6 +111,8 @@ async fn main() -> anyhow::Result<()> {
         // One subscription to the brain's tool-call feed per process, kept
         // as a backlog and fanned out to every `/ws/tools` socket.
         tools: ToolFeed::spawn(cfg.apid_addr.clone()),
+        // The GPUs' readings for the status strip, every five seconds.
+        gpus: gpu_meter::GpuMeter::spawn(),
         token,
         backups_root: Arc::from(std::path::Path::new(backups::BACKUPS_ROOT)),
         theme_file: Arc::from(std::path::Path::new(embra_tools_core::theme::STATE_FILE)),

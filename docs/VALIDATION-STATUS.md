@@ -88,6 +88,7 @@ x86_64 under QEMU on Linux is the reference platform: what the manual describes 
 | A console on the GPU that stops within its first 30 seconds is drawn in software for the rest of the boot, and the boot console says so | QEMU, through the test build (a launcher without the GLES renderer's software frames ended at its first frame, and one whose renderer could not be started again ended; each time the console came back in software, embrad's line on the boot console) | |
 | A renderer that cannot be started again ends the launcher, and embrad starts the launcher again | QEMU's standard VGA, on the GPU path through the test build and on the software path (the renderer killed five times within half a second: cog's two lines, the launcher started again, the page back) | |
 | A connector of the console's card that reports a display without an EDID, beside one whose display sent its EDID, is switched off for the boot | | the GMKtec EVO-X2 (its DP-1) |
+| The GPU meter in the web console's strip: a pill for each GPU whose driver embra-web reads (AMD's, Intel's), numbered when there are several, its memory in its tooltip, `asleep` for a GPU in its power-saving state, which is not woken to be read; none for a virtual machine's card | QEMU (standard VGA, virtio-gpu and a firmware framebuffer: no GPU pill, the strip as before but for the live figures; `/api/status` names no GPU) | the EVO-X2 (amdgpu); a machine with an Intel GPU (i915) |
 
 ## The network
 

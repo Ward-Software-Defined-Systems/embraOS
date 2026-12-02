@@ -49,6 +49,39 @@ pub struct SystemMetrics {
     pub state_total_bytes: Option<u64>,
     #[serde(default)]
     pub state_used_bytes: Option<u64>,
+    /// One a GPU the machine's meter reads (embra-web's `gpu_meter.rs`):
+    /// none on a machine without one, a virtual machine's among them.
+    #[serde(default)]
+    pub gpus: Vec<GpuMetric>,
+}
+
+/// One GPU's reading, as `/api/status` sends it in `system.gpus` (embra-web
+/// pins the names: `the_gpu_readings_json_shape_is_pinned`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GpuMetric {
+    /// The PCI address: `0000:c5:00.0`.
+    #[serde(default)]
+    pub id: String,
+    /// The kernel driver: `amdgpu`, `i915`, `xe`.
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// How busy it is, 0 to 100; none until the meter has two samples, and
+    /// none for a GPU that is asleep.
+    #[serde(default)]
+    pub busy_pct: Option<f64>,
+    /// Its runtime power state is suspended: it was not read.
+    #[serde(default)]
+    pub asleep: bool,
+    #[serde(default)]
+    pub vram_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub vram_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub gtt_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub gtt_total_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

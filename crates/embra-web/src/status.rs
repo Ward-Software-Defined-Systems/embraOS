@@ -226,6 +226,9 @@ fn collect_system_metrics(state: &AppState) -> Value {
         "state_pct": state_pct,
         "state_total_bytes": state_fs.map(|s| s.total_bytes),
         "state_used_bytes": state_fs.map(|s| s.used_bytes()),
+        // One a GPU the meter reads (`gpu_meter.rs`); none on a machine
+        // without one, a virtual machine's among them.
+        "gpus": state.gpus.readings(),
     })
 }
 

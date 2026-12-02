@@ -31,6 +31,9 @@ pub struct AppState {
     /// bounded backlog and fanned out to every `/ws/tools` socket
     /// (`tool_feed.rs`).
     pub tools: ToolFeed,
+    /// The GPUs' last readings (`gpu_meter.rs`), sampled every five
+    /// seconds: `system.gpus` of `/api/status`. None in a test.
+    pub gpus: crate::gpu_meter::GpuMeter,
     /// The access token (`access.rs`): every request on `:3345`
     /// carries it, in the query once and in a cookie after.
     pub token: Arc<str>,
@@ -91,6 +94,7 @@ impl AppState {
             apid_addr: "http://127.0.0.1:1".to_string(),
             activity: ActivityFeed::new(),
             tools: ToolFeed::new(),
+            gpus: crate::gpu_meter::GpuMeter::default(),
             token: Arc::from("0123456789abcdef0123456789abcdef"),
             backups_root: Arc::from(std::env::temp_dir().as_path()),
             updater: Arc::from(std::path::Path::new("/nonexistent/embra-update")),
