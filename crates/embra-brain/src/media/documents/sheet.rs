@@ -344,7 +344,36 @@ pub(crate) mod tests {
             let r = rendered(&zip_of(&[("mimetype", mimetype.as_bytes()), ("content.xml", content), ("META-INF/manifest.xml", manifest.as_bytes())]));
             assert_eq!((r.format, r.parts), (Format::Ods, Some(1)), "{mimetype}");
             assert!(r.text.contains("## Sheet 1: Counts") && r.text.contains("Site") && r.text.contains('3'), "{mimetype}: {}", r.text);
+            assert_eq!(r.title, None, "no meta.xml, no title");
         }
+        // Its title, from meta.xml, as an OpenDocument text's.
+        let meta = br#"<office:document-meta xmlns:office="o" xmlns:dc="dc"><office:meta><dc:title>Site counts</dc:title></office:meta></office:document-meta>"#;
+        let mimetype = "application/vnd.oasis.opendocument.spreadsheet";
+        let manifest = format!(r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="{mimetype}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#);
+        let r = rendered(&zip_of(&[("mimetype", mimetype.as_bytes()), ("content.xml", content), ("meta.xml", meta), ("META-INF/manifest.xml", manifest.as_bytes())]));
+        assert_eq!(r.title.as_deref(), Some("Site counts"));
+    }
+
+    /// A workbook's title is its core properties' (`docProps/core.xml`).
+    #[test]
+    fn a_workbooks_title_is_read_from_its_core_properties() {
+        let core = br#"<cp:coreProperties xmlns:cp="cp" xmlns:dc="dc"><dc:title>Quarterly results</dc:title></cp:coreProperties>"#;
+        let bytes = xlsx();
+        let mut parts: Vec<(String, Vec<u8>)> = {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            (0..archive.len())
+                .map(|i| {
+                    let mut f = archive.by_index(i).unwrap();
+                    let mut b = Vec::new();
+                    std::io::Read::read_to_end(&mut f, &mut b).unwrap();
+                    (f.name().expect("a part's name").to_string(), b)
+                })
+                .collect()
+        };
+        parts.push(("docProps/core.xml".to_string(), core.to_vec()));
+        let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        assert_eq!(rendered(&zip_of(&refs)).title.as_deref(), Some("Quarterly results"));
+        assert_eq!(rendered(&xlsx()).title, None);
     }
 
     /// A workbook of two sheets, the second hidden; dates by the built-in

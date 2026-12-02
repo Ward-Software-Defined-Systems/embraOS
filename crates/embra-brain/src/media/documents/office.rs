@@ -462,7 +462,15 @@ fn read_zip(bytes: &[u8], request: &Request) -> Result<Rendered, Refusal> {
             return Err(Refusal::Protected);
         }
         return match format {
-            Format::Ods => super::sheet::read(bytes, format, request),
+            // A spreadsheet's title is in its meta.xml, as a text's and a
+            // presentation's are (`odf::read` reads theirs).
+            Format::Ods => {
+                let mut rendered = super::sheet::read(bytes, format, request)?;
+                if let Some(meta) = archive.text("meta.xml")? {
+                    rendered.title = first_text(&meta, b"title", format)?;
+                }
+                Ok(rendered)
+            }
             _ => super::odf::read(&mut archive, format, request),
         };
     }
