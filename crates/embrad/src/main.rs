@@ -32,6 +32,7 @@ mod boot;
 mod ca_bundle;
 mod clock;
 mod console;
+mod display;
 mod modes;
 mod mount;
 mod native_model;

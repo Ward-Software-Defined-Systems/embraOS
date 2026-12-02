@@ -120,6 +120,31 @@ impl KioskPaint {
         }
     }
 }
+/// Whether the display console draws on the machine's GPU. It does by
+/// default wherever the image carries a Mesa driver for the card it shows
+/// (embrad's display profile); `embra.kioskgpu=off` draws it in software,
+/// through Mesa's kms_swrast, for one boot.
+pub const KIOSK_GPU_KEY: &str = "embra.kioskgpu";
+
+/// What `embra.kioskgpu=` asks of the display console's drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KioskGpu {
+    /// On the GPU wherever the image has the card's driver: the default.
+    On,
+    /// In software on any card.
+    Off,
+}
+
+impl KioskGpu {
+    /// `on` or `off`, and nothing else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
 /// The installation medium, instead of the scan (`embra.media=/dev/sr0`).
 pub const MEDIA_KEY: &str = "embra.media";
 /// The time server embrad asks at boot (`embra.ntp=<host>[:<port>]`), or
@@ -427,6 +452,12 @@ impl Cmdline {
     pub fn kiosk_paint(&self) -> KioskPaint {
         self.values(KIOSK_PAINT_KEY).filter_map(KioskPaint::parse).last().unwrap_or(KioskPaint::Gpu)
     }
+
+    /// `embra.kioskgpu=on|off`, whether the display console draws on the
+    /// GPU; the last value that is one of the two, and on without one.
+    pub fn kiosk_gpu(&self) -> KioskGpu {
+        self.values(KIOSK_GPU_KEY).filter_map(KioskGpu::parse).last().unwrap_or(KioskGpu::On)
+    }
 }
 
 impl Cmdline {
@@ -689,10 +720,26 @@ mod display_console_tests {
         let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
         let start = menu.find("menuentry \"Command-line knobs\"").expect("the entry");
         let list = &menu[start..start + menu[start..].find("\n    }\n").expect("the entry's end")];
-        for key in [KIOSK_KEY, KEYBOARD_KEY, KIOSK_MODE_KEY, KIOSK_SCALE_KEY, KIOSK_PAINT_KEY] {
+        for key in [KIOSK_KEY, KEYBOARD_KEY, KIOSK_MODE_KEY, KIOSK_SCALE_KEY, KIOSK_PAINT_KEY, KIOSK_GPU_KEY] {
             assert!(list.lines().any(|l| l.trim_start().starts_with(&format!("echo \"  {key}="))), "the list has no line for {key}");
         }
         assert!(list.contains(&format!("echo \"  {KIOSK_PAINT_KEY}=cpu ")), "the one value that asks for something");
+        assert!(list.contains(&format!("echo \"  {KIOSK_GPU_KEY}=off ")), "the one value that asks for something");
+    }
+
+    /// The display console draws on the GPU unless the line says `off`, and
+    /// a value that is neither word asks nothing.
+    #[test]
+    fn the_gpu_drawing_knob_takes_on_or_off_and_the_last_well_formed_one_wins() {
+        assert_eq!(Cmdline::parse("embra.web=1").kiosk_gpu(), KioskGpu::On, "without the knob");
+        assert_eq!(Cmdline::parse("embra.kioskgpu=on").kiosk_gpu(), KioskGpu::On);
+        assert_eq!(Cmdline::parse("embra.kioskgpu=off").kiosk_gpu(), KioskGpu::Off);
+        assert_eq!(Cmdline::parse("embra.kioskgpu=on embra.kioskgpu=off").kiosk_gpu(), KioskGpu::Off, "the last occurrence");
+        assert_eq!(Cmdline::parse("embra.kioskgpu=off embra.kioskgpu=on").kiosk_gpu(), KioskGpu::On);
+        for line in ["embra.kioskgpu=OFF", "embra.kioskgpu=0", "embra.kioskgpu=", "embra.kioskgpu=no", "embra.kioskgpu=off,on"] {
+            assert_eq!(Cmdline::parse(line).kiosk_gpu(), KioskGpu::On, "{line}");
+        }
+        assert_eq!(Cmdline::parse("embra.kioskgpu=off embra.kioskgpu=maybe").kiosk_gpu(), KioskGpu::Off, "a word that is neither is passed over");
     }
 
     /// The display console draws as WebKit does by default unless the line

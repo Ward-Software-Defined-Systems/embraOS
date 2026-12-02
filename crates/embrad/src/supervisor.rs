@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tracing::{info, warn, error};
 
+use crate::display::{GPU_TRIAL, Profile, Software};
 use embra_boot::{Cmdline, KioskMode, KioskPaint};
 
 /// WardSONDB's data directory on DATA: the `--data-dir` the database is
@@ -138,6 +139,14 @@ pub struct Supervisor {
     /// The display console is registered (udevd and embra-kiosk after
     /// embra-web): the banner says so.
     kiosk: bool,
+    /// The card the display console shows, and how it is drawn there
+    /// (`display.rs`): the banner names both, and a console on the GPU that
+    /// stops within its trial is drawn in software for the rest of the boot.
+    kiosk_card: Option<crate::display::Card>,
+    kiosk_profile: Option<Profile>,
+    /// Where the device nodes are (`/dev/dri`; a test build reads none of
+    /// the host's).
+    dev_dri: PathBuf,
     /// The model server of native models (experimental): no service of the
     /// list above, kept by the reconcile loop's tick as the settings on
     /// STATE say (`native_model.rs`).
@@ -163,6 +172,9 @@ impl Supervisor {
             model_server: crate::native_model::Keeper::new(cmdline.native()),
             cmdline,
             kiosk: false,
+            kiosk_card: None,
+            kiosk_profile: None,
+            dev_dri: dev_dri_dir(),
         }
     }
 
@@ -434,6 +446,23 @@ impl Supervisor {
                         restart_policy: RestartPolicy::default(),
                         essential: false,
                     });
+                    // The card the console shows and how it is drawn there
+                    // (display.rs). A connector of that card that reports a
+                    // display which never answered is switched off first,
+                    // so that neither cog nor the mode below takes it.
+                    let forced = video_option_forces_a_connector(self.cmdline.tokens());
+                    let cards = crate::display::cards(&self.dev_dri, drm);
+                    let card = crate::display::display_card(&cards).cloned();
+                    if let Some(card) = &card {
+                        for name in crate::display::switch_off_phantoms(drm, &card.name, forced) {
+                            info!("Display console: {name} reports a display that sent no EDID beside one that did; it is switched off for this boot");
+                        }
+                    }
+                    let profile = crate::display::profile(card.as_ref(), self.cmdline.kiosk_gpu());
+                    match &card {
+                        Some(card) => info!("Display console: {}, {}", card.label(), profile.words()),
+                        None => info!("Display console: no card under {}, {}", self.dev_dri.display(), profile.words()),
+                    }
                     let wanted = self.cmdline.kiosk_mode();
                     let mut mode = kiosk_video_mode(wanted, &connected_display_modes(drm));
                     if mode.is_none() {
@@ -446,6 +475,10 @@ impl Supervisor {
                             info!("Display console: a video= option on the kernel line forces a connector; the displays are not detected again");
                         } else {
                             redetect_displays(drm);
+                            // `detect` clears the switch-off as well.
+                            if let Some(card) = &card {
+                                crate::display::switch_off_phantoms(drm, &card.name, forced);
+                            }
                             mode = kiosk_video_mode(wanted, &connected_display_modes(drm));
                             if let Some((w, h)) = mode {
                                 info!("Display console: {w}x{h} is in the kernel's list after the displays were detected again");
@@ -468,12 +501,14 @@ impl Supervisor {
                     self.add_service(ServiceDef {
                         name: "embra-kiosk".to_string(),
                         binary: KIOSK_BIN.to_string(),
-                        args: kiosk_args(scale),
-                        env: kiosk_env(&token, self.cmdline.keyboard_layout(), mode, paint),
+                        args: kiosk_args(scale, profile),
+                        env: kiosk_env(&token, self.cmdline.keyboard_layout(), mode, paint, profile),
                         health_check: HealthCheck::ProcessAlive,
                         restart_policy: RestartPolicy::default(),
                         essential: false,
                     });
+                    self.kiosk_card = card;
+                    self.kiosk_profile = Some(profile);
                 }
             }
         } else {
@@ -578,6 +613,7 @@ impl Supervisor {
                     if self.kiosk {
                         let _ = writeln!(b,
                             "    \x1b[2mThe display shows this console too (embra.kiosk=0 boots without it).\x1b[0m");
+                        let _ = writeln!(b, "    \x1b[2m{}\x1b[0m", banner_kiosk_line(self.kiosk_card.as_ref(), self.kiosk_profile));
                     }
                     if let Ok(release) = embra_boot::Release::read() {
                         let slot = match self.cmdline.slot() {
@@ -882,6 +918,10 @@ impl Supervisor {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     // Process exited
+                    let ran = self.services[index].started_at.map(|t| t.elapsed());
+                    if self.services[index].def.name == "embra-kiosk" {
+                        self.kiosk_exited(index, ran);
+                    }
                     let name = &self.services[index].def.name;
                     let detail = if status.success() {
                         info!("{} exited cleanly (status 0) — restarting", name);
@@ -924,6 +964,27 @@ impl Supervisor {
         } else {
             false
         }
+    }
+
+    /// A display console on the GPU that stopped within its trial
+    /// (`display::GPU_TRIAL`, or a run whose start is unknown) is drawn in
+    /// software from its next start to the end of the boot: its definition
+    /// takes the software path's environment and loses the GLES renderer,
+    /// and both consoles say so. Once a boot: the console in software is
+    /// then restarted as any service is.
+    fn kiosk_exited(&mut self, index: usize, ran: Option<Duration>) {
+        let Some(Profile::Gpu { mesa }) = self.kiosk_profile else { return };
+        if ran.is_some_and(|ran| ran >= GPU_TRIAL) {
+            return;
+        }
+        let Some(svc) = self.services.get_mut(index) else { return };
+        kiosk_to_software(&mut svc.def);
+        self.kiosk_profile = Some(Profile::Software(Software::FellBack));
+        warn!("embra-kiosk on the GPU ({mesa}) stopped after {ran:?}: drawn in software for the rest of this boot");
+        embra_boot::console::BootConsole::open().line(&format!(
+            "[embrad] the display console on the GPU (Mesa's {mesa}) stopped within {} s; it is drawn in software for the rest of this boot (embra.kioskgpu=off asks for that from the start)",
+            GPU_TRIAL.as_secs()
+        ));
     }
 
     /// Attempt to restart a failed service with backoff.
@@ -1332,14 +1393,49 @@ const KIOSK_FAILURE_ACTION: &str = "restart-home";
 /// (the certificate is this machine's own, 127.0.0.1 among its names), a
 /// renderer that died started again on the console's page rather than an
 /// error page nobody can dismiss, the device scale.
-fn kiosk_args(scale: u8) -> Vec<String> {
-    vec![
+fn kiosk_args(scale: u8, profile: Profile) -> Vec<String> {
+    let mut args = vec![
         "--platform=drm".to_string(),
         "--bg-color=#0c0907".to_string(),
         "--ignore-tls-errors".to_string(),
         format!("--webprocess-failure={KIOSK_FAILURE_ACTION}"),
         format!("--device-scale={scale}"),
-    ]
+    ];
+    if let Profile::Gpu { .. } = profile {
+        args.push(KIOSK_GPU_ARG.to_string());
+    }
+    args
+}
+
+/// The GPU profile's renderer: cog's GLES renderer, which draws the page's
+/// buffers on the card's own GL and scans out its own GBM surface, whose
+/// layout the display accepts (cog's default, the modeset renderer, scans
+/// out the web process's buffer as it comes).
+const KIOSK_GPU_ARG: &str = "--platform-params=renderer=gles";
+
+/// The software profile's environment: Mesa's software path on the card,
+/// kms_swrast through GBM (never `LIBGL_ALWAYS_SOFTWARE`, which would send
+/// the web process down a path the nested display does not serve).
+const KIOSK_SOFTWARE_ENV: [(&str, &str); 2] = [("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast"), ("GBM_ALWAYS_SOFTWARE", "1")];
+
+/// A display console's definition moved to the software profile: the
+/// software path's environment, and no GLES renderer.
+fn kiosk_to_software(def: &mut ServiceDef) {
+    def.args.retain(|a| a != KIOSK_GPU_ARG);
+    for (key, value) in KIOSK_SOFTWARE_ENV {
+        set_env(&mut def.env, key, value.to_string());
+    }
+}
+
+/// The banner's line on how the display console is drawn: the card and the
+/// profile, and the knob that asks for the other.
+fn banner_kiosk_line(card: Option<&crate::display::Card>, profile: Option<Profile>) -> String {
+    let card = card.map_or_else(|| "a display".to_string(), |c| c.label());
+    match profile {
+        Some(p @ Profile::Gpu { .. }) => format!("Display console: {card}, {} (embra.kioskgpu=off draws it in software).", p.words()),
+        Some(p) => format!("Display console: {card}, {}.", p.words()),
+        None => format!("Display console: {card}."),
+    }
 }
 
 /// The variable cog reads its page's URL from.
@@ -1359,6 +1455,20 @@ fn set_env(env: &mut Vec<(String, String)>, key: &str, value: String) {
         Some(pair) => pair.1 = value,
         None => env.push((key.to_string(), value)),
     }
+}
+
+/// Where the device nodes are, for the display console's card
+/// (`display.rs`). A test build's default is a place with none, so no test
+/// reads the host's cards; a test of the choice passes a directory of its
+/// own.
+#[cfg(not(test))]
+fn dev_dri_dir() -> PathBuf {
+    PathBuf::from("/dev/dri")
+}
+
+#[cfg(test)]
+fn dev_dri_dir() -> PathBuf {
+    PathBuf::from("/dev/null/embrad-test-dev-dri")
 }
 
 /// Where the web console's token is kept. A test build's default is a
@@ -1398,25 +1508,25 @@ fn banner_token_note(stored: bool, kiosk: bool) -> String {
 
 /// The display console's environment: the console URL with the access
 /// token in `COG_URL` (never an argument: `ps` shows those; `?kiosk=1` tells
-/// the page it is on the display), Mesa's software path on the card
-/// (kms_swrast through GBM; never `LIBGL_ALWAYS_SOFTWARE`, which would send
-/// the web process down a path the nested display does not serve), the
-/// writable homes on the ephemeral tmpfs, the keyboard layout, the video
-/// mode when the display console asks for one (`kiosk_video_mode`), and
-/// WebKit's CPU painting when the kernel line asks for it
-/// (`KIOSK_CPU_PAINT_ENV`).
-fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint: KioskPaint) -> Vec<(String, String)> {
-    let mut env = vec![
-        (KIOSK_URL_ENV.to_string(), kiosk_url(token)),
-        ("MESA_LOADER_DRIVER_OVERRIDE".to_string(), "kms_swrast".to_string()),
-        ("GBM_ALWAYS_SOFTWARE".to_string(), "1".to_string()),
+/// the page it is on the display), Mesa's software path on the card under
+/// the software profile (`KIOSK_SOFTWARE_ENV`; the GPU profile leaves Mesa
+/// the card's own driver), the writable homes on the ephemeral tmpfs, the
+/// keyboard layout, the video mode when the display console asks for one
+/// (`kiosk_video_mode`), and WebKit's CPU painting when the kernel line asks
+/// for it (`KIOSK_CPU_PAINT_ENV`).
+fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint: KioskPaint, profile: Profile) -> Vec<(String, String)> {
+    let mut env = vec![(KIOSK_URL_ENV.to_string(), kiosk_url(token))];
+    if let Profile::Software(_) = profile {
+        env.extend(KIOSK_SOFTWARE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+    env.extend([
         ("XDG_RUNTIME_DIR".to_string(), XDG_RUNTIME_DIR.to_string()),
         ("HOME".to_string(), KIOSK_HOME.to_string()),
         ("XDG_CACHE_HOME".to_string(), format!("{KIOSK_HOME}/cache")),
         ("XDG_DATA_HOME".to_string(), format!("{KIOSK_HOME}/data")),
         ("XDG_CONFIG_HOME".to_string(), format!("{KIOSK_HOME}/config")),
         ("XKB_DEFAULT_LAYOUT".to_string(), layout.unwrap_or("us").to_string()),
-    ];
+    ]);
     if let Some((w, h)) = mode {
         env.push(("COG_PLATFORM_DRM_VIDEO_MODE".to_string(), format!("{w}x{h}")));
     }
@@ -2534,6 +2644,111 @@ mod display_console_tests {
         sup
     }
 
+    /// A stand-in machine with one card: `/dev/dri/card0` and its render
+    /// node, the card's device with its driver and bus, and a connector
+    /// with a display connected (`root/dev/dri`, `root/sys/class/drm`).
+    #[cfg(unix)]
+    fn one_card(name: &str, driver: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("embrad-kiosk-card-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let device = root.join("sys/devices/pci0000:00/0000:c5:00.0");
+        std::fs::create_dir_all(&device).unwrap();
+        std::os::unix::fs::symlink(root.join("sys/bus/pci/drivers").join(driver), device.join("driver")).unwrap();
+        std::os::unix::fs::symlink(root.join("sys/bus/pci"), device.join("subsystem")).unwrap();
+        std::fs::create_dir_all(root.join("dev/dri")).unwrap();
+        for node in ["card0", "renderD128"] {
+            std::fs::write(root.join("dev/dri").join(node), b"").unwrap();
+            std::fs::create_dir_all(root.join("sys/class/drm").join(node)).unwrap();
+            std::os::unix::fs::symlink(&device, root.join("sys/class/drm").join(node).join("device")).unwrap();
+        }
+        let connector = root.join("sys/class/drm/card0-HDMI-A-1");
+        std::fs::create_dir_all(&connector).unwrap();
+        std::fs::write(connector.join("status"), "connected").unwrap();
+        std::fs::write(connector.join("modes"), "1920x1080\n").unwrap();
+        std::fs::write(connector.join("edid"), b"\x00\xff\xff\xff\xff\xff\xff\x00").unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn registered_with_card(cmdline: &str, root: &Path) -> Supervisor {
+        let mut sup = Supervisor::with_cmdline(Cmdline::parse(cmdline));
+        sup.dev_dri = root.join("dev/dri");
+        sup.register_services_with(true, true, &root.join("sys/class/drm"));
+        sup
+    }
+
+    fn kiosk_def(sup: &Supervisor) -> &ServiceDef {
+        &sup.services.iter().find(|s| s.def.name == "embra-kiosk").expect("the kiosk").def
+    }
+
+    fn has_env(def: &ServiceDef, key: &str) -> bool {
+        def.env.iter().any(|(k, _)| k == key)
+    }
+
+    /// A card whose driver has a Mesa driver in the image is drawn with
+    /// cog's GLES renderer on Mesa's own driver for it, neither software
+    /// variable set; `embra.kioskgpu=off`, and a card without one, keep the
+    /// software path. (The x86_64 image builds the drivers.)
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn a_card_with_a_mesa_driver_gets_the_gles_renderer_and_its_own_driver_and_the_knob_takes_it_back() {
+        let amd = one_card("amd", "amdgpu");
+        let sup = registered_with_card("embra.web=1", &amd);
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu { mesa: "radeonsi" }));
+        assert_eq!(sup.kiosk_card.as_ref().map(|c| c.label()).as_deref(), Some("card0 (amdgpu, 0000:c5:00.0)"));
+        let def = kiosk_def(&sup);
+        assert!(def.args.contains(&KIOSK_GPU_ARG.to_string()), "{:?}", def.args);
+        for (key, _) in KIOSK_SOFTWARE_ENV {
+            assert!(!has_env(def, key), "{key} set on the GPU profile");
+        }
+        let off = registered_with_card("embra.web=1 embra.kioskgpu=off", &amd);
+        assert_eq!(off.kiosk_profile, Some(Profile::Software(Software::Asked)));
+        let def = kiosk_def(&off);
+        assert!(!def.args.contains(&KIOSK_GPU_ARG.to_string()));
+        assert!(KIOSK_SOFTWARE_ENV.iter().all(|(key, _)| has_env(def, key)));
+        let bochs = one_card("bochs", "bochs-drm");
+        let soft = registered_with_card("embra.web=1", &bochs);
+        assert_eq!(soft.kiosk_profile, Some(Profile::Software(Software::NoDriver)));
+        assert!(!kiosk_def(&soft).args.contains(&KIOSK_GPU_ARG.to_string()));
+        let _ = std::fs::remove_dir_all(&amd);
+        let _ = std::fs::remove_dir_all(&bochs);
+    }
+
+    /// A console on the GPU that stops within its trial is drawn in software
+    /// from its next start, once; one that ran past the trial stays on the
+    /// GPU; a console in software never moves.
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn a_console_on_the_gpu_that_stops_within_its_trial_is_drawn_in_software_for_the_rest_of_the_boot() {
+        let amd = one_card("trial", "amdgpu");
+        let mut sup = registered_with_card("embra.web=1", &amd);
+        let index = sup.services.iter().position(|s| s.def.name == "embra-kiosk").expect("the kiosk");
+        sup.kiosk_exited(index, Some(GPU_TRIAL + Duration::from_secs(1)));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu { mesa: "radeonsi" }), "past its trial: an ordinary exit");
+        assert!(kiosk_def(&sup).args.contains(&KIOSK_GPU_ARG.to_string()));
+        sup.kiosk_exited(index, Some(Duration::from_secs(5)));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::FellBack)));
+        let def = kiosk_def(&sup).clone();
+        assert!(!def.args.contains(&KIOSK_GPU_ARG.to_string()));
+        assert!(KIOSK_SOFTWARE_ENV.iter().all(|(key, value)| def.env.contains(&(key.to_string(), value.to_string()))));
+        assert!(has_env(&def, KIOSK_URL_ENV), "the rest of the environment stays");
+        sup.kiosk_exited(index, Some(Duration::from_secs(1)));
+        assert_eq!((&kiosk_def(&sup).args, &kiosk_def(&sup).env), (&def.args, &def.env), "once a boot");
+        let _ = std::fs::remove_dir_all(&amd);
+    }
+
+    /// The banner names the card and how it is drawn, and on the GPU the
+    /// knob that asks for software.
+    #[test]
+    fn the_banner_names_the_display_consoles_card_and_how_it_is_drawn() {
+        let card = crate::display::Card { name: "card1".into(), driver: "amdgpu".into(), pci: Some("0000:c5:00.0".into()), listed: true, display: true };
+        let gpu = banner_kiosk_line(Some(&card), Some(Profile::Gpu { mesa: "radeonsi" }));
+        assert!(gpu.contains("card1 (amdgpu, 0000:c5:00.0)") && gpu.contains("radeonsi") && gpu.contains("embra.kioskgpu=off"), "{gpu}");
+        let soft = banner_kiosk_line(Some(&card), Some(Profile::Software(Software::Asked)));
+        assert!(soft.contains("in software (embra.kioskgpu=off)"), "{soft}");
+        assert!(banner_kiosk_line(None, Some(Profile::Software(Software::NoDriver))).starts_with("Display console: a display,"));
+    }
+
     /// A stand-in for the kernel's `/sys/class/drm`: a directory per
     /// connector with its `status` and its `modes`, beside the entries that
     /// are no connectors (`card0`, a render node, `version`). A plain
@@ -2762,7 +2977,7 @@ mod display_console_tests {
         // WebKit reads any value but "0" as the switch: the value given is "1".
         assert_eq!(KIOSK_CPU_PAINT_ENV, "WEBKIT_SKIA_ENABLE_CPU_RENDERING");
         // The other variables are the same either way.
-        let names = |p| kiosk_env("t", None, None, p).into_iter().map(|(k, _)| k).filter(|k| k != KIOSK_CPU_PAINT_ENV).collect::<Vec<_>>();
+        let names = |p| kiosk_env("t", None, None, p, Profile::Software(Software::NoDriver)).into_iter().map(|(k, _)| k).filter(|k| k != KIOSK_CPU_PAINT_ENV).collect::<Vec<_>>();
         assert_eq!(names(KioskPaint::Cpu), names(KioskPaint::Gpu));
     }
 
@@ -2774,7 +2989,7 @@ mod display_console_tests {
     fn the_failure_action_is_one_the_patched_launcher_knows_and_the_image_build_looks_for_it() {
         use std::process::Command;
         let tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        let action = kiosk_args(1).into_iter().find_map(|a| a.strip_prefix("--webprocess-failure=").map(str::to_string)).expect("a failure action");
+        let action = kiosk_args(1, Profile::Software(Software::NoDriver)).into_iter().find_map(|a| a.strip_prefix("--webprocess-failure=").map(str::to_string)).expect("a failure action");
         assert_eq!(action, KIOSK_FAILURE_ACTION);
         // The series: one patch adds the action to the launcher's table, and loads the launcher's page.
         let patches = format!("{tree}/buildroot/patches/cog");
@@ -2873,7 +3088,7 @@ mod display_console_tests {
     /// the scale follows the mode in use.
     #[test]
     fn the_display_console_names_its_video_mode_to_cog_only_when_it_asks_for_one() {
-        let env = |mode| kiosk_env("t", None, mode, KioskPaint::Cpu).into_iter().find(|(k, _)| k == "COG_PLATFORM_DRM_VIDEO_MODE").map(|(_, v)| v);
+        let env = |mode| kiosk_env("t", None, mode, KioskPaint::Cpu, Profile::Software(Software::NoDriver)).into_iter().find(|(k, _)| k == "COG_PLATFORM_DRM_VIDEO_MODE").map(|(_, v)| v);
         assert_eq!(env(Some((1920, 1080))).as_deref(), Some("1920x1080"));
         assert_eq!(env(None), None);
         assert_eq!(DEFAULT_KIOSK_MODE, (1920, 1080));
