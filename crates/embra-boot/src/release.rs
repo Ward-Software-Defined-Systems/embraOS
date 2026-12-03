@@ -1286,4 +1286,112 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// The compatibility page says what the tree builds. Every kernel driver
+    /// a row of `docs/VALIDATION-STATUS.md` names is, for each architecture
+    /// whose cell is not a dash, a line of a fragment that architecture
+    /// merges, built in or a module as the row says: the image check then
+    /// reads it back at every build (`assert_kernel_fragments_applied`). A
+    /// dash stands where no fragment of that architecture names the driver.
+    /// NVIDIA's driver is a package, named by the defconfig. A model's
+    /// memory is the catalogue's and the disk's size the layout's.
+    #[test]
+    fn the_compatibility_page_names_what_the_fragments_the_catalogue_and_the_layout_build() {
+        use std::collections::HashMap;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let page = read("docs/VALIDATION-STATUS.md");
+        // A fragment's lines: the symbol, and `y` or `m`.
+        let lines = |rel: &str| -> HashMap<String, String> {
+            read(rel)
+                .lines()
+                .filter_map(|line| line.strip_prefix("CONFIG_")?.split_once('='))
+                .filter(|(_, value)| matches!(*value, "y" | "m"))
+                .map(|(symbol, value)| (symbol.to_string(), value.to_string()))
+                .collect()
+        };
+        let merged = |arch: &str| {
+            let mut all = lines("buildroot/board/embraos/linux.fragment");
+            all.extend(lines(&format!("buildroot/board/embraos/linux-{arch}.fragment")));
+            all
+        };
+        let fragments = [("x86_64", merged("x86_64")), ("aarch64", merged("aarch64"))];
+        // The kernel's symbol for each driver the page names.
+        const SYMBOLS: &[(&str, &str)] = &[
+            ("nvme", "BLK_DEV_NVME"), ("ahci", "SATA_AHCI"), ("sdhci", "MMC_SDHCI"), ("sdhci-pci", "MMC_SDHCI_PCI"), ("sdhci-acpi", "MMC_SDHCI_ACPI"),
+            ("usb-storage", "USB_STORAGE"), ("uas", "USB_UAS"), ("sr_mod", "BLK_DEV_SR"), ("mpt3sas", "SCSI_MPT3SAS"), ("megaraid_sas", "MEGARAID_SAS"),
+            ("smartpqi", "SCSI_SMARTPQI"), ("aacraid", "SCSI_AACRAID"), ("hpsa", "SCSI_HPSA"), ("mptspi", "FUSION_SPI"), ("mptsas", "FUSION_SAS"),
+            ("vmw_pvscsi", "VMWARE_PVSCSI"), ("virtio_blk", "VIRTIO_BLK"), ("virtio_scsi", "SCSI_VIRTIO"), ("hv_storvsc", "HYPERV_STORAGE"), ("ata_piix", "ATA_PIIX"),
+            ("e1000", "E1000"), ("e1000e", "E1000E"), ("igb", "IGB"), ("igc", "IGC"), ("ixgbe", "IXGBE"), ("i40e", "I40E"), ("ice", "ICE"),
+            ("r8169", "R8169"), ("8139cp", "8139CP"), ("tg3", "TIGON3"), ("bnx2", "BNX2"), ("bnx2x", "BNX2X"), ("bnxt_en", "BNXT"),
+            ("mlx4_en", "MLX4_EN"), ("mlx5_core", "MLX5_CORE"), ("atlantic", "AQTION"), ("alx", "ALX"), ("r8152", "USB_RTL8152"),
+            ("ax88179_178a", "USB_NET_AX88179_178A"), ("asix", "USB_NET_AX8817X"), ("cdc_ether", "USB_NET_CDCETHER"), ("cdc_ncm", "USB_NET_CDC_NCM"),
+            ("virtio_net", "VIRTIO_NET"), ("vmxnet3", "VMXNET3"), ("hv_netvsc", "HYPERV_NET"),
+            ("iwlwifi", "IWLWIFI"), ("mt7921e", "MT7921E"), ("mt7921u", "MT7921U"), ("mt7921s", "MT7921S"), ("mt7925e", "MT7925E"), ("mt7925u", "MT7925U"),
+            ("mt7615e", "MT7615E"), ("mt7663u", "MT7663U"), ("mt76x0u", "MT76x0U"), ("mt76x0e", "MT76x0E"), ("mt76x2u", "MT76x2U"), ("mt76x2e", "MT76x2E"),
+            ("mt7601u", "MT7601U"), ("rt2800usb", "RT2800USB"), ("rt2800pci", "RT2800PCI"), ("rtw88", "RTW88"), ("rtw89", "RTW89"), ("rtl8xxxu", "RTL8XXXU"),
+            ("rtlwifi", "RTL_CARDS"), ("ath9k", "ATH9K"), ("ath9k_htc", "ATH9K_HTC"), ("ath10k_pci", "ATH10K_PCI"), ("ath11k_pci", "ATH11K_PCI"),
+            ("ath12k", "ATH12K"), ("brcmfmac", "BRCMFMAC"),
+            ("i915", "DRM_I915"), ("xe", "DRM_XE"), ("amdgpu", "DRM_AMDGPU"), ("radeon", "DRM_RADEON"), ("ast", "DRM_AST"), ("mgag200", "DRM_MGAG200"),
+            ("virtio_gpu", "DRM_VIRTIO_GPU"), ("bochs", "DRM_BOCHS"), ("hyperv_drm", "DRM_HYPERV"), ("simpledrm", "DRM_SIMPLEDRM"),
+            ("usbhid", "USB_HID"), ("hid-generic", "HID_GENERIC"), ("i8042", "SERIO_I8042"), ("atkbd", "KEYBOARD_ATKBD"), ("psmouse", "MOUSE_PS2"),
+            ("i2c-hid-acpi", "I2C_HID_ACPI"), ("rmi_smbus", "RMI4_SMB"), ("hid-multitouch", "HID_MULTITOUCH"), ("hyperv-keyboard", "HYPERV_KEYBOARD"),
+            ("hid-hyperv", "HID_HYPERV_MOUSE"), ("tpm_tis", "TCG_TIS"), ("tpm_crb", "TCG_CRB"),
+        ];
+        // The driver tables: their header names the two architectures after
+        // the hardware and its driver.
+        let mut every_driver_is_a_module = false;
+        let mut in_table = false;
+        let (mut rows, mut named) = (0, 0);
+        for line in page.lines() {
+            let cells: Vec<&str> = line.trim().trim_matches('|').split('|').map(str::trim).collect();
+            if !line.starts_with('|') {
+                in_table = false;
+                continue;
+            }
+            if cells.first() == Some(&"Hardware") {
+                assert_eq!(cells.get(2..4), Some(&["x86_64", "aarch64"][..]), "a driver table's columns: {line}");
+                (in_table, every_driver_is_a_module) = (true, cells[1].contains("module"));
+                continue;
+            }
+            if !in_table || cells.iter().all(|cell| cell.chars().all(|c| c == '-' || c == ':')) {
+                continue;
+            }
+            rows += 1;
+            let module = every_driver_is_a_module || cells[1].contains("(module)");
+            let drivers: Vec<&str> = cells[1].split('`').skip(1).step_by(2).collect();
+            assert!(!drivers.is_empty(), "a row without a driver: {line}");
+            for ((arch, fragment), state) in fragments.iter().zip(&cells[2..4]) {
+                assert!(matches!(*state, "Validated" | "In the image" | "—"), "a cell is one of the three states: {state:?} in {line}");
+                let marked = *state != "—";
+                for driver in &drivers {
+                    named += 1;
+                    if *driver == "nvidia" {
+                        let packaged = read(&format!("buildroot/configs/embraos_{arch}_defconfig")).lines().any(|l| l == "BR2_PACKAGE_EMBRA_NVIDIA=y");
+                        assert_eq!(marked, packaged, "NVIDIA's driver on {arch}: the page and the defconfig");
+                        continue;
+                    }
+                    let symbol = SYMBOLS.iter().find(|(name, _)| name == driver).unwrap_or_else(|| panic!("the page names `{driver}`, and this guard has no symbol for it")).1;
+                    match (marked, fragment.get(symbol).map(String::as_str)) {
+                        (true, Some(kind)) => assert_eq!(kind, if module { "m" } else { "y" }, "`{driver}` on {arch}: built in or a module, as its row says"),
+                        (true, None) => panic!("`{driver}` is marked for {arch}, and no fragment that architecture merges names CONFIG_{symbol}: the build would not hold it"),
+                        (false, Some(_)) => panic!("`{driver}` has a dash for {arch}, and a fragment that architecture merges names CONFIG_{symbol}"),
+                        (false, None) => {}
+                    }
+                }
+            }
+        }
+        assert!(rows >= 60 && named >= 180, "the driver tables were read: {rows} rows, {named} drivers by architecture");
+
+        // A model's memory: loaded at its default window with its image file.
+        for model in &crate::native_model::CATALOGUE {
+            let row = page.lines().find(|line| line.contains(&format!("(`{}`)", model.id))).unwrap_or_else(|| panic!("no row for {}", model.id));
+            let said: String = row.rsplit('|').nth(1).unwrap_or("").chars().filter(char::is_ascii_digit).collect();
+            assert_eq!(said, model.loaded_mib(model.default_context, true).to_string(), "{}: {row}", model.id);
+        }
+        // The disk: the image's size.
+        let mib = crate::layout::IMAGE_MIB.to_string();
+        let (thousands, units) = mib.split_at(mib.len() - 3);
+        assert!(page.contains(&format!("| Disk | {thousands},{units} MiB or more")), "the smallest disk is the image's {mib} MiB");
+    }
 }

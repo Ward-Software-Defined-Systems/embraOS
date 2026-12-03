@@ -16,9 +16,6 @@ connection to the service's DevTools endpoint open between tool calls: a
 browser session over several calls. The files under
 [`BROWSER-SERVICE/`](./BROWSER-SERVICE/) run it with Docker Compose.
 
-What has been run against the service, and on what, is in
-[VALIDATION-STATUS.md](../VALIDATION-STATUS.md).
-
 ## What runs
 
 Two containers, one published port:

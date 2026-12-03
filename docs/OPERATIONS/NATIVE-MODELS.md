@@ -10,7 +10,7 @@ A native model is a language model that runs on the machine itself. The image ca
 - **Images through a second file.** A model reads images through its image file, which an install brings with the model's own. A model that stands without it reads text alone: an image in a message then reaches it as one line of text that says so.
 - **No replicant check.** The Guardian's check is not run on a native model ([Guardian tools](#guardian-tools), below).
 
-What has been run, and on which machines, is in [VALIDATION-STATUS.md](../VALIDATION-STATUS.md). The commands are in [COMMAND-REFERENCE.md](COMMAND-REFERENCE.md) (`/native`, `/provider`, `/model`, `/effort`, `/model-wait`).
+Which processors and GPUs a model runs on, and what each model takes of memory, is in [VALIDATION-STATUS.md](../VALIDATION-STATUS.md). The commands are in [COMMAND-REFERENCE.md](COMMAND-REFERENCE.md) (`/native`, `/provider`, `/model`, `/effort`, `/model-wait`).
 
 ## The models
 

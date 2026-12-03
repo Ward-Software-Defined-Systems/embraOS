@@ -8,7 +8,7 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 - [CHANGE-LOG.md](CHANGE-LOG.md) — Chronological merge log for `main`, anchored on tagged releases.
 - [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) — The 7-layer continuity architecture, the boot chain and disk layout, the network, trust boundaries, the five LLM providers, reasoning controls, prompt caching.
 - [OPEN-PROBLEMS.md](OPEN-PROBLEMS.md) — Unresolved Phase 2–3 design questions tracked at the architecture level.
-- [VALIDATION-STATUS.md](VALIDATION-STATUS.md) — What embraOS has been run on, platform by platform, and what is still TBD. The one page that carries that status.
+- [VALIDATION-STATUS.md](VALIDATION-STATUS.md) — Platform compatibility: the hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on.
 
 ## Build — `BUILD/`
 

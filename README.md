@@ -37,9 +37,9 @@
 > wired hardware and of the common Wi-Fi card families, with their firmware, and the CPU
 > microcode are in the image. The latest release,
 > `v0.30.0-phase2`, publishes the installer ISOs (x86_64 and aarch64, one per storage
-> engine); the disk image and the hypervisor conversions come from a build. What each
-> surface has been validated on, and what is still TBD, is in
-> [docs/VALIDATION-STATUS.md](docs/VALIDATION-STATUS.md).
+> engine); the disk image and the hypervisor conversions come from a build. Which
+> hypervisors, processors and devices embraOS runs on, and which of them it has been
+> run on, is in [docs/VALIDATION-STATUS.md](docs/VALIDATION-STATUS.md).
 
 Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console and the installer ISO landed in Phase 2's waves; LUKS and mTLS follow) and sovereign intelligence through native LLMs, models that run on the machine itself (Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
@@ -274,7 +274,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Quick Start](docs/BUILD/QUICK-START.md)** | Build the QEMU image from source (Ubuntu 24.04 / 26.04); first-boot Config Wizard; operational notes |
 | **[Roadmap](docs/ROADMAP.md)** | Phase 0–5 delivery status, the post-Sprint-5 embra-web / embra-guardian v1 increments, Sprint 6 — the final Phase 1 sprint — the code-review pit stop, and Phase 2 |
 | **[Change Log](docs/CHANGE-LOG.md)** | Merge log, anchored on tagged releases |
-| **[Validation Status](docs/VALIDATION-STATUS.md)** | What embraOS has been run on, platform by platform, and what is still TBD |
+| **[Platform Compatibility](docs/VALIDATION-STATUS.md)** | The hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on |
 | **[Operation](docs/OPERATIONS/OPERATION.md)** | The session model, keyboard shortcuts, themes, fonts and accessibility, current limitations |
 | **[Command Reference](docs/OPERATIONS/COMMAND-REFERENCE.md)** | Every slash command |
 | **[Updates and Backups](docs/OPERATIONS/UPDATES-AND-BACKUPS.md)** | The two OS slots and GRUB's A/B state, in-OS backups and restores, the signed OS update |

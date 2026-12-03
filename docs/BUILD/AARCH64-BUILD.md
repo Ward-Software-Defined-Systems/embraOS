@@ -5,7 +5,7 @@
 >
 > **Host:** macOS on Apple Silicon (M1/M2/M3/M4).
 >
-> What has been run on this host and architecture is in
+> Which build hosts have built an image, and what the aarch64 image has drivers for, is in
 > [VALIDATION-STATUS.md](../VALIDATION-STATUS.md). embra-guardian-v1 is an
 > **experimental** feature project-wide, not on aarch64 alone.
 >
@@ -945,5 +945,4 @@ The regression checklist for this host. Run it after any canonical-build bump:
 7. **Reboot / soul verify:** `Ctrl-A X`, relaunch (web mode) — second-boot soul SHA-256
    verification passes; sessions/memory persisted on the DATA partition.
 
-If all pass, the aarch64 image is functionally equivalent to x86_64, and
-[VALIDATION-STATUS.md](../VALIDATION-STATUS.md) is the page that records it.
+If all pass, the aarch64 image is functionally equivalent to x86_64.

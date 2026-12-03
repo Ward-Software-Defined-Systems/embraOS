@@ -5,7 +5,7 @@
 >
 > **Host:** macOS on Intel (a Mac with an `x86_64` CPU and a macOS that Homebrew supports).
 >
-> What has been run on this host is in
+> Which build hosts have built an image is in
 > [VALIDATION-STATUS.md](../VALIDATION-STATUS.md). embra-guardian-v1 is an
 > **experimental** feature project-wide, not on an Intel Mac alone.
 >
@@ -301,5 +301,4 @@ the regression checklist after any canonical-build bump.
    SHA-256 verification passes; sessions/memory persisted on the DATA partition.
 
 If all pass, the Intel Mac image is functionally equivalent to the canonical
-Ubuntu build, and [VALIDATION-STATUS.md](../VALIDATION-STATUS.md) is the page that
-records it.
+Ubuntu build.
