@@ -268,7 +268,120 @@ pub struct SystemStatus {
     /// on a machine without embrad's status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::network::NetworkReport>,
+    /// The native model the operator keeps loaded and its server (`/native`
+    /// shows the same); omitted while none is asked for, and on a machine
+    /// without embrad's status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_model: Option<NativeModelReport>,
+    /// The machine's GPUs as the web console's meter reads them
+    /// (`embra_boot::gpu_meter`): one a GPU whose driver gives figures
+    /// (amdgpu, i915, xe, nvidia); omitted on a machine with none, which
+    /// every virtual machine without a card of the host's is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuReport>,
     pub embedding: EmbeddingHealth,
+}
+
+/// The native model that is asked for, and its server.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct NativeModelReport {
+    /// The model the operator keeps loaded (`/native use`).
+    pub model: String,
+    /// The model server in `/native`'s words: its state, the context
+    /// window, whether it reads images, the GPU it runs the model on when
+    /// it runs on one, and the processor backend it loaded.
+    pub server: String,
+    /// The GPU the model runs on; omitted while the model runs on the
+    /// processor, and while no server runs for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<NativeGpu>,
+}
+
+/// The GPU a native model runs on, as embrad's status names it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct NativeGpu {
+    /// The model server's name for it: `CUDA0` for an NVIDIA GPU, `Vulkan0`
+    /// for an AMD or Intel one.
+    pub device: String,
+    /// What its driver calls it.
+    pub name: String,
+    pub memory_mb: u64,
+    /// It shares the machine's memory: the GPU of an AMD or Intel processor.
+    pub shares_the_machines_memory: bool,
+}
+
+/// What the two records say of the native model, for the report.
+pub(crate) fn native_model_report(env: &crate::native_model::Env) -> Option<NativeModelReport> {
+    let asked = crate::native_model::asked_model(env)?;
+    Some(NativeModelReport {
+        model: asked.model.to_string(),
+        server: asked.server,
+        gpu: asked.device.map(|d| NativeGpu { device: d.name, name: d.description, memory_mb: d.total_mib, shares_the_machines_memory: d.unified }),
+    })
+}
+
+/// One GPU of the machine, as the meter reads it; memory in MiB.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct GpuReport {
+    /// The PCI address.
+    pub id: String,
+    /// The kernel driver: `amdgpu`, `i915`, `xe`, `nvidia`.
+    pub driver: String,
+    /// What the driver calls the GPU, where it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How busy it is, 0 to 100; omitted for a GPU that is asleep and where
+    /// the driver gave no figure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_pct: Option<f64>,
+    /// Its runtime power state is `suspended`: it was not read, since a
+    /// read would wake it.
+    pub asleep: bool,
+    /// The GPU's own memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_used_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_total_mb: Option<u64>,
+    /// The machine's memory the GPU may use beside its own (amdgpu's GTT).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_used_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_total_mb: Option<u64>,
+}
+
+impl From<embra_boot::gpu_meter::Reading> for GpuReport {
+    fn from(r: embra_boot::gpu_meter::Reading) -> Self {
+        let mb = |bytes: Option<u64>| bytes.map(|b| b / (1024 * 1024));
+        GpuReport {
+            id: r.id,
+            driver: r.driver,
+            name: r.name,
+            // One decimal: an Intel GPU's share is a quotient.
+            busy_pct: r.busy_pct.map(|p| (p * 10.0).round() / 10.0),
+            asleep: r.asleep,
+            memory_used_mb: mb(r.vram_used_bytes),
+            memory_total_mb: mb(r.vram_total_bytes),
+            shared_used_mb: mb(r.gtt_used_bytes),
+            shared_total_mb: mb(r.gtt_total_bytes),
+        }
+    }
+}
+
+/// Where the report reads what the machine says of itself: its graphics
+/// cards and the native models' records. The OS's is [`Machine::in_force`];
+/// a test names its own, so that no test reads the build host's hardware.
+pub(crate) struct Machine {
+    /// The kernel's list of graphics cards.
+    pub(crate) drm: std::path::PathBuf,
+    /// The native models' records, and the kernel's records of the
+    /// processes (`proc`), where an Intel GPU's use is read.
+    pub(crate) native: crate::native_model::Env,
+}
+
+impl Machine {
+    pub(crate) fn in_force() -> Self {
+        Machine { drm: std::path::PathBuf::from(embra_boot::gpu_meter::SYSFS_DRM), native: crate::native_model::Env::in_force() }
+    }
 }
 
 /// Collections covered by the FIX-6 parity check — the three windowed-search
@@ -283,6 +396,12 @@ fn count_exceeds_window(count: Option<u64>, window: usize) -> bool {
 }
 
 pub async fn system_status(db: &WardsonDbClient) -> SystemStatus {
+    system_status_of(db, &Machine::in_force()).await
+}
+
+/// The report of a machine: the database's part from `db`, the hardware's
+/// from `machine`.
+pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) -> SystemStatus {
     // The independent reads at once (#47): the order of the window
     // warnings below is the only thing that may change.
     let (healthy, collections, seal, stats, cfg) = tokio::join!(
@@ -359,6 +478,18 @@ pub async fn system_status(db: &WardsonDbClient) -> SystemStatus {
         // Off the runtime's threads: a Wi-Fi card's supplicant is asked
         // on a socket which network the card is on.
         network: tokio::task::spawn_blocking(|| crate::network::report(&crate::network::NetEnv::in_force())).await.ok().flatten(),
+        native_model: native_model_report(&machine.native),
+        // Off the runtime's threads as well: an Intel GPU is read twice,
+        // `ONCE_GAP` apart, and NVIDIA's are asked of nvidia-smi.
+        gpus: {
+            let (drm, proc) = (machine.drm.clone(), machine.native.proc.clone());
+            tokio::task::spawn_blocking(move || embra_boot::gpu_meter::Sampler::new(drm, proc).read_once())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(GpuReport::from)
+                .collect()
+        },
         embedding: EmbeddingHealth {
             failures_write: failures.write,
             failures_query: failures.query,
@@ -1028,6 +1159,8 @@ mod native_args_tests {
             provider_gateway: None,
             update: None,
             network: None,
+            native_model: None,
+            gpus: Vec::new(),
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -1063,12 +1196,85 @@ mod native_args_tests {
     async fn system_status_names_the_running_kernel() {
         let server = wiremock::MockServer::start().await;
         let db = WardsonDbClient::from_url(&server.uri());
-        let status = system_status(&db).await;
+        let (root, machine) = machine("kernel");
+        let status = system_status_of(&db, &machine).await;
         assert_eq!(status.kernel, kernel_release());
         if cfg!(target_os = "linux") {
             let v = serde_json::to_value(&status).unwrap();
             assert!(v["kernel"].as_str().is_some_and(|k| !k.is_empty()), "{v}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A machine of a test's own: no card, no record of a native model.
+    fn machine(tag: &str) -> (std::path::PathBuf, Machine) {
+        let (root, native) = crate::native_model::test_support::machine(&format!("status-{tag}"));
+        (root.clone(), Machine { drm: root.join("class/drm"), native })
+    }
+
+    /// The report says where a native model runs and what the machine's
+    /// GPUs are doing: the model that is asked for with its server in
+    /// `/native`'s words and the GPU embrad's status names, and each GPU
+    /// the meter reads, its memory in MiB. Neither key is there on a
+    /// machine that asks for no model and has no such card.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_report_names_the_native_models_server_and_the_machines_gpus() {
+        use embra_boot::native_model::{self as contract, Device, ServiceState, Wanted};
+        let server = wiremock::MockServer::start().await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (root, machine) = machine("gpus");
+        let bare = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert!(bare.get("native_model").is_none() && bare.get("gpus").is_none(), "{bare}");
+
+        // The operator keeps the 4B loaded, and embrad runs it on a card.
+        let wanted = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        contract::write_settings(&machine.native.settings, Some(&wanted)).unwrap();
+        let mut said = crate::native_model::test_support::status(ServiceState::Ready, Some(wanted), "");
+        said.backend = Some("haswell".to_string());
+        said.device = Some(Device { name: "CUDA0".into(), description: "NVIDIA GeForce RTX 3080 Ti".into(), total_mib: 12288, free_mib: 11923, unified: false });
+        contract::write_status(&machine.native.status, &said).unwrap();
+        // The machine's card, as amdgpu's sysfs says it.
+        let device = root.join("devices/0000:c5:00.0");
+        std::fs::create_dir_all(device.join("power")).unwrap();
+        std::fs::write(device.join("power/runtime_status"), "active").unwrap();
+        std::os::unix::fs::symlink(root.join("bus/pci/drivers/amdgpu"), device.join("driver")).unwrap();
+        std::os::unix::fs::symlink(root.join("bus/pci"), device.join("subsystem")).unwrap();
+        std::fs::create_dir_all(machine.drm.join("card0")).unwrap();
+        std::os::unix::fs::symlink(&device, machine.drm.join("card0").join("device")).unwrap();
+        for (file, value) in [("gpu_busy_percent", "37"), ("mem_info_vram_used", "1073741824"), ("mem_info_vram_total", "17179869184"), ("mem_info_gtt_used", "268435456"), ("mem_info_gtt_total", "68719476736"), ("product_name", "AMD Radeon 8060S")] {
+            std::fs::write(device.join(file), value).unwrap();
+        }
+
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(
+            v["native_model"],
+            serde_json::json!({
+                "model": "qwen3.5-4b",
+                "server": format!("ready, context window {}, reads text alone (its image file is not installed), on CUDA0 (NVIDIA GeForce RTX 3080 Ti), processor backend haswell", wanted.context),
+                "gpu": {"device": "CUDA0", "name": "NVIDIA GeForce RTX 3080 Ti", "memory_mb": 12288, "shares_the_machines_memory": false},
+            })
+        );
+        assert_eq!(
+            v["gpus"],
+            serde_json::json!([{
+                "id": "0000:c5:00.0", "driver": "amdgpu", "name": "AMD Radeon 8060S", "busy_pct": 37.0, "asleep": false,
+                "memory_used_mb": 1024, "memory_total_mb": 16384, "shared_used_mb": 256, "shared_total_mb": 65536,
+            }])
+        );
+
+        // A server that runs the model on the processor names no GPU, and
+        // one that does not run for what is asked names none either.
+        said.device = None;
+        contract::write_status(&machine.native.status, &said).unwrap();
+        let on_the_processor = native_model_report(&machine.native).unwrap();
+        assert_eq!((on_the_processor.gpu, on_the_processor.server.ends_with("processor backend haswell")), (None, true));
+        let mut halted = crate::native_model::test_support::status(ServiceState::Halted, Some(wanted), "");
+        halted.device = Some(Device { name: "CUDA0".into(), description: "NVIDIA GeForce RTX 3080 Ti".into(), total_mib: 12288, free_mib: 11923, unified: false });
+        contract::write_status(&machine.native.status, &halted).unwrap();
+        let halted = native_model_report(&machine.native).unwrap();
+        assert_eq!((halted.gpu, halted.server.as_str()), (None, "not loaded: the model server is halted"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -1251,6 +1457,8 @@ mod slot_report_tests {
             provider_gateway: None,
             update: None,
             network: None,
+            native_model: None,
+            gpus: Vec::new(),
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let json = serde_json::to_value(&s).unwrap();

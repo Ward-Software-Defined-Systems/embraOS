@@ -764,8 +764,37 @@ pub(crate) fn server_words_with_backend(env: &Env) -> Option<String> {
 
 fn server_said(env: &Env, with_backend: bool) -> Option<String> {
     let (wanted, status) = env.records();
-    let status = status?;
-    let asked = wanted.as_ref().ok().and_then(|wanted| wanted.as_ref());
+    Some(said_of_server(wanted.as_ref().ok().and_then(|wanted| wanted.as_ref()), &status?, with_backend))
+}
+
+/// The model that is asked for and its server, for `system_status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AskedModel {
+    /// The model the record asks for.
+    pub(crate) model: &'static str,
+    /// Its server in `/native`'s words ([`server_words_with_backend`]).
+    pub(crate) server: String,
+    /// The GPU the server runs the model on: while a server runs for what
+    /// is asked and embrad's status names one, which is when the words do.
+    pub(crate) device: Option<contract::Device>,
+}
+
+/// What the two records say of the model that is asked for, read once;
+/// `None` while the record asks for none, and on a machine without embrad's
+/// status.
+pub(crate) fn asked_model(env: &Env) -> Option<AskedModel> {
+    let (wanted, status) = env.records();
+    let (wanted, status) = (wanted.ok().flatten()?, status?);
+    let follows = status.model == Some(wanted.model) && status.context == Some(wanted.context);
+    Some(AskedModel {
+        model: wanted.model.id,
+        server: said_of_server(Some(&wanted), &status, true),
+        device: status.device.clone().filter(|_| follows && status.state.runs()),
+    })
+}
+
+/// What `status` says of the server, beside what the record asks.
+fn said_of_server(asked: Option<&Wanted>, status: &Status, with_backend: bool) -> String {
     // Whether the status is about what the record asks now.
     let follows = asked.is_some_and(|wanted| status.model == Some(wanted.model) && status.context == Some(wanted.context));
     // Said of a server that runs for what is asked, and of no other state.
@@ -775,8 +804,8 @@ fn server_said(env: &Env, with_backend: bool) -> Option<String> {
         Some(device) => format!(", on {} ({}){backend}", device.name, device.description),
         None => backend,
     };
-    Some(match (status.state, asked) {
-        (ServiceState::Disabled, _) => said(&status),
+    match (status.state, asked) {
+        (ServiceState::Disabled, _) => said(status),
         (_, None) => "off".to_string(),
         (_, Some(wanted)) if !follows => format!("embrad is about to start it for {}", wanted.model.id),
         // Whether it reads images is the server's own matter: it was
@@ -786,9 +815,9 @@ fn server_said(env: &Env, with_backend: bool) -> Option<String> {
             format!("ready, context window {}, reads text alone (its image file is not installed){backend}", wanted.context)
         }
         (ServiceState::Loading, Some(wanted)) => format!("loading {}, context window {}{backend}", wanted.model.id, wanted.context),
-        (ServiceState::Starting, Some(wanted)) => format!("starting {}: {}", wanted.model.id, said(&status)),
-        (ServiceState::Unavailable | ServiceState::Halted | ServiceState::Off, Some(_)) => format!("not loaded: {}", said(&status)),
-    })
+        (ServiceState::Starting, Some(wanted)) => format!("starting {}: {}", wanted.model.id, said(status)),
+        (ServiceState::Unavailable | ServiceState::Halted | ServiceState::Off, Some(_)) => format!("not loaded: {}", said(status)),
+    }
 }
 
 /// What the records say of a model server that does not answer on its port.
