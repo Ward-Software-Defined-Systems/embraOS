@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Partition lookup by GPT name, shared by seed-state.sh, embraos-backup.sh and
-# the image scripts. The names come from buildroot/board/embraos/layout.sh
+# the image script. The names come from buildroot/board/embraos/layout.sh
 # (esp, rootfs_a, rootfs_b, state, data); a Phase 1 image carries `state`
 # and `data` under the same names, so both layouts work. The numbers moved
 # when the two OS slots arrived, the names did not.

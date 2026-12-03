@@ -316,7 +316,7 @@ glibc-cross:
         file "$p"
       done
 
-# The aarch64 ship path (scripts/build-image-aarch64.sh Step 1, minus
+# The aarch64 ship path (scripts/build-image.sh --arch aarch64, Step 1, minus
 # Buildroot), with Bootlin's aarch64 glibc toolchain the way `glibc-cross`
 # uses the x86-64 one: the same SDK family, relocation, bindgen resource
 # directory and sysroot, the same two-step build. The tests are compiled and

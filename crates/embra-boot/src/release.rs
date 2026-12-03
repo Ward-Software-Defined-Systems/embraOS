@@ -115,8 +115,8 @@ mod tests {
     /// first (it applies the last prefix that matches); the read-back stops
     /// on a program that names the builder's home and passes one that names
     /// a neighbour's; a root filesystem loses the records of its build and
-    /// nothing else. Both image scripts hand the stand-ins over before the
-    /// first cargo runs and read the programs back after the last. The two
+    /// nothing else. The image script hands the stand-ins over before the
+    /// first cargo runs and reads the programs back after the last. The two
     /// packages Buildroot compiles that name their sources are handed a
     /// stand-in for its directory, a third is patched, and one built before
     /// that is found and cleaned. The kernel's banner names the image.
@@ -607,7 +607,7 @@ mod tests {
         assert!(has("lib/rustlib/x86_64-unknown-linux-musl/lib") && has("bin/cargo"), "the stage is untouched by a refused tarball");
         let _ = std::fs::remove_dir_all(&root);
 
-        // Both scripts stage through the library for the triple they build,
+        // The image script stages through the library for the triple it builds,
         // which the pin file has a line for, beside the wasm32 std.
         let common = std::fs::read_to_string(&library).unwrap();
         let version = common.lines().find_map(|l| l.strip_prefix("RUST_TOOLCHAIN_VERSION=\"${RUST_TOOLCHAIN_VERSION:-")).and_then(|v| v.strip_suffix("}\"")).expect("RUST_TOOLCHAIN_VERSION in the library");
@@ -635,7 +635,7 @@ mod tests {
     /// another C library than the defconfig names is removed whole and its
     /// downloads stay; an output of the same C library, and one with no
     /// compiler yet, are left as they are; a defconfig that names neither
-    /// stops the build and removes nothing. Both image scripts call it.
+    /// stops the build and removes nothing. The image script calls it.
     #[cfg(unix)]
     #[test]
     fn an_output_built_for_another_c_library_is_removed_and_one_built_for_the_same_is_kept() {

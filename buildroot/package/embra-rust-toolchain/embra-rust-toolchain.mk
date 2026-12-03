@@ -4,7 +4,7 @@
 #
 # Prebuilt Rust toolchain (the compiler for the image's own triple, the
 # wasm32 std and rust-lld) for embra-guardian-v1. The relocatable prefix
-# is staged host-side by Step 3.5 of the image scripts
+# is staged host-side by Step 3.5 of the image script
 # (stage_rust_toolchain, scripts/lib/image-common.sh) into
 # vendor/rust-toolchain and installed read-only at /opt/rust. rustc finds
 # its sysroot relative to its own binary, so the tree is

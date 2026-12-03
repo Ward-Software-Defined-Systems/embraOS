@@ -858,7 +858,7 @@ mod tests {
         // FW_FEATURE_NON_DL and FW_TYPE_CLC: the region that is the table.
         const NOT_DOWNLOADED: u8 = 1 << 6;
         const POWER_TABLE: u8 = 2;
-        // The image scripts' own options, their library, and one function.
+        // The image script's own options, its library, and one function.
         const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$1"; source "$2"; shift 2; "#;
         const CODE: &str = "WIFI_RAM_CODE_MT7922_1.bin";
         const PATCH: &str = "WIFI_MT7922_patch_mcu_1_1_hdr.bin";

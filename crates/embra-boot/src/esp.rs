@@ -179,7 +179,7 @@ mod tests {
         }
     }
 
-    /// The build's two functions for the menu, run as the image scripts run
+    /// The build's two functions for the menu, run as the image script runs
     /// them. The menu is rendered once, with the kernel's name and the
     /// serial console of the architecture, and a template that keeps a
     /// placeholder, a value that is neither architecture's, a kernel and a

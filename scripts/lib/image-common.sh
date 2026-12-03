@@ -1,9 +1,9 @@
 # shellcheck shell=bash
-# What the two image scripts share (#43): the pins and the checks that are
-# the same whatever the architecture, defined once so a pinned hash or a
-# security invariant cannot drift between build-image.sh (x86_64) and
-# build-image-aarch64.sh. Sourced by both after their option parsing; it
-# defines variables and functions and runs nothing.
+# The image script's library (#43): the pins and the checks that are the
+# same whatever the architecture, each defined once. Sourced by
+# scripts/build-image.sh after its option parsing (on a Mac, in the container
+# the build is handed to); it defines variables and functions and runs
+# nothing.
 #
 # The callers set BUILDROOT_DIR before the post-Buildroot checks, and
 # EMBED_MODEL_NAME where they stage the model.
@@ -14,8 +14,8 @@
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/board/embraos/layout.sh"
 # shellcheck source=scripts/lib/disk-layout.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/disk-layout.sh"
-# The builder's own certificate authorities (Imported_CAs/): the check both
-# image scripts run before anything is built, shared with post_build.sh, which
+# The builder's own certificate authorities (Imported_CAs/): the check the
+# image script runs before anything is built, shared with post_build.sh, which
 # bakes the folder, and with release-update.sh, which signs no release from it.
 # shellcheck source=scripts/lib/imported-cas.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/imported-cas.sh"
@@ -246,7 +246,7 @@ llama_cpp_version() {
 # A package named after it was built with what it made (a compiler of the
 # build host: embra-shaderc's glslc), so when a build directory of the
 # package was removed, so are that package's: it builds again after it.
-# Called by both image scripts for the model server and what builds it.
+# Called by the image script for the recipes its table lists (RECIPES_CLEANED).
 clean_package_with_changed_recipe() {
     local br="$1" pkg="$2" dir stamp have sum d dep removed=""
     shift 2
@@ -361,7 +361,7 @@ EMBRAOS_CONFIG_STAMPED="mesa3d host-mesa3d llvm host-llvm libdrm libglvnd"
 # this configuration (`make printvars`), and a package whose stamp differs, or
 # that has none yet, is cleaned here, after the defconfig and before make, to
 # build again with the options of this checkout. A package not built yet has
-# nothing to clean, and its stamp is written. Both image scripts call it.
+# nothing to clean, and its stamp is written. The image script calls it.
 clean_packages_with_changed_config() {
     local br="$1" pkg var vars="" values sum stamp built d
     for pkg in $EMBRAOS_CONFIG_STAMPED; do
@@ -654,9 +654,9 @@ assert_init_is_static() {
 
 # The target directory holds the files of this configuration and nothing
 # else. Buildroot never removes what a deselected package installed and never
-# rebuilds a cached package whose options changed, so both image scripts
-# remove output/target and every target install stamp before make and touch a
-# marker; every package of the configuration then reinstalls into the fresh
+# rebuilds a cached package whose options changed, so the image script
+# removes output/target and every target install stamp before make and touches
+# a marker; every package of the configuration then reinstalls into the fresh
 # directory. This is the check that it happened: the marker is older than
 # every install stamp, the files of the retired graphical experiment are
 # absent by name, one modules directory, udevd exactly with eudev.
@@ -667,7 +667,7 @@ assert_target_is_clean() {
     local tgt="$BUILDROOT_DIR/output/target" cfg="$BUILDROOT_DIR/.config"
     local marker="$BUILDROOT_DIR/output/build/.embraos-target-reseeded" mods f stale
     [ -f "$marker" ] \
-        || reject_image "the target directory was not repopulated before this build (no $marker): the image scripts remove output/target and the install stamps before make"
+        || reject_image "the target directory was not repopulated before this build (no $marker): the image script removes output/target and the install stamps before make"
     stale="$(find "$BUILDROOT_DIR/output/build" -maxdepth 2 -name .stamp_target_installed ! -newer "$marker" -printf '%h\n' \
              | sed 's|.*/||' | sort | tr '\n' ' ')"
     [ -z "$stale" ] \
@@ -1669,7 +1669,7 @@ assert_gpu_modules() {
 # (packages_naming_builder_dirs, scripts/lib/build-paths.sh) was built before
 # the compiler was handed a stand-in for Buildroot's directory, and Buildroot
 # rebuilds nothing whose options changed: it is cleaned and builds again.
-# Called by both image scripts before they remove the target directory, which
+# Called by the image script before it removes the target directory, which
 # is what it reads. WebKit is one of the three, and its build is the longest
 # of the image: this happens once on a tree, and never in a container, whose
 # directories name nobody.
@@ -1691,7 +1691,7 @@ clean_packages_that_name_the_builder() {
 # the login and the host name of whoever built it, and Buildroot builds a
 # built kernel no second time. Its build step is made to run again: the
 # kernel's own build rewrites the banner's header and links, and compiles
-# nothing twice. Called by both image scripts before make.
+# nothing twice. Called by the image script before make.
 relink_kernel_that_names_its_builder() {
     local br="$1" tree who
     tree="$br/output/build/linux-$LINUX_KERNEL_VERSION"

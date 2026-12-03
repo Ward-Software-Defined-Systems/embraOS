@@ -17,8 +17,8 @@ BR2_PACKAGE_OVERRIDE_FILE="$(BR2_EXTERNAL_EMBRAOS_PATH)/override.mk"
 BR2_TOOLCHAIN_BUILDROOT_GLIBC=y
 
 # Kernel — the 6.18 longterm line, pinned (LINUX_KERNEL_VERSION in
-# scripts/lib/image-common.sh names the same version, and the image scripts
-# verify the tarball against scripts/linux-kernel.sha256 before Buildroot
+# scripts/lib/image-common.sh names the same version, and the image script
+# verifies the tarball against scripts/linux-kernel.sha256 before Buildroot
 # unpacks it). Buildroot 2026.02's own "latest" is the 6.19 series, end of
 # life since 2026-04-22. The headers series moves with the first two digits.
 BR2_LINUX_KERNEL=y
@@ -103,7 +103,7 @@ BR2_PACKAGE_GIT=y
 # OpenSSH client only — NO server (security invariant)
 # The server is a sub-option that is ON unless it is switched off: naming the
 # client alone built and shipped sshd. post_build.sh removes what an earlier
-# build left in the target directory, and the image scripts check the result.
+# build left in the target directory, and the image script checks the result.
 BR2_PACKAGE_OPENSSH=y
 BR2_PACKAGE_OPENSSH_CLIENT=y
 # BR2_PACKAGE_OPENSSH_SERVER is not set

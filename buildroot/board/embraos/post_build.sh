@@ -268,7 +268,7 @@ done
 [ "${font_licences}" -gt 0 ] || { echo "ERROR: no font licence under ${fonts_src}: the web console bundles fonts and their licences travel with them" >&2; exit 1; }
 
 # The model server of native models (experimental) is a package of both
-# defconfigs, and its licence texts travel with it; the image scripts read
+# defconfigs, and its licence texts travel with it; the image script reads
 # all of its files back after the build (assert_native_model_runtime,
 # scripts/lib/image-common.sh).
 [ -x "${TARGET_DIR}/usr/bin/llama-server" ] || { echo "ERROR: /usr/bin/llama-server is missing from the root filesystem (BR2_PACKAGE_EMBRA_LLAMA_CPP in the defconfig)" >&2; exit 1; }
@@ -277,7 +277,7 @@ done
 # (pdfinfo, pdftotext, pdftoppm: crates/embra-brain/src/media/documents/);
 # no tool and no command reaches the others, so they are not shipped. The
 # three and both licence texts must be there (buildroot/external.mk installs
-# the texts); the image scripts read it all back against the build
+# the texts); the image script reads it all back against the build
 # (assert_document_readers, scripts/lib/image-common.sh), which refuses any
 # other pdf* program, so a Poppler that brings a new utility names it there.
 rm -f "${TARGET_DIR}/usr/bin/pdfattach" "${TARGET_DIR}/usr/bin/pdfdetach" "${TARGET_DIR}/usr/bin/pdffonts" \

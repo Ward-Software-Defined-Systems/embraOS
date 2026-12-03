@@ -11,7 +11,7 @@
 # trust them beside STATE's. Every machine installed from that build trusts
 # them, which is why scripts/release-update.sh signs no release from one.
 #
-# Sourced by scripts/lib/image-common.sh (the two image scripts check the
+# Sourced by scripts/lib/image-common.sh (the image script checks the
 # folder before anything is built, and the image is checked against it after
 # Buildroot), by buildroot/board/embraos/post_build.sh (which bakes it) and by
 # scripts/release-update.sh. It defines variables and functions and runs

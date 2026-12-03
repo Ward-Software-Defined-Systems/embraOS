@@ -8,14 +8,14 @@
 # frontend takes by path. On a build host those lie in the builder's home
 # directory, so each program named the builder's login and where the
 # checkout sits some hundreds of times, and the web console's bundle with
-# them. Both image scripts therefore hand rustc a stand-in for each of these
-# directories (`--remap-path-prefix`) and read the programs back before
+# them. The image script therefore hands rustc a stand-in for each of these
+# directories (`--remap-path-prefix`) and reads the programs back before
 # Buildroot runs.
 #
 # The root filesystem carries records of the build as well, which nothing
 # reads at run time: post_build.sh removes them (remove_build_records). Four
 # packages Buildroot compiles would name its own directory, and are handed a
-# stand-in or patched (BUILD_PATHS_BY_PACKAGE). The image scripts read the
+# stand-in or patched (BUILD_PATHS_BY_PACKAGE). The image script reads the
 # whole target directory back. The kernel's banner names who built it, and is
 # told a name of the image's own (KERNEL_BUILT_BY).
 #
@@ -165,9 +165,10 @@ EOF
 # executable files directly in its release directory: the services, the
 # database, the initramfs's init) and every file of the bundle embra-web
 # embeds names none of builder_needles; the build stops on one that does,
-# with the file and a text of it. Called by both image scripts after the
+# with the file and a text of it. Called by the image script after the
 # cross-build, where the host that ran cargo still knows its own directories
-# (a Mac's are unknown inside the container the Buildroot pass runs in).
+# (a Mac's are unknown inside the container the build runs in: the hand-off
+# reads the bundle back on the Mac, scripts/lib/mac-container.sh).
 assert_programs_name_no_builder_dir() {
     local root="$1" release="$2" bundle="$3" found f looked
     local -a programs
@@ -261,8 +262,8 @@ remove_build_records() {
 # stand-in, and buildroot/patches/libpsl empties libpsl's name. A package
 # built before that still says where it was built, and Buildroot rebuilds
 # nothing whose options changed: packages_naming_builder_dirs finds such a
-# package in the target directory the last build left, and the image scripts
-# clean it before they repopulate that directory
+# package in the target directory the last build left, and the image script
+# cleans it before it repopulates that directory
 # (clean_packages_that_name_the_builder, image-common.sh). One file stands
 # for a package: every library of the model server is compiled with the same
 # flags.

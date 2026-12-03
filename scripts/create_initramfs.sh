@@ -5,7 +5,7 @@
 #   RUST_TARGET=aarch64-unknown-linux-gnu ./scripts/create_initramfs.sh
 #
 # Defaults to x86_64-unknown-linux-gnu if not set. embra-init is a static
-# program (the image scripts build it with crt-static and check it): the
+# program (the image script builds it with crt-static and checks it): the
 # initramfs carries no loader and no library.
 
 set -euo pipefail
@@ -42,7 +42,7 @@ find . | sed 's|^\./||' | cpio -o -H newc 2>/dev/null | gzip > "${OLDPWD}/initra
 cd "${OLDPWD}"
 
 echo "Created initramfs.cpio.gz ($(du -h initramfs.cpio.gz | cut -f1)) [${RUST_TARGET}]"
-# The hash goes to the build log: the image scripts check that the slot
+# The hash goes to the build log: the image script checks that the slot
 # carries this archive and that its init is the embra-init that was built.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256sum initramfs.cpio.gz
