@@ -40,7 +40,8 @@
 //!
 //! The server gets no environment (the brain's holds the provider keys) and
 //! no way to load anything but the model's own files; the question gets no
-//! environment and names no file.
+//! environment and names no file. Neither can bring a kernel module in
+//! ([`server_program`]): a GPU's module is embrad's to load.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -153,6 +154,53 @@ struct Server {
     ready: bool,
     /// The GPU it runs the model on; `None`, the processor.
     device: Option<native::Device>,
+}
+
+/// `CAP_SYS_MODULE` (the kernel's `linux/capability.h`): to load and unload
+/// kernel modules.
+const CAP_SYS_MODULE: libc::c_ulong = 16;
+/// `CAP_MKNOD`: to make a device's node.
+const CAP_MKNOD: libc::c_ulong = 27;
+/// What the server's program may not do, with the reason in
+/// [`server_program`].
+const NOT_THE_SERVERS: [libc::c_ulong; 2] = [CAP_SYS_MODULE, CAP_MKNOD];
+
+/// The server's program, for the server and for the question: without an
+/// environment, and unable to bring a kernel module in, as is every program
+/// it starts. NVIDIA's libraries, which the CUDA backend brings into the
+/// program, do so in two ways when a program of root's starts and the
+/// module is not loaded: they make `/dev/nvidiactl` and open it, at which
+/// the kernel itself asks for the module of that device number, and they
+/// run `modprobe` for `nvidia-uvm`. On a machine with no such GPU that was
+/// the module loaded and refused at every start, sixteen error lines of the
+/// kernel each time; under `embra.gpu=0` on a machine with one it was the
+/// module loaded all the same, and the model on the GPU at the server's next
+/// start. embrad alone loads a GPU's module and makes its nodes (`gpu.rs`),
+/// and a program that finds them needs neither capability.
+///
+/// The two leave the bounding set between the fork and the exec: a program
+/// of root's has no capability its bounding set lacks, and the set is
+/// inherited and never grows.
+fn server_program(server: &Path) -> Command {
+    let mut command = Command::new(server);
+    command.env_clear();
+    // SAFETY: the closure runs in the child between the fork and the exec and
+    // makes two system calls, prctl and geteuid, both async-signal-safe; it
+    // allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(|| {
+            let none: libc::c_ulong = 0;
+            for capability in NOT_THE_SERVERS {
+                // Only root changes its bounding set. Another user's program
+                // (a test's stand-in) has no capability to lose.
+                if libc::prctl(libc::PR_CAPBSET_DROP, capability, none, none, none) != 0 && libc::geteuid() == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command
 }
 
 /// Whether this machine may run a model on a GPU: the server's build has a
@@ -583,9 +631,8 @@ impl Keeper {
         }
         let answer = std::fs::File::create(&self.paths.backend_answer).and_then(|f| Ok((f.try_clone()?, f)));
         let asked = answer.and_then(|(out, err)| {
-            Command::new(&self.paths.server)
+            server_program(&self.paths.server)
                 .args(native::BACKEND_QUESTION)
-                .env_clear()
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(out))
                 .stderr(Stdio::from(err))
@@ -664,10 +711,9 @@ impl Keeper {
         // The GPU the program listed first by `chosen_device`, unless the
         // line says no GPU or one ended before it answered.
         let device = if self.gpu && !self.gpu_failed { self.devices.as_deref().and_then(native::chosen_device).cloned() } else { None };
-        let mut command = Command::new(&self.paths.server);
+        let mut command = server_program(&self.paths.server);
         command
             .args(server_args(&wanted, &self.paths, images, device.as_ref()))
-            .env_clear()
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -743,6 +789,27 @@ impl Keeper {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The server's program is made ready in one place, for the server and
+    /// for the question, and that place takes from it the two capabilities
+    /// by which a kernel module is brought in: the kernel's `CAP_SYS_MODULE`
+    /// and `CAP_MKNOD`, dropped from the bounding set before the exec. What
+    /// the drop does is a thing of the kernel's and of root's, shown in a VM
+    /// with the image (the change log's entry); as the tests' user the
+    /// stand-ins of the tests below start through it all the same.
+    #[test]
+    fn the_servers_program_is_started_in_one_place_and_can_load_no_kernel_module() {
+        let source = include_str!("native_model.rs");
+        let code = source.split("\nmod tests {").next().expect("the code before the tests");
+        assert_eq!(code.matches("Command::new(").count(), 1, "one place starts a program here");
+        let made = code.split("\nfn server_program(server: &Path) -> Command {\n").nth(1).expect("server_program").split("\n}\n").next().expect("its body");
+        assert!(made.contains("Command::new(server)") && made.contains("command.env_clear();"), "the program, without an environment");
+        assert!(made.contains("for capability in NOT_THE_SERVERS {") && made.contains("libc::prctl(libc::PR_CAPBSET_DROP, capability, none, none, none) != 0 && libc::geteuid() == 0"), "each capability leaves the bounding set");
+        assert!(made.contains("command.pre_exec(") && made.contains("return Err(std::io::Error::last_os_error());"), "before the exec, and root's program that keeps one is not started");
+        assert_eq!(NOT_THE_SERVERS, [16, 27], "linux/capability.h: CAP_SYS_MODULE and CAP_MKNOD");
+        assert_eq!(code.matches("server_program(&self.paths.server)").count(), 2, "the server and the question");
+        assert_eq!(code.matches(".env_clear()").count(), 1, "no second place clears an environment: there is no second program");
+    }
 
     /// A scratch directory with a model installed and verified, a stand-in
     /// server, and the keeper's paths in it. The stand-in writes its
