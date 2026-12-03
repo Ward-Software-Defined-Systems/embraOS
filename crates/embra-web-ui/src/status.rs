@@ -62,7 +62,7 @@ pub struct GpuMetric {
     /// The PCI address: `0000:c5:00.0`.
     #[serde(default)]
     pub id: String,
-    /// The kernel driver: `amdgpu`, `i915`, `xe`.
+    /// The kernel driver: `amdgpu`, `i915`, `xe`, `nvidia`.
     #[serde(default)]
     pub driver: String,
     #[serde(default)]

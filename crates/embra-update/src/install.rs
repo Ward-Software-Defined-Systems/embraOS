@@ -1208,12 +1208,12 @@ mod tests {
     /// stay out, whatever they hold.
     #[test]
     fn a_small_disk_with_an_installation_is_offered_again_and_no_other_left_out_disk_is() {
-        let small = |name: &str| disks::Disk { too_small: true, ..disk(name, 4, Some("too small: embraOS needs at least 8514 MiB")) };
+        let small = |name: &str| disks::Disk { too_small: true, ..disk(name, 4, Some("too small: embraOS needs at least 12610 MiB")) };
         let mut found = vec![small("vda"), small("vdb"), disk("sdb", 4, Some("holds the installation medium")), disk("nvme0n1", 4, Some("mounted")), disk("sda", 40, None)];
         offer_small_installations(&mut found, |name| ["vda", "sdb", "nvme0n1"].contains(&name));
         let offered: Vec<&str> = found.iter().filter(|d| d.offered()).map(|d| d.name.as_str()).collect();
         assert_eq!(offered, ["vda", "sda"]);
-        assert_eq!(found[1].excluded.as_deref(), Some("too small: embraOS needs at least 8514 MiB"));
+        assert_eq!(found[1].excluded.as_deref(), Some("too small: embraOS needs at least 12610 MiB"));
     }
 
     /// The repository's licence: the text an image carries (the image build

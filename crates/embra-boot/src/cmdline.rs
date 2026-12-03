@@ -95,8 +95,9 @@ impl KioskMode {
 }
 /// How the display console's page is drawn. The display console leaves
 /// WebKit its default: the page's layers painted by CPU threads and by GPU
-/// threads beside them, on a GL that is software in this image
-/// (`kms_swrast`). `embra.kioskpaint=cpu` asks WebKit for its CPU painting
+/// threads beside them, on the card's GL where the image has one for its
+/// driver and on Mesa's software GL (`kms_swrast`) on every other card.
+/// `embra.kioskpaint=cpu` asks WebKit for its CPU painting
 /// alone for one boot. A 2D canvas is drawn through Skia's GPU backend
 /// either way: WebKit accelerates a canvas whatever that switch says.
 pub const KIOSK_PAINT_KEY: &str = "embra.kioskpaint";

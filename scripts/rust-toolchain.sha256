@@ -10,6 +10,4 @@
 # When RUST_TOOLCHAIN_VERSION moves, add the new version's line for each.
 5326b36c53de11d148c8f8dab6553a3d1006c2cfd32123683073fad3c302605b  rust-1.98.1-x86_64-unknown-linux-gnu.tar.xz
 0b514a8cc1cbcd939bff0f151661fe58b6ea5c7a7f645a5098c69e32e8c1e0a2  rust-1.98.1-aarch64-unknown-linux-gnu.tar.xz
-2ada47301c1b232e1d98d59bd11df13274ba76ddd07336b90464010cf4644628  rust-1.98.1-x86_64-unknown-linux-musl.tar.xz
-c1dc0f3d12f97a0139ee91010f98002d66927baa210428ea8c68aadcd69bada4  rust-1.98.1-aarch64-unknown-linux-musl.tar.xz
 cf1fcf68880d8b2b90128cede7416cfb82ad3584357ce9fb668f2b6244c26e55  rust-std-1.98.1-wasm32-unknown-unknown.tar.xz

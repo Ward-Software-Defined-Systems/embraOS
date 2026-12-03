@@ -7,7 +7,7 @@
 //! 1.98.1, whose wasm32 output does not depend on the C library its host
 //! build links (a glibc-host and a musl-host 1.98.1 emit the same bytes).
 //! Regenerate it when the pin moves
-//! (`RUST_TOOLCHAIN_VERSION` in scripts/build-image*.sh), so the sandbox
+//! (`RUST_TOOLCHAIN_VERSION` in scripts/lib/image-common.sh), so the sandbox
 //! tests load what the OS will build.
 //!
 //! The `probe` tool: `{a,b,url?}` -> `{sum, fetched}`; `fetched` is the
