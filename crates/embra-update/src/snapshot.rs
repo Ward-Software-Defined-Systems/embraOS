@@ -351,6 +351,71 @@ pub enum CreateOutcome {
     Refused(String),
 }
 
+/// Whether a snapshot of what is there has room on DATA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Room {
+    /// It has: what the snapshot needs, and what DATA has free.
+    Fits { needed: u64, free: u64 },
+    /// It has not: the refusal, with the ways out that this machine has.
+    Short(String),
+}
+
+/// The free-space rule on what is there now, and nothing else: no archive
+/// and no directory is written. It is what `create` asks first, and what
+/// `snapshot --check` answers with, so that a session can say that a
+/// snapshot will not fit before it schedules one for a boot that would
+/// refuse it.
+pub fn room(roots: &Roots) -> Result<Room> {
+    let plan = plan(roots)?;
+    let free = free_bytes(&roots.data()).with_context(|| format!("free space of {}", roots.data().display()))?;
+    Ok(room_for(roots, plan.bytes, free))
+}
+
+/// [`room`], with what the snapshot needs and what DATA has free given.
+pub fn room_for(roots: &Roots, needed: u64, free: u64) -> Room {
+    if enough_space(free, needed, RESERVE_BYTES) {
+        return Room::Fits { needed, free };
+    }
+    const MB: u64 = 1024 * 1024;
+    Room::Short(format!(
+        "refused: DATA has {} MB free; the snapshot needs {} MB plus a reserve of {} MB. {}",
+        free / MB,
+        needed / MB,
+        RESERVE_BYTES / MB,
+        ways_to_room(!list(roots).is_empty(), holds_a_file(&crate::models::models_dir(roots)))
+    ))
+}
+
+/// What makes room on DATA, of what this machine has: a way that is named
+/// is one that works here. A larger disk always does: DATA takes the rest
+/// of its disk at a boot (`grow-data`).
+fn ways_to_room(a_backup: bool, a_model: bool) -> String {
+    const DISK: &str = "DATA takes the rest of its disk at the next boot";
+    let inside = match (a_backup, a_model) {
+        (true, true) => "Deleting a backup (/backup delete <name>) or removing a native model's files (/native remove <model>) makes room",
+        (true, false) => "Deleting a backup (/backup delete <name>) makes room",
+        (false, true) => "Removing a native model's files (/native remove <model>) makes room",
+        (false, false) => return format!("Room comes with a larger disk: {DISK}"),
+    };
+    format!("{inside}, and so does a larger disk: {DISK}")
+}
+
+/// Whether a regular file is anywhere under `dir`.
+fn holds_a_file(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_file() => return true,
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Take a snapshot: the plan, the free-space rule, the archive written into
 /// `<name>.partial`, hashed as it is written and fsynced, the record, then
 /// the rename to its final name. A crash leaves a `.partial` that `list`
@@ -358,13 +423,8 @@ pub enum CreateOutcome {
 pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Release>, out: &mut impl Write) -> Result<CreateOutcome> {
     let plan = plan(roots)?;
     let free = free_bytes(&roots.data()).with_context(|| format!("free space of {}", roots.data().display()))?;
-    if !enough_space(free, plan.bytes, RESERVE_BYTES) {
-        return Ok(CreateOutcome::Refused(format!(
-            "refused: DATA has {} MB free; the snapshot needs {} MB plus a reserve of {} MB. Delete a backup (embra-update delete <name>, or /backup delete) and try again",
-            free / (1024 * 1024),
-            plan.bytes / (1024 * 1024),
-            RESERVE_BYTES / (1024 * 1024)
-        )));
+    if let Room::Short(refusal) = room_for(roots, plan.bytes, free) {
+        return Ok(CreateOutcome::Refused(refusal));
     }
     writeln!(out, "plan: {} files, {} MB, {} skipped", plan.files, plan.bytes / (1024 * 1024), plan.skipped.len())?;
     let timestamp = utc_stamp(now_secs());
@@ -430,6 +490,20 @@ pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Relea
     fs::rename(&partial, &final_dir).with_context(|| format!("rename to {}", final_dir.display()))?;
     sync_dir(&roots.backups)?;
     Ok(CreateOutcome::Created(Box::new(record)))
+}
+
+/// What `list` prints, a line an entry. With `names_only` it is the names of
+/// the complete backups and nothing else, so that a reader may take every
+/// line for a name: a machine with no backup prints nothing. Without it a
+/// machine with no backup says so in a line of its own.
+pub fn listing(entries: &[Listed], names_only: bool, backups: &Path) -> Vec<String> {
+    if names_only {
+        return entries.iter().filter(|e| e.complete).map(|e| e.name.clone()).collect();
+    }
+    if entries.is_empty() {
+        return vec![format!("no backups under {}", backups.display())];
+    }
+    entries.iter().map(Listed::line).collect()
 }
 
 /// Every entry under the backups directory, newest first (the names start
@@ -745,6 +819,75 @@ mod tests {
         assert!(enough_space(u64::MAX, u64::MAX, 1), "no overflow");
         assert!(free_bytes(Path::new("/")).unwrap() > 0);
         assert!(free_bytes(Path::new("/nonexistent/dir")).is_err());
+    }
+
+    /// The room is the rule on what is there, and asking for it writes
+    /// nothing: no archive and no directory, on a tree that fits and on one
+    /// that does not.
+    #[test]
+    fn the_room_is_asked_without_a_byte_written() {
+        let roots = temp_roots("room");
+        populate(&roots);
+        let before = tree_files(&roots.parent);
+        let needed = plan(&roots).unwrap().bytes;
+        assert!(matches!(room(&roots).unwrap(), Room::Fits { needed: n, .. } if n == needed), "this host's disk has room for a few bytes");
+        assert_eq!(room_for(&roots, needed, needed + RESERVE_BYTES), Room::Fits { needed, free: needed + RESERVE_BYTES });
+        assert!(matches!(room_for(&roots, needed, needed + RESERVE_BYTES - 1), Room::Short(_)), "one byte under the rule");
+        assert_eq!(tree_files(&roots.parent), before, "nothing was written, by the question or by its refusal");
+        assert!(list(&roots).is_empty());
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// What `list` prints: with names alone, the complete backups' names
+    /// and no other line, on a machine with none nothing at all (the brain
+    /// counts the lines); without, a line an entry, or the line that says
+    /// there are none.
+    #[test]
+    fn the_names_alone_are_names_alone_and_an_empty_list_says_so_only_in_full() {
+        let roots = temp_roots("listing");
+        populate(&roots);
+        assert_eq!(listing(&list(&roots), true, &roots.backups), Vec::<String>::new(), "no backup: no line to count");
+        assert_eq!(listing(&list(&roots), false, &roots.backups), [format!("no backups under {}", roots.backups.display())]);
+        fake_entry(&roots, "2026-12-03_030222_manual", "manual", None, false);
+        fake_entry(&roots, "2026-12-02_010101_half", "manual", None, false);
+        fs::remove_file(roots.backups.join("2026-12-02_010101_half").join(RECORD)).unwrap();
+        let entries = list(&roots);
+        assert_eq!(listing(&entries, true, &roots.backups), ["2026-12-03_030222_manual"], "the incomplete one is no name to restore");
+        let full = listing(&entries, false, &roots.backups);
+        assert_eq!(full.len(), 2);
+        assert!(full[0].starts_with("2026-12-03_030222_manual  ok  ") && full[1].starts_with("2026-12-02_010101_half  incomplete  "), "{full:?}");
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// A refusal names the ways to room that this machine has, and no other:
+    /// a backup to delete only where one is, a native model's files only
+    /// where some are, and a larger disk always.
+    #[test]
+    fn a_refusal_names_the_ways_to_room_that_work_here() {
+        const MB: u64 = 1024 * 1024;
+        let roots = temp_roots("ways");
+        populate(&roots);
+        let short = |roots: &Roots| match room_for(roots, 290 * MB, 539 * MB) {
+            Room::Short(refusal) => refusal,
+            fits => panic!("{fits:?}"),
+        };
+        assert_eq!(
+            short(&roots),
+            "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot"
+        );
+        fake_entry(&roots, "2026-12-03_030222_manual", "manual", None, false);
+        let with_a_backup = short(&roots);
+        assert!(with_a_backup.ends_with("Deleting a backup (/backup delete <name>) makes room, and so does a larger disk: DATA takes the rest of its disk at the next boot"), "{with_a_backup}");
+        let model = crate::models::models_dir(&roots).join("qwen3.5-4b");
+        fs::create_dir_all(&model).unwrap();
+        assert!(!short(&roots).contains("/native remove"), "a model's empty directory holds nothing to remove");
+        fs::write(model.join("model.gguf"), b"weights").unwrap();
+        let with_both = short(&roots);
+        assert!(with_both.contains("Deleting a backup (/backup delete <name>) or removing a native model's files (/native remove <model>) makes room, and so does a larger disk"), "{with_both}");
+        fs::remove_dir_all(roots.backups.join("2026-12-03_030222_manual")).unwrap();
+        let with_a_model = short(&roots);
+        assert!(with_a_model.contains("Removing a native model's files (/native remove <model>) makes room") && !with_a_model.contains("/backup delete"), "{with_a_model}");
+        fs::remove_dir_all(&roots.parent).unwrap();
     }
 
     fn fake_entry(roots: &Roots, name: &str, label: &str, engine: Option<&str>, partial: bool) {

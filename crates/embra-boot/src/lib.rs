@@ -48,4 +48,4 @@ pub use grubenv::{GrubEnv, GrubEnvError};
 pub use release::{Release, ReleaseError};
 pub use slot::Slot;
 pub use state::{BootState, SlotStatus};
-pub use status::BootStatus;
+pub use status::{BootStatus, FailedSnapshot};

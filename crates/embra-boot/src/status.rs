@@ -1,6 +1,20 @@
 //! The boot status embrad publishes at `/run/embra/boot-status` and every
 //! other reader takes the A/B state from (embra-update, the brain's
 //! `system_status`): the brain and the updater never mount the ESP to read.
+//!
+//! Beside it, what became of a snapshot a session scheduled for this boot
+//! when it did not complete ([`FailedSnapshot`]). `/backup create` leaves a
+//! marker on STATE, and the boot that finds it takes the snapshot before the
+//! services start. A refusal (DATA without the room, most often) or a
+//! failure is said on the boot consoles, which a web console never shows:
+//! embrad puts it on record on the boot's own tmpfs as well, and the brain
+//! reads it for `/backup status` and tells the first console of it. No
+//! record means that nothing was scheduled or that the snapshot was taken.
+//! One writer (embrad, once a boot, before the services) and one parser,
+//! this one.
+
+use std::io;
+use std::path::Path;
 
 use crate::slot::Slot;
 use crate::state::SlotStatus;
@@ -84,6 +98,84 @@ impl BootStatus {
     }
 }
 
+/// The record, on the boot's tmpfs: gone with the boot it speaks of.
+pub const FAILED_SNAPSHOT_PATH: &str = "/run/embra/scheduled-snapshot-failed";
+
+/// The longest reason that is kept, in characters.
+pub const REASON_MAX: usize = 600;
+
+/// A snapshot that was scheduled for this boot and did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSnapshot {
+    /// The label it was scheduled with (`manual` for `/backup create`).
+    pub label: String,
+    /// Why, in the updater's words (its last line).
+    pub reason: String,
+}
+
+impl FailedSnapshot {
+    /// The record of a snapshot `label` that ended with `reason`: one line
+    /// of printable characters, never empty.
+    pub fn new(label: &str, reason: &str) -> FailedSnapshot {
+        let reason: String = reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let reason = if reason.is_empty() { "no reason given".to_string() } else { reason.chars().take(REASON_MAX).collect() };
+        FailedSnapshot { label: one_word(label), reason }
+    }
+
+    /// The file's text: two `key=value` lines.
+    pub fn text(&self) -> String {
+        format!("label={}\nreason={}\n", self.label, self.reason)
+    }
+
+    /// The record a file's text holds: both keys, each once, and no other
+    /// line. Anything else is no record.
+    pub fn parse(text: &str) -> Option<FailedSnapshot> {
+        let (mut label, mut reason) = (None, None);
+        for line in text.lines() {
+            let (key, value) = line.split_once('=')?;
+            let slot = match key {
+                "label" => &mut label,
+                "reason" => &mut reason,
+                _ => return None,
+            };
+            if slot.replace(value.to_string()).is_some() {
+                return None;
+            }
+        }
+        let (label, reason) = (label?, reason?);
+        (!label.is_empty() && !reason.is_empty() && FailedSnapshot::new(&label, &reason) == FailedSnapshot { label: label.clone(), reason: reason.clone() })
+            .then_some(FailedSnapshot { label, reason })
+    }
+
+    /// Write the record whole: beside its place, then a rename.
+    pub fn write_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// The record at `path`; none when the file is absent or is no record.
+    pub fn read_from(path: &Path) -> Option<FailedSnapshot> {
+        std::fs::read_to_string(path).ok().and_then(|text| FailedSnapshot::parse(&text))
+    }
+
+    /// The record of this boot, if a scheduled snapshot did not complete.
+    pub fn read() -> Option<FailedSnapshot> {
+        FailedSnapshot::read_from(Path::new(FAILED_SNAPSHOT_PATH))
+    }
+}
+
+/// A label as the record keeps it: the characters a label has (letters,
+/// digits, `_`, `.`, `-`), and `snapshot` for a text that has none.
+fn one_word(label: &str) -> String {
+    let word: String = label.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')).take(32).collect();
+    if word.is_empty() { "snapshot".to_string() } else { word }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +198,53 @@ mod tests {
         let s = BootStatus::parse("slot=a\ntrial=0\nactive=a\ntry=b\ntries_left=2\nslot_b_status=pending\n");
         assert_eq!(s.summary(), "booted a, active a, b pending (2 tries left)");
         assert_eq!(BootStatus::parse("").summary(), "booted -");
+    }
+
+    /// What embrad writes is what the brain reads, and a file that is not a
+    /// record of this shape is no record.
+    #[test]
+    fn a_record_is_written_whole_and_read_back_and_anything_else_is_no_record() {
+        let refused = "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Deleting a backup (/backup delete <name>) makes room";
+        let record = FailedSnapshot::new("manual", refused);
+        assert_eq!(record.text(), format!("label=manual\nreason={refused}\n"));
+        assert_eq!(FailedSnapshot::parse(&record.text()), Some(record.clone()));
+
+        let dir = std::env::temp_dir().join(format!("embra-boot-scheduled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("run/scheduled-snapshot-failed");
+        assert_eq!(FailedSnapshot::read_from(&path), None, "no file: nothing was scheduled, or the snapshot was taken");
+        record.write_to(&path).unwrap();
+        assert_eq!(FailedSnapshot::read_from(&path), Some(record));
+        assert!(!path.with_extension("tmp").exists(), "written beside its place and renamed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for no_record in [
+            "",
+            "label=manual\n",
+            "reason=why\n",
+            "label=manual\nreason=\n",
+            "label=\nreason=why\n",
+            "label=manual\nreason=why\nreason=again\n",
+            "label=manual\nreason=why\nmode=snapshot\n",
+            "label=manual\nwhy\n",
+            "label=two words\nreason=why\n",
+        ] {
+            assert_eq!(FailedSnapshot::parse(no_record), None, "{no_record:?}");
+        }
+    }
+
+    /// A reason is the updater's last line, whatever it holds: it is kept as
+    /// one line, without control characters, and cut.
+    #[test]
+    fn a_reason_is_kept_as_one_printable_line_and_cut() {
+        let record = FailedSnapshot::new("pre-v0.31.0", "first line\nsecond\tline\u{1b}[31m red\r\n");
+        assert_eq!(record.reason, "first line second line [31m red");
+        assert_eq!(FailedSnapshot::parse(&record.text()), Some(record));
+        assert_eq!(FailedSnapshot::new("manual", " \n").reason, "no reason given");
+        assert_eq!(FailedSnapshot::new("a label/with:more", "why").label, "alabelwithmore");
+        assert_eq!(FailedSnapshot::new("///", "why").label, "snapshot");
+        let long = FailedSnapshot::new("manual", &"x".repeat(REASON_MAX + 50));
+        assert_eq!(long.reason.chars().count(), REASON_MAX);
+        assert_eq!(FailedSnapshot::parse(&long.text()), Some(long));
     }
 }

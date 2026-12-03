@@ -1934,6 +1934,13 @@ async fn handle_turn(
                 )),
             })).await;
 
+            // A snapshot this boot was to take and could not: the first
+            // console to attach is told, here, after its history, where the
+            // line stays on its screen.
+            if let Some(notice) = super::update::failed_snapshot_for_the_first_attach() {
+                send_system(tx, notice, SystemMessageType::Warning).await;
+            }
+
             // A turn may be running in this session. It is another console's
             // (a stream handles its requests one at a time, so this one is
             // running none), and that console may be gone: a phone that lost

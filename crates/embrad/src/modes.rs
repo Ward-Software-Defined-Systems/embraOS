@@ -17,6 +17,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use embra_boot::BootMode;
+use embra_boot::status::{FAILED_SNAPSHOT_PATH, FailedSnapshot};
 use tracing::{error, info, warn};
 
 pub const UPDATER: &str = "/usr/bin/embra-update";
@@ -263,17 +264,39 @@ pub fn run_trial_snapshot(version: &str) -> Result<(), String> {
 }
 
 /// A scheduled snapshot, before the services; the boot continues whatever
-/// the outcome, which is said on the console and in the log.
+/// the outcome, which is said on the console and in the log. One that did
+/// not complete is put on record as well ([`FailedSnapshot`]): a web console
+/// shows nothing of the boot consoles, and the session that scheduled the
+/// snapshot would never learn that none was taken.
 pub fn run_scheduled_snapshot(label: &str) {
+    run_scheduled_snapshot_to(label, Path::new(FAILED_SNAPSHOT_PATH));
+}
+
+/// [`run_scheduled_snapshot`], with the record's place given.
+fn run_scheduled_snapshot_to(label: &str, record: &Path) {
     say(&format!("scheduled snapshot \"{label}\" before the services start"));
     let ran = run_updater(&["snapshot", "--label", label, "--taken-by", "scheduled", "--console"]);
-    match ran.code {
-        Some(0) => info!("scheduled snapshot {label} done"),
-        Some(3) => info!("scheduled snapshot {label}: nothing to do"),
-        _ => {
-            say(&format!("scheduled snapshot \"{label}\" did not complete: {}", ran.reason));
-            error!("scheduled snapshot {label} failed: {}", ran.reason);
+    match failed_snapshot(label, ran.code, &ran.reason) {
+        None if ran.code == Some(3) => info!("scheduled snapshot {label}: nothing to do"),
+        None => info!("scheduled snapshot {label} done"),
+        Some(failed) => {
+            say(&format!("scheduled snapshot \"{label}\" did not complete: {}", failed.reason));
+            error!("scheduled snapshot {label} failed: {}", failed.reason);
+            if let Err(e) = failed.write_to(record) {
+                warn!("the scheduled snapshot's outcome could not be put on record at {}: {e}", record.display());
+            }
         }
+    }
+}
+
+/// The record of a scheduled snapshot whose job ended with `code` and the
+/// updater's last line `reason`: none for one that was taken (0) and for
+/// one that had nothing to do (3), since the record says that a snapshot
+/// the operator asked for is not there.
+fn failed_snapshot(label: &str, code: Option<i32>, reason: &str) -> Option<FailedSnapshot> {
+    match code {
+        Some(0) | Some(3) => None,
+        _ => Some(FailedSnapshot::new(label, reason)),
     }
 }
 
@@ -295,6 +318,22 @@ pub fn run_scheduled_restore(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scheduled snapshot is put on record when it did not complete, with
+    /// the updater's reason, and in no other case: the record says that a
+    /// snapshot the operator asked for is not there.
+    #[test]
+    fn a_scheduled_snapshot_that_did_not_complete_is_put_on_record_and_one_that_did_is_not() {
+        let refused = "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot";
+        assert_eq!(failed_snapshot("manual", Some(0), ""), None, "taken");
+        assert_eq!(failed_snapshot("manual", Some(3), "snapshot \"manual\" exists already; nothing to do"), None, "nothing to do");
+        assert_eq!(failed_snapshot("manual", Some(2), refused), Some(FailedSnapshot { label: "manual".into(), reason: refused.into() }), "refused");
+        assert_eq!(failed_snapshot("nightly", Some(1), "archive /embra/data/x: No space left on device").map(|f| f.label), Some("nightly".into()), "failed on the way");
+        let not_started = failed_snapshot("manual", None, "/usr/bin/embra-update could not be started: No such file or directory").unwrap();
+        assert!(not_started.reason.contains("could not be started"), "a job that never ran took no snapshot either");
+        // What is put on record is what the brain reads back.
+        assert_eq!(FailedSnapshot::parse(&not_started.text()), Some(not_started));
+    }
 
     #[test]
     fn a_menu_entry_on_the_cmdline_wins_over_the_marker() {

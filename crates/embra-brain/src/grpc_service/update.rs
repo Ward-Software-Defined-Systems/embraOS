@@ -278,6 +278,69 @@ pub(crate) async fn run_updater(args: &[&str]) -> Result<UpdaterRun, String> {
     })
 }
 
+/// What the updater said of the room a snapshot has (`snapshot --check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Room {
+    /// It fits: the snapshot is scheduled.
+    Fits,
+    /// It does not: the updater's sentence, with the ways to room.
+    Short(String),
+    /// The updater did not answer the question (it could not be run, or
+    /// ended another way): the snapshot is scheduled as before, and the
+    /// boot that takes it applies the rule itself.
+    Unknown,
+}
+
+/// Pure: the room from the run of `snapshot --check`. Only a refusal in the
+/// updater's own words is one; a run that ended on its usage is no answer.
+pub(super) fn room_of(run: &Result<UpdaterRun, String>) -> Room {
+    match run {
+        Ok(run) if run.code == Some(0) => Room::Fits,
+        Ok(run) if run.code == Some(2) => match run.reason().strip_prefix(REFUSED) {
+            Some(why) => Room::Short(why.to_string()),
+            None => Room::Unknown,
+        },
+        _ => Room::Unknown,
+    }
+}
+
+/// How the updater starts a refusal's line.
+const REFUSED: &str = "refused: ";
+
+/// What the operator is told of a snapshot that was scheduled for this boot
+/// and not taken (`embra_boot::status::FailedSnapshot`, embrad's record):
+/// by `/backup status`, and once by the first console of the session.
+pub(super) fn failed_snapshot_words(failed: &embra_boot::FailedSnapshot) -> String {
+    let why = failed.reason.strip_prefix(REFUSED).unwrap_or(&failed.reason);
+    let stop = if why.ends_with('.') { "" } else { "." };
+    format!("The snapshot \"{}\" scheduled for this boot was not taken: {why}{stop}", failed.label)
+}
+
+/// Whether a console of this boot was told of the snapshot that was not taken.
+static FAILED_SNAPSHOT_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the first console that attaches a session in this boot is told of a
+/// snapshot that was scheduled for the boot and not taken (embrad's record):
+/// the sentence, once. The attach says it after the session's history, so
+/// it stays on the screen; a notice handed over when the brain starts would
+/// reach a console before its attach, which clears what the console shows.
+pub(super) fn failed_snapshot_for_the_first_attach() -> Option<String> {
+    said_once(&FAILED_SNAPSHOT_SAID, embra_boot::FailedSnapshot::read())
+}
+
+fn said_once(said: &std::sync::atomic::AtomicBool, record: Option<embra_boot::FailedSnapshot>) -> Option<String> {
+    let record = record?;
+    (!said.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| failed_snapshot_words(&record))
+}
+
+/// The names of the complete backups in the updater's `list --names`
+/// answer: its lines that are a name. A line that is not one is no backup:
+/// an updater that says in a line that there are none is not counted as
+/// one.
+pub(super) fn backup_names(stdout: &str) -> Vec<String> {
+    stdout.lines().map(str::trim).filter(|line| valid_word(line, 80)).map(str::to_string).collect()
+}
+
 /// A `list` line's name and whether the entry is complete (`ok`).
 pub(super) fn listed_entry(line: &str) -> Option<(&str, bool)> {
     let mut parts = line.split("  ");
@@ -326,11 +389,15 @@ pub(super) async fn handle_backup_command(
         "" | "status" => {
             let scheduled = scheduled_job().map(|j| format!("Scheduled for the next boot: {}. /reboot now when ready.", j.describe()));
             let count = match run_updater(&["list", "--names"]).await {
-                Ok(run) if run.code == Some(0) => format!("{} complete backup(s) under /embra/data/backups.", run.stdout.lines().filter(|l| !l.trim().is_empty()).count()),
+                Ok(run) if run.code == Some(0) => format!("{} complete backup(s) under /embra/data/backups.", backup_names(&run.stdout).len()),
                 Ok(run) => format!("The backups could not be listed: {}", run.reason()),
                 Err(e) => format!("The backups could not be listed: {e}"),
             };
             let mut text = count;
+            if let Some(failed) = embra_boot::FailedSnapshot::read() {
+                text.push('\n');
+                text.push_str(&failed_snapshot_words(&failed));
+            }
             if let Some(s) = scheduled {
                 text.push('\n');
                 text.push_str(&s);
@@ -347,6 +414,14 @@ pub(super) async fn handle_backup_command(
             let label = if rest.is_empty() { "manual" } else { rest };
             if !valid_word(label, 32) {
                 send(format!("Not a label: {label:?} (letters, digits, _ . -; 32 at most)."), SystemMessageType::Error).await;
+                return;
+            }
+            // The room first. A snapshot DATA has no room for is refused by
+            // the boot it is scheduled for, on consoles this session does
+            // not see: it is said here, and nothing is scheduled.
+            if let Room::Short(why) = room_of(&run_updater(&["snapshot", "--check"]).await) {
+                let stop = if why.ends_with('.') { "" } else { "." };
+                send(format!("Not scheduled: {why}{stop}"), SystemMessageType::Error).await;
                 return;
             }
             let replaced = scheduled_job();
@@ -394,7 +469,7 @@ pub(super) async fn handle_backup_command(
                 return;
             }
             let names: Vec<String> = match run_updater(&["list", "--names"]).await {
-                Ok(run) if run.code == Some(0) => run.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+                Ok(run) if run.code == Some(0) => backup_names(&run.stdout),
                 Ok(run) => {
                     send(format!("The backups could not be listed: {}", run.reason()), SystemMessageType::Error).await;
                     return;
@@ -644,6 +719,73 @@ mod backup_tests {
         ConversationRequest {
             request_type: Some(conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })),
         }
+    }
+
+    fn ran(code: Option<i32>, stderr: &str) -> Result<UpdaterRun, String> {
+        Ok(UpdaterRun { code, stdout: String::new(), stderr: stderr.to_string() })
+    }
+
+    /// `/backup create` schedules nothing when the updater says that the
+    /// snapshot has no room, and says the updater's sentence; any other
+    /// answer, and no answer, leaves the scheduling as it was.
+    #[test]
+    fn a_snapshot_without_room_is_not_scheduled_and_any_other_answer_schedules_as_before() {
+        let refusal = "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Deleting a backup (/backup delete <name>) makes room, and so does a larger disk: DATA takes the rest of its disk at the next boot";
+        assert_eq!(room_of(&ran(Some(0), "")), Room::Fits);
+        assert_eq!(
+            room_of(&ran(Some(2), &format!("plan\n{refusal}\n"))),
+            Room::Short(refusal.strip_prefix("refused: ").unwrap().to_string()),
+            "the updater's last line, without its own word for a refusal"
+        );
+        // An updater that does not know the question ends on its usage with
+        // the same code: that is no answer about room.
+        assert_eq!(room_of(&ran(Some(2), "unknown flag --check\nusage: embra-update <command> [flags]\n  model-remove <model>   remove a model's files from DATA\n")), Room::Unknown);
+        assert_eq!(room_of(&ran(Some(1), "free space of /embra/data: No such file or directory")), Room::Unknown);
+        assert_eq!(room_of(&ran(None, "")), Room::Unknown);
+        assert_eq!(room_of(&Err("/usr/bin/embra-update could not be run: No such file or directory".into())), Room::Unknown);
+    }
+
+    /// The first console that attaches in a boot whose scheduled snapshot
+    /// was not taken is told, and no console after it; a boot without the
+    /// record tells nobody and uses nothing up.
+    #[test]
+    fn a_snapshot_that_was_not_taken_is_said_at_the_first_attach_and_at_no_other() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let said = AtomicBool::new(false);
+        assert_eq!(said_once(&said, None), None, "nothing was scheduled, or the snapshot was taken");
+        assert!(!said.load(Ordering::SeqCst), "a boot without the record uses nothing up");
+        let record = || Some(embra_boot::FailedSnapshot::new("manual", "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk"));
+        assert_eq!(
+            said_once(&said, record()).as_deref(),
+            Some("The snapshot \"manual\" scheduled for this boot was not taken: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk.")
+        );
+        assert_eq!(said_once(&said, record()), None, "the second console to attach is not told again");
+    }
+
+    /// The backups `/backup status` counts and `/backup restore` takes are
+    /// the names in the updater's answer: a line that is no name is no
+    /// backup, so a machine with none counts none.
+    #[test]
+    fn the_backups_counted_are_the_names_and_never_a_line_that_is_no_name() {
+        assert_eq!(backup_names(""), Vec::<String>::new());
+        assert_eq!(backup_names("no backups under /embra/data/backups\n"), Vec::<String>::new(), "the line an updater says for none is not one");
+        assert_eq!(
+            backup_names("2026-12-03_030222_manual\n\n  2026-12-02_224500_before-update \n"),
+            ["2026-12-03_030222_manual", "2026-12-02_224500_before-update"]
+        );
+    }
+
+    /// A snapshot that was scheduled for this boot and not taken is said
+    /// with its label and the updater's reason, as one sentence.
+    #[test]
+    fn a_snapshot_that_was_not_taken_is_said_with_its_label_and_its_reason() {
+        let refused = embra_boot::FailedSnapshot::new("manual", "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot");
+        assert_eq!(
+            failed_snapshot_words(&refused),
+            "The snapshot \"manual\" scheduled for this boot was not taken: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot."
+        );
+        let failed = embra_boot::FailedSnapshot::new("nightly", "archive /embra/data/wardsondb/x: Input/output error.");
+        assert_eq!(failed_snapshot_words(&failed), "The snapshot \"nightly\" scheduled for this boot was not taken: archive /embra/data/wardsondb/x: Input/output error.");
     }
 
     /// The system lines a stream was sent, in order.

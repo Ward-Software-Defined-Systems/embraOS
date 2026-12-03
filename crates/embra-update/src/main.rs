@@ -94,7 +94,25 @@ fn main() -> ExitCode {
 fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
     let roots = Roots::os();
     match cmd {
-        Command::Snapshot { label, taken_by, once, force, console: _ } => {
+        Command::Snapshot { label, taken_by, once, force, check, console: _ } => {
+            if check {
+                // The room alone, for a session about to schedule a snapshot
+                // for the next boot: nothing is written, so a database that
+                // runs is no reason to refuse the question.
+                const MB: u64 = 1024 * 1024;
+                return Ok(match snapshot::room(&roots)? {
+                    snapshot::Room::Fits { needed, free } => {
+                        op.line(&format!(
+                            "fits: the snapshot needs {} MB plus a reserve of {} MB; DATA has {} MB free",
+                            needed / MB,
+                            paths::RESERVE_BYTES / MB,
+                            free / MB
+                        ));
+                        Outcome::Done
+                    }
+                    snapshot::Room::Short(refusal) => Outcome::Refused(refusal),
+                });
+            }
             if !force && db::database_is_running() {
                 return Ok(Outcome::Refused(
                     "refused: the database is running, so a copy of its files would be inconsistent; a snapshot runs before the services start (the boot menu's entry, or /backup create for the next boot)".into(),
@@ -149,19 +167,8 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
             }
         }
         Command::List { names_only } => {
-            let entries = snapshot::list(&roots);
-            if entries.is_empty() {
-                writeln!(op, "no backups under {}", roots.backups.display())?;
-                return Ok(Outcome::Done);
-            }
-            for e in &entries {
-                if names_only {
-                    if e.complete {
-                        writeln!(op, "{}", e.name)?;
-                    }
-                } else {
-                    writeln!(op, "{}", e.line())?;
-                }
+            for line in snapshot::listing(&snapshot::list(&roots), names_only, &roots.backups) {
+                writeln!(op, "{line}")?;
             }
             Ok(Outcome::Done)
         }
