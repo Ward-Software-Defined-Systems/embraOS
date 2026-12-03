@@ -11,9 +11,9 @@
 >
 > **The build runs in a Linux container.** The image's programs link against
 > its own glibc with the toolchain Buildroot builds first, so cargo runs where
-> Buildroot runs: `scripts/build-image-mac.sh` builds the web console's bundle
-> on the Mac with trunk and runs `scripts/build-image-aarch64.sh` in Docker's
-> `linux/arm64` `ubuntu:24.04` container. Four named volumes keep what the build
+> Buildroot runs: on a Mac `scripts/build-image-aarch64.sh` builds the web console's
+> bundle with trunk and hands the rest of the build to Docker's
+> `linux/arm64` `ubuntu:24.04` container, with what was asked on its command line. Four named volumes keep what the build
 > writes on the Docker VM's own filesystem (the Buildroot tree, cargo's target
 > directory, cargo's and rustup's homes): building the Buildroot tree on the
 > bind mount exhausts the Docker runtime's macOS-side file provider (`Too many
@@ -33,7 +33,7 @@
 
 Builds a QEMU-bootable ARM64 embraOS image that runs natively on Apple Silicon via HVF.
 The web console's bundle (Step 0.5) is built on the Mac; the rest of the build runs in
-a `linux/arm64` Docker container (`scripts/build-image-mac.sh`).
+a `linux/arm64` Docker container, which the script starts itself (`scripts/lib/mac-container.sh`).
 
 > **Default UI is the browser console.** `run-qemu-aarch64.sh` boots the
 > **embra-web** console by default, served over HTTPS at
@@ -101,7 +101,7 @@ cd ~/projects/embraOS
 # 4). No per-arch patching: the Buildroot tree is arch-parameterized; the
 # aarch64 defconfig (BR2_aarch64=y) drives the .mk paths + kernel name. The
 # images land in output/images.
-./scripts/build-image-mac.sh aarch64 --storage-engine rocksdb     # or: fjall
+./scripts/build-image-aarch64.sh --storage-engine rocksdb     # or: fjall
 ```
 
 ### 3. Boot
@@ -216,14 +216,14 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > 3.5 GiB of VM memory per job: 56 GiB at 16 jobs, 16 GiB at 4; a 64 GiB VM completed
 > the build at 17 jobs in about 45 minutes. Give the VM the memory
 > (OrbStack: `orb config set memory_mib 61440 && orb restart`; Docker Desktop:
-> Settings, Resources) or cap the jobs with `JOBS`, which `build-image-mac.sh` passes
-> into the container: the script hands it to the make-based packages through make's jobserver and to
-> the cmake ones (WebKit, LLVM) as `BR2_JLEVEL`. `JOBS` defaults to all cores; set it
+> Settings, Resources) or cap the jobs with `JOBS`, which the script passes
+> into the container: the script hands it to the make-based packages through make's jobserver, to
+> the cmake ones (WebKit, LLVM) as `BR2_JLEVEL` and to cargo as `CARGO_BUILD_JOBS`. `JOBS` defaults to all cores; set it
 > only when the VM is smaller than the jobs want. Too little memory shows as `Killed
 > signal terminated program cc1plus`
 > ([troubleshooting](#killed-signal-terminated-program-cc1plus-oom-compiling-webkit)).
 > ```bash
-> JOBS=4 ./scripts/build-image-mac.sh aarch64 --storage-engine rocksdb
+> JOBS=4 ./scripts/build-image-aarch64.sh --storage-engine rocksdb
 > ```
 > On a Linux host (no Docker), just prefix: `JOBS=4 ./scripts/build-image-aarch64.sh
 > --storage-engine rocksdb`.
@@ -301,9 +301,10 @@ kernel and packages for aarch64.
 
 ### The build pipeline, step by step
 
-`build-image-aarch64.sh` orchestrates the whole pipeline, on Linux. On a Mac,
-`build-image-mac.sh` builds the web console's bundle (Step 0.5) and runs the script in
-Docker's `linux/arm64` container, which takes the bundle as built
+`build-image-aarch64.sh` is `build-image.sh --arch aarch64`: one script builds both
+architectures, and a table at its head holds what differs between them. It runs the
+whole pipeline on Linux. On a Mac it builds the web console's bundle (Step 0.5) and
+runs itself again in Docker's `linux/arm64` container, which takes the bundle as built
 (`EMBRA_WEB_UI_BUILT=1`).
 
 - **Step 0.5 — embra-web frontend (Trunk → WASM).** Builds `crates/embra-web-ui` with
@@ -335,7 +336,7 @@ Docker's `linux/arm64` container, which takes the bundle as built
   note above).
 - **Step 4 — Buildroot.** Builds the rest of the configuration: the kernel (`Image`,
   installed into the rootfs at `/boot`) + GRUB (`BOOTAA64.EFI`) + SquashFS rootfs +
-  `embraos.img`. On a Mac, `build-image-mac.sh` mounts the named volume
+  `embraos.img`. On a Mac, the script mounts the named volume
   `embraos-br-aarch64` at `buildroot-src` (and `embraos-target-aarch64` at `target`),
   keeping the tree and all build output on the Docker VM's native filesystem instead of
   the bind mount.
@@ -533,7 +534,7 @@ interchangeable.
 ./scripts/embraos-backup-mac.sh backup --label pre-rebuild
 
 # 3. Rebuild the image (re-runs Step 3.5 — a no-op if already staged)
-./scripts/build-image-mac.sh aarch64 --buildroot-only
+./scripts/build-image-aarch64.sh --buildroot-only
 
 # 4. Restore into the fresh image
 ./scripts/embraos-backup-mac.sh restore
@@ -598,7 +599,7 @@ a rebuild is silently discarded.
 
 ```bash
 # 1. Build (the Docker pass), which copies embraos.img out to output/images/
-./scripts/build-image-mac.sh aarch64 --buildroot-only
+./scripts/build-image-aarch64.sh --buildroot-only
 
 # 2. Seed the freshly built image
 ./scripts/seed-state-mac.sh --ca-dir /path/to/dir-with-rootCA.pem
@@ -631,7 +632,7 @@ same on Apple Silicon and x86_64). Step 0.5 runs natively on macOS, not in Docke
 **Symptom:** Step 3.5 aborts on a missing tool.
 
 **Cause:** a Linux host without them. On a Mac, Step 3.5 runs in the container, and
-`build-image-mac.sh` installs `xz-utils` and `curl` there (`sha256sum` ships in
+the script installs `xz-utils` and `curl` there (`sha256sum` ships in
 `coreutils` in the base image).
 
 **Fix:** On a bare ARM64 Linux host: `apt-get install -y xz-utils curl coreutils`.
@@ -696,7 +697,7 @@ is one long full rebuild.
 **Cause:** `protoc` isn't installed. `embra-common` uses `prost-build` to compile
 `.proto` files for gRPC at build time.
 
-**Fix:** `build-image-mac.sh` installs `protobuf-compiler` in the container; on a Linux
+**Fix:** on a Mac the script installs `protobuf-compiler` in the container; on a Linux
 host, `apt-get install -y protobuf-compiler`, then re-run.
 
 > **zsh gotcha (paste).** If paste fails with `no matches found` or `command not
@@ -744,7 +745,7 @@ rebuilds cleanly on resume:
 
 ```bash
 docker run --rm -v embraos-br-aarch64:/br ubuntu:24.04 sh -c 'rm -rf /br/output/build/glibc-*'
-JOBS=2 ./scripts/build-image-mac.sh aarch64 --storage-engine rocksdb
+JOBS=2 ./scripts/build-image-aarch64.sh --storage-engine rocksdb
 ```
 
 Completed host packages are stamped and skipped, so the resume is shorter than the first
@@ -796,7 +797,7 @@ file-sharing layer — no in-container `ulimit` can prevent it (the build script
 raises the container-side soft limit automatically; that guards a different, guest-side
 failure mode).
 
-**Fix:** build in the named volume — the default flow (`build-image-mac.sh` mounts
+**Fix:** build in the named volume — the default flow (the script mounts
 `embraos-br-aarch64` at `/work/buildroot-src`) keeps the tree on the Docker VM's native
 filesystem, bypassing the file provider entirely (an 8 GB M2 failed every
 bind-mount variant). Stopgap if you must build on the bind
@@ -807,7 +808,7 @@ mount: raise the host caps and restart the Docker runtime first —
 
 **Cause:** The Docker container lacks `git`; the build script clones Buildroot.
 
-**Fix:** `build-image-mac.sh` installs `git` in the container; on a Linux host,
+**Fix:** on a Mac the script installs `git` in the container; on a Linux host,
 `apt-get install -y git`.
 
 #### `you should not run configure as root`
@@ -821,7 +822,7 @@ configure: error: you should not run configure as root
 
 **Cause:** Docker runs as root; GNU autoconf rejects root.
 
-**Fix:** Prefix with `FORCE_UNSAFE_CONFIGURE=1` (`build-image-mac.sh` sets it in the container).
+**Fix:** Prefix with `FORCE_UNSAFE_CONFIGURE=1` (on a Mac the script sets it in the container).
 
 #### `Can't find default configuration "defconfig_defconfig"`
 
@@ -842,7 +843,7 @@ wrong defconfig was used, or `target/<triple>/release/` has no binaries.
 A `--buildroot-only` run with no full build before it stops earlier, at
 `ERROR: --buildroot-only needs the release stamp of a full build`; the fix is the same.
 
-**Fix:** Run a full build first (`./scripts/build-image-mac.sh aarch64
+**Fix:** Run a full build first (`./scripts/build-image-aarch64.sh
 --storage-engine <engine>`), which populates `target/aarch64-unknown-linux-gnu/release/`
 in the `embraos-target-aarch64` volume, before a `--buildroot-only` run. Confirm `EMBRAOS_RUST_TARGET` is
 present in `buildroot/external.mk` and the defconfig is `embraos_aarch64_defconfig`

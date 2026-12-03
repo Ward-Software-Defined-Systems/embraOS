@@ -11,9 +11,9 @@
 >
 > **The build runs in a Linux container.** The image's programs link against
 > its own glibc with the toolchain Buildroot builds first, so cargo runs where
-> Buildroot runs: `scripts/build-image-mac.sh` builds the web console's bundle
-> on the Mac with trunk and runs `scripts/build-image.sh` in Docker's
-> `linux/amd64` `ubuntu:24.04` container. Four named volumes keep what the build
+> Buildroot runs: on a Mac `scripts/build-image.sh` builds the web console's bundle
+> with trunk and hands the rest of the build to Docker's
+> `linux/amd64` `ubuntu:24.04` container, with what was asked on its command line. Four named volumes keep what the build
 > writes on the Docker VM's own filesystem (the Buildroot tree, cargo's target
 > directory, cargo's and rustup's homes): bind-mount Buildroot trees exhaust the
 > Docker runtime's macOS-side file-provider fd pool (`Too many open files`). A
@@ -26,7 +26,7 @@
 
 Builds the x86_64 embraOS image that runs natively on Intel Mac via HVF. The web
 console's bundle (Step 0.5) is built on the Mac; the rest of the build runs in a
-`linux/amd64` Docker container (`scripts/build-image-mac.sh`).
+`linux/amd64` Docker container, which the script starts itself (`scripts/lib/mac-container.sh`).
 
 > **Default UI is the browser console.** `run-qemu.sh` boots the **embra-web**
 > console by default, served over HTTPS at
@@ -96,7 +96,7 @@ cd ~/projects/embraOS
 # Rust programs linked with it (Step 1), the initramfs (Step 3), the in-OS
 # Rust toolchain and the embedding model (Steps 3.5, 3.6) and Buildroot (Step
 # 4). The images land in output/images.
-./scripts/build-image-mac.sh x86_64 --storage-engine rocksdb     # or: fjall
+./scripts/build-image.sh --storage-engine rocksdb     # or: fjall
 ```
 
 ### 3. Boot
@@ -193,10 +193,10 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > 3.5 GiB of VM memory per job (a 4 GB VM no longer completes the image at any
 > job count). All have the same fix — give the VM the memory or cap
 > parallelism with `JOBS` (passed into the container with `-e`; the script
-> hands it to the make-based packages through make's jobserver and to the
-> cmake ones, WebKit and LLVM, as `BR2_JLEVEL`):
+> hands it to the make-based packages through make's jobserver, to the
+> cmake ones, WebKit and LLVM, as `BR2_JLEVEL`, and to cargo as `CARGO_BUILD_JOBS`):
 > ```bash
-> JOBS=2 ./scripts/build-image-mac.sh x86_64 --storage-engine rocksdb
+> JOBS=2 ./scripts/build-image.sh --storage-engine rocksdb
 > ```
 > `JOBS` defaults to all cores (unchanged from canonical) — only set it when
 > memory-constrained.
@@ -206,7 +206,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > macOS-side file provider holds a file descriptor per accessed inode (one host
 > process, capped by `kern.maxfilesperproc` ≈ 138k), and a cold Buildroot tree
 > touches 300k+ inodes; no in-container `--ulimit` can prevent it. The named
-> volumes `build-image-mac.sh` mounts keep the tree on the Docker VM's native
+> volumes the script mounts keep the tree on the Docker VM's native
 > filesystem, bypassing the provider entirely. Mechanism + bind-mount stopgap
 > detailed in [AARCH64-BUILD.md](AARCH64-BUILD.md)'s Step-4 troubleshooting —
 > identical on Intel.

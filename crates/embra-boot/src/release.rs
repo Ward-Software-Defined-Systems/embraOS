@@ -235,10 +235,11 @@ mod tests {
         assert_eq!(run(&[], &["kernel_banner_builder", "no-kernel"]), (Some(0), String::new(), String::new()), "a kernel not built yet names nobody");
         let _ = std::fs::remove_dir_all(&root);
 
-        // Both image scripts hand the stand-ins over before the first cargo
-        // runs (trunk's) and read the programs back after the cross-build,
+        // The image script hands the stand-ins over before the first cargo
+        // runs (trunk's) and reads the programs back after the cross-build,
         // and post_build.sh removes the records.
-        for name in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+        {
+            let name = "scripts/build-image.sh";
             let text = std::fs::read_to_string(repo.join(name)).unwrap();
             let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{name}: no `{needle}`"));
             let (remaps, trunk, cargo, read) = (at("\n    export_builder_path_remaps "), at("trunk build --release --locked)"), at("\n    cargo build --release --locked --target "), at("\n    assert_programs_name_no_builder_dir "));
@@ -397,14 +398,15 @@ mod tests {
         let out = run(&["static", init.to_str().unwrap(), "aarch64"]);
         assert!(!out.status.success(), "a static program of another machine is refused");
 
-        // Where the image build asks: the rootfs's checks and both scripts
-        // right after cargo; the readelf and objdump lookups name no C library.
+        // Where the image build asks: the rootfs's checks and the image
+        // script right after cargo; the readelf and objdump lookups name no C library.
         let common = std::fs::read_to_string(repo.join("scripts/lib/image-common.sh")).unwrap();
         assert!(common.contains("\n    [ -n \"$triple\" ] && assert_rootfs_programs_load \"$BUILDROOT_DIR/output/target\" \"$triple\"\n"));
         assert!(common.contains("\n        assert_init_is_static \"target/$triple/release/embra-init\" \"$triple\"\n"));
         assert!(!common.contains("-buildroot-linux-musl-readelf") && !common.contains("-buildroot-linux-musl-objdump"));
         assert_eq!(common.matches("\"$(buildroot_tool readelf)\"").count(), 2);
-        for script in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+        {
+            let script = "scripts/build-image.sh";
             let text = std::fs::read_to_string(repo.join(script)).unwrap();
             let cargo = text.find("\n    cargo build ").unwrap();
             let check = text.find("assert_init_is_static \"target/").or_else(|| text.find("assert_init_is_static target/")).unwrap();
@@ -413,25 +415,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Both image scripts build Buildroot's toolchain before cargo runs, since
+    /// The image script builds Buildroot's toolchain before cargo runs, since
     /// it links the Rust programs against the image's glibc: on Linux only
-    /// (a Mac is turned to scripts/build-image-mac.sh), the stand-ins and
+    /// (a Mac hands the build to a Linux container first, with what was
+    /// asked), the stand-ins and
     /// trunk, then the pinned kernel tarball (the toolchain's headers are
     /// its), the configuration and `make toolchain`, then the toolchain
     /// handed to cargo, the programs, embra-init alone and static, the
     /// read-back, the initramfs, the in-OS toolchain, and the rest of
-    /// Buildroot last.
+    /// Buildroot last. One script builds both architectures: what differs
+    /// between them is a row of the table at its head, and no step below
+    /// the table names an architecture. The aarch64 script is that script
+    /// with `--arch aarch64`.
     #[test]
     fn the_image_scripts_build_buildroots_toolchain_before_cargo_and_embra_init_static() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for name in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+        {
+            let name = "scripts/build-image.sh";
             let text = std::fs::read_to_string(repo.join(name)).unwrap();
             let at = |needle: &str| {
                 assert_eq!(text.matches(needle).count(), 1, "{name}: `{needle}` once");
                 text.find(needle).unwrap()
             };
             let order = [
-                at("\nif [ \"$(uname)\" = \"Darwin\" ]; then\n"),
+                at("\nif [ \"$(uname)\" = \"Darwin\" ] || [ \"${EMBRA_BUILD_IN_CONTAINER:-}\" = 1 ]; then\n"),
                 at("\n    export_builder_path_remaps "),
                 at("trunk build --release --locked)"),
                 at("\nstage_kernel_tarball \"$BUILDROOT_DIR\"\n"),
@@ -449,8 +456,30 @@ mod tests {
             ];
             assert!(order.windows(2).all(|w| w[0] < w[1]), "{name}: {order:?}");
             assert_eq!(text.matches("BR2_JLEVEL=\"$JOBS\"").count(), 2, "{name}: two makes, the toolchain's and the rest");
-            assert!(text.contains("build-image-mac.sh"), "{name}: a Mac is told where to go");
+            // The hand-off: with what was asked, and nothing of the build after it on that host.
+            let handed = at("\n    build_in_linux_container \"$ARCH\" \"$BUILDROOT_ONLY\" \"$STORAGE_ENGINE\"\n    exit 0\nfi\n");
+            assert!(order[0] < handed && handed < order[1], "{name}: the hand-off is the Darwin test's own block");
+            // An unset knob is the container's default: the pins and the job count are read after the hand-off.
+            assert!(handed < at("\nBUILDROOT_VERSION=\"${BUILDROOT_VERSION:-") && handed < at("\nJOBS=\"${JOBS:-$(nproc)}\"\n"), "{name}: the knobs' defaults come after the hand-off");
+            assert!(handed < at("\nsource \"$(cd \"$(dirname \"$0\")\" && pwd)/lib/image-common.sh\"\n"), "{name}: the library is read on Linux alone");
+            // Below the table and the reading of the arguments no line of code names an architecture.
+            // (The slice begins with a line break and the line that reads the row, which names both in its message.)
+            let steps = &text[at("\nimage_arch \"$ARCH\" || usage ")..];
+            for (n, line) in steps.lines().enumerate().skip(2) {
+                let code = line.split(" # ").next().unwrap_or(line);
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                for word in ["x86_64", "aarch64", "bzImage", "embra-nvidia", "embra-cuda", "run-qemu"] {
+                    assert!(!code.contains(word), "{name}: a step names `{word}` (line {n} after the table): {line}");
+                }
+            }
         }
+        // The aarch64 script is the one script with its flag.
+        let shim = std::fs::read_to_string(repo.join("scripts/build-image-aarch64.sh")).unwrap();
+        let code: Vec<&str> = shim.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).collect();
+        assert_eq!(code, ["exec \"$(dirname \"$0\")/build-image.sh\" --arch aarch64 \"$@\""], "the aarch64 script is one line");
+        assert!(shim.starts_with("#!/bin/bash\n"));
     }
 
     /// scripts/build-image-mac.sh, run from a stand-in checkout with stand-in
@@ -545,21 +574,22 @@ mod tests {
     }
 
     /// Every place that names the image's Rust target names the same C
-    /// library, and it is the one the defconfigs build: the two scripts'
-    /// RUST_TARGET, the recipes' EMBRAOS_RUST_TARGET (external.mk), the
+    /// library, and it is the one the defconfigs build: the two rows of the
+    /// image script's table, the recipes' EMBRAOS_RUST_TARGET (external.mk), the
     /// initramfs script's default, the installer ISO's release directory and
     /// the targets the toolchain file installs.
     #[test]
     fn the_image_triple_names_the_c_library_the_defconfigs_build() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap();
-        let target_of = |script: &str| -> String {
-            let text = read(script);
-            let v: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("RUST_TARGET=\"")).filter_map(|v| v.strip_suffix('"')).map(String::from).collect();
-            assert_eq!(v.len(), 1, "{script}");
-            v[0].clone()
-        };
-        let (x86, arm) = (target_of("scripts/build-image.sh"), target_of("scripts/build-image-aarch64.sh"));
+        // The table's two rows, x86_64's first.
+        let table = read("scripts/build-image.sh");
+        let triples: Vec<String> = table.lines().filter_map(|l| l.trim_start().strip_prefix("RUST_TARGET=\"")).filter_map(|v| v.strip_suffix('"')).map(String::from).collect();
+        assert_eq!(triples.len(), 2, "one triple a row of the table: {triples:?}");
+        let (x86, arm) = (triples[0].clone(), triples[1].clone());
+        for (arch, triple) in [("x86_64", &x86), ("aarch64", &arm)] {
+            assert!(table.contains(&format!("        {arch})\n            RUST_TARGET=\"{triple}\"\n            BUILDROOT_DEFCONFIG=\"embraos_{arch}_defconfig\"\n")), "{arch}'s row names its triple and its defconfig");
+        }
         let env = x86.strip_prefix("x86_64-unknown-linux-").expect("an x86_64 Linux triple").to_string();
         assert_eq!(arm, format!("aarch64-unknown-linux-{env}"), "both architectures, one C library");
         let symbol = match env.as_str() {
@@ -586,8 +616,8 @@ mod tests {
     /// triple or the version changes (a compiler built for musl finds no
     /// loader on a glibc image, nor the other way round); a tarball that
     /// does not match its pin, or has none, stops the staging before the
-    /// stage is touched. Both image scripts stage for their RUST_TARGET,
-    /// each has the pins it needs, and the rootfs's checks want the
+    /// stage is touched. The image script stages for its row's RUST_TARGET,
+    /// each row's triple has its pin, and the rootfs's checks want the
     /// compiler of the image's triple.
     #[cfg(target_os = "linux")]
     #[test]
@@ -675,15 +705,18 @@ mod tests {
         let pinned = std::fs::read_to_string(repo.join("scripts/rust-toolchain.sha256")).unwrap();
         let pinned_name = |name: &str| pinned.lines().any(|l| l.len() == 66 + name.len() && l.ends_with(&format!("  {name}")) && l[..64].bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(pinned_name(&format!("rust-std-{version}-wasm32-unknown-unknown.tar.xz")));
-        for script in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh"] {
+        {
+            let script = "scripts/build-image.sh";
             let text = std::fs::read_to_string(repo.join(script)).unwrap();
-            let targets: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("RUST_TARGET=\"")).filter_map(|v| v.strip_suffix('"')).collect();
-            assert_eq!(targets.len(), 1, "{script}: the triple is named once");
-            assert!(pinned_name(&format!("rust-{version}-{}.tar.xz", targets[0])), "{script}: {} has its pin", targets[0]);
+            let targets: Vec<&str> = text.lines().filter_map(|l| l.trim_start().strip_prefix("RUST_TARGET=\"")).filter_map(|v| v.strip_suffix('"')).collect();
+            assert_eq!(targets.len(), 2, "{script}: a triple a row of the table");
+            for target in &targets {
+                assert!(pinned_name(&format!("rust-{version}-{target}.tar.xz")), "{script}: {target} has its pin");
+                assert_eq!(text.matches(target).count(), 1, "{script}: {target} is written out once");
+            }
             assert_eq!(text.matches("\n    stage_rust_toolchain \"$PWD/vendor/rust-toolchain\" \"$RUST_TARGET\"\n").count() + text.matches("\nstage_rust_toolchain \"$PWD/vendor/rust-toolchain\" \"$RUST_TARGET\"\n").count(), 1, "{script}: one staging, the library's");
             assert!(!text.contains("RUST_HOST=") && !text.contains("install.sh\" --prefix"), "{script}: no staging of its own");
             assert!(text.contains("\nassert_rootfs_invariants \"$RUST_TARGET\"\n"), "{script}: the rootfs is checked for its triple");
-            assert_eq!(text.matches(targets[0]).count(), 1, "{script}: the triple is written out once");
         }
         assert!(common.contains("\n    if [ -n \"$triple\" ] && [ ! -d \"$RUST_IN_TARGET/lib/rustlib/$triple\" ]; then\n"), "the rootfs's checks want the compiler of the image's triple");
     }
@@ -766,10 +799,8 @@ mod tests {
         assert!(said(&out).contains("names neither BR2_TOOLCHAIN_BUILDROOT_GLIBC=y nor BR2_TOOLCHAIN_BUILDROOT_MUSL=y"), "{}", said(&out));
         assert!(br.join("output/build/busybox-1.37.0").exists(), "and nothing is removed");
 
-        for (script, defconfig) in [
-            ("scripts/build-image.sh", "buildroot/configs/embraos_x86_64_defconfig"),
-            ("scripts/build-image-aarch64.sh", "\"buildroot/configs/$BUILDROOT_DEFCONFIG\""),
-        ] {
+        {
+            let (script, defconfig) = ("scripts/build-image.sh", "\"buildroot/configs/$BUILDROOT_DEFCONFIG\"");
             let text = std::fs::read_to_string(repo.join(script)).unwrap();
             let call = format!("\nclean_output_of_another_libc \"$BUILDROOT_DIR\" {defconfig}\n");
             let at = text.find(&call).unwrap_or_else(|| panic!("{script} calls clean_output_of_another_libc for its defconfig"));
@@ -1285,6 +1316,398 @@ mod tests {
             assert!(!ok && args.is_empty() && err.contains(said), "{said}: {err}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// scripts/build-image.sh on a Mac, run from a stand-in checkout that
+    /// holds the script, its aarch64 twin and two library files (the
+    /// hand-off's own and the path stand-ins': nothing else is read before
+    /// the container), with stand-in `uname`, `docker`, `trunk` and `rustup`.
+    /// The web bundle is built on the host and read back there, then the
+    /// same script runs in ubuntu:24.04 with the architecture and what was
+    /// asked, the checkout at /work, the four named volumes of that
+    /// architecture and EMBRA_WEB_UI_BUILT=1. A knob of the build reaches
+    /// the container when it is set, and no other does; BUILDROOT_DIR never
+    /// does. A worktree's repository is mounted at its own path;
+    /// `--buildroot-only` builds no bundle; a bundle that names the checkout
+    /// stops the build before the container starts; an architecture the
+    /// table has no row for and a flag without its value are said with the
+    /// usage line. EMBRA_BUILD_IN_CONTAINER=1 takes the same way on Linux,
+    /// and without it Linux goes on to the library, which this checkout
+    /// does not hold.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_image_script_hands_the_build_to_a_linux_container_on_a_mac() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("embra-hand-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (co, bin, log) = (root.join("co"), root.join("bin"), root.join("calls"));
+        for d in ["scripts/lib", "crates/embra-web-ui"] {
+            std::fs::create_dir_all(co.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&bin).unwrap();
+        for file in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh", "scripts/lib/mac-container.sh", "scripts/lib/build-paths.sh"] {
+            std::fs::copy(repo.join(file), co.join(file)).unwrap();
+            std::fs::set_permissions(co.join(file), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let stand_in = |name: &str, body: &str| {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stand_in("docker", "echo docker >> \"$CALLS\"; for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done > \"$CALLS.docker\"");
+        stand_in("trunk", "mkdir -p dist && printf '<html>%s</html>\\n' \"${BUNDLE_SAYS:-bundle}\" > dist/index.html && echo \"trunk $*\" >> \"$CALLS\"");
+        stand_in("rustup", "echo \"rustup $*\" >> \"$CALLS\"");
+        let on_a_mac = |yes: bool| {
+            if yes {
+                stand_in("uname", "echo Darwin");
+            } else {
+                let _ = std::fs::remove_file(bin.join("uname"));
+            }
+        };
+        let run = |script: &str, args: &[&str], env: &[(&str, &str)]| -> (Option<i32>, String, String) {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(log.with_extension("docker"));
+            let _ = std::fs::remove_dir_all(co.join("crates/embra-web-ui/dist"));
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            let mut cmd = Command::new("bash");
+            cmd.arg(script).args(args).current_dir(&co).env("PATH", path).env("CALLS", &log);
+            for knob in ["JOBS", "BUILDROOT_VERSION", "LINUX_KERNEL_VERSION", "RUST_TOOLCHAIN_VERSION", "KERNEL_MIRROR", "RUST_DIST_BASE", "EMBED_BASE", "EMBED_MODEL_REPO", "EMBED_MODEL_NAME", "BUILDROOT_DIR", "EMBRA_BUILD_IN_CONTAINER", "BUNDLE_SAYS"] {
+                cmd.env_remove(knob);
+            }
+            let out = cmd.envs(env.iter().copied()).output().unwrap();
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            let docker = std::fs::read_to_string(log.with_extension("docker")).unwrap_or_default();
+            (out.status.code(), calls, docker + &String::from_utf8_lossy(&out.stderr))
+        };
+        let words = |docker: &str| -> Vec<String> { docker.split("]\n[").map(|w| w.trim_matches(|c| c == '[' || c == ']' || c == '\n').to_string()).collect() };
+        let at_in = |w: &[String], x: &str| w.iter().position(|v| v == x).unwrap_or_else(|| panic!("no `{x}` in {w:?}"));
+        let count = |w: &[String], x: &str| w.iter().filter(|v| *v == x).count();
+
+        // x86_64, no knob set.
+        on_a_mac(true);
+        let (code, calls, docker) = run("scripts/build-image.sh", &["--storage-engine", "fjall"], &[]);
+        assert_eq!(code, Some(0), "{docker}");
+        assert_eq!(calls, "rustup target add wasm32-unknown-unknown\ntrunk build --release --locked\ndocker\n", "the bundle on the host, then the container");
+        let w = words(&docker);
+        for (flag, value) in [("-v", format!("{}:/work", co.display())), ("-w", "/work".to_string()), ("-e", "EMBRA_WEB_UI_BUILT=1".into()), ("-e", "FORCE_UNSAFE_CONFIGURE=1".into())] {
+            assert_eq!(w[at_in(&w, &value) - 1], flag, "{value}");
+        }
+        for volume in ["embraos-br-x86_64:/work/buildroot-src", "embraos-target-x86_64:/work/target", "embraos-cargo:/root/.cargo", "embraos-rustup:/root/.rustup"] {
+            assert_eq!(w[at_in(&w, volume) - 1], "-v", "{volume}");
+        }
+        let image = at_in(&w, "ubuntu:24.04");
+        assert_eq!(&w[image + 1..image + 3], ["bash", "-c"]);
+        let inner = &w[image + 3];
+        assert!(inner.contains("git config --global --add safe.directory /work\n") && inner.ends_with("exec ./scripts/build-image.sh ${1+\"$@\"}"), "{inner}");
+        assert_eq!(&w[image + 4..], ["build", "--arch", "x86_64", "--storage-engine", "fjall"], "the same script, with what was asked");
+        assert_eq!((count(&w, "-v"), count(&w, "-e")), (5, 2), "a clone's checkout and the four volumes; no knob was set: {w:?}");
+
+        // A knob that is set reaches the container; the Buildroot tree's place never does.
+        let (code, _, docker) = run("scripts/build-image.sh", &["--storage-engine", "rocksdb"], &[("JOBS", "6"), ("KERNEL_MIRROR", "https://mirror.example/kernel"), ("EMBED_MODEL_NAME", ""), ("BUILDROOT_DIR", "/elsewhere")]);
+        assert_eq!(code, Some(0), "{docker}");
+        let w = words(&docker);
+        for knob in ["JOBS=6", "KERNEL_MIRROR=https://mirror.example/kernel", "EMBED_MODEL_NAME="] {
+            assert_eq!(w[at_in(&w, knob) - 1], "-e", "{knob}: set, so handed over (an empty value too)");
+        }
+        assert_eq!(count(&w, "-e"), 5, "{w:?}");
+        assert!(!w.iter().any(|v| v.starts_with("BUILDROOT_DIR=") || v.starts_with("EMBRA_BUILD_IN_CONTAINER=")), "{w:?}");
+
+        // The aarch64 script, --buildroot-only: no bundle, that architecture's volumes.
+        let (code, calls, docker) = run("scripts/build-image-aarch64.sh", &["--buildroot-only"], &[]);
+        assert_eq!((code, calls.as_str()), (Some(0), "docker\n"), "no bundle with --buildroot-only: {docker}");
+        let w = words(&docker);
+        assert!(w.iter().any(|v| v == "embraos-br-aarch64:/work/buildroot-src") && w.iter().any(|v| v == "embraos-target-aarch64:/work/target"), "{w:?}");
+        assert!(w.ends_with(&["build".into(), "--arch".into(), "aarch64".into(), "--buildroot-only".into()]), "{w:?}");
+
+        // A worktree: its repository's directory at its own path.
+        std::fs::write(co.join(".git"), "gitdir: /repo of a worktree/.git/worktrees/co\n").unwrap();
+        stand_in("git", "echo \"git $*\" >> \"$CALLS.git\"; echo '/repo of a worktree/.git'");
+        let (code, _, docker) = run("scripts/build-image.sh", &["--storage-engine", "fjall"], &[]);
+        let asked = std::fs::read_to_string(log.with_extension("git")).unwrap_or_default();
+        std::fs::remove_file(co.join(".git")).unwrap();
+        std::fs::remove_file(bin.join("git")).unwrap();
+        assert_eq!(code, Some(0), "{docker}");
+        assert_eq!(asked, format!("git -C {} rev-parse --path-format=absolute --git-common-dir\n", co.display()));
+        let w = words(&docker);
+        assert_eq!(w[at_in(&w, "/repo of a worktree/.git:/repo of a worktree/.git") - 1], "-v", "{w:?}");
+        assert!(at_in(&w, "/repo of a worktree/.git:/repo of a worktree/.git") < at_in(&w, "ubuntu:24.04"));
+
+        // A bundle that names the checkout: no container.
+        let named = format!("{}/crates/embra-web-ui/src", co.display());
+        let (code, calls, said) = run("scripts/build-image.sh", &["--storage-engine", "fjall"], &[("BUNDLE_SAYS", &named)]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(!calls.contains("docker") && said.contains("ERROR: a directory of this build host is in the web bundle:"), "{calls} {said}");
+
+        // What the table has no row for, and a flag without its value: said, with the usage line, and nothing run.
+        for (args, error) in [
+            (&["--arch", "riscv64", "--storage-engine", "fjall"][..], "ERROR: unknown architecture: riscv64 (x86_64 or aarch64)\n"),
+            (&["--storage-engine"][..], "ERROR: --storage-engine needs its value: fjall or rocksdb\n"),
+            (&["--storage-engine", "fjall", "--arch"][..], "ERROR: --arch needs its value: x86_64 or aarch64\n"),
+            (&["--fast"][..], "ERROR: unknown argument: --fast\n"),
+        ] {
+            let (code, calls, said) = run("scripts/build-image.sh", args, &[]);
+            assert_eq!((code, calls.as_str()), (Some(2), ""), "{args:?}: {said}");
+            assert!(said.starts_with(error) && said.contains("\nUsage: ") && said.contains("[--arch <x86_64|aarch64>] --storage-engine <fjall|rocksdb> [--buildroot-only]\n"), "{args:?}: {said}");
+        }
+
+        // On Linux: the same way under EMBRA_BUILD_IN_CONTAINER=1, and without it on to the library.
+        on_a_mac(false);
+        let (code, calls, docker) = run("scripts/build-image.sh", &["--storage-engine", "fjall"], &[("EMBRA_BUILD_IN_CONTAINER", "1")]);
+        assert_eq!((code, calls.as_str()), (Some(0), "rustup target add wasm32-unknown-unknown\ntrunk build --release --locked\ndocker\n"), "{docker}");
+        assert!(words(&docker).ends_with(&["build".into(), "--arch".into(), "x86_64".into(), "--storage-engine".into(), "fjall".into()]));
+        let (code, calls, said) = run("scripts/build-image.sh", &["--storage-engine", "fjall"], &[]);
+        assert!(code != Some(0) && calls.is_empty() && said.contains("lib/image-common.sh"), "on Linux the script reads its library next, which is not here: {code:?} {calls} {said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `refuse_output_of_another_arch` (scripts/lib/image-common.sh), on
+    /// stand-in Buildroot trees: an output whose compiler is the other
+    /// architecture's stops the build with both named, and nothing of it is
+    /// removed; one built for this architecture, and one that has built no
+    /// compiler, go on. The image script asks before it looks at the C
+    /// library, which removes an output, and before Buildroot is configured.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_output_built_for_the_other_architecture_is_refused_and_nothing_is_removed() {
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let root = std::env::temp_dir().join(format!("embra-other-arch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let output = |name: &str, compilers: &[&str]| {
+            let br = root.join(name);
+            std::fs::create_dir_all(br.join("output/host/bin")).unwrap();
+            std::fs::create_dir_all(br.join("output/build/busybox-1.37.0")).unwrap();
+            for gcc in compilers {
+                std::fs::write(br.join("output/host/bin").join(gcc), "").unwrap();
+            }
+            br
+        };
+        let run = |br: &Path, arch: &str| {
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg("set -euo pipefail; source \"$1\"; refuse_output_of_another_arch \"$2\" \"$3\"; echo went-on")
+                .arg("bash")
+                .arg(&library)
+                .arg(br)
+                .arg(arch)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+        };
+        let other = output("arm", &["aarch64-buildroot-linux-gnu-gcc"]);
+        let (code, said) = run(&other, "x86_64");
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("output was built for aarch64, and this build is of x86_64.") && said.contains("BUILDROOT_DIR=<directory>") && said.contains("Nothing was removed.") && !said.contains("went-on"), "{said}");
+        assert!(other.join("output/build/busybox-1.37.0").exists() && other.join("output/host/bin/aarch64-buildroot-linux-gnu-gcc").exists(), "the other image's build is as it was");
+        assert_eq!(run(&other, "aarch64"), (Some(0), "went-on\n".to_string()), "its own architecture goes on");
+        let musl = output("x86-musl", &["x86_64-buildroot-linux-musl-gcc"]);
+        assert_eq!(run(&musl, "x86_64").0, Some(0), "another C library of this architecture is the next check's matter");
+        assert_eq!(run(&musl, "aarch64").0, Some(1));
+        assert_eq!(run(&output("nothing-built", &[]), "x86_64"), (Some(0), "went-on\n".to_string()), "an output without a compiler has built nothing");
+        assert_eq!(run(&root.join("no-tree-at-all"), "aarch64").0, Some(0));
+        assert_eq!(run(&output("both", &["x86_64-buildroot-linux-gnu-gcc", "aarch64-buildroot-linux-gnu-gcc"]), "x86_64").0, Some(1), "a second compiler beside this architecture's is refused too");
+
+        let script = std::fs::read_to_string(repo.join("scripts/build-image.sh")).unwrap();
+        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("no `{needle}` in the image script"));
+        let asked = at("\nrefuse_output_of_another_arch \"$BUILDROOT_DIR\" \"$ARCH\"\n");
+        assert!(at("git checkout \"$BUILDROOT_VERSION\"") < asked && asked < at("\nclean_output_of_another_libc ") && asked < at("make BR2_EXTERNAL="), "after the version's checkout, before anything is removed or configured");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What macOS's own bash, 3.2, reads of the build: the image script up
+    /// to its hand-off, its aarch64 twin, and the two library files the
+    /// hand-off sources. None of the four holds syntax bash 4 brought. The
+    /// host's system is asked in one place of the build, the hand-off, and
+    /// by the two launchers; nothing else under scripts/ tests for a Mac.
+    #[test]
+    fn a_mac_reads_four_files_of_the_build_none_with_bash_4_syntax_and_is_asked_for_once() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        // What bash 4 and later brought, as it is written.
+        const BASH_4: &[&str] = &["declare -A", "local -A", "mapfile", "readarray", "coproc", "&>>", "|&", ";;&", ";&\n", "globstar", "local -n", "declare -n", "wait -n", "EPOCHSECONDS", "EPOCHREALTIME", "[[ -v ", "${!", ",,}", "^^}", "@Q}", "[-1]"];
+        let hand_off = read("scripts/lib/mac-container.sh");
+        let sourced: Vec<&str> = hand_off.lines().filter_map(|l| l.trim().strip_prefix("source \"$root/scripts/lib/")).filter_map(|l| l.strip_suffix('"')).collect();
+        assert_eq!(sourced, ["build-paths.sh"], "the hand-off sources the path stand-ins' file alone");
+        for file in ["scripts/build-image.sh", "scripts/build-image-aarch64.sh", "scripts/lib/mac-container.sh", "scripts/lib/build-paths.sh"] {
+            let text = read(file);
+            for (n, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                for syntax in BASH_4 {
+                    assert!(!format!("{line}\n").contains(syntax), "{file}:{}: `{}` came with bash 4: {line}", n + 1, syntax.trim());
+                }
+            }
+        }
+        let mut asked = Vec::new();
+        for dir in ["scripts", "scripts/lib"] {
+            for entry in std::fs::read_dir(repo.join(dir)).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".sh") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                if text.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("\"Darwin\"")) {
+                    asked.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+        asked.sort();
+        assert_eq!(asked, ["scripts/build-image.sh", "scripts/run-qemu-aarch64.sh", "scripts/run-qemu.sh"], "who asks whether the host is a Mac");
+        assert_eq!(read("scripts/build-image.sh").matches("\"Darwin\"").count(), 1, "the image script asks once, at the hand-off");
+    }
+
+    /// Every knob the build reads from its environment reaches the container
+    /// when it is set on the host, or is named here as one that does not and
+    /// why: the scripts' `${NAME:-default}` reads are the knobs.
+    #[test]
+    fn every_knob_the_build_reads_reaches_the_container_or_is_named_as_left_out() {
+        use std::collections::BTreeSet;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        // Not handed over, and why.
+        const LEFT_OUT: &[(&str, &str)] = &[
+            ("BUILDROOT_DIR", "the container's tree is its volume, mounted where the default points"),
+            ("EMBRA_WEB_UI_BUILT", "the hand-off sets it: the bundle was built on the host"),
+            ("EMBRA_BUILD_IN_CONTAINER", "it asks for the hand-off itself"),
+            ("STORAGE_ENGINE", "an argument, handed over as one"),
+            ("RUST_TARGET", "the table's, exported to the initramfs script by the build"),
+            ("CARGO_HOME", "the container's own, in its volume"),
+            ("RUSTUP_HOME", "the container's own, in its volume"),
+            ("CARGO_TARGET_DIR", "the container's own, in its volume"),
+            ("HOME", "the container's own"),
+            ("RUSTFLAGS", "the host's compiler flags are no part of the image's build"),
+            ("CARGO_ENCODED_RUSTFLAGS", "the build sets it in the container"),
+        ];
+        let mut read_knobs = BTreeSet::new();
+        for file in ["scripts/build-image.sh", "scripts/create_initramfs.sh", "scripts/lib/image-common.sh", "scripts/lib/build-paths.sh", "scripts/lib/imported-cas.sh", "scripts/lib/disk-layout.sh", "scripts/lib/mac-container.sh"] {
+            let text = read(file);
+            for (at, _) in text.match_indices("${") {
+                let name: String = text[at + 2..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+                if name.len() > 1 && text[at + 2 + name.len()..].starts_with(":-") {
+                    read_knobs.insert(name);
+                }
+            }
+        }
+        let hand_off = read("scripts/lib/mac-container.sh");
+        let handed: BTreeSet<String> = hand_off.lines().find_map(|l| l.strip_prefix("CONTAINER_KNOBS=\"")).and_then(|l| l.strip_suffix('"')).expect("CONTAINER_KNOBS").split(' ').map(String::from).collect();
+        assert!(hand_off.contains("\n    for knob in $CONTAINER_KNOBS; do\n"), "each of them is looked at");
+        for knob in &read_knobs {
+            let left_out = LEFT_OUT.iter().any(|(name, _)| name == knob);
+            assert!(handed.contains(knob) != left_out, "{knob} is read from the environment: it reaches the container, or is named as left out (one of the two)");
+        }
+        for knob in &handed {
+            assert!(read_knobs.contains(knob), "{knob} is handed over and nothing reads it");
+        }
+        assert!(handed.len() >= 9 && read_knobs.contains("JOBS"), "{handed:?}");
+    }
+
+    /// The job count a build is given is cargo's too: the script hands it over
+    /// as CARGO_BUILD_JOBS before the first compiler it starts, trunk's for the
+    /// web console's bundle. Left to itself cargo runs a compiler a processor,
+    /// whatever JOBS says.
+    #[test]
+    fn the_job_count_a_build_is_given_is_cargos_too() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = std::fs::read_to_string(repo.join("scripts/build-image.sh")).expect("scripts/build-image.sh");
+        let line_of = |what: &str| script.lines().position(|l| l.trim_start().starts_with(what)).unwrap_or_else(|| panic!("no line starts with {what:?}"));
+        let count = line_of("JOBS=\"${JOBS:-$(nproc)}\"");
+        let told = line_of("export CARGO_BUILD_JOBS=\"$JOBS\"");
+        assert_eq!(told, count + 1, "cargo is told the count where the count is made");
+        let compilers: Vec<usize> = script.lines().enumerate().filter(|(_, l)| {
+            let l = l.trim_start();
+            l.starts_with("cargo ") || l.contains("&& trunk build ") || l.contains("&& cargo ")
+        }).map(|(at, _)| at).collect();
+        assert_eq!(compilers.len(), 3, "the bundle, the programs and embra-init: {compilers:?}");
+        assert!(compilers.iter().all(|at| *at > told), "no compiler is started before cargo has the count");
+        assert_eq!(script.matches("CARGO_BUILD_JOBS=").count(), 1, "set in one place, and never from the caller's own");
+    }
+
+    /// A recipe of this tree that is built from a download (it has a hash
+    /// file) builds again from its source when the recipe changes: it is in
+    /// the cleaning list of each architecture whose defconfig selects it, or,
+    /// selected by another package alone, in a list beside the package that
+    /// is built with it. Buildroot rebuilds nothing whose options changed.
+    #[test]
+    fn every_recipe_built_from_a_download_is_in_a_cleaning_list() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let script = read("scripts/build-image.sh");
+        let lists: Vec<Vec<String>> = script.lines().filter_map(|l| l.trim_start().strip_prefix("RECIPES_CLEANED=\"")).filter_map(|l| l.strip_suffix('"')).map(|l| l.split(' ').map(String::from).collect()).collect();
+        assert_eq!(lists.len(), 2, "a list a row of the table");
+        assert!(script.contains("\nfor recipe in $RECIPES_CLEANED; do\n") && script.contains("\n    clean_package_with_changed_recipe \"$BUILDROOT_DIR\" ${recipe//:/ }\n"), "the lists are what the build cleans");
+        let mut with_a_hash = 0;
+        for entry in std::fs::read_dir(repo.join("buildroot/package")).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().join(format!("{name}.hash")).exists() {
+                continue;
+            }
+            with_a_hash += 1;
+            let symbol = format!("BR2_PACKAGE_{}=y", name.to_uppercase().replace('-', "_"));
+            let in_list = |list: &[String]| list.iter().any(|item| item.split(':').next() == Some(name.as_str()));
+            let mut selected = 0;
+            for (arch, list) in ["x86_64", "aarch64"].iter().zip(&lists) {
+                if read(&format!("buildroot/configs/embraos_{arch}_defconfig")).lines().any(|l| l == symbol) {
+                    selected += 1;
+                    assert!(in_list(list), "{name} has a hash file and {arch}'s defconfig selects it: it is in {arch}'s RECIPES_CLEANED");
+                } else {
+                    assert!(!in_list(list) || lists.iter().any(|l| l.iter().any(|item| item.starts_with(&format!("{name}:")))), "{name} is in {arch}'s list and its defconfig does not select it");
+                }
+            }
+            if selected == 0 {
+                assert!(lists.iter().any(|list| list.iter().any(|item| item.starts_with(&format!("{name}:")))), "{name} is selected by another package alone: it is listed with the package built with it (`{name}:<package>`)");
+            }
+        }
+        assert!(with_a_hash >= 5, "the recipes with a hash file were found: {with_a_hash}");
+        // Every name in a list is a recipe of the tree.
+        for item in lists.iter().flatten() {
+            for name in item.split(':') {
+                assert!(repo.join("buildroot/package").join(name).is_dir(), "{name} is in a cleaning list and is no recipe");
+            }
+        }
+    }
+
+    /// Every script a page of the manual, the README, the seed packs or
+    /// another script names under scripts/ is a file of the tree.
+    #[test]
+    fn every_script_a_page_names_exists() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![repo.join("README.md"), repo.join("CONTRIBUTING.md"), repo.join("Imported_CAs/README.md"), repo.join("Imported_Intelligence/README.md"), repo.join(".gitlab-ci.yml")];
+        let mut walk = vec![repo.join("docs"), repo.join("Seed_Knowledge"), repo.join("scripts"), repo.join("buildroot/board/embraos")];
+        while let Some(dir) = walk.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk.push(path);
+                } else if path.extension().is_some_and(|e| e == "md" || e == "json" || e == "sh" || e == "in" || e == "py") {
+                    files.push(path);
+                }
+            }
+        }
+        let (mut named, mut missing) = (0, Vec::new());
+        for file in files {
+            // The change log names what a release had.
+            if file.ends_with("docs/CHANGE-LOG.md") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            for (at, _) in text.match_indices("scripts/") {
+                let name: String = text[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')).collect();
+                let name = name.trim_end_matches('.');
+                if !(name.ends_with(".sh") || name.ends_with(".py")) || text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    continue;
+                }
+                named += 1;
+                if !repo.join(name).is_file() {
+                    missing.push(format!("{}: {name}", file.strip_prefix(&repo).unwrap_or(&file).display()));
+                }
+            }
+        }
+        assert!(named > 100, "the pages and scripts were read: {named} names");
+        assert!(missing.is_empty(), "scripts that are named and are not in the tree:\n{}", missing.join("\n"));
     }
 
     /// The compatibility page says what the tree builds. Every kernel driver

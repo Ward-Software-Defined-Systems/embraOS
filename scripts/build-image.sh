@@ -2,8 +2,11 @@
 # Full build: Rust binaries → initramfs → Buildroot → disk image
 #
 # Usage:
-#   ./scripts/build-image.sh --storage-engine <fjall|rocksdb>
-#   ./scripts/build-image.sh --buildroot-only
+#   ./scripts/build-image.sh [--arch <x86_64|aarch64>] --storage-engine <fjall|rocksdb>
+#   ./scripts/build-image.sh [--arch <x86_64|aarch64>] --buildroot-only
+#
+# --arch names the image's architecture: x86_64 without it.
+# scripts/build-image-aarch64.sh is this script with --arch aarch64.
 #
 # --storage-engine selects the WardSONDB backend baked into the embrad binary.
 # The choice is locked into the DATA partition on first boot via WardSONDB's
@@ -11,53 +14,68 @@
 #
 # The whole build runs on Linux: Buildroot builds its toolchain first (Step
 # 0.7), and that toolchain links the Rust programs against the image's glibc
-# (Step 1). A Mac runs this script in a Linux container:
-#
-#   ./scripts/build-image-mac.sh x86_64 --storage-engine <fjall|rocksdb>
+# (Step 1). On a Mac this script builds the web console's bundle and hands
+# the rest to a Linux container, with the same command line
+# (build_in_linux_container, scripts/lib/mac-container.sh).
+# EMBRA_BUILD_IN_CONTAINER=1 does the same on Linux.
 #
 # libelf-dev is needed for the kernel's tools/objtool (ORC unwinder + stack
 # validation, mostly x86_64). A typical dev Ubuntu host has it system-wide,
 # which is why the canonical Linux build never tripped on it; a fresh
 # ubuntu:24.04 container doesn't, so it has to be in the apt-get list.
+#
+# Up to the hand-off this file is read by macOS's /bin/bash 3.2.
 
 set -euo pipefail
 
-# The image's Rust target: every program of the OS is built for it, the
-# in-OS toolchain is staged for it, and the initramfs and Buildroot's
-# recipes read its release directory (buildroot/external.mk names it too).
-RUST_TARGET="x86_64-unknown-linux-gnu"
-
-# Buildroot release pin. The tree builds on this release alone: the firmware
-# family check, the kernel-headers series the defconfigs name and the patches
-# under buildroot/patches/ are written for it. BUILDROOT_VERSION names another
-# checkout, for a port to a newer release.
-BUILDROOT_VERSION="${BUILDROOT_VERSION:-2026.02.1}"
-
-
-# macOS-compatible nproc
-nproc_compat() {
-    if command -v nproc &>/dev/null; then
-        nproc
-    else
-        sysctl -n hw.ncpu
-    fi
+# The image's architectures, a row each. Everything below that differs
+# between them reads this table and tests no architecture:
+#   RUST_TARGET           the image's Rust target: every program of the OS is
+#                         built for it, the in-OS toolchain is staged for it,
+#                         and the initramfs and Buildroot's recipes read its
+#                         release directory (buildroot/external.mk names it too)
+#   BUILDROOT_DEFCONFIG   the configuration under buildroot/configs/
+#   KERNEL_NAME           the kernel's file among Buildroot's images (arm64's
+#                         is the flat Image, x86's the boot wrapper bzImage)
+#   KERNEL_FRAGMENTS      the kernel fragments the defconfig merges
+#   RECIPES_CLEANED       the recipes that build again from their source when
+#                         they change, in order; `a:b` builds b again with a
+#   MODULES_AFTER_KERNEL  the packages whose kernel modules are built for one
+#                         build of the kernel
+#   LAUNCHER              the script that starts the image under QEMU
+image_arch() {
+    case "$1" in
+        x86_64)
+            RUST_TARGET="x86_64-unknown-linux-gnu"
+            BUILDROOT_DEFCONFIG="embraos_x86_64_defconfig"
+            KERNEL_NAME="bzImage"
+            KERNEL_FRAGMENTS="buildroot/board/embraos/linux.fragment buildroot/board/embraos/linux-x86_64.fragment"
+            RECIPES_CLEANED="embra-llama-cpp embra-shaderc:embra-llama-cpp embra-cuda:embra-llama-cpp embra-mt7922-firmware embra-intel-microcode embra-nvidia"
+            MODULES_AFTER_KERNEL="embra-nvidia"
+            LAUNCHER="./scripts/run-qemu.sh"
+            ;;
+        aarch64)
+            RUST_TARGET="aarch64-unknown-linux-gnu"
+            BUILDROOT_DEFCONFIG="embraos_aarch64_defconfig"
+            KERNEL_NAME="Image"
+            KERNEL_FRAGMENTS="buildroot/board/embraos/linux.fragment buildroot/board/embraos/linux-aarch64.fragment"
+            RECIPES_CLEANED="embra-llama-cpp embra-mt7922-firmware"
+            MODULES_AFTER_KERNEL=""
+            LAUNCHER="./scripts/run-qemu-aarch64.sh"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
-# Parallel build jobs for Buildroot. Defaults to all cores. Lower it on a
-# memory-constrained host: Buildroot's GCC + glibc toolchain bootstrap can
-# OOM with many concurrent compilers in a small Docker VM (e.g. OrbStack's
-# 4 GB default), and WPE WebKit's compile is heavier still (a WebCore
-# unified-source bundle compiles in a 3 GiB process, the heaviest in 5;
-# the figures are in docs/BUILD/AARCH64-BUILD.md). The value reaches the
-# make-based packages through make's jobserver and the cmake ones (WebKit,
-# LLVM) through BR2_JLEVEL on the make line below: Buildroot runs a cmake
-# package's ninja at -j$(PARALLEL_JOBS), which BR2_JLEVEL=0 in the .config
-# sets to nproc+1 whatever the top-level -j says, and ninja ignores make
-# 4.3's pipe-style jobserver. The meson packages (Mesa, libinput) run
-# ninja at its own default, nproc+2; their compiles are small.
-# Pass through Docker with:  docker run -e JOBS=4 ...
-JOBS="${JOBS:-$(nproc_compat)}"
+usage() {
+    [ $# -eq 0 ] || echo "ERROR: $1" >&2
+    echo "Usage: $0 [--arch <x86_64|aarch64>] --storage-engine <fjall|rocksdb> [--buildroot-only]" >&2
+    exit 2
+}
 
+ARCH=x86_64
 BUILDROOT_ONLY=false
 STORAGE_ENGINE=""
 while [ $# -gt 0 ]; do
@@ -67,16 +85,23 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --storage-engine)
-            STORAGE_ENGINE="${2:-}"
+            # A flag without its value is said: `shift 2` on one word ends a
+            # script under `set -e` without a line.
+            [ $# -ge 2 ] || usage "--storage-engine needs its value: fjall or rocksdb"
+            STORAGE_ENGINE="$2"
+            shift 2
+            ;;
+        --arch)
+            [ $# -ge 2 ] || usage "--arch needs its value: x86_64 or aarch64"
+            ARCH="$2"
             shift 2
             ;;
         *)
-            echo "ERROR: unknown argument: $1" >&2
-            echo "Usage: $0 --storage-engine <fjall|rocksdb> [--buildroot-only]" >&2
-            exit 2
+            usage "unknown argument: $1"
             ;;
     esac
 done
+image_arch "$ARCH" || usage "unknown architecture: $ARCH (x86_64 or aarch64)"
 
 if [ "$BUILDROOT_ONLY" = false ]; then
     if [ -z "$STORAGE_ENGINE" ]; then
@@ -91,18 +116,60 @@ if [ "$BUILDROOT_ONLY" = false ]; then
             ;;
     esac
     export EMBRA_STORAGE_ENGINE="$STORAGE_ENGINE"
-    echo "=== embraOS build: storage engine = $STORAGE_ENGINE ==="
+    echo "=== embraOS build: $ARCH, storage engine = $STORAGE_ENGINE ==="
 elif [ -n "$STORAGE_ENGINE" ]; then
     echo "WARNING: --storage-engine ignored with --buildroot-only (Rust not rebuilt;" >&2
     echo "         engine taken from the previously-baked embrad binary)" >&2
 fi
 
-# What both image scripts share: the pins and the post-Buildroot checks (#43).
+# The build runs on Linux: Buildroot builds the toolchain that links the Rust
+# programs against the image's C library (Step 0.7), then the kernel and the
+# root filesystem. A Mac hands the build to a Linux container here, with what
+# was asked on this command line, and so does any host under
+# EMBRA_BUILD_IN_CONTAINER=1 (scripts/lib/mac-container.sh). Nothing below
+# this block runs on a Mac.
+if [ "$(uname)" = "Darwin" ] || [ "${EMBRA_BUILD_IN_CONTAINER:-}" = 1 ]; then
+    # shellcheck source=scripts/lib/mac-container.sh
+    source "$(cd "$(dirname "$0")" && pwd)/lib/mac-container.sh"
+    build_in_linux_container "$ARCH" "$BUILDROOT_ONLY" "$STORAGE_ENGINE"
+    exit 0
+fi
+
+# What follows runs on Linux. The pins and the parallelism are read here, after
+# the hand-off: a knob the operator did not set is the container's own default,
+# never this host's (a Mac's count of processors is not its Docker VM's).
+
+# Buildroot release pin. The tree builds on this release alone: the firmware
+# family check, the kernel-headers series the defconfigs name and the patches
+# under buildroot/patches/ are written for it. BUILDROOT_VERSION names another
+# checkout, for a port to a newer release.
+BUILDROOT_VERSION="${BUILDROOT_VERSION:-2026.02.1}"
+
+# Parallel build jobs for Buildroot. Defaults to all cores. Lower it on a
+# memory-constrained host: Buildroot's GCC + glibc toolchain bootstrap can
+# OOM with many concurrent compilers in a small Docker VM (e.g. OrbStack's
+# 4 GB default), and WPE WebKit's compile is heavier still (a WebCore
+# unified-source bundle compiles in a 3 GiB process, the heaviest in 5;
+# the figures are in docs/BUILD/AARCH64-BUILD.md). The value reaches the
+# make-based packages through make's jobserver and the cmake ones (WebKit,
+# LLVM) through BR2_JLEVEL on the make line below: Buildroot runs a cmake
+# package's ninja at -j$(PARALLEL_JOBS), which BR2_JLEVEL=0 in the .config
+# sets to nproc+1 whatever the top-level -j says, and ninja ignores make
+# 4.3's pipe-style jobserver. The meson packages (Mesa, libinput) run
+# ninja at its own default, nproc+2; their compiles are small.
+# cargo is told the same count (CARGO_BUILD_JOBS), for the image's programs
+# and for trunk's build of the web console's bundle: left to itself it runs
+# one compiler a processor whatever JOBS says.
+# Pass through Docker with:  docker run -e JOBS=4 ...
+JOBS="${JOBS:-$(nproc)}"
+export CARGO_BUILD_JOBS="$JOBS"
+
+# The pins and the post-Buildroot checks (#43).
 # shellcheck source=scripts/lib/image-common.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib/image-common.sh"
 # The defconfig names the pinned kernel and its headers series, or the build
 # stops here, before anything is compiled.
-assert_kernel_pin_in_defconfig buildroot/configs/embraos_x86_64_defconfig
+assert_kernel_pin_in_defconfig "buildroot/configs/$BUILDROOT_DEFCONFIG"
 # The builder's own certificate authorities (Imported_CAs/) are checked here,
 # before anything is compiled: a file that cannot be baked stops the build
 # now, and what will be trusted is listed (scripts/lib/imported-cas.sh).
@@ -115,16 +182,6 @@ if [ "$BUILDROOT_ONLY" = true ] && [ ! -f "target/$RUST_TARGET/release/embraos-r
     exit 1
 fi
 
-# This script runs on Linux: Buildroot builds the toolchain that links the
-# Rust programs against the image's C library (Step 0.7), then the kernel
-# and the root filesystem. A Mac runs it in a Linux container
-# (scripts/build-image-mac.sh).
-if [ "$(uname)" = "Darwin" ]; then
-    echo "ERROR: build-image.sh runs on Linux. On a Mac:" >&2
-    echo "       ./scripts/build-image-mac.sh x86_64 --storage-engine <fjall|rocksdb>" >&2
-    exit 1
-fi
-
 if [ "$BUILDROOT_ONLY" = false ]; then
     # The build host's directories stay out of the programs and the web
     # bundle: rustc is handed a stand-in for each, by trunk's cargo and by
@@ -134,9 +191,9 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # Build the Leptos/WASM frontend BEFORE the cargo cross-build so
     # embra-web can embed crates/embra-web-ui/dist via rust-embed. This
     # is host/CI-only (no Node in the image; assets ride inside the
-    # embra-web binary). scripts/build-image-mac.sh builds it on the Mac,
-    # reads it back there and runs this script in a Linux container, which
-    # has no trunk: EMBRA_WEB_UI_BUILT=1.
+    # embra-web binary, and wasm is the same on any host). The hand-off
+    # above builds it on the Mac, reads it back there and runs this script
+    # in a Linux container, which has no trunk: EMBRA_WEB_UI_BUILT=1.
     if [ "${EMBRA_WEB_UI_BUILT:-}" = 1 ]; then
         echo "=== Step 0.5: embra-web frontend built before this run (EMBRA_WEB_UI_BUILT=1) ==="
         [ -f crates/embra-web-ui/dist/index.html ] || {
@@ -216,9 +273,12 @@ fi
     fi
 )
 
+# An output built for the other architecture is another image's build: it is
+# refused, and nothing is removed (scripts/lib/image-common.sh).
+refuse_output_of_another_arch "$BUILDROOT_DIR" "$ARCH"
 # A defconfig that names another C library than the one the output's
 # toolchain was built for: the output is removed (scripts/lib/image-common.sh).
-clean_output_of_another_libc "$BUILDROOT_DIR" buildroot/configs/embraos_x86_64_defconfig
+clean_output_of_another_libc "$BUILDROOT_DIR" "buildroot/configs/$BUILDROOT_DEFCONFIG"
 
 # Clean stale Buildroot package caches so fresh binaries are picked up
 # Includes embraOS packages AND upstream packages whose config may have changed.
@@ -262,26 +322,31 @@ remove_stale_package_dirs "$BUILDROOT_DIR" embrad embra-apid embra-trustd embra-
 # (clean_packages_with_changed_patches, scripts/lib/image-common.sh).
 clean_packages_with_changed_patches "$BUILDROOT_DIR" "$(cd "$(dirname "$0")/.." && pwd)/buildroot/patches"
 
-# The model server builds again from its tarball when its recipe changed,
-# the MT7922's firmware is taken again from its files, and NVIDIA's driver
-# from its installer: Buildroot rebuilds nothing whose options changed
-# (clean_package_with_changed_recipe, scripts/lib/image-common.sh).
-clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-llama-cpp
-clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-shaderc embra-llama-cpp
-clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-cuda embra-llama-cpp
-clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-mt7922-firmware
-clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-nvidia
+# A recipe of this tree that changed builds again from its source: the model
+# server from its tarball (and with the two packages its GPU backends are
+# built with, where the image has them), the MT7922's firmware and Intel's
+# microcode from their files, NVIDIA's driver from its installer. Buildroot
+# rebuilds nothing whose
+# options changed (clean_package_with_changed_recipe,
+# scripts/lib/image-common.sh). The architecture's row lists them.
+for recipe in $RECIPES_CLEANED; do
+    # shellcheck disable=SC2086  # `a:b` is two words: the recipe and what builds again with it
+    clean_package_with_changed_recipe "$BUILDROOT_DIR" ${recipe//:/ }
+done
 
 # A kernel built before its build was told what to name in its banner names
 # who built it: its build step runs again, a link
 # (relink_kernel_that_names_its_builder, scripts/lib/image-common.sh).
 relink_kernel_that_names_its_builder "$BUILDROOT_DIR"
 
-# NVIDIA's modules are built for one build of the kernel: they build again
-# after it when the kernel builds again in this run, or was built after them
-# (clean_modules_built_before_the_kernel, scripts/lib/image-common.sh).
-clean_modules_built_before_the_kernel "$BUILDROOT_DIR" embra-nvidia \
-    buildroot/board/embraos/linux.fragment buildroot/board/embraos/linux-x86_64.fragment
+# A package's kernel modules (NVIDIA's) are built for one build of the
+# kernel: they build again after it when the kernel builds again in this
+# run, or was built after them (clean_modules_built_before_the_kernel,
+# scripts/lib/image-common.sh).
+for package in $MODULES_AFTER_KERNEL; do
+    # shellcheck disable=SC2086  # the fragments are a list of words
+    clean_modules_built_before_the_kernel "$BUILDROOT_DIR" "$package" $KERNEL_FRAGMENTS
+done
 
 # The kernel tarball, verified against its pin before Buildroot runs: Buildroot
 # checks no hash for a custom kernel version (scripts/lib/image-common.sh).
@@ -290,7 +355,7 @@ stage_kernel_tarball "$BUILDROOT_DIR"
 
 # Configure, and build the toolchain alone.
 (cd "$BUILDROOT_DIR" && \
-    make BR2_EXTERNAL="$(pwd)/../buildroot" embraos_x86_64_defconfig && \
+    make BR2_EXTERNAL="$(pwd)/../buildroot" "$BUILDROOT_DEFCONFIG" && \
     make -j"$JOBS" BR2_JLEVEL="$JOBS" toolchain)
 
 # Mesa, the LLVM it is built with, libdrm and libglvnd build again when their
@@ -376,7 +441,7 @@ fi
 echo "=== Step 4: Buildroot ==="
 (cd "$BUILDROOT_DIR" && make -j"$JOBS" BR2_JLEVEL="$JOBS")
 
-# The post-Buildroot checks, shared with the aarch64 script
+# The post-Buildroot checks, the same for both architectures
 # (scripts/lib/image-common.sh): the embedding model, the in-OS toolchain at
 # the pinned version and that version only, no SSH server, the slot's
 # contents; then the partition layout of the image. A check that fails
@@ -387,20 +452,20 @@ assert_image_layout "$BUILDROOT_DIR/output/images/embraos.img"
 echo "=== Step 5: Copy outputs ==="
 mkdir -p output/images
 cp "$BUILDROOT_DIR/output/images/embraos.img" output/images/
-# The kernel serves the direct-kernel path of run-qemu.sh (EMBRA_BOOT=direct);
+# The kernel serves the launcher's direct-kernel path (EMBRA_BOOT=direct);
 # the squashfs is the slot image an OS update ships (scripts/release-update.sh).
-cp "$BUILDROOT_DIR/output/images/bzImage" output/images/
+cp "$BUILDROOT_DIR/output/images/$KERNEL_NAME" output/images/
 cp "$BUILDROOT_DIR/output/images/rootfs.squashfs" output/images/
 # The same disk for the other hypervisors, a folder each under output/images:
 # vmware/ (embraos.ova, embraos.vmdk), hyper-v/ (embraos.vhdx) and parallels/
 # (embraos.vmx with its VMDK); the raw image and the installer medium stay
 # beside them (write_vm_images, scripts/lib/image-common.sh).
 IMAGE_ENGINE="${STORAGE_ENGINE:-$(sed -n 's/^ENGINE=//p' "target/$RUST_TARGET/release/embraos-release")}"
-write_vm_images output/images/embraos.img output/images x86_64 "$IMAGE_ENGINE"
+write_vm_images output/images/embraos.img output/images "$ARCH" "$IMAGE_ENGINE"
 # The installer medium for bare metal and the hypervisors: embraos.iso,
 # the same build on a bootable ISO (write_installer_iso, image-common.sh).
-write_installer_iso "$BUILDROOT_DIR" output/images x86_64 "$IMAGE_ENGINE"
+write_installer_iso "$BUILDROOT_DIR" output/images "$ARCH" "$IMAGE_ENGINE"
 
 echo ""
-echo "Build complete!"
-echo "Run: ./scripts/run-qemu.sh"
+echo "Build complete! ($ARCH)"
+echo "Run: $LAUNCHER"

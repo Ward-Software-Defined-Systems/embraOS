@@ -447,6 +447,33 @@ remove_stale_package_dirs() {
     return 0
 }
 
+# refuse_output_of_another_arch <buildroot dir> <arch>: a Buildroot output
+# holds one toolchain, of one architecture, and every package built with it.
+# Nothing in Buildroot notices that it is configured for another architecture
+# since: the toolchain would be built beside the first, and cargo handed
+# whichever compiler the lookup met. An output whose compiler is another
+# architecture's is someone's build of the other image: the build stops
+# before anything is configured, and nothing is removed. The architecture an
+# output was built for is the one in its compiler's name
+# (output/host/bin/<arch>-buildroot-linux-<gnu|musl>-gcc). An output without
+# a compiler has built nothing and is left as it is.
+refuse_output_of_another_arch() {
+    local br="$1" want="$2" gcc have
+    for gcc in "$br"/output/host/bin/*-buildroot-linux-*-gcc; do
+        [ -e "$gcc" ] || continue
+        have="${gcc##*/}"
+        have="${have%%-buildroot-linux-*}"
+        if [ "$have" != "$want" ]; then
+            echo "ERROR: $br/output was built for $have, and this build is of $want." >&2
+            echo "       Each architecture's image is built in a Buildroot tree of its own:" >&2
+            echo "       name another with BUILDROOT_DIR=<directory>, or remove $br/output" >&2
+            echo "       to build $want there. Nothing was removed." >&2
+            exit 1
+        fi
+    done
+    return 0
+}
+
 # clean_output_of_another_libc <buildroot dir> <defconfig>: Buildroot builds
 # its toolchain once, for the C library the configuration names, and every
 # package of the output against it; nothing in Buildroot notices that the

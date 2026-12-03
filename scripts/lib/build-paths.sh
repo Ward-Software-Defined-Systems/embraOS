@@ -202,8 +202,9 @@ EOF
 
 # assert_bundle_names_no_builder_dir <checkout> <directory of the web
 # bundle>: the bundle alone, read back where it was built.
-# scripts/build-image-mac.sh builds it on the Mac and the programs in a
-# Linux container, which knows none of the Mac's directories; the
+# On a Mac the image script builds it on the Mac and the programs in a
+# Linux container (scripts/lib/mac-container.sh), which knows none of the
+# Mac's directories; the
 # container's image script reads the programs back.
 assert_bundle_names_no_builder_dir() {
     local root="$1" bundle="$2" found f looked

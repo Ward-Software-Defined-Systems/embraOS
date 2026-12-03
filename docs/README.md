@@ -13,8 +13,8 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 ## Build — `BUILD/`
 
 - [BUILD/QUICK-START.md](BUILD/QUICK-START.md) — Build the QEMU image from source (Ubuntu 24.04 / 26.04), the build pipeline (Buildroot's toolchain first, then the Rust programs linked with it), the Config Wizard, and operational notes (build overrides, terminal size, image search order, clean first boot, port forwarding, backup & restore).
-- [BUILD/AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md) — Apple Silicon hosts: the aarch64 image via `build-image-mac.sh`, which runs `build-image-aarch64.sh` in a Linux container with named volumes, HVF-accelerated QEMU, the Mac backup and seeding wrappers.
-- [BUILD/INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md) — Intel Mac hosts: the x86_64 image through the same container flow (`build-image-mac.sh`), HVF-accelerated QEMU, the Mac backup wrapper.
+- [BUILD/AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md) — Apple Silicon hosts: the aarch64 image with `build-image-aarch64.sh`, which on a Mac hands the build to a Linux container with named volumes, HVF-accelerated QEMU, the Mac backup and seeding wrappers.
+- [BUILD/INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md) — Intel Mac hosts: the x86_64 image with `build-image.sh`, through the same container, HVF-accelerated QEMU, the Mac backup wrapper.
 
 ## Operations — `OPERATIONS/`
 
