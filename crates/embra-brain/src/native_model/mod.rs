@@ -116,7 +116,8 @@ pub(crate) fn file_words(model: &contract::NativeModel, env: &Env) -> String {
     }
 }
 
-/// The machine's memory in MiB, as the kernel says it.
+/// The machine's memory in MiB, as the kernel says it, and the memory of a
+/// GPU with memory of its own that the model server runs a model on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MachineMemory {
     /// All of it.
@@ -125,6 +126,15 @@ pub(crate) struct MachineMemory {
     /// and what the model server that runs now holds of its own, since it
     /// ends when another model or another window is asked for.
     pub(crate) free: u64,
+    /// What a model may take of the memory of the GPU the model server runs
+    /// on now, when that GPU is a card with memory of its own: all of it but
+    /// what the server leaves free there (`contract::FIT_TARGET_MIB`). The
+    /// server puts what fits on the card and the rest in the machine's
+    /// memory, and the next one, started in the same boot, takes the same
+    /// GPU. `None` on the processor, on a GPU that shares the machine's
+    /// memory, and when no model server runs: the status names a GPU of a
+    /// server that runs alone.
+    pub(crate) card: Option<u64>,
 }
 
 /// The figure of a line `<key>:  <n> kB` of a kernel record, in MiB.
@@ -141,17 +151,22 @@ pub(crate) fn machine_memory(env: &Env) -> Option<MachineMemory> {
     let meminfo = std::fs::read_to_string(env.proc.join("meminfo")).ok()?;
     let total = mib_of(&meminfo, "MemTotal")?;
     let available = mib_of(&meminfo, "MemAvailable")?;
+    let running = env.records().1.filter(|status| status.state.runs());
     // Of the model server that runs, its own memory: the pages of the
     // model's file it has mapped are in the kernel's figure already.
-    let held = env
-        .records()
-        .1
-        .filter(|status| status.state.runs())
+    let held = running
+        .as_ref()
         .and_then(|status| status.pid)
         .and_then(|pid| std::fs::read_to_string(env.proc.join(pid.to_string()).join("status")).ok())
         .and_then(|status| mib_of(&status, "RssAnon"))
         .unwrap_or(0);
-    Some(MachineMemory { total, free: (available + held).min(total) })
+    // The card it runs on, which the next server takes too.
+    let card = running
+        .as_ref()
+        .and_then(|status| status.device.as_ref())
+        .filter(|device| !device.unified)
+        .map(|device| device.total_mib.saturating_sub(contract::FIT_TARGET_MIB));
+    Some(MachineMemory { total, free: (available + held).min(total), card })
 }
 
 /// A figure in MiB as it is said: gigabytes of 1,024 MiB with one decimal,
@@ -209,29 +224,39 @@ fn window_that_fits(model: &contract::NativeModel, context: u32, images: bool, f
 
 /// The note for `model` with a window of `context` tokens, when the machine
 /// is short for it. `place` says which commands are answered where it is
-/// said: before a session the ones that change what is loaded are not.
+/// said: before a session the ones that change what is loaded are not. A
+/// model on a card of its own takes the machine's memory for what the card
+/// does not hold, and its server's growth, the prompts it keeps, is in the
+/// machine's memory wherever the model runs.
 pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: bool, machine: Option<MachineMemory>, place: Place) -> Option<MemoryNote> {
     let machine = machine?;
+    let card = machine.card.unwrap_or(0);
     let loaded = model.loaded_mib(context, images);
     let growth = model.growth_mib(context, images);
     let with_images = if images { ", its image file included" } else { "" };
-    let has = format!("this machine has {} GB free for it ({} GB in all)", gb(machine.free), gb(machine.total));
+    let (has, whole) = match machine.card {
+        Some(card) => (
+            format!("this machine has {} GB free for it ({} GB in all) and its GPU {} GB of its own", gb(machine.free), gb(machine.total), gb(card)),
+            "this machine and its GPU",
+        ),
+        None => (format!("this machine has {} GB free for it ({} GB in all)", gb(machine.free), gb(machine.total)), "this machine"),
+    };
     let in_session = matches!(place, Place::InASession { .. });
     let window = if in_session { "/native context <tokens>" } else { "/native context <tokens>, once the setup is done" };
-    if loaded > machine.free {
+    if loaded > machine.free + card {
         // A smaller window is advice only where one is small enough: a
         // model whose file is larger than the machine's memory fits at no
         // window, and the note says that in place of the advice.
         let least = model.loaded_mib(contract::SMALLEST_CONTEXT, images);
         let smaller = if context <= contract::SMALLEST_CONTEXT {
             String::new()
-        } else if least > machine.total {
+        } else if least > machine.total + card {
             format!(
-                " No window makes it fit this machine: with the smallest, {} tokens, it takes about {} GB.",
+                " No window makes it fit {whole}: with the smallest, {} tokens, it takes about {} GB.",
                 contract::SMALLEST_CONTEXT,
                 gb(least)
             )
-        } else if least > machine.free {
+        } else if least > machine.free + card {
             format!(
                 " No window makes it fit what is free: with the smallest, {} tokens, it takes about {} GB.",
                 contract::SMALLEST_CONTEXT,
@@ -244,7 +269,7 @@ pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: b
             // one kept loaded: `/native context` is answered for that one
             // alone. The window the model has now is not named as another.
             let fits = match place {
-                Place::InASession { kept_with } => window_that_fits(model, context, images, machine.free).filter(|fits| Some(*fits) != kept_with),
+                Place::InASession { kept_with } => window_that_fits(model, context, images, machine.free + card).filter(|fits| Some(*fits) != kept_with),
                 Place::BeforeASession => None,
             };
             match fits {
@@ -261,7 +286,7 @@ pub(crate) fn memory_note(model: &contract::NativeModel, context: u32, images: b
             ),
         });
     }
-    if loaded + growth > machine.free {
+    if loaded.saturating_sub(card) + growth > machine.free {
         let frees = if in_session { " /native off and /native use free what it kept." } else { "" };
         return Some(MemoryNote {
             at_the_load: false,
@@ -390,7 +415,10 @@ pub(crate) fn catalogue_question(current: Option<&str>, env: &Env, window_of: &d
         })
         .collect();
     let machine = machine_memory(env)
-        .map(|machine| format!(" This machine has {} GB of memory, {} GB of it free for a model now.", gb(machine.total), gb(machine.free)))
+        .map(|machine| {
+            let card = machine.card.map(|card| format!(", and its GPU {} GB of its own", gb(card))).unwrap_or_default();
+            format!(" This machine has {} GB of memory, {} GB of it free for a model now{card}.", gb(machine.total), gb(machine.free))
+        })
         .unwrap_or_default();
     (format!("Select a native model (experimental). {}.{machine}", stands.join("; ")), ids)
 }
@@ -1115,29 +1143,94 @@ mod tests {
         let (_root, env) = machine("memory-read");
         assert_eq!(machine_memory(&env), None, "no record, nothing to say");
         memory(&env, 7_700, 3_000);
-        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000 }));
+        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000, card: None }));
         // A model server runs: its own memory is the next one's.
         let mut ready = status(ServiceState::Ready, Some(four()), "");
         ready.pid = Some(4_242);
         contract::write_status(&env.status, &ready).unwrap();
-        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000 }), "a process the kernel does not show adds nothing");
+        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000, card: None }), "a process the kernel does not show adds nothing");
         std::fs::create_dir_all(env.proc.join("4242")).unwrap();
         std::fs::write(env.proc.join("4242").join("status"), "Name:\tllama-server\nVmRSS:\t 6258688 kB\nRssAnon:\t 3575808 kB\nRssFile:\t 2681856 kB\n").unwrap();
-        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000 + 3_492 }));
+        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000 + 3_492, card: None }));
         // Never more than the machine has.
         memory(&env, 7_700, 7_000);
-        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 7_700 }));
+        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 7_700, card: None }));
         // A server embrad no longer runs holds nothing, whatever pid its record still names.
         let mut halted = status(ServiceState::Halted, Some(four()), "ended three times");
         halted.pid = Some(4_242);
         contract::write_status(&env.status, &halted).unwrap();
-        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 7_000 }));
+        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 7_000, card: None }));
         // A record that is not the kernel's says nothing.
         for broken in ["", "MemTotal: many kB\nMemAvailable: 12 kB\n", "MemTotal:  8000000 kB\n", "MemAvailable:  8000000 kB\n"] {
             std::fs::write(env.proc.join("meminfo"), broken).unwrap();
             assert_eq!(machine_memory(&env), None, "{broken:?}");
         }
         assert_eq!((gb(6_112), gb(1_024), gb(51)), ("6.0".to_string(), "1.0".to_string(), "0.0".to_string()));
+    }
+
+    /// A model server that runs on a card with memory of its own: the card's
+    /// memory, less what the server leaves free there, counts beside the
+    /// machine's, and the notes and the catalogue say both. A GPU that
+    /// shares the machine's memory adds none, and nor does a server that
+    /// does not run. What the server grows to is the machine's to hold
+    /// wherever the model runs.
+    #[test]
+    fn a_card_of_its_own_holds_what_it_can_of_a_model_and_the_machine_the_rest() {
+        const IN: Place = Place::IN_A_SESSION;
+        let (_root, env) = machine("memory-card");
+        memory(&env, 15_798, 13_700);
+        let gpu = |unified| contract::Device {
+            name: "CUDA0".to_string(),
+            description: "NVIDIA GeForce RTX 3080 Ti".to_string(),
+            total_mib: 12_288,
+            free_mib: 0,
+            unified,
+        };
+        let card = 12_288 - contract::FIT_TARGET_MIB;
+        let mut ready = status(ServiceState::Ready, Some(four()), "");
+        ready.pid = Some(4_242);
+        ready.device = Some(gpu(false));
+        contract::write_status(&env.status, &ready).unwrap();
+        assert_eq!(machine_memory(&env), Some(MachineMemory { total: 15_798, free: 13_700, card: Some(card) }));
+        let (offered, _) = catalogue_question(None, &env, &|m| m.default_context);
+        assert!(offered.ends_with("This machine has 15.4 GB of memory, 13.4 GB of it free for a model now, and its GPU 11.0 GB of its own."), "{offered}");
+        ready.device = Some(gpu(true));
+        contract::write_status(&env.status, &ready).unwrap();
+        assert_eq!(machine_memory(&env).map(|m| m.card), Some(None), "a GPU that shares the machine's memory");
+        let mut halted = status(ServiceState::Halted, Some(four()), "ended three times");
+        halted.device = Some(gpu(false));
+        contract::write_status(&env.status, &halted).unwrap();
+        assert_eq!(machine_memory(&env).map(|m| m.card), Some(None), "no server runs");
+
+        // The 27B, which this machine alone cannot hold (the note's own
+        // test), with the card beside it: at the load when the card and
+        // what is free are short of it, else of its growth, which is the
+        // machine's, else nothing.
+        let big = contract::by_id("qwen3.8-27b").unwrap();
+        let (loaded, growth) = (big.loaded_mib(65_536, true), big.growth_mib(65_536, true));
+        assert!(loaded > card && loaded > 13_700, "the 27B takes {loaded} MiB");
+        let with = |total, free| Some(MachineMemory { total, free, card: Some(card) });
+        let note = memory_note(big, 65_536, true, with(15_798, loaded - card - 1), IN).unwrap();
+        assert!(note.at_the_load, "{}", note.text);
+        assert!(note.text.contains("and its GPU 11.0 GB of its own."), "{}", note.text);
+        let note = memory_note(big, 65_536, true, with(15_798, loaded - card), IN).unwrap();
+        assert!(!note.at_the_load && note.text.contains("can grow by up to"), "{}", note.text);
+        assert_eq!(memory_note(big, 65_536, true, with(64_000, loaded - card + growth - 1), IN).map(|n| n.at_the_load), Some(false));
+        assert_eq!(memory_note(big, 65_536, true, with(64_000, loaded - card + growth), IN), None);
+        // A model the card holds whole: only its growth is the machine's.
+        let small = contract::by_id("qwen3.5-4b").unwrap();
+        let (held, small_growth) = (small.loaded_mib(65_536, false), small.growth_mib(65_536, false));
+        assert!(held <= card);
+        assert!(memory_note(small, 65_536, false, with(64_000, small_growth - 1), IN).is_some_and(|n| !n.at_the_load));
+        assert_eq!(memory_note(small, 65_536, false, with(64_000, small_growth), IN), None);
+        // The window a note names fits the card and what is free.
+        let nine = contract::by_id("qwen3.5-9b").unwrap();
+        let fits = window_that_fits(nine, 65_536, true, 1_000 + 5_900).expect("a window fits");
+        let text = memory_note(nine, 65_536, true, Some(MachineMemory { total: 7_700, free: 1_000, card: Some(5_900) }), IN).unwrap().text;
+        assert!(text.ends_with(&format!("tokens about {} GB (/native use qwen3.5-9b {fits}).", gb(nine.loaded_mib(fits, true)))), "{text}");
+        // No window fits a machine and a card that are small for the model's file.
+        let text = memory_note(big, 65_536, true, with(2_000, 1_500), IN).unwrap().text;
+        assert!(text.contains("No window makes it fit this machine and its GPU: with the smallest, 1024 tokens"), "{text}");
     }
 
     /// The note of memory: at the load when the model itself does not fit
@@ -1151,7 +1244,7 @@ mod tests {
         const IN: Place = Place::IN_A_SESSION;
         const EARLY: Place = Place::BeforeASession;
         let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
-        let machine = |total, free| Some(MachineMemory { total, free });
+        let machine = |total, free| Some(MachineMemory { total, free, card: None });
         // The 9B on 12.6 GB, as it was run: it loads, and its server may grow past what is free.
         let note = memory_note(nine, 65_536, true, machine(12_900, 11_800), IN).expect("a note");
         assert!(!note.at_the_load);
@@ -1254,7 +1347,7 @@ mod tests {
         let held = |asked: Asked| matches!(asked, Asked::Held(note) if note.ends_with(HELD));
         let told = Told::default();
         // 4 GB: the 4B at its default window takes more than is free.
-        let short = Some(MachineMemory { total: 3_900, free: 3_400 });
+        let short = Some(MachineMemory { total: 3_900, free: 3_400, card: None });
         let Asked::Held(note) = ask(&told, four, 65_536, false, short, IN) else { panic!("not made the first time") };
         assert_eq!(
             note,
@@ -1280,7 +1373,7 @@ mod tests {
         // It ends what was told of the other load, which is told again.
         assert!(held(ask(&told, four, 65_536, false, short, IN)), "another load was made in between");
         // With the room, and without the kernel's figures: made, and nothing is said.
-        assert_eq!(ask(&told, four, 65_536, false, Some(MachineMemory { total: 64_000, free: 60_000 }), IN), Asked::Made(None));
+        assert_eq!(ask(&told, four, 65_536, false, Some(MachineMemory { total: 64_000, free: 60_000, card: None }), IN), Asked::Made(None));
         assert_eq!(ask(&told, four, 65_536, false, None, IN), Asked::Made(None));
         // Every console asks the same one: told on one, made on another.
         let other = told.clone();
