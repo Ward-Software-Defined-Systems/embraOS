@@ -6,6 +6,16 @@
 # driver the x86_64 image alone carries: the two Radeon drivers. The
 # read-back assert in scripts/lib/image-common.sh checks every line.
 
+# The x86 drivers the compatibility page names (docs/VALIDATION-STATUS.md)
+# that came from the base configuration alone, named so that the read-back
+# holds them: Intel's graphics driver, the IDE controller QEMU presents, and
+# a laptop's PS/2 keyboard and pointer.
+CONFIG_DRM_I915=y
+CONFIG_ATA_PIIX=y
+CONFIG_SERIO_I8042=y
+CONFIG_KEYBOARD_ATKBD=y
+CONFIG_MOUSE_PS2=y
+
 # The logical processors a kernel brings up. The kernel's own default for
 # x86_64 is 64, and a machine with more ran on its first 64: a two-socket
 # server with 80 had sixteen turned away at boot ("CPU limit of 64

@@ -179,6 +179,22 @@ CONFIG_USB_UAS=y
 CONFIG_USB4=y
 CONFIG_HOTPLUG_PCI=y
 CONFIG_HOTPLUG_PCI_PCIE=y
+# The drivers the compatibility page names (docs/VALIDATION-STATUS.md) that
+# came from the two base configurations alone, named here so that the
+# read-back holds each of them on both architectures: AHCI, USB mass storage,
+# Intel's e1000 and e1000e, Realtek's r8169, Broadcom's tg3, and USB
+# keyboards and pointers. On x86_64 each was built in already. The arm64
+# base configuration builds r8169 (the gigabit and 2.5 GbE ports of Realtek)
+# as a module, and this image loads no module but a wireless driver: such a
+# port had no driver there. tg3 is new on arm64.
+CONFIG_SATA_AHCI=y
+CONFIG_USB_STORAGE=y
+CONFIG_E1000=y
+CONFIG_E1000E=y
+CONFIG_R8169=y
+CONFIG_TIGON3=y
+CONFIG_USB_HID=y
+CONFIG_HID_GENERIC=y
 # Input on laptops and touch displays: multitouch HID and the Synaptics RMI4
 # bus (HID over I2C is selected by its ACPI transport in the x86 fragment).
 CONFIG_HID_MULTITOUCH=y
