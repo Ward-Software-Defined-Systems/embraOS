@@ -1,0 +1,18 @@
+config BR2_PACKAGE_EMBRA_CUDA
+	bool "embra-cuda"
+	depends on BR2_x86_64
+	depends on BR2_HOSTARCH = "x86_64"
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	depends on BR2_PACKAGE_EMBRA_NVIDIA
+	help
+	  NVIDIA's CUDA for the model server's CUDA backend, at the
+	  release embraOS pins (the redistributable archives of CUDA
+	  13.5.0, each one's sha256 in the hash file beside it): the
+	  compiler and its headers for the build host, and the runtime
+	  and cuBLAS for the image, with NVIDIA's licence texts. CUDA's
+	  driver library comes with embra-nvidia.
+
+	  CUDA's compiler is an x86_64 program: the x86_64 image is
+	  built with CUDA on an x86_64 build host.
+
+	  https://developer.download.nvidia.com/compute/cuda/redist/

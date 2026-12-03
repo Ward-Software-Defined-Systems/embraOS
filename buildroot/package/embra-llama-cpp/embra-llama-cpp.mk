@@ -105,6 +105,29 @@ EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
 EMBRA_LLAMA_CPP_BUILD_OPTS += --target ggml-vulkan
 endif
 
+# The CUDA backend, for NVIDIA's GPUs (package/embra-cuda, its toolkit in the
+# host directory). Its kernels are built for the architectures llama.cpp's own
+# build names for CUDA 13 but GB10's (121a, a processor of Arm's): machine code
+# for the RTX 30 (86), RTX 40 (89) and RTX 50 (120a) series and their
+# workstation cards, and PTX for Turing (75), the A100 (80) and the H100 (90),
+# which the driver compiles for the GPU when the backend first uses it, as it
+# does for a GPU newer than all of them. The fat binary is compressed for
+# size. nvcc hands the C++ to the target's own compiler, and the map of
+# Buildroot's directory reaches it too.
+ifeq ($(BR2_PACKAGE_EMBRA_CUDA),y)
+EMBRA_LLAMA_CPP_DEPENDENCIES += host-embra-cuda embra-cuda
+EMBRA_LLAMA_CPP_CUDA_ARCHITECTURES = 75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real
+EMBRA_LLAMA_CPP_CONF_OPTS += \
+	-DGGML_CUDA=ON \
+	-DCMAKE_CUDA_COMPILER=$(HOST_DIR)/cuda/bin/nvcc \
+	-DCUDAToolkit_ROOT=$(HOST_DIR)/cuda \
+	-DCMAKE_CUDA_HOST_COMPILER=$(TARGET_CXX) \
+	-DCMAKE_CUDA_ARCHITECTURES="$(EMBRA_LLAMA_CPP_CUDA_ARCHITECTURES)" \
+	-DGGML_CUDA_COMPRESSION_MODE=size \
+	-DCMAKE_CUDA_FLAGS="-Xcompiler=$(EMBRAOS_BUILD_DIR_MAP)"
+EMBRA_LLAMA_CPP_BUILD_OPTS += --target ggml-cuda
+endif
+
 EMBRA_LLAMA_CPP_BIN = $(@D)/buildroot-build/bin
 EMBRA_LLAMA_CPP_LICENSES = $(TARGET_DIR)/usr/share/licenses/llama.cpp
 
@@ -125,6 +148,7 @@ define EMBRA_LLAMA_CPP_INSTALL_TARGET_CMDS
 	mkdir -p $(TARGET_DIR)/usr/lib/llama-cpp
 	$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-cpu-*.so
 	$(if $(BR2_x86_64),$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-vulkan.so)
+	$(if $(BR2_PACKAGE_EMBRA_CUDA),$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-cuda.so)
 	rm -rf $(EMBRA_LLAMA_CPP_LICENSES)
 	$(INSTALL) -D -m 0644 $(@D)/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE
 	$(INSTALL) -D -m 0644 $(@D)/vendor/cpp-httplib/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-cpp-httplib

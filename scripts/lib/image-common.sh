@@ -1301,6 +1301,23 @@ assert_native_model_runtime() {
             [ -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
                 || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-vulkan.so, the model server's backend for AMD's and Intel's GPUs (GGML_VULKAN, package/embra-llama-cpp)"
             gpu="vulkan"
+            # CUDA's, for NVIDIA's GPUs: its compiler runs on an x86_64 build
+            # host alone (package/embra-cuda), and the defconfig asks for it.
+            if grep -q '^BR2_PACKAGE_EMBRA_CUDA=y$' "$BUILDROOT_DIR/.config"; then
+                [ -f "$tgt/usr/lib/llama-cpp/libggml-cuda.so" ] \
+                    || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-cuda.so, the model server's backend for NVIDIA's GPUs (GGML_CUDA, package/embra-llama-cpp)"
+                for f in libcudart.so libcublas.so libcublasLt.so; do
+                    compgen -G "$tgt/usr/lib/$f.*" > /dev/null \
+                        || reject_image "/usr/lib/$f.* is not in the rootfs: CUDA's backend loads it (package/embra-cuda)"
+                done
+                [ -s "$tgt/usr/share/licenses/cuda/LICENSE" ] \
+                    || reject_image "/usr/share/licenses/cuda/LICENSE is not in the rootfs: NVIDIA's licence travels with CUDA's libraries"
+                gpu="vulkan cuda"
+            elif [ "$(uname -m)" = "x86_64" ]; then
+                reject_image "the x86_64 image is built without CUDA's backend (BR2_PACKAGE_EMBRA_CUDA is not set): NVIDIA's GPUs would run a native model on the processor"
+            else
+                echo "native models (experimental): no CUDA backend: CUDA's compiler runs on an x86_64 build host, and this one is $(uname -m)"
+            fi
             ;;
         *)
             [ ! -e "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
@@ -1357,6 +1374,7 @@ NEEDED
             [ ! -f "$tgt/usr/lib/llama-cpp/libggml-cpu-sse42.so" ] || plain+=("$tgt/usr/lib/llama-cpp/libggml-cpu-sse42.so")
             # The loader opens a GPU backend on any processor.
             [ ! -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] || plain+=("$tgt/usr/lib/llama-cpp/libggml-vulkan.so")
+            [ ! -f "$tgt/usr/lib/llama-cpp/libggml-cuda.so" ] || plain+=("$tgt/usr/lib/llama-cpp/libggml-cuda.so")
             for f in "${plain[@]}"; do
                 n="$("$objdump" -d --no-show-raw-insn "$f" 2>/dev/null | grep -c -E '%[yz]mm[0-9]' || true)"
                 [ "$n" = 0 ] \
@@ -1375,7 +1393,7 @@ NEEDED
     have="$(ls "$tgt/usr/share/licenses/llama.cpp" | wc -l)"
     [ "$have" -eq "$count" ] \
         || reject_image "/usr/share/licenses/llama.cpp in the rootfs holds $have files; the recipe installs $count"
-    echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | grep -c 'libggml-cpu-') CPU backends${baseline:+ with $baseline}${gpu:+, the GPU backend $gpu}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"
+    echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | grep -c 'libggml-cpu-') CPU backends${baseline:+ with $baseline}${gpu:+, GPU backends: $gpu}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"
 }
 
 # assert_document_readers <target directory>: the programs the brain reads a

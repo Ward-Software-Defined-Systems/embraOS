@@ -268,6 +268,7 @@ clean_packages_with_changed_patches "$BUILDROOT_DIR" "$(cd "$(dirname "$0")/.." 
 # (clean_package_with_changed_recipe, scripts/lib/image-common.sh).
 clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-llama-cpp
 clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-shaderc embra-llama-cpp
+clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-cuda embra-llama-cpp
 clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-mt7922-firmware
 clean_package_with_changed_recipe "$BUILDROOT_DIR" embra-nvidia
 

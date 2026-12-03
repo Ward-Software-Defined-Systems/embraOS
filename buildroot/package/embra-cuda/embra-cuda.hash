@@ -1,0 +1,12 @@
+# The sha256 of each archive as NVIDIA publishes it in redistrib_13.5.0.json
+# beside the archives (developer.download.nvidia.com/compute/cuda/redist/),
+# compared with the downloaded files'.
+sha256  ac41262734f3c62cd75a502081cfae093b03b846d7f9274d8b1eb41f83209b96  cuda_nvcc-linux-x86_64-13.5.37-archive.tar.xz
+sha256  8dd4866e387f0ce2259e8dcc91bebdbb59f84c6d4505b3bba46ae91b9a11dd16  libnvvm-linux-x86_64-13.5.37-archive.tar.xz
+sha256  0df5c0ca27392152f370751c82b27ff1ab67661e4810cfc7248e2e03479c9ae0  cuda_crt-linux-x86_64-13.5.37-archive.tar.xz
+sha256  26ca1b8963ce1b73e0e77113c711730545cacaaee7233c0526477d96d4c621fe  cuda_cudart-linux-x86_64-13.5.37-archive.tar.xz
+sha256  5139f641e72df6b0c64ee9e68cabaeafa9a5e36a4b1f7d370a1dc0dac62dd72f  cccl-linux-x86_64-13.3.5.0.6-archive.tar.xz
+sha256  6da2dd456733bc45235e344a6e6aab3e8f43fb775a835c5dc432f4a1fc9f93d2  libcublas-linux-x86_64-13.10.0.20-archive.tar.xz
+sha256  ee538298c74e566b5bdcc1f5960adb1ef4735d7619f14b365740866543a62260  cuda_nvml_dev-linux-x86_64-13.5.37-archive.tar.xz
+# NVIDIA's licence text, as every part of the toolkit carries it
+sha256  b305b6a8403837284106bed3b03aca0f7692ee321895a21aa9091757a5eebd64  cuda_cudart/LICENSE
