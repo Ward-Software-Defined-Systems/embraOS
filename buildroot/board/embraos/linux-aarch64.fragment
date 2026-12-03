@@ -4,6 +4,11 @@
 # merge on both architectures with no symbol dropped, so these stay out of
 # it. The read-back assert in scripts/lib/image-common.sh checks every line.
 
+# The logical processors a kernel brings up: arm64's own default, named so
+# that the read-back holds it. The x86_64 fragment says why that
+# architecture needs a line of its own (its default is 64).
+CONFIG_NR_CPUS=512
+
 # CPU frequency: the five drivers the arm64 base configuration builds as
 # modules, built in. This image loads wireless drivers alone, so a module
 # nothing loads is a driver the machine does not have, and the machines

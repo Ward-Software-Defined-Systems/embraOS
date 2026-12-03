@@ -673,11 +673,11 @@ assert_target_is_clean() {
 # kernel, the initramfs, the release stamp, GRUB's slot line, exactly those
 # under /boot, a squashfs that fits its slot and is xz), and no directory of
 # the build host in any file. Takes the Rust triple of the build.
-# assert_kernel_fragments_applied <triple>: every `CONFIG_X=y` and
-# `CONFIG_X=m` line of the kernel fragments this architecture merges
-# (board/embraos/linux.fragment for both, linux-<arch>.fragment beside it
-# where one exists) stands as written in the built configuration, and every
-# `# CONFIG_X is not set` line is unset. The
+# assert_kernel_fragments_applied <triple>: every `CONFIG_X=<value>` line of
+# the kernel fragments this architecture merges (board/embraos/linux.fragment
+# for both, linux-<arch>.fragment beside it where one exists) stands as
+# written in the built configuration, `=y` and `=m` and a number alike, and
+# every `# CONFIG_X is not set` line is unset. The
 # merge drops a symbol whose dependency the base config lacks with one notice
 # in a long log; this reads the result back. A dropped symbol is a missing
 # subsystem line in the fragment (a driver is never built in above its
@@ -691,10 +691,10 @@ assert_kernel_fragments_applied() {
     for f in $fragments; do
         while IFS= read -r line; do
             case "$line" in
-                CONFIG_*=y|CONFIG_*=m)
+                CONFIG_*=*)
                     count=$((count + 1))
-                    if ! grep -q -x "$line" "$config"; then
-                        # What the built configuration says instead: =y or =m, unset, or nothing at all.
+                    if ! grep -q -x -F -e "$line" "$config"; then
+                        # What the built configuration says instead: another value, unset, or nothing at all.
                         state="$(grep -E "^(# )?${line%%=*}[ =]" "$config" | head -n1 | sed -e 's/.*=//' -e 's/# .* is not set/unset/' || true)"
                         missing="$missing ${line%%=*}(${state:-absent})"
                     fi

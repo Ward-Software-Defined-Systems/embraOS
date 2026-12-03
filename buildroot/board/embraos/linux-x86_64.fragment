@@ -6,6 +6,15 @@
 # driver the x86_64 image alone carries: the two Radeon drivers. The
 # read-back assert in scripts/lib/image-common.sh checks every line.
 
+# The logical processors a kernel brings up. The kernel's own default for
+# x86_64 is 64, and a machine with more ran on its first 64: a two-socket
+# server with 80 had sixteen turned away at boot ("CPU limit of 64
+# reached"). MAXSMP is the kernel's setting for the most it supports, 8192,
+# with the processor masks allocated as they are needed (CPUMASK_OFFSTACK,
+# which it selects), and it raises the NUMA nodes with them. arm64's own
+# default is 512.
+CONFIG_MAXSMP=y
+
 # VMware's paravirtual SCSI controller, the disk of embraos.ova (x86-only
 # in the kernel; its LSI Logic siblings are in the shared fragment).
 CONFIG_VMWARE_PVSCSI=y
