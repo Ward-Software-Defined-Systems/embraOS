@@ -15,7 +15,7 @@ import os
 import subprocess
 
 OUT = os.path.dirname(os.path.abspath(__file__))
-W, H = 1200, 1202
+W, H = 1200, 1215
 SCALE = 2
 
 # ---------------------------------------------------------------- palette --
@@ -191,11 +191,12 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "embra-boot · the boot contract: the kernel line,",
     "partitions by GPT name, grubenv, the release stamp,",
     "the network's and clock's records, the web token,",
-    "native models, the PDF readers' paths, the licence",
+    "native models, the PDF readers' paths, the licence,",
+    "the GPU modules, the reader of a GPU's figures",
     "embra-update · backups, restores, signed releases,",
     "the installer, DATA's growth, a native model's files",
     "wardsondb · vendored fork, reached over REST only",
-], KERNEL, size=9.6, lead=11.0)
+], KERNEL, size=9.6, lead=10.2)
 box(880, 560, 280, 110, "Writable mounts", [
     "the root filesystem is a slot's read-only SquashFS",
     "/embra/state ← STATE: soul.sha256, keys (0600), CA",
@@ -243,7 +244,7 @@ def slab(y, h, title, color, lines, order_note=None):
 
 # The four slabs stack with a 24 px gap for the connector's label; a slab is
 # 35 px to its first line and 12.6 px a line after it.
-Y_EMBRAD, H_EMBRAD = 712, 133
+Y_EMBRAD, H_EMBRAD = 712, 146
 Y_KERNEL, H_KERNEL = Y_EMBRAD + H_EMBRAD + 24, 82
 Y_GRUB, H_GRUB = Y_KERNEL + H_KERNEL + 24, 82
 Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 84
@@ -256,11 +257,12 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "embra.mode=update|backup|restore|install runs embra-update on both consoles in place of the services: the signed release into the other slot, a snapshot, a restore, the installer",
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
     "/network: a card's own address, the machine's name, the time servers and the Wi-Fi networks, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
+    "GPUs: a card's driver loaded where it is a module (Intel's xe, NVIDIA's; embra.gpu=0: none) · the display console on the card's GL or in software · a native model on a GPU (Vulkan, CUDA) or the processor",
     "native models (experimental): one llama-server on 127.0.0.1:8091 while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
     "a stop — /reboot now (SIGTERM, a restart) or /reboot halt (SIGUSR2, a power-off): the services stopped in reverse order, every other process ended, the workspace, DATA and STATE unmounted",
 ])
 slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initramfs /init = embra-init", KERNEL, [
-    "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · Wi-Fi drivers as modules · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
+    "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi, xe, NVIDIA's · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
     "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console, on the GPU or in software",
     "on the kernel line: console=tty0 console=ttyS0 | ttyAMA0 · embra.slot=a|b",
     "embra-init (sync, no tokio): mounts proc, sys, dev → / from the slot's partition by GPT name (rootfs_a | rootfs_b), read-only → /embra/state from state → /embra/data from data → chroot → exec /sbin/embrad",
@@ -287,7 +289,7 @@ arrow([(1120, Y_HOST), (1120, Y_GRUB + H_GRUB + 1)], "the firmware · the disk",
 
 # ------------------------------------------------------------------ footer --
 text(60, H - 12, "Every port, path and flag is the one the code binds or the scripts pass · detail: docs/SYSTEM-DESIGN.md", size=9.4, fill=DIM)
-text(1160, H - 12, "2026-11", size=9.4, fill=DIM, anchor="end")
+text(1160, H - 12, "2026-12", size=9.4, fill=DIM, anchor="end")
 emit('</svg>')
 
 svg_path = os.path.join(OUT, "system-architecture.svg")
