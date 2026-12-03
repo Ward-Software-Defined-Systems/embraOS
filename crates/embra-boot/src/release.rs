@@ -993,6 +993,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `clean_package_with_changed_recipe` (scripts/lib/image-common.sh), on
+    /// a stand-in Buildroot tree, for the shader compiler the model server's
+    /// Vulkan backend is built with: a recipe the tree's stamp does not
+    /// describe removes the host package's build directory and the model
+    /// server's, which was built with it; the same recipe again removes
+    /// nothing; and a package not built leaves what it would have built
+    /// alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_recipe_builds_its_host_package_and_what_was_built_with_it_again() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; clean_package_with_changed_recipe "$2" embra-shaderc embra-llama-cpp"#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let br = std::env::temp_dir().join(format!("embra-recipe-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&br);
+        let build = br.join("output/build");
+        let (host, target, server, stamp) = (
+            build.join("host-embra-shaderc-2026.4"),
+            build.join("embra-shaderc-2026.4"),
+            build.join("embra-llama-cpp-1.1.0"),
+            build.join(".embraos-recipe-embra-shaderc"),
+        );
+        let built = |dirs: &[&Path]| {
+            for d in dirs {
+                std::fs::create_dir_all(d).unwrap();
+                std::fs::write(d.join(".stamp_built"), "").unwrap();
+            }
+        };
+        let run = || {
+            let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+
+        built(&[&host, &target, &server]);
+        let (ok, said) = run();
+        assert!(ok, "{said}");
+        assert!(!host.exists() && !target.exists() && !server.exists(), "no stamp: each build directory of the package and the model server's removed ({said})");
+        assert!(said.contains("host-embra-shaderc-2026.4 was built from; removed"), "{said}");
+        assert!(said.contains("embra-llama-cpp-1.1.0 was built with the embra-shaderc removed above; removed, and embra-llama-cpp builds again after it"), "{said}");
+        let sum = std::fs::read_to_string(&stamp).unwrap();
+        assert_eq!(sum.trim().len(), 64, "the stamp is the recipe's sha256: {sum}");
+
+        built(&[&host, &server]);
+        let (ok, said) = run();
+        assert!(ok && said.is_empty() && host.exists() && server.exists(), "the recipe the stamp describes: nothing removed ({said})");
+
+        std::fs::remove_dir_all(&host).unwrap();
+        std::fs::write(&stamp, "another recipe\n").unwrap();
+        let (ok, said) = run();
+        assert!(ok && said.is_empty() && server.exists(), "nothing of the package built: the model server's build is kept ({said})");
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), sum, "the stamp describes this recipe again");
+        let _ = std::fs::remove_dir_all(&br);
+    }
+
     /// `clean_modules_built_before_the_kernel` (scripts/lib/image-common.sh),
     /// on a stand-in Buildroot tree: NVIDIA's package builds again when the
     /// kernel builds in this run, when the kernel was built after it, and

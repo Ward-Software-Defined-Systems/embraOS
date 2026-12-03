@@ -4,6 +4,10 @@ config BR2_PACKAGE_EMBRA_LLAMA_CPP
 	depends on BR2_TOOLCHAIN_HAS_THREADS
 	depends on !BR2_STATIC_LIBS
 	depends on !BR2_PACKAGE_LLAMA_CPP
+	# The Vulkan backend of the x86_64 image (embra-llama-cpp.mk).
+	select BR2_PACKAGE_VULKAN_HEADERS if BR2_x86_64
+	select BR2_PACKAGE_VULKAN_LOADER if BR2_x86_64
+	select BR2_PACKAGE_SPIRV_HEADERS if BR2_x86_64
 	help
 	  The model server of native models (experimental): llama.cpp's
 	  llama-server at the release embraOS pins, the version in

@@ -230,20 +230,26 @@ llama_cpp_version() {
     printf '%s\n' "$v"
 }
 
-# clean_package_with_changed_recipe <buildroot dir> <package>: a package of
-# this tree that Buildroot compiles from a tarball is built once. Buildroot
-# rebuilds nothing whose options changed, so a recipe changed under
-# buildroot/package/<package>/ never reaches a build directory that exists
-# already: the image carries the build of the recipe before, and nothing
-# says so. The package therefore has a stamp beside the build directories,
-# the sha256 over its recipe files' names and bytes, and with another stamp
-# its build directories are removed here, before make: the one of the
-# version the recipe names, which is what `make <package>-dirclean` removes,
-# and any a version before left. The build directory is all such a package
-# keeps outside the target directory, which both image scripts repopulate.
-# Called by both of them for the model server.
+# clean_package_with_changed_recipe <buildroot dir> <package> [<package
+# built with it>...]: a package of this tree that Buildroot compiles from a
+# tarball is built once. Buildroot rebuilds nothing whose options changed, so
+# a recipe changed under buildroot/package/<package>/ never reaches a build
+# directory that exists already: the image carries the build of the recipe
+# before, and nothing says so. The package therefore has a stamp beside the
+# build directories, the sha256 over its recipe files' names and bytes, and
+# with another stamp its build directories are removed here, before make:
+# the one of the version the recipe names, which is what `make
+# <package>-dirclean` removes, any a version before left, and the host
+# package's (host-<package>-<version>), whose install puts its files back in
+# the host directory. The build directory is all such a package keeps
+# outside the target and host directories, which the builds repopulate.
+# A package named after it was built with what it made (a compiler of the
+# build host: embra-shaderc's glslc), so when a build directory of the
+# package was removed, so are that package's: it builds again after it.
+# Called by both image scripts for the model server and what builds it.
 clean_package_with_changed_recipe() {
-    local br="$1" pkg="$2" dir stamp have sum d
+    local br="$1" pkg="$2" dir stamp have sum d dep removed=""
+    shift 2
     dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/package/$pkg"
     [ -d "$dir" ] || { echo "ERROR: no recipe directory $dir" >&2; exit 1; }
     stamp="$br/output/build/.embraos-recipe-$pkg"
@@ -253,11 +259,21 @@ clean_package_with_changed_recipe() {
                [ -n "$f" ] || continue; printf '%s\n' "$f"; cat "$f"
            done | sha256sum | cut -d' ' -f1)"
     [ "$(cat "$stamp" 2>/dev/null || true)" = "$sum" ] && return 0
-    for d in "$br/output/build/$pkg"-[0-9]*/; do
+    for d in "$br/output/build/$pkg"-[0-9]*/ "$br/output/build/host-$pkg"-[0-9]*/; do
         [ -d "$d" ] || continue
-        echo "recipe: buildroot/package/$pkg is not what ${d%/} was built from; removed, and $pkg builds again from its tarball"
+        echo "recipe: buildroot/package/$pkg is not what ${d%/} was built from; removed, and it builds again from its tarball"
         rm -rf "${d%/}"
+        removed=1
     done
+    if [ -n "$removed" ]; then
+        for dep in "$@"; do
+            for d in "$br/output/build/$dep"-[0-9]*/; do
+                [ -d "$d" ] || continue
+                echo "recipe: ${d%/} was built with the $pkg removed above; removed, and $dep builds again after it"
+                rm -rf "${d%/}"
+            done
+        done
+    fi
     printf '%s\n' "$sum" > "$stamp"
 }
 
@@ -1247,7 +1263,7 @@ assert_rootfs_invariants() {
 # backend still writes the line embrad reads the backend's name from; the
 # licence texts are the build's own.
 assert_native_model_runtime() {
-    local tgt="$1" triple="${2:-}" version src bin readelf objdump f name dyn n want have baseline lic count
+    local tgt="$1" triple="${2:-}" version src bin readelf objdump f name dyn n want have baseline lic count gpu
     local -a files plain
     version="$(llama_cpp_version)" \
         || reject_image "the model server's recipe has no line of the form 'EMBRA_LLAMA_CPP_VERSION = <version>' ($LLAMA_CPP_RECIPE)"
@@ -1262,7 +1278,11 @@ assert_native_model_runtime() {
     { [ -n "$readelf" ] && [ -x "$readelf" ] && [ -n "$objdump" ] && [ -x "$objdump" ]; } \
         || reject_image "Buildroot's readelf and objdump are not under $BUILDROOT_DIR/output/host/bin: the model server's files cannot be read back"
 
-    want="$(cd "$bin" && ls libggml-cpu-*.so 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')"
+    # The backends the build made: each name that is there (an ls of a name
+    # that is not would end the build through pipefail, without a word).
+    want="$(cd "$bin" && for f in libggml-cpu-*.so libggml-vulkan.so libggml-cuda.so; do
+                if [ -f "$f" ]; then printf '%s\n' "$f"; fi
+            done | LC_ALL=C sort | tr '\n' ' ')"
     have="$(cd "$tgt/usr/lib/llama-cpp" 2>/dev/null && ls | LC_ALL=C sort | tr '\n' ' ')"
     { [ -n "$want" ] && [ "$have" = "$want" ]; } \
         || reject_image "/usr/lib/llama-cpp in the rootfs holds '${have% }'; the model server's build made '${want% }'"
@@ -1274,6 +1294,20 @@ assert_native_model_runtime() {
     if [ -n "$baseline" ] && [ ! -f "$tgt/usr/lib/llama-cpp/$baseline" ]; then
         reject_image "/usr/lib/llama-cpp in the rootfs lacks $baseline, the CPU backend for a processor with no instruction set beyond the architecture's own"
     fi
+    # The GPU backends: Vulkan's on x86_64, for AMD's and Intel's GPUs; none
+    # on aarch64, whose Mesa has no Vulkan driver.
+    case "$triple" in
+        x86_64-*)
+            [ -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
+                || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-vulkan.so, the model server's backend for AMD's and Intel's GPUs (GGML_VULKAN, package/embra-llama-cpp)"
+            gpu="vulkan"
+            ;;
+        *)
+            [ ! -e "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
+                || reject_image "/usr/lib/llama-cpp in the rootfs holds a Vulkan backend on an architecture whose Mesa has no Vulkan driver"
+            gpu=""
+            ;;
+    esac
 
     files=("$tgt/usr/bin/llama-server" "$tgt/usr/lib/libllama-server-impl.so")
     for f in "$tgt"/usr/lib/libggml-base.so.* "$tgt"/usr/lib/libggml.so.* "$tgt"/usr/lib/libllama.so.* \
@@ -1321,6 +1355,8 @@ NEEDED
         x86_64-*)
             plain+=("$tgt/usr/lib/llama-cpp/libggml-cpu-x64.so")
             [ ! -f "$tgt/usr/lib/llama-cpp/libggml-cpu-sse42.so" ] || plain+=("$tgt/usr/lib/llama-cpp/libggml-cpu-sse42.so")
+            # The loader opens a GPU backend on any processor.
+            [ ! -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] || plain+=("$tgt/usr/lib/llama-cpp/libggml-vulkan.so")
             for f in "${plain[@]}"; do
                 n="$("$objdump" -d --no-show-raw-insn "$f" 2>/dev/null | grep -c -E '%[yz]mm[0-9]' || true)"
                 [ "$n" = 0 ] \
@@ -1339,7 +1375,7 @@ NEEDED
     have="$(ls "$tgt/usr/share/licenses/llama.cpp" | wc -l)"
     [ "$have" -eq "$count" ] \
         || reject_image "/usr/share/licenses/llama.cpp in the rootfs holds $have files; the recipe installs $count"
-    echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | wc -l) CPU backends${baseline:+ with $baseline}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"
+    echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | grep -c 'libggml-cpu-') CPU backends${baseline:+ with $baseline}${gpu:+, the GPU backend $gpu}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"
 }
 
 # assert_document_readers <target directory>: the programs the brain reads a

@@ -256,6 +256,7 @@ submenu "Diagnostics" --id diagnostics {
         echo "  embra.wifi=0                no Wi-Fi driver is loaded in this boot"
         echo "  embra.gpu=0                 no GPU module (NVIDIA's, Intel's xe) is loaded in this boot"
         echo "  embra.native=0              no model server is started in this boot (native models, experimental)"
+        echo "  embra.nativegpu=off         the model server runs a native model on the processor in this boot, never on a GPU"
         echo "  embra.mode=update|backup|restore   a maintenance boot instead of the services"
         echo "  embra.esp=<identifier>      the partition whose disk the slot, STATE and DATA are taken from (this menu names its own: Boot state shows it)"
         echo "The kernel reads:"

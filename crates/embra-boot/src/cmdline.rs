@@ -439,6 +439,23 @@ impl Cmdline {
         native
     }
 
+    /// `embra.nativegpu=off`: the model server runs a model on the processor
+    /// in this boot, never on a GPU, the way out when a GPU's driver or its
+    /// memory fails a native model. `on`, or no word, lets embrad take the
+    /// GPU the server lists (`embra_boot::native_model::chosen_device`). The
+    /// last `on` or `off` wins, any other value is ignored.
+    pub fn native_gpu(&self) -> bool {
+        let mut gpu = true;
+        for t in &self.tokens {
+            match t.as_str() {
+                "embra.nativegpu=on" => gpu = true,
+                "embra.nativegpu=off" => gpu = false,
+                _ => {}
+            }
+        }
+        gpu
+    }
+
     /// `embra.kbd=<layout>`, the display console's keyboard layout; the
     /// last non-empty value.
     pub fn keyboard_layout(&self) -> Option<&str> {
@@ -579,6 +596,15 @@ mod tests {
         // The boot menu's list of knobs names it.
         let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
         assert!(menu.contains("echo \"  embra.native=0 "), "the boot menu's list of knobs");
+        assert!(menu.contains("echo \"  embra.nativegpu=off "), "the boot menu's list of knobs");
+    }
+
+    #[test]
+    fn embra_nativegpu_off_runs_the_model_on_the_processor_and_the_last_word_wins() {
+        assert!(Cmdline::parse("quiet").native_gpu(), "without the knob a GPU may be taken");
+        assert!(!Cmdline::parse("embra.nativegpu=off").native_gpu());
+        assert!(Cmdline::parse("embra.nativegpu=off embra.nativegpu=on").native_gpu(), "the last word wins");
+        assert!(Cmdline::parse("embra.nativegpu=0").native_gpu(), "a value that is neither is ignored");
     }
 
     /// Both boot menus read the machine's SMBIOS OEM string for the

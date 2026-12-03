@@ -63,14 +63,15 @@ pub const BACKEND_DIR: &str = "/usr/lib/llama-cpp";
 pub const BACKEND_FILE_PREFIX: &str = "libggml-cpu-";
 pub const BACKEND_FILE_SUFFIX: &str = ".so";
 /// What embrad asks the server's program, to learn which backend its loader
-/// takes on this processor: the list of devices, at the verbosity that shows
-/// the loader's own line. The program loads its backends as a server does,
-/// writes `load_backend: loaded CPU backend from <file>`, lists no device
-/// (the build has none but the processor) and ends; no model is read. The
-/// server itself runs a step below that verbosity and never writes the
-/// line, and its memory map is no answer either: a C library that never
-/// unloads (musl's) keeps every backend the loader looked at mapped.
-pub const BACKEND_QUESTION: [&str; 3] = ["-lv", "4", "--list-devices"];
+/// takes on this processor and which GPUs it can run a model on: the list of
+/// devices, at the verbosity that shows the loader's own lines and the
+/// Vulkan backend's line for each device. The program loads its backends as
+/// a server does, writes `load_backend: loaded CPU backend from <file>`,
+/// lists the devices of its GPU backends ([`devices_of_answer`]) and ends;
+/// no model is read. The server itself runs below that verbosity and never
+/// writes those lines, and its memory map is no answer either: a C library
+/// that never unloads keeps every backend the loader looked at mapped.
+pub const BACKEND_QUESTION: [&str; 3] = ["-lv", "5", "--list-devices"];
 /// The words of the loader's line that stand before the file's path.
 const BACKEND_LOADED: &str = "loaded CPU backend from ";
 /// A backend's name is short: `sapphirerapids` is the longest the builds make.
@@ -927,6 +928,83 @@ pub fn backend_of_answer(answer: &str) -> Option<&str> {
     })
 }
 
+/// A GPU the model server can run a model on, as its program lists it
+/// (`  Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151) (98304 MiB, 97012 MiB free)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// llama.cpp's name for it, which `--device` takes: `CUDA0`, `Vulkan0`.
+    pub name: String,
+    /// What its driver calls it.
+    pub description: String,
+    pub total_mib: u64,
+    pub free_mib: u64,
+    /// It shares the machine's memory (the Vulkan backend's `uma: 1`): the
+    /// GPU of an AMD or Intel processor. CUDA's are cards of their own.
+    pub unified: bool,
+}
+
+/// The devices of the program's answer to [`BACKEND_QUESTION`]: the lines of
+/// its `Available devices:` block (`  <name>: <description> (<total> MiB,
+/// <free> MiB free)`), each marked unified when the Vulkan backend's own
+/// line for it says so (`ggml_vulkan: <i> = <description> (<driver>) | uma:
+/// 1 | ...`, the device `Vulkan<i>`). Nothing when the block says `(none)`.
+/// The program's two streams share the answer, so a log line may stand
+/// inside the block: a line that is not one of the block's is passed over.
+pub fn devices_of_answer(answer: &str) -> Vec<Device> {
+    let mut devices = Vec::new();
+    let mut block = false;
+    for line in answer.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim_end() == "Available devices:" {
+            block = true;
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("  ").filter(|_| block) else { continue };
+        let parsed = (|| {
+            let (name, rest) = rest.split_once(": ")?;
+            let (description, memory) = rest.rsplit_once(" (")?;
+            let (total, free) = memory.strip_suffix(" MiB free)")?.split_once(" MiB, ")?;
+            let ok = device_name_ok(name);
+            ok.then(|| Device { name: name.to_string(), description: description.to_string(), total_mib: total.trim().parse().unwrap_or(0), free_mib: free.trim().parse().unwrap_or(0), unified: false })
+        })();
+        devices.extend(parsed);
+    }
+    for line in answer.lines() {
+        let Some((_, rest)) = line.split_once("ggml_vulkan: ") else { continue };
+        let Some((index, rest)) = rest.split_once(" = ") else { continue };
+        let Ok(index) = index.trim().parse::<u32>() else { continue };
+        let unified = rest.split(" | ").any(|field| field.trim() == "uma: 1");
+        if let Some(device) = devices.iter_mut().find(|d| d.name == format!("Vulkan{index}")) {
+            device.unified = unified;
+        }
+    }
+    devices
+}
+
+/// What the model server keeps free of a GPU's memory when it fits a model
+/// and its window into it (`--fit-target`, MiB): the server takes fewer of
+/// the model's layers onto the GPU, and runs the rest on the processor,
+/// rather than fill the GPU's memory to its end.
+pub const FIT_TARGET_MIB: u64 = 1024;
+
+/// A device's name as llama.cpp gives it (`CUDA0`, `Vulkan1`): letters and
+/// digits, short.
+pub fn device_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= BACKEND_NAME_MAX && name.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// The GPU a model runs on: CUDA's first, then a Vulkan device that is a
+/// card of its own, then one that shares the machine's memory; `None`, the
+/// processor, when there is none.
+pub fn chosen_device(devices: &[Device]) -> Option<&Device> {
+    let vulkan = |d: &&Device| d.name.starts_with("Vulkan");
+    devices
+        .iter()
+        .find(|d| d.name.starts_with("CUDA"))
+        .or_else(|| devices.iter().filter(vulkan).find(|d| !d.unified))
+        .or_else(|| devices.iter().find(vulkan))
+}
+
 // ---------------------------------------------------------------------------
 // The status: embrad writes, the brain reads.
 
@@ -941,6 +1019,10 @@ pub enum ServiceState {
     /// changed since it was checked, or the settings were refused. The
     /// reason says which.
     Unavailable,
+    /// A model is asked for and its server is about to start: embrad asks
+    /// the server's program which GPU it can run the model on, once a boot,
+    /// and starts the server when it has the answer, a look or two later.
+    Starting,
     /// The server runs and is reading the model.
     Loading,
     /// The server answers.
@@ -951,10 +1033,11 @@ pub enum ServiceState {
 }
 
 impl ServiceState {
-    pub const ALL: [ServiceState; 6] = [
+    pub const ALL: [ServiceState; 7] = [
         ServiceState::Off,
         ServiceState::Disabled,
         ServiceState::Unavailable,
+        ServiceState::Starting,
         ServiceState::Loading,
         ServiceState::Ready,
         ServiceState::Halted,
@@ -965,6 +1048,7 @@ impl ServiceState {
             ServiceState::Off => "off",
             ServiceState::Disabled => "disabled",
             ServiceState::Unavailable => "unavailable",
+            ServiceState::Starting => "starting",
             ServiceState::Loading => "loading",
             ServiceState::Ready => "ready",
             ServiceState::Halted => "halted",
@@ -979,7 +1063,7 @@ impl ServiceState {
     pub fn runs(self) -> bool {
         match self {
             ServiceState::Loading | ServiceState::Ready => true,
-            ServiceState::Off | ServiceState::Disabled | ServiceState::Unavailable | ServiceState::Halted => false,
+            ServiceState::Off | ServiceState::Disabled | ServiceState::Unavailable | ServiceState::Starting | ServiceState::Halted => false,
         }
     }
 }
@@ -1006,6 +1090,9 @@ pub struct Status {
     /// ([`backend_of_answer`]), while a server runs and once embrad has the
     /// program's answer. `None` until then, and when the program named none.
     pub backend: Option<String>,
+    /// The GPU the server runs the model on ([`chosen_device`]), while a
+    /// server runs; `None` on the processor.
+    pub device: Option<Device>,
     /// One line for the operator: why the model cannot be run, or how the
     /// server's last run ended. Empty when there is nothing to say.
     pub reason: String,
@@ -1014,7 +1101,7 @@ pub struct Status {
 impl Status {
     /// A state with nothing else to say about it.
     pub fn of(state: ServiceState, since: u64) -> Self {
-        Status { state, model: None, context: None, pid: None, since, exits: 0, images: false, backend: None, reason: String::new() }
+        Status { state, model: None, context: None, pid: None, since, exits: 0, images: false, backend: None, device: None, reason: String::new() }
     }
 
     /// The record's text. The reason is kept to one line.
@@ -1036,6 +1123,15 @@ impl Status {
         if let Some(backend) = self.backend.as_deref().filter(|name| backend_name_ok(name)) {
             text.push_str(&format!("backend={backend}\n"));
         }
+        if let Some(device) = self.device.as_ref().filter(|d| device_name_ok(&d.name)) {
+            text.push_str(&format!(
+                "device={}\ndevice_name={}\ndevice_mib={}\ndevice_shared={}\n",
+                device.name,
+                one_line(&device.description),
+                device.total_mib,
+                if device.unified { "yes" } else { "no" }
+            ));
+        }
         let reason = one_line(&self.reason);
         if !reason.is_empty() {
             text.push_str(&format!("reason={reason}\n"));
@@ -1056,6 +1152,7 @@ pub fn one_line(reason: &str) -> String {
 pub fn parse_status(text: &str) -> Result<Status, String> {
     let (mut state, mut model, mut context, mut pid) = (None, None, None, None);
     let (mut since, mut exits, mut reason, mut images, mut backend) = (None, None, None, None, None);
+    let (mut device, mut device_name, mut device_mib, mut device_shared) = (None, None, None, None);
     for (key, value, shown) in fields(text)? {
         match key {
             "images" => once(
@@ -1084,6 +1181,23 @@ pub fn parse_status(text: &str) -> Result<Status, String> {
                 }
                 once(&mut backend, value.to_string(), &shown)?
             }
+            "device" => {
+                if !device_name_ok(value) {
+                    return Err(format!("{shown}: not a device's name"));
+                }
+                once(&mut device, value.to_string(), &shown)?
+            }
+            "device_name" => once(&mut device_name, one_line(value), &shown)?,
+            "device_mib" => once(&mut device_mib, value.parse::<u64>().map_err(|_| format!("{shown}: not a number of MiB"))?, &shown)?,
+            "device_shared" => once(
+                &mut device_shared,
+                match value {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(format!("{shown}: yes or no")),
+                },
+                &shown,
+            )?,
             _ => return Err(format!("{shown}: not a field this release knows")),
         }
     }
@@ -1100,6 +1214,13 @@ pub fn parse_status(text: &str) -> Result<Status, String> {
         exits: exits.unwrap_or(0),
         images: images.unwrap_or(false),
         backend,
+        device: device.map(|name| Device {
+            name,
+            description: device_name.unwrap_or_default(),
+            total_mib: device_mib.unwrap_or(0),
+            free_mib: 0,
+            unified: device_shared.unwrap_or(false),
+        }),
         reason: reason.unwrap_or_default(),
     })
 }
@@ -1508,6 +1629,47 @@ mod tests {
         assert_eq!(running, ["loading", "ready"]);
     }
 
+    /// The answers of a machine with a Radeon that shares its memory (an
+    /// AMD processor's), of one with an NVIDIA card beside it, and of one
+    /// with none; the log lines stand where the two streams put them.
+    #[test]
+    fn the_devices_are_read_from_the_list_and_a_card_of_its_own_comes_before_a_shared_gpu() {
+        let strix = "0.00.010.112 D ggml_vulkan: Found 1 Vulkan devices:\n\
+                     0.00.010.390 D ggml_vulkan: 0 = AMD Radeon 8060S Graphics (RADV GFX1151) (radv) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 65536 | int dot: 1 | matrix cores: KHR_coopmat\n\
+                     Available devices:\n\
+                     0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-zen4.so\n\
+                     \x20 Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151) (98304 MiB, 97012 MiB free)\n";
+        let devices = devices_of_answer(strix);
+        assert_eq!(
+            devices,
+            [Device { name: "Vulkan0".into(), description: "AMD Radeon 8060S Graphics (RADV GFX1151)".into(), total_mib: 98304, free_mib: 97012, unified: true }]
+        );
+        assert_eq!(chosen_device(&devices).map(|d| d.name.as_str()), Some("Vulkan0"), "a shared GPU before the processor");
+        assert_eq!(backend_of_answer(strix), Some("zen4"), "the processor's backend is read from the same answer");
+
+        let both = "0.00.1 I ggml_cuda_init: found 1 CUDA devices:\n\
+                    0.00.1 I   Device 0: NVIDIA GeForce RTX 3080 Ti, compute capability 8.6, VMM: yes\n\
+                    0.00.2 D ggml_vulkan: 0 = AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO) (radv) | uma: 1 | fp16: 1\n\
+                    Available devices:\r\n\
+                    \x20 CUDA0: NVIDIA GeForce RTX 3080 Ti (12288 MiB, 11850 MiB free)\r\n\
+                    \x20 Vulkan0: AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO) (32768 MiB, 30000 MiB free)\n";
+        let devices = devices_of_answer(both);
+        assert_eq!(devices.iter().map(|d| (d.name.as_str(), d.unified)).collect::<Vec<_>>(), [("CUDA0", false), ("Vulkan0", true)]);
+        assert_eq!(chosen_device(&devices).map(|d| d.name.as_str()), Some("CUDA0"), "CUDA first");
+
+        // Two Vulkan devices: the card of its own before the shared one,
+        // whatever their order.
+        let two = "ggml_vulkan: 0 = AMD Radeon Graphics (RADV) (radv) | uma: 1\nggml_vulkan: 1 = AMD Radeon RX 7900 XTX (RADV NAVI31) (radv) | uma: 0\n\
+                   Available devices:\n  Vulkan0: AMD Radeon Graphics (RADV) (16384 MiB, 15000 MiB free)\n  Vulkan1: AMD Radeon RX 7900 XTX (RADV NAVI31) (24560 MiB, 24000 MiB free)\n";
+        assert_eq!(chosen_device(&devices_of_answer(two)).map(|d| d.name.as_str()), Some("Vulkan1"));
+
+        // None: the processor.
+        for none in ["Available devices:\n  (none)\n", "", "  Vulkan0: not after the block's head (1 MiB, 1 MiB free)\n"] {
+            assert!(devices_of_answer(none).is_empty(), "{none:?}");
+            assert_eq!(chosen_device(&devices_of_answer(none)), None);
+        }
+    }
+
     /// The program's answer as the image's own build gives it, on three
     /// processors: the loader's line among the two lines of the list.
     #[test]
@@ -1545,8 +1707,10 @@ mod tests {
         assert_eq!(backend_of_file("libggml-cpu-haswell.so"), None);
         assert!(backend_name_ok("armv9.2_2") && backend_name_ok("x64") && !backend_name_ok("") && !backend_name_ok("a b") && !backend_name_ok("a/b"));
         // The question loads no model and names no file: the list of
-        // devices, a step above the server's own verbosity.
-        assert_eq!(BACKEND_QUESTION, ["-lv", "4", "--list-devices"]);
+        // devices, at the verbosity of the library's debug lines (5), the
+        // one that shows the Vulkan backend's line for each device; the
+        // server runs at 3.
+        assert_eq!(BACKEND_QUESTION, ["-lv", "5", "--list-devices"]);
         assert!(BACKEND_QUESTION.iter().all(|word| !word.contains('/') && *word != "-m" && *word != "--mmproj"));
     }
 
@@ -1561,6 +1725,7 @@ mod tests {
             exits: 0,
             images: false,
             backend: None,
+            device: None,
             reason: String::new(),
         };
         assert_eq!(ready.to_text(), "state=ready\nmodel=qwen3.5-4b\ncontext=65536\npid=412\nsince=96\nexits=0\n");
@@ -1577,6 +1742,16 @@ mod tests {
         let named = Status { backend: Some("armv8.2_2".to_string()), ..seeing };
         assert_eq!(named.to_text(), "state=ready\nmodel=qwen3.5-4b\ncontext=65536\npid=412\nsince=96\nexits=0\nimages=yes\nbackend=armv8.2_2\n");
         assert_eq!(parse_status(&named.to_text()), Ok(named.clone()));
+        // The GPU it runs on: four more lines, read back whole; a status
+        // without them is a server on the processor.
+        let on_gpu = Status {
+            device: Some(Device { name: "Vulkan0".into(), description: "AMD Radeon 8060S Graphics (RADV GFX1151)".into(), total_mib: 98304, free_mib: 0, unified: true }),
+            ..named.clone()
+        };
+        assert!(on_gpu.to_text().ends_with("backend=armv8.2_2\ndevice=Vulkan0\ndevice_name=AMD Radeon 8060S Graphics (RADV GFX1151)\ndevice_mib=98304\ndevice_shared=yes\n"), "{}", on_gpu.to_text());
+        assert_eq!(parse_status(&on_gpu.to_text()), Ok(on_gpu.clone()));
+        assert_eq!(parse_status("state=off\ndevice=CUDA 0\n"), Err("device=CUDA 0: not a device's name".to_string()));
+        assert_eq!(parse_status("state=off\ndevice=CUDA0\ndevice_shared=maybe\n"), Err("device_shared=maybe: yes or no".to_string()));
         assert_eq!(parse_status("state=off\nbackend=haswell\n").map(|s| s.backend), Ok(Some("haswell".to_string())));
         for bad in ["", "has well", "../x64", "a/b", &"x".repeat(41)] {
             assert_eq!(parse_status(&format!("state=off\nbackend={bad}\n")), Err(format!("backend={bad}: not a backend's name")), "{bad:?}");

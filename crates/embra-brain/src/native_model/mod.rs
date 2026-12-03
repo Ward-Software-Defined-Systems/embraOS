@@ -650,6 +650,8 @@ pub(crate) fn gate(wanted: &Result<Option<Wanted>, String>, status: Option<&Stat
         ServiceState::Unavailable | ServiceState::Halted => {
             Gate::No(Refusal { why: format!("the native model is not loaded: {}", said(status)), see_native: true })
         }
+        // embrad starts the server at its next look or two.
+        ServiceState::Starting => Gate::Wait,
         // Neither names a model, so neither is about what is asked.
         ServiceState::Off | ServiceState::Disabled => Gate::Wait,
     }
@@ -740,6 +742,11 @@ fn server_said(env: &Env, with_backend: bool) -> Option<String> {
     let follows = asked.is_some_and(|wanted| status.model == Some(wanted.model) && status.context == Some(wanted.context));
     // Said of a server that runs for what is asked, and of no other state.
     let backend = status.backend.as_deref().filter(|_| with_backend).map(|name| format!(", processor backend {name}")).unwrap_or_default();
+    // The GPU it runs on, when it runs on one.
+    let backend = match &status.device {
+        Some(device) => format!(", on {} ({}){backend}", device.name, device.description),
+        None => backend,
+    };
     Some(match (status.state, asked) {
         (ServiceState::Disabled, _) => said(&status),
         (_, None) => "off".to_string(),
@@ -751,6 +758,7 @@ fn server_said(env: &Env, with_backend: bool) -> Option<String> {
             format!("ready, context window {}, reads text alone (its image file is not installed){backend}", wanted.context)
         }
         (ServiceState::Loading, Some(wanted)) => format!("loading {}, context window {}{backend}", wanted.model.id, wanted.context),
+        (ServiceState::Starting, Some(wanted)) => format!("starting {}: {}", wanted.model.id, said(&status)),
         (ServiceState::Unavailable | ServiceState::Halted | ServiceState::Off, Some(_)) => format!("not loaded: {}", said(&status)),
     })
 }
@@ -774,7 +782,7 @@ pub(crate) fn no_answer(env: &Env, model: &str) -> NoAnswer {
         Gate::Wait => NoAnswer::Starting,
         Gate::No(refusal) => NoAnswer::NotLoaded(refusal.why),
         Gate::Go => match status.map(|s| s.state) {
-            Some(ServiceState::Loading) => NoAnswer::Starting,
+            Some(ServiceState::Loading | ServiceState::Starting) => NoAnswer::Starting,
             Some(ServiceState::Ready | ServiceState::Off | ServiceState::Disabled | ServiceState::Unavailable | ServiceState::Halted) | None => {
                 NoAnswer::Unknown
             }

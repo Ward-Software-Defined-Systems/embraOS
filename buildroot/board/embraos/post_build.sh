@@ -232,7 +232,11 @@ GPU_TABLE="$(embraos_gpu_firmware_table "${TARGET_DIR}/lib/firmware" "$WL_MODDIR
     echo "ERROR: a GPU module has none of the firmware it names under /lib/firmware (the line above)" >&2
     exit 1
 }
-echo "post_build.sh: GPUs: $(wc -l < "$GPU_ALIAS") device patterns of $(awk '{print $3}' "$GPU_ALIAS" | LC_ALL=C sort -u | tr '\n' ' ')in /usr/share/embra/gpu.alias; firmware served: $(echo "$GPU_TABLE" | tr '\n' ' ')"
+if [ -s "$GPU_ALIAS" ]; then
+    echo "post_build.sh: GPUs: $(wc -l < "$GPU_ALIAS") device patterns of $(awk '{print $3}' "$GPU_ALIAS" | LC_ALL=C sort -u | tr '\n' ' ')in /usr/share/embra/gpu.alias; firmware served: $(echo "$GPU_TABLE" | tr '\n' ' ')"
+else
+    echo "post_build.sh: GPUs: no GPU module in this image; /usr/share/embra/gpu.alias is empty, and embrad loads none"
+fi
 # The supplicant, the regulatory database and the mode-switch tool are
 # packages of both defconfigs.
 for f in usr/sbin/wpa_supplicant usr/sbin/usb_modeswitch lib/firmware/regulatory.db lib/firmware/regulatory.db.p7s; do

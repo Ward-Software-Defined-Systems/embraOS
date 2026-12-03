@@ -27,7 +27,13 @@
 #   that needs none beyond the architecture's, since some machines embraOS
 #   runs on have no AVX. GGML_NATIVE off: the build host's processor decides
 #   nothing;
-# - threads of its own, no OpenMP runtime; no BLAS; no Vulkan in this step.
+# - threads of its own, no OpenMP runtime; no BLAS;
+# - on x86_64, the Vulkan backend beside the CPU ones, for AMD's and Intel's
+#   GPUs through Mesa's RADV and ANV (aarch64's Mesa has no Vulkan driver).
+#   Its compute shaders are compiled at build time by shaderc's glslc
+#   (package/embra-shaderc), and the program that generates them runs on the
+#   build host: it is built by the host's own compilers, named in a
+#   toolchain file of this recipe's rather than guessed by ggml.
 #
 # The compiler is handed the stand-in for Buildroot's directory
 # (EMBRAOS_BUILD_DIR_MAP, external.mk): every file of llama.cpp names its
@@ -63,7 +69,7 @@ EMBRA_LLAMA_CPP_CONF_OPTS = \
 	-DGGML_BACKEND_DIR=/usr/lib/llama-cpp \
 	-DGGML_OPENMP=OFF \
 	-DGGML_CCACHE=OFF \
-	-DGGML_VULKAN=OFF \
+	-DGGML_VULKAN=$(if $(BR2_x86_64),ON,OFF) \
 	-DGGML_BLAS=OFF \
 	-DLLAMA_BUILD_SERVER=ON \
 	-DLLAMA_BUILD_TOOLS=ON \
@@ -80,6 +86,24 @@ EMBRA_LLAMA_CPP_CONF_OPTS = \
 # The server's target and what it links, nothing else of the tree (the
 # server lives under tools/, so LLAMA_BUILD_TOOLS is on above).
 EMBRA_LLAMA_CPP_BUILD_OPTS = --target llama-server
+
+ifeq ($(BR2_x86_64),y)
+EMBRA_LLAMA_CPP_DEPENDENCIES += vulkan-headers vulkan-loader spirv-headers host-embra-shaderc
+EMBRA_LLAMA_CPP_CONF_OPTS += \
+	-DVulkan_GLSLC_EXECUTABLE=$(HOST_DIR)/bin/glslc \
+	-DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=$(@D)/host-toolchain.cmake
+define EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
+	printf '%s\n' \
+		'set(CMAKE_C_COMPILER "$(HOSTCC_NOCCACHE)")' \
+		'set(CMAKE_CXX_COMPILER "$(HOSTCXX_NOCCACHE)")' \
+		'set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)' \
+		'set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY NEVER)' \
+		'set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE NEVER)' \
+		> $(@D)/host-toolchain.cmake
+endef
+EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
+EMBRA_LLAMA_CPP_BUILD_OPTS += --target ggml-vulkan
+endif
 
 EMBRA_LLAMA_CPP_BIN = $(@D)/buildroot-build/bin
 EMBRA_LLAMA_CPP_LICENSES = $(TARGET_DIR)/usr/share/licenses/llama.cpp
@@ -100,6 +124,7 @@ define EMBRA_LLAMA_CPP_INSTALL_TARGET_CMDS
 	rm -rf $(TARGET_DIR)/usr/lib/llama-cpp
 	mkdir -p $(TARGET_DIR)/usr/lib/llama-cpp
 	$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-cpu-*.so
+	$(if $(BR2_x86_64),$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-vulkan.so)
 	rm -rf $(EMBRA_LLAMA_CPP_LICENSES)
 	$(INSTALL) -D -m 0644 $(@D)/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE
 	$(INSTALL) -D -m 0644 $(@D)/vendor/cpp-httplib/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-cpp-httplib

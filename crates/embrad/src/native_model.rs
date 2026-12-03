@@ -71,10 +71,25 @@ const LOG_LAST_LINE_WINDOW: u64 = 4096;
 /// The kernel ends the process with the highest score first.
 const OOM_SCORE_ADJ: &str = "1000";
 /// How many ticks the program's answer to the backend's question is looked
-/// for before the question is ended. The program answers in a fraction of a
-/// second (20 ms once its files were read, about a second before); one that
-/// does not is not looked at for the life of the boot.
+/// for before the question is ended. With the CPU backends alone the program
+/// answers in a fraction of a second (20 ms once its files were read, about a
+/// second before). It loads the GPU backends as well, and their libraries
+/// are read first: in a VM's boot an answer took 8 s with Vulkan's and 16 s
+/// with CUDA's as well. One that does not answer is not looked at for the
+/// life of the boot.
 pub(crate) const BACKEND_TICKS_MAX: u32 = 24;
+
+/// How many looks a start waits for the program's list of GPUs before it
+/// starts the server on the processor: a minute, well past the answers above,
+/// since the wait ends at the answer and a model started on the processor
+/// stays there until its next start. The list is asked for once a boot; a
+/// question that is ended leaves the list empty, so a wait never begins
+/// twice.
+pub(crate) const DEVICE_WAIT_TICKS: u32 = 12;
+
+/// The GPU backends of the server's build, by their files in the backends'
+/// directory: Vulkan's for AMD's and Intel's GPUs, CUDA's for NVIDIA's.
+const GPU_BACKEND_FILES: [&str; 2] = ["libggml-vulkan.so", "libggml-cuda.so"];
 /// How much of the answer is read: three lines, the loader's among them.
 const BACKEND_ANSWER_MAX: u64 = 64 * 1024;
 
@@ -89,6 +104,11 @@ pub(crate) struct Paths {
     /// Where the program's answer to the backend's question is written,
     /// until it is read.
     pub backend_answer: PathBuf,
+    /// The server's backends ([`native::BACKEND_DIR`]): whether the build has
+    /// a GPU backend.
+    pub backend_dir: PathBuf,
+    /// The device nodes: whether the kernel has a GPU's.
+    pub dev: PathBuf,
     /// Where the server listens and the keeper asks.
     pub host: String,
     pub port: u16,
@@ -104,6 +124,8 @@ impl Paths {
             server: PathBuf::from(native::SERVER_PATH),
             // Beside the status, on the same tmpfs.
             backend_answer: PathBuf::from(native::STATUS_PATH).with_file_name("native-model-backend-answer"),
+            backend_dir: PathBuf::from(native::BACKEND_DIR),
+            dev: PathBuf::from("/dev"),
             host: native::HOST.to_string(),
             port: native::PORT,
         }
@@ -129,6 +151,25 @@ struct Server {
     images: bool,
     /// It answered its health once.
     ready: bool,
+    /// The GPU it runs the model on; `None`, the processor.
+    device: Option<native::Device>,
+}
+
+/// Whether this machine may run a model on a GPU: the server's build has a
+/// GPU backend, and the kernel a GPU's node (a DRM render node, NVIDIA's
+/// device).
+fn gpu_may_run(paths: &Paths) -> bool {
+    let backend = GPU_BACKEND_FILES.iter().any(|file| paths.backend_dir.join(file).exists());
+    let render = std::fs::read_dir(paths.dev.join("dri")).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")));
+    backend && (render || paths.dev.join("nvidia0").exists())
+}
+
+/// A device in the words of a log line and of `/native`.
+fn device_words(device: Option<&native::Device>) -> String {
+    match device {
+        Some(d) => format!("on {} ({})", d.name, d.description),
+        None => "on the processor".to_string(),
+    }
 }
 
 /// Which CPU backend the server's loader takes on this processor, as the
@@ -168,11 +209,24 @@ pub(crate) struct Keeper {
     /// How many ticks the program's answer is looked for
     /// ([`BACKEND_TICKS_MAX`]; a test sets its own).
     backend_ticks_max: u32,
+    /// A model may run on a GPU in this boot (`embra.nativegpu`).
+    gpu: bool,
+    /// The GPUs the program listed, once it has answered; `None` before.
+    devices: Option<Vec<native::Device>>,
+    /// How many looks a start has waited for that list.
+    device_ticks: u32,
+    /// A server on a GPU ended before it answered: the next start of these
+    /// settings is on the processor.
+    gpu_failed: bool,
 }
 
 /// The server's arguments: one file, one name, one window, one slot, on
-/// loopback, without the web page.
-pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool) -> Vec<String> {
+/// loopback, without the web page; the GPU it runs the model on, or none,
+/// with the model fitted into that GPU's memory as llama.cpp fits it, a
+/// margin of it left free (`native::FIT_TARGET_MIB`). Every one is named,
+/// so that no default of a later llama.cpp moves the server.
+pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool, device: Option<&native::Device>) -> Vec<String> {
+    let fit_target = native::FIT_TARGET_MIB.to_string();
     [
         "--host",
         paths.host.as_str(),
@@ -197,6 +251,12 @@ pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool) -> Vec<S
         // The build has no web page; the switch says so to the server too.
         // `--no-webui` is the name llama.cpp 1.0.0 calls deprecated.
         "--no-ui",
+        "--device",
+        device.map_or("none", |d| d.name.as_str()),
+        "--fit",
+        "on",
+        "--fit-target",
+        &fit_target,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -309,13 +369,13 @@ async fn answers(host: &str, port: u16) -> bool {
 }
 
 impl Keeper {
-    /// The keeper of this machine; `enabled` is the kernel line's word
-    /// (`Cmdline::native`).
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self::with_paths(enabled, Paths::os())
+    /// The keeper of this machine; `enabled` and `gpu` are the kernel line's
+    /// words (`Cmdline::native`, `Cmdline::native_gpu`).
+    pub(crate) fn new(enabled: bool, gpu: bool) -> Self {
+        Self::with_paths(enabled, gpu, Paths::os())
     }
 
-    pub(crate) fn with_paths(enabled: bool, paths: Paths) -> Self {
+    pub(crate) fn with_paths(enabled: bool, gpu: bool, paths: Paths) -> Self {
         Keeper {
             enabled,
             paths,
@@ -328,6 +388,10 @@ impl Keeper {
             published: None,
             backend: Backend::Unasked,
             backend_ticks_max: BACKEND_TICKS_MAX,
+            gpu,
+            devices: None,
+            device_ticks: 0,
+            gpu_failed: false,
         }
     }
 
@@ -368,6 +432,7 @@ impl Keeper {
             (self.exits, self.unready_exits) = (0, 0);
             self.last_end.clear();
             self.last_how.clear();
+            self.gpu_failed = false;
             self.followed = Some(followed.clone());
         }
         let wanted = match followed {
@@ -385,8 +450,10 @@ impl Keeper {
         self.look_at_the_server().await;
         // Why no server can be started for these settings now, when one cannot.
         let mut waits_for = None;
+        let mut starting = false;
         if self.server.is_none() && self.unready_exits < UNREADY_EXITS_MAX {
             match self.file_of(&wanted) {
+                Ok(()) if self.waits_for_the_devices() => starting = true,
                 Ok(()) => self.start(wanted, images),
                 Err(why) => waits_for = Some(why),
             }
@@ -400,6 +467,7 @@ impl Keeper {
             // A start after an exit says how the run before ended.
             (Some(_), _) => (ServiceState::Loading, self.last_end.clone()),
             (None, Some(why)) => (ServiceState::Unavailable, why),
+            (None, None) if starting => (ServiceState::Starting, "the model server's program is asked which GPU it can run the model on".to_string()),
             (None, None) if self.unready_exits >= UNREADY_EXITS_MAX => (
                 ServiceState::Halted,
                 format!(
@@ -441,6 +509,28 @@ impl Keeper {
         }
     }
 
+    /// Whether a start waits for the program's list of GPUs: on a machine
+    /// that may run a model on a GPU, until the program has answered,
+    /// [`DEVICE_WAIT_TICKS`] looks at most, after which the server starts on
+    /// the processor. The program is asked here when nobody has asked yet.
+    fn waits_for_the_devices(&mut self) -> bool {
+        if !self.gpu || self.devices.is_some() || !gpu_may_run(&self.paths) {
+            return false;
+        }
+        match self.backend {
+            Backend::Unasked | Backend::Unnamed => {
+                self.ask_for_the_backend();
+                self.device_ticks = 0;
+                matches!(self.backend, Backend::Asked(..))
+            }
+            Backend::Asked(..) => {
+                self.device_ticks += 1;
+                self.device_ticks < DEVICE_WAIT_TICKS
+            }
+            Backend::Named(_) => false,
+        }
+    }
+
     /// Whether the server ended, and whether one that loads answers by now.
     async fn look_at_the_server(&mut self) {
         let Some(server) = &mut self.server else { return };
@@ -461,6 +551,12 @@ impl Keeper {
                 self.exits += 1;
                 if !server.ready {
                     self.unready_exits += 1;
+                    // One that could not run the model on its GPU is started
+                    // on the processor next.
+                    if let Some(device) = &server.device {
+                        warn!("native model: the model server ended before it answered {}; it is started on the processor next", device_words(Some(device)));
+                        self.gpu_failed = true;
+                    }
                 }
                 self.last_end = reason;
                 self.server = None;
@@ -501,6 +597,8 @@ impl Keeper {
             Err(e) => {
                 warn!("native model: {} could not be asked which backend it takes on this processor ({e})", self.paths.server.display());
                 let _ = std::fs::remove_file(&self.paths.backend_answer);
+                // Nor which GPUs it can run on: the processor, then.
+                self.devices.get_or_insert_with(Vec::new);
                 Backend::Unnamed
             }
         };
@@ -526,6 +624,12 @@ impl Keeper {
         };
         let answer = read_start(&self.paths.backend_answer, BACKEND_ANSWER_MAX);
         let _ = std::fs::remove_file(&self.paths.backend_answer);
+        let devices = native::devices_of_answer(&answer);
+        if self.devices.is_none() {
+            let listed: Vec<String> = devices.iter().map(|d| format!("{} ({}, {} MiB{})", d.name, d.description, d.total_mib, if d.unified { ", the machine's memory" } else { "" })).collect();
+            info!("native model: the model server can run a model on {}", if listed.is_empty() { "no GPU".to_string() } else { listed.join(", ") });
+        }
+        self.devices = Some(devices);
         self.backend = match native::backend_of_answer(&answer) {
             Some(name) => {
                 info!(
@@ -557,9 +661,12 @@ impl Keeper {
             Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
             Err(_) => (Stdio::null(), Stdio::null()),
         };
+        // The GPU the program listed first by `chosen_device`, unless the
+        // line says no GPU or one ended before it answered.
+        let device = if self.gpu && !self.gpu_failed { self.devices.as_deref().and_then(native::chosen_device).cloned() } else { None };
         let mut command = Command::new(&self.paths.server);
         command
-            .args(server_args(&wanted, &self.paths, images))
+            .args(server_args(&wanted, &self.paths, images, device.as_ref()))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(out)
@@ -573,14 +680,15 @@ impl Keeper {
                     warn!("native model: the kernel was not told to end the model server first ({e})");
                 }
                 info!(
-                    "native model: started {} for {} with a window of {} tokens, {} (pid {:?})",
+                    "native model: started {} for {} with a window of {} tokens, {}, {} (pid {:?})",
                     self.paths.server.display(),
                     wanted.model.id,
                     wanted.context,
                     if images { "with its image file" } else { "to read text alone: its image file is not installed" },
+                    device_words(device.as_ref()),
                     child.id()
                 );
-                self.server = Some(Server { child, wanted, images, ready: false });
+                self.server = Some(Server { child, wanted, images, ready: false, device });
                 // A program that named no backend is asked once more with
                 // every start: by the tick this start belongs to.
                 if matches!(self.backend, Backend::Unnamed) {
@@ -619,6 +727,8 @@ impl Keeper {
             Backend::Named(name) if state.runs() => Some(name.clone()),
             Backend::Named(_) | Backend::Unasked | Backend::Asked(..) | Backend::Unnamed => None,
         };
+        // The GPU is said of a server that runs on one.
+        status.device = if state.runs() { self.server.as_ref().and_then(|s| s.device.clone()) } else { None };
         status.exits = self.exits;
         status.reason = native::one_line(&reason);
         let Some(status) = to_publish(self.published.as_ref(), status, native::uptime_secs()) else { return };
@@ -664,6 +774,8 @@ mod tests {
                 log: dir.join("native-model.log"),
                 server: dir.join("llama-server"),
                 backend_answer: dir.join("run/native-model-backend-answer"),
+                backend_dir: dir.join("llama-cpp"),
+                dev: dir.join("dev"),
                 host: "127.0.0.1".to_string(),
                 port,
             };
@@ -750,7 +862,20 @@ mod tests {
         }
 
         fn keeper(&self) -> Keeper {
-            Keeper::with_paths(true, self.paths.clone())
+            Keeper::with_paths(true, true, self.paths.clone())
+        }
+
+        /// The machine has a GPU: the build's Vulkan backend and a render
+        /// node.
+        fn has_gpu(&self) {
+            std::fs::create_dir_all(&self.paths.backend_dir).unwrap();
+            std::fs::write(self.paths.backend_dir.join("libggml-vulkan.so"), b"").unwrap();
+            std::fs::create_dir_all(self.paths.dev.join("dri")).unwrap();
+            std::fs::write(self.paths.dev.join("dri/renderD128"), b"").unwrap();
+        }
+
+        fn args(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("args")).unwrap_or_default().lines().map(str::to_string).collect()
         }
 
         fn status(&self) -> Status {
@@ -812,7 +937,7 @@ mod tests {
     fn the_server_is_told_to_listen_on_loopback_and_to_load_one_file() {
         let paths = Paths::os();
         assert_eq!((paths.host.as_str(), paths.port), ("127.0.0.1", 8091), "loopback alone, the contract's port");
-        let args = server_args(&Wanted::new(MODEL), &paths, false);
+        let args = server_args(&Wanted::new(MODEL), &paths, false, None);
         assert_eq!(
             args,
             [
@@ -825,11 +950,19 @@ mod tests {
                 "--ctx-checkpoints", "32",
                 "--cache-ram", "3796",
                 "--no-ui",
+                "--device", "none",
+                "--fit", "on",
+                "--fit-target", "1024",
             ]
         );
+        // On a GPU: its name, the rest the same.
+        let gpu = native::Device { name: "Vulkan0".into(), description: "AMD Radeon 8060S Graphics".into(), total_mib: 98304, free_mib: 97000, unified: true };
+        let on_gpu = server_args(&Wanted::new(MODEL), &paths, false, Some(&gpu));
+        let at = on_gpu.iter().position(|a| a == "--device").unwrap();
+        assert_eq!((on_gpu[at + 1].as_str(), on_gpu.len()), ("Vulkan0", args.len()));
         // With the model's image file: the same, then the file and the
         // tokens of an image, the fewest and the most alike.
-        let seeing = server_args(&Wanted::new(MODEL), &paths, true);
+        let seeing = server_args(&Wanted::new(MODEL), &paths, true, None);
         assert_eq!(seeing[..args.len()], args[..]);
         assert_eq!(
             seeing[args.len()..],
@@ -847,7 +980,7 @@ mod tests {
         // The prompt cache follows the window (`native::cache_mib`: one
         // prompt that fills it, with every checkpoint it can have), and the
         // checkpoints are the number the limit counts with.
-        let small = server_args(&Wanted { model: MODEL, context: 4_096 }, &paths, false);
+        let small = server_args(&Wanted { model: MODEL, context: 4_096 }, &paths, false, None);
         assert_eq!(small[small.iter().position(|a| a == "--cache-ram").unwrap() + 1], MODEL.cache_mib(4_096).to_string());
         assert_eq!(small[small.iter().position(|a| a == "--cache-ram").unwrap() + 1], "1816");
         assert_eq!(small[small.iter().position(|a| a == "--ctx-checkpoints").unwrap() + 1], native::CHECKPOINTS_MAX.to_string());
@@ -876,7 +1009,7 @@ mod tests {
 
         // Switched off on the kernel line: the settings are not even read.
         rig.want(Some(&Wanted::new(MODEL)));
-        let mut disabled = Keeper::with_paths(false, rig.paths.clone());
+        let mut disabled = Keeper::with_paths(false, true, rig.paths.clone());
         disabled.tick().await;
         let status = rig.status();
         assert_eq!((status.state, status.model), (ServiceState::Disabled, None));
@@ -918,7 +1051,7 @@ mod tests {
 
         let args = std::fs::read_to_string(rig.dir.join("args")).unwrap();
         let args: Vec<&str> = args.lines().collect();
-        assert_eq!(args, server_args(&Wanted { model: MODEL, context: 32_768 }, &rig.paths, false));
+        assert_eq!(args, server_args(&Wanted { model: MODEL, context: 32_768 }, &rig.paths, false, None));
         assert!(!rig.status().images, "no image file is installed: the model reads text");
         let env = std::fs::read_to_string(rig.dir.join("env")).unwrap();
         assert!(!env.contains("EMBRA_NATIVE_TEST_SECRET") && !env.contains("sk-never"), "{env}");
@@ -973,7 +1106,7 @@ mod tests {
         keeper.tick().await;
         rig.started(1).await;
         let read_args = || -> Vec<String> { std::fs::read_to_string(rig.dir.join("args")).unwrap().lines().map(str::to_string).collect() };
-        assert_eq!(read_args(), server_args(&wanted, &rig.paths, false));
+        assert_eq!(read_args(), server_args(&wanted, &rig.paths, false, None));
         assert!(!rig.status().images);
         let first = keeper.pid().unwrap();
 
@@ -989,7 +1122,7 @@ mod tests {
         assert_ne!(keeper.pid(), Some(first));
         assert!(!Path::new(&format!("/proc/{first}")).exists(), "the server without the file is gone");
         let args = read_args();
-        assert_eq!(args, server_args(&wanted, &rig.paths, true));
+        assert_eq!(args, server_args(&wanted, &rig.paths, true, None));
         assert!(args.windows(2).any(|pair| pair[0] == "--mmproj" && pair[1].ends_with("/qwen3.5-4b/mmproj-Qwen3.5-4B-F16.gguf")), "{args:?}");
         let status = rig.status();
         assert!(status.images && status.exits == 0, "a start for other settings is no exit: {status:?}");
@@ -1001,7 +1134,7 @@ mod tests {
         keeper.tick().await;
         rig.started(3).await;
         assert_ne!(keeper.pid(), Some(second));
-        assert_eq!(read_args(), server_args(&wanted, &rig.paths, false));
+        assert_eq!(read_args(), server_args(&wanted, &rig.paths, false, None));
         assert!(!rig.status().images);
         keeper.stop().await;
     }
@@ -1244,7 +1377,7 @@ mod tests {
         assert!(!rig.paths.backend_answer.exists(), "the answer is read and removed");
         // A question is no start: the server's own marks are the server's.
         let args = std::fs::read_to_string(rig.dir.join("args")).unwrap();
-        assert_eq!(args.lines().collect::<Vec<_>>(), server_args(&Wanted::new(MODEL), &rig.paths, false));
+        assert_eq!(args.lines().collect::<Vec<_>>(), server_args(&Wanted::new(MODEL), &rig.paths, false, None));
         assert_eq!((rig.starts(), rig.questions()), (1, 1));
 
         // Other settings: another server, and the same processor. Nobody is
@@ -1339,7 +1472,7 @@ mod tests {
             keeper.tick().await;
         }
         rig.want(Some(&Wanted::new(MODEL)));
-        let mut disabled = Keeper::with_paths(false, rig.paths.clone());
+        let mut disabled = Keeper::with_paths(false, true, rig.paths.clone());
         for _ in 0..3 {
             disabled.tick().await;
         }
@@ -1349,6 +1482,108 @@ mod tests {
 
     /// `since` is when the state began: it moves with the state, and stays
     /// when the backend's name is all that is new.
+    /// What a machine with an AMD processor's Radeon answers: the Vulkan
+    /// backend's line for its device, the list, the loader's line.
+    const NAMES_STRIX: &str = "echo '0.00.010.390 D ggml_vulkan: 0 = AMD Radeon 8060S Graphics (RADV GFX1151) (radv) | uma: 1 | fp16: 1' >&2\necho 'Available devices:'\necho '0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-zen4.so' >&2\necho '  Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151) (98304 MiB, 97012 MiB free)'";
+
+    /// Tick until the stand-in server has started `count` times. The looks
+    /// run out after a minute at the least, which no runner reaches: each
+    /// start is a shell's, and the questions before it are too.
+    async fn tick_until_started(rig: &Rig, keeper: &mut Keeper, count: usize) {
+        for _ in 0..60_000 {
+            keeper.tick().await;
+            if rig.starts() >= count {
+                return rig.started(count).await;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the server was not started {count} times");
+    }
+
+    /// On a machine that may run a model on a GPU, the first start waits for
+    /// the program's list, in the state that says so, then runs the model on
+    /// the GPU the list gives, and the status names it.
+    #[tokio::test]
+    async fn on_a_machine_with_a_gpu_the_server_waits_for_the_list_and_runs_the_model_on_its_gpu() {
+        let rig = Rig::new("gpu", "exec sleep 30");
+        rig.has_gpu();
+        rig.program_does("exec sleep 30", NAMES_STRIX);
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        keeper.tick().await;
+        let first = rig.status();
+        assert_eq!((rig.starts(), first.state, first.pid), (0, ServiceState::Starting, None), "no start before the list");
+        assert!(first.reason.contains("which GPU"), "{}", first.reason);
+        tick_until_started(&rig, &mut keeper, 1).await;
+        let args = rig.args();
+        let at = args.iter().position(|a| a == "--device").expect("--device");
+        assert_eq!(args[at + 1], "Vulkan0");
+        keeper.tick().await;
+        let device = rig.status().device.expect("the status names the GPU");
+        assert_eq!((device.name.as_str(), device.unified, device.total_mib), ("Vulkan0", true, 98304));
+        assert_eq!(rig.questions(), 1, "the list is asked for once");
+        keeper.stop().await;
+    }
+
+    /// `embra.nativegpu=off`: no wait and no GPU, on the same machine.
+    #[tokio::test]
+    async fn embra_nativegpu_off_starts_the_server_at_once_on_the_processor() {
+        let rig = Rig::new("nogpu", "exec sleep 30");
+        rig.has_gpu();
+        rig.program_does("exec sleep 30", NAMES_STRIX);
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = Keeper::with_paths(true, false, rig.paths.clone());
+        keeper.backend_ticks_max = u32::MAX;
+        keeper.tick().await;
+        rig.started(1).await;
+        let args = rig.args();
+        assert_eq!(args[args.iter().position(|a| a == "--device").unwrap() + 1], "none");
+        keeper.tick().await;
+        assert_eq!(rig.status().device, None);
+        keeper.stop().await;
+    }
+
+    /// A server that ends before it answered on its GPU is started on the
+    /// processor next; settings that change give the GPU its turn again.
+    #[tokio::test]
+    async fn a_server_that_ends_before_it_answers_on_its_gpu_is_started_next_on_the_processor() {
+        let rig = Rig::new("gpufail", "exit 3");
+        rig.has_gpu();
+        rig.program_does("exit 3", NAMES_STRIX);
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        tick_until_started(&rig, &mut keeper, 1).await;
+        let device_of = |args: &[String]| args[args.iter().position(|a| a == "--device").unwrap() + 1].clone();
+        assert_eq!(device_of(&rig.args()), "Vulkan0");
+        tick_until_started(&rig, &mut keeper, 2).await;
+        assert_eq!(device_of(&rig.args()), "none", "the next start is on the processor");
+        rig.want(Some(&Wanted { model: MODEL, context: 32_768 }));
+        tick_until_started(&rig, &mut keeper, 3).await;
+        assert_eq!(device_of(&rig.args()), "Vulkan0", "other settings: the GPU again");
+        keeper.stop().await;
+    }
+
+    /// A program that does not answer holds a start back for
+    /// `DEVICE_WAIT_TICKS` looks, and the server then starts on the
+    /// processor.
+    #[tokio::test]
+    async fn the_wait_for_the_list_is_bounded_and_the_server_then_starts_on_the_processor() {
+        let rig = Rig::new("gpuwait", "exec sleep 30");
+        rig.has_gpu();
+        rig.program_does("exec sleep 30", "exec sleep 30");
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        for look in 0..DEVICE_WAIT_TICKS {
+            keeper.tick().await;
+            assert_eq!((rig.starts(), rig.status().state), (0, ServiceState::Starting), "look {look}");
+        }
+        keeper.tick().await;
+        rig.started(1).await;
+        let args = rig.args();
+        assert_eq!(args[args.iter().position(|a| a == "--device").unwrap() + 1], "none");
+        keeper.stop().await;
+    }
+
     #[test]
     fn the_backends_name_arriving_is_no_new_state() {
         let mut loading = Status::of(ServiceState::Loading, 0);
