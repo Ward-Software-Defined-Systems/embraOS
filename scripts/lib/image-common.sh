@@ -1322,7 +1322,8 @@ assert_native_model_runtime() {
         reject_image "/usr/lib/llama-cpp in the rootfs lacks $baseline, the CPU backend for a processor with no instruction set beyond the architecture's own"
     fi
     # The GPU backends: Vulkan's on x86_64, for AMD's and Intel's GPUs; none
-    # on aarch64, whose Mesa has no Vulkan driver.
+    # on aarch64, whose model server is built without one
+    # (package/embra-llama-cpp).
     case "$triple" in
         x86_64-*)
             [ -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
@@ -1348,7 +1349,7 @@ assert_native_model_runtime() {
             ;;
         *)
             [ ! -e "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
-                || reject_image "/usr/lib/llama-cpp in the rootfs holds a Vulkan backend on an architecture whose Mesa has no Vulkan driver"
+                || reject_image "/usr/lib/llama-cpp in the rootfs holds a Vulkan backend on an architecture whose model server is built without one (package/embra-llama-cpp)"
             gpu=""
             ;;
     esac
@@ -1509,27 +1510,30 @@ NEEDED
 # a build left out is silent (meson builds what it is asked for, a symbol
 # Buildroot dropped asks for nothing), and the display console draws on
 # llvmpipe whatever else is there: nothing would say that a machine's own GPU
-# has no driver until the machine needed it. Checked: one Gallium library, of
-# the version override.mk names; Mesa's own record of the options it was
-# built with (meson-info/intro-buildoptions.json in its build directory): the
-# Gallium and the Vulkan drivers of this architecture, glvnd, and on x86_64
-# the OpenCL kernels compiled by the host's mesa_clc; glvnd's libEGL with
-# Mesa's vendor file and the library that file names; on x86_64 the Vulkan
-# loader and each Vulkan driver's manifest with the library it names; and
-# none of the OpenCL compiler's files for the target (clang, libclc, SPIR-V,
-# an OpenCL loader), which Kconfig's iris and ANV would have built. The
-# libraries each of these loads are assert_rootfs_programs_load's.
+# has no driver until the machine needed it. Checked, the same for both
+# architectures: one Gallium library, of the version override.mk names;
+# Mesa's own record of the options it was built with
+# (meson-info/intro-buildoptions.json in its build directory): the Gallium
+# and the Vulkan drivers, glvnd, and the OpenCL kernels compiled by the
+# host's mesa_clc; glvnd's libEGL with Mesa's vendor file and the library
+# that file names; the Vulkan loader and each Vulkan driver's manifest with
+# the library it names; and none of the OpenCL compiler's files for the
+# target (clang, libclc, SPIR-V, an OpenCL loader), which Kconfig's iris and
+# ANV would have built. The libraries each of these loads are
+# assert_rootfs_programs_load's.
 assert_mesa_runtime() {
     local tgt="$1" arch version f n opts gallium vulkan clc vendor lib
     version="$(sed -n 's/^override MESA3D_VERSION = \([0-9][0-9.]*\)$/\1/p' "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/override.mk" 2>/dev/null)"
     [ -n "$version" ] || reject_image "buildroot/override.mk names no Mesa version (override MESA3D_VERSION = <x.y.z>)"
     if grep -q '^BR2_x86_64=y$' "$BUILDROOT_DIR/.config"; then
-        arch=x86_64 gallium="llvmpipe,radeonsi,iris" vulkan="intel,amd" clc=system
+        arch=x86_64
     elif grep -q '^BR2_aarch64=y$' "$BUILDROOT_DIR/.config"; then
-        arch=aarch64 gallium="llvmpipe" vulkan="" clc=""
+        arch=aarch64
     else
         reject_image "$BUILDROOT_DIR/.config is neither x86_64 nor aarch64: Mesa's drivers cannot be checked"
     fi
+    # One Mesa for both architectures (buildroot/external.mk, both defconfigs).
+    gallium="llvmpipe,virgl,radeonsi,iris,svga" vulkan="intel,amd" clc=system
     n=0
     for f in "$tgt"/usr/lib/libgallium-*.so; do
         [ -e "$f" ] && n=$((n + 1))
@@ -1561,16 +1565,14 @@ CHECK
     # embrad's kiosk_gl_env): Mesa loads it from /usr/lib/gbm like any other.
     [ -f "$tgt/usr/lib/gbm/dri_gbm.so" ] \
         || reject_image "the rootfs has no /usr/lib/gbm/dri_gbm.so: Mesa's libgbm would find no backend for the display console"
-    if [ "$arch" = x86_64 ]; then
-        [ -e "$tgt/usr/lib/libvulkan.so.1" ] || reject_image "the rootfs has no Vulkan loader (/usr/lib/libvulkan.so.1, BR2_PACKAGE_VULKAN_LOADER)"
-        for f in radeon intel; do
-            vendor="$tgt/usr/share/vulkan/icd.d/${f}_icd.json"
-            [ -f "$vendor" ] || reject_image "the rootfs has no Vulkan manifest ${vendor#"$tgt"} (buildroot/external.mk: -Dvulkan-drivers, -Dvulkan-manifest-per-architecture=false)"
-            lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$vendor" 2>/dev/null)"
-            case "$lib" in /*) ;; *) lib="/usr/lib/$lib" ;; esac
-            [ -f "$tgt$lib" ] || reject_image "${vendor#"$tgt"} names $lib, which is not in the rootfs"
-        done
-    fi
+    [ -e "$tgt/usr/lib/libvulkan.so.1" ] || reject_image "the rootfs has no Vulkan loader (/usr/lib/libvulkan.so.1, BR2_PACKAGE_VULKAN_LOADER)"
+    for f in radeon intel; do
+        vendor="$tgt/usr/share/vulkan/icd.d/${f}_icd.json"
+        [ -f "$vendor" ] || reject_image "the rootfs has no Vulkan manifest ${vendor#"$tgt"} (buildroot/external.mk: -Dvulkan-drivers, -Dvulkan-manifest-per-architecture=false)"
+        lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$vendor" 2>/dev/null)"
+        case "$lib" in /*) ;; *) lib="/usr/lib/$lib" ;; esac
+        [ -f "$tgt$lib" ] || reject_image "${vendor#"$tgt"} names $lib, which is not in the rootfs"
+    done
     for f in "$tgt"/usr/lib/libclang* "$tgt"/usr/lib/libLLVMSPIRV* "$tgt"/usr/lib/libOpenCL* "$tgt"/usr/lib/libMesaOpenCL* "$tgt"/usr/lib/libRusticlOpenCL* "$tgt"/usr/share/clc "$tgt"/etc/OpenCL; do
         [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in the rootfs: the OpenCL compiler stays on the build host (buildroot/external.mk)"
     done

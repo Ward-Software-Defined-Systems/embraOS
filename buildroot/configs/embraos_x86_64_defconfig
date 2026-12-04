@@ -191,13 +191,19 @@ BR2_PACKAGE_MESA3D_OPENGL_ES=y
 # libglvnd: libEGL and libGLES are its dispatchers, which hand each call to
 # the vendor library a display names (Mesa's, /usr/share/glvnd/egl_vendor.d).
 BR2_PACKAGE_LIBGLVND=y
-# The machine's own GPU, beside llvmpipe: radeonsi for AMD's (with LLVM's
-# AMDGPU backend and libdrm's amdgpu), and the Vulkan loader. iris and the
-# Vulkan drivers RADV and ANV are enabled in buildroot/external.mk: Kconfig
-# would build iris and ANV with clang, libclc and SPIR-V for the target, and
-# has no RADV. The display console draws with radeonsi and iris on their
-# cards.
-BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_RADEONSI=y
+# A GPU's own drivers, beside llvmpipe, the same in both defconfigs: virgl
+# for virtio-gpu here, and in buildroot/external.mk radeonsi for AMD's, iris
+# for Intel's, svga for VMware's virtual GPU and the Vulkan drivers RADV and
+# ANV. Kconfig holds radeonsi and svga to x86, would build iris and ANV with
+# clang, libclc and SPIR-V for the target, and has no RADV. The four lines
+# after virgl are what Kconfig's radeonsi would select (libdrm's amdgpu and
+# radeon, LLVM's AMDGPU backend, elfutils); then the Vulkan loader. The
+# display console draws with radeonsi and iris on their cards.
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_VIRGL=y
+BR2_PACKAGE_LIBDRM_AMDGPU=y
+BR2_PACKAGE_LIBDRM_RADEON=y
+BR2_PACKAGE_LLVM_AMDGPU=y
+BR2_PACKAGE_ELFUTILS=y
 BR2_PACKAGE_VULKAN_LOADER=y
 # NVIDIA's GPUs from Turing on: the open kernel modules, their firmware, CUDA's
 # driver library, NVML with nvidia-smi, EGL and GBM, at the release

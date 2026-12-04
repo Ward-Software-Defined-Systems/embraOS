@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn the_gpu_table_names_the_gls_the_x86_64_image_is_held_to() {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
-        let line = script.lines().find(|l| l.contains("arch=x86_64 gallium=")).expect("assert_mesa_runtime's x86_64 line");
+        let line = script.lines().find(|l| l.trim_start().starts_with("gallium=\"")).expect("assert_mesa_runtime's line of drivers");
         let gallium = line.split("gallium=\"").nth(1).and_then(|r| r.split('"').next()).expect("its Gallium list");
         let fragment = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/linux-x86_64.fragment")).unwrap();
         for (kernel, gl) in GPU_DRIVERS {

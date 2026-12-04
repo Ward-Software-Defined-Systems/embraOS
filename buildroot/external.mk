@@ -54,30 +54,40 @@ define EMBRAOS_OPENJPEG_LICENSE
 endef
 OPENJPEG_POST_INSTALL_TARGET_HOOKS += EMBRAOS_OPENJPEG_LICENSE
 
-# Mesa's drivers for the machine's own GPU that Kconfig cannot give this image
-# (x86_64): iris, Intel's OpenGL driver, and the Vulkan drivers ANV (intel)
+# Mesa's drivers for a GPU, which Kconfig cannot give this image, the same on
+# both architectures: radeonsi (AMD's) and svga (VMware's virtual GPU), which
+# Kconfig holds to x86; iris (Intel's); and the Vulkan drivers ANV (intel)
 # and RADV (amd). Kconfig's iris and ANV select the OpenCL compiler for the
 # target (clang, libclc, SPIRV-LLVM-Translator and SPIRV-Tools, which nothing
 # in the image runs), and Kconfig has no RADV. Here the OpenCL kernels iris and
 # ANV carry are compiled at build time by the host's mesa_clc and vtn_bindgen2
 # (host-mesa3d, built with iris as Buildroot builds it for Kconfig's iris), and
-# the image gets the drivers alone. meson takes the last of two -D for one
-# option, so these follow the recipe's own -Dvulkan-drivers=. Mesa refuses a
-# build whose RTTI is not that of the LLVM it is built with, and the LLVMs
-# have RTTI only with BR2_PACKAGE_LLVM_RTTI, which Kconfig's OpenCL selects:
-# the recipe passes -Dcpp_rtti to the target's build alone, so the host's
-# build gets it here, from the same symbol. Each Vulkan driver has one
-# manifest, radeon_icd.json and intel_icd.json: the name per architecture
-# takes the cross file's CPU, which Buildroot leaves empty (radeon_icd..json),
-# and an image carries one architecture.
-# The host tools are prerequisites of Mesa's configure step by a rule of its
-# own: Buildroot turns a recipe's dependencies into prerequisites when it reads
-# the recipe, before this file, so the append to MESA3D_DEPENDENCIES alone would
-# show in printvars and order nothing (one host directory: this tree has no
-# per-package directories). assert_mesa_runtime (scripts/lib/image-common.sh)
-# reads the drivers back from the root filesystem.
-ifeq ($(BR2_x86_64),y)
-MESA3D_GALLIUM_DRIVERS-y += iris
+# the image gets the drivers alone. llvmpipe and virgl (virtio-gpu's) are
+# Kconfig's, in both defconfigs.
+#
+# What Kconfig's radeonsi would select stands in both defconfigs (libdrm's
+# amdgpu and radeon, LLVM's AMDGPU backend, elfutils), and elfutils is a
+# dependency of Mesa here, where Kconfig's own symbol would have made it one.
+# svga asks nothing of libdrm: libdrm's vmwgfx option, which Kconfig's svga
+# selects, is another library's.
+#
+# meson takes the last of two -D for one option, so these follow the recipe's
+# own -Dvulkan-drivers=. Mesa refuses a build whose RTTI is not that of the
+# LLVM it is built with, and the LLVMs have RTTI only with
+# BR2_PACKAGE_LLVM_RTTI, which Kconfig's OpenCL selects: the recipe passes
+# -Dcpp_rtti to the target's build alone, so the host's build gets it here,
+# from the same symbol. Each Vulkan driver has one manifest, radeon_icd.json
+# and intel_icd.json: the name per architecture takes the cross file's CPU,
+# which Buildroot leaves empty (radeon_icd..json), and an image carries one
+# architecture.
+# The host tools and elfutils are prerequisites of Mesa's configure step by a
+# rule of its own: Buildroot turns a recipe's dependencies into prerequisites
+# when it reads the recipe, before this file, so the append to
+# MESA3D_DEPENDENCIES alone would show in printvars and order nothing (one host
+# directory: this tree has no per-package directories). assert_mesa_runtime
+# (scripts/lib/image-common.sh) reads the drivers back from the root
+# filesystem, the same list for both architectures.
+MESA3D_GALLIUM_DRIVERS-y += radeonsi iris svga
 HOST_MESA3D_GALLIUM_DRIVERS-y += iris
 MESA3D_CONF_OPTS += \
 	-Dmesa-clc=system \
@@ -86,9 +96,8 @@ MESA3D_CONF_OPTS += \
 	-Dvulkan-manifest-per-architecture=false
 HOST_MESA3D_CONF_OPTS += -Dcpp_rtti=$(if $(BR2_PACKAGE_LLVM_RTTI),true,false)
 EMBRAOS_MESA3D_HOST_TOOLS = host-mesa3d host-python-ply host-python-glslang
-MESA3D_DEPENDENCIES += $(EMBRAOS_MESA3D_HOST_TOOLS)
-$(MESA3D_TARGET_CONFIGURE): | $(EMBRAOS_MESA3D_HOST_TOOLS)
-endif
+MESA3D_DEPENDENCIES += $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils
+$(MESA3D_TARGET_CONFIGURE): | $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils
 
 # The kernel's banner (the first line of its log, /proc/version) names who
 # built it: the login that ran the build and the host's name, unless its

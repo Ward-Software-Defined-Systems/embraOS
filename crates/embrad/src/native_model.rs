@@ -2059,7 +2059,7 @@ mod tests {
     #[test]
     fn the_vulkan_table_names_the_drivers_the_x86_64_image_is_held_to() {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
-        let line = script.lines().find(|l| l.contains("arch=x86_64 gallium=")).expect("assert_mesa_runtime's x86_64 line");
+        let line = script.lines().find(|l| l.trim_start().starts_with("gallium=\"")).expect("assert_mesa_runtime's line of drivers");
         let vulkan: Vec<&str> = line.split("vulkan=\"").nth(1).and_then(|r| r.split('"').next()).expect("its Vulkan list").split(',').collect();
         for (kernel, mesa) in VULKAN_DRIVERS {
             assert!(vulkan.contains(&mesa), "{kernel}'s Vulkan driver {mesa} is not in the x86_64 image's ({vulkan:?})");

@@ -757,13 +757,55 @@ mod tests {
         }
         assert!(read("scripts/lib/image-common.sh").contains("s/^override MESA3D_VERSION = \\([0-9][0-9.]*\\)$/\\1/p"), "the image's check reads override.mk's line");
         let external = read("buildroot/external.mk");
-        assert!(external.contains("\n$(MESA3D_TARGET_CONFIGURE): | $(EMBRAOS_MESA3D_HOST_TOOLS)\n"), "the host tools order Mesa's configure step");
+        assert!(external.contains("\n$(MESA3D_TARGET_CONFIGURE): | $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils\n"), "the host tools and elfutils order Mesa's configure step");
         assert!(external.contains("\nEMBRAOS_MESA3D_HOST_TOOLS = host-mesa3d "), "host-mesa3d is among them");
         assert!(
             external.contains("\nHOST_MESA3D_CONF_OPTS += -Dcpp_rtti=$(if $(BR2_PACKAGE_LLVM_RTTI),true,false)\n"),
             "the host's Mesa is built with the RTTI of the LLVM it is built with"
         );
         assert!(external.contains("\t-Dvulkan-manifest-per-architecture=false\n"), "one Vulkan manifest a driver, named without the architecture");
+    }
+
+    /// One Mesa for both architectures. The drivers Kconfig cannot give the
+    /// image are external.mk's, under no condition of an architecture; both
+    /// defconfigs ask for the two that Kconfig can (llvmpipe, virgl) and for
+    /// what Kconfig's radeonsi would have selected, and for none of the
+    /// symbols whose driver external.mk adds (a driver named twice stops
+    /// meson, and Kconfig's iris brings the OpenCL compiler into the image);
+    /// and the image check holds a root filesystem to exactly that list.
+    #[test]
+    fn both_architectures_ask_for_one_set_of_mesa_drivers_and_the_image_check_holds_them_to_it() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let external = read("buildroot/external.mk");
+        let block = external.split("# Mesa's drivers for a GPU, which Kconfig cannot give this image").nth(1).expect("the block's first line").split("\n# The kernel's banner").next().expect("its end");
+        assert!(!block.contains("ifeq") && !block.contains("ifneq"), "no condition of an architecture in Mesa's block");
+        let added: Vec<&str> = block.lines().find_map(|l| l.strip_prefix("MESA3D_GALLIUM_DRIVERS-y += ")).expect("the drivers external.mk adds").split_whitespace().collect();
+        assert_eq!(added, ["radeonsi", "iris", "svga"]);
+        assert!(block.contains("\nHOST_MESA3D_GALLIUM_DRIVERS-y += iris\n"), "the host's Mesa compiles iris's kernels");
+        assert!(block.contains("\t-Dvulkan-drivers=intel,amd \\\n"), "the Vulkan drivers");
+        assert!(block.contains("\nMESA3D_DEPENDENCIES += $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils\n"), "elfutils is a dependency where Kconfig's radeonsi would have made it one");
+        let kconfig = ["LLVMPIPE", "VIRGL"];
+        for defconfig in ["buildroot/configs/embraos_x86_64_defconfig", "buildroot/configs/embraos_aarch64_defconfig"] {
+            let text = read(defconfig);
+            let has = |line: &str| text.lines().any(|l| l == line);
+            let drivers: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_").and_then(|r| r.strip_suffix("=y"))).collect();
+            assert_eq!(drivers, kconfig, "{defconfig}: Kconfig's drivers, and no symbol of a driver external.mk adds");
+            assert!(!text.contains("BR2_PACKAGE_MESA3D_VULKAN_DRIVER_"), "{defconfig}: the Vulkan drivers are external.mk's");
+            for wanted in ["BR2_PACKAGE_LIBDRM_AMDGPU=y", "BR2_PACKAGE_LIBDRM_RADEON=y", "BR2_PACKAGE_LLVM_AMDGPU=y", "BR2_PACKAGE_ELFUTILS=y", "BR2_PACKAGE_VULKAN_LOADER=y", "BR2_PACKAGE_MESA3D_LLVM=y"] {
+                assert!(has(wanted), "{defconfig} lacks {wanted}");
+            }
+        }
+        let script = read("scripts/lib/image-common.sh");
+        let lines: Vec<&str> = script.lines().filter(|l| l.trim_start().starts_with("gallium=\"")).collect();
+        assert_eq!(lines.len(), 1, "one line of drivers for both architectures: {lines:?}");
+        let list = |key: &str| -> Vec<&str> { lines[0].split(&format!("{key}=\"")).nth(1).and_then(|r| r.split('"').next()).expect("the list").split(',').collect() };
+        let mut held: Vec<&str> = list("gallium");
+        let mut asked: Vec<String> = kconfig.iter().map(|d| d.to_lowercase()).chain(added.iter().map(|d| d.to_string())).collect();
+        held.sort_unstable();
+        asked.sort_unstable();
+        assert_eq!(held, asked, "the image check's Gallium list is what the defconfigs and external.mk ask for");
+        assert_eq!(list("vulkan"), ["intel", "amd"]);
     }
 
     /// Each version buildroot/override.mk sets over Buildroot's own has its
@@ -870,9 +912,9 @@ mod tests {
     }
 
     /// `assert_mesa_runtime` (scripts/lib/image-common.sh), run on a stand-in
-    /// x86_64 root filesystem and Mesa's record of its options: the tree as
-    /// the build makes it passes, and each missing or extra piece stops the
-    /// image with its reason.
+    /// root filesystem of each architecture and Mesa's record of its options:
+    /// the tree as the build makes it passes, with one list of drivers for
+    /// both, and each missing or extra piece stops the image with its reason.
     #[cfg(unix)]
     #[test]
     fn the_image_check_wants_mesas_drivers_glvnd_and_no_opencl_compiler() {
@@ -894,10 +936,11 @@ mod tests {
             );
             write(&br.join(format!("output/build/mesa3d-{version}/buildroot-build/meson-info/intro-buildoptions.json")), &o);
         };
+        let arch = std::cell::Cell::new("x86_64");
         let tree = || {
             let _ = std::fs::remove_dir_all(&root);
-            write(&br.join(".config"), "BR2_x86_64=y\n");
-            options(&["llvmpipe", "radeonsi", "iris"]);
+            write(&br.join(".config"), &format!("BR2_{}=y\n", arch.get()));
+            options(&["llvmpipe", "virgl", "radeonsi", "iris", "svga"]);
             for lib in [format!("libgallium-{version}.so"), "libEGL.so.1".into(), "libEGL_mesa.so.0".into(), "libvulkan.so.1".into(), "libvulkan_radeon.so".into(), "libvulkan_intel.so".into()] {
                 write(&tgt.join("usr/lib").join(lib), "");
             }
@@ -911,12 +954,25 @@ mod tests {
             let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).arg(&tgt).output().unwrap();
             (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
         };
-        tree();
-        let (ok, said) = run();
-        assert!(ok && said.contains(&format!("mesa: {version}, Gallium llvmpipe,radeonsi,iris, Vulkan intel,amd")), "{said}");
+        for built_for in ["x86_64", "aarch64"] {
+            arch.set(built_for);
+            tree();
+            let (ok, said) = run();
+            assert!(ok && said.contains(&format!("mesa: {version}, Gallium llvmpipe,virgl,radeonsi,iris,svga, Vulkan intel,amd")), "{built_for}: {said}");
+            // An aarch64 image is held to the Vulkan drivers and to every
+            // Gallium driver as an x86_64 one is.
+            std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/intel_icd.json")).unwrap();
+            let (ok, said) = run();
+            assert!(!ok && said.contains("no Vulkan manifest"), "{built_for}: {said}");
+            tree();
+            options(&["llvmpipe"]);
+            let (ok, said) = run();
+            assert!(!ok && said.contains("not built with the drivers"), "{built_for}: {said}");
+        }
+        arch.set("x86_64");
 
         let refused: [(&str, &dyn Fn()); 7] = [
-            ("not built with the drivers", &|| options(&["llvmpipe", "radeonsi"])),
+            ("not built with the drivers", &|| options(&["llvmpipe", "virgl", "radeonsi", "iris"])),
             ("no Vulkan manifest", &|| std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/radeon_icd.json")).unwrap()),
             ("which is not in the rootfs", &|| std::fs::remove_file(tgt.join("usr/lib/libvulkan_intel.so")).unwrap()),
             ("Gallium libraries", &|| write(&tgt.join("usr/lib/libgallium-25.3.0.so"), "")),
