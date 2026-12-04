@@ -7,15 +7,19 @@
 # nvidia-driver recipe names a release from before the open modules
 # (2026.02: 390.151), so the driver is this recipe's.
 #
-# One file is the source of all three: NVIDIA's installer for Linux x86_64, a
-# makeself archive, a shell header followed by a tar compressed with zstd. The
-# tar is read here from the line the header names (`skip=`), and only the
-# members this recipe installs are unpacked (EMBRA_NVIDIA_MEMBERS: a member
-# that is missing stops the build); the header is not run.
+# One file is the source of all three: NVIDIA's installer for Linux on the
+# image's architecture (NVIDIA publishes one for x86_64 and one for aarch64
+# at each release, under the names Buildroot gives the two), a makeself
+# archive, a shell header followed by a tar compressed with zstd. The tar is
+# read here from the line the header names (`skip=`), and only the members
+# this recipe installs are unpacked (EMBRA_NVIDIA_MEMBERS: a member that is
+# missing stops the build); the header is not run. The two installers carry
+# the same members under the same names, but for one library that NVIDIA's
+# EGL loads on aarch64 alone (EMBRA_NVIDIA_LIBS).
 #
-# The pin is two lines that move together: the version below and the
-# installer's sha256 in embra-nvidia.hash, which NVIDIA publishes beside the
-# file (`<file>.sha256sum`). Buildroot stops the build at a file whose sha256
+# The pin is the version below and each installer's sha256 in
+# embra-nvidia.hash, which NVIDIA publishes beside the file
+# (`<file>.sha256sum`); they move together. Buildroot stops the build at a file whose sha256
 # is not the hash file's. scripts/lib/image-common.sh reads the version from
 # the line below (assert_nvidia_runtime): keep the line's form. A change of
 # this directory builds the package again (clean_package_with_changed_recipe),
@@ -47,8 +51,11 @@
 ################################################################################
 
 EMBRA_NVIDIA_VERSION = 620.85.02
-EMBRA_NVIDIA_SITE = https://download.nvidia.com/XFree86/Linux-x86_64/$(EMBRA_NVIDIA_VERSION)
-EMBRA_NVIDIA_SOURCE = NVIDIA-Linux-x86_64-$(EMBRA_NVIDIA_VERSION).run
+# The architecture as NVIDIA names its installers, which is Buildroot's own
+# name for it.
+EMBRA_NVIDIA_ARCH = $(call qstrip,$(BR2_ARCH))
+EMBRA_NVIDIA_SITE = https://download.nvidia.com/XFree86/Linux-$(EMBRA_NVIDIA_ARCH)/$(EMBRA_NVIDIA_VERSION)
+EMBRA_NVIDIA_SOURCE = NVIDIA-Linux-$(EMBRA_NVIDIA_ARCH)-$(EMBRA_NVIDIA_VERSION).run
 EMBRA_NVIDIA_LICENSE = NVIDIA Driver License Agreement, MIT or GPL-2.0 (kernel modules)
 EMBRA_NVIDIA_LICENSE_FILES = LICENSE
 EMBRA_NVIDIA_REDISTRIBUTE = NO
@@ -92,8 +99,13 @@ EMBRA_NVIDIA_MODULE_MAKE_OPTS = \
 	INSTALL_MOD_DIR=extra/nvidia
 EMBRA_NVIDIA_MODULE_SUBDIRS = kernel-open
 
-# Each library under its own name, and the link its soname asks for.
+# Each library under its own name, and the link its soname asks for. On
+# aarch64 eglcore and glsi load one library more, libnvidia-rmapi-tegra,
+# which the x86_64 driver does not have: without it NVIDIA's EGL does not
+# load there.
+EMBRA_NVIDIA_LIBS_AARCH64 = libnvidia-rmapi-tegra.so.$(EMBRA_NVIDIA_VERSION):
 EMBRA_NVIDIA_LIBS = \
+	$(if $(BR2_aarch64),$(EMBRA_NVIDIA_LIBS_AARCH64)) \
 	libcuda.so.$(EMBRA_NVIDIA_VERSION):libcuda.so.1 \
 	libnvidia-ptxjitcompiler.so.$(EMBRA_NVIDIA_VERSION):libnvidia-ptxjitcompiler.so.1 \
 	libnvidia-gpucomp.so.$(EMBRA_NVIDIA_VERSION): \

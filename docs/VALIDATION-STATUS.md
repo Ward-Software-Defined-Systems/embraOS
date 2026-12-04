@@ -135,7 +135,7 @@ The display console needs a card the kernel has a driver for. A card without one
 | Intel graphics, from Lunar Lake on, and an Arc card from Battlemage on | `xe` (module) | In the image | In the image | |
 | AMD Radeon | `amdgpu` (a module on aarch64) | Validated | In the image | the graphics of a Ryzen 5 5560U |
 | AMD Radeon, cards from before `amdgpu` | `radeon` | Validated | — | a laptop's second card, which its driver powers off |
-| NVIDIA, from Turing on | `nvidia` (module) | Validated | — | GeForce RTX 3080 Ti, handed to a QEMU VM by its host |
+| NVIDIA, from Turing on | `nvidia` (module) | Validated | In the image | GeForce RTX 3080 Ti, handed to a QEMU VM by its host |
 | ASPEED management controllers | `ast` | Validated | In the image | AST2400 |
 | Matrox G200 management controllers | `mgag200` | Validated | In the image | G200eW |
 | virtio-gpu | `virtio_gpu` | Validated | Validated | QEMU; Parallels |
@@ -152,7 +152,7 @@ How the display console is drawn, and where a native model runs:
 |---|---|---|
 | AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: In the image | On x86_64 on the GPU, through Vulkan: In the image; on aarch64 on the processor |
 | Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On x86_64 on the GPU, through Vulkan: Validated under `i915`, In the image under `xe`; on aarch64 on the processor |
-| NVIDIA, on x86_64 | On the GPU, through NVIDIA's own libraries: Validated | On the GPU, through CUDA, in an image built on an x86_64 host: Validated |
+| NVIDIA | On the GPU, through NVIDIA's own libraries: Validated on x86_64, In the image on aarch64 | On x86_64 on the GPU, through CUDA, in an image built on an x86_64 host: Validated; on aarch64 on the processor |
 | A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the processor: Validated |
 | VMware's virtual GPU, with 3D on for the virtual machine | On the host's GPU, through Mesa's svga: In the image | On the processor: Validated |
 | Any other card | In software: Validated | On the processor: Validated |

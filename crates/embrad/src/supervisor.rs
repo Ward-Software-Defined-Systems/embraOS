@@ -3097,7 +3097,7 @@ mod display_console_tests {
     /// NVIDIA's card, Mesa's on AMD's, and Mesa's with the software path once
     /// NVIDIA's console has fallen back, on the same nvidia-drm card. The
     /// files named are the ones the image is held to.
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(unix)]
     #[test]
     fn each_profile_names_its_egl_vendor_and_gbm_backend_and_software_is_mesas_on_any_card() {
         let env_of = |def: &ServiceDef, key: &str| def.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());

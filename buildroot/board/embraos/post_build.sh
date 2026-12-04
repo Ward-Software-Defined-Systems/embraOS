@@ -218,7 +218,7 @@ WL_TABLE="$(embraos_wireless_firmware_table "${TARGET_DIR}/lib/firmware" "$WL_MO
 }
 echo "post_build.sh: Wi-Fi: $(wc -l < "$WL_ALIAS") device patterns of $(awk '{print $3}' "$WL_ALIAS" | LC_ALL=C sort -u | wc -l) drivers in /usr/share/embra/wireless.alias; firmware is served for each of the $(echo "$WL_TABLE" | wc -l) modules that name any"
 # The GPU modules (gpu.sh has the functions and the reasons): Intel's xe,
-# VMware's vmwgfx, on aarch64 amdgpu and on x86_64 NVIDIA's, which embrad
+# VMware's vmwgfx, NVIDIA's and on aarch64 amdgpu, which embrad
 # loads for a display controller from this list before the display console
 # looks for a card. An image that carried none would have an empty list, and
 # embrad would load nothing. Their firmware is on the rootfs already: xe's

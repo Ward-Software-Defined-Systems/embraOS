@@ -149,6 +149,11 @@ BR2_PACKAGE_LIBDRM_RADEON=y
 BR2_PACKAGE_LLVM_AMDGPU=y
 BR2_PACKAGE_ELFUTILS=y
 BR2_PACKAGE_VULKAN_LOADER=y
+# NVIDIA's GPUs from Turing on, in a PCIe slot of an Arm machine: the open
+# kernel modules, their firmware, CUDA's driver library, NVML with nvidia-smi,
+# EGL and GBM, at the release package/embra-nvidia pins, with NVIDIA's
+# licence. embrad loads the modules for an NVIDIA display controller.
+BR2_PACKAGE_EMBRA_NVIDIA=y
 BR2_PACKAGE_XKEYBOARD_CONFIG=y
 BR2_PACKAGE_DEJAVU=y
 # BR2_PACKAGE_DEJAVU_SERIF is not set

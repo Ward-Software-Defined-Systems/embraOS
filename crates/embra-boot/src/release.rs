@@ -1311,9 +1311,9 @@ mod tests {
 
     /// `assert_gpu_modules` (scripts/lib/image-common.sh), run on a stand-in
     /// root filesystem: the tree of each architecture as the build makes it
-    /// passes (xe, vmwgfx and NVIDIA's on x86_64; xe, vmwgfx and amdgpu, and
-    /// nothing of NVIDIA's, on aarch64), and each missing or wrong piece
-    /// stops the image with its reason.
+    /// passes (xe, vmwgfx and NVIDIA's on both; on aarch64 amdgpu as well,
+    /// and the one library more that NVIDIA's EGL loads there), and each
+    /// missing or wrong piece stops the image with its reason.
     #[cfg(unix)]
     #[test]
     fn the_image_check_wants_the_gpu_modules_for_this_kernel_and_nvidias_files() {
@@ -1349,14 +1349,18 @@ mod tests {
             module("kernel/drivers/gpu/drm/xe/xe.ko", magic);
             module("kernel/drivers/gpu/drm/vmwgfx/vmwgfx.ko", magic);
             if arch == "aarch64" {
-                write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d0000E20Bsv*sd*bc03sc*i* xe\nalias pci:v000015ADd00000406sv*sd*bc*sc*i* vmwgfx\nalias pci:v00001002d00007480sv*sd*bc*sc*i* amdgpu\n");
+                write(
+                    &tgt.join("usr/share/embra/gpu.alias"),
+                    "alias pci:v00008086d0000E20Bsv*sd*bc03sc*i* xe\nalias pci:v000015ADd00000406sv*sd*bc*sc*i* vmwgfx\nalias pci:v00001002d00007480sv*sd*bc*sc*i* amdgpu\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n",
+                );
                 module("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko", magic);
-                return;
+                write(&tgt.join(format!("usr/lib/libnvidia-rmapi-tegra.so.{v}")), "");
+            } else {
+                write(
+                    &tgt.join("usr/share/embra/gpu.alias"),
+                    "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v000015ADd00000405sv*sd*bc*sc*i* vmwgfx\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n",
+                );
             }
-            write(
-                &tgt.join("usr/share/embra/gpu.alias"),
-                "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v000015ADd00000405sv*sd*bc*sc*i* vmwgfx\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n",
-            );
             let fw: Vec<String> = firmware.iter().map(|f| format!("firmware=nvidia/{v}/{f}")).collect();
             module("extra/nvidia/nvidia.ko", &format!("{magic}|version={v}|{}", fw.join("|")));
             for m in ["nvidia-modeset", "nvidia-drm", "nvidia-uvm"] {
@@ -1428,23 +1432,35 @@ mod tests {
             assert!(!ok && said.contains(reason), "{reason}: {said}");
         }
 
+        let rmapi_missing = format!("/usr/lib/libnvidia-rmapi-tegra.so.{v} is not in the rootfs");
+        // (The x86_64 tree above passed without that library: it is the aarch64 driver's alone.)
         tree("aarch64");
         let (ok, said) = run();
-        assert!(ok && said.contains("GPU modules: xe, vmwgfx and amdgpu for 6.18.60; nothing of NVIDIA's on this architecture"), "{said}");
-        let refused: [(&str, &dyn Fn()); 6] = [
-            ("names no module, not amdgpu vmwgfx xe alone, the GPU modules of aarch64", &|| write(&tgt.join("usr/share/embra/gpu.alias"), "")),
+        assert!(ok && said.contains(&format!("GPU modules: xe, vmwgfx, amdgpu and NVIDIA's {v}")) && said.contains("4 firmware files"), "{said}");
+        let refused: [(&str, &dyn Fn()); 8] = [
+            ("names no module, not amdgpu nvidia vmwgfx xe alone, the GPU modules of aarch64", &|| write(&tgt.join("usr/share/embra/gpu.alias"), "")),
             (
-                "names amdgpu nvidia vmwgfx xe, not amdgpu vmwgfx xe alone",
+                "names amdgpu vmwgfx xe, not amdgpu nvidia vmwgfx xe alone",
                 &|| {
                     let list = tgt.join("usr/share/embra/gpu.alias");
-                    let with = format!("{}alias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n", std::fs::read_to_string(&list).unwrap());
-                    write(&list, &with)
+                    let without: String = std::fs::read_to_string(&list).unwrap().lines().filter(|l| !l.ends_with(" nvidia")).map(|l| format!("{l}\n")).collect();
+                    write(&list, &without)
+                },
+            ),
+            (
+                "names nvidia vmwgfx xe, not amdgpu nvidia vmwgfx xe alone",
+                &|| {
+                    let list = tgt.join("usr/share/embra/gpu.alias");
+                    let without: String = std::fs::read_to_string(&list).unwrap().lines().filter(|l| !l.ends_with(" amdgpu")).map(|l| format!("{l}\n")).collect();
+                    write(&list, &without)
                 },
             ),
             ("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko is not in the rootfs", &|| std::fs::remove_file(modules.join("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko")).unwrap()),
             ("amdgpu.ko is built for '6.18.59", &|| module("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko", "vermagic=6.18.59 SMP preempt mod_unload aarch64")),
-            ("/usr/bin/nvidia-smi is in a rootfs that does not carry NVIDIA's driver", &|| write(&tgt.join("usr/bin/nvidia-smi"), "")),
-            ("/lib/modules/6.18.60/extra/nvidia is in a rootfs that does not carry NVIDIA's driver", &|| module("extra/nvidia/nvidia.ko", "vermagic=6.18.60 SMP preempt mod_unload")),
+            // The one library more that NVIDIA's EGL loads on aarch64.
+            (&rmapi_missing, &|| std::fs::remove_file(tgt.join(format!("usr/lib/libnvidia-rmapi-tegra.so.{v}"))).unwrap()),
+            ("extra/nvidia/nvidia-uvm.ko is not in the rootfs", &|| std::fs::remove_file(modules.join("extra/nvidia/nvidia-uvm.ko")).unwrap()),
+            ("is not the licence inside NVIDIA's installer", &|| write(&tgt.join("usr/share/licenses/nvidia/LICENSE"), "another text\n")),
         ];
         for (reason, change) in refused {
             tree("aarch64");
@@ -1982,6 +1998,50 @@ mod tests {
         assert_eq!(compilers.len(), 3, "the bundle, the programs and embra-init: {compilers:?}");
         assert!(compilers.iter().all(|at| *at > told), "no compiler is started before cargo has the count");
         assert_eq!(script.matches("CARGO_BUILD_JOBS=").count(), 1, "set in one place, and never from the caller's own");
+    }
+
+    /// NVIDIA's driver is packaged for each architecture whose defconfig asks
+    /// for it. Kconfig drops a symbol whose `depends on` does not hold without
+    /// a word, so the recipe's own condition names the architecture; the
+    /// installer is the image's architecture's, by Buildroot's own name for
+    /// it and never by a literal; the hash file has the published sha256 of
+    /// each installer at the recipe's version; the modules are built again
+    /// after the kernel on each (`MODULES_AFTER_KERNEL`); and the one library
+    /// NVIDIA's EGL loads on aarch64 alone is installed there and held by the
+    /// image check there.
+    #[test]
+    fn nvidias_driver_is_packaged_for_each_architecture_that_asks_for_it() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let recipe = read("buildroot/package/embra-nvidia/embra-nvidia.mk");
+        let version = recipe.lines().find_map(|l| l.strip_prefix("EMBRA_NVIDIA_VERSION = ")).expect("the recipe's version line").trim();
+        let line = |name: &str| recipe.lines().find_map(|l| l.strip_prefix(&format!("{name} = "))).unwrap_or_else(|| panic!("the recipe sets {name}")).to_string();
+        assert_eq!(line("EMBRA_NVIDIA_ARCH"), "$(call qstrip,$(BR2_ARCH))", "the installer's architecture is Buildroot's own name for the image's");
+        assert_eq!(line("EMBRA_NVIDIA_SITE"), "https://download.nvidia.com/XFree86/Linux-$(EMBRA_NVIDIA_ARCH)/$(EMBRA_NVIDIA_VERSION)");
+        assert_eq!(line("EMBRA_NVIDIA_SOURCE"), "NVIDIA-Linux-$(EMBRA_NVIDIA_ARCH)-$(EMBRA_NVIDIA_VERSION).run");
+        let condition = read("buildroot/package/embra-nvidia/Config.in").lines().find_map(|l| l.trim().strip_prefix("depends on BR2_").filter(|rest| rest.contains("x86_64") || rest.contains("aarch64")).map(str::to_string)).expect("the recipe's condition on the architecture");
+        let hashes = read("buildroot/package/embra-nvidia/embra-nvidia.hash");
+        let script = read("scripts/build-image.sh");
+        let after_kernel: Vec<&str> = script.lines().filter_map(|l| l.trim_start().strip_prefix("MODULES_AFTER_KERNEL=\"")).filter_map(|l| l.strip_suffix('"')).collect();
+        assert_eq!(after_kernel.len(), 2, "a list a row of the table");
+        let mut asking = 0;
+        for (arch, after) in ["x86_64", "aarch64"].iter().zip(&after_kernel) {
+            if !read(&format!("buildroot/configs/embraos_{arch}_defconfig")).lines().any(|l| l == "BR2_PACKAGE_EMBRA_NVIDIA=y") {
+                assert!(!after.split(' ').any(|p| p == "embra-nvidia"), "{arch} does not ask for the driver and builds its modules after the kernel");
+                continue;
+            }
+            asking += 1;
+            assert!(format!("BR2_{condition}").split(" || ").any(|c| c == format!("BR2_{arch}")), "Config.in lets {arch} have the package: depends on BR2_{condition}");
+            let installer = format!("NVIDIA-Linux-{arch}-{version}.run");
+            let pinned = hashes.lines().filter(|l| l.starts_with("sha256  ") && l.ends_with(&format!("  {installer}"))).count();
+            assert_eq!(pinned, 1, "the hash file has one sha256 line for {installer}");
+            assert!(after.split(' ').any(|p| p == "embra-nvidia"), "{arch}: NVIDIA's modules are built again after the kernel");
+        }
+        assert_eq!(asking, 2, "both images carry NVIDIA's driver");
+        // The library of the aarch64 driver alone: installed there, held there.
+        assert_eq!(line("EMBRA_NVIDIA_LIBS_AARCH64"), "libnvidia-rmapi-tegra.so.$(EMBRA_NVIDIA_VERSION):");
+        assert!(recipe.contains("\n\t$(if $(BR2_aarch64),$(EMBRA_NVIDIA_LIBS_AARCH64)) \\\n"), "the list takes it on aarch64 alone");
+        assert!(read("scripts/lib/image-common.sh").contains("        libs=\"$libs libnvidia-rmapi-tegra.so.$version\"\n"), "the image check holds the aarch64 image to it");
     }
 
     /// A recipe of this tree that is built from a download (it has a hash

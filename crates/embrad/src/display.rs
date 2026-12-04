@@ -71,7 +71,8 @@ impl Gl {
 /// device: radeonsi on AMD's GPUs, iris on Intel's from Broadwell on, under
 /// i915 and under xe (an older Intel GPU has no driver here, and Mesa draws
 /// it on llvmpipe under the same renderer), NVIDIA's on NVIDIA's
-/// (nvidia-drm's card hangs on the PCI device that nvidia drives), and for a
+/// (nvidia-drm's card hangs on the PCI device that nvidia drives; both images
+/// carry its libraries, `package/embra-nvidia`), and for a
 /// virtual machine's own card virgl on a virtio-gpu (its DRM device hangs on
 /// its transport's: `virtio-pci`, `virtio-mmio`) and svga on VMware's. A
 /// virtual machine's card is drawn with its GL only where the card says the
@@ -88,10 +89,6 @@ pub const GPU_DRIVERS: &[(&str, Gl)] = &[
     ("virtio-mmio", Gl::Mesa("virgl")),
     ("vmwgfx", Gl::Mesa("svga")),
 ];
-
-/// Whether NVIDIA's libraries are in this image: `package/embra-nvidia` is
-/// the x86_64 image's.
-const NVIDIA_IN_THIS_IMAGE: bool = cfg!(target_arch = "x86_64");
 
 /// The words cog's GLES renderer says its GL after, once, in the launcher's
 /// log (`buildroot/patches/cog/0014`); the image check looks for them in the
@@ -293,17 +290,11 @@ pub fn asked(dev_dri: &Path, sysfs_drm: &Path, card: &Card, ask: Ask) -> Option<
 /// `embra.kioskgpu`, in this image; `asked` is what a virtual machine's own
 /// card answered ([`asked`]).
 pub fn profile(card: Option<&Card>, knob: KioskGpu, asked: Option<&Asked>) -> Profile {
-    profile_for(card, knob, asked, NVIDIA_IN_THIS_IMAGE)
-}
-
-/// [`profile`], with whether the image has NVIDIA's libraries given.
-fn profile_for(card: Option<&Card>, knob: KioskGpu, asked: Option<&Asked>, nvidia_in_image: bool) -> Profile {
     if knob == KioskGpu::Off {
         return Profile::Software(Software::Asked);
     }
     let Some(card) = card else { return Profile::Software(Software::NoDriver) };
-    let gl = GPU_DRIVERS.iter().find(|(kernel, _)| *kernel == card.driver).map(|(_, gl)| *gl).filter(|gl| nvidia_in_image || *gl != Gl::Nvidia);
-    let Some(gl) = gl else { return Profile::Software(Software::NoDriver) };
+    let Some(gl) = GPU_DRIVERS.iter().find(|(kernel, _)| *kernel == card.driver).map(|(_, gl)| *gl) else { return Profile::Software(Software::NoDriver) };
     // A virtual machine's own card: its GL only where the card offers one.
     if virtual_gpu::Kind::of_driver(&card.driver).is_some() {
         return match asked {
@@ -451,17 +442,14 @@ mod tests {
         let lunar = card("card1", "xe", true, true);
         let rtx = card("card1", "nvidia", true, true);
         let bochs = card("card0", "bochs-drm", true, true);
-        assert_eq!(profile_for(Some(&amd), KioskGpu::On, None, true), Profile::Gpu(Gl::Mesa("radeonsi")));
-        assert_eq!(profile_for(Some(&intel), KioskGpu::On, None, true), Profile::Gpu(Gl::Mesa("iris")));
-        assert_eq!(profile_for(Some(&lunar), KioskGpu::On, None, true), Profile::Gpu(Gl::Mesa("iris")));
-        assert_eq!(profile_for(Some(&rtx), KioskGpu::On, None, true), Profile::Gpu(Gl::Nvidia));
-        assert_eq!(profile_for(Some(&bochs), KioskGpu::On, None, true), Profile::Software(Software::NoDriver));
-        assert_eq!(profile_for(Some(&amd), KioskGpu::Off, None, true), Profile::Software(Software::Asked));
-        assert_eq!(profile_for(Some(&rtx), KioskGpu::Off, None, true), Profile::Software(Software::Asked));
-        // Mesa's drivers are in both images; NVIDIA's libraries are in one.
-        assert_eq!(profile_for(Some(&amd), KioskGpu::On, None, false), Profile::Gpu(Gl::Mesa("radeonsi")));
-        assert_eq!(profile_for(Some(&rtx), KioskGpu::On, None, false), Profile::Software(Software::NoDriver), "an image without NVIDIA's libraries");
-        assert_eq!(profile_for(None, KioskGpu::On, None, true), Profile::Software(Software::NoDriver));
+        assert_eq!(profile(Some(&amd), KioskGpu::On, None), Profile::Gpu(Gl::Mesa("radeonsi")));
+        assert_eq!(profile(Some(&intel), KioskGpu::On, None), Profile::Gpu(Gl::Mesa("iris")));
+        assert_eq!(profile(Some(&lunar), KioskGpu::On, None), Profile::Gpu(Gl::Mesa("iris")));
+        assert_eq!(profile(Some(&rtx), KioskGpu::On, None), Profile::Gpu(Gl::Nvidia));
+        assert_eq!(profile(Some(&bochs), KioskGpu::On, None), Profile::Software(Software::NoDriver));
+        assert_eq!(profile(Some(&amd), KioskGpu::Off, None), Profile::Software(Software::Asked));
+        assert_eq!(profile(Some(&rtx), KioskGpu::Off, None), Profile::Software(Software::Asked));
+        assert_eq!(profile(None, KioskGpu::On, None), Profile::Software(Software::NoDriver));
         assert!(Profile::Gpu(Gl::Mesa("radeonsi")).words().contains("Mesa's radeonsi"));
         assert!(Profile::Gpu(Gl::Nvidia).words().contains("NVIDIA's driver"));
         assert!(Profile::Software(Software::FellBack).words().contains("30 s"));
@@ -478,20 +466,18 @@ mod tests {
         let offers = |gl, vulkan| Asked::Offers(Offer { gl, vulkan }, String::new());
         for (driver, mesa) in [("virtio-pci", "virgl"), ("virtio-mmio", "virgl"), ("vmwgfx", "svga")] {
             let vm = card("card0", driver, true, true);
-            let drawn = |asked: Option<&Asked>| profile_for(Some(&vm), KioskGpu::On, asked, true);
+            let drawn = |asked: Option<&Asked>| profile(Some(&vm), KioskGpu::On, asked);
             assert_eq!(drawn(Some(&offers(true, false))), Profile::Gpu(Gl::Mesa(mesa)), "{driver}");
             assert_eq!(drawn(Some(&offers(true, true))), Profile::Gpu(Gl::Mesa(mesa)), "{driver}");
             assert_eq!(drawn(Some(&offers(false, false))), Profile::Software(Software::NoThreeD), "{driver}");
             assert_eq!(drawn(Some(&offers(false, true))), Profile::Software(Software::NoThreeD), "{driver}: Vulkan draws no console");
             assert_eq!(drawn(Some(&Asked::Failed("renderD128: refused".into()))), Profile::Software(Software::NotAsked), "{driver}");
             assert_eq!(drawn(None), Profile::Software(Software::NotAsked), "{driver}");
-            assert_eq!(profile_for(Some(&vm), KioskGpu::Off, Some(&offers(true, false)), true), Profile::Software(Software::Asked), "{driver}");
-            // Mesa's driver for it is in an image without NVIDIA's libraries too.
-            assert_eq!(profile_for(Some(&vm), KioskGpu::On, Some(&offers(true, false)), false), Profile::Gpu(Gl::Mesa(mesa)), "{driver}");
+            assert_eq!(profile(Some(&vm), KioskGpu::Off, Some(&offers(true, false))), Profile::Software(Software::Asked), "{driver}");
         }
         // A machine's own card is not asked, and an answer is not read for it.
         let amd = card("card0", "amdgpu", true, true);
-        assert_eq!(profile_for(Some(&amd), KioskGpu::On, Some(&offers(false, false)), true), Profile::Gpu(Gl::Mesa("radeonsi")));
+        assert_eq!(profile(Some(&amd), KioskGpu::On, Some(&offers(false, false))), Profile::Gpu(Gl::Mesa("radeonsi")));
         // Every row of a virtual card is one the questions know, and no other row is.
         for (driver, _) in GPU_DRIVERS {
             let virtual_card = matches!(*driver, "virtio-pci" | "virtio-mmio" | "vmwgfx");
