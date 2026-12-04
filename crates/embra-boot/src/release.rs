@@ -911,6 +911,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(&br);
     }
 
+    /// No shell script of the tree pipes a text into a `grep -q`. The scripts
+    /// run under pipefail; a grep that has found its line ends at once, and
+    /// bash's printf and echo write a line at a time, so the writer can die
+    /// of the closed pipe (SIGPIPE) while grep holds a match. The pipeline's
+    /// status is then the writer's: a check for something wanted fails, and
+    /// a check for something forbidden passes. The text goes into a variable
+    /// and is read as a here-string.
+    #[test]
+    fn no_script_pipes_a_text_into_a_grep_that_stops_at_its_first_match() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut walk = vec![repo.join("scripts"), repo.join("buildroot/board/embraos")];
+        let (mut scripts, mut found) = (0, Vec::new());
+        while let Some(dir) = walk.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "sh") {
+                    continue;
+                }
+                scripts += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    let code = line.split_once(" # ").map_or(line, |(code, _)| code);
+                    if code.trim_start().starts_with('#') {
+                        continue;
+                    }
+                    if pipes_into_a_quiet_grep(code) {
+                        found.push(format!("{}:{}: {}", path.strip_prefix(&repo).unwrap_or(&path).display(), n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(scripts >= 20, "the scripts were read: {scripts}");
+        assert!(found.is_empty(), "a text is piped into grep -q (hold it in a variable and read it as a here-string):\n{}", found.join("\n"));
+    }
+
+    /// Whether a line of shell pipes into a grep that is told to be quiet:
+    /// `| grep`, `| egrep` or `| fgrep` (with or without the space) whose
+    /// options, up to its pattern, have a `q` among a dash's letters (`-q`,
+    /// `-qx`, `-E -q`, `-iq`) or are `--quiet` or `--silent`. An option's
+    /// own argument is read as an option when it begins with a dash: the
+    /// scan errs towards finding one.
+    fn pipes_into_a_quiet_grep(code: &str) -> bool {
+        let mut rest = code;
+        while let Some(at) = rest.find('|') {
+            rest = &rest[at + 1..];
+            if rest.starts_with('|') {
+                // `||`: no pipe.
+                rest = &rest[1..];
+                continue;
+            }
+            let mut words = rest.split_whitespace();
+            if !matches!(words.next(), Some("grep" | "egrep" | "fgrep")) {
+                continue;
+            }
+            for word in words {
+                match word.strip_prefix('-') {
+                    Some("-quiet" | "-silent") => return true,
+                    Some(long) if long.starts_with('-') => {}
+                    Some(letters) if letters.contains('q') => return true,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_pipe_into_a_quiet_grep_is_known_in_each_of_its_spellings() {
+        for quiet in [
+            r#"printf '%s\n' "$values" | grep -q "^X""#,
+            r#"echo "$listing" | grep -qiE '/boot(x64|aa64)\.efi$' || {"#,
+            r#"if printf '%s\n' "$dyn" | grep -E -q 'RPATH'; then"#,
+            r#"tool |grep -iq x"#,
+            r#"tool | egrep --quiet x"#,
+            r#"tool | fgrep --silent x && echo y"#,
+            r#"a | sort | grep -qx b"#,
+        ] {
+            assert!(pipes_into_a_quiet_grep(quiet), "{quiet}");
+        }
+        for fine in [
+            r#"grep -q "^X" <<< "$values""#,
+            r#"tool | grep -c x"#,
+            r#"tool | grep -E "^q" | sha256sum"#,
+            r#"grep -q x file || grep -q y file"#,
+            r#"tool | grep x -q"#,
+        ] {
+            assert!(!pipes_into_a_quiet_grep(fine), "{fine}");
+        }
+    }
+
+    /// `clean_packages_with_changed_config` reads Buildroot's answer whole,
+    /// whatever its length: with more of it than a pipe holds (64 KiB) after
+    /// the line it looks for, a pipe into `grep -q` fails every time (the
+    /// writer blocks on the full pipe and dies when grep ends), which the
+    /// run then reports as a package Buildroot does not have. On a shorter
+    /// answer the same pipe failed now and then, on a busy host.
+    #[cfg(unix)]
+    #[test]
+    fn a_long_list_of_options_is_read_whole() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; clean_packages_with_changed_config "$2""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let br = std::env::temp_dir().join(format!("embra-long-options-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&br);
+        std::fs::create_dir_all(br.join("output/build")).unwrap();
+        std::fs::write(br.join("Makefile"), "include opts.mk\nprintvars:\n\t@printf '%s\\n' $(foreach v,$(VARS),\"$(v)='$($(v))'\")\n%-dirclean:\n\t@true\n").unwrap();
+        // 100,000 bytes of options on the second line, after Mesa's version.
+        let long: String = (0..10_000).map(|n| format!(" -Do{n:04}=1")).collect();
+        assert!(long.len() >= 100_000);
+        let mut opts = format!("MESA3D_VERSION = 26.3.1\nMESA3D_CONF_OPTS ={long}\n");
+        for var in ["HOST_MESA3D", "LLVM", "HOST_LLVM", "LIBDRM", "LIBGLVND"] {
+            opts.push_str(&format!("{var}_VERSION = 1.0\n"));
+        }
+        std::fs::write(br.join("opts.mk"), opts).unwrap();
+        for run in 0..3 {
+            let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).output().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "run {run}: {said}");
+            assert!(!said.contains("names no version"), "run {run}: {said}");
+        }
+        for pkg in ["mesa3d", "host-mesa3d", "llvm", "host-llvm", "libdrm", "libglvnd"] {
+            assert_eq!(std::fs::read_to_string(br.join(format!("output/build/.embraos-config-{pkg}"))).map(|s| s.trim().len()).unwrap_or(0), 64, "{pkg}'s stamp is a sha256");
+        }
+        let _ = std::fs::remove_dir_all(&br);
+    }
+
     /// `assert_mesa_runtime` (scripts/lib/image-common.sh), run on a stand-in
     /// root filesystem of each architecture and Mesa's record of its options:
     /// the tree as the build makes it passes, with one list of drivers for

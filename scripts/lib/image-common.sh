@@ -7,6 +7,16 @@
 #
 # The callers set BUILDROOT_DIR before the post-Buildroot checks, and
 # EMBED_MODEL_NAME where they stage the model.
+#
+# No text is piped into `grep -q` here or in any script of this tree: the
+# scripts run under pipefail, a grep that has found its line ends at once,
+# and the shell's own printf and echo write a line at a time, so on a busy
+# host the writer can die of the closed pipe with a match in hand. The
+# pipeline then fails: a check that asks "is it there" says no, and one that
+# asks "is the forbidden thing there" lets it through. The text is held in a
+# variable and read as a here-string (`grep -q … <<< "$text"`). Guards
+# no_script_pipes_a_text_into_a_grep_that_stops_at_its_first_match and
+# a_long_list_of_options_is_read_whole (embra-boot).
 
 # The disk layout: the sizes genimage.cfg.in is rendered with and the GPT
 # partition names, shared with post_image.sh (and read by embra-boot's test).
@@ -373,7 +383,7 @@ clean_packages_with_changed_config() {
     mkdir -p "$br/output/build"
     for pkg in $EMBRAOS_CONFIG_STAMPED; do
         var="$(printf '%s' "$pkg" | tr 'a-z-' 'A-Z_')"
-        printf '%s\n' "$values" | grep -q "^${var}_VERSION='[^']" \
+        grep -q "^${var}_VERSION='[^']" <<< "$values" \
             || { echo "ERROR: make printvars in $br names no version of $pkg: Buildroot has no package of that name (EMBRAOS_CONFIG_STAMPED, scripts/lib/image-common.sh)" >&2; exit 1; }
         sum="$(printf '%s\n' "$values" | grep -E "^${var}_(VERSION|CONF_OPTS|DEPENDENCIES)=" | sha256sum | cut -d' ' -f1)"
         stamp="$br/output/build/.embraos-config-$pkg"
@@ -1268,7 +1278,10 @@ assert_rootfs_invariants() {
         echo "       Grow EMBRAOS_SLOT_SIZE in buildroot/board/embraos/layout.sh or shrink the rootfs." >&2
         reject_image
     }
-    "$BUILDROOT_DIR/output/host/bin/unsquashfs" -s "$sq" 2>/dev/null | grep -q 'Compression xz' || {
+    local sq_super
+    sq_super="$("$BUILDROOT_DIR/output/host/bin/unsquashfs" -s "$sq" 2>/dev/null)" \
+        || reject_image "rootfs.squashfs's superblock could not be read ($BUILDROOT_DIR/output/host/bin/unsquashfs -s)"
+    grep -q 'Compression xz' <<< "$sq_super" || {
         echo "ERROR: rootfs.squashfs is not xz-compressed; GRUB reads gzip, lzo and xz squashfs only" >&2
         reject_image
     }
@@ -1368,7 +1381,7 @@ assert_native_model_runtime() {
     done
     for f in "${files[@]}"; do
         dyn="$("$readelf" -d "$f" 2>/dev/null)" || reject_image "/${f#"$tgt"/} in the rootfs could not be read as a program or a library"
-        if printf '%s\n' "$dyn" | grep -q -E '\((RPATH|RUNPATH)\)'; then
+        if grep -q -E '\((RPATH|RUNPATH)\)' <<< "$dyn"; then
             reject_image "/${f#"$tgt"/} in the rootfs carries a run path: $(printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' | head -n 1 | sed 's/.*\[\(.*\)\].*/\1/') (CMAKE_SKIP_RPATH in the recipe)"
         fi
         while IFS= read -r name; do
@@ -1476,7 +1489,7 @@ assert_document_readers() {
     n=0
     for f in "${files[@]}"; do
         dyn="$("$readelf" -d "$f" 2>/dev/null)" || reject_image "/${f#"$tgt"/} in the rootfs could not be read as a program or a library"
-        if printf '%s\n' "$dyn" | grep -q -E '\((RPATH|RUNPATH)\)'; then
+        if grep -q -E '\((RPATH|RUNPATH)\)' <<< "$dyn"; then
             reject_image "/${f#"$tgt"/} in the rootfs carries a run path: $(printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' | head -n 1 | sed 's/.*\[\(.*\)\].*/\1/')"
         fi
         while IFS= read -r name; do
@@ -1847,16 +1860,17 @@ assert_image_layout() {
     mtype="$BUILDROOT_DIR/output/host/bin/mtype"
     listing="$("$mdir" -i "${img}@@$((esp_start * 512))" -b ::/EFI/BOOT 2>/dev/null || true)"
     for f in grub.cfg grubenv; do
-        echo "$listing" | grep -qi "/${f}\$" || {
+        grep -qi "/${f}\$" <<< "$listing" || {
             echo "ERROR: the ESP of $img lacks EFI/BOOT/${f}" >&2
             reject_image
         }
     done
-    echo "$listing" | grep -qiE '/boot(x64|aa64)\.efi$' || {
+    grep -qiE '/boot(x64|aa64)\.efi$' <<< "$listing" || {
         echo "ERROR: the ESP of $img lacks a GRUB loader under EFI/BOOT" >&2
         reject_image
     }
-    "$mtype" -i "${img}@@$((esp_start * 512))" ::/EFI/BOOT/grubenv 2>/dev/null | grep -qx 'slot_active=a' || {
+    local grubenv
+    { grubenv="$("$mtype" -i "${img}@@$((esp_start * 512))" ::/EFI/BOOT/grubenv 2>/dev/null)" && grep -qx 'slot_active=a' <<< "$grubenv"; } || {
         echo "ERROR: grubenv on the ESP of $img does not name slot A active" >&2
         reject_image
     }
@@ -2214,9 +2228,10 @@ write_installer_iso() {
 
     # The checks: one UEFI El Torito image, a GPT, the manifest inside equal
     # to the one written, the squashfs's hash in it.
-    "$xorriso" -indev "$iso" -report_el_torito plain 2>/dev/null | grep -q 'El Torito boot img.*UEFI' \
+    local report
+    { report="$("$xorriso" -indev "$iso" -report_el_torito plain 2>/dev/null)" && grep -q 'El Torito boot img.*UEFI' <<< "$report"; } \
         || { echo "ERROR: installer ISO: no UEFI El Torito boot image in $iso" >&2; rm -rf "$stage"; return 1; }
-    "$xorriso" -indev "$iso" -report_system_area plain 2>/dev/null | grep -q '^GPT' \
+    { report="$("$xorriso" -indev "$iso" -report_system_area plain 2>/dev/null)" && grep -q '^GPT' <<< "$report"; } \
         || { echo "ERROR: installer ISO: no GPT in $iso (the USB stick path)" >&2; rm -rf "$stage"; return 1; }
     "$xorriso" -osirrox on -indev "$iso" -extract /embraos/install.manifest "$stage/manifest.read" > /dev/null 2>&1
     cmp -s "$stage/manifest.read" "$tree/embraos/install.manifest" \

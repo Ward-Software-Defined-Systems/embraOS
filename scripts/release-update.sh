@@ -80,7 +80,7 @@ done
 # openssl with Ed25519 raw signing (-rawin): OpenSSL 1.1.1 or later; macOS's
 # LibreSSL openssl has none, Homebrew's openssl@3 does.
 OPENSSL="${OPENSSL:-openssl}"
-if ! "$OPENSSL" version 2>/dev/null | grep -q '^OpenSSL [13]\.'; then
+if ! grep -q '^OpenSSL [13]\.' <<< "$("$OPENSSL" version 2>/dev/null || true)"; then
     echo "ERROR: $OPENSSL is not OpenSSL 1.1.1+ (Ed25519 with -rawin is needed)." >&2
     echo "  macOS: brew install openssl@3 && OPENSSL=\$(brew --prefix openssl@3)/bin/openssl $0 ..." >&2
     exit 1
@@ -176,7 +176,7 @@ if command -v unsquashfs >/dev/null 2>&1; then
     REL="$(unsquashfs -cat "$ROOTFS" etc/embraos-release 2>/dev/null || true)"
     [ -n "$REL" ] || { echo "ERROR: $ROOTFS carries no /etc/embraos-release" >&2; exit 1; }
     for pair in "ARCH=$ARCH" "ENGINE=$ENGINE" "VERSION=$VERSION"; do
-        echo "$REL" | grep -qx "$pair" || { echo "ERROR: $ROOTFS says $(echo "$REL" | grep "^${pair%%=*}=" ), not $pair" >&2; exit 1; }
+        grep -qx "$pair" <<< "$REL" || { echo "ERROR: $ROOTFS says $(echo "$REL" | grep "^${pair%%=*}=" ), not $pair" >&2; exit 1; }
     done
     # The build of the tagged commit and no other. The stamp's BUILD_ID is the
     # commit the image was built from, with -dirty behind it when that tree had
@@ -349,7 +349,7 @@ if [ -n "$XORRISO" ]; then
     rm -rf "$ISO_TMP"
     [ -n "$ISO_MANIFEST" ] || { echo "ERROR: $ISO carries no /embraos/install.manifest" >&2; exit 1; }
     for pair in "ARCH=$ARCH" "ENGINE=$ENGINE" "VERSION=$VERSION"; do
-        echo "$ISO_MANIFEST" | grep -qx "$pair" || { echo "ERROR: $ISO says $(echo "$ISO_MANIFEST" | grep "^${pair%%=*}="), not $pair" >&2; exit 1; }
+        grep -qx "$pair" <<< "$ISO_MANIFEST" || { echo "ERROR: $ISO says $(echo "$ISO_MANIFEST" | grep "^${pair%%=*}="), not $pair" >&2; exit 1; }
     done
     # The medium of the tagged commit's build, as the slot image is: the ISO's
     # manifest takes its BUILD_ID from the same release stamp.
@@ -361,7 +361,7 @@ if [ -n "$XORRISO" ]; then
     # The medium of the same build: its root filesystem is the slot image
     # this run signs, so what was checked of that image holds for the ISO
     # too (the imported certificate authorities among it).
-    echo "$ISO_MANIFEST" | grep -qx "ROOTFS_SHA256=$SHA" || {
+    grep -qx "ROOTFS_SHA256=$SHA" <<< "$ISO_MANIFEST" || {
         echo "ERROR: $ISO was built around another root filesystem ($(echo "$ISO_MANIFEST" | grep '^ROOTFS_SHA256=')) than $ROOTFS (sha256 $SHA): a release's installer medium is the one of the same build" >&2
         exit 1
     }

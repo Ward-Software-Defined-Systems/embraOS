@@ -183,6 +183,19 @@ mod tests {
                 text += " 0x000000000000001d (RUNPATH)            Library runpath: [/home/someone/lib]\n";
                 write(&t.join("usr/bin/pdfinfo"), &text);
             }), "usr/bin/pdfinfo in the rootfs carries a run path: /home/someone/lib"),
+            // The same with more of the section after the run path than a
+            // pipe holds (64 KiB): a pipe into `grep -q` let it through, the
+            // writer dying of the closed pipe once grep had its line.
+            ("run-path-in-a-long-section", Box::new(move |t: &Path| {
+                let mut text = String::from("Dynamic section at offset 0x1000 contains 3004 entries:\n");
+                text += " 0x000000000000001d (RUNPATH)            Library runpath: [/home/someone/lib]\n";
+                text += &needed(&["libpoppler.so.152", "libc.so.6"]);
+                for n in 0..3000 {
+                    text += &format!(" 0x000000007fff{n:04x} (<unknown>: 7fff{n:04x})   0x0\n");
+                }
+                assert!(text.len() > 100_000);
+                write(&t.join("usr/bin/pdfinfo"), &text);
+            }), "usr/bin/pdfinfo in the rootfs carries a run path: /home/someone/lib"),
             ("licence", Box::new(move |t: &Path| write(&t.join(POPPLER_LICENSE.trim_start_matches('/')), "another text\n")),
              "/usr/share/licenses/poppler/COPYING in the rootfs is missing or is not COPYING of Poppler 25.10.0"),
             ("no-licence", Box::new(|t: &Path| std::fs::remove_file(t.join(OPENJPEG_LICENSE.trim_start_matches('/'))).unwrap()),
