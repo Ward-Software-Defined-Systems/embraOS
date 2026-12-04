@@ -216,9 +216,8 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > compiler runs in the guest) + `rust-std-1.98.1-wasm32-unknown-unknown` into
 > `vendor/rust-toolchain`, baked into the rootfs at `/opt/rust` for
 > embra-guardian-v1. It runs in the container, beside the checkout's
-> `vendor/` on the bind mount. First build needs network for this. The firmware and the toolchain are the two largest items in the image: as compressed in the
-> SquashFS, the firmware, the Wi-Fi cards' included, is about 310 MiB of a root filesystem of about 850 MiB and the toolchain about 235 MiB (the copy of the built-in drivers' blobs in the boot archive is about 40 MiB more, and the display console's stack about 90 MiB)
-> (measured on the x86_64 Linux build).
+> `vendor/` on the bind mount. First build needs network for this. CUDA's libraries, the firmware and the toolchain are the three largest items in the image: as compressed in the
+> SquashFS, of a root filesystem of about 1570 MiB, CUDA's libraries are about 410 MiB, the firmware, the Wi-Fi cards' and NVIDIA's included, about 375 MiB and the toolchain about 235 MiB (the model server with its backends is about 160 MiB, NVIDIA's libraries and modules about 80 MiB, the copy of the built-in drivers' blobs in the boot archive about 40 MiB more, and the display console's stack about 100 MiB).
 > The pin moves with its hash lines in `scripts/rust-toolchain.sha256`
 > ([QUICK-START.md](QUICK-START.md)); `RUST_TOOLCHAIN_VERSION` alone stops the
 > build at the download check. An image with a different
