@@ -1952,7 +1952,7 @@ mod tests {
     #[tokio::test]
     async fn a_render_node_the_image_has_no_vulkan_driver_for_is_asked_about_once_a_boot() {
         let rig = Rig::new("gpuvirt", "exec sleep 30");
-        rig.has_render_node("renderD128", "virtio_gpu");
+        rig.has_render_node("renderD128", "virtio-pci");
         rig.program_does("exec sleep 30", NAMES_NONE_ZEN4);
         rig.want(Some(&Wanted::new(MODEL)));
         let mut keeper = rig.patient_keeper();
@@ -2025,7 +2025,7 @@ mod tests {
         assert_eq!(missing_gpu(&rig.paths, "", &[], "signal 11"), None);
         // A render node of a driver the image has no Vulkan driver for: the
         // same.
-        rig.has_render_node("renderD129", "virtio_gpu");
+        rig.has_render_node("renderD129", "virtio-pci");
         assert_eq!(vulkan_gpus(&rig.paths), Vec::<String>::new());
         assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), None);
         // amdgpu's and i915's: a list without a Vulkan device leaves them

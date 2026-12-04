@@ -12,7 +12,8 @@
 //! and the updater pass each other. So has the licence the OS is released
 //! under: where its text is in the root filesystem, and its version line. So
 //! have the programs the brain reads a PDF with, which the image check holds
-//! a root filesystem to. No runtime
+//! a root filesystem to, and what a virtual machine's own GPU offers its
+//! guest, which embrad asks of the card. No runtime
 //! and no dependency but `libc`: embra-init runs it from the initramfs,
 //! before anything else exists.
 
@@ -37,6 +38,7 @@ pub mod net_settings;
 pub mod partitions;
 pub mod release;
 pub mod slot;
+pub mod virtual_gpu;
 pub mod vt;
 pub mod web_token;
 pub mod wifi;

@@ -194,43 +194,52 @@ pub struct DisplayConsole {
     /// How it is drawn there: `drawn on the GPU by Mesa's radeonsi`,
     /// `drawn in software (embra.kioskgpu=off)`.
     pub drawn: String,
+    /// What a virtual machine's own card offers its guest, when the card
+    /// was asked (`virtual_gpu`): `OpenGL through virgl and no Vulkan`.
+    /// None for a machine's own card, which is not asked.
+    pub offers: Option<String>,
 }
 
 impl DisplayConsole {
     /// The record of a console on `card`, `drawn` so: each one line of
     /// printable characters, cut, never empty.
     pub fn new(card: &str, drawn: &str) -> DisplayConsole {
-        let line = |text: &str| {
-            let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if text.is_empty() { "unknown".to_string() } else { text.chars().take(DISPLAY_WORDS_MAX).collect() }
-        };
-        DisplayConsole { card: line(card), drawn: line(drawn) }
+        DisplayConsole { card: display_words(card), drawn: display_words(drawn), offers: None }
     }
 
-    /// The file's text: two `key=value` lines.
+    /// The same record with what the card offers, a line of the same kind.
+    pub fn offering(mut self, offers: &str) -> DisplayConsole {
+        self.offers = Some(display_words(offers));
+        self
+    }
+
+    /// The file's text: `key=value` lines, `card` and `drawn`, and `offers`
+    /// when the card was asked.
     pub fn text(&self) -> String {
-        format!("card={}\ndrawn={}\n", self.card, self.drawn)
+        let offers = self.offers.as_ref().map(|o| format!("offers={o}\n")).unwrap_or_default();
+        format!("card={}\ndrawn={}\n{offers}", self.card, self.drawn)
     }
 
-    /// The record a file's text holds: both keys, each once, and no other
-    /// line. A value may hold a `=` of its own (`embra.kioskgpu=off`).
-    /// Anything else is no record.
+    /// The record a file's text holds: `card` and `drawn`, each once,
+    /// `offers` once or not at all, and no other line. A value may hold a
+    /// `=` of its own (`embra.kioskgpu=off`). Anything else is no record.
     pub fn parse(text: &str) -> Option<DisplayConsole> {
-        let (mut card, mut drawn) = (None, None);
+        let (mut card, mut drawn, mut offers) = (None, None, None);
         for line in text.lines() {
             let (key, value) = line.split_once('=')?;
             let slot = match key {
                 "card" => &mut card,
                 "drawn" => &mut drawn,
+                "offers" => &mut offers,
                 _ => return None,
             };
             if slot.replace(value.to_string()).is_some() {
                 return None;
             }
         }
-        let record = DisplayConsole { card: card?, drawn: drawn? };
-        (!record.card.is_empty() && !record.drawn.is_empty() && DisplayConsole::new(&record.card, &record.drawn) == record).then_some(record)
+        let record = DisplayConsole { card: card?, drawn: drawn?, offers };
+        let whole = |value: &String| !value.is_empty() && display_words(value) == *value;
+        (whole(&record.card) && whole(&record.drawn) && record.offers.as_ref().is_none_or(whole)).then_some(record)
     }
 
     /// Write the record whole: beside its place, then a rename.
@@ -252,6 +261,15 @@ impl DisplayConsole {
     pub fn read() -> Option<DisplayConsole> {
         DisplayConsole::read_from(Path::new(DISPLAY_CONSOLE_PATH))
     }
+}
+
+/// One value of the display console's record: a line of printable
+/// characters, its runs of blanks one space each, cut at
+/// [`DISPLAY_WORDS_MAX`], and `unknown` for a text that has none.
+fn display_words(text: &str) -> String {
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() { "unknown".to_string() } else { text.chars().take(DISPLAY_WORDS_MAX).collect() }
 }
 
 /// A label as the record keeps it: the characters a label has (letters,
@@ -325,6 +343,7 @@ mod tests {
     fn the_display_consoles_record_is_written_whole_and_read_back_and_anything_else_is_no_record() {
         let gpu = DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn on the GPU by Mesa's radeonsi");
         assert_eq!(gpu.text(), "card=card0 (amdgpu, 0000:03:00.0)\ndrawn=drawn on the GPU by Mesa's radeonsi\n");
+        let gpu_text = gpu.text();
         assert_eq!(DisplayConsole::parse(&gpu.text()), Some(gpu.clone()));
         let asked = DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn in software (embra.kioskgpu=off)");
         assert_eq!(DisplayConsole::parse(&asked.text()).map(|r| r.drawn), Some("drawn in software (embra.kioskgpu=off)".to_string()));
@@ -346,6 +365,18 @@ mod tests {
         assert_eq!(DisplayConsole::new(&"x".repeat(DISPLAY_WORDS_MAX + 50), "drawn").card.chars().count(), DISPLAY_WORDS_MAX);
 
         for no_record in ["", "card=card0\n", "drawn=in software\n", "card=\ndrawn=x\n", "card=card0\ndrawn=x\ndrawn=y\n", "card=card0\ndrawn=x\nmode=1920x1080\n", "card=card0\nx\n", "card=two  spaces\ndrawn=x\n"] {
+            assert_eq!(DisplayConsole::parse(no_record), None, "{no_record:?}");
+        }
+
+        // A virtual machine's own card, asked what it offers: a third line,
+        // there or not, never twice and never empty.
+        let virtual_card = DisplayConsole::new("card0 (virtio-pci, 0000:01:00.0)", "drawn in software (no GPU driver for this card in the image)")
+            .offering("OpenGL through virgl\tand no Vulkan\n");
+        assert_eq!(virtual_card.offers.as_deref(), Some("OpenGL through virgl and no Vulkan"));
+        assert!(virtual_card.text().ends_with("\noffers=OpenGL through virgl and no Vulkan\n"), "{}", virtual_card.text());
+        assert_eq!(DisplayConsole::parse(&virtual_card.text()), Some(virtual_card.clone()));
+        assert_eq!(DisplayConsole::parse(&gpu_text).and_then(|r| r.offers), None, "a machine's own card is not asked");
+        for no_record in ["card=card0\ndrawn=x\noffers=\n", "card=card0\ndrawn=x\noffers=a\noffers=b\n", "offers=OpenGL\n", "card=card0\ndrawn=x\noffers=two  spaces\n"] {
             assert_eq!(DisplayConsole::parse(no_record), None, "{no_record:?}");
         }
     }

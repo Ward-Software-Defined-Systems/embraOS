@@ -24,10 +24,18 @@
 //! seconds is drawn in software for the rest of the boot
 //! ([`GPU_TRIAL`], the supervisor).
 //!
+//! A virtual machine's own card (virtio-gpu, VMware's SVGA) is asked what
+//! the hypervisor lets it offer, on its render node
+//! (`embra_boot::virtual_gpu`): its kernel driver binds with 3D switched on
+//! and with it off alike. The card is known by the driver of its device and
+//! has to name its own DRM driver before it is asked. The answer is logged
+//! and put on record with the card ([`asked`]).
+//!
 //! Nothing here unwraps or indexes: a panic on any thread of PID 1 halts the
 //! machine.
 
 use embra_boot::KioskGpu;
+use embra_boot::virtual_gpu;
 use std::path::Path;
 use std::time::Duration;
 
@@ -81,8 +89,8 @@ pub struct Card {
     /// Its node: `card1` (`/dev/dri/card1`).
     pub name: String,
     /// The kernel driver of its device, as sysfs names it (`amdgpu`, `i915`,
-    /// `bochs-drm`, `virtio_gpu`, `simple-framebuffer`); empty when none is
-    /// bound.
+    /// `bochs-drm`, `simple-framebuffer`, and `virtio-pci` for a virtio-gpu,
+    /// whose DRM device hangs on its transport's); empty when none is bound.
     pub driver: String,
     /// Its device's PCI address, for a PCI device (`0000:c5:00.0`).
     pub pci: Option<String>,
@@ -208,6 +216,28 @@ pub fn display_card(cards: &[Card]) -> Option<&Card> {
         .or_else(|| by_number.iter().copied().find(|c| c.display))
         .or_else(|| cards.iter().find(|c| c.listed))
         .or_else(|| by_number.first().copied())
+}
+
+/// The render node of `card`'s device (`renderD128`), from the nodes sysfs
+/// lists under the device (`device/drm/`); none for a device without one
+/// (the firmware's framebuffer, Hyper-V's video).
+pub fn render_node(sysfs_drm: &Path, card: &str) -> Option<String> {
+    let dir = std::fs::read_dir(sysfs_drm.join(card).join("device").join("drm")).ok()?;
+    let mut nodes: Vec<String> = dir.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with("renderD")).collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
+/// What a virtual machine's own card offers its guest, in words
+/// (`OpenGL through virgl and no Vulkan`), asked of the card on its render
+/// node; `Err` with the reason for a card that could not be asked. `None`
+/// for any other card: a machine's own card is not asked.
+pub fn asked(dev_dri: &Path, sysfs_drm: &Path, card: &Card) -> Option<Result<String, String>> {
+    let kind = virtual_gpu::Kind::of_driver(&card.driver)?;
+    let Some(node) = render_node(sysfs_drm, &card.name) else {
+        return Some(Ok("no 3D (the card has no render node)".to_string()));
+    };
+    Some(virtual_gpu::ask(kind, &dev_dri.join(&node)).map(|offer| offer.words(kind)).map_err(|e| format!("{node}: {e}")))
 }
 
 /// How the console is drawn on `card` under the kernel line's
@@ -348,7 +378,7 @@ mod tests {
         assert_eq!(display_card(&both).map(|c| c.name.as_str()), Some("card1"), "with two, libdrm's first");
         let hyperv = [card("card0", "hyperv_drm", false, true)];
         assert_eq!(display_card(&hyperv).map(|c| c.name.as_str()), Some("card0"), "a card libdrm leaves out, by its node");
-        let none = [card("card2", "virtio_gpu", false, false), card("card1", "bochs-drm", true, false)];
+        let none = [card("card2", "virtio-pci", false, false), card("card1", "bochs-drm", true, false)];
         assert_eq!(display_card(&none).map(|c| c.name.as_str()), Some("card1"), "no display: libdrm's first");
         let unlisted = [card("card3", "x", false, false), card("card2", "y", false, false)];
         assert_eq!(display_card(&unlisted).map(|c| c.name.as_str()), Some("card2"), "nothing listed: the first node");
@@ -469,12 +499,32 @@ mod tests {
             std::fs::create_dir_all(sys.join(name)).unwrap();
             std::fs::write(sys.join(name).join("status"), status).unwrap();
         }
+        // The device's own list of its nodes, as sysfs has it.
+        for node in ["card0", "renderD128"] {
+            std::fs::create_dir_all(devices.join("pci0000:00/0000:c5:00.0/drm").join(node)).unwrap();
+        }
+        std::fs::create_dir_all(devices.join("VMBUS:00/5620e0c7/drm/card1")).unwrap();
+        assert_eq!(render_node(&sys, "card0").as_deref(), Some("renderD128"));
+        assert_eq!(render_node(&sys, "card1"), None, "Hyper-V's video has no render node");
+        assert_eq!(render_node(&sys, "card9"), None);
         let mut list = cards(&dev, &sys);
         list.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(list.len(), 2, "{list:?}");
         assert_eq!((list[0].driver.as_str(), list[0].pci.as_deref(), list[0].listed, list[0].display), ("amdgpu", Some("0000:c5:00.0"), true, true));
         assert_eq!((list[1].driver.as_str(), list[1].pci.as_deref(), list[1].listed, list[1].display), ("hyperv_drm", None, false, true));
         assert_eq!(list[0].label(), "card0 (amdgpu, 0000:c5:00.0)");
+
+        // A machine's own card is not asked. A virtual one is asked on its
+        // render node: here a plain file, which refuses the request, and
+        // without a render node there is nothing to ask.
+        assert_eq!(asked(&dev, &sys, &list[0]), None);
+        let mut virtio = list[0].clone();
+        virtio.driver = "virtio-pci".to_string();
+        let refused = asked(&dev, &sys, &virtio).expect("a virtio transport's card is asked").expect_err("a plain file is no DRM node");
+        assert!(refused.starts_with("renderD128: "), "{refused}");
+        let mut vmware = list[1].clone();
+        vmware.driver = "vmwgfx".to_string();
+        assert_eq!(asked(&dev, &sys, &vmware), Some(Ok("no 3D (the card has no render node)".to_string())));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

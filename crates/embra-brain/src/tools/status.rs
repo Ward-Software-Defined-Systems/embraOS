@@ -382,11 +382,16 @@ pub struct DisplayConsoleReport {
     /// How it is drawn there: `drawn on the GPU by Mesa's radeonsi`,
     /// `drawn in software (embra.kioskgpu=off)`.
     pub drawn: String,
+    /// What the hypervisor lets a virtual machine's own card offer, as
+    /// embrad asked the card: `OpenGL through virgl and no Vulkan`. Absent
+    /// for a machine's own card, which is not asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offers: Option<String>,
 }
 
 impl From<embra_boot::DisplayConsole> for DisplayConsoleReport {
     fn from(record: embra_boot::DisplayConsole) -> Self {
-        DisplayConsoleReport { card: record.card, drawn: record.drawn }
+        DisplayConsoleReport { card: record.card, drawn: record.drawn, offers: record.offers }
     }
 }
 
@@ -1266,6 +1271,18 @@ mod native_args_tests {
             .unwrap();
         let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
         assert_eq!(v["display_console"]["drawn"], "drawn in software for the rest of this boot (the console on the GPU stopped within 30 s)");
+
+        // A virtual machine's own card: what the hypervisor lets it offer,
+        // as embrad asked it. A machine's own card has no such key (above).
+        embra_boot::DisplayConsole::new("card0 (virtio-pci, 0000:01:00.0)", "drawn in software (no GPU driver for this card in the image)")
+            .offering("OpenGL through virgl and no Vulkan")
+            .write_to(&machine.display)
+            .unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(
+            v["display_console"],
+            serde_json::json!({"card": "card0 (virtio-pci, 0000:01:00.0)", "drawn": "drawn in software (no GPU driver for this card in the image)", "offers": "OpenGL through virgl and no Vulkan"})
+        );
 
         // A file that is no record of this shape says nothing.
         std::fs::write(&machine.display, "card=card0\n").unwrap();

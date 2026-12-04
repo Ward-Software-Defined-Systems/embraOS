@@ -143,6 +143,9 @@ pub struct Supervisor {
     /// (`display.rs`): the banner names both, and a console on the GPU that
     /// stops within its trial is drawn in software for the rest of the boot.
     kiosk_card: Option<crate::display::Card>,
+    /// What the display console's card offers, when it is a virtual
+    /// machine's own and was asked (display.rs): for the record.
+    kiosk_offers: Option<String>,
     kiosk_profile: Option<Profile>,
     /// Where the device nodes are (`/dev/dri`; a test build reads none of
     /// the host's).
@@ -177,6 +180,7 @@ impl Supervisor {
             cmdline,
             kiosk: false,
             kiosk_card: None,
+            kiosk_offers: None,
             kiosk_profile: None,
             dev_dri: dev_dri_dir(),
             display_record: display_record_path(),
@@ -468,6 +472,21 @@ impl Supervisor {
                         Some(card) => info!("Display console: {}, {}", card.label(), profile.words()),
                         None => info!("Display console: no card under {}, {}", self.dev_dri.display(), profile.words()),
                     }
+                    // A virtual machine's own card is asked what the
+                    // hypervisor lets it offer: its driver binds with 3D
+                    // switched on and with it off alike.
+                    let offers = card.as_ref().and_then(|card| {
+                        Some(match crate::display::asked(&self.dev_dri, drm, card)? {
+                            Ok(offers) => {
+                                info!("Display console: {} offers {offers}", card.label());
+                                offers
+                            }
+                            Err(why) => {
+                                warn!("Display console: {} could not be asked what it offers ({why})", card.label());
+                                format!("unknown (the card could not be asked: {why})")
+                            }
+                        })
+                    });
                     let wanted = self.cmdline.kiosk_mode();
                     let mut mode = kiosk_video_mode(wanted, &connected_display_modes(drm));
                     if mode.is_none() {
@@ -513,6 +532,7 @@ impl Supervisor {
                         essential: false,
                     });
                     self.kiosk_card = card;
+                    self.kiosk_offers = offers;
                     self.kiosk_profile = Some(profile);
                     self.record_display_console();
                 }
@@ -1001,11 +1021,16 @@ impl Supervisor {
     /// the boot consoles', before its log file exists, and the display
     /// console then covers the banner: `/status` and `system_status` read
     /// the record. Written when the console is registered, and again when
-    /// one on the GPU stopped within its trial.
+    /// one on the GPU stopped within its trial. A virtual machine's own
+    /// card has what it offers in it.
     fn record_display_console(&self) {
         let Some(profile) = self.kiosk_profile else { return };
         let card = self.kiosk_card.as_ref().map_or_else(|| format!("no card under {}", self.dev_dri.display()), |card| card.label());
         let record = embra_boot::DisplayConsole::new(&card, &profile.words());
+        let record = match &self.kiosk_offers {
+            Some(offers) => record.offering(offers),
+            None => record,
+        };
         if let Err(e) = record.write_to(&self.display_record) {
             warn!("Display console: its record could not be written to {} ({e}); /status and system_status will not say how it is drawn", self.display_record.display());
         }
@@ -2722,6 +2747,8 @@ mod display_console_tests {
             std::fs::write(root.join("dev/dri").join(node), b"").unwrap();
             std::fs::create_dir_all(root.join("sys/class/drm").join(node)).unwrap();
             std::os::unix::fs::symlink(&device, root.join("sys/class/drm").join(node).join("device")).unwrap();
+            // The device's own list of its nodes.
+            std::fs::create_dir_all(device.join("drm").join(node)).unwrap();
         }
         let connector = root.join("sys/class/drm/card0-HDMI-A-1");
         std::fs::create_dir_all(&connector).unwrap();
@@ -2752,6 +2779,36 @@ mod display_console_tests {
 
     fn has_env(def: &ServiceDef, key: &str) -> bool {
         def.env.iter().any(|(k, _)| k == key)
+    }
+
+    /// A virtual machine's own card is asked what it offers, and the answer
+    /// is on record beside how the console is drawn, which stays as it was;
+    /// a machine's own card is not asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_virtual_machines_own_card_is_asked_what_it_offers_and_the_record_says_it() {
+        let virtio = one_card("virtio", "virtio-pci");
+        let sup = registered_with_card("embra.web=1", &virtio);
+        // The stand-in's render node is a plain file, which refuses the
+        // request: said as unknown, with the node and the reason.
+        let offers = sup.kiosk_offers.clone().expect("a virtio-gpu is asked");
+        assert!(offers.starts_with("unknown (the card could not be asked: renderD128: "), "{offers}");
+        assert_eq!(embra_boot::DisplayConsole::read_from(&sup.display_record).and_then(|r| r.offers), Some(offers));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::NoDriver)), "drawn as before");
+        assert_eq!(display_record(&sup).map(|(card, _)| card).as_deref(), Some("card0 (virtio-pci, 0000:c5:00.0)"));
+        // Without a render node there is nothing to ask.
+        std::fs::remove_dir_all(virtio.join("sys/devices/pci0000:00/0000:c5:00.0/drm")).unwrap();
+        let sup = registered_with_card("embra.web=1", &virtio);
+        assert_eq!(sup.kiosk_offers.as_deref(), Some("no 3D (the card has no render node)"));
+        let vmware = one_card("vmware", "vmwgfx");
+        assert!(registered_with_card("embra.web=1", &vmware).kiosk_offers.is_some(), "VMware's SVGA is asked too");
+        // A machine's own card is not asked: the record has no such line.
+        let amd = one_card("amd-asked", "amdgpu");
+        let sup = registered_with_card("embra.web=1", &amd);
+        assert_eq!(sup.kiosk_offers, None);
+        assert_eq!(embra_boot::DisplayConsole::read_from(&sup.display_record).map(|r| r.offers), Some(None));
+        // No display console, nobody asked.
+        assert_eq!(registered_with_card("embra.web=1 embra.kiosk=0", &virtio).kiosk_offers, None);
     }
 
     /// A card whose driver has a Mesa driver in the image is drawn with
