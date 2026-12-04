@@ -1,6 +1,8 @@
 # The sha256 of each archive as NVIDIA publishes it in redistrib_13.5.0.json
 # beside the archives (developer.download.nvidia.com/compute/cuda/redist/),
-# compared with the downloaded files'.
+# compared with the downloaded files'. Each part has an archive for
+# linux-x86_64 and one for linux-sbsa (aarch64): a build takes the compiler's
+# two parts for its build host and the five others for its image.
 sha256  ac41262734f3c62cd75a502081cfae093b03b846d7f9274d8b1eb41f83209b96  cuda_nvcc-linux-x86_64-13.5.37-archive.tar.xz
 sha256  8dd4866e387f0ce2259e8dcc91bebdbb59f84c6d4505b3bba46ae91b9a11dd16  libnvvm-linux-x86_64-13.5.37-archive.tar.xz
 sha256  0df5c0ca27392152f370751c82b27ff1ab67661e4810cfc7248e2e03479c9ae0  cuda_crt-linux-x86_64-13.5.37-archive.tar.xz
@@ -8,5 +10,12 @@ sha256  26ca1b8963ce1b73e0e77113c711730545cacaaee7233c0526477d96d4c621fe  cuda_c
 sha256  5139f641e72df6b0c64ee9e68cabaeafa9a5e36a4b1f7d370a1dc0dac62dd72f  cccl-linux-x86_64-13.3.5.0.6-archive.tar.xz
 sha256  6da2dd456733bc45235e344a6e6aab3e8f43fb775a835c5dc432f4a1fc9f93d2  libcublas-linux-x86_64-13.10.0.20-archive.tar.xz
 sha256  ee538298c74e566b5bdcc1f5960adb1ef4735d7619f14b365740866543a62260  cuda_nvml_dev-linux-x86_64-13.5.37-archive.tar.xz
+sha256  0c6756fdda5a4c5159dc5181788bd68c9d261e71d6f299ebb241185e113254a3  cuda_nvcc-linux-sbsa-13.5.37-archive.tar.xz
+sha256  6c79308860d5eb47c6dd3693652a4d7cd430050438d31d5f036aa0b19583f2ea  libnvvm-linux-sbsa-13.5.37-archive.tar.xz
+sha256  65d373eead42f1544363027c9ee3e6e6eb223c27743749e84ce1e9595bc71b33  cuda_crt-linux-sbsa-13.5.37-archive.tar.xz
+sha256  9da80d6aa87f5bc46971c1343024f30a850aca9aac03da95219880aaf854154f  cuda_cudart-linux-sbsa-13.5.37-archive.tar.xz
+sha256  c308969d8ad6de704c3f8be9ccf5ff2c9b40dd6e23b43b6e4057d255779d5ada  cccl-linux-sbsa-13.3.5.0.6-archive.tar.xz
+sha256  b3bd7cff0eeb8b114164534a5c92c1496917dac65653c4e51d29b63d55cd42d6  libcublas-linux-sbsa-13.10.0.20-archive.tar.xz
+sha256  f75e23e4094672b53a6a96235bd9517a049917c2fa03afa1c54ef86d2e46bf96  cuda_nvml_dev-linux-sbsa-13.5.37-archive.tar.xz
 # NVIDIA's licence text, as every part of the toolkit carries it
 sha256  b305b6a8403837284106bed3b03aca0f7692ee321895a21aa9091757a5eebd64  cuda_cudart/LICENSE

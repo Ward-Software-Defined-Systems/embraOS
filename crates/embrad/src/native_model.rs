@@ -100,8 +100,8 @@ const ANSWER_LINES_LOGGED: usize = 12;
 /// The kernel drivers whose GPUs the image's Vulkan drivers run a model on,
 /// each with Mesa's name for its Vulkan driver: RADV on amdgpu's GPUs, ANV on
 /// Intel's under i915 and under xe. `buildroot/external.mk` builds the two,
-/// and `assert_mesa_runtime` holds the image to them (guard
-/// `the_vulkan_table_names_the_drivers_the_x86_64_image_is_held_to`). ANV
+/// in both images, and `assert_mesa_runtime` holds each to them (guard
+/// `the_vulkan_table_names_the_drivers_the_image_is_held_to`). ANV
 /// runs Intel's GPUs from Skylake on: an older one is under i915 too, and is
 /// rightly on no list.
 const VULKAN_DRIVERS: [(&str, &str); 3] = [("amdgpu", "amd"), ("i915", "intel"), ("xe", "intel")];
@@ -2054,15 +2054,16 @@ mod tests {
         assert_eq!(missing_gpu(&rig.paths, &cuda, &native::devices_of_answer(&cuda), "exit code 0"), None);
     }
 
-    /// The kernel drivers of the table are the ones the x86_64 image has a
-    /// Vulkan driver for: Mesa's names in the image check's own line.
+    /// The kernel drivers of the table are the ones the image has a Vulkan
+    /// driver for: Mesa's names in the image check's own line, which is one
+    /// for both architectures.
     #[test]
-    fn the_vulkan_table_names_the_drivers_the_x86_64_image_is_held_to() {
+    fn the_vulkan_table_names_the_drivers_the_image_is_held_to() {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
         let line = script.lines().find(|l| l.trim_start().starts_with("gallium=\"")).expect("assert_mesa_runtime's line of drivers");
         let vulkan: Vec<&str> = line.split("vulkan=\"").nth(1).and_then(|r| r.split('"').next()).expect("its Vulkan list").split(',').collect();
         for (kernel, mesa) in VULKAN_DRIVERS {
-            assert!(vulkan.contains(&mesa), "{kernel}'s Vulkan driver {mesa} is not in the x86_64 image's ({vulkan:?})");
+            assert!(vulkan.contains(&mesa), "{kernel}'s Vulkan driver {mesa} is not in the image's ({vulkan:?})");
         }
         for mesa in &vulkan {
             assert!(VULKAN_DRIVERS.iter().any(|(_, m)| m == mesa), "the image builds the Vulkan driver {mesa}, and no kernel driver of the table is its");

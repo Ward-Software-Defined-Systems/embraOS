@@ -154,6 +154,10 @@ BR2_PACKAGE_VULKAN_LOADER=y
 # EGL and GBM, at the release package/embra-nvidia pins, with NVIDIA's
 # licence. embrad loads the modules for an NVIDIA display controller.
 BR2_PACKAGE_EMBRA_NVIDIA=y
+# CUDA for the model server's backend on NVIDIA's GPUs, as in the x86_64
+# defconfig: the compiler for the build host (an x86_64 one or an aarch64
+# one), the runtime and cuBLAS of this architecture for the image.
+BR2_PACKAGE_EMBRA_CUDA=y
 BR2_PACKAGE_XKEYBOARD_CONFIG=y
 BR2_PACKAGE_DEJAVU=y
 # BR2_PACKAGE_DEJAVU_SERIF is not set

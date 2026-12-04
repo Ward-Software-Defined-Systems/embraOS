@@ -1294,6 +1294,40 @@ assert_rootfs_invariants() {
     echo "rootfs.squashfs: $sq_size bytes of a $slot_bytes-byte slot, xz"
 }
 
+# assert_model_server_gpu_backends <target directory> <triple> <build host's
+# machine>: the model server's GPU backends, in both images. Vulkan's, for
+# AMD's and Intel's GPUs. CUDA's, for NVIDIA's, with CUDA's libraries and
+# NVIDIA's licence: its compiler is a program of the build host
+# (package/embra-cuda: NVIDIA's x86_64 one builds for either image, its
+# aarch64 one for the aarch64 image), and both defconfigs ask for it. On a
+# build host with no CUDA compiler for the image Kconfig has dropped the
+# line, and the image is said to have no CUDA backend; on a host that has
+# one, an image without the backend is refused. Sets
+# MODEL_SERVER_GPU_BACKENDS to the backends' names, for the summary.
+assert_model_server_gpu_backends() {
+    local tgt="$1" triple="$2" host="$3" f
+    [ -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
+        || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-vulkan.so, the model server's backend for AMD's and Intel's GPUs (GGML_VULKAN, package/embra-llama-cpp)"
+    MODEL_SERVER_GPU_BACKENDS="vulkan"
+    if grep -q '^BR2_PACKAGE_EMBRA_CUDA=y$' "$BUILDROOT_DIR/.config"; then
+        [ -f "$tgt/usr/lib/llama-cpp/libggml-cuda.so" ] \
+            || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-cuda.so, the model server's backend for NVIDIA's GPUs (GGML_CUDA, package/embra-llama-cpp)"
+        for f in libcudart.so libcublas.so libcublasLt.so; do
+            compgen -G "$tgt/usr/lib/$f.*" > /dev/null \
+                || reject_image "/usr/lib/$f.* is not in the rootfs: CUDA's backend loads it (package/embra-cuda)"
+        done
+        [ -s "$tgt/usr/share/licenses/cuda/LICENSE" ] \
+            || reject_image "/usr/share/licenses/cuda/LICENSE is not in the rootfs: NVIDIA's licence travels with CUDA's libraries"
+        MODEL_SERVER_GPU_BACKENDS="vulkan cuda"
+        return 0
+    fi
+    case "$host:$triple" in
+        x86_64:*|aarch64:aarch64-*)
+            reject_image "the image is built without CUDA's backend (BR2_PACKAGE_EMBRA_CUDA is not set): NVIDIA's GPUs would run a native model on the processor" ;;
+    esac
+    echo "native models (experimental): no CUDA backend: NVIDIA has no CUDA compiler that runs on this build host ($host) and builds for this image (${triple%%-*})"
+}
+
 # assert_native_model_runtime <target directory> <triple>: the model server
 # of native models (experimental) is in the root filesystem as its recipe
 # installs it (buildroot/package/embra-llama-cpp), from the build of the
@@ -1303,7 +1337,8 @@ assert_rootfs_invariants() {
 # the server; the CPU backends, the ones the build made and no other, with
 # the architecture's baseline among them; every library the server and its
 # libraries name is in the root filesystem, none of them a TLS or a transfer
-# library, and no run path is written into any; on x86_64, the server, its
+# library, and no run path is written into any; the GPU backends
+# (assert_model_server_gpu_backends); on x86_64, the server, its
 # libraries and the two backends below AVX use no AVX register (a processor
 # without AVX stops on the first such instruction); the library that loads a
 # backend still writes the line embrad reads the backend's name from; the
@@ -1340,38 +1375,8 @@ assert_native_model_runtime() {
     if [ -n "$baseline" ] && [ ! -f "$tgt/usr/lib/llama-cpp/$baseline" ]; then
         reject_image "/usr/lib/llama-cpp in the rootfs lacks $baseline, the CPU backend for a processor with no instruction set beyond the architecture's own"
     fi
-    # The GPU backends: Vulkan's on x86_64, for AMD's and Intel's GPUs; none
-    # on aarch64, whose model server is built without one
-    # (package/embra-llama-cpp).
-    case "$triple" in
-        x86_64-*)
-            [ -f "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
-                || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-vulkan.so, the model server's backend for AMD's and Intel's GPUs (GGML_VULKAN, package/embra-llama-cpp)"
-            gpu="vulkan"
-            # CUDA's, for NVIDIA's GPUs: its compiler runs on an x86_64 build
-            # host alone (package/embra-cuda), and the defconfig asks for it.
-            if grep -q '^BR2_PACKAGE_EMBRA_CUDA=y$' "$BUILDROOT_DIR/.config"; then
-                [ -f "$tgt/usr/lib/llama-cpp/libggml-cuda.so" ] \
-                    || reject_image "/usr/lib/llama-cpp in the rootfs lacks libggml-cuda.so, the model server's backend for NVIDIA's GPUs (GGML_CUDA, package/embra-llama-cpp)"
-                for f in libcudart.so libcublas.so libcublasLt.so; do
-                    compgen -G "$tgt/usr/lib/$f.*" > /dev/null \
-                        || reject_image "/usr/lib/$f.* is not in the rootfs: CUDA's backend loads it (package/embra-cuda)"
-                done
-                [ -s "$tgt/usr/share/licenses/cuda/LICENSE" ] \
-                    || reject_image "/usr/share/licenses/cuda/LICENSE is not in the rootfs: NVIDIA's licence travels with CUDA's libraries"
-                gpu="vulkan cuda"
-            elif [ "$(uname -m)" = "x86_64" ]; then
-                reject_image "the x86_64 image is built without CUDA's backend (BR2_PACKAGE_EMBRA_CUDA is not set): NVIDIA's GPUs would run a native model on the processor"
-            else
-                echo "native models (experimental): no CUDA backend: CUDA's compiler runs on an x86_64 build host, and this one is $(uname -m)"
-            fi
-            ;;
-        *)
-            [ ! -e "$tgt/usr/lib/llama-cpp/libggml-vulkan.so" ] \
-                || reject_image "/usr/lib/llama-cpp in the rootfs holds a Vulkan backend on an architecture whose model server is built without one (package/embra-llama-cpp)"
-            gpu=""
-            ;;
-    esac
+    assert_model_server_gpu_backends "$tgt" "$triple" "$(uname -m)"
+    gpu="$MODEL_SERVER_GPU_BACKENDS"
 
     files=("$tgt/usr/bin/llama-server" "$tgt/usr/lib/libllama-server-impl.so")
     for f in "$tgt"/usr/lib/libggml-base.so.* "$tgt"/usr/lib/libggml.so.* "$tgt"/usr/lib/libllama.so.* \

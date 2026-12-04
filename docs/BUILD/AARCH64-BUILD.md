@@ -235,9 +235,10 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > toolchain — host `rust-1.98.1-aarch64-unknown-linux-gnu` + arch-agnostic
 > `rust-std-1.98.1-wasm32-unknown-unknown` — into `vendor/rust-toolchain`, baked into
 > the rootfs at `/opt/rust` for embra-guardian-v1. It is staged in the container;
-> `vendor/rust-toolchain` rides the `-v "$PWD":/work` bind mount. First build needs network for this. The
-> firmware and the toolchain are the two largest items in the image: about 375 MiB, NVIDIA's
-> included, and about 180 MiB of a root filesystem of about 880 MiB, as compressed in the SquashFS. The pin moves with its hash lines in
+> `vendor/rust-toolchain` rides the `-v "$PWD":/work` bind mount. First build needs network for this. CUDA's
+> libraries, the firmware and the toolchain are the three largest items in the image: about 515 MiB,
+> about 375 MiB, NVIDIA's included, and about 180 MiB of a root filesystem of about 1570 MiB, as
+> compressed in the SquashFS (the model server with its backends is about 180 MiB more). The pin moves with its hash lines in
 > `scripts/rust-toolchain.sha256` ([QUICK-START.md](QUICK-START.md));
 > `RUST_TOOLCHAIN_VERSION` alone stops the build at the download check. An
 > image with a different pin leaves existing Guardian tools unloaded until the operator

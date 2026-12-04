@@ -59,7 +59,7 @@ image_arch() {
             BUILDROOT_DEFCONFIG="embraos_aarch64_defconfig"
             KERNEL_NAME="Image"
             KERNEL_FRAGMENTS="buildroot/board/embraos/linux.fragment buildroot/board/embraos/linux-aarch64.fragment"
-            RECIPES_CLEANED="embra-llama-cpp embra-mt7922-firmware embra-nvidia"
+            RECIPES_CLEANED="embra-llama-cpp embra-shaderc:embra-llama-cpp embra-cuda:embra-llama-cpp embra-mt7922-firmware embra-nvidia"
             MODULES_AFTER_KERNEL="embra-nvidia"
             LAUNCHER="./scripts/run-qemu-aarch64.sh"
             ;;

@@ -1,7 +1,10 @@
 config BR2_PACKAGE_EMBRA_CUDA
 	bool "embra-cuda"
-	depends on BR2_x86_64
-	depends on BR2_HOSTARCH = "x86_64"
+	depends on BR2_x86_64 || BR2_aarch64
+	# CUDA's compiler is a program of the build host. NVIDIA publishes
+	# one for x86_64 hosts, which builds for both images, and one for
+	# aarch64 hosts, which builds for the aarch64 image.
+	depends on BR2_HOSTARCH = "x86_64" || (BR2_HOSTARCH = "aarch64" && BR2_aarch64)
 	depends on BR2_TOOLCHAIN_USES_GLIBC
 	depends on BR2_PACKAGE_EMBRA_NVIDIA
 	help
@@ -12,7 +15,8 @@ config BR2_PACKAGE_EMBRA_CUDA
 	  and cuBLAS for the image, with NVIDIA's licence texts. CUDA's
 	  driver library comes with embra-nvidia.
 
-	  CUDA's compiler is an x86_64 program: the x86_64 image is
-	  built with CUDA on an x86_64 build host.
+	  CUDA's compiler is a program of the build host: an x86_64 host
+	  builds either image with CUDA, an aarch64 host the aarch64
+	  image. The libraries are the image's architecture's.
 
 	  https://developer.download.nvidia.com/compute/cuda/redist/

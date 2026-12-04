@@ -2000,6 +2000,154 @@ mod tests {
         assert_eq!(script.matches("CARGO_BUILD_JOBS=").count(), 1, "set in one place, and never from the caller's own");
     }
 
+    /// The model server's GPU backends are built for both images. Vulkan's
+    /// under no condition of an architecture, in the recipe and in what the
+    /// recipe selects. CUDA's from a table: the compiler's two parts are the
+    /// build host's platform's, the five others the image's, the hash file
+    /// has NVIDIA's published sha256 of every part for both platforms at the
+    /// recipe's versions, Kconfig lets each host build what NVIDIA has a
+    /// compiler for, and both defconfigs ask for it. The aarch64 image alone
+    /// has the kernels of the GPU that only an Arm processor carries.
+    #[test]
+    fn the_model_servers_gpu_backends_are_built_for_both_images() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        // Vulkan's backend.
+        let server = read("buildroot/package/embra-llama-cpp/embra-llama-cpp.mk");
+        let code: String = server.lines().filter(|l| !l.starts_with('#')).map(|l| format!("{l}\n")).collect();
+        assert!(code.contains("\t-DGGML_VULKAN=ON \\\n"), "the Vulkan backend is built");
+        assert!(!code.contains("BR2_x86_64"), "the model server's recipe has no condition on x86_64");
+        assert!(code.contains("\t$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-vulkan.so\n"), "and installed");
+        let selects = read("buildroot/package/embra-llama-cpp/Config.in");
+        for package in ["VULKAN_HEADERS", "VULKAN_LOADER", "SPIRV_HEADERS"] {
+            assert!(selects.lines().any(|l| l.trim() == format!("select BR2_PACKAGE_{package}")), "the recipe selects {package} on either architecture");
+        }
+        assert!(code.contains("EMBRA_LLAMA_CPP_CUDA_ARCHITECTURES = 75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real$(if $(BR2_aarch64),;121a-real)\n"), "the CUDA architectures, GB10's on aarch64 alone");
+        // CUDA's table.
+        let cuda = read("buildroot/package/embra-cuda/embra-cuda.mk");
+        let line = |name: &str| cuda.lines().find_map(|l| l.strip_prefix(&format!("{name} = "))).unwrap_or_else(|| panic!("the CUDA recipe sets {name}")).to_string();
+        assert_eq!(line("embra_cuda_platform"), "linux-$(if $(filter aarch64,$(1)),sbsa,$(1))");
+        assert_eq!(line("EMBRA_CUDA_IMAGE_PLATFORM"), "$(call embra_cuda_platform,$(call qstrip,$(BR2_ARCH)))");
+        assert_eq!(line("EMBRA_CUDA_HOST_PLATFORM"), "$(call embra_cuda_platform,$(HOSTARCH))");
+        assert_eq!(line("embra_cuda_name"), "$(if $(filter aarch64,$(1)),sbsa,$(1))-linux");
+        assert_eq!(line("EMBRA_CUDA_TARGET_NAME"), "$(call embra_cuda_name,$(call qstrip,$(BR2_ARCH)))");
+        assert_eq!(line("EMBRA_CUDA_HOST_NAME"), "$(call embra_cuda_name,$(HOSTARCH))");
+        // CMake asks nvcc for the toolkit's directories before nvcc has the image's compiler, and nvcc answers
+        // with the build host's name: that name is a link to the image's directory, where the two differ.
+        assert!(
+            cuda.contains("\t$(if $(filter-out $(EMBRA_CUDA_TARGET_NAME),$(EMBRA_CUDA_HOST_NAME)),ln -sfn $(EMBRA_CUDA_TARGET_NAME) $(HOST_EMBRA_CUDA_ROOT)/targets/$(EMBRA_CUDA_HOST_NAME))\nendef\n"),
+            "the build host's name under targets/ is a link to the image's directory where the two differ"
+        );
+        assert!(cuda.contains("HOST_EMBRA_CUDA_TARGET_DIR = $(HOST_EMBRA_CUDA_ROOT)/targets/$(EMBRA_CUDA_TARGET_NAME)\n"), "the image's files go under the image's name");
+        // The parts of a list: the words `<part>:<version>` on the lines after its name.
+        let parts = |list: &str| -> Vec<(String, String)> {
+            let at = cuda.find(&format!("\n{list} = \\\n")).unwrap_or_else(|| panic!("the CUDA recipe has the list {list}"));
+            cuda[at + 1..].lines().skip(1).take_while(|l| l.starts_with('\t')).filter_map(|l| l.trim().trim_end_matches('\\').trim().split_once(':').map(|(p, v)| (p.to_string(), v.to_string()))).collect()
+        };
+        let (image, compiler, target) = (parts("EMBRA_CUDA_IMAGE_PARTS"), parts("EMBRA_CUDA_COMPILER_PARTS"), parts("EMBRA_CUDA_TARGET_PARTS"));
+        let names = |list: &[(String, String)]| list.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&target), ["cuda_cudart", "libcublas"], "what the image carries");
+        assert_eq!(names(&image), ["cuda_crt", "cccl", "cuda_nvml_dev"], "the image platform's other parts (the list begins with the image's own)");
+        assert!(cuda.contains("\nEMBRA_CUDA_IMAGE_PARTS = \\\n\t$(EMBRA_CUDA_TARGET_PARTS) \\\n"), "the image platform's parts begin with the image's own");
+        assert_eq!(names(&compiler), ["cuda_nvcc", "libnvvm"], "the build host's parts");
+        assert!(cuda.contains("\t$(call embra_cuda_unpack,$(EMBRA_CUDA_IMAGE_PARTS),$(EMBRA_CUDA_IMAGE_PLATFORM))\n\t$(call embra_cuda_unpack,$(EMBRA_CUDA_COMPILER_PARTS),$(EMBRA_CUDA_HOST_PLATFORM))\n"), "each list is unpacked from its own platform's archives");
+        let hashes = read("buildroot/package/embra-cuda/embra-cuda.hash");
+        let mut pinned = 0;
+        for (part, version) in target.iter().chain(&image).chain(&compiler) {
+            for platform in ["linux-x86_64", "linux-sbsa"] {
+                let archive = format!("{part}-{platform}-{version}-archive.tar.xz");
+                let lines: Vec<&str> = hashes.lines().filter(|l| l.ends_with(&format!("  {archive}"))).collect();
+                assert_eq!(lines.len(), 1, "one sha256 line for {archive}");
+                let hash = lines[0].strip_prefix("sha256  ").and_then(|l| l.split("  ").next()).unwrap_or("");
+                assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{archive}: {hash:?}");
+                pinned += 1;
+            }
+        }
+        assert_eq!(pinned, 14, "seven parts, two platforms");
+        let kconfig = read("buildroot/package/embra-cuda/Config.in");
+        assert!(kconfig.lines().any(|l| l.trim() == "depends on BR2_x86_64 || BR2_aarch64"), "either image");
+        assert!(kconfig.lines().any(|l| l.trim() == r#"depends on BR2_HOSTARCH = "x86_64" || (BR2_HOSTARCH = "aarch64" && BR2_aarch64)"#), "an x86_64 host for either image, an aarch64 host for the aarch64 one");
+        for arch in ["x86_64", "aarch64"] {
+            assert!(read(&format!("buildroot/configs/embraos_{arch}_defconfig")).lines().any(|l| l == "BR2_PACKAGE_EMBRA_CUDA=y"), "{arch}'s defconfig asks for CUDA");
+        }
+    }
+
+    /// `assert_model_server_gpu_backends` (scripts/lib/image-common.sh), run
+    /// on a stand-in root filesystem for each image and each build host: the
+    /// Vulkan backend is wanted everywhere; with CUDA in the configuration
+    /// its backend, its three libraries and its licence are wanted; without
+    /// it an image is refused on a build host that has a CUDA compiler for
+    /// it, and said to have no CUDA backend on one that has none.
+    #[cfg(unix)]
+    #[test]
+    fn the_image_check_wants_the_model_servers_gpu_backends_where_the_build_host_can_make_them() {
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; assert_model_server_gpu_backends "$3" "$4" "$5"; echo "backends: $MODEL_SERVER_GPU_BACKENDS""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let library = repo.join("scripts/lib/image-common.sh");
+        let root = std::env::temp_dir().join(format!("embra-gpu-backends-{}", std::process::id()));
+        let (br, tgt) = (root.join("br"), root.join("target"));
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let tree = |cuda: bool| {
+            let _ = std::fs::remove_dir_all(&root);
+            write(&br.join(".config"), if cuda { "BR2_PACKAGE_EMBRA_LLAMA_CPP=y\nBR2_PACKAGE_EMBRA_CUDA=y\n" } else { "BR2_PACKAGE_EMBRA_LLAMA_CPP=y\n# BR2_PACKAGE_EMBRA_CUDA is not set\n" });
+            write(&br.join("output/images/embraos.img"), "the image this build wrote");
+            write(&tgt.join("usr/lib/llama-cpp/libggml-vulkan.so"), "");
+            if cuda {
+                write(&tgt.join("usr/lib/llama-cpp/libggml-cuda.so"), "");
+                for lib in ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"] {
+                    write(&tgt.join("usr/lib").join(lib), "");
+                }
+                write(&tgt.join("usr/share/licenses/cuda/LICENSE"), "License Agreement for NVIDIA Software Development Kits\n");
+            }
+        };
+        let run = |triple: &str, host: &str| {
+            let out = Command::new("bash").current_dir(&repo).arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).arg(&tgt).arg(triple).arg(host).output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        const X86: &str = "x86_64-unknown-linux-gnu";
+        const ARM: &str = "aarch64-unknown-linux-gnu";
+        // With CUDA in the configuration: both backends, whatever the image and the host.
+        for (triple, host) in [(X86, "x86_64"), (ARM, "x86_64"), (ARM, "aarch64")] {
+            tree(true);
+            let (ok, said) = run(triple, host);
+            assert!(ok && said.contains("backends: vulkan cuda"), "{triple} on {host}: {said}");
+            let missing: [(&str, &str); 5] = [
+                ("usr/lib/llama-cpp/libggml-vulkan.so", "lacks libggml-vulkan.so"),
+                ("usr/lib/llama-cpp/libggml-cuda.so", "lacks libggml-cuda.so"),
+                ("usr/lib/libcublasLt.so.13", "/usr/lib/libcublasLt.so.* is not in the rootfs"),
+                ("usr/lib/libcudart.so.13", "/usr/lib/libcudart.so.* is not in the rootfs"),
+                ("usr/share/licenses/cuda/LICENSE", "NVIDIA's licence travels with CUDA's libraries"),
+            ];
+            for (file, why) in missing {
+                tree(true);
+                std::fs::remove_file(tgt.join(file)).unwrap();
+                let (ok, said) = run(triple, host);
+                assert!(!ok && said.contains(why), "{triple} on {host} without {file}: {said}");
+            }
+        }
+        // Without it: refused where NVIDIA has a compiler for the image on this host.
+        for (triple, host) in [(X86, "x86_64"), (ARM, "x86_64"), (ARM, "aarch64")] {
+            tree(false);
+            let (ok, said) = run(triple, host);
+            assert!(!ok && said.contains("the image is built without CUDA's backend"), "{triple} on {host}: {said}");
+        }
+        // And said, with the Vulkan backend still wanted, where it has none.
+        for (triple, host, image) in [(X86, "aarch64", "x86_64"), (X86, "riscv64", "x86_64"), (ARM, "riscv64", "aarch64")] {
+            tree(false);
+            let (ok, said) = run(triple, host);
+            assert!(ok && said.contains("backends: vulkan\n"), "{triple} on {host}: {said}");
+            assert!(said.contains(&format!("no CUDA backend: NVIDIA has no CUDA compiler that runs on this build host ({host}) and builds for this image ({image})")), "{said}");
+            std::fs::remove_file(tgt.join("usr/lib/llama-cpp/libggml-vulkan.so")).unwrap();
+            let (ok, said) = run(triple, host);
+            assert!(!ok && said.contains("lacks libggml-vulkan.so"), "{triple} on {host}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// NVIDIA's driver is packaged for each architecture whose defconfig asks
     /// for it. Kconfig drops a symbol whose `depends on` does not hold without
     /// a word, so the recipe's own condition names the architecture; the

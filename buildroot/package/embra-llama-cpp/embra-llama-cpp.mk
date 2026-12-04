@@ -28,12 +28,12 @@
 #   runs on have no AVX. GGML_NATIVE off: the build host's processor decides
 #   nothing;
 # - threads of its own, no OpenMP runtime; no BLAS;
-# - on x86_64, the Vulkan backend beside the CPU ones, for AMD's and Intel's
-#   GPUs through Mesa's RADV and ANV (aarch64's Mesa has no Vulkan driver).
-#   Its compute shaders are compiled at build time by shaderc's glslc
-#   (package/embra-shaderc), and the program that generates them runs on the
-#   build host: it is built by the host's own compilers, named in a
-#   toolchain file of this recipe's rather than guessed by ggml.
+# - the Vulkan backend beside the CPU ones, for AMD's and Intel's GPUs
+#   through Mesa's RADV and ANV, in both images. Its compute shaders are
+#   compiled at build time by shaderc's glslc (package/embra-shaderc), and
+#   the program that generates them runs on the build host: it is built by
+#   the host's own compilers, named in a toolchain file of this recipe's
+#   rather than guessed by ggml.
 #
 # The compiler is handed the stand-in for Buildroot's directory
 # (EMBRAOS_BUILD_DIR_MAP, external.mk): every file of llama.cpp names its
@@ -69,7 +69,7 @@ EMBRA_LLAMA_CPP_CONF_OPTS = \
 	-DGGML_BACKEND_DIR=/usr/lib/llama-cpp \
 	-DGGML_OPENMP=OFF \
 	-DGGML_CCACHE=OFF \
-	-DGGML_VULKAN=$(if $(BR2_x86_64),ON,OFF) \
+	-DGGML_VULKAN=ON \
 	-DGGML_BLAS=OFF \
 	-DLLAMA_BUILD_SERVER=ON \
 	-DLLAMA_BUILD_TOOLS=ON \
@@ -87,7 +87,6 @@ EMBRA_LLAMA_CPP_CONF_OPTS = \
 # server lives under tools/, so LLAMA_BUILD_TOOLS is on above).
 EMBRA_LLAMA_CPP_BUILD_OPTS = --target llama-server
 
-ifeq ($(BR2_x86_64),y)
 EMBRA_LLAMA_CPP_DEPENDENCIES += vulkan-headers vulkan-loader spirv-headers host-embra-shaderc
 EMBRA_LLAMA_CPP_CONF_OPTS += \
 	-DVulkan_GLSLC_EXECUTABLE=$(HOST_DIR)/bin/glslc \
@@ -103,20 +102,21 @@ define EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
 endef
 EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
 EMBRA_LLAMA_CPP_BUILD_OPTS += --target ggml-vulkan
-endif
 
 # The CUDA backend, for NVIDIA's GPUs (package/embra-cuda, its toolkit in the
 # host directory). Its kernels are built for the architectures llama.cpp's own
-# build names for CUDA 13 but GB10's (121a, a processor of Arm's): machine code
-# for the RTX 30 (86), RTX 40 (89) and RTX 50 (120a) series and their
-# workstation cards, and PTX for Turing (75), the A100 (80) and the H100 (90),
-# which the driver compiles for the GPU when the backend first uses it, as it
-# does for a GPU newer than all of them. The fat binary is compressed for
-# size. nvcc hands the C++ to the target's own compiler, and the map of
-# Buildroot's directory reaches it too.
+# build names for CUDA 13: machine code for the RTX 30 (86), RTX 40 (89) and
+# RTX 50 (120a) series and their workstation cards, and PTX for Turing (75),
+# the A100 (80) and the H100 (90), which the driver compiles for the GPU when
+# the backend first uses it, as it does for a GPU newer than all of them. The
+# aarch64 image has GB10's as well (121a, the GPU of an Arm processor of
+# NVIDIA's, which no x86_64 machine has). The fat binary is compressed for
+# size. nvcc hands the C++ to the target's own compiler, by which it also
+# knows the architecture it builds for, and the map of Buildroot's directory
+# reaches it too.
 ifeq ($(BR2_PACKAGE_EMBRA_CUDA),y)
 EMBRA_LLAMA_CPP_DEPENDENCIES += host-embra-cuda embra-cuda
-EMBRA_LLAMA_CPP_CUDA_ARCHITECTURES = 75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real
+EMBRA_LLAMA_CPP_CUDA_ARCHITECTURES = 75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real$(if $(BR2_aarch64),;121a-real)
 EMBRA_LLAMA_CPP_CONF_OPTS += \
 	-DGGML_CUDA=ON \
 	-DCMAKE_CUDA_COMPILER=$(HOST_DIR)/cuda/bin/nvcc \
@@ -147,7 +147,7 @@ define EMBRA_LLAMA_CPP_INSTALL_TARGET_CMDS
 	rm -rf $(TARGET_DIR)/usr/lib/llama-cpp
 	mkdir -p $(TARGET_DIR)/usr/lib/llama-cpp
 	$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-cpu-*.so
-	$(if $(BR2_x86_64),$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-vulkan.so)
+	$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-vulkan.so
 	$(if $(BR2_PACKAGE_EMBRA_CUDA),$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-cuda.so)
 	rm -rf $(EMBRA_LLAMA_CPP_LICENSES)
 	$(INSTALL) -D -m 0644 $(@D)/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE

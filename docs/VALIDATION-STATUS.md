@@ -150,9 +150,9 @@ How the display console is drawn, and where a native model runs:
 
 | Card | The display console | A native model |
 |---|---|---|
-| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: In the image | On x86_64 on the GPU, through Vulkan: In the image; on aarch64 on the processor |
-| Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On x86_64 on the GPU, through Vulkan: Validated under `i915`, In the image under `xe`; on aarch64 on the processor |
-| NVIDIA | On the GPU, through NVIDIA's own libraries: Validated on x86_64, In the image on aarch64 | On x86_64 on the GPU, through CUDA, in an image built on an x86_64 host: Validated; on aarch64 on the processor |
+| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: In the image | On the GPU, through Vulkan: In the image |
+| Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On the GPU, through Vulkan: Validated under `i915`, In the image under `xe` on either architecture |
+| NVIDIA | On the GPU, through NVIDIA's own libraries: Validated on x86_64, In the image on aarch64 | On the GPU, through CUDA: Validated on x86_64, In the image on aarch64 |
 | A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the processor: Validated |
 | VMware's virtual GPU, with 3D on for the virtual machine | On the host's GPU, through Mesa's svga: In the image | On the processor: Validated |
 | Any other card | In software: Validated | On the processor: Validated |
@@ -194,4 +194,4 @@ The OS keeps nothing in a TPM. It has no sound.
 | An Intel Mac, in the build's Linux container | Scripted | — |
 | Apple Silicon, in the build's Linux container | Scripted | Scripted |
 
-An x86_64 image built on Apple Silicon has no CUDA backend for native models. The build guides: [QUICK-START.md](BUILD/QUICK-START.md), [INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md), [AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md).
+The CUDA backend for native models is built by NVIDIA's compiler, a program of the build host: an x86_64 host builds it for either image, an aarch64 host for the aarch64 image. An x86_64 image built on Apple Silicon has no CUDA backend. The build guides: [QUICK-START.md](BUILD/QUICK-START.md), [INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md), [AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md).

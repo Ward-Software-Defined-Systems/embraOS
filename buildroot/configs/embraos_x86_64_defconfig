@@ -212,8 +212,9 @@ BR2_PACKAGE_VULKAN_LOADER=y
 BR2_PACKAGE_EMBRA_NVIDIA=y
 # CUDA for the model server's backend on NVIDIA's GPUs: the compiler for the
 # build host, the runtime and cuBLAS for the image, at the release
-# package/embra-cuda pins, with NVIDIA's licence. CUDA's compiler is an x86_64
-# program: an x86_64 build host.
+# package/embra-cuda pins, with NVIDIA's licence. NVIDIA's compiler that builds
+# for this image runs on an x86_64 build host; on another host Kconfig drops
+# the line, and the image check says the image has no CUDA backend.
 BR2_PACKAGE_EMBRA_CUDA=y
 BR2_PACKAGE_XKEYBOARD_CONFIG=y
 BR2_PACKAGE_DEJAVU=y
