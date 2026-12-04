@@ -80,6 +80,17 @@ OPENJPEG_POST_INSTALL_TARGET_HOOKS += EMBRAOS_OPENJPEG_LICENSE
 # and intel_icd.json: the name per architecture takes the cross file's CPU,
 # which Buildroot leaves empty (radeon_icd..json), and an image carries one
 # architecture.
+#
+# The third Vulkan driver is Venus (virtio): a virtual machine's virtio-gpu
+# whose hypervisor offers Vulkan, run by the host's GPU. Its build takes the
+# protocol's sources from a meson wrap, a git clone of
+# gitlab.freedesktop.org/virgl/venus-protocol at the tag Mesa's wrap names
+# (subprojects/venus-protocol.wrap), and Buildroot runs meson with
+# --wrap-mode=nodownload: the tag's archive is a second download of Mesa's
+# recipe, with its sha256 in buildroot/patches/mesa3d/mesa3d.hash, unpacked
+# after Mesa itself into the directory the wrap names. Nothing is fetched at
+# configure time. The version moves with Mesa's wrap.
+#
 # The host tools and elfutils are prerequisites of Mesa's configure step by a
 # rule of its own: Buildroot turns a recipe's dependencies into prerequisites
 # when it reads the recipe, before this file, so the append to
@@ -92,12 +103,21 @@ HOST_MESA3D_GALLIUM_DRIVERS-y += iris
 MESA3D_CONF_OPTS += \
 	-Dmesa-clc=system \
 	-Dprecomp-compiler=system \
-	-Dvulkan-drivers=intel,amd \
+	-Dvulkan-drivers=intel,amd,virtio \
 	-Dvulkan-manifest-per-architecture=false
 HOST_MESA3D_CONF_OPTS += -Dcpp_rtti=$(if $(BR2_PACKAGE_LLVM_RTTI),true,false)
 EMBRAOS_MESA3D_HOST_TOOLS = host-mesa3d host-python-ply host-python-glslang
 MESA3D_DEPENDENCIES += $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils
 $(MESA3D_TARGET_CONFIGURE): | $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils
+EMBRAOS_VENUS_PROTOCOL_VERSION = 1.1.3
+EMBRAOS_VENUS_PROTOCOL_SOURCE = venus-protocol-v$(EMBRAOS_VENUS_PROTOCOL_VERSION).tar.gz
+MESA3D_EXTRA_DOWNLOADS += https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/v$(EMBRAOS_VENUS_PROTOCOL_VERSION)/$(EMBRAOS_VENUS_PROTOCOL_SOURCE)
+define EMBRAOS_MESA3D_STAGE_VENUS_PROTOCOL
+	mkdir -p $(@D)/subprojects/venus-protocol-$(EMBRAOS_VENUS_PROTOCOL_VERSION)
+	$(ZCAT) $(MESA3D_DL_DIR)/$(EMBRAOS_VENUS_PROTOCOL_SOURCE) | \
+		$(TAR) --strip-components=1 -C $(@D)/subprojects/venus-protocol-$(EMBRAOS_VENUS_PROTOCOL_VERSION) $(TAR_OPTIONS) -
+endef
+MESA3D_POST_EXTRACT_HOOKS += EMBRAOS_MESA3D_STAGE_VENUS_PROTOCOL
 
 # The kernel's banner (the first line of its log, /proc/version) names who
 # built it: the login that ran the build and the host's name, unless its

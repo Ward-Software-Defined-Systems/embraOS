@@ -997,6 +997,19 @@ pub fn devices_of_answer(answer: &str) -> Vec<Device> {
 /// rather than fill the GPU's memory to its end.
 pub const FIT_TARGET_MIB: u64 = 1024;
 
+/// What Mesa's Venus driver puts in front of the host GPU's own name: the
+/// Vulkan device of a virtual machine's virtio-gpu, run by the host's GPU
+/// (`Virtio-GPU Venus (NVIDIA GeForce RTX 3080 Ti)`). The image check holds
+/// the image's driver to the words (`assert_mesa_runtime`).
+pub const VENUS_DEVICE_PREFIX: &str = "Virtio-GPU Venus (";
+
+impl Device {
+    /// The device is the host's GPU behind a virtual machine's own card.
+    pub fn through_the_hypervisor(&self) -> bool {
+        self.name.starts_with("Vulkan") && self.description.starts_with(VENUS_DEVICE_PREFIX)
+    }
+}
+
 /// A device's name as llama.cpp gives it (`CUDA0`, `Vulkan1`): letters and
 /// digits, short.
 pub fn device_name_ok(name: &str) -> bool {
@@ -1004,13 +1017,19 @@ pub fn device_name_ok(name: &str) -> bool {
 }
 
 /// The GPU a model runs on: CUDA's first, then a Vulkan device that is a
-/// card of its own, then one that shares the machine's memory; `None`, the
-/// processor, when there is none.
+/// card of its own, then one that shares the machine's memory, then the
+/// host's GPU behind a virtual machine's own card
+/// ([`Device::through_the_hypervisor`]), in the same order: a card handed to
+/// the virtual machine whole comes before the one the hypervisor shares.
+/// `None`, the processor, when there is none.
 pub fn chosen_device(devices: &[Device]) -> Option<&Device> {
     let vulkan = |d: &&Device| d.name.starts_with("Vulkan");
+    let own = |d: &&Device| vulkan(d) && !d.through_the_hypervisor();
     devices
         .iter()
         .find(|d| d.name.starts_with("CUDA"))
+        .or_else(|| devices.iter().filter(own).find(|d| !d.unified))
+        .or_else(|| devices.iter().find(own))
         .or_else(|| devices.iter().filter(vulkan).find(|d| !d.unified))
         .or_else(|| devices.iter().find(vulkan))
 }
@@ -1672,6 +1691,31 @@ mod tests {
         let two = "ggml_vulkan: 0 = AMD Radeon Graphics (RADV) (radv) | uma: 1\nggml_vulkan: 1 = AMD Radeon RX 7900 XTX (RADV NAVI31) (radv) | uma: 0\n\
                    Available devices:\n  Vulkan0: AMD Radeon Graphics (RADV) (16384 MiB, 15000 MiB free)\n  Vulkan1: AMD Radeon RX 7900 XTX (RADV NAVI31) (24560 MiB, 24000 MiB free)\n";
         assert_eq!(chosen_device(&devices_of_answer(two)).map(|d| d.name.as_str()), Some("Vulkan1"));
+
+        // A virtual machine's card that offers Vulkan: the host's GPU, by
+        // the words Mesa's Venus driver names it with. It is taken when it
+        // is the one device, after a card handed to the virtual machine
+        // whole, and after CUDA's.
+        let venus = "ggml_vulkan: 0 = Virtio-GPU Venus (NVIDIA GeForce RTX 3080 Ti) (venus) | uma: 0 | fp16: 1\n\
+                     Available devices:\n  Vulkan0: Virtio-GPU Venus (NVIDIA GeForce RTX 3080 Ti) (12288 MiB, 12000 MiB free)\n";
+        let devices = devices_of_answer(venus);
+        assert_eq!(devices.iter().map(|d| (d.description.as_str(), d.through_the_hypervisor())).collect::<Vec<_>>(), [("Virtio-GPU Venus (NVIDIA GeForce RTX 3080 Ti)", true)]);
+        assert_eq!(chosen_device(&devices).map(|d| d.name.as_str()), Some("Vulkan0"), "the one device there is");
+        let beside_a_card = "ggml_vulkan: 0 = Virtio-GPU Venus (AMD Radeon RX 7900 XTX (RADV NAVI31)) (venus) | uma: 0\nggml_vulkan: 1 = AMD Radeon Graphics (RADV) (radv) | uma: 1\n\
+                             Available devices:\n  Vulkan0: Virtio-GPU Venus (AMD Radeon RX 7900 XTX (RADV NAVI31)) (24560 MiB, 24000 MiB free)\n  Vulkan1: AMD Radeon Graphics (RADV) (16384 MiB, 15000 MiB free)\n";
+        let devices = devices_of_answer(beside_a_card);
+        assert_eq!(devices.iter().map(|d| d.through_the_hypervisor()).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(chosen_device(&devices).map(|d| d.name.as_str()), Some("Vulkan1"), "a card of the machine, even one that shares its memory, before the hypervisor's");
+        let two_shared = "ggml_vulkan: 0 = Virtio-GPU Venus (Intel(R) Graphics (ADL GT2)) (venus) | uma: 1\nggml_vulkan: 1 = Virtio-GPU Venus (AMD Radeon RX 7900 XTX (RADV NAVI31)) (venus) | uma: 0\n\
+                          Available devices:\n  Vulkan0: Virtio-GPU Venus (Intel(R) Graphics (ADL GT2)) (16384 MiB, 15000 MiB free)\n  Vulkan1: Virtio-GPU Venus (AMD Radeon RX 7900 XTX (RADV NAVI31)) (24560 MiB, 24000 MiB free)\n";
+        assert_eq!(chosen_device(&devices_of_answer(two_shared)).map(|d| d.name.as_str()), Some("Vulkan1"), "of two of the hypervisor's, the card of its own");
+        let with_cuda = format!("{venus}  CUDA0: NVIDIA GeForce RTX 3080 Ti (12288 MiB, 11850 MiB free)\n");
+        assert_eq!(chosen_device(&devices_of_answer(&with_cuda)).map(|d| d.name.as_str()), Some("CUDA0"));
+        // The words are the driver's alone: a card whose own name has them elsewhere, and CUDA's, are no such device.
+        let named = |name: &str, description: &str| Device { name: name.into(), description: description.into(), total_mib: 1, free_mib: 1, unified: false };
+        assert!(!named("Vulkan0", "AMD Radeon (Virtio-GPU Venus (x))").through_the_hypervisor());
+        assert!(!named("CUDA0", "Virtio-GPU Venus (x)").through_the_hypervisor());
+        assert_eq!(VENUS_DEVICE_PREFIX, "Virtio-GPU Venus (");
 
         // None: the processor.
         for none in ["Available devices:\n  (none)\n", "", "  Vulkan0: not after the block's head (1 MiB, 1 MiB free)\n"] {

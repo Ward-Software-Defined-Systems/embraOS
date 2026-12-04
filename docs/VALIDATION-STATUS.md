@@ -153,7 +153,7 @@ How the display console is drawn, and where a native model runs:
 | AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: In the image | On the GPU, through Vulkan: In the image |
 | Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On the GPU, through Vulkan: Validated under `i915`, In the image under `xe` on either architecture |
 | NVIDIA | On the GPU, through NVIDIA's own libraries: Validated on x86_64, In the image on aarch64 | On the GPU, through CUDA: Validated on x86_64, In the image on aarch64 |
-| A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the processor: Validated |
+| A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the host's GPU, through Vulkan (Mesa's Venus), where the hypervisor offers Vulkan: In the image; on the processor elsewhere: Validated |
 | VMware's virtual GPU, with 3D on for the virtual machine | On the host's GPU, through Mesa's svga: In the image | On the processor: Validated |
 | Any other card | In software: Validated | On the processor: Validated |
 

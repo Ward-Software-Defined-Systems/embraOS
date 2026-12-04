@@ -154,6 +154,9 @@ pub enum Software {
     NoDriver,
     /// A virtual machine's own card whose hypervisor gives it no 3D.
     NoThreeD,
+    /// A virtual machine's own card whose hypervisor gives it Vulkan and no
+    /// OpenGL: Vulkan runs a model and draws no console.
+    VulkanAlone,
     /// A virtual machine's own card that could not be asked what it offers.
     NotAsked,
     /// The console on the GPU stopped within [`GPU_TRIAL`] in this boot.
@@ -168,6 +171,7 @@ impl Profile {
             Profile::Software(Software::Asked) => "drawn in software (embra.kioskgpu=off)".to_string(),
             Profile::Software(Software::NoDriver) => "drawn in software (no GPU driver for this card in the image)".to_string(),
             Profile::Software(Software::NoThreeD) => "drawn in software (the hypervisor gives this card no 3D)".to_string(),
+            Profile::Software(Software::VulkanAlone) => "drawn in software (the hypervisor gives this card Vulkan and no OpenGL)".to_string(),
             Profile::Software(Software::NotAsked) => "drawn in software (the card could not be asked what it offers)".to_string(),
             Profile::Software(Software::FellBack) => {
                 format!("drawn in software for the rest of this boot (the console on the GPU stopped within {} s)", GPU_TRIAL.as_secs())
@@ -299,6 +303,7 @@ pub fn profile(card: Option<&Card>, knob: KioskGpu, asked: Option<&Asked>) -> Pr
     if virtual_gpu::Kind::of_driver(&card.driver).is_some() {
         return match asked {
             Some(Asked::Offers(offer, _)) if offer.gl => Profile::Gpu(gl),
+            Some(Asked::Offers(offer, _)) if offer.vulkan => Profile::Software(Software::VulkanAlone),
             Some(Asked::Offers(..)) => Profile::Software(Software::NoThreeD),
             Some(Asked::Failed(_)) | None => Profile::Software(Software::NotAsked),
         };
@@ -470,7 +475,7 @@ mod tests {
             assert_eq!(drawn(Some(&offers(true, false))), Profile::Gpu(Gl::Mesa(mesa)), "{driver}");
             assert_eq!(drawn(Some(&offers(true, true))), Profile::Gpu(Gl::Mesa(mesa)), "{driver}");
             assert_eq!(drawn(Some(&offers(false, false))), Profile::Software(Software::NoThreeD), "{driver}");
-            assert_eq!(drawn(Some(&offers(false, true))), Profile::Software(Software::NoThreeD), "{driver}: Vulkan draws no console");
+            assert_eq!(drawn(Some(&offers(false, true))), Profile::Software(Software::VulkanAlone), "{driver}: Vulkan draws no console");
             assert_eq!(drawn(Some(&Asked::Failed("renderD128: refused".into()))), Profile::Software(Software::NotAsked), "{driver}");
             assert_eq!(drawn(None), Profile::Software(Software::NotAsked), "{driver}");
             assert_eq!(profile(Some(&vm), KioskGpu::Off, Some(&offers(true, false))), Profile::Software(Software::Asked), "{driver}");
@@ -484,6 +489,7 @@ mod tests {
             assert_eq!(virtual_gpu::Kind::of_driver(driver).is_some(), virtual_card, "{driver}");
         }
         assert!(Profile::Software(Software::NoThreeD).words().contains("the hypervisor gives this card no 3D"));
+        assert!(Profile::Software(Software::VulkanAlone).words().contains("the hypervisor gives this card Vulkan and no OpenGL"));
         assert!(Profile::Software(Software::NotAsked).words().contains("could not be asked"));
         assert!(Profile::Gpu(Gl::Mesa("virgl")).words().contains("Mesa's virgl"));
     }

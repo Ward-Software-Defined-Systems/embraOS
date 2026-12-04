@@ -4,6 +4,11 @@
 # From https://lists.freedesktop.org/archives/mesa-announce/2026-November/000876.html
 sha256  4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961  mesa-26.3.1.tar.xz
 sha512  9d56fe98a0b3199f671363c1e3c195eaf5a7465cff6b4fddf6663ca2272537f950b666c466468f5e94318d660f6ef503c4e523feda42c0d1ef89b31392a26272  mesa-26.3.1.tar.xz
+# The Venus driver's protocol, which Mesa's wrap takes from the tag v1.1.3 of
+# gitlab.freedesktop.org/virgl/venus-protocol (buildroot/external.mk stages
+# the tag's archive). GitLab publishes no checksum for an archive: this is
+# the sha256 of the archive as downloaded.
+sha256  c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445  venus-protocol-v1.1.3.tar.gz
 # License
 sha256  0d1a0472ecc81830e75c20d59b0ea02841e3db21255e0ebad97ab682c54d6615  docs/license.rst
 sha256  323c587d0ccf10e376f8bf9a7f31fb4ca6078105194b42e0b1e0ee2bc9bde71f  licenses/MIT

@@ -819,7 +819,29 @@ mod tests {
         let added: Vec<&str> = block.lines().find_map(|l| l.strip_prefix("MESA3D_GALLIUM_DRIVERS-y += ")).expect("the drivers external.mk adds").split_whitespace().collect();
         assert_eq!(added, ["radeonsi", "iris", "svga"]);
         assert!(block.contains("\nHOST_MESA3D_GALLIUM_DRIVERS-y += iris\n"), "the host's Mesa compiles iris's kernels");
-        assert!(block.contains("\t-Dvulkan-drivers=intel,amd \\\n"), "the Vulkan drivers");
+        assert!(block.contains("\t-Dvulkan-drivers=intel,amd,virtio \\\n"), "the Vulkan drivers");
+        // Venus takes its protocol from a meson wrap, and Buildroot's meson
+        // downloads nothing: the tag's archive is a download of Mesa's
+        // recipe, unpacked after Mesa into the directory the wrap names, and
+        // its sha256 stands in the hash file Buildroot reads beside Mesa's.
+        let protocol = block.lines().find_map(|l| l.strip_prefix("EMBRAOS_VENUS_PROTOCOL_VERSION = ")).expect("the protocol's version");
+        assert!(protocol.split('.').count() == 3 && protocol.bytes().all(|b| b.is_ascii_digit() || b == b'.'), "{protocol}");
+        for line in [
+            "EMBRAOS_VENUS_PROTOCOL_SOURCE = venus-protocol-v$(EMBRAOS_VENUS_PROTOCOL_VERSION).tar.gz",
+            "MESA3D_EXTRA_DOWNLOADS += https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/v$(EMBRAOS_VENUS_PROTOCOL_VERSION)/$(EMBRAOS_VENUS_PROTOCOL_SOURCE)",
+            "\tmkdir -p $(@D)/subprojects/venus-protocol-$(EMBRAOS_VENUS_PROTOCOL_VERSION)",
+            "\t$(ZCAT) $(MESA3D_DL_DIR)/$(EMBRAOS_VENUS_PROTOCOL_SOURCE) | \\",
+            "\t\t$(TAR) --strip-components=1 -C $(@D)/subprojects/venus-protocol-$(EMBRAOS_VENUS_PROTOCOL_VERSION) $(TAR_OPTIONS) -",
+            "MESA3D_POST_EXTRACT_HOOKS += EMBRAOS_MESA3D_STAGE_VENUS_PROTOCOL",
+        ] {
+            assert!(block.lines().any(|l| l == line), "buildroot/external.mk lacks the line `{line}`");
+        }
+        let hashes = read("buildroot/patches/mesa3d/mesa3d.hash");
+        let pinned: Vec<&str> = hashes.lines().filter(|l| l.ends_with(&format!("  venus-protocol-v{protocol}.tar.gz"))).collect();
+        assert_eq!(pinned.len(), 1, "one sha256 line for the protocol's archive at {protocol}");
+        let hash = pinned[0].strip_prefix("sha256  ").and_then(|l| l.split("  ").next()).unwrap_or("");
+        assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{hash:?}");
+        assert_eq!(hashes.lines().filter(|l| l.contains("venus-protocol-v")).count(), 1, "and for no other version");
         assert!(block.contains("\nMESA3D_DEPENDENCIES += $(EMBRAOS_MESA3D_HOST_TOOLS) elfutils\n"), "elfutils is a dependency where Kconfig's radeonsi would have made it one");
         let kconfig = ["LLVMPIPE", "VIRGL"];
         for defconfig in ["buildroot/configs/embraos_x86_64_defconfig", "buildroot/configs/embraos_aarch64_defconfig"] {
@@ -841,7 +863,11 @@ mod tests {
         held.sort_unstable();
         asked.sort_unstable();
         assert_eq!(held, asked, "the image check's Gallium list is what the defconfigs and external.mk ask for");
-        assert_eq!(list("vulkan"), ["intel", "amd"]);
+        assert_eq!(list("vulkan"), ["intel", "amd", "virtio"]);
+        // The words embrad knows a virtual machine's Vulkan device by are
+        // the ones the image check looks for in the Venus driver's library.
+        let words = crate::native_model::VENUS_DEVICE_PREFIX;
+        assert_eq!(script.matches(&format!("grep -a -q -F '{words}' \"$tgt$lib\"")).count(), 1, "the image check looks for `{words}` in the driver's library");
     }
 
     /// Each version buildroot/override.mk sets over Buildroot's own has its
@@ -1100,7 +1126,7 @@ mod tests {
         let options = |gallium: &[&str]| {
             let list = gallium.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(",");
             let o = format!(
-                r#"[{{"name":"gallium-drivers","value":[{list}]}},{{"name":"vulkan-drivers","value":["intel","amd"]}},{{"name":"glvnd","value":"enabled"}},{{"name":"mesa-clc","value":"system"}},{{"name":"precomp-compiler","value":"system"}}]"#
+                r#"[{{"name":"gallium-drivers","value":[{list}]}},{{"name":"vulkan-drivers","value":["intel","amd","virtio"]}},{{"name":"glvnd","value":"enabled"}},{{"name":"mesa-clc","value":"system"}},{{"name":"precomp-compiler","value":"system"}}]"#
             );
             write(&br.join(format!("output/build/mesa3d-{version}/buildroot-build/meson-info/intro-buildoptions.json")), &o);
         };
@@ -1112,9 +1138,11 @@ mod tests {
             for lib in [format!("libgallium-{version}.so"), "libEGL.so.1".into(), "libEGL_mesa.so.0".into(), "libvulkan.so.1".into(), "libvulkan_radeon.so".into(), "libvulkan_intel.so".into()] {
                 write(&tgt.join("usr/lib").join(lib), "");
             }
+            // The Venus driver's library, with the words it names a device by.
+            write(&tgt.join("usr/lib/libvulkan_virtio.so"), "\u{7f}ELF\0venus\0Virtio-GPU Venus (%s)\0");
             write(&tgt.join("usr/share/glvnd/egl_vendor.d/50_mesa.json"), r#"{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}"#);
             write(&tgt.join("usr/lib/gbm/dri_gbm.so"), "");
-            for (icd, lib) in [("radeon", "libvulkan_radeon.so"), ("intel", "libvulkan_intel.so")] {
+            for (icd, lib) in [("radeon", "libvulkan_radeon.so"), ("intel", "libvulkan_intel.so"), ("virtio", "libvulkan_virtio.so")] {
                 write(&tgt.join(format!("usr/share/vulkan/icd.d/{icd}_icd.json")), &format!(r#"{{"ICD":{{"api_version":"1.4","library_path":"/usr/lib/{lib}"}},"file_format_version":"1.0.1"}}"#));
             }
         };
@@ -1126,7 +1154,7 @@ mod tests {
             arch.set(built_for);
             tree();
             let (ok, said) = run();
-            assert!(ok && said.contains(&format!("mesa: {version}, Gallium llvmpipe,virgl,radeonsi,iris,svga, Vulkan intel,amd")), "{built_for}: {said}");
+            assert!(ok && said.contains(&format!("mesa: {version}, Gallium llvmpipe,virgl,radeonsi,iris,svga, Vulkan intel,amd,virtio,")), "{built_for}: {said}");
             // An aarch64 image is held to the Vulkan drivers and to every
             // Gallium driver as an x86_64 one is.
             std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/intel_icd.json")).unwrap();
@@ -1139,7 +1167,10 @@ mod tests {
         }
         arch.set("x86_64");
 
-        let refused: [(&str, &dyn Fn()); 7] = [
+        let refused: [(&str, &dyn Fn()); 10] = [
+            ("no Vulkan manifest", &|| std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/virtio_icd.json")).unwrap()),
+            ("which is not in the rootfs", &|| std::fs::remove_file(tgt.join("usr/lib/libvulkan_virtio.so")).unwrap()),
+            ("does not name its device 'Virtio-GPU Venus (", &|| write(&tgt.join("usr/lib/libvulkan_virtio.so"), "\u{7f}ELF\0venus\0Virtio-GPU (%s)\0")),
             ("not built with the drivers", &|| options(&["llvmpipe", "virgl", "radeonsi", "iris"])),
             ("no Vulkan manifest", &|| std::fs::remove_file(tgt.join("usr/share/vulkan/icd.d/radeon_icd.json")).unwrap()),
             ("which is not in the rootfs", &|| std::fs::remove_file(tgt.join("usr/lib/libvulkan_intel.so")).unwrap()),

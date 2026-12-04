@@ -1541,7 +1541,8 @@ NEEDED
 # and the Vulkan drivers, glvnd, and the OpenCL kernels compiled by the
 # host's mesa_clc; glvnd's libEGL with Mesa's vendor file and the library
 # that file names; the Vulkan loader and each Vulkan driver's manifest with
-# the library it names; and none of the OpenCL compiler's files for the
+# the library it names, the Venus driver's with the words it names a device
+# by; and none of the OpenCL compiler's files for the
 # target (clang, libclc, SPIR-V, an OpenCL loader), which Kconfig's iris and
 # ANV would have built. The libraries each of these loads are
 # assert_rootfs_programs_load's.
@@ -1557,7 +1558,7 @@ assert_mesa_runtime() {
         reject_image "$BUILDROOT_DIR/.config is neither x86_64 nor aarch64: Mesa's drivers cannot be checked"
     fi
     # One Mesa for both architectures (buildroot/external.mk, both defconfigs).
-    gallium="llvmpipe,virgl,radeonsi,iris,svga" vulkan="intel,amd" clc=system
+    gallium="llvmpipe,virgl,radeonsi,iris,svga" vulkan="intel,amd,virtio" clc=system
     n=0
     for f in "$tgt"/usr/lib/libgallium-*.so; do
         [ -e "$f" ] && n=$((n + 1))
@@ -1590,12 +1591,21 @@ CHECK
     [ -f "$tgt/usr/lib/gbm/dri_gbm.so" ] \
         || reject_image "the rootfs has no /usr/lib/gbm/dri_gbm.so: Mesa's libgbm would find no backend for the display console"
     [ -e "$tgt/usr/lib/libvulkan.so.1" ] || reject_image "the rootfs has no Vulkan loader (/usr/lib/libvulkan.so.1, BR2_PACKAGE_VULKAN_LOADER)"
-    for f in radeon intel; do
+    for f in radeon intel virtio; do
         vendor="$tgt/usr/share/vulkan/icd.d/${f}_icd.json"
         [ -f "$vendor" ] || reject_image "the rootfs has no Vulkan manifest ${vendor#"$tgt"} (buildroot/external.mk: -Dvulkan-drivers, -Dvulkan-manifest-per-architecture=false)"
         lib="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$vendor" 2>/dev/null)"
         case "$lib" in /*) ;; *) lib="/usr/lib/$lib" ;; esac
         [ -f "$tgt$lib" ] || reject_image "${vendor#"$tgt"} names $lib, which is not in the rootfs"
+        # embrad knows a virtual machine's Vulkan device by the words Mesa's
+        # Venus driver puts in front of the host GPU's name, and takes it
+        # after a card of the machine (VENUS_DEVICE_PREFIX and chosen_device,
+        # crates/embra-boot/src/native_model.rs). A Mesa that words it
+        # otherwise would have such a device taken for a card.
+        if [ "$f" = virtio ]; then
+            grep -a -q -F 'Virtio-GPU Venus (' "$tgt$lib" \
+                || reject_image "$lib in the rootfs does not name its device 'Virtio-GPU Venus (<the host's GPU>)': embrad knows a virtual machine's Vulkan device by those words (crates/embra-boot/src/native_model.rs, VENUS_DEVICE_PREFIX)"
+        fi
     done
     for f in "$tgt"/usr/lib/libclang* "$tgt"/usr/lib/libLLVMSPIRV* "$tgt"/usr/lib/libOpenCL* "$tgt"/usr/lib/libMesaOpenCL* "$tgt"/usr/lib/libRusticlOpenCL* "$tgt"/usr/share/clc "$tgt"/etc/OpenCL; do
         [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in the rootfs: the OpenCL compiler stays on the build host (buildroot/external.mk)"

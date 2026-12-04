@@ -48,6 +48,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use embra_boot::native_model::{self as native, Installed, Part, ServiceState, Status, Wanted};
+use embra_boot::virtual_gpu;
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
@@ -99,12 +100,15 @@ const ANSWER_LINES_LOGGED: usize = 12;
 
 /// The kernel drivers whose GPUs the image's Vulkan drivers run a model on,
 /// each with Mesa's name for its Vulkan driver: RADV on amdgpu's GPUs, ANV on
-/// Intel's under i915 and under xe. `buildroot/external.mk` builds the two,
-/// in both images, and `assert_mesa_runtime` holds each to them (guard
-/// `the_vulkan_table_names_the_drivers_the_image_is_held_to`). ANV
-/// runs Intel's GPUs from Skylake on: an older one is under i915 too, and is
-/// rightly on no list.
-const VULKAN_DRIVERS: [(&str, &str); 3] = [("amdgpu", "amd"), ("i915", "intel"), ("xe", "intel")];
+/// Intel's under i915 and under xe, Venus on a virtual machine's virtio-gpu
+/// (sysfs names such a card's device driver by its transport).
+/// `buildroot/external.mk` builds the three, in both images, and
+/// `assert_mesa_runtime` holds each to them (guard
+/// `the_vulkan_table_names_the_drivers_the_image_is_held_to`). ANV runs
+/// Intel's GPUs from Skylake on: an older one is under i915 too, and is
+/// rightly on no list. A virtio-gpu counts where its hypervisor offers it
+/// Vulkan, which the card itself says ([`vulkan_gpus`]).
+const VULKAN_DRIVERS: [(&str, &str); 5] = [("amdgpu", "amd"), ("i915", "intel"), ("xe", "intel"), ("virtio-pci", "virtio"), ("virtio-mmio", "virtio")];
 
 /// The GPU backends of the server's build, by their files in the backends'
 /// directory: Vulkan's for AMD's and Intel's GPUs, CUDA's for NVIDIA's.
@@ -133,6 +137,9 @@ pub(crate) struct Paths {
     /// The kernel's DRM class in sysfs: which driver a render node's device
     /// has.
     pub sys_drm: PathBuf,
+    /// What a virtual machine's own card offers, asked of its render node
+    /// ([`embra_boot::virtual_gpu::ask`]); a test has cards of its own.
+    pub ask_card: crate::display::Ask,
     /// Where the server listens and the keeper asks.
     pub host: String,
     pub port: u16,
@@ -151,6 +158,7 @@ impl Paths {
             backend_dir: PathBuf::from(native::BACKEND_DIR),
             dev: PathBuf::from("/dev"),
             sys_drm: PathBuf::from("/sys/class/drm"),
+            ask_card: virtual_gpu::ask,
             host: native::HOST.to_string(),
             port: native::PORT,
         }
@@ -247,7 +255,10 @@ fn has_nvidia_node(paths: &Paths) -> bool {
 
 /// The render nodes whose GPU one of the image's Vulkan drivers runs
 /// ([`VULKAN_DRIVERS`]), each as `renderD128 (amdgpu)`: sysfs names the
-/// kernel driver of a node's device.
+/// kernel driver of a node's device. A virtual machine's own card is one of
+/// them only where its hypervisor offers it Vulkan: the card is asked, and
+/// one that offers none, or that cannot be asked, runs no model and is
+/// missed by nobody.
 fn vulkan_gpus(paths: &Paths) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(paths.dev.join("dri")) else { return Vec::new() };
     let mut found: Vec<String> = dir
@@ -258,7 +269,16 @@ fn vulkan_gpus(paths: &Paths) -> Vec<String> {
                 return None;
             }
             let driver = std::fs::read_link(paths.sys_drm.join(&name).join("device/driver")).ok()?.file_name()?.to_string_lossy().into_owned();
-            VULKAN_DRIVERS.iter().any(|(kernel, _)| *kernel == driver).then(|| format!("{name} ({driver})"))
+            if !VULKAN_DRIVERS.iter().any(|(kernel, _)| *kernel == driver) {
+                return None;
+            }
+            if let Some(kind) = virtual_gpu::Kind::of_driver(&driver) {
+                let offers_vulkan = (paths.ask_card)(kind, &entry.path()).is_ok_and(|offer| offer.vulkan);
+                if !offers_vulkan {
+                    return None;
+                }
+            }
+            Some(format!("{name} ({driver})"))
         })
         .collect();
     found.sort();
@@ -1011,6 +1031,7 @@ mod tests {
                 backend_dir: dir.join("llama-cpp"),
                 dev: dir.join("dev"),
                 sys_drm: dir.join("sys/class/drm"),
+                ask_card: card_of_the_rig,
                 host: "127.0.0.1".to_string(),
                 port,
             };
@@ -1120,6 +1141,12 @@ mod tests {
             std::fs::create_dir_all(&drivers).unwrap();
             let _ = std::fs::remove_file(device.join("driver"));
             std::os::unix::fs::symlink(&drivers, device.join("driver")).unwrap();
+        }
+
+        /// What the virtual machine's card at `node` offers, in the words
+        /// [`card_of_the_rig`] reads: `vulkan`, `gl`, both, or neither.
+        fn card_offers(&self, node: &str, offer: &str) {
+            std::fs::write(self.paths.dev.join("dri").join(node), offer).unwrap();
         }
 
         /// The machine has an NVIDIA card whose module is loaded: the
@@ -1947,10 +1974,22 @@ mod tests {
         keeper.stop().await;
     }
 
-    /// A render node under a driver the image has no Vulkan driver for (a
-    /// virtual GPU's) asks for nothing: one question a boot, as before.
+    /// The rig's cards: a node's file says what its card offers (`vulkan`,
+    /// `gl`). A node that says `refuses`, and one asked as another kind
+    /// than a virtio-gpu, answers with an error, as a card does whose driver
+    /// is another's.
+    fn card_of_the_rig(kind: virtual_gpu::Kind, node: &Path) -> std::io::Result<virtual_gpu::Offer> {
+        let said = std::fs::read_to_string(node)?;
+        if said.contains("refuses") || !matches!(kind, virtual_gpu::Kind::VirtioGpu) {
+            return Err(std::io::Error::other("the card refuses"));
+        }
+        Ok(virtual_gpu::Offer { gl: said.contains("gl"), vulkan: said.contains("vulkan") })
+    }
+
+    /// A virtual machine's card whose hypervisor offers it no Vulkan asks for
+    /// nothing: one question a boot, as before.
     #[tokio::test]
-    async fn a_render_node_the_image_has_no_vulkan_driver_for_is_asked_about_once_a_boot() {
+    async fn a_virtual_machines_card_that_offers_no_vulkan_is_asked_about_once_a_boot() {
         let rig = Rig::new("gpuvirt", "exec sleep 30");
         rig.has_render_node("renderD128", "virtio-pci");
         rig.program_does("exec sleep 30", NAMES_NONE_ZEN4);
@@ -2023,11 +2062,32 @@ mod tests {
         // No GPU's node: nothing can be missing, whatever the answer says.
         assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), None);
         assert_eq!(missing_gpu(&rig.paths, "", &[], "signal 11"), None);
-        // A render node of a driver the image has no Vulkan driver for: the
-        // same.
-        rig.has_render_node("renderD129", "virtio-pci");
+        // A render node of a driver the image has no Vulkan driver for
+        // (VMware's), and a virtual machine's virtio-gpu that offers no
+        // Vulkan, one that offers OpenGL alone and one that cannot be asked:
+        // the same.
+        rig.has_render_node("renderD129", "vmwgfx");
         assert_eq!(vulkan_gpus(&rig.paths), Vec::<String>::new());
         assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), None);
+        rig.has_render_node("renderD129", "virtio-pci");
+        for offer in ["", "gl", "refuses"] {
+            rig.card_offers("renderD129", offer);
+            assert_eq!(vulkan_gpus(&rig.paths), Vec::<String>::new(), "{offer:?}");
+            assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), None, "{offer:?}");
+        }
+        // One that offers Vulkan is a GPU the image's Venus driver runs a
+        // model on, on either transport: a list without a Vulkan device
+        // leaves it out, not for sure, and the host's GPU on the list is
+        // enough.
+        for (offer, driver) in [("vulkan", "virtio-pci"), ("gl vulkan", "virtio-mmio")] {
+            rig.has_render_node("renderD129", driver);
+            rig.card_offers("renderD129", offer);
+            assert_eq!(vulkan_gpus(&rig.paths), [format!("renderD129 ({driver})")]);
+            assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), unsure(&format!("no Vulkan device is on its list, and the kernel has renderD129 ({driver})")));
+        }
+        let venus = "Available devices:\n  Vulkan0: Virtio-GPU Venus (NVIDIA GeForce RTX 3080 Ti) (12288 MiB, 12000 MiB free)\n";
+        assert_eq!(missing_gpu(&rig.paths, venus, &native::devices_of_answer(venus), "exit code 0"), None);
+        std::fs::remove_file(rig.paths.dev.join("dri/renderD129")).unwrap();
         // amdgpu's and i915's: a list without a Vulkan device leaves them
         // out, not for sure.
         rig.has_render_node("renderD128", "amdgpu");
