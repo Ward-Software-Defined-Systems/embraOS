@@ -64,14 +64,14 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # OpenDocument file, zip their archives, cfb the OLE compound files (.xls,
 # and the formats refused by name). All pure Rust. calamine asks zip for
 # `deflate`, whose flate2 backend is zlib-rs, and the whole build's flate2
-# takes it (William's decision, 2026-11-29). zip at 9.1.2, the last of the
-# line calamine 0.39 asks for (9.1). Since 9.0.5, the fix of
-# RUSTSEC-2026-0548, zip names nix 0.31.3 for macOS and the BSDs, and the lock
-# holds libc at nix's floor, 0.2.186, a move inside the database's tree
-# (William's decision, 2026-11-29). Held below 9.4.2, which names zeroize
-# 1.9, past the 1.8.2 under rustls; the lock holds zopfli at 0.8.3, whose
-# bumpalo, crc32fast and log are the lock's.
-calamine = { version = "0.38", features = ["dates"] }
+# takes it (William's decision, 2026-11-29). calamine at 0.39, the fix of
+# RUSTSEC-2026-0628, asks for zip 9.1: zip at 9.1.2, the last of that line.
+# Since 9.0.5, the fix of RUSTSEC-2026-0548, zip names nix 0.31.3 for macOS
+# and the BSDs, and the lock holds libc at nix's floor, 0.2.186, a move
+# inside the database's tree (William's decision, 2026-11-29). Held below
+# 9.4.2, which names zeroize 1.9, past the 1.8.2 under rustls; the lock
+# holds zopfli at 0.8.3, whose bumpalo, crc32fast and log are the lock's.
+calamine = { version = "0.39", features = ["dates"] }
 zip = { version = "=9.1.2", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 cfb = "0.16"
