@@ -74,6 +74,8 @@ pub const BACKEND_FILE_SUFFIX: &str = ".so";
 pub const BACKEND_QUESTION: [&str; 3] = ["-lv", "5", "--list-devices"];
 /// The words of the loader's line that stand before the file's path.
 const BACKEND_LOADED: &str = "loaded CPU backend from ";
+/// The head of the list of devices in the program's answer.
+const DEVICES_HEAD: &str = "Available devices:";
 /// A backend's name is short: `sapphirerapids` is the longest the builds make.
 const BACKEND_NAME_MAX: usize = 40;
 
@@ -928,6 +930,14 @@ pub fn backend_of_answer(answer: &str) -> Option<&str> {
     })
 }
 
+/// Whether the program's answer to [`BACKEND_QUESTION`] has its list of
+/// devices: the list's head. A program that was ended, or that ended before
+/// it came to its list, has answered nothing about its GPUs, which is
+/// another thing than a list with none on it.
+pub fn answer_has_the_list(answer: &str) -> bool {
+    answer.lines().any(|line| line.trim_end_matches('\r').trim_end() == DEVICES_HEAD)
+}
+
 /// A GPU the model server can run a model on, as its program lists it
 /// (`  Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151) (98304 MiB, 97012 MiB free)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -955,7 +965,7 @@ pub fn devices_of_answer(answer: &str) -> Vec<Device> {
     let mut block = false;
     for line in answer.lines() {
         let line = line.trim_end_matches('\r');
-        if line.trim_end() == "Available devices:" {
+        if line.trim_end() == DEVICES_HEAD {
             block = true;
             continue;
         }
@@ -1668,6 +1678,18 @@ mod tests {
             assert!(devices_of_answer(none).is_empty(), "{none:?}");
             assert_eq!(chosen_device(&devices_of_answer(none)), None);
         }
+    }
+
+    /// A list with none on it and no list at all are two answers: the first
+    /// is the program's word on its GPUs, the second is not.
+    #[test]
+    fn an_answer_says_whether_its_list_came() {
+        let none = "0.01.3 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-haswell.so\nAvailable devices:\r\n  (none)\n";
+        assert!(answer_has_the_list(none) && devices_of_answer(none).is_empty());
+        // A program that was ended before its list: the loader's lines and
+        // no head.
+        let no_list = "0.00.9 I load_backend: loaded CUDA backend from /usr/lib/llama-cpp/libggml-cuda.so\n";
+        assert!(!answer_has_the_list(no_list) && !answer_has_the_list("") && !answer_has_the_list("  Available devices: none\n"));
     }
 
     /// The program's answer as the image's own build gives it, on three

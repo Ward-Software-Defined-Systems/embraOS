@@ -72,25 +72,45 @@ const LOG_LAST_LINE_WINDOW: u64 = 4096;
 /// The kernel ends the process with the highest score first.
 const OOM_SCORE_ADJ: &str = "1000";
 /// How many ticks the program's answer to the backend's question is looked
-/// for before the question is ended. With the CPU backends alone the program
-/// answers in a fraction of a second (20 ms once its files were read, about a
-/// second before). It loads the GPU backends as well, and their libraries
-/// are read first: in a VM's boot an answer took 8 s with Vulkan's and 16 s
-/// with CUDA's as well. One that does not answer is not looked at for the
-/// life of the boot.
+/// for before the question is ended: two minutes. With the CPU backends alone
+/// the program answers in a fraction of a second (20 ms once its files were
+/// read, about a second before). It loads the GPU backends as well, and their
+/// libraries are read first: in a VM's boot an answer took 8 s with Vulkan's
+/// and 16 s with CUDA's as well, from a disk far faster than a USB stick. A
+/// start that waits for the list waits as long as the question runs: the
+/// wait ends at the answer, and a model started on the processor stays there
+/// until its next start.
 pub(crate) const BACKEND_TICKS_MAX: u32 = 24;
 
-/// How many looks a start waits for the program's list of GPUs before it
-/// starts the server on the processor: a minute, well past the answers above,
-/// since the wait ends at the answer and a model started on the processor
-/// stays there until its next start. The list is asked for once a boot; a
-/// question that is ended leaves the list empty, so a wait never begins
-/// twice.
-pub(crate) const DEVICE_WAIT_TICKS: u32 = 12;
+/// How often a start asks the program once more because its last answer left
+/// out a GPU this machine has for it ([`missing_gpu`]). llama.cpp's Vulkan
+/// backend gives up as a whole on any error of its start, so one device's
+/// failure costs the list every device, and nothing in the answer says why.
+/// One more question costs the start one more look.
+pub(crate) const REASKS_A_START: u32 = 1;
+
+/// How many answers of a boot may leave out a GPU that the image perhaps has
+/// no driver to run a model on ([`Missing::sure`]) before the program is
+/// taken at its word: the first is asked about once more, the second stands.
+const UNSURE_MISSES_MAX: u32 = 2;
+
+/// How many lines of an answer that left a GPU out go to the log with it.
+const ANSWER_LINES_LOGGED: usize = 12;
+
+/// The kernel drivers whose GPUs the image's Vulkan drivers run a model on,
+/// each with Mesa's name for its Vulkan driver: RADV on amdgpu's GPUs, ANV on
+/// Intel's under i915 and under xe. `buildroot/external.mk` builds the two,
+/// and `assert_mesa_runtime` holds the image to them (guard
+/// `the_vulkan_table_names_the_drivers_the_x86_64_image_is_held_to`). ANV
+/// runs Intel's GPUs from Skylake on: an older one is under i915 too, and is
+/// rightly on no list.
+const VULKAN_DRIVERS: [(&str, &str); 3] = [("amdgpu", "amd"), ("i915", "intel"), ("xe", "intel")];
 
 /// The GPU backends of the server's build, by their files in the backends'
 /// directory: Vulkan's for AMD's and Intel's GPUs, CUDA's for NVIDIA's.
-const GPU_BACKEND_FILES: [&str; 2] = ["libggml-vulkan.so", "libggml-cuda.so"];
+const VULKAN_BACKEND_FILE: &str = "libggml-vulkan.so";
+const CUDA_BACKEND_FILE: &str = "libggml-cuda.so";
+const GPU_BACKEND_FILES: [&str; 2] = [VULKAN_BACKEND_FILE, CUDA_BACKEND_FILE];
 /// How much of the answer is read: three lines, the loader's among them.
 const BACKEND_ANSWER_MAX: u64 = 64 * 1024;
 
@@ -110,6 +130,9 @@ pub(crate) struct Paths {
     pub backend_dir: PathBuf,
     /// The device nodes: whether the kernel has a GPU's.
     pub dev: PathBuf,
+    /// The kernel's DRM class in sysfs: which driver a render node's device
+    /// has.
+    pub sys_drm: PathBuf,
     /// Where the server listens and the keeper asks.
     pub host: String,
     pub port: u16,
@@ -127,6 +150,7 @@ impl Paths {
             backend_answer: PathBuf::from(native::STATUS_PATH).with_file_name("native-model-backend-answer"),
             backend_dir: PathBuf::from(native::BACKEND_DIR),
             dev: PathBuf::from("/dev"),
+            sys_drm: PathBuf::from("/sys/class/drm"),
             host: native::HOST.to_string(),
             port: native::PORT,
         }
@@ -208,8 +232,86 @@ fn server_program(server: &Path) -> Command {
 /// device).
 fn gpu_may_run(paths: &Paths) -> bool {
     let backend = GPU_BACKEND_FILES.iter().any(|file| paths.backend_dir.join(file).exists());
-    let render = std::fs::read_dir(paths.dev.join("dri")).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")));
-    backend && (render || paths.dev.join("nvidia0").exists())
+    backend && (has_render_node(paths) || has_nvidia_node(paths))
+}
+
+/// The kernel has a DRM render node: a GPU a Vulkan driver may serve.
+fn has_render_node(paths: &Paths) -> bool {
+    std::fs::read_dir(paths.dev.join("dri")).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")))
+}
+
+/// NVIDIA's device is there: embrad loaded its module and made its nodes.
+fn has_nvidia_node(paths: &Paths) -> bool {
+    paths.dev.join("nvidia0").exists()
+}
+
+/// The render nodes whose GPU one of the image's Vulkan drivers runs
+/// ([`VULKAN_DRIVERS`]), each as `renderD128 (amdgpu)`: sysfs names the
+/// kernel driver of a node's device.
+fn vulkan_gpus(paths: &Paths) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(paths.dev.join("dri")) else { return Vec::new() };
+    let mut found: Vec<String> = dir
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("renderD") {
+                return None;
+            }
+            let driver = std::fs::read_link(paths.sys_drm.join(&name).join("device/driver")).ok()?.file_name()?.to_string_lossy().into_owned();
+            VULKAN_DRIVERS.iter().any(|(kernel, _)| *kernel == driver).then(|| format!("{name} ({driver})"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A GPU this machine has for the server's program and its answer leaves
+/// out.
+#[derive(Debug, PartialEq, Eq)]
+struct Missing {
+    /// In words, for the log.
+    what: String,
+    /// The GPU is one the program runs a model on: it is asked about again
+    /// with every start. Otherwise it may be one no driver of the image
+    /// runs a model on, and the program is asked once more and then taken
+    /// at its word for the boot ([`UNSURE_MISSES_MAX`]).
+    sure: bool,
+}
+
+/// What the program's answer leaves out that this machine has for it;
+/// `None` when nothing is missing. Three cases, each read from the kernel's
+/// nodes and from the answer itself:
+///
+/// - The list did not come: the program was ended, or it ended before its
+///   list (`how`).
+/// - NVIDIA's device is there, which embrad makes for a module it loaded,
+///   and the list names no CUDA device.
+/// - The kernel has a render node under a driver the image has a Vulkan
+///   driver for ([`VULKAN_DRIVERS`]), and the list names no Vulkan device.
+///   llama.cpp's Vulkan backend gives up as a whole on any error of its
+///   start, and Vulkan's own loader calls it an error when no driver finds
+///   a GPU: an answer has no line that tells a failure from a machine whose
+///   GPU no driver runs. So this one is not sure.
+fn missing_gpu(paths: &Paths, answer: &str, devices: &[native::Device], how: &str) -> Option<Missing> {
+    let built = |file: &str| paths.backend_dir.join(file).exists();
+    let vulkan = if built(VULKAN_BACKEND_FILE) { vulkan_gpus(paths) } else { Vec::new() };
+    let nvidia = built(CUDA_BACKEND_FILE) && has_nvidia_node(paths);
+    if vulkan.is_empty() && !nvidia {
+        return None;
+    }
+    if !native::answer_has_the_list(answer) {
+        return Some(Missing { what: format!("its list of GPUs did not come ({how})"), sure: true });
+    }
+    let lists = |prefix: &str| devices.iter().any(|d| d.name.starts_with(prefix));
+    let cuda = nvidia && !lists("CUDA");
+    let mut what = Vec::new();
+    if cuda {
+        what.push("no CUDA device is on its list, and NVIDIA's device node is there".to_string());
+    }
+    if !vulkan.is_empty() && !lists("Vulkan") {
+        what.push(format!("no Vulkan device is on its list, and the kernel has {}", vulkan.join(", ")));
+    }
+    (!what.is_empty()).then(|| Missing { what: what.join("; "), sure: cuda })
 }
 
 /// A device in the words of a log line and of `/native`.
@@ -220,16 +322,19 @@ fn device_words(device: Option<&native::Device>) -> String {
     }
 }
 
-/// Which CPU backend the server's loader takes on this processor, as the
-/// server's own program says it. A processor does not change while the
-/// machine runs: once named, it is not asked again in this boot.
+/// Where the question to the server's own program stands: which CPU backend
+/// its loader takes on this processor, and which GPUs it can run a model on.
+/// A processor does not change while the machine runs: a program that named
+/// its backend is asked again only for a GPU its answer left out
+/// ([`missing_gpu`]).
 enum Backend {
     /// Nobody asked yet: the tick that finds a server running asks.
     Unasked,
     /// The question runs: the program, and the ticks it was looked at since.
     Asked(Child, u32),
-    /// The program's answer (`haswell`, `armv8.2_2`).
-    Named(String),
+    /// The program answered and named one (`haswell`, `armv8.2_2`):
+    /// [`Keeper::backend_name`] holds it.
+    Named,
     /// The program named none, or could not be asked. The next start of a
     /// server asks once more.
     Unnamed,
@@ -254,15 +359,29 @@ pub(crate) struct Keeper {
     /// What was last written, so that a tick with nothing new writes nothing.
     published: Option<Status>,
     backend: Backend,
+    /// The backend the program named last, for the status. A processor does
+    /// not change while the machine runs, so the name stands while the
+    /// program is asked again for its GPUs.
+    backend_name: Option<String>,
     /// How many ticks the program's answer is looked for
     /// ([`BACKEND_TICKS_MAX`]; a test sets its own).
     backend_ticks_max: u32,
     /// A model may run on a GPU in this boot (`embra.nativegpu`).
     gpu: bool,
-    /// The GPUs the program listed, once it has answered; `None` before.
+    /// The GPUs the program listed last; `None` before its first answer.
     devices: Option<Vec<native::Device>>,
-    /// How many looks a start has waited for that list.
-    device_ticks: u32,
+    /// The last answer left out a GPU this machine has for it
+    /// ([`missing_gpu`]): the next start asks once more.
+    missed: bool,
+    /// How many answers of this boot left out a GPU that is not sure
+    /// ([`UNSURE_MISSES_MAX`]).
+    unsure_misses: u32,
+    /// How often the start that is due asked once more
+    /// ([`REASKS_A_START`]).
+    reasked_for_start: u32,
+    /// A question had to be ended in this boot: no start waits for one
+    /// again. The program is still asked, beside the server.
+    ended_once: bool,
     /// A server on a GPU ended before it answered: the next start of these
     /// settings is on the processor.
     gpu_failed: bool,
@@ -435,10 +554,14 @@ impl Keeper {
             last_how: String::new(),
             published: None,
             backend: Backend::Unasked,
+            backend_name: None,
             backend_ticks_max: BACKEND_TICKS_MAX,
             gpu,
             devices: None,
-            device_ticks: 0,
+            missed: false,
+            unsure_misses: 0,
+            reasked_for_start: 0,
+            ended_once: false,
             gpu_failed: false,
         }
     }
@@ -453,7 +576,7 @@ impl Keeper {
     pub(crate) fn pids(&self) -> Vec<u32> {
         let asked = match &self.backend {
             Backend::Asked(program, _) => program.id(),
-            Backend::Unasked | Backend::Named(_) | Backend::Unnamed => None,
+            Backend::Unasked | Backend::Named | Backend::Unnamed => None,
         };
         self.pid().into_iter().chain(asked).collect()
     }
@@ -557,26 +680,33 @@ impl Keeper {
         }
     }
 
-    /// Whether a start waits for the program's list of GPUs: on a machine
-    /// that may run a model on a GPU, until the program has answered,
-    /// [`DEVICE_WAIT_TICKS`] looks at most, after which the server starts on
-    /// the processor. The program is asked here when nobody has asked yet.
+    /// Whether a start waits for the program's list of GPUs, on a machine
+    /// that may run a model on one. The program is asked here: for the first
+    /// start of a boot, and once more for a start while its last answer left
+    /// out a GPU this machine has for it ([`REASKS_A_START`]). The start
+    /// waits as long as the question runs, which
+    /// [`Keeper::look_at_the_answer`] bounds. Once a question had to be
+    /// ended, no start of this boot waits again: the program is asked beside
+    /// the server then ([`Keeper::start`]), and its answer serves the start
+    /// after it.
     fn waits_for_the_devices(&mut self) -> bool {
-        if !self.gpu || self.devices.is_some() || !gpu_may_run(&self.paths) {
+        if !self.gpu || self.ended_once || !gpu_may_run(&self.paths) {
             return false;
         }
-        match self.backend {
-            Backend::Unasked | Backend::Unnamed => {
-                self.ask_for_the_backend();
-                self.device_ticks = 0;
-                matches!(self.backend, Backend::Asked(..))
-            }
-            Backend::Asked(..) => {
-                self.device_ticks += 1;
-                self.device_ticks < DEVICE_WAIT_TICKS
-            }
-            Backend::Named(_) => false,
+        if self.devices.is_some() && !self.missed {
+            return false;
         }
+        if matches!(self.backend, Backend::Asked(..)) {
+            return true;
+        }
+        if self.devices.is_some() {
+            if self.reasked_for_start >= REASKS_A_START {
+                return false;
+            }
+            self.reasked_for_start += 1;
+        }
+        self.ask_for_the_backend();
+        matches!(self.backend, Backend::Asked(..))
     }
 
     /// Whether the server ended, and whether one that loads answers by now.
@@ -665,6 +795,7 @@ impl Keeper {
             Ok(None) => {
                 // Killed and collected here: it is this process's child.
                 let _ = program.kill().await;
+                self.ended_once = true;
                 format!("it had not ended after {limit} looks and was ended")
             }
             Err(e) => format!("its state could not be read: {e}"),
@@ -672,27 +803,62 @@ impl Keeper {
         let answer = read_start(&self.paths.backend_answer, BACKEND_ANSWER_MAX);
         let _ = std::fs::remove_file(&self.paths.backend_answer);
         let devices = native::devices_of_answer(&answer);
-        if self.devices.is_none() {
-            let listed: Vec<String> = devices.iter().map(|d| format!("{} ({}, {} MiB{})", d.name, d.description, d.total_mib, if d.unified { ", the machine's memory" } else { "" })).collect();
-            info!("native model: the model server can run a model on {}", if listed.is_empty() { "no GPU".to_string() } else { listed.join(", ") });
+        // A GPU this machine has for the program and the answer leaves out:
+        // said with the answer's own lines, and asked for once more.
+        let missing = if self.gpu { missing_gpu(&self.paths, &answer, &devices, &how) } else { None };
+        self.missed = match &missing {
+            None => false,
+            Some(missing) if missing.sure => true,
+            Some(_) => {
+                self.unsure_misses += 1;
+                self.unsure_misses < UNSURE_MISSES_MAX
+            }
+        };
+        if let Some(missing) = &missing {
+            let server = self.paths.server.display();
+            if self.missed {
+                warn!("native model: asked which GPUs it can run a model on, {server} left out one this machine has: {}; it is asked once more", missing.what);
+                for line in answer.lines().map(str::trim).filter(|line| !line.is_empty()).take(ANSWER_LINES_LOGGED) {
+                    warn!("native model: its answer: {}", native::one_line(line));
+                }
+            } else if self.unsure_misses == UNSURE_MISSES_MAX {
+                info!(
+                    "native model: asked again, {server} says the same ({}); it is taken at its word for this boot: not every GPU of these kernel drivers has a driver in the image that runs a model",
+                    missing.what
+                );
+            }
         }
-        self.devices = Some(devices);
+        if native::answer_has_the_list(&answer) {
+            if self.devices.as_ref() != Some(&devices) {
+                let listed: Vec<String> = devices.iter().map(|d| format!("{} ({}, {} MiB{})", d.name, d.description, d.total_mib, if d.unified { ", the machine's memory" } else { "" })).collect();
+                info!("native model: the model server can run a model on {}", if listed.is_empty() { "no GPU".to_string() } else { listed.join(", ") });
+            }
+            self.devices = Some(devices);
+        } else {
+            // No list: what an earlier answer listed stands, and a start
+            // that waited goes on without one.
+            self.devices.get_or_insert_with(Vec::new);
+        }
         self.backend = match native::backend_of_answer(&answer) {
             Some(name) => {
-                info!(
-                    "native model: on this processor the model server takes the {name} backend ({}/{}{name}{})",
-                    native::BACKEND_DIR,
-                    native::BACKEND_FILE_PREFIX,
-                    native::BACKEND_FILE_SUFFIX
-                );
-                Backend::Named(name.to_string())
+                if self.backend_name.as_deref() != Some(name) {
+                    info!(
+                        "native model: on this processor the model server takes the {name} backend ({}/{}{name}{})",
+                        native::BACKEND_DIR,
+                        native::BACKEND_FILE_PREFIX,
+                        native::BACKEND_FILE_SUFFIX
+                    );
+                    self.backend_name = Some(name.to_string());
+                }
+                Backend::Named
             }
             None => {
                 let said = answer.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("nothing");
                 warn!(
-                    "native model: {} named no backend when asked ({how}; it said: {}); the status carries none",
+                    "native model: {} named no backend when asked ({how}; it said: {}){}",
                     self.paths.server.display(),
-                    native::one_line(said)
+                    native::one_line(said),
+                    if self.backend_name.is_none() { "; the status carries none" } else { "" }
                 );
                 Backend::Unnamed
             }
@@ -735,9 +901,13 @@ impl Keeper {
                     child.id()
                 );
                 self.server = Some(Server { child, wanted, images, ready: false, device });
-                // A program that named no backend is asked once more with
-                // every start: by the tick this start belongs to.
-                if matches!(self.backend, Backend::Unnamed) {
+                self.reasked_for_start = 0;
+                // Asked once more beside this start, by the tick the start
+                // belongs to: a program that named no backend, and one whose
+                // list is still wanted on a machine where no start waits for
+                // it any more.
+                let list_wanted = self.gpu && self.ended_once && (self.missed || self.devices.is_none());
+                if matches!(self.backend, Backend::Unnamed) || (list_wanted && !matches!(self.backend, Backend::Asked(..))) {
                     self.backend = Backend::Unasked;
                 }
             }
@@ -769,10 +939,7 @@ impl Keeper {
         status.pid = if state.runs() { self.pid() } else { None };
         status.images = state.runs() && self.server.as_ref().is_some_and(|server| server.images);
         // The backend is said of a server that runs, once the program named it.
-        status.backend = match &self.backend {
-            Backend::Named(name) if state.runs() => Some(name.clone()),
-            Backend::Named(_) | Backend::Unasked | Backend::Asked(..) | Backend::Unnamed => None,
-        };
+        status.backend = if state.runs() { self.backend_name.clone() } else { None };
         // The GPU is said of a server that runs on one.
         status.device = if state.runs() { self.server.as_ref().and_then(|s| s.device.clone()) } else { None };
         status.exits = self.exits;
@@ -843,6 +1010,7 @@ mod tests {
                 backend_answer: dir.join("run/native-model-backend-answer"),
                 backend_dir: dir.join("llama-cpp"),
                 dev: dir.join("dev"),
+                sys_drm: dir.join("sys/class/drm"),
                 host: "127.0.0.1".to_string(),
                 port,
             };
@@ -932,17 +1100,52 @@ mod tests {
             Keeper::with_paths(true, true, self.paths.clone())
         }
 
-        /// The machine has a GPU: the build's Vulkan backend and a render
-        /// node.
+        /// The machine has an AMD GPU: the build's Vulkan backend, and a
+        /// render node whose device is amdgpu's.
         fn has_gpu(&self) {
+            self.has_render_node("renderD128", "amdgpu");
+        }
+
+        /// The build's Vulkan backend, and a render node whose device has
+        /// the kernel driver `driver`, as sysfs shows it: a link to the
+        /// driver's directory.
+        fn has_render_node(&self, node: &str, driver: &str) {
             std::fs::create_dir_all(&self.paths.backend_dir).unwrap();
             std::fs::write(self.paths.backend_dir.join("libggml-vulkan.so"), b"").unwrap();
             std::fs::create_dir_all(self.paths.dev.join("dri")).unwrap();
-            std::fs::write(self.paths.dev.join("dri/renderD128"), b"").unwrap();
+            std::fs::write(self.paths.dev.join("dri").join(node), b"").unwrap();
+            let device = self.paths.sys_drm.join(node).join("device");
+            let drivers = self.dir.join("sys/bus/pci/drivers").join(driver);
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::create_dir_all(&drivers).unwrap();
+            let _ = std::fs::remove_file(device.join("driver"));
+            std::os::unix::fs::symlink(&drivers, device.join("driver")).unwrap();
+        }
+
+        /// The machine has an NVIDIA card whose module is loaded: the
+        /// build's CUDA backend and NVIDIA's device node.
+        fn has_nvidia(&self) {
+            std::fs::create_dir_all(&self.paths.backend_dir).unwrap();
+            std::fs::write(self.paths.backend_dir.join("libggml-cuda.so"), b"").unwrap();
+            std::fs::create_dir_all(&self.paths.dev).unwrap();
+            std::fs::write(self.paths.dev.join("nvidia0"), b"").unwrap();
         }
 
         fn args(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.join("args")).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+
+        /// What the last start was given after `--device`.
+        fn device_arg(&self) -> String {
+            let args = self.args();
+            args[args.iter().position(|a| a == "--device").expect("--device") + 1].clone()
+        }
+
+        /// What the program does when it is asked, by how often it was
+        /// asked so far: `first` the first `times` times, `later` after.
+        /// The stand-in counts a question before it answers it.
+        fn asked_by_turn(&self, times: usize, first: &str, later: &str) -> String {
+            format!("if [ \"$(wc -l < '{}/questions')\" -le {times} ]; then\n{first}\nelse\n{later}\nfi", self.dir.display())
         }
 
         fn status(&self) -> Status {
@@ -1553,6 +1756,14 @@ mod tests {
     /// backend's line for its device, the list, the loader's line.
     const NAMES_STRIX: &str = "echo '0.00.010.390 D ggml_vulkan: 0 = AMD Radeon 8060S Graphics (RADV GFX1151) (radv) | uma: 1 | fp16: 1' >&2\necho 'Available devices:'\necho '0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-zen4.so' >&2\necho '  Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151) (98304 MiB, 97012 MiB free)'";
 
+    /// The same machine when no Vulkan device came: the processor's backend
+    /// and a list with nothing on it. llama.cpp writes no line that tells a
+    /// Vulkan backend that failed from one that found no GPU.
+    const NAMES_NONE_ZEN4: &str = "echo 'Available devices:'\necho '0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-zen4.so' >&2\necho '  (none)'";
+
+    /// What a machine with an NVIDIA card answers.
+    const NAMES_CUDA: &str = "echo '0.00.9 I load_backend: loaded CUDA backend from /usr/lib/llama-cpp/libggml-cuda.so' >&2\necho 'Available devices:'\necho '0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-haswell.so' >&2\necho '  CUDA0: NVIDIA GeForce RTX 3080 Ti (12288 MiB, 11850 MiB free)'";
+
     /// Tick until the stand-in server has started `count` times. The looks
     /// run out after a minute at the least, which no runner reaches: each
     /// start is a shell's, and the questions before it are too.
@@ -1630,25 +1841,234 @@ mod tests {
         keeper.stop().await;
     }
 
-    /// A program that does not answer holds a start back for
-    /// `DEVICE_WAIT_TICKS` looks, and the server then starts on the
-    /// processor.
+    /// A program that does not answer holds a start back as long as its
+    /// question runs, and the server then starts on the processor with the
+    /// program asked once more beside it. That answer serves the next start,
+    /// which asks nobody and waits for nobody.
     #[tokio::test]
-    async fn the_wait_for_the_list_is_bounded_and_the_server_then_starts_on_the_processor() {
+    async fn a_question_that_has_to_be_ended_holds_one_start_back_and_its_second_answer_serves_the_next() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("gpuwait", "exec sleep 30");
         rig.has_gpu();
-        rig.program_does("exec sleep 30", "exec sleep 30");
+        rig.program_does("exec sleep 30", &rig.asked_by_turn(1, "exec sleep 30", NAMES_STRIX));
         rig.want(Some(&Wanted::new(MODEL)));
-        let mut keeper = rig.patient_keeper();
-        for look in 0..DEVICE_WAIT_TICKS {
+        let mut keeper = rig.keeper();
+        keeper.backend_ticks_max = 4;
+        // The look that asks, and the three the question is left alone for.
+        for look in 0..4 {
             keeper.tick().await;
             assert_eq!((rig.starts(), rig.status().state), (0, ServiceState::Starting), "look {look}");
         }
+        // The look that ends it starts the server, on the processor.
         keeper.tick().await;
         rig.started(1).await;
-        let args = rig.args();
-        assert_eq!(args[args.iter().position(|a| a == "--device").unwrap() + 1], "none");
+        assert_eq!(rig.device_arg(), "none");
+        assert!(keeper.ended_once && keeper.missed, "a list that did not come is one that is missing");
+        // Asked again beside that start, and the server stays where it is.
+        rig.answered(&mut keeper).await;
+        assert_eq!((rig.questions(), rig.starts()), (2, 1));
+        assert!(!keeper.missed);
+        keeper.tick().await;
+        assert_eq!(rig.status().device, None, "a model started on the processor stays there until its next start");
+        // The next start takes the GPU of that answer at once.
+        rig.want(Some(&Wanted { model: MODEL, context: 8_192 }));
+        keeper.tick().await;
+        rig.started(2).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("Vulkan0", 2));
         keeper.stop().await;
+    }
+
+    /// After a question that had to be ended, no start of the boot waits for
+    /// one again: the program is asked beside each start while its list is
+    /// wanted, and the backend it named stays in the status meanwhile.
+    #[tokio::test]
+    async fn no_start_waits_again_after_a_question_was_ended_and_the_backends_name_stays() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("gpuhang", "exec sleep 30");
+        rig.has_gpu();
+        // It names its backend and never comes to its list.
+        let hangs = "echo '0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-zen4.so' >&2\nexec sleep 30";
+        rig.program_does("exec sleep 30", hangs);
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.keeper();
+        keeper.backend_ticks_max = 2;
+        tick_until_started(&rig, &mut keeper, 1).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("none", 2), "the processor, and asked again beside the start");
+        assert!(matches!(keeper.backend, Backend::Asked(..)));
+        assert_eq!(rig.status().backend.as_deref(), Some("zen4"), "the name of the first answer, while the program is asked again");
+        // Other settings: a start at once, in the look that sees them.
+        rig.want(Some(&Wanted { model: MODEL, context: 8_192 }));
+        keeper.tick().await;
+        rig.started(2).await;
+        assert_eq!((rig.status().state, rig.device_arg().as_str()), (ServiceState::Loading, "none"));
+        keeper.stop().await;
+    }
+
+    /// llama.cpp's Vulkan backend gives up as a whole on any error of its
+    /// start. An answer with no Vulkan device, on a machine whose render node
+    /// is amdgpu's, has left the GPU out: the program is asked once more for
+    /// the same start, and the model runs on the GPU the second answer lists.
+    #[tokio::test]
+    async fn a_start_asks_once_more_for_a_gpu_the_answer_left_out_and_takes_the_one_the_second_answer_lists() {
+        let rig = Rig::new("gpumiss", "exec sleep 30");
+        rig.has_gpu();
+        rig.program_does("exec sleep 30", &rig.asked_by_turn(1, NAMES_NONE_ZEN4, NAMES_STRIX));
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        keeper.tick().await;
+        assert_eq!((rig.starts(), rig.status().state), (0, ServiceState::Starting));
+        tick_until_started(&rig, &mut keeper, 1).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("Vulkan0", 2));
+        assert!(!keeper.missed);
+        keeper.tick().await;
+        let status = rig.status();
+        assert_eq!((status.device.map(|d| d.name), status.backend.as_deref()), (Some("Vulkan0".to_string()), Some("zen4")));
+        keeper.stop().await;
+    }
+
+    /// A Vulkan device that is missing twice is the program's word for the
+    /// boot: the image has no driver that runs a model on every GPU under
+    /// these kernel drivers (an Intel GPU from before Skylake). The first
+    /// start costs one more question, and no later start asks or waits.
+    #[tokio::test]
+    async fn a_vulkan_device_that_is_missing_twice_is_the_programs_word_for_the_boot() {
+        let rig = Rig::new("gpugone", "exec sleep 30");
+        rig.has_render_node("renderD128", "i915");
+        rig.program_does("exec sleep 30", NAMES_NONE_ZEN4);
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        tick_until_started(&rig, &mut keeper, 1).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("none", 2));
+        assert!(!keeper.missed && keeper.unsure_misses == UNSURE_MISSES_MAX);
+        rig.want(Some(&Wanted { model: MODEL, context: 8_192 }));
+        keeper.tick().await;
+        rig.started(2).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("none", 2), "no question and no wait at the next start");
+        keeper.stop().await;
+    }
+
+    /// A render node under a driver the image has no Vulkan driver for (a
+    /// virtual GPU's) asks for nothing: one question a boot, as before.
+    #[tokio::test]
+    async fn a_render_node_the_image_has_no_vulkan_driver_for_is_asked_about_once_a_boot() {
+        let rig = Rig::new("gpuvirt", "exec sleep 30");
+        rig.has_render_node("renderD128", "virtio_gpu");
+        rig.program_does("exec sleep 30", NAMES_NONE_ZEN4);
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        keeper.tick().await;
+        assert_eq!((rig.starts(), rig.status().state), (0, ServiceState::Starting), "the first start waits all the same");
+        tick_until_started(&rig, &mut keeper, 1).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("none", 1));
+        assert!(!keeper.missed && keeper.unsure_misses == 0);
+        keeper.stop().await;
+    }
+
+    /// NVIDIA's device node with no CUDA device on the list is a GPU left
+    /// out for sure: one more question for the start, the GPU of the second
+    /// answer, and with a GPU that stays left out one more question at every
+    /// start. `embra.nativegpu=off` asks for nothing of the kind.
+    #[tokio::test]
+    async fn nvidias_device_without_a_cuda_device_on_the_list_is_asked_for_again_at_every_start() {
+        let rig = Rig::new("cudamiss", "exec sleep 30");
+        rig.has_nvidia();
+        rig.program_does("exec sleep 30", &rig.asked_by_turn(1, NAMES_HASWELL, NAMES_CUDA));
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.patient_keeper();
+        tick_until_started(&rig, &mut keeper, 1).await;
+        assert_eq!((rig.device_arg().as_str(), rig.questions()), ("CUDA0", 2));
+        keeper.stop().await;
+
+        let gone = Rig::new("cudagone", "exec sleep 30");
+        gone.has_nvidia();
+        gone.program_does("exec sleep 30", NAMES_HASWELL);
+        gone.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = gone.patient_keeper();
+        tick_until_started(&gone, &mut keeper, 1).await;
+        assert_eq!((gone.device_arg().as_str(), gone.questions()), ("none", 1 + REASKS_A_START as usize));
+        for _ in 0..3 {
+            keeper.tick().await;
+        }
+        assert_eq!(gone.questions(), 2, "nobody is asked while the server runs");
+        gone.want(Some(&Wanted { model: MODEL, context: 8_192 }));
+        tick_until_started(&gone, &mut keeper, 2).await;
+        assert_eq!((gone.device_arg().as_str(), gone.questions()), ("none", 3), "one more question for the next start");
+        assert!(keeper.missed);
+        keeper.stop().await;
+
+        let off = Rig::new("cudaoff", "exec sleep 30");
+        off.has_nvidia();
+        off.program_does("exec sleep 30", NAMES_HASWELL);
+        off.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = Keeper::with_paths(true, false, off.paths.clone());
+        keeper.backend_ticks_max = u32::MAX;
+        keeper.tick().await;
+        off.started(1).await;
+        off.answered(&mut keeper).await;
+        assert!(!keeper.missed, "with the GPU switched off nothing is missing");
+        assert_eq!((off.device_arg().as_str(), off.questions()), ("none", 1));
+        keeper.stop().await;
+    }
+
+    /// What is missing is read from the kernel's nodes and from the answer.
+    #[test]
+    fn a_gpu_is_missing_when_its_node_is_there_and_the_answer_has_nothing_for_it() {
+        let rig = Rig::new("missing", "exit 0");
+        let answer = |script: &str| -> String {
+            script.lines().filter_map(|line| line.strip_prefix("echo '")).map(|rest| rest.split('\'').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+        };
+        let none = answer(NAMES_NONE_ZEN4);
+        let sure = |what: &str| Some(Missing { what: what.to_string(), sure: true });
+        let unsure = |what: &str| Some(Missing { what: what.to_string(), sure: false });
+        // No GPU's node: nothing can be missing, whatever the answer says.
+        assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), None);
+        assert_eq!(missing_gpu(&rig.paths, "", &[], "signal 11"), None);
+        // A render node of a driver the image has no Vulkan driver for: the
+        // same.
+        rig.has_render_node("renderD129", "virtio_gpu");
+        assert_eq!(vulkan_gpus(&rig.paths), Vec::<String>::new());
+        assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), None);
+        // amdgpu's and i915's: a list without a Vulkan device leaves them
+        // out, not for sure.
+        rig.has_render_node("renderD128", "amdgpu");
+        rig.has_render_node("renderD130", "i915");
+        assert_eq!(vulkan_gpus(&rig.paths), ["renderD128 (amdgpu)", "renderD130 (i915)"]);
+        assert_eq!(missing_gpu(&rig.paths, &none, &[], "exit code 0"), unsure("no Vulkan device is on its list, and the kernel has renderD128 (amdgpu), renderD130 (i915)"));
+        let strix = answer(NAMES_STRIX);
+        assert_eq!(missing_gpu(&rig.paths, &strix, &native::devices_of_answer(&strix), "exit code 0"), None, "one Vulkan device on the list is enough");
+        assert_eq!(missing_gpu(&rig.paths, "", &[], "signal 11"), sure("its list of GPUs did not come (signal 11)"));
+        // NVIDIA's node beside them: sure, and each named.
+        rig.has_nvidia();
+        assert_eq!(
+            missing_gpu(&rig.paths, &none, &[], "exit code 0"),
+            sure("no CUDA device is on its list, and NVIDIA's device node is there; no Vulkan device is on its list, and the kernel has renderD128 (amdgpu), renderD130 (i915)")
+        );
+        let cuda = answer(NAMES_CUDA);
+        assert_eq!(
+            missing_gpu(&rig.paths, &cuda, &native::devices_of_answer(&cuda), "exit code 0"),
+            unsure("no Vulkan device is on its list, and the kernel has renderD128 (amdgpu), renderD130 (i915)"),
+            "CUDA's device is on the list"
+        );
+        // Without the build's backend for it, a node asks for nothing.
+        std::fs::remove_file(rig.paths.backend_dir.join("libggml-vulkan.so")).unwrap();
+        assert_eq!(missing_gpu(&rig.paths, &cuda, &native::devices_of_answer(&cuda), "exit code 0"), None);
+    }
+
+    /// The kernel drivers of the table are the ones the x86_64 image has a
+    /// Vulkan driver for: Mesa's names in the image check's own line.
+    #[test]
+    fn the_vulkan_table_names_the_drivers_the_x86_64_image_is_held_to() {
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
+        let line = script.lines().find(|l| l.contains("arch=x86_64 gallium=")).expect("assert_mesa_runtime's x86_64 line");
+        let vulkan: Vec<&str> = line.split("vulkan=\"").nth(1).and_then(|r| r.split('"').next()).expect("its Vulkan list").split(',').collect();
+        for (kernel, mesa) in VULKAN_DRIVERS {
+            assert!(vulkan.contains(&mesa), "{kernel}'s Vulkan driver {mesa} is not in the x86_64 image's ({vulkan:?})");
+        }
+        for mesa in &vulkan {
+            assert!(VULKAN_DRIVERS.iter().any(|(_, m)| m == mesa), "the image builds the Vulkan driver {mesa}, and no kernel driver of the table is its");
+        }
+        let external = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/external.mk")).unwrap();
+        assert!(external.contains(&format!("-Dvulkan-drivers={}", vulkan.join(","))), "buildroot/external.mk builds another list than the image check reads");
     }
 
     #[test]

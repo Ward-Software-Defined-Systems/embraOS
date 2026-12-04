@@ -1564,7 +1564,9 @@ fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint:
 /// but `0` turns accelerated buffers off in the web process, and with them
 /// the GPU painting threads). WebKit's default, which the display console
 /// keeps, paints a page's layers with CPU threads and with GPU threads beside
-/// them; in this image the GL under the GPU ones is software. A 2D canvas
+/// them; the GL under the GPU ones is the display console's own
+/// ([`kiosk_gl_env`]): the card's where the image has one for its driver,
+/// Mesa's software GL on every other card. A 2D canvas
 /// stays on Skia's GPU backend with the switch or without it (WebKit
 /// accelerates a canvas whatever it says, `ImageBufferSkiaAcceleratedBackend.cpp`),
 /// and the terminal and the activity strip are canvases. A display console's
