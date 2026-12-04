@@ -307,7 +307,9 @@ const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider
 /// process tables (a service's command line and environment carry keys),
 /// STATE except the operator's drop-ins and four plain files, the
 /// database's own files, the backups on DATA (each a copy of STATE), and
-/// the workspace SSH key. `Some` names the rule.
+/// the workspace SSH key, the Wi-Fi passphrases as the supplicant is given
+/// them, and the display console's log and profile, which carry the web
+/// console's access token. `Some` names the rule.
 pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     if canonical.starts_with("/proc") {
         return Some("the process tables");
@@ -325,6 +327,13 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     // file is on STATE and refused below, this copy is on the tmpfs.
     if canonical.starts_with(embra_boot::wifi::SECRET_DIR) {
         return Some("the Wi-Fi passphrases");
+    }
+    // The web console's access token as the display console leaves it on
+    // the tmpfs: its launcher logs the address of the page it loads, with
+    // the token, and its browser profile holds what the page stored. The
+    // token's own file is on STATE and refused below.
+    if embra_boot::web_token::left_by_the_display_console(canonical) {
+        return Some("the display console's own files (its log and its profile carry the web console's access token)");
     }
     if let Ok(rest) = canonical.strip_prefix(STATE_ROOT) {
         let mut parts = rest.components();
@@ -644,6 +653,10 @@ mod read_tests {
             ("/embra/state/web-console/token", "the operator's STATE partition"),
             ("/embra/ephemeral/net/secret", "the Wi-Fi passphrases"),
             ("/embra/ephemeral/net/secret/wlan0.conf", "the Wi-Fi passphrases"),
+            ("/embra/ephemeral/embra-kiosk.log", "the display console's own files (its log and its profile carry the web console's access token)"),
+            ("/embra/ephemeral/embra-kiosk.log.prev", "the display console's own files (its log and its profile carry the web console's access token)"),
+            ("/embra/ephemeral/kiosk", "the display console's own files (its log and its profile carry the web console's access token)"),
+            ("/embra/ephemeral/kiosk/data/wpe/storage/x", "the display console's own files (its log and its profile carry the web console's access token)"),
         ] {
             assert_eq!(read_denied(Path::new(path)), Some(reason), "{path}");
         }
@@ -664,6 +677,14 @@ mod read_tests {
             "/embra/state/guardian_declined",
             "/embra/statex/api_key",
             "/procx",
+            // The other services' logs stay readable, and names that only begin like the display console's.
+            "/embra/ephemeral/embrad.log",
+            "/embra/ephemeral/embra-web.log",
+            "/embra/ephemeral/embra-brain.log.prev",
+            "/embra/ephemeral/embra-kiosk.log.prev2",
+            "/embra/ephemeral/embra-kiosk.logs",
+            "/embra/ephemeral/kiosk-notes",
+            "/embra/ephemeral",
         ] {
             assert_eq!(read_denied(Path::new(path)), None, "{path}");
         }
@@ -687,7 +708,7 @@ mod read_tests {
     /// host has no `/embra/state` at all).
     #[tokio::test]
     async fn a_missing_file_under_a_refused_place_is_refused_not_reported_missing() {
-        for path in ["/embra/state/api_key_gemini", "/embra/state/no-such-file", "/embra/data/wardsondb/x"] {
+        for path in ["/embra/state/api_key_gemini", "/embra/state/no-such-file", "/embra/data/wardsondb/x", "/embra/ephemeral/embra-kiosk.log", "/embra/ephemeral/embra-kiosk.log.prev", "/embra/ephemeral/kiosk/data/x"] {
             let err = readable(path).await.unwrap_err();
             assert!(matches!(&err, ReadRefusal::Denied(_)), "{path}: {err}");
             assert!(!err.to_string().contains("not found"), "{path}: {err}");

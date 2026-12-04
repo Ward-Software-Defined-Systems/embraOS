@@ -13,6 +13,13 @@
 //! `STATE_EXCLUDED` and `STATE_KEPT_BY_RESTORE`), so no restored backup
 //! brings back a token that was replaced. The brain's read jail refuses the
 //! directory with the rest of STATE.
+//!
+//! The display console is handed the token in its page's address, and leaves
+//! it in two places of its own on the boot's tmpfs ([`left_by_the_display_console`]):
+//! its launcher logs the address of each page it loads, and its browser
+//! profile keeps what the page stored. The read jail refuses both as it
+//! refuses the token's own file: what a tool reads goes to the model's
+//! provider.
 
 use std::io;
 use std::path::Path;
@@ -29,6 +36,23 @@ pub const TOKEN_NAME: &str = "token";
 pub const ROTATE_NAME: &str = "rotate";
 /// A token's length: 16 bytes of `/dev/urandom` in hex.
 pub const TOKEN_LEN: usize = 32;
+
+/// The display console launcher's log, on the boot's tmpfs. The launcher
+/// (cog) writes the address of each page it loads there, and the first is
+/// the console's own with the token in it. embrad keeps the log of the run
+/// before beside it, under the same name with `.prev`.
+pub const KIOSK_LOG: &str = "/embra/ephemeral/embra-kiosk.log";
+/// The display console's own directory there: its browser profile and its
+/// caches (`HOME` and the XDG directories embrad gives it).
+pub const KIOSK_HOME: &str = "/embra/ephemeral/kiosk";
+
+/// Whether a path is one of the display console's own files, which carry
+/// the token or the session it was exchanged for: the launcher's log, the
+/// log of the run before it, and everything in the console's directory.
+pub fn left_by_the_display_console(path: &Path) -> bool {
+    let log = Path::new(KIOSK_LOG);
+    path == log || path == log.with_extension("log.prev") || path.starts_with(KIOSK_HOME)
+}
 
 /// Whether a text is a token as `mint` makes one.
 pub fn well_formed(token: &str) -> bool {
@@ -184,6 +208,35 @@ fn for_boot_with(dir: &Path, mint: impl FnOnce() -> io::Result<String>) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The display console's own files: the launcher's log, the log of the
+    /// run before it, and its directory with everything in it. A name that
+    /// only begins like one of them is another file.
+    #[test]
+    fn the_display_consoles_log_and_directory_are_its_own_and_no_other_file_is() {
+        for own in [
+            "/embra/ephemeral/embra-kiosk.log",
+            "/embra/ephemeral/embra-kiosk.log.prev",
+            "/embra/ephemeral/kiosk",
+            "/embra/ephemeral/kiosk/cache/wpe/WebKitCache/Version 17/Records/x",
+            "/embra/ephemeral/kiosk/data/wpe/storage",
+        ] {
+            assert!(left_by_the_display_console(Path::new(own)), "{own}");
+        }
+        for other in [
+            "/embra/ephemeral",
+            "/embra/ephemeral/embrad.log",
+            "/embra/ephemeral/embra-web.log",
+            "/embra/ephemeral/embra-kiosk.log.prev.old",
+            "/embra/ephemeral/embra-kiosk.logs",
+            "/embra/ephemeral/embra-kiosk",
+            "/embra/ephemeral/kiosk2/x",
+            "/embra/ephemeral/kiosk.log",
+            "/tmp/embra-kiosk.log",
+        ] {
+            assert!(!left_by_the_display_console(Path::new(other)), "{other}");
+        }
+    }
     use std::path::PathBuf;
 
     const A: &str = "0123456789abcdef0123456789abcdef";

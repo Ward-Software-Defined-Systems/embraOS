@@ -733,7 +733,7 @@ impl Supervisor {
                 Err(_) => Stdio::null(),
             });
         } else {
-            let log_path = format!("/embra/ephemeral/{}.log", svc.def.name);
+            let log_path = service_log_path(&svc.def.name);
             let (out, err) = match service_log(Path::new(&log_path)) {
                 Ok(f) => match f.try_clone() {
                     Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
@@ -1275,7 +1275,7 @@ pub(crate) async fn stop_one(child: &mut tokio::process::Child, name: &str, grac
 /// diagnosis before a halt (#41): the service's stdout and stderr were
 /// redirected to the file, so this is the one place its tail is seen.
 fn dump_log_tail(name: &str, lines: usize) {
-    let log_path = format!("/embra/ephemeral/{}.log", name);
+    let log_path = service_log_path(name);
     match std::fs::read_to_string(&log_path) {
         Ok(log_content) if !log_content.is_empty() => {
             crate::console::emit(&format!("[embrad] DIAG: {} log tail:", name));
@@ -1347,8 +1347,9 @@ fn new_token_lines(token: &str, leases: &[embra_boot::net_lease::Lease], kiosk: 
 /// udev, for libinput's device enumeration under the display console.
 const UDEVD_BIN: &str = "/sbin/udevd";
 /// The display console's writable home, on the ephemeral tmpfs (the root
-/// is read-only; WebKit and fontconfig write caches).
-const KIOSK_HOME: &str = "/embra/ephemeral/kiosk";
+/// is read-only; WebKit and fontconfig write caches). The brain's tools do
+/// not read it (`embra_boot::web_token`).
+const KIOSK_HOME: &str = embra_boot::web_token::KIOSK_HOME;
 /// XDG_RUNTIME_DIR for the display console (0700).
 const XDG_RUNTIME_DIR: &str = "/run/user/0";
 
@@ -1685,9 +1686,16 @@ fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint:
 /// `embra.kioskpaint=cpu` sets the switch for one boot.
 const KIOSK_CPU_PAINT_ENV: &str = "WEBKIT_SKIA_ENABLE_CPU_RENDERING";
 
-/// The display console launcher's log (`start_service` names every
-/// service's log so).
-const KIOSK_LOG: &str = "/embra/ephemeral/embra-kiosk.log";
+/// The display console launcher's log (`service_log_path` names every
+/// service's log so). The brain's tools do not read it: the launcher writes
+/// the console's address there, with the access token
+/// (`embra_boot::web_token`).
+const KIOSK_LOG: &str = embra_boot::web_token::KIOSK_LOG;
+
+/// A service's log on the ephemeral tmpfs: its stdout and stderr.
+fn service_log_path(name: &str) -> String {
+    format!("/embra/ephemeral/{name}.log")
+}
 
 /// How much of a log's head is read for a line a program writes as it
 /// starts.
@@ -2995,6 +3003,12 @@ mod display_console_tests {
         soft.kiosk_log = amd.join("embra-kiosk.log");
         soft.note_kiosk_renderer();
         assert_eq!((soft.kiosk_renderer.clone(), renderer(&soft)), (None, None));
+        // The log read is the one the launcher's output goes to, and the log of
+        // the run before it is the name the brain's tools are refused.
+        assert_eq!(service_log_path("embra-kiosk"), KIOSK_LOG);
+        let mut kept = std::path::PathBuf::from(KIOSK_LOG).into_os_string();
+        kept.push(".prev");
+        assert!(embra_boot::web_token::left_by_the_display_console(Path::new(&kept)), "service_log keeps the run before under a name the tools are refused");
         // A log that cannot be read, one with the words and nothing after them, and one that says it twice: the later.
         assert_eq!(log_head(&amd.join("no-such.log")), None);
         assert_eq!(crate::display::renderer_said("drm: the GLES renderer draws with \n"), None);
