@@ -280,19 +280,37 @@ package_that_compiled() {
     return 1
 }
 
-# packages_naming_builder_dirs <checkout> <target directory>: the packages of
-# BUILD_PATHS_BY_PACKAGE whose file in that directory names one of
-# builder_needles, one a line. Nothing without the directory (a first build)
-# and nothing where there is nothing to look for (a container).
+# packages_naming_builder_dirs <checkout> <target directory> [<strip
+# program>]: the packages of BUILD_PATHS_BY_PACKAGE whose file in that
+# directory names one of builder_needles, one a line. Nothing without the
+# directory (a first build) and nothing where there is nothing to look for (a
+# container). With a strip program a file is judged as the image carries it,
+# stripped as Buildroot strips the target directory when its build ends
+# (STRIPCMD, package/Makefile.in): a build that stopped before that leaves
+# every file with its symbols and debug sections, and in those an aarch64
+# program names the directory the toolchain's own libgcc was built in (its
+# outline atomics come with their line tables), whatever its own package was
+# handed. Read as it lay, WebKit was taken for a package built before the
+# stand-in after every build that stopped, and built again, for an hour and
+# to no effect. A file the program does not take is judged as it is.
 packages_naming_builder_dirs() {
-    local root="$1" tgt="$2" entry pattern f found
+    local root="$1" tgt="$2" strip="${3:-}" entry pattern f found judged tmp rc
     [ -d "$tgt" ] || return 0
     for entry in "${BUILD_PATHS_BY_PACKAGE[@]}"; do
         pattern="${entry%%:*}"
         # shellcheck disable=SC2231  # the pattern expands, on purpose
         for f in "$tgt"/$pattern; do
             [ -f "$f" ] || continue
-            found="$(files_naming_builder_dirs "$root" "$f")" || return 2
+            judged="$f" tmp="" rc=0
+            if [ -n "$strip" ]; then
+                tmp="$(mktemp)" || return 2
+                if "$strip" --remove-section=.comment --remove-section=.note -o "$tmp" "$f" 2>/dev/null; then
+                    judged="$tmp"
+                fi
+            fi
+            found="$(files_naming_builder_dirs "$root" "$judged")" || rc=2
+            [ -z "$tmp" ] || rm -f "$tmp"
+            [ "$rc" = 0 ] || return "$rc"
             [ -n "$found" ] || continue
             printf '%s\n' "${entry##*:}"
             break

@@ -227,6 +227,42 @@ mod tests {
         std::os::unix::fs::symlink("libWPEWebKit-2.0.so.1.6.10", rootfs.join("usr/lib/libWPEWebKit-2.0.so.1")).unwrap();
         assert_eq!(run(&[("HOME", &h)], &["packages_naming_builder_dirs", &c, "rootfs"]), (Some(0), "wpewebkit\n".to_string(), String::new()));
 
+        // With a strip program a file is judged as the image carries it. A
+        // build that stopped inside make leaves the target directory's files
+        // unstripped, and what such a file names of the toolchain's own
+        // build (libgcc's line tables, on aarch64) is in the part strip takes
+        // away: its package was built with the stand-in and is not named.
+        // The stand-in takes Buildroot's own arguments and writes the file
+        // up to its marker.
+        let strip = root.join("strip");
+        std::fs::write(&strip, "#!/bin/sh\n[ \"$1 $2 $3\" = \"--remove-section=.comment --remove-section=.note -o\" ] && [ $# = 5 ] || exit 2\nsed '/^SYMBOLS$/,$d' \"$5\" > \"$4\"\n").unwrap();
+        std::fs::set_permissions(&strip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let strip_path = strip.to_str().unwrap().to_string();
+        let webkit = rootfs.join("usr/lib/libWPEWebKit-2.0.so.1.6.10");
+        let named = |with: Option<&str>| {
+            let mut args = vec!["packages_naming_builder_dirs", c.as_str(), "rootfs"];
+            args.extend(with);
+            run(&[("HOME", &h)], &args)
+        };
+        std::fs::write(&webkit, format!("\u{7f}ELF\0/buildroot/build/wpewebkit-2.50.5/Source/x.cpp\0\nSYMBOLS\n{c}/buildroot-src/output/build/host-gcc-final-14.3.0/build/aarch64-buildroot-linux-gnu/libgcc\0\n")).unwrap();
+        assert_eq!(named(None), (Some(0), "wpewebkit\n".to_string(), String::new()), "read as it lies, the unstripped file names the toolchain's build");
+        assert_eq!(named(Some(&strip_path)), (Some(0), String::new(), String::new()), "stripped, it names nothing: no package to build again");
+        // A file that names the builder in what the image carries is named, stripped or not.
+        std::fs::write(&webkit, format!("\u{7f}ELF\0{c}/buildroot-src/output/build/wpewebkit-2.50.5/Source/x.cpp\0\nSYMBOLS\nx\n")).unwrap();
+        assert_eq!(named(Some(&strip_path)), (Some(0), "wpewebkit\n".to_string(), String::new()));
+        // A file the program does not take is judged as it is, and nothing is left behind in the temporary directory.
+        let failing = root.join("strip-fails");
+        std::fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&webkit, format!("\u{7f}ELF\0x\0\nSYMBOLS\n{c}/buildroot-src/output/build/host-gcc-final-14.3.0/libgcc\0\n")).unwrap();
+        let tmp = root.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp_path = tmp.to_str().unwrap().to_string();
+        assert_eq!(run(&[("HOME", &h), ("TMPDIR", &tmp_path)], &["packages_naming_builder_dirs", &c, "rootfs", failing.to_str().unwrap()]), (Some(0), "wpewebkit\n".to_string(), String::new()));
+        assert_eq!(run(&[("HOME", &h), ("TMPDIR", &tmp_path)], &["packages_naming_builder_dirs", &c, "rootfs", &strip_path]), (Some(0), String::new(), String::new()));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "the stripped copies are removed");
+        std::fs::write(&webkit, format!("\u{7f}ELF\0{c}/buildroot-src/output/build/wpewebkit-2.50.5/Source/x.cpp\0")).unwrap();
+
         // Who a built kernel's banner names, from the header its build wrote.
         let header = root.join("linux/include/generated/compile.h");
         std::fs::create_dir_all(header.parent().unwrap()).unwrap();
@@ -2145,6 +2181,60 @@ mod tests {
             let (ok, said) = run(triple, host);
             assert!(!ok && said.contains("lacks libggml-vulkan.so"), "{triple} on {host}: {said}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `clean_packages_that_name_the_builder` (scripts/lib/image-common.sh)
+    /// on a stand-in Buildroot directory whose last build stopped inside
+    /// make: WebKit's library in the target directory is unstripped and names
+    /// the toolchain's own build in its symbols. Where the configuration
+    /// strips, the file is judged through the toolchain's strip and no
+    /// package is cleaned; a file that names the builder in what the image
+    /// carries is cleaned; a configuration that does not strip is read as it
+    /// lies.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_that_stopped_leaves_no_package_to_build_again() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; clean_buildroot_package() { echo "cleaned: $2"; }; clean_packages_that_name_the_builder "$BUILDROOT_DIR""#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let library = repo.join("scripts/lib/image-common.sh");
+        let root = std::env::temp_dir().join(format!("embra-stopped-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (br, home) = (root.join("br"), root.join("home/ann"));
+        let webkit = br.join("output/target/usr/lib/libWPEWebKit-2.0.so.1.6.10");
+        let strip = br.join("output/host/bin/aarch64-buildroot-linux-gnu-strip");
+        for dir in [webkit.parent().unwrap(), strip.parent().unwrap(), home.as_path()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&strip, "#!/bin/sh\n[ \"$1 $2 $3\" = \"--remove-section=.comment --remove-section=.note -o\" ] && [ $# = 5 ] || exit 2\nsed '/^SYMBOLS$/,$d' \"$5\" > \"$4\"\n").unwrap();
+        std::fs::set_permissions(&strip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let h = home.to_str().unwrap();
+        let run = || {
+            let out = Command::new("bash").current_dir(&repo).env("HOME", h).arg("-c").arg(SHELL).arg("bash").arg(&library).arg(&br).output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        const STRIPS: &str = "BR2_aarch64=y\nBR2_STRIP_strip=y\n";
+        // What the stopped build left: the stand-in in the code, the toolchain's build in the symbols.
+        let unstripped = format!("\u{7f}ELF\0/buildroot/build/wpewebkit-2.50.5/Source/x.cpp\0\nSYMBOLS\n{h}/embraOS/buildroot-src/output/build/host-gcc-final-14.3.0/build/aarch64-buildroot-linux-gnu/libgcc\0\n");
+        std::fs::write(&webkit, &unstripped).unwrap();
+        std::fs::write(br.join(".config"), STRIPS).unwrap();
+        assert_eq!(run(), (true, String::new()), "nothing is cleaned");
+        // A configuration that leaves the image's files unstripped is read as it lies.
+        std::fs::write(br.join(".config"), "BR2_aarch64=y\n# BR2_STRIP_strip is not set\n").unwrap();
+        let (ok, said) = run();
+        assert!(ok && said == "build paths: wpewebkit was built with this host's directory in it; the package builds again from its tarball\ncleaned: wpewebkit\n", "{said}");
+        // A package built before the stand-in is cleaned, as before.
+        std::fs::write(br.join(".config"), STRIPS).unwrap();
+        std::fs::write(&webkit, format!("\u{7f}ELF\0{h}/embraOS/buildroot-src/output/build/wpewebkit-2.50.5/Source/x.cpp\0\nSYMBOLS\nx\n")).unwrap();
+        let (ok, said) = run();
+        assert!(ok && said.ends_with("cleaned: wpewebkit\n"), "{said}");
+        // Without the toolchain's strip (a host directory that is gone) the file is read as it lies.
+        std::fs::write(&webkit, &unstripped).unwrap();
+        std::fs::remove_file(&strip).unwrap();
+        let (ok, said) = run();
+        assert!(ok && said.ends_with("cleaned: wpewebkit\n"), "{said}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

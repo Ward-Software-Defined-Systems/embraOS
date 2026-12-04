@@ -1704,11 +1704,16 @@ assert_gpu_modules() {
 # Called by the image script before it removes the target directory, which
 # is what it reads. WebKit is one of the three, and its build is the longest
 # of the image: this happens once on a tree, and never in a container, whose
-# directories name nobody.
+# directories name nobody. The files are judged as the image carries them,
+# through the toolchain's strip where the last build's configuration strips
+# (BR2_STRIP_strip): a build that stopped inside make left them unstripped,
+# and what an unstripped file names of the toolchain's build is no package's
+# to rebuild (packages_naming_builder_dirs).
 clean_packages_that_name_the_builder() {
-    local br="$1" root pkgs pkg
+    local br="$1" root pkgs pkg strip=""
     root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-    pkgs="$(packages_naming_builder_dirs "$root" "$br/output/target")" || {
+    if grep -q '^BR2_STRIP_strip=y$' "$br/.config" 2>/dev/null; then strip="$(buildroot_tool strip)"; fi
+    pkgs="$(packages_naming_builder_dirs "$root" "$br/output/target" "$strip")" || {
         echo "ERROR: the target directory of the last build could not be read through ($br/output/target)" >&2
         exit 1
     }
