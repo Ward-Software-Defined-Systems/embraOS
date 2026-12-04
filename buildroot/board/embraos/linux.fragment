@@ -74,6 +74,12 @@ CONFIG_CONNECTOR=y
 CONFIG_HYPERV_UTILS=y
 CONFIG_HYPERV_KEYBOARD=y
 CONFIG_DRM_HYPERV=y
+# A device Hyper-V assigns to a virtual machine whole (Discrete Device
+# Assignment: a GPU is one) arrives on a PCI bus of its own, which this
+# driver brings up. Without it the virtual machine never sees the device;
+# with it a card that arrives is a display controller like any other, and
+# embrad loads its module.
+CONFIG_PCI_HYPERV=y
 # DRM itself is named: the arm64 base config builds it as a module, and a
 # driver cannot be built in above its subsystem, so without this line the
 # merge demotes simpledrm, bochs and the Hyper-V driver to modules that
@@ -94,6 +100,30 @@ CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
 CONFIG_HID_HYPERV_MOUSE=y
 CONFIG_VIRTIO_INPUT=y
 CONFIG_DRM_VIRTIO_GPU=y
+# The GPU drivers that are modules on both architectures. embrad loads the
+# one a display controller's device patterns name, before the display
+# console looks for a card (crates/embrad/src/gpu.rs, the list
+# board/embraos/gpu.sh writes), and `embra.gpu=0` on the kernel line loads
+# none.
+#
+# Intel's graphics that i915 does not drive (Lunar Lake, Battlemage, Panther
+# Lake; on an Arm machine an Arc card from Battlemage on): the xe driver, a
+# module since its display exists only in a module build (DRM_XE_DISPLAY
+# depends on DRM_XE=m). It reads its firmware (xe/, i915/) from the rootfs.
+# On x86_64 the platforms i915 drives stay i915's: it is built in and has
+# taken them at boot, before xe is loaded.
+CONFIG_DRM_XE=m
+CONFIG_DRM_XE_DISPLAY=y
+# VMware's virtual GPU (ESXi, Workstation, Fusion): the vmwgfx driver, which
+# sets the video mode of the virtual machine's display and, where 3D is on
+# for the virtual machine, gives it the host's GPU. A module because its
+# probe takes the display over from the firmware's framebuffer before it
+# knows that it can drive the device: embrad loads it only where the driver
+# calls the machine supported (VMware's own hypervisor on x86, VMware's SVGA3
+# device on arm64; embra_boot::gpu::vmwgfx_supported), so that QEMU's and
+# VirtualBox's emulations of the device keep the firmware's framebuffer, and
+# `embra.gpu=0` loads no module and keeps it on VMware too.
+CONFIG_DRM_VMWGFX=m
 CONFIG_IPV6=y
 CONFIG_NF_CONNTRACK=y
 CONFIG_NF_NAT=y

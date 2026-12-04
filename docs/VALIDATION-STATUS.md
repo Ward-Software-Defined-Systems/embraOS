@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-03.
+**As of:** 2026-12-04.
 
 A cell has one of three states:
 
@@ -132,16 +132,19 @@ The display console needs a card the kernel has a driver for. A card without one
 | Hardware | Driver | x86_64 | aarch64 | Validated with |
 |---|---|---|---|---|
 | Intel graphics, up to Meteor Lake | `i915` | Validated | — | the graphics of Celeron J4105 and N5105, Core i7-5500U and Core i9-13900H |
-| Intel graphics, from Lunar Lake on | `xe` (module) | In the image | — | |
-| AMD Radeon | `amdgpu` | Validated | — | the graphics of a Ryzen 5 5560U |
+| Intel graphics, from Lunar Lake on, and an Arc card from Battlemage on | `xe` (module) | In the image | In the image | |
+| AMD Radeon | `amdgpu` (a module on aarch64) | Validated | In the image | the graphics of a Ryzen 5 5560U |
 | AMD Radeon, cards from before `amdgpu` | `radeon` | Validated | — | a laptop's second card, which its driver powers off |
 | NVIDIA, from Turing on | `nvidia` (module) | Validated | — | GeForce RTX 3080 Ti, handed to a QEMU VM by its host |
 | ASPEED management controllers | `ast` | Validated | In the image | AST2400 |
 | Matrox G200 management controllers | `mgag200` | Validated | In the image | G200eW |
 | virtio-gpu | `virtio_gpu` | Validated | Validated | QEMU; Parallels |
+| VMware's virtual GPU | `vmwgfx` (module) | In the image | In the image | |
 | The standard VGA QEMU presents | `bochs` | Validated | In the image | QEMU |
 | Hyper-V's video | `hyperv_drm` | Validated | In the image | Hyper-V |
 | The firmware's framebuffer | `simpledrm` | Validated | Validated | ESXi; Fusion; a board's HDMI output |
+
+A driver that is a module is loaded for the card that asks for it, and `embra.gpu=0` on the kernel line loads none: the card then keeps the firmware's framebuffer, which is how a VMware virtual machine's display was validated. `vmwgfx` is loaded under VMware's own hypervisor alone: another hypervisor's emulation of VMware's card keeps the firmware's framebuffer. A card that Hyper-V assigns to a virtual machine whole (Discrete Device Assignment) arrives as a PCI device of its own and is driven by its row's driver: In the image.
 
 How the display console is drawn, and where a native model runs:
 

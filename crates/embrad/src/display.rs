@@ -418,7 +418,7 @@ mod tests {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/image-common.sh")).unwrap();
         let line = script.lines().find(|l| l.trim_start().starts_with("gallium=\"")).expect("assert_mesa_runtime's line of drivers");
         let gallium = line.split("gallium=\"").nth(1).and_then(|r| r.split('"').next()).expect("its Gallium list");
-        let fragment = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/linux-x86_64.fragment")).unwrap();
+        let fragment = |name: &str| std::fs::read_to_string(format!("{}/../../buildroot/board/embraos/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         for (kernel, gl) in GPU_DRIVERS {
             match gl {
                 Gl::Mesa(mesa) => assert!(gallium.split(',').any(|d| d == *mesa), "{kernel}'s {mesa} is not in the x86_64 image's Gallium drivers ({gallium})"),
@@ -429,10 +429,11 @@ mod tests {
                 }
             }
         }
-        // The kernel drivers: amdgpu and xe by the fragment, i915 by the base
-        // configuration (it builds Intel's alone), nvidia by its recipe.
-        for symbol in ["CONFIG_DRM_AMDGPU=y", "CONFIG_DRM_XE=m"] {
-            assert!(fragment.lines().any(|l| l == symbol), "linux-x86_64.fragment lacks {symbol}");
+        // The kernel drivers: amdgpu by the x86_64 fragment, xe by the shared
+        // one, i915 by the base configuration (it builds Intel's alone),
+        // nvidia by its recipe.
+        for (name, symbol) in [("linux-x86_64.fragment", "CONFIG_DRM_AMDGPU=y"), ("linux.fragment", "CONFIG_DRM_XE=m")] {
+            assert!(fragment(name).lines().any(|l| l == symbol), "{name} lacks {symbol}");
         }
     }
 

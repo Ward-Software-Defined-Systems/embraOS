@@ -1239,10 +1239,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&br);
     }
 
+    /// The GPU modules embrad starts from (`EMBRAOS_GPU_ENTRIES`,
+    /// buildroot/board/embraos/gpu.sh) are each a module by a line of a
+    /// kernel fragment, or NVIDIA's by its recipe, and each has its directory
+    /// of the module tree among the ones the build reads. A fragment makes a
+    /// module of no other graphics driver: nothing would load it. What the
+    /// image check holds each architecture's list to is what those lines
+    /// build there, and the compatibility page has a row for each driver.
+    /// Hyper-V's PCI bus, on which a card assigned to a virtual machine
+    /// arrives, is built in on both.
+    #[test]
+    fn the_gpu_modules_are_modules_by_a_fragment_or_a_recipe() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let script = read("buildroot/board/embraos/gpu.sh");
+        let list = |name: &str| -> Vec<String> {
+            let line = script.lines().find_map(|l| l.strip_prefix(&format!("{name}=\""))).unwrap_or_else(|| panic!("gpu.sh sets {name}"));
+            line.trim_end_matches('"').split_whitespace().map(str::to_string).collect()
+        };
+        let (entries, roots) = (list("EMBRAOS_GPU_ENTRIES"), list("EMBRAOS_GPU_ROOTS"));
+        assert_eq!(entries, ["xe", "amdgpu", "vmwgfx", "nvidia"]);
+        // A driver, its kernel option and its directory in a module tree.
+        const KERNEL: &[(&str, &str, &str)] = &[
+            ("xe", "CONFIG_DRM_XE", "kernel/drivers/gpu/drm/xe/"),
+            ("amdgpu", "CONFIG_DRM_AMDGPU", "kernel/drivers/gpu/drm/amd/amdgpu/"),
+            ("vmwgfx", "CONFIG_DRM_VMWGFX", "kernel/drivers/gpu/drm/vmwgfx/"),
+        ];
+        let symbols = |fragment: &str| -> Vec<(String, String)> {
+            read(&format!("buildroot/board/embraos/{fragment}")).lines().filter_map(|l| l.strip_prefix("CONFIG_")).filter_map(|l| l.split_once('=')).map(|(k, v)| (format!("CONFIG_{k}"), v.to_string())).collect()
+        };
+        let shared = symbols("linux.fragment");
+        assert!(shared.contains(&("CONFIG_PCI_HYPERV".to_string(), "y".to_string())), "the shared fragment builds Hyper-V's PCI bus in");
+        let script_check = read("scripts/lib/image-common.sh");
+        for (arch, own) in [("x86_64", "linux-x86_64.fragment"), ("aarch64", "linux-aarch64.fragment")] {
+            let merged: Vec<(String, String)> = shared.iter().cloned().chain(symbols(own)).collect();
+            let value = |symbol: &str| -> Option<&str> { merged.iter().rev().find(|(k, _)| k == symbol).map(|(_, v)| v.as_str()) };
+            let mut modules: Vec<&str> = Vec::new();
+            for (driver, symbol, root) in KERNEL {
+                assert!(entries.iter().any(|e| e == driver), "{driver} is on embrad's list");
+                assert!(roots.iter().any(|r| r == root), "{driver}'s directory {root} is among the ones the build reads");
+                match value(symbol) {
+                    Some("m") => modules.push(driver),
+                    Some("y") => {}
+                    other => panic!("{symbol} on {arch}: {other:?}; a driver on embrad's list is a module or built in by a fragment line"),
+                }
+            }
+            // No fragment makes a module of another graphics driver.
+            for (symbol, kind) in &merged {
+                if symbol.starts_with("CONFIG_DRM_") && kind == "m" {
+                    assert!(KERNEL.iter().any(|(_, s, _)| s == symbol), "{symbol}=m on {arch}: nothing loads that module (gpu.sh's list)");
+                }
+            }
+            if read(&format!("buildroot/configs/embraos_{arch}_defconfig")).lines().any(|l| l == "BR2_PACKAGE_EMBRA_NVIDIA=y") {
+                assert!(entries.iter().any(|e| e == "nvidia") && roots.iter().any(|r| r == "extra/nvidia/"), "NVIDIA's modules are on the list, with their directory");
+                modules.push("nvidia");
+            }
+            modules.sort_unstable();
+            let held = format!("arch={arch} want=\"{} \"", modules.join(" "));
+            assert!(script_check.contains(&held), "assert_gpu_modules holds {arch} to {modules:?} ({held})");
+        }
+        // xe and vmwgfx are modules on both architectures, by the shared fragment.
+        for symbol in ["CONFIG_DRM_XE", "CONFIG_DRM_VMWGFX"] {
+            assert!(shared.contains(&(symbol.to_string(), "m".to_string())), "{symbol}=m in the shared fragment");
+        }
+        // The compatibility page has a row for each driver on the list.
+        let page = read("docs/VALIDATION-STATUS.md");
+        for driver in &entries {
+            assert!(page.lines().any(|l| l.starts_with('|') && l.contains(&format!("| `{driver}`"))), "docs/VALIDATION-STATUS.md has no row for `{driver}`");
+        }
+    }
+
     /// `assert_gpu_modules` (scripts/lib/image-common.sh), run on a stand-in
-    /// root filesystem: the x86_64 tree as the build makes it passes, each
-    /// missing or wrong piece stops the image with its reason, and the
-    /// aarch64 image carries an empty list and nothing of NVIDIA's.
+    /// root filesystem: the tree of each architecture as the build makes it
+    /// passes (xe, vmwgfx and NVIDIA's on x86_64; xe, vmwgfx and amdgpu, and
+    /// nothing of NVIDIA's, on aarch64), and each missing or wrong piece
+    /// stops the image with its reason.
     #[cfg(unix)]
     #[test]
     fn the_image_check_wants_the_gpu_modules_for_this_kernel_and_nvidias_files() {
@@ -1274,13 +1345,18 @@ mod tests {
         let tree = |arch: &str| {
             let _ = std::fs::remove_dir_all(&root);
             write(&br.join(".config"), &format!("BR2_{arch}=y\n"));
-            if arch == "aarch64" {
-                write(&tgt.join("usr/share/embra/gpu.alias"), "");
-                return;
-            }
-            write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n");
             let magic = "vermagic=6.18.60 SMP preempt mod_unload";
             module("kernel/drivers/gpu/drm/xe/xe.ko", magic);
+            module("kernel/drivers/gpu/drm/vmwgfx/vmwgfx.ko", magic);
+            if arch == "aarch64" {
+                write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d0000E20Bsv*sd*bc03sc*i* xe\nalias pci:v000015ADd00000406sv*sd*bc*sc*i* vmwgfx\nalias pci:v00001002d00007480sv*sd*bc*sc*i* amdgpu\n");
+                module("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko", magic);
+                return;
+            }
+            write(
+                &tgt.join("usr/share/embra/gpu.alias"),
+                "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v000015ADd00000405sv*sd*bc*sc*i* vmwgfx\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n",
+            );
             let fw: Vec<String> = firmware.iter().map(|f| format!("firmware=nvidia/{v}/{f}")).collect();
             module("extra/nvidia/nvidia.ko", &format!("{magic}|version={v}|{}", fw.join("|")));
             for m in ["nvidia-modeset", "nvidia-drm", "nvidia-uvm"] {
@@ -1313,10 +1389,30 @@ mod tests {
         };
         tree("x86_64");
         let (ok, said) = run();
-        assert!(ok && said.contains(&format!("GPU modules: xe and NVIDIA's {v}")) && said.contains("4 firmware files"), "{said}");
+        assert!(ok && said.contains(&format!("GPU modules: xe, vmwgfx and NVIDIA's {v}")) && said.contains("4 firmware files"), "{said}");
 
-        let refused: [(&str, &dyn Fn()); 8] = [
-            ("not xe and nvidia alone", &|| write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v00008086d00002723sv*sd*bc*sc*i* iwlwifi\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n")),
+        let refused: [(&str, &dyn Fn()); 11] = [
+            (
+                "names iwlwifi nvidia vmwgfx xe, not nvidia vmwgfx xe alone, the GPU modules of x86_64",
+                &|| {
+                    write(
+                        &tgt.join("usr/share/embra/gpu.alias"),
+                        "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v00008086d00002723sv*sd*bc*sc*i* iwlwifi\nalias pci:v000015ADd00000405sv*sd*bc*sc*i* vmwgfx\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n",
+                    )
+                },
+            ),
+            // A module the kernel builds in on this architecture has no place on its list.
+            (
+                "names amdgpu nvidia vmwgfx xe, not nvidia vmwgfx xe alone",
+                &|| {
+                    write(
+                        &tgt.join("usr/share/embra/gpu.alias"),
+                        "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v00001002d00007480sv*sd*bc*sc*i* amdgpu\nalias pci:v000015ADd00000405sv*sd*bc*sc*i* vmwgfx\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n",
+                    )
+                },
+            ),
+            ("names nvidia xe, not nvidia vmwgfx xe alone", &|| write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v00008086d000064A0sv*sd*bc03sc*i* xe\nalias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n")),
+            ("kernel/drivers/gpu/drm/vmwgfx/vmwgfx.ko is not in the rootfs", &|| std::fs::remove_file(modules.join("kernel/drivers/gpu/drm/vmwgfx/vmwgfx.ko")).unwrap()),
             ("is built for '6.18.59", &|| module("kernel/drivers/gpu/drm/xe/xe.ko", "vermagic=6.18.59 SMP preempt mod_unload")),
             ("(the recipe's version)", &|| module("extra/nvidia/nvidia-drm.ko", "vermagic=6.18.60 SMP preempt mod_unload|version=600.1.2")),
             ("built before this kernel", &|| at(&br.join("output/build/linux-6.18.60/.stamp_built"), "2026-12-01 13:00:00")),
@@ -1334,10 +1430,28 @@ mod tests {
 
         tree("aarch64");
         let (ok, said) = run();
-        assert!(ok && said.contains("none on this architecture"), "{said}");
-        write(&tgt.join("usr/share/embra/gpu.alias"), "alias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n");
-        let (ok, said) = run();
-        assert!(!ok && said.contains("names modules on an architecture that builds no GPU module"), "{said}");
+        assert!(ok && said.contains("GPU modules: xe, vmwgfx and amdgpu for 6.18.60; nothing of NVIDIA's on this architecture"), "{said}");
+        let refused: [(&str, &dyn Fn()); 6] = [
+            ("names no module, not amdgpu vmwgfx xe alone, the GPU modules of aarch64", &|| write(&tgt.join("usr/share/embra/gpu.alias"), "")),
+            (
+                "names amdgpu nvidia vmwgfx xe, not amdgpu vmwgfx xe alone",
+                &|| {
+                    let list = tgt.join("usr/share/embra/gpu.alias");
+                    let with = format!("{}alias pci:v000010DEd*sv*sd*bc03sc00i00* nvidia\n", std::fs::read_to_string(&list).unwrap());
+                    write(&list, &with)
+                },
+            ),
+            ("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko is not in the rootfs", &|| std::fs::remove_file(modules.join("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko")).unwrap()),
+            ("amdgpu.ko is built for '6.18.59", &|| module("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko", "vermagic=6.18.59 SMP preempt mod_unload aarch64")),
+            ("/usr/bin/nvidia-smi is in a rootfs that does not carry NVIDIA's driver", &|| write(&tgt.join("usr/bin/nvidia-smi"), "")),
+            ("/lib/modules/6.18.60/extra/nvidia is in a rootfs that does not carry NVIDIA's driver", &|| module("extra/nvidia/nvidia.ko", "vermagic=6.18.60 SMP preempt mod_unload")),
+        ];
+        for (reason, change) in refused {
+            tree("aarch64");
+            change();
+            let (ok, said) = run();
+            assert!(!ok && said.contains(reason), "{reason}: {said}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1853,7 +1967,7 @@ mod tests {
             ("rtlwifi", "RTL_CARDS"), ("ath9k", "ATH9K"), ("ath9k_htc", "ATH9K_HTC"), ("ath10k_pci", "ATH10K_PCI"), ("ath11k_pci", "ATH11K_PCI"),
             ("ath12k", "ATH12K"), ("brcmfmac", "BRCMFMAC"),
             ("i915", "DRM_I915"), ("xe", "DRM_XE"), ("amdgpu", "DRM_AMDGPU"), ("radeon", "DRM_RADEON"), ("ast", "DRM_AST"), ("mgag200", "DRM_MGAG200"),
-            ("virtio_gpu", "DRM_VIRTIO_GPU"), ("bochs", "DRM_BOCHS"), ("hyperv_drm", "DRM_HYPERV"), ("simpledrm", "DRM_SIMPLEDRM"),
+            ("vmwgfx", "DRM_VMWGFX"), ("virtio_gpu", "DRM_VIRTIO_GPU"), ("bochs", "DRM_BOCHS"), ("hyperv_drm", "DRM_HYPERV"), ("simpledrm", "DRM_SIMPLEDRM"),
             ("usbhid", "USB_HID"), ("hid-generic", "HID_GENERIC"), ("i8042", "SERIO_I8042"), ("atkbd", "KEYBOARD_ATKBD"), ("psmouse", "MOUSE_PS2"),
             ("i2c-hid-acpi", "I2C_HID_ACPI"), ("rmi_smbus", "RMI4_SMB"), ("hid-multitouch", "HID_MULTITOUCH"), ("hyperv-keyboard", "HYPERV_KEYBOARD"),
             ("hid-hyperv", "HID_HYPERV_MOUSE"), ("tpm_tis", "TCG_TIS"), ("tpm_crb", "TCG_CRB"),
@@ -1878,7 +1992,9 @@ mod tests {
                 continue;
             }
             rows += 1;
-            let module = every_driver_is_a_module || cells[1].contains("(module)");
+            // A driver is built in unless its row says a module: on both
+            // architectures, or on the one it names.
+            let module_on = |arch: &str| every_driver_is_a_module || cells[1].contains("(module)") || cells[1].contains(&format!("(a module on {arch})"));
             let drivers: Vec<&str> = cells[1].split('`').skip(1).step_by(2).collect();
             assert!(!drivers.is_empty(), "a row without a driver: {line}");
             for ((arch, fragment), state) in fragments.iter().zip(&cells[2..4]) {
@@ -1893,7 +2009,7 @@ mod tests {
                     }
                     let symbol = SYMBOLS.iter().find(|(name, _)| name == driver).unwrap_or_else(|| panic!("the page names `{driver}`, and this guard has no symbol for it")).1;
                     match (marked, fragment.get(symbol).map(String::as_str)) {
-                        (true, Some(kind)) => assert_eq!(kind, if module { "m" } else { "y" }, "`{driver}` on {arch}: built in or a module, as its row says"),
+                        (true, Some(kind)) => assert_eq!(kind, if module_on(arch) { "m" } else { "y" }, "`{driver}` on {arch}: built in or a module, as its row says"),
                         (true, None) => panic!("`{driver}` is marked for {arch}, and no fragment that architecture merges names CONFIG_{symbol}: the build would not hold it"),
                         (false, Some(_)) => panic!("`{driver}` has a dash for {arch}, and a fragment that architecture merges names CONFIG_{symbol}"),
                         (false, None) => {}

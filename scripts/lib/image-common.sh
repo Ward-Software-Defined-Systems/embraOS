@@ -747,8 +747,9 @@ assert_kernel_fragments_applied() {
     [ -z "$missing" ] || reject_image "kernel fragment symbols not applied in the built configuration (a dependency the base config lacks: name the subsystem in the fragment):${missing}"
     echo "kernel fragments applied: $count symbols of ${fragments// / + } are in the built configuration"
     # The modules. The wireless drivers and the 802.11 stack under them are
-    # modules on both architectures, and on x86_64 the GPU modules too (xe,
-    # NVIDIA's): the ones the OS loads (embrad, from
+    # modules on both architectures, and so are the GPU modules (xe and
+    # vmwgfx on both, NVIDIA's on x86_64, amdgpu on aarch64): the ones the OS
+    # loads (embrad, from
     # /usr/share/embra/wireless.alias and gpu.alias). On x86_64 nothing else
     # may be one: the ten the base config built as modules are built in by
     # the fragments, so every module in the rootfs is one of those or
@@ -756,7 +757,9 @@ assert_kernel_fragments_applied() {
     # base config keeps its own modules (1383 of them, 71 MB under
     # lib/modules, on the Apple Silicon build of 2026-11-09). Its own wireless
     # drivers are on embrad's list like the fragment's, and the build holds
-    # them to their firmware the same way; nothing loads the others.
+    # them to their firmware the same way; nothing loads the others, a GPU
+    # driver among them included (board/embraos/gpu.sh names the ones embrad
+    # starts from).
     local moddir="$BUILDROOT_DIR/output/target/lib/modules/$LINUX_KERNEL_VERSION" wireless
     # shellcheck source=/dev/null
     . buildroot/board/embraos/wireless.sh
@@ -771,7 +774,7 @@ assert_kernel_fragments_applied() {
         gpus="$(embraos_gpu_modules "$moddir" | wc -l)"
         echo "kernel modules: $(find "$moddir" -name '*.ko' | wc -l) on x86_64, each a wireless driver, a GPU module or something one depends on ($wireless wireless drivers, $gpus GPU modules)"
     else
-        echo "kernel modules: $wireless wireless drivers among the base configuration's modules"
+        echo "kernel modules: $wireless wireless drivers and $(embraos_gpu_modules "$moddir" | wc -l) GPU modules among the base configuration's modules"
     fi
 }
 
@@ -1606,38 +1609,38 @@ nvidia_version() {
 }
 
 # assert_gpu_modules <target dir>: the GPU modules embrad loads, as the build
-# made them (board/embraos/gpu.sh, package/embra-nvidia). On x86_64: the list
-# /usr/share/embra/gpu.alias names xe and nvidia and no other module; xe and
-# NVIDIA's four modules are built for this kernel (vermagic), NVIDIA's at the
-# release the recipe pins and after the kernel was built
-# (clean_modules_built_before_the_kernel); every firmware file nvidia names
-# is on the rootfs; NVIDIA's libraries are under /usr/lib with the links their
-# sonames ask for; glvnd's vendor file and EGL's platform files name a
-# library that is there; Mesa's libgbm finds NVIDIA's backend for a card of
-# nvidia-drm; nvidia-smi is there; NVIDIA's licence is the installer's. On
-# aarch64 the list is empty and no file of NVIDIA's is in the rootfs. What the
-# libraries load in turn is assert_rootfs_programs_load's.
+# made them (board/embraos/gpu.sh, the kernel fragments, package/embra-nvidia).
+# The list /usr/share/embra/gpu.alias names the modules of the architecture
+# and no other: xe, vmwgfx and nvidia on x86_64, where amdgpu is built in;
+# xe, vmwgfx and amdgpu on aarch64. Each is built for this kernel (vermagic).
+# On x86_64 NVIDIA's four modules are at the release the recipe pins and were
+# built after the kernel (clean_modules_built_before_the_kernel); every
+# firmware file nvidia names is on the rootfs; NVIDIA's libraries are under
+# /usr/lib with the links their sonames ask for; glvnd's vendor file and
+# EGL's platform files name a library that is there; Mesa's libgbm finds
+# NVIDIA's backend for a card of nvidia-drm; nvidia-smi is there; NVIDIA's
+# licence is the installer's. On aarch64 no file of NVIDIA's is in the
+# rootfs. What the libraries load in turn is assert_rootfs_programs_load's.
 assert_gpu_modules() {
-    local tgt="$1" moddir list names version ko vermagic v fw name f lib json built kernel
+    local tgt="$1" moddir list names want kos arch version="" ko vermagic v fw name f lib json built kernel
     # shellcheck source=/dev/null
     . buildroot/board/embraos/gpu.sh
     moddir="$tgt/lib/modules/$LINUX_KERNEL_VERSION"
     list="$tgt/usr/share/embra/gpu.alias"
     [ -f "$list" ] || reject_image "the rootfs has no /usr/share/embra/gpu.alias (post_build.sh writes it, empty where no GPU module is built)"
-    if ! grep -q '^BR2_x86_64=y$' "$BUILDROOT_DIR/.config"; then
-        [ ! -s "$list" ] || reject_image "/usr/share/embra/gpu.alias names modules on an architecture that builds no GPU module"
-        for f in "$tgt/usr/share/licenses/nvidia" "$tgt/usr/bin/nvidia-smi" "$tgt/lib/firmware/nvidia"; do
-            [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in a rootfs that does not carry NVIDIA's driver"
-        done
-        echo "GPU modules: none on this architecture (an empty list)"
-        return 0
+    if grep -q '^BR2_x86_64=y$' "$BUILDROOT_DIR/.config"; then
+        arch=x86_64 want="nvidia vmwgfx xe "
+        kos="kernel/drivers/gpu/drm/xe/xe.ko kernel/drivers/gpu/drm/vmwgfx/vmwgfx.ko extra/nvidia/nvidia.ko extra/nvidia/nvidia-modeset.ko extra/nvidia/nvidia-drm.ko extra/nvidia/nvidia-uvm.ko"
+        version="$(nvidia_version)"
+        [ -n "$version" ] || reject_image "buildroot/package/embra-nvidia/embra-nvidia.mk names no version (EMBRA_NVIDIA_VERSION = <x.y.z>)"
+    else
+        arch=aarch64 want="amdgpu vmwgfx xe "
+        kos="kernel/drivers/gpu/drm/xe/xe.ko kernel/drivers/gpu/drm/vmwgfx/vmwgfx.ko kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
     fi
     names="$(awk '{print $3}' "$list" | LC_ALL=C sort -u | tr '\n' ' ')"
     [ -n "$names" ] || names="no module "
-    [ "$names" = "nvidia xe " ] || reject_image "/usr/share/embra/gpu.alias names ${names% }, not xe and nvidia alone (board/embraos/gpu.sh)"
-    version="$(nvidia_version)"
-    [ -n "$version" ] || reject_image "buildroot/package/embra-nvidia/embra-nvidia.mk names no version (EMBRA_NVIDIA_VERSION = <x.y.z>)"
-    for ko in kernel/drivers/gpu/drm/xe/xe.ko extra/nvidia/nvidia.ko extra/nvidia/nvidia-modeset.ko extra/nvidia/nvidia-drm.ko extra/nvidia/nvidia-uvm.ko; do
+    [ "$names" = "$want" ] || reject_image "/usr/share/embra/gpu.alias names ${names% }, not ${want% } alone, the GPU modules of $arch (board/embraos/gpu.sh, the kernel fragments)"
+    for ko in $kos; do
         [ -f "$moddir/$ko" ] || reject_image "lib/modules/$LINUX_KERNEL_VERSION/$ko is not in the rootfs"
         vermagic="$(modinfo_field "$moddir/$ko" vermagic)"
         case "$vermagic" in
@@ -1651,6 +1654,13 @@ assert_gpu_modules() {
                 ;;
         esac
     done
+    if [ "$arch" != x86_64 ]; then
+        for f in "$tgt/usr/share/licenses/nvidia" "$tgt/usr/bin/nvidia-smi" "$tgt/lib/firmware/nvidia" "$moddir/extra/nvidia"; do
+            [ ! -e "$f" ] || reject_image "/${f#"$tgt"/} is in a rootfs that does not carry NVIDIA's driver"
+        done
+        echo "GPU modules: xe, vmwgfx and amdgpu for $LINUX_KERNEL_VERSION; nothing of NVIDIA's on this architecture"
+        return 0
+    fi
     built="$BUILDROOT_DIR/output/build/embra-nvidia-$version/.stamp_built"
     kernel="$BUILDROOT_DIR/output/build/linux-$LINUX_KERNEL_VERSION/.stamp_built"
     { [ -e "$built" ] && [ -e "$kernel" ] && ! [ "$kernel" -nt "$built" ]; } \
@@ -1676,7 +1686,7 @@ assert_gpu_modules() {
     [ -x "$tgt/usr/bin/nvidia-smi" ] || reject_image "/usr/bin/nvidia-smi is not in the rootfs: the GPU meter reads NVIDIA's GPUs through it"
     cmp -s "$tgt/usr/share/licenses/nvidia/LICENSE" "$BUILDROOT_DIR/output/build/embra-nvidia-$version/LICENSE" \
         || reject_image "/usr/share/licenses/nvidia/LICENSE is not the licence inside NVIDIA's installer of $version"
-    echo "GPU modules: xe and NVIDIA's $version (nvidia, nvidia-modeset, nvidia-drm, nvidia-uvm) for $LINUX_KERNEL_VERSION, $(echo "$fw" | wc -l) firmware files, CUDA, NVML, EGL and GBM with NVIDIA's licence"
+    echo "GPU modules: xe, vmwgfx and NVIDIA's $version (nvidia, nvidia-modeset, nvidia-drm, nvidia-uvm) for $LINUX_KERNEL_VERSION, $(echo "$fw" | wc -l) firmware files, CUDA, NVML, EGL and GBM with NVIDIA's licence"
 }
 
 # clean_packages_that_name_the_builder <buildroot dir>: a package whose file

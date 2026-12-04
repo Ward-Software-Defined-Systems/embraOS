@@ -5,7 +5,10 @@
 //! finds the display controllers of the machine (PCI devices of class 03)
 //! that no driver has taken and one asks for (an Intel GPU i915 drives is
 //! also on xe's list), and starts each module's first load, without
-//! waiting: the network and the clock come up meanwhile. A module's loads
+//! waiting: the network and the clock come up meanwhile. vmwgfx is loaded
+//! only on a machine its driver calls supported
+//! (`embra_boot::gpu::vmwgfx_supported`): elsewhere its device keeps the
+//! firmware's framebuffer. A module's loads
 //! run one after another (NVIDIA's `nvidia_uvm` after `nvidia_drm`, both of
 //! which load `nvidia`: two loads of one module at once would see each
 //! other's failure as `EBUSY`), and none after one that failed. [`settle`], just before the
@@ -19,7 +22,7 @@
 //! The machine is behind [`Host`]. Nothing here unwraps or indexes: a panic
 //! on PID 1 halts the machine.
 
-use embra_boot::gpu::Node;
+use embra_boot::gpu::{Machine, Node};
 use embra_boot::BootMode;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -43,6 +46,9 @@ pub trait Host {
     fn has_driver(&mut self, address: &str) -> bool;
     /// Whether a pattern of the list matches a device (`fnmatch`).
     fn pattern_matches(&self, pattern: &str, modalias: &str) -> bool;
+    /// The machine as vmwgfx's own test of it reads: the architecture, and
+    /// on x86 the hypervisor's name.
+    fn machine(&mut self) -> Machine;
     /// `modprobe <words>`, started and not waited for: a handle.
     fn start_modprobe(&mut self, words: &[String]) -> Option<u32>;
     /// Whether a started `modprobe` has ended, and how: `None` while it
@@ -112,6 +118,10 @@ impl Queue {
     }
 }
 
+/// VMware's driver, the one module of the list that is not loaded on every
+/// machine whose device asks for it.
+const VMWGFX: &str = "vmwgfx";
+
 /// How long a device's card is waited for once every `modprobe` has ended:
 /// a module probes its devices as it loads, so a card that is not there by
 /// then has failed, and the boot does not wait out [`embra_boot::gpu::SETTLE`] for it.
@@ -130,6 +140,11 @@ pub fn start(host: &mut dyn Host) -> Option<Loading> {
         }
         let wanted = embra_boot::wifi::modules_for(&aliases, &modalias, |p, m| host.pattern_matches(p, m));
         if wanted.is_empty() {
+            continue;
+        }
+        // VMware's device asks for vmwgfx and for nothing else.
+        if wanted.iter().any(|module| module == VMWGFX) && !embra_boot::gpu::vmwgfx_supported(&host.machine(), &modalias) {
+            info!("GPU {address}: {VMWGFX} is not loaded: its driver supports VMware's own hypervisor and, on arm64, VMware's SVGA3 device; the display keeps the firmware's framebuffer");
             continue;
         }
         info!("GPU {address}: module {}", wanted.join(", "));
@@ -248,6 +263,24 @@ impl ThisMachine {
 
 const MODPROBE: &str = "/sbin/modprobe";
 
+/// This machine, for vmwgfx's rule: on x86 the hypervisor's name, read from
+/// CPUID as the kernel reads it (leaf 1's hypervisor bit, then leaf
+/// 0x4000_0000), and none on a machine that runs under no hypervisor.
+#[cfg(target_arch = "x86_64")]
+fn this_machine() -> Machine {
+    use std::arch::x86_64::__cpuid;
+    const HYPERVISOR_BIT: u32 = 1 << 31;
+    Machine::X86((__cpuid(1).ecx & HYPERVISOR_BIT != 0).then(|| {
+        let leaf = __cpuid(0x4000_0000);
+        embra_boot::gpu::hypervisor_name(leaf.ebx, leaf.ecx, leaf.edx)
+    }))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn this_machine() -> Machine {
+    Machine::Arm64
+}
+
 impl Host for ThisMachine {
     fn aliases(&mut self) -> String {
         std::fs::read_to_string(embra_boot::gpu::ALIAS_PATH).unwrap_or_default()
@@ -269,6 +302,10 @@ impl Host for ThisMachine {
         };
         // SAFETY: two NUL-terminated strings that live across the call.
         unsafe { libc::fnmatch(pattern.as_ptr(), modalias.as_ptr(), 0) == 0 }
+    }
+
+    fn machine(&mut self) -> Machine {
+        this_machine()
     }
 
     /// Started with the helpers' lock held and its pid on their list, as a
@@ -384,6 +421,7 @@ mod tests {
         proc_devices: String,
         minors: Vec<u32>,
         made: Vec<Node>,
+        machine: Machine,
     }
 
     impl Fake {
@@ -401,6 +439,7 @@ mod tests {
                 proc_devices: String::new(),
                 minors: Vec::new(),
                 made: Vec::new(),
+                machine: Machine::X86(None),
             }
         }
         fn ended(&self, what: &str) -> Option<bool> {
@@ -419,6 +458,9 @@ mod tests {
         fn pattern_matches(&self, pattern: &str, modalias: &str) -> bool {
             // Enough for these patterns: a prefix before the first `*`.
             modalias.starts_with(pattern.split('*').next().unwrap_or(""))
+        }
+        fn machine(&mut self) -> Machine {
+            self.machine.clone()
         }
         fn start_modprobe(&mut self, words: &[String]) -> Option<u32> {
             self.started.push(words.join(" "));
@@ -464,6 +506,36 @@ mod tests {
     const RTX_SOUND: (&str, &str) = ("0000:08:00.1", "pci:v000010DEd00001AEFsv00001458sd00004087bc04sc03i00");
     const AMD: (&str, &str) = ("0000:c5:00.0", "pci:v00001002d00001586sv00001D05sd00006036bc03sc80i00");
     const ALDER_LAKE: (&str, &str) = ("0000:00:02.0", "pci:v00008086d000046A6sv00001028sd00000B19bc03sc00i00");
+
+    /// VMware's driver is loaded for VMware's device under VMware's own
+    /// hypervisor and, on arm64, for the SVGA3 device; under any other
+    /// hypervisor that presents the device, and on arm64 for the older one,
+    /// nothing is loaded and the device is not waited for: it keeps the
+    /// firmware's framebuffer. Another module of the same boot is loaded
+    /// all the same.
+    #[test]
+    fn vmwares_driver_is_loaded_under_vmwares_hypervisor_and_nowhere_else() {
+        const LIST: &str = "alias pci:v000015ADd00000405sv*sd*bc*sc*i* vmwgfx\nalias pci:v000015ADd00000406sv*sd*bc*sc*i* vmwgfx\nalias pci:v000010DEd*sv*sd*bc03sc*i* nvidia\n";
+        const SVGA2: (&str, &str) = ("0000:00:0f.0", "pci:v000015ADd00000405sv000015ADsd00000405bc03sc00i00");
+        const SVGA3: (&str, &str) = ("0000:00:0f.0", "pci:v000015ADd00000406sv000015ADsd00000406bc03sc00i00");
+        let boot = |machine: Machine, devices: &[(&str, &str)]| {
+            let mut host = Fake::new(LIST, devices);
+            host.machine = machine;
+            let loading = start(&mut host);
+            let waited_for = loading.as_ref().map(|l| l.devices.clone()).unwrap_or_default();
+            (host.started, waited_for)
+        };
+        let x86 = |name: &str| Machine::X86(Some(name.to_string()));
+        assert_eq!(boot(x86("VMwareVMware"), &[SVGA2]), (vec!["vmwgfx".to_string()], vec!["0000:00:0f.0".to_string()]));
+        for other in [x86("KVMKVMKVM"), x86("VBoxVBoxVBox"), Machine::X86(None)] {
+            assert_eq!(boot(other.clone(), &[SVGA2]), (Vec::new(), Vec::new()), "{other:?}");
+        }
+        assert_eq!(boot(Machine::Arm64, &[SVGA3]).0, ["vmwgfx"]);
+        assert_eq!(boot(Machine::Arm64, &[SVGA2]), (Vec::new(), Vec::new()));
+        // A card handed to a QEMU VM beside QEMU's emulation of VMware's device.
+        assert_eq!(boot(x86("KVMKVMKVM"), &[SVGA2, RTX]), (vec!["nvidia_drm modeset=1 fbdev=1".to_string()], vec![RTX.0.to_string()]));
+        assert_eq!(boot(x86("VMwareVMware"), &[SVGA2, RTX]).0, ["vmwgfx", "nvidia_drm modeset=1 fbdev=1"]);
+    }
 
     /// The modules a display controller asks for are loaded, NVIDIA's core
     /// through nvidia-drm, then uvm; a device that is no display,

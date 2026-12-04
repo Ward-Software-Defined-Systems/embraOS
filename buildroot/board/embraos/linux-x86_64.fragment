@@ -90,17 +90,8 @@ CONFIG_INTEL_IDLE=y
 # kernel line keeps the firmware's framebuffer in place of either driver.
 CONFIG_DRM_AMDGPU=y
 CONFIG_DRM_AMD_DC=y
-# Intel's graphics that i915 does not drive (Lunar Lake, Battlemage, Panther
-# Lake): the xe driver, as a module, since its display exists only in a
-# module build (DRM_XE_DISPLAY depends on DRM_XE=m). embrad loads it for a
-# display controller its device patterns name, before the display console
-# looks for a card (crates/embrad/src/gpu.rs, the list board/embraos/gpu.sh
-# writes), and it reads its firmware (xe/, i915/) from the rootfs. The
-# platforms i915 drives stay i915's: it is built in and has taken them at
-# boot, before xe is loaded. `embra.gpu=0` on the kernel line loads no GPU
-# module.
-CONFIG_DRM_XE=m
-CONFIG_DRM_XE_DISPLAY=y
+# Intel's graphics that i915 does not drive are the xe driver's, a module
+# on both architectures: the shared fragment names it, with VMware's.
 # The Radeons from before amdgpu: the radeon driver, for the cards and the
 # processors' graphics up to the Southern Islands and Sea Islands families
 # (a laptop's second card of those years is one). The kernel still gives

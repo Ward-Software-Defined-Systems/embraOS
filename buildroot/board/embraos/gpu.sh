@@ -6,27 +6,36 @@
 #
 #   gpu.sh <function> <arguments>
 #
-# The image builds its GPU drivers into the kernel but two
+# The image builds its GPU drivers into the kernel but these
 # (crates/embra-boot/src/gpu.rs says why): Intel's xe, whose display exists
-# only in a module build, and NVIDIA's open kernel modules
-# (package/embra-nvidia), which are not in the kernel's tree. embrad loads the
-# one a display controller asks for, from a list of their device patterns
-# that is written here, before the display console looks for a card; each
-# module then asks for its firmware, which is on the root filesystem.
+# only in a module build; VMware's vmwgfx, which takes the firmware's
+# framebuffer away before it knows that it can drive the device (embrad
+# loads it under VMware's own hypervisor alone); amdgpu on
+# aarch64, whose firmware would fill the boot's archive; and NVIDIA's open
+# kernel modules (package/embra-nvidia), which are not in the kernel's tree.
+# embrad loads the one a display controller asks for, from a list of their
+# device patterns that is written here, before the display console looks for
+# a card; each module then asks for its firmware, which is on the root
+# filesystem.
 #
 # Every function reads the tree it is given and prints to standard output;
 # none of them depends on the build host's own modinfo or kmod.
 
 # The directories of a module tree that hold the GPU modules embrad loads:
-# xe's in the kernel's tree, NVIDIA's where its recipe installs them.
-EMBRAOS_GPU_ROOTS="kernel/drivers/gpu/drm/xe/ extra/nvidia/"
+# xe's, amdgpu's and vmwgfx's in the kernel's tree, NVIDIA's where its recipe
+# installs them. A tree lacks the directory of a driver its kernel builds in
+# (amdgpu on x86_64) or its image does not carry.
+EMBRAOS_GPU_ROOTS="kernel/drivers/gpu/drm/xe/ kernel/drivers/gpu/drm/amd/amdgpu/ kernel/drivers/gpu/drm/vmwgfx/ extra/nvidia/"
 
-# The modules embrad starts from, one for each driver: xe, and nvidia, whose
-# nvidia-drm, nvidia-modeset and nvidia-uvm embrad reaches through it
-# (embra_boot::gpu::loads). nvidia-drm declares the same PCI patterns as
-# nvidia: on the list it would be loaded a second time, without the options
-# embrad gives it, and the load that came first would decide them.
-EMBRAOS_GPU_ENTRIES="xe nvidia"
+# The modules embrad starts from, one for each driver: xe, amdgpu, vmwgfx,
+# and nvidia, whose nvidia-drm, nvidia-modeset and nvidia-uvm embrad reaches
+# through it (embra_boot::gpu::loads). nvidia-drm declares the same PCI
+# patterns as nvidia: on the list it would be loaded a second time, without
+# the options embrad gives it, and the load that came first would decide
+# them. Guard the_gpu_modules_are_modules_by_a_fragment_or_a_recipe
+# (embra-boot) holds each name to the kernel option or the recipe that makes
+# it a module.
+EMBRAOS_GPU_ENTRIES="xe amdgpu vmwgfx nvidia"
 
 # embraos_gpu_modules <module tree>: the GPU modules under those directories,
 # by the names modules.alias gives them (underscores), one a line.
