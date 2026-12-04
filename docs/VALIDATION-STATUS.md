@@ -101,7 +101,7 @@ A machine may hold more than one installed disk: each boots as itself.
 | NVIDIA and Mellanox ConnectX | `mlx4_en`, `mlx5_core` | In the image | In the image | |
 | Marvell AQtion | `atlantic` | In the image | In the image | |
 | Qualcomm Atheros Killer and AR81xx | `alx` | In the image | In the image | |
-| USB Ethernet adapters | `r8152`, `ax88179_178a`, `asix`, `cdc_ether`, `cdc_ncm` | In the image | In the image | |
+| USB Ethernet adapters | `r8152`, `ax88179_178a`, `asix`, `cdc_ether`, `cdc_ncm` | Validated | In the image | AX88179A, through `cdc_ncm` |
 | virtio cards | `virtio_net` | Validated | Validated | QEMU |
 | VMware's VMXNET3 | `vmxnet3` | Validated | In the image | ESXi |
 | Hyper-V's network adapter | `hv_netvsc` | Validated | In the image | Hyper-V |
@@ -135,9 +135,9 @@ The display console needs a card the kernel has a driver for. A card without one
 | Intel graphics, from Lunar Lake on | `xe` (module) | In the image | — | |
 | AMD Radeon | `amdgpu` | Validated | — | the graphics of a Ryzen 5 5560U |
 | AMD Radeon, cards from before `amdgpu` | `radeon` | Validated | — | a laptop's second card, which its driver powers off |
-| NVIDIA, from Turing on | `nvidia` (module) | In the image | — | |
+| NVIDIA, from Turing on | `nvidia` (module) | Validated | — | GeForce RTX 3080 Ti, handed to a QEMU VM by its host |
 | ASPEED management controllers | `ast` | Validated | In the image | AST2400 |
-| Matrox G200 management controllers | `mgag200` | In the image | In the image | |
+| Matrox G200 management controllers | `mgag200` | Validated | In the image | G200eW |
 | virtio-gpu | `virtio_gpu` | Validated | Validated | QEMU; Parallels |
 | The standard VGA QEMU presents | `bochs` | Validated | In the image | QEMU |
 | Hyper-V's video | `hyperv_drm` | Validated | In the image | Hyper-V |
@@ -148,8 +148,8 @@ How the display console is drawn, and where a native model runs:
 | Card | The display console | A native model |
 |---|---|---|
 | AMD (`amdgpu`), on x86_64 | On the GPU, through Mesa's radeonsi: In the image | On the GPU, through Vulkan: In the image |
-| Intel (`i915`, `xe`), on x86_64 | On the GPU, through Mesa's iris: In the image | On the GPU, through Vulkan: In the image |
-| NVIDIA, on x86_64 | On the GPU, through NVIDIA's own libraries: In the image | On the GPU, through CUDA, in an image built on an x86_64 host: In the image |
+| Intel (`i915`, `xe`), on x86_64 | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` | On the GPU, through Vulkan: Validated under `i915`, In the image under `xe` |
+| NVIDIA, on x86_64 | On the GPU, through NVIDIA's own libraries: Validated | On the GPU, through CUDA, in an image built on an x86_64 host: Validated |
 | Any other card, and every card on aarch64 | In software: Validated | On the processor: Validated |
 
 `embra.kioskgpu=off` draws the console in software on any card, `embra.nativegpu=off` keeps a model on the processor, and `embra.gpu=0` loads no GPU module for a boot.
