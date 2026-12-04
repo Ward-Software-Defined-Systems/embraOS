@@ -279,6 +279,13 @@ pub struct SystemStatus {
     /// every virtual machine without a card of the host's is.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<GpuReport>,
+    /// The display console of this boot, as embrad put it on record
+    /// (`embra_boot::DisplayConsole`): the card it is shown on and how it
+    /// is drawn there, on the card's GPU or in software with the reason.
+    /// Omitted on a boot without a display console (`embra.kiosk=0`, no
+    /// display, an image without one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_console: Option<DisplayConsoleReport>,
     pub embedding: EmbeddingHealth,
 }
 
@@ -367,12 +374,31 @@ impl From<embra_boot::gpu_meter::Reading> for GpuReport {
     }
 }
 
+/// The display console in the report, in embrad's own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DisplayConsoleReport {
+    /// The card it is shown on: `card0 (amdgpu, 0000:03:00.0)`.
+    pub card: String,
+    /// How it is drawn there: `drawn on the GPU by Mesa's radeonsi`,
+    /// `drawn in software (embra.kioskgpu=off)`.
+    pub drawn: String,
+}
+
+impl From<embra_boot::DisplayConsole> for DisplayConsoleReport {
+    fn from(record: embra_boot::DisplayConsole) -> Self {
+        DisplayConsoleReport { card: record.card, drawn: record.drawn }
+    }
+}
+
 /// Where the report reads what the machine says of itself: its graphics
-/// cards and the native models' records. The OS's is [`Machine::in_force`];
-/// a test names its own, so that no test reads the build host's hardware.
+/// cards, the native models' records and the display console's. The OS's is
+/// [`Machine::in_force`]; a test names its own, so that no test reads the
+/// build host's hardware.
 pub(crate) struct Machine {
     /// The kernel's list of graphics cards.
     pub(crate) drm: std::path::PathBuf,
+    /// embrad's record of the display console.
+    pub(crate) display: std::path::PathBuf,
     /// The native models' records, and the kernel's records of the
     /// processes (`proc`), where an Intel GPU's use is read.
     pub(crate) native: crate::native_model::Env,
@@ -380,7 +406,11 @@ pub(crate) struct Machine {
 
 impl Machine {
     pub(crate) fn in_force() -> Self {
-        Machine { drm: std::path::PathBuf::from(embra_boot::gpu_meter::SYSFS_DRM), native: crate::native_model::Env::in_force() }
+        Machine {
+            drm: std::path::PathBuf::from(embra_boot::gpu_meter::SYSFS_DRM),
+            display: std::path::PathBuf::from(embra_boot::status::DISPLAY_CONSOLE_PATH),
+            native: crate::native_model::Env::in_force(),
+        }
     }
 }
 
@@ -490,6 +520,7 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
                 .map(GpuReport::from)
                 .collect()
         },
+        display_console: embra_boot::DisplayConsole::read_from(&machine.display).map(DisplayConsoleReport::from),
         embedding: EmbeddingHealth {
             failures_write: failures.write,
             failures_query: failures.query,
@@ -1161,6 +1192,7 @@ mod native_args_tests {
             network: None,
             native_model: None,
             gpus: Vec::new(),
+            display_console: None,
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -1209,7 +1241,37 @@ mod native_args_tests {
     /// A machine of a test's own: no card, no record of a native model.
     fn machine(tag: &str) -> (std::path::PathBuf, Machine) {
         let (root, native) = crate::native_model::test_support::machine(&format!("status-{tag}"));
-        (root.clone(), Machine { drm: root.join("class/drm"), native })
+        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native })
+    }
+
+    /// The report says which card the display console is on and how it is
+    /// drawn there, from embrad's record, and has no such key on a boot
+    /// without a display console. The record that embrad writes again when
+    /// the console fell back to software is the one that is read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_report_says_how_the_display_console_is_drawn_from_embrads_record() {
+        let server = wiremock::MockServer::start().await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (root, machine) = machine("display");
+        let bare = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert!(bare.get("display_console").is_none(), "{bare}");
+
+        embra_boot::DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn on the GPU by Mesa's radeonsi").write_to(&machine.display).unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["display_console"], serde_json::json!({"card": "card0 (amdgpu, 0000:03:00.0)", "drawn": "drawn on the GPU by Mesa's radeonsi"}));
+
+        embra_boot::DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn in software for the rest of this boot (the console on the GPU stopped within 30 s)")
+            .write_to(&machine.display)
+            .unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["display_console"]["drawn"], "drawn in software for the rest of this boot (the console on the GPU stopped within 30 s)");
+
+        // A file that is no record of this shape says nothing.
+        std::fs::write(&machine.display, "card=card0\n").unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert!(v.get("display_console").is_none(), "{v}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The report says where a native model runs and what the machine's
@@ -1459,6 +1521,7 @@ mod slot_report_tests {
             network: None,
             native_model: None,
             gpus: Vec::new(),
+            display_console: None,
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let json = serde_json::to_value(&s).unwrap();

@@ -147,6 +147,10 @@ pub struct Supervisor {
     /// Where the device nodes are (`/dev/dri`; a test build reads none of
     /// the host's).
     dev_dri: PathBuf,
+    /// Where the display console's card and drawing are put on record for
+    /// the brain (`embra_boot::DisplayConsole`; a test build writes none
+    /// unless a test names a place).
+    display_record: PathBuf,
     /// The model server of native models (experimental): no service of the
     /// list above, kept by the reconcile loop's tick as the settings on
     /// STATE say (`native_model.rs`).
@@ -175,6 +179,7 @@ impl Supervisor {
             kiosk_card: None,
             kiosk_profile: None,
             dev_dri: dev_dri_dir(),
+            display_record: display_record_path(),
         }
     }
 
@@ -509,6 +514,7 @@ impl Supervisor {
                     });
                     self.kiosk_card = card;
                     self.kiosk_profile = Some(profile);
+                    self.record_display_console();
                 }
             }
         } else {
@@ -980,12 +986,29 @@ impl Supervisor {
         let Some(svc) = self.services.get_mut(index) else { return };
         kiosk_to_software(&mut svc.def);
         self.kiosk_profile = Some(Profile::Software(Software::FellBack));
+        self.record_display_console();
         let gl = gl.words();
         warn!("embra-kiosk on the GPU ({gl}) stopped after {ran:?}: drawn in software for the rest of this boot");
         embra_boot::console::BootConsole::open().line(&format!(
             "[embrad] the display console on the GPU ({gl}) stopped within {} s; it is drawn in software for the rest of this boot (embra.kioskgpu=off asks for that from the start)",
             GPU_TRIAL.as_secs()
         ));
+    }
+
+    /// Put the display console's card and how it is drawn there on record
+    /// for the brain (`embra_boot::DisplayConsole`), in the words of the log
+    /// line and of the banner. Both are said while embrad's output is still
+    /// the boot consoles', before its log file exists, and the display
+    /// console then covers the banner: `/status` and `system_status` read
+    /// the record. Written when the console is registered, and again when
+    /// one on the GPU stopped within its trial.
+    fn record_display_console(&self) {
+        let Some(profile) = self.kiosk_profile else { return };
+        let card = self.kiosk_card.as_ref().map_or_else(|| format!("no card under {}", self.dev_dri.display()), |card| card.label());
+        let record = embra_boot::DisplayConsole::new(&card, &profile.words());
+        if let Err(e) = record.write_to(&self.display_record) {
+            warn!("Display console: its record could not be written to {} ({e}); /status and system_status will not say how it is drawn", self.display_record.display());
+        }
     }
 
     /// Attempt to restart a failed service with backoff.
@@ -1495,6 +1518,19 @@ fn dev_dri_dir() -> PathBuf {
 #[cfg(test)]
 fn dev_dri_dir() -> PathBuf {
     PathBuf::from("/dev/null/embrad-test-dev-dri")
+}
+
+/// Where the display console's record goes. A test build's default is a
+/// place nothing can be written to, as its token's is: a test of the record
+/// names a place of its own.
+#[cfg(not(test))]
+fn display_record_path() -> PathBuf {
+    PathBuf::from(embra_boot::status::DISPLAY_CONSOLE_PATH)
+}
+
+#[cfg(test)]
+fn display_record_path() -> PathBuf {
+    PathBuf::from("/dev/null/embrad-test-display-console")
 }
 
 /// Where the web console's token is kept. A test build's default is a
@@ -2699,8 +2735,15 @@ mod display_console_tests {
     fn registered_with_card(cmdline: &str, root: &Path) -> Supervisor {
         let mut sup = Supervisor::with_cmdline(Cmdline::parse(cmdline));
         sup.dev_dri = root.join("dev/dri");
+        sup.display_record = root.join("run/display-console");
+        let _ = std::fs::remove_file(&sup.display_record);
         sup.register_services_with(true, true, &root.join("sys/class/drm"));
         sup
+    }
+
+    /// The display console's record as the brain would read it.
+    fn display_record(sup: &Supervisor) -> Option<(String, String)> {
+        embra_boot::DisplayConsole::read_from(&sup.display_record).map(|r| (r.card, r.drawn))
     }
 
     fn kiosk_def(sup: &Supervisor) -> &ServiceDef {
@@ -2722,6 +2765,10 @@ mod display_console_tests {
         let sup = registered_with_card("embra.web=1", &amd);
         assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Mesa("radeonsi"))));
         assert_eq!(sup.kiosk_card.as_ref().map(|c| c.label()).as_deref(), Some("card0 (amdgpu, 0000:c5:00.0)"));
+        // The record the brain reads says what the log line and the banner
+        // say: the card, and how the console is drawn there.
+        assert_eq!(display_record(&sup), Some(("card0 (amdgpu, 0000:c5:00.0)".to_string(), "drawn on the GPU by Mesa's radeonsi".to_string())));
+        assert!(banner_kiosk_line(sup.kiosk_card.as_ref(), sup.kiosk_profile).contains("card0 (amdgpu, 0000:c5:00.0), drawn on the GPU by Mesa's radeonsi"));
         let def = kiosk_def(&sup);
         assert!(def.args.contains(&KIOSK_GPU_ARG.to_string()), "{:?}", def.args);
         for (key, _) in KIOSK_SOFTWARE_ENV {
@@ -2729,12 +2776,16 @@ mod display_console_tests {
         }
         let off = registered_with_card("embra.web=1 embra.kioskgpu=off", &amd);
         assert_eq!(off.kiosk_profile, Some(Profile::Software(Software::Asked)));
+        assert_eq!(display_record(&off).map(|(_, drawn)| drawn).as_deref(), Some("drawn in software (embra.kioskgpu=off)"));
         let def = kiosk_def(&off);
         assert!(!def.args.contains(&KIOSK_GPU_ARG.to_string()));
         assert!(KIOSK_SOFTWARE_ENV.iter().all(|(key, _)| has_env(def, key)));
+        let none = registered_with_card("embra.web=1 embra.kiosk=0", &amd);
+        assert_eq!((none.kiosk_profile, display_record(&none)), (None, None), "no display console, no record");
         let bochs = one_card("bochs", "bochs-drm");
         let soft = registered_with_card("embra.web=1", &bochs);
         assert_eq!(soft.kiosk_profile, Some(Profile::Software(Software::NoDriver)));
+        assert_eq!(display_record(&soft).map(|(_, drawn)| drawn).as_deref(), Some("drawn in software (no GPU driver for this card in the image)"));
         assert!(!kiosk_def(&soft).args.contains(&KIOSK_GPU_ARG.to_string()));
         let _ = std::fs::remove_dir_all(&amd);
         let _ = std::fs::remove_dir_all(&bochs);
@@ -2752,8 +2803,14 @@ mod display_console_tests {
         sup.kiosk_exited(index, Some(GPU_TRIAL + Duration::from_secs(1)));
         assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Mesa("radeonsi"))), "past its trial: an ordinary exit");
         assert!(kiosk_def(&sup).args.contains(&KIOSK_GPU_ARG.to_string()));
+        assert_eq!(display_record(&sup).map(|(_, drawn)| drawn).as_deref(), Some("drawn on the GPU by Mesa's radeonsi"));
         sup.kiosk_exited(index, Some(Duration::from_secs(5)));
         assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::FellBack)));
+        assert_eq!(
+            display_record(&sup).map(|(_, drawn)| drawn).as_deref(),
+            Some("drawn in software for the rest of this boot (the console on the GPU stopped within 30 s)"),
+            "the record follows the console to software"
+        );
         let def = kiosk_def(&sup).clone();
         assert!(!def.args.contains(&KIOSK_GPU_ARG.to_string()));
         assert!(KIOSK_SOFTWARE_ENV.iter().all(|(key, value)| def.env.contains(&(key.to_string(), value.to_string()))));

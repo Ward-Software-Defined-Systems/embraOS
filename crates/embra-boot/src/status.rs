@@ -12,6 +12,16 @@
 //! record means that nothing was scheduled or that the snapshot was taken.
 //! One writer (embrad, once a boot, before the services) and one parser,
 //! this one.
+//!
+//! And the display console of this boot ([`DisplayConsole`]): the card it
+//! is shown on and how it is drawn there. embrad says both while its output
+//! is still the boot consoles', before its log file exists, and the display
+//! console then covers the banner that repeats them: on a machine without a
+//! serial line nothing could be asked afterwards. The record is where the
+//! brain reads them for `/status` and `system_status`. One writer (embrad,
+//! when it registers the display console, and again when a console on the
+//! GPU stopped within its trial) and one parser, this one. No record on a
+//! boot without a display console.
 
 use std::io;
 use std::path::Path;
@@ -169,6 +179,81 @@ impl FailedSnapshot {
     }
 }
 
+/// The record of the display console, on the boot's tmpfs.
+pub const DISPLAY_CONSOLE_PATH: &str = "/run/embra/display-console";
+
+/// The longest value of that record that is kept, in characters.
+pub const DISPLAY_WORDS_MAX: usize = 200;
+
+/// The display console of this boot, in the words embrad's log and banner
+/// use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayConsole {
+    /// The card it is shown on: `card1 (amdgpu, 0000:c5:00.0)`.
+    pub card: String,
+    /// How it is drawn there: `drawn on the GPU by Mesa's radeonsi`,
+    /// `drawn in software (embra.kioskgpu=off)`.
+    pub drawn: String,
+}
+
+impl DisplayConsole {
+    /// The record of a console on `card`, `drawn` so: each one line of
+    /// printable characters, cut, never empty.
+    pub fn new(card: &str, drawn: &str) -> DisplayConsole {
+        let line = |text: &str| {
+            let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() { "unknown".to_string() } else { text.chars().take(DISPLAY_WORDS_MAX).collect() }
+        };
+        DisplayConsole { card: line(card), drawn: line(drawn) }
+    }
+
+    /// The file's text: two `key=value` lines.
+    pub fn text(&self) -> String {
+        format!("card={}\ndrawn={}\n", self.card, self.drawn)
+    }
+
+    /// The record a file's text holds: both keys, each once, and no other
+    /// line. A value may hold a `=` of its own (`embra.kioskgpu=off`).
+    /// Anything else is no record.
+    pub fn parse(text: &str) -> Option<DisplayConsole> {
+        let (mut card, mut drawn) = (None, None);
+        for line in text.lines() {
+            let (key, value) = line.split_once('=')?;
+            let slot = match key {
+                "card" => &mut card,
+                "drawn" => &mut drawn,
+                _ => return None,
+            };
+            if slot.replace(value.to_string()).is_some() {
+                return None;
+            }
+        }
+        let record = DisplayConsole { card: card?, drawn: drawn? };
+        (!record.card.is_empty() && !record.drawn.is_empty() && DisplayConsole::new(&record.card, &record.drawn) == record).then_some(record)
+    }
+
+    /// Write the record whole: beside its place, then a rename.
+    pub fn write_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// The record at `path`; none when the file is absent or is no record.
+    pub fn read_from(path: &Path) -> Option<DisplayConsole> {
+        std::fs::read_to_string(path).ok().and_then(|text| DisplayConsole::parse(&text))
+    }
+
+    /// The record of this boot; none on a boot without a display console.
+    pub fn read() -> Option<DisplayConsole> {
+        DisplayConsole::read_from(Path::new(DISPLAY_CONSOLE_PATH))
+    }
+}
+
 /// A label as the record keeps it: the characters a label has (letters,
 /// digits, `_`, `.`, `-`), and `snapshot` for a text that has none.
 fn one_word(label: &str) -> String {
@@ -230,6 +315,38 @@ mod tests {
             "label=two words\nreason=why\n",
         ] {
             assert_eq!(FailedSnapshot::parse(no_record), None, "{no_record:?}");
+        }
+    }
+
+    /// What embrad writes of the display console is what the brain reads,
+    /// with the `=` a value has of its own, and a file of another shape is
+    /// no record.
+    #[test]
+    fn the_display_consoles_record_is_written_whole_and_read_back_and_anything_else_is_no_record() {
+        let gpu = DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn on the GPU by Mesa's radeonsi");
+        assert_eq!(gpu.text(), "card=card0 (amdgpu, 0000:03:00.0)\ndrawn=drawn on the GPU by Mesa's radeonsi\n");
+        assert_eq!(DisplayConsole::parse(&gpu.text()), Some(gpu.clone()));
+        let asked = DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn in software (embra.kioskgpu=off)");
+        assert_eq!(DisplayConsole::parse(&asked.text()).map(|r| r.drawn), Some("drawn in software (embra.kioskgpu=off)".to_string()));
+
+        let dir = std::env::temp_dir().join(format!("embra-boot-display-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("run/display-console");
+        assert_eq!(DisplayConsole::read_from(&path), None, "no file: a boot without a display console");
+        gpu.write_to(&path).unwrap();
+        assert_eq!(DisplayConsole::read_from(&path), Some(gpu));
+        asked.write_to(&path).unwrap();
+        assert_eq!(DisplayConsole::read_from(&path), Some(asked), "written again, the later record stands");
+        assert!(!path.with_extension("tmp").exists(), "written beside its place and renamed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // One printable line each, cut, never empty.
+        let odd = DisplayConsole::new("card1\n(nvidia,\t0000:01:00.0)\u{1b}[0m", "");
+        assert_eq!((odd.card.as_str(), odd.drawn.as_str()), ("card1 (nvidia, 0000:01:00.0) [0m", "unknown"));
+        assert_eq!(DisplayConsole::new(&"x".repeat(DISPLAY_WORDS_MAX + 50), "drawn").card.chars().count(), DISPLAY_WORDS_MAX);
+
+        for no_record in ["", "card=card0\n", "drawn=in software\n", "card=\ndrawn=x\n", "card=card0\ndrawn=x\ndrawn=y\n", "card=card0\ndrawn=x\nmode=1920x1080\n", "card=card0\nx\n", "card=two  spaces\ndrawn=x\n"] {
+            assert_eq!(DisplayConsole::parse(no_record), None, "{no_record:?}");
         }
     }
 
