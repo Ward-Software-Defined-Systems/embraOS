@@ -146,6 +146,15 @@ pub struct Supervisor {
     /// What the display console's card offers, when it is a virtual
     /// machine's own and was asked (display.rs): for the record.
     kiosk_offers: Option<String>,
+    /// The question a virtual machine's own card is asked
+    /// (`embra_boot::virtual_gpu::ask`); a test has one of its own.
+    ask_card: crate::display::Ask,
+    /// The GL the display console's renderer said it draws with, in this
+    /// run of the launcher (`note_kiosk_renderer`); none for a console in
+    /// software, and until the renderer has said it.
+    kiosk_renderer: Option<String>,
+    /// The launcher's log, where its renderer says it.
+    kiosk_log: PathBuf,
     kiosk_profile: Option<Profile>,
     /// Where the device nodes are (`/dev/dri`; a test build reads none of
     /// the host's).
@@ -181,6 +190,9 @@ impl Supervisor {
             kiosk: false,
             kiosk_card: None,
             kiosk_offers: None,
+            ask_card: embra_boot::virtual_gpu::ask,
+            kiosk_renderer: None,
+            kiosk_log: PathBuf::from(KIOSK_LOG),
             kiosk_profile: None,
             dev_dri: dev_dri_dir(),
             display_record: display_record_path(),
@@ -467,26 +479,27 @@ impl Supervisor {
                             info!("Display console: {name} reports a display that sent no EDID beside one that did; it is switched off for this boot");
                         }
                     }
-                    let profile = crate::display::profile(card.as_ref(), self.cmdline.kiosk_gpu());
+                    // A virtual machine's own card is asked what the
+                    // hypervisor lets it offer, before anything is drawn
+                    // through it: its driver binds with 3D switched on and
+                    // with it off alike, and the answer decides how the
+                    // console is drawn there.
+                    let asked = card.as_ref().and_then(|card| crate::display::asked(&self.dev_dri, drm, card, self.ask_card));
+                    let offers = card.as_ref().zip(asked.as_ref()).map(|(card, asked)| match asked {
+                        crate::display::Asked::Offers(_, offers) => {
+                            info!("Display console: {} offers {offers}", card.label());
+                            offers.clone()
+                        }
+                        crate::display::Asked::Failed(why) => {
+                            warn!("Display console: {} could not be asked what it offers ({why})", card.label());
+                            format!("unknown (the card could not be asked: {why})")
+                        }
+                    });
+                    let profile = crate::display::profile(card.as_ref(), self.cmdline.kiosk_gpu(), asked.as_ref());
                     match &card {
                         Some(card) => info!("Display console: {}, {}", card.label(), profile.words()),
                         None => info!("Display console: no card under {}, {}", self.dev_dri.display(), profile.words()),
                     }
-                    // A virtual machine's own card is asked what the
-                    // hypervisor lets it offer: its driver binds with 3D
-                    // switched on and with it off alike.
-                    let offers = card.as_ref().and_then(|card| {
-                        Some(match crate::display::asked(&self.dev_dri, drm, card)? {
-                            Ok(offers) => {
-                                info!("Display console: {} offers {offers}", card.label());
-                                offers
-                            }
-                            Err(why) => {
-                                warn!("Display console: {} could not be asked what it offers ({why})", card.label());
-                                format!("unknown (the card could not be asked: {why})")
-                            }
-                        })
-                    });
                     let wanted = self.cmdline.kiosk_mode();
                     let mut mode = kiosk_video_mode(wanted, &connected_display_modes(drm));
                     if mode.is_none() {
@@ -946,6 +959,7 @@ impl Supervisor {
                     // Process exited
                     let ran = self.services[index].started_at.map(|t| t.elapsed());
                     if self.services[index].def.name == "embra-kiosk" {
+                        self.forget_kiosk_renderer();
                         self.kiosk_exited(index, ran);
                     }
                     let name = &self.services[index].def.name;
@@ -980,6 +994,9 @@ impl Supervisor {
                         );
                         svc.restart_count = 0;
                     }
+                    if svc.def.name == "embra-kiosk" {
+                        self.note_kiosk_renderer();
+                    }
                     true
                 }
                 Err(e) => {
@@ -989,6 +1006,33 @@ impl Supervisor {
             }
         } else {
             false
+        }
+    }
+
+    /// The GL a display console on the GPU draws with, read from the
+    /// launcher's log once its renderer has named it
+    /// (`display::renderer_said`, cog's patch 0014), then said in embrad's
+    /// log and put on record with the card: the card's kernel driver is the
+    /// same whether Mesa found the GPU's GL behind it or drew in software
+    /// under the same profile, and this is what tells a run which it was.
+    /// The launcher's log is its own run's (`service_log`), so the line is
+    /// this start's. Looked for at each check of the service until it is
+    /// there; a console in software has no such line and is not looked at.
+    fn note_kiosk_renderer(&mut self) {
+        if self.kiosk_renderer.is_some() || !matches!(self.kiosk_profile, Some(Profile::Gpu(_))) {
+            return;
+        }
+        let Some(said) = log_head(&self.kiosk_log).as_deref().and_then(crate::display::renderer_said) else { return };
+        info!("Display console: its renderer draws with {said}");
+        self.kiosk_renderer = Some(said);
+        self.record_display_console();
+    }
+
+    /// The launcher has ended: what its renderer said was that run's, and
+    /// the record loses it until the next run says its own.
+    fn forget_kiosk_renderer(&mut self) {
+        if self.kiosk_renderer.take().is_some() {
+            self.record_display_console();
         }
     }
 
@@ -1020,15 +1064,20 @@ impl Supervisor {
     /// line and of the banner. Both are said while embrad's output is still
     /// the boot consoles', before its log file exists, and the display
     /// console then covers the banner: `/status` and `system_status` read
-    /// the record. Written when the console is registered, and again when
-    /// one on the GPU stopped within its trial. A virtual machine's own
-    /// card has what it offers in it.
+    /// the record. Written when the console is registered, again when one
+    /// on the GPU stopped within its trial, and when its renderer has named
+    /// the GL it draws with or the launcher that said so has ended. A
+    /// virtual machine's own card has what it offers in it.
     fn record_display_console(&self) {
         let Some(profile) = self.kiosk_profile else { return };
         let card = self.kiosk_card.as_ref().map_or_else(|| format!("no card under {}", self.dev_dri.display()), |card| card.label());
         let record = embra_boot::DisplayConsole::new(&card, &profile.words());
         let record = match &self.kiosk_offers {
             Some(offers) => record.offering(offers),
+            None => record,
+        };
+        let record = match &self.kiosk_renderer {
+            Some(renderer) => record.drawing_with(renderer),
             None => record,
         };
         if let Err(e) = record.write_to(&self.display_record) {
@@ -1476,8 +1525,8 @@ const NVIDIA_EGL_VENDOR: &str = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
 
 /// The EGL vendor and the GBM backend a profile draws with, named to the
 /// console and through it to its web process: Mesa's (libgbm's own backend,
-/// `dri`) on AMD's and Intel's GPUs and on every software path, NVIDIA's on
-/// NVIDIA's. Named, not found: glvnd would try NVIDIA's vendor first on any
+/// `dri`) on AMD's and Intel's GPUs, on a virtual machine's own card and on
+/// every software path, NVIDIA's on NVIDIA's. Named, not found: glvnd would try NVIDIA's vendor first on any
 /// card, and libgbm takes the backend named after the card's kernel driver,
 /// so a console in software on nvidia-drm's card would get NVIDIA's.
 fn kiosk_gl_env(profile: Profile) -> Vec<(&'static str, &'static str)> {
@@ -1635,6 +1684,22 @@ fn kiosk_env(token: &str, layout: Option<&str>, mode: Option<(u32, u32)>, paint:
 /// check in `GrResourceCache::refAndMakeResourceMRU`, on the main thread).
 /// `embra.kioskpaint=cpu` sets the switch for one boot.
 const KIOSK_CPU_PAINT_ENV: &str = "WEBKIT_SKIA_ENABLE_CPU_RENDERING";
+
+/// The display console launcher's log (`start_service` names every
+/// service's log so).
+const KIOSK_LOG: &str = "/embra/ephemeral/embra-kiosk.log";
+
+/// How much of a log's head is read for a line a program writes as it
+/// starts.
+const LOG_HEAD_BYTES: u64 = 256 * 1024;
+
+/// The head of a log, as text; none for a file that cannot be read.
+fn log_head(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(LOG_HEAD_BYTES).read_to_end(&mut head).ok()?;
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
 
 /// A service's log for the run that starts now, with the log of the run
 /// before it kept beside it as `<name>.log.prev`: a service that is started
@@ -2760,7 +2825,15 @@ mod display_console_tests {
 
     #[cfg(unix)]
     fn registered_with_card(cmdline: &str, root: &Path) -> Supervisor {
+        registered_with_card_asking(cmdline, root, embra_boot::virtual_gpu::ask)
+    }
+
+    /// [`registered_with_card`], with the question a virtual machine's own
+    /// card is asked.
+    #[cfg(unix)]
+    fn registered_with_card_asking(cmdline: &str, root: &Path, ask: crate::display::Ask) -> Supervisor {
         let mut sup = Supervisor::with_cmdline(Cmdline::parse(cmdline));
+        sup.ask_card = ask;
         sup.dev_dri = root.join("dev/dri");
         sup.display_record = root.join("run/display-console");
         let _ = std::fs::remove_file(&sup.display_record);
@@ -2782,8 +2855,9 @@ mod display_console_tests {
     }
 
     /// A virtual machine's own card is asked what it offers, and the answer
-    /// is on record beside how the console is drawn, which stays as it was;
-    /// a machine's own card is not asked.
+    /// is on record beside how the console is drawn; a card that could not
+    /// be asked, or that has no render node, is drawn in software; a
+    /// machine's own card is not asked.
     #[cfg(unix)]
     #[test]
     fn a_virtual_machines_own_card_is_asked_what_it_offers_and_the_record_says_it() {
@@ -2794,12 +2868,16 @@ mod display_console_tests {
         let offers = sup.kiosk_offers.clone().expect("a virtio-gpu is asked");
         assert!(offers.starts_with("unknown (the card could not be asked: renderD128: "), "{offers}");
         assert_eq!(embra_boot::DisplayConsole::read_from(&sup.display_record).and_then(|r| r.offers), Some(offers));
-        assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::NoDriver)), "drawn as before");
-        assert_eq!(display_record(&sup).map(|(card, _)| card).as_deref(), Some("card0 (virtio-pci, 0000:c5:00.0)"));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::NotAsked)), "nothing is drawn through a card that could not be asked");
+        assert_eq!(
+            display_record(&sup),
+            Some(("card0 (virtio-pci, 0000:c5:00.0)".to_string(), "drawn in software (the card could not be asked what it offers)".to_string()))
+        );
         // Without a render node there is nothing to ask.
         std::fs::remove_dir_all(virtio.join("sys/devices/pci0000:00/0000:c5:00.0/drm")).unwrap();
         let sup = registered_with_card("embra.web=1", &virtio);
         assert_eq!(sup.kiosk_offers.as_deref(), Some("no 3D (the card has no render node)"));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::NoThreeD)));
         let vmware = one_card("vmware", "vmwgfx");
         assert!(registered_with_card("embra.web=1", &vmware).kiosk_offers.is_some(), "VMware's SVGA is asked too");
         // A machine's own card is not asked: the record has no such line.
@@ -2811,11 +2889,135 @@ mod display_console_tests {
         assert_eq!(registered_with_card("embra.web=1 embra.kiosk=0", &virtio).kiosk_offers, None);
     }
 
+    /// A virtual machine's own card that offers OpenGL is drawn through the
+    /// host's GPU: cog's GLES renderer, Mesa's vendor and backend, neither
+    /// software variable, and the record and the banner say Mesa's driver
+    /// for it beside what the card offers. One that offers no 3D is drawn in
+    /// software, with that reason on record. `embra.kioskgpu=off` draws in
+    /// software whatever the card offers, and a console on the GPU that
+    /// stops within its trial falls back as on any other card.
+    #[cfg(unix)]
+    #[test]
+    fn a_virtual_machines_card_that_offers_opengl_is_drawn_through_the_hosts_gpu() {
+        use embra_boot::virtual_gpu::{Kind, Offer};
+        fn opengl(kind: Kind, node: &Path) -> std::io::Result<Offer> {
+            assert!(node.ends_with("dev/dri/renderD128"), "{}", node.display());
+            Ok(Offer { gl: true, vulkan: kind == Kind::VirtioGpu })
+        }
+        fn nothing(_: Kind, _: &Path) -> std::io::Result<Offer> {
+            Ok(Offer::default())
+        }
+        let virtio = one_card("virtio-gl", "virtio-pci");
+        let sup = registered_with_card_asking("embra.web=1", &virtio, opengl);
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Mesa("virgl"))));
+        let record = embra_boot::DisplayConsole::read_from(&sup.display_record).expect("the record");
+        assert_eq!(
+            (record.card.as_str(), record.drawn.as_str(), record.offers.as_deref()),
+            ("card0 (virtio-pci, 0000:c5:00.0)", "drawn on the GPU by Mesa's virgl", Some("OpenGL through virgl and Vulkan through Venus"))
+        );
+        assert!(banner_kiosk_line(sup.kiosk_card.as_ref(), sup.kiosk_profile).contains("card0 (virtio-pci, 0000:c5:00.0), drawn on the GPU by Mesa's virgl (embra.kioskgpu=off"));
+        let def = kiosk_def(&sup);
+        assert!(def.args.iter().any(|a| a == KIOSK_GPU_ARG), "{:?}", def.args);
+        let env = |key: &str| def.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!((env("__EGL_VENDOR_LIBRARY_FILENAMES"), env("GBM_BACKEND")), (Some(MESA_EGL_VENDOR), Some("dri")));
+        for (key, _) in KIOSK_SOFTWARE_ENV {
+            assert!(!has_env(def, key), "{key} is the software path's");
+        }
+
+        // VMware's card with 3D on: Mesa's svga.
+        let vmware = one_card("vmware-gl", "vmwgfx");
+        let sup = registered_with_card_asking("embra.web=1", &vmware, opengl);
+        assert_eq!(sup.kiosk_profile, Some(Profile::Gpu(Gl::Mesa("svga"))));
+        assert_eq!(sup.kiosk_offers.as_deref(), Some("OpenGL and no Vulkan (3D acceleration is on for this virtual machine)"));
+
+        // No 3D: software, with the reason, and the software path's environment.
+        for (root, offers) in [(&virtio, "no 3D (the hypervisor gives this virtio-gpu no virgl)"), (&vmware, "no 3D (3D acceleration is off for this virtual machine)")] {
+            let sup = registered_with_card_asking("embra.web=1", root, nothing);
+            assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::NoThreeD)));
+            let record = embra_boot::DisplayConsole::read_from(&sup.display_record).expect("the record");
+            assert_eq!((record.drawn.as_str(), record.offers.as_deref()), ("drawn in software (the hypervisor gives this card no 3D)", Some(offers)));
+            let def = kiosk_def(&sup);
+            assert!(!def.args.iter().any(|a| a == KIOSK_GPU_ARG));
+            for (key, value) in KIOSK_SOFTWARE_ENV {
+                assert_eq!(def.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()), Some(value), "{key}");
+            }
+        }
+
+        // The knob comes first, and the card's answer is on record all the same.
+        let off = registered_with_card_asking("embra.web=1 embra.kioskgpu=off", &virtio, opengl);
+        assert_eq!(off.kiosk_profile, Some(Profile::Software(Software::Asked)));
+        assert_eq!(off.kiosk_offers.as_deref(), Some("OpenGL through virgl and Vulkan through Venus"));
+
+        // A console on the host's GPU that stops within its trial is drawn in software for the boot.
+        let mut sup = registered_with_card_asking("embra.web=1", &virtio, opengl);
+        let index = sup.services.iter().position(|s| s.def.name == "embra-kiosk").expect("the kiosk");
+        sup.kiosk_exited(index, Some(Duration::from_secs(3)));
+        assert_eq!(sup.kiosk_profile, Some(Profile::Software(Software::FellBack)));
+        assert!(!kiosk_def(&sup).args.iter().any(|a| a == KIOSK_GPU_ARG));
+    }
+
+    /// The GL a console on the GPU draws with is read from the launcher's
+    /// log once its renderer has said it, and put on record; it is read
+    /// once a run of the launcher, forgotten when that run ends, and never
+    /// looked for under a console in software. The words looked for are the
+    /// patch's and the image check's.
+    #[cfg(unix)]
+    #[test]
+    fn the_gl_a_console_on_the_gpu_draws_with_is_read_from_its_launchers_log_and_put_on_record() {
+        let amd = one_card("renderer", "amdgpu");
+        let mut sup = registered_with_card("embra.web=1", &amd);
+        sup.kiosk_log = amd.join("embra-kiosk.log");
+        let renderer = |sup: &Supervisor| embra_boot::DisplayConsole::read_from(&sup.display_record).and_then(|r| r.renderer);
+        // No log yet, then a log whose renderer has not spoken: nothing on record.
+        sup.note_kiosk_renderer();
+        assert_eq!((sup.kiosk_renderer.clone(), renderer(&sup)), (None, None));
+        std::fs::write(&sup.kiosk_log, "(cog:412): Cog-Core-WARNING **: something else\n").unwrap();
+        sup.note_kiosk_renderer();
+        assert_eq!((sup.kiosk_renderer.clone(), renderer(&sup)), (None, None));
+        // The renderer's line: on record, beside the card and the drawing.
+        std::fs::write(&sup.kiosk_log, "(cog:412): Cog-DRM-Message: 19:20:16.512: drm: the GLES renderer draws with AMD Radeon Graphics (radeonsi, rembrandt) (AMD; OpenGL ES 3.2 Mesa 26.3.1)\nmore\n").unwrap();
+        sup.note_kiosk_renderer();
+        let said = "AMD Radeon Graphics (radeonsi, rembrandt) (AMD; OpenGL ES 3.2 Mesa 26.3.1)";
+        assert_eq!(sup.kiosk_renderer.as_deref(), Some(said));
+        assert_eq!(renderer(&sup).as_deref(), Some(said));
+        assert_eq!(display_record(&sup), Some(("card0 (amdgpu, 0000:c5:00.0)".to_string(), "drawn on the GPU by Mesa's radeonsi".to_string())));
+        // Read once a run: a log that says something else later changes nothing.
+        std::fs::write(&sup.kiosk_log, "drm: the GLES renderer draws with llvmpipe (Mesa; OpenGL ES 3.2)\n").unwrap();
+        sup.note_kiosk_renderer();
+        assert_eq!(renderer(&sup).as_deref(), Some(said));
+        // The launcher ended: the record loses the line, and the next run's is read.
+        sup.forget_kiosk_renderer();
+        assert_eq!((sup.kiosk_renderer.clone(), renderer(&sup)), (None, None));
+        sup.note_kiosk_renderer();
+        assert_eq!(renderer(&sup).as_deref(), Some("llvmpipe (Mesa; OpenGL ES 3.2)"));
+        // A console in software is not looked at.
+        let mut soft = registered_with_card("embra.web=1 embra.kioskgpu=off", &amd);
+        soft.kiosk_log = amd.join("embra-kiosk.log");
+        soft.note_kiosk_renderer();
+        assert_eq!((soft.kiosk_renderer.clone(), renderer(&soft)), (None, None));
+        // A log that cannot be read, one with the words and nothing after them, and one that says it twice: the later.
+        assert_eq!(log_head(&amd.join("no-such.log")), None);
+        assert_eq!(crate::display::renderer_said("drm: the GLES renderer draws with \n"), None);
+        assert_eq!(crate::display::renderer_said("x: the GLES renderer draws with one (a; b)\ny\nx: the GLES renderer draws with two (c; d)\n").as_deref(), Some("two (c; d)"));
+        // The check of the service is where a running launcher's log is read and an ended launcher's line forgotten.
+        let source = include_str!("supervisor.rs");
+        let check = source.split("pub async fn check_service").nth(1).and_then(|rest| rest.split("\n    fn ").next()).expect("check_service's body");
+        assert!(check.contains("self.note_kiosk_renderer();") && check.contains("self.forget_kiosk_renderer();"), "check_service reads and forgets the renderer's line");
+        // The words are the ones the patch says and the image check looks for.
+        let tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let words = crate::display::RENDERER_WORDS;
+        let patches = format!("{tree}/buildroot/patches/cog");
+        let saying = std::fs::read_dir(&patches).unwrap().flatten().filter(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(&format!("+    g_message(\"drm: {words}%s (%s; %s)\"")))).count();
+        assert_eq!(saying, 1, "one patch of the series says {words:?}");
+        assert!(std::fs::read_to_string(format!("{tree}/scripts/lib/image-common.sh")).unwrap().contains(&format!("grep -a -q -F -- '{}' \"$drm\"", words.trim_end())), "the image check looks for the words");
+        let _ = std::fs::remove_dir_all(&amd);
+    }
+
     /// A card whose driver has a Mesa driver in the image is drawn with
     /// cog's GLES renderer on Mesa's own driver for it, neither software
     /// variable set; `embra.kioskgpu=off`, and a card without one, keep the
-    /// software path. (The x86_64 image builds the drivers.)
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    /// software path. (Both images build the drivers.)
+    #[cfg(unix)]
     #[test]
     fn a_card_with_a_mesa_driver_gets_the_gles_renderer_and_its_own_driver_and_the_knob_takes_it_back() {
         let amd = one_card("amd", "amdgpu");
@@ -2851,7 +3053,7 @@ mod display_console_tests {
     /// A console on the GPU that stops within its trial is drawn in software
     /// from its next start, once; one that ran past the trial stays on the
     /// GPU; a console in software never moves.
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(unix)]
     #[test]
     fn a_console_on_the_gpu_that_stops_within_its_trial_is_drawn_in_software_for_the_rest_of_the_boot() {
         let amd = one_card("trial", "amdgpu");
@@ -3176,6 +3378,9 @@ mod display_console_tests {
         assert_eq!(adding.len(), 1, "one patch of the series adds the action {action}: {series:?}");
         let patch = std::fs::read_to_string(format!("{patches}/{}", adding[0])).unwrap();
         assert!(patch.contains("+        cog_web_view_connect_web_process_terminated_restart_handler_with_uri(web_view, 5, 1000, s_options.home_uri);"), "the action loads the launcher's own page");
+        // And one patch makes the GLES renderer say which GL it draws with, in the words the image check looks for.
+        let saying = series.iter().filter(|n| std::fs::read_to_string(format!("{patches}/{n}")).unwrap().contains("+    g_message(\"drm: the GLES renderer draws with %s (%s; %s)\"")).count();
+        assert_eq!(saying, 1, "one patch of the series makes the GLES renderer say its GL: {series:?}");
         // The image check, on stand-ins for a built target directory.
         let common = format!("{tree}/scripts/lib/image-common.sh");
         let dir = std::env::temp_dir().join(format!("embrad-kiosk-launcher-{}", std::process::id()));
@@ -3206,7 +3411,7 @@ mod display_console_tests {
         let (cog, core, drm) = (
             format!("\0error-page\0exit\0restart\0{action}\0"),
             "\0crashed\0exceeded the memory limit\0terminated by the API\0The launcher ends: its renderer cannot be started again\0",
-            "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0",
+            "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0drm: the GLES renderer draws with %s (%s; %s)\0",
         );
         let (ok, said, err, image) = check(&target("patched", Some(&cog), core, drm));
         assert!(ok && image, "{err}");
@@ -3217,9 +3422,10 @@ mod display_console_tests {
         for (name, cog, core, drm, why) in [
             ("no-action", "\0error-page\0exit\0restart\0", core, drm, "does not know the failure action embrad starts it with (restart-home"),
             ("no-reason", cog.as_str(), "\0crashed\0", drm, "does not say why a renderer stopped"),
-            ("no-mode", cog.as_str(), core, "\0failed to schedule a page flip: %s\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0", "does not set the mode again after a refused commit"),
-            ("no-shm", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0", "does not draw a web process's software frames"),
-            ("no-crtc", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0", "gives up on an output nothing has lit"),
+            ("no-mode", cog.as_str(), core, "\0failed to schedule a page flip: %s\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0drm: the GLES renderer draws with %s (%s; %s)\0", "does not set the mode again after a refused commit"),
+            ("no-shm", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0drm: the GLES renderer draws with %s (%s; %s)\0", "does not draw a web process's software frames"),
+            ("no-crtc", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0drm: the GLES renderer draws with %s (%s; %s)\0", "gives up on an output nothing has lit"),
+            ("no-gl-line", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0", "does not say which GL it draws with"),
             ("no-end", cog.as_str(), "\0crashed\0exceeded the memory limit\0", drm, "does not end when its renderer cannot be started again"),
         ] {
             let (ok, _, err, image) = check(&target(name, Some(cog), core, drm));

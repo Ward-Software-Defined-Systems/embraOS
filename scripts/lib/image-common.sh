@@ -1081,9 +1081,10 @@ assert_license_text() {
 # would say nothing. Each patch that leaves words in a program is looked for
 # by them: the action in the launcher, the reason of a renderer's end and the
 # launcher's end when its renderer cannot start (0012) in its core library,
-# the mode set again, the GLES renderer's software frames (0011) and an
-# output nothing has lit (0013) in the DRM platform. An image without the
-# launcher has nothing to check.
+# the mode set again, the GLES renderer's software frames (0011), an
+# output nothing has lit (0013) and the GLES renderer's own word on the GL
+# it draws with (0014) in the DRM platform. An image without the launcher
+# has nothing to check.
 assert_display_console_launcher() {
     local tgt="$1" cog core drm
     cog="$tgt/usr/bin/cog"
@@ -1102,7 +1103,9 @@ assert_display_console_launcher() {
         || reject_image "the display console's DRM platform gives up on an output nothing has lit (libcogplatform-drm.so, buildroot/patches/cog/0013): the launcher would end at its first start on a card without the kernel's console"
     grep -a -q -F -- 'The launcher ends: its renderer cannot be started again' "$core" \
         || reject_image "the display console's launcher does not end when its renderer cannot be started again (libcogcore, buildroot/patches/cog/0012): such a renderer would be started again without end"
-    echo "display console: the launcher is built with this tree's patches (the failure action restart-home, the reason of a renderer's end, the mode set again, software frames on the GLES renderer, an output nothing has lit, the launcher's end when its renderer cannot start)"
+    grep -a -q -F -- 'the GLES renderer draws with' "$drm" \
+        || reject_image "the display console's GLES renderer does not say which GL it draws with (libcogplatform-drm.so, buildroot/patches/cog/0014): a console on a GPU could not be told from one that Mesa draws in software"
+    echo "display console: the launcher is built with this tree's patches (the failure action restart-home, the reason of a renderer's end, the mode set again, software frames on the GLES renderer, an output nothing has lit, the launcher's end when its renderer cannot start, the GL the GLES renderer draws with)"
 }
 
 assert_rootfs_invariants() {

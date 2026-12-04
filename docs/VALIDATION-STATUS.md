@@ -150,10 +150,12 @@ How the display console is drawn, and where a native model runs:
 
 | Card | The display console | A native model |
 |---|---|---|
-| AMD (`amdgpu`), on x86_64 | On the GPU, through Mesa's radeonsi: In the image | On the GPU, through Vulkan: In the image |
-| Intel (`i915`, `xe`), on x86_64 | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` | On the GPU, through Vulkan: Validated under `i915`, In the image under `xe` |
+| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: In the image | On x86_64 on the GPU, through Vulkan: In the image; on aarch64 on the processor |
+| Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On x86_64 on the GPU, through Vulkan: Validated under `i915`, In the image under `xe`; on aarch64 on the processor |
 | NVIDIA, on x86_64 | On the GPU, through NVIDIA's own libraries: Validated | On the GPU, through CUDA, in an image built on an x86_64 host: Validated |
-| Any other card, and every card on aarch64 | In software: Validated | On the processor: Validated |
+| A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the processor: Validated |
+| VMware's virtual GPU, with 3D on for the virtual machine | On the host's GPU, through Mesa's svga: In the image | On the processor: Validated |
+| Any other card | In software: Validated | On the processor: Validated |
 
 `embra.kioskgpu=off` draws the console in software on any card, `embra.nativegpu=off` keeps a model on the processor, and `embra.gpu=0` loads no GPU module for a boot.
 

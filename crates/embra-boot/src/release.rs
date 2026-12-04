@@ -1455,6 +1455,153 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The two launchers, each run with stand-ins on `PATH` for QEMU (which
+    /// writes its arguments down, and answers `-device help` from a file) and
+    /// for `uname`: headless there is no display card; `EMBRA_VNC=1` gives
+    /// the VM its display card and the VNC server; `EMBRA_VGPU=gl` gives it
+    /// the card that draws through the host's GPU, with QEMU's GL and no
+    /// window, on a Linux host whose QEMU has that card, and is refused with
+    /// its reason elsewhere and before QEMU is started. The aarch64 launcher
+    /// takes KVM on an aarch64 host alone, gives its display a keyboard and
+    /// a pointer, and passes the display console's knobs on.
+    #[cfg(unix)]
+    #[test]
+    fn the_launchers_give_the_vm_a_display_card_and_one_that_draws_through_the_hosts_gpu() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("embra-launchers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = |name: &str, text: &str| {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        const QEMU: &str = "#!/bin/sh\nif [ \"$1\" = -device ] && [ \"$2\" = help ]; then cat \"$STANDIN_DEVICES\"; exit 0; fi\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$STANDIN_ARGS\"\n";
+        script("qemu-system-x86_64", QEMU);
+        script("qemu-system-aarch64", QEMU);
+        script("uname", "#!/bin/sh\nif [ \"${1:-}\" = -m ]; then echo \"$STANDIN_MACHINE\"; else echo \"$STANDIN_SYSTEM\"; fi\n");
+        for file in ["disk.img", "code.fd", "vars.fd", "plain-file"] {
+            std::fs::write(root.join(file), b"stand-in").unwrap();
+        }
+        let with_gl = root.join("devices-with-gl");
+        let without_gl = root.join("devices-without-gl");
+        std::fs::write(&with_gl, "Display devices:\nname \"virtio-gpu-gl-pci\", bus PCI, alias \"virtio-gpu-gl\"\nname \"virtio-gpu-pci\", bus PCI, alias \"virtio-gpu\"\nname \"virtio-vga\", bus PCI\nname \"virtio-vga-gl\", bus PCI\n").unwrap();
+        std::fs::write(&without_gl, "Display devices:\nname \"virtio-gpu-pci\", bus PCI, alias \"virtio-gpu\"\nname \"virtio-vga\", bus PCI\n").unwrap();
+        let args_file = root.join("qemu.args");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        // One run: the launcher, the host's system and machine, QEMU's devices, the knobs. What it said, and QEMU's arguments if QEMU was started.
+        let run = |launcher: &str, system: &str, machine: &str, devices: &Path, knobs: &[(&str, &str)]| -> (Option<i32>, String, Option<Vec<String>>) {
+            let _ = std::fs::remove_file(&args_file);
+            let mut command = Command::new("bash");
+            command
+                .current_dir(&root)
+                .arg(repo.join("scripts").join(launcher))
+                .arg(root.join("disk.img"))
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .env("PATH", &path)
+                .env("TMPDIR", &root)
+                .env("EMBRA_FW_CODE", root.join("code.fd"))
+                .env("EMBRA_FW_VARS", root.join("vars.fd"))
+                .env("STANDIN_ARGS", &args_file)
+                .env("STANDIN_DEVICES", devices)
+                .env("STANDIN_SYSTEM", system)
+                .env("STANDIN_MACHINE", machine);
+            for (key, value) in knobs {
+                command.env(key, value);
+            }
+            let out = command.output().expect("bash runs the launcher");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let args = std::fs::read_to_string(&args_file).ok().map(|text| text.lines().map(str::to_string).collect());
+            (out.status.code(), said, args)
+        };
+        let has = |args: &[String], word: &str| args.iter().any(|a| a == word);
+        // An option and its value, two arguments one after the other.
+        let pair = |args: &[String], option: &str, value: &str| args.windows(2).any(|w| w[0] == option && w[1] == value);
+        let kvm_usable = {
+            let kvm = std::ffi::CString::new("/dev/kvm").unwrap();
+            // SAFETY: a NUL-terminated path that lives across the call.
+            unsafe { libc::access(kvm.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+        };
+
+        for (launcher, machine, plain_card, gl_card) in
+            [("run-qemu.sh", "x86_64", "std", "virtio-vga-gl"), ("run-qemu-aarch64.sh", "aarch64", "virtio-gpu-pci", "virtio-gpu-gl-pci")]
+        {
+            let arm = launcher == "run-qemu-aarch64.sh";
+            // Headless: no display card.
+            let (code, said, args) = run(launcher, "Linux", machine, &with_gl, &[]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: QEMU was started ({code:?}): {said}"));
+            assert!(has(&args, "-nographic"), "{launcher}: {args:?}");
+            assert!(!args.iter().any(|a| a.starts_with("virtio-gpu") || a.starts_with("virtio-vga") || a == "-vnc"), "{launcher}: {args:?}");
+            if arm {
+                assert_eq!(pair(&args, "-accel", "kvm"), kvm_usable, "{launcher}: KVM on an aarch64 host where /dev/kvm is this user's: {args:?}");
+            }
+
+            // EMBRA_VNC=1: the plain display card, the VNC server, and on the virt machine a keyboard and a pointer.
+            let (_, said, args) = run(launcher, "Linux", machine, &with_gl, &[("EMBRA_VNC", "1")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert!(pair(&args, "-display", "none") && pair(&args, "-vnc", "127.0.0.1:0,password-secret=vncpw") && !has(&args, "-nographic"), "{launcher}: {args:?}");
+            if arm {
+                assert!(pair(&args, "-device", plain_card), "{launcher}: {args:?}");
+                assert!(pair(&args, "-device", "usb-kbd,bus=xhci-display.0") && pair(&args, "-device", "usb-tablet,bus=xhci-display.0"), "{launcher}: {args:?}");
+            } else {
+                assert!(pair(&args, "-vga", plain_card), "{launcher}: {args:?}");
+            }
+            assert!(!has(&args, gl_card), "{launcher}: {args:?}");
+            assert!(said.contains("Display: VNC at 127.0.0.1:5900"), "{launcher}: {said}");
+
+            // EMBRA_VGPU=gl: the card that draws through the host's GPU, QEMU's GL without a window, and the VNC server.
+            let (_, said, args) = run(launcher, "Linux", machine, &with_gl, &[("EMBRA_VGPU", "gl")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert!(pair(&args, "-display", "egl-headless") && pair(&args, "-device", gl_card) && pair(&args, "-vnc", "127.0.0.1:0,password-secret=vncpw"), "{launcher}: {args:?}");
+            assert!(!has(&args, "-nographic") && !pair(&args, "-vga", "std") && !pair(&args, "-device", "virtio-gpu-pci"), "{launcher}: {args:?}");
+            if !arm {
+                assert!(pair(&args, "-vga", "none"), "{launcher}: no second card: {args:?}");
+            }
+            assert!(said.contains("a virtio-gpu that draws through this host's GPU (EMBRA_VGPU=gl)"), "{launcher}: {said}");
+            // The host's render node, named: a character device this user may read and write.
+            let (_, said, args) = run(launcher, "Linux", machine, &with_gl, &[("EMBRA_VGPU", "gl"), ("EMBRA_VGPU_RENDERNODE", "/dev/null")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert!(pair(&args, "-display", "egl-headless,rendernode=/dev/null"), "{launcher}: {args:?}");
+
+            // Refused, each with its reason, and QEMU is not started.
+            let plain = root.join("plain-file");
+            let refused = [
+                ("Linux", without_gl.as_path(), vec![("EMBRA_VGPU", "gl")], "(it is built without virglrenderer)"),
+                ("Darwin", with_gl.as_path(), vec![("EMBRA_VGPU", "gl")], "on a Mac it offers a VM no 3D"),
+                ("Linux", with_gl.as_path(), vec![("EMBRA_VGPU", "virgl")], "EMBRA_VGPU must be 'gl'"),
+                ("Linux", with_gl.as_path(), vec![("EMBRA_VGPU", "gl"), ("EMBRA_VGPU_RENDERNODE", plain.to_str().unwrap())], "is not a render node"),
+            ];
+            for (system, devices, knobs, why) in refused {
+                let (code, said, args) = run(launcher, system, machine, devices, &knobs);
+                assert_eq!(code, Some(2), "{launcher} {knobs:?} on {system}: {said}");
+                assert!(said.contains(why), "{launcher} {knobs:?} on {system}: {said}");
+                assert!(args.is_none(), "{launcher} {knobs:?} on {system}: QEMU was started");
+            }
+
+            // The display console's knobs reach the kernel line through the one SMBIOS string, and EMBRA_KIOSK=1 gives the VM the display.
+            let (_, said, args) = run(launcher, "Linux", machine, &with_gl, &[("EMBRA_KIOSK", "1"), ("EMBRA_KBD", "de"), ("EMBRA_KIOSK_MODE", "1280x800")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            let smbios = args.iter().find(|a| a.starts_with("type=11,value=")).unwrap_or_else(|| panic!("{launcher}: {args:?}"));
+            for knob in ["embra.kiosk=1", "embra.kbd=de", "embra.kioskmode=1280x800"] {
+                assert!(smbios.split(' ').any(|word| word == knob || word.ends_with(&format!("value={knob}"))), "{launcher}: {knob} in {smbios}");
+            }
+            assert!(pair(&args, "-vnc", "127.0.0.1:0,password-secret=vncpw"), "{launcher}: EMBRA_KIOSK=1 implies the display: {args:?}");
+        }
+
+        // The aarch64 launcher on an x86_64 host: QEMU emulates the processor, whatever /dev/kvm is there.
+        let (_, said, args) = run("run-qemu-aarch64.sh", "Linux", "x86_64", &with_gl, &[]);
+        let args = args.unwrap_or_else(|| panic!("{said}"));
+        assert!(!has(&args, "-accel") && pair(&args, "-cpu", "max"), "{args:?}");
+        assert!(said.contains("Acceleration: none (TCG software emulation)"), "{said}");
+        // And a PCI device of the host needs KVM there.
+        let (code, said, args) = run("run-qemu-aarch64.sh", "Linux", "x86_64", &with_gl, &[("EMBRA_PCI_HOST", "0000:01:00.0")]);
+        assert!(code == Some(2) && said.contains("EMBRA_PCI_HOST needs KVM on an aarch64 host") && args.is_none(), "{code:?}: {said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `vfio_qemu_args` (scripts/lib/vfio.sh, run-qemu.sh's EMBRA_PCI_HOST),
     /// on a stand-in `/sys` and `/dev`: a GPU and its sound function of one
     /// slot go on one root port at their own function numbers; each step the

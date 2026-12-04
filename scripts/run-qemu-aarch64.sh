@@ -3,6 +3,8 @@
 #
 # This runs at near-native speed via HVF (no TCG software emulation penalty).
 # Requires: brew install qemu
+# On an aarch64 Linux host KVM does the same; on any other host (an x86_64
+# one) QEMU emulates the processor, which is slow and enough to see a boot.
 #
 # Two boot paths:
 #   EMBRA_BOOT=uefi (default)  The disk boots itself: the edk2/AAVMF firmware,
@@ -18,6 +20,20 @@
 # qemu-efi-aarch64 package). The variable store is copied per run.
 #
 # Host-side extras (none reaches the OS):
+#   EMBRA_VNC=1                     the display on a VNC server at 127.0.0.1:5900 (password "embraos":
+#                                   macOS Screen Sharing refuses a server without one; loopback only,
+#                                   tunnel it with ssh -L). The VM gets a virtio-gpu, a USB keyboard and
+#                                   a USB tablet; the serial line stays on this terminal. Without it the
+#                                   VM has no display card and the OS starts no display console.
+#   EMBRA_VGPU=gl                   that virtio-gpu draws through this host's GPU (virtio-gpu-gl-pci, QEMU
+#                                   drawing without a window: egl-headless), and the display console is
+#                                   drawn through it by Mesa's virgl. It implies EMBRA_VNC=1. A Linux host
+#                                   and a QEMU built with virglrenderer; EMBRA_VGPU_RENDERNODE=<node> names
+#                                   the host's render node (/dev/dri/renderD128)
+#   EMBRA_PCI_HOST=<address>[,<address>]   PCI devices of this host handed to the VM through VFIO, by the
+#                                   addresses lspci -D shows (a GPU and its sound function). An aarch64
+#                                   Linux host with KVM and the UEFI path; the host's side is root's, and
+#                                   scripts/lib/vfio.sh says what is missing
 #   EMBRA_ISO=<embraos.iso>         boot the installer medium first; the image argument is then the
 #                                   TARGET disk (a blank qemu-img disk, raw or .qcow2, the installer writes)
 #   EMBRA_ISO_AS=cdrom|usb          the medium as a virtual DVD on virtio-scsi (default) or a USB stick
@@ -34,6 +50,12 @@
 # The clock's knob, which reaches the kernel line:
 #   EMBRA_NTP=<host>[:<port>]|off   embra.ntp: the time server the OS asks in
 #                                   this boot (else /network time's, the DHCP lease's, then time.cloudflare.com); off asks none
+# The display console's knobs. They reach the kernel line, and act on a VM
+# that has the display (EMBRA_VNC=1, which EMBRA_KIOSK=1 and EMBRA_VGPU=gl imply):
+#   EMBRA_KIOSK=0|1                 embra.kiosk: the display console off, or on; the OS's default is on with a display
+#   EMBRA_KBD=<layout>              embra.kbd: the display console's keyboard layout (us)
+#   EMBRA_KIOSK_MODE=<W>x<H>        embra.kioskmode: the display console's video mode (1920x1080 where the
+#                                   display offers it); native = the display's own
 #
 # macOS runs this file with its own /bin/bash, 3.2: an array that may be empty
 # is expanded as ${A[@]+"${A[@]}"}, because that shell takes "${A[@]}" of an
@@ -93,7 +115,9 @@ if [ "$(uname)" = "Darwin" ]; then
     ACCEL="-accel hvf"
     ACCEL_NAME="HVF (Apple Silicon — native)"
     CPU_MODEL="-cpu host"
-elif [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+elif [ "$(uname -m)" = "aarch64" ] && [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    # KVM runs a guest of the host's own architecture: an x86_64 host's
+    # /dev/kvm is no use to this VM, and QEMU would stop at it.
     ACCEL="-accel kvm"
     ACCEL_NAME="KVM (Linux)"
     CPU_MODEL="-cpu host"
@@ -133,6 +157,20 @@ fi
 if [ -n "${EMBRA_NTP:-}" ]; then
     KNOBS="$KNOBS embra.ntp=${EMBRA_NTP}"
     echo "  Time server: ${EMBRA_NTP} (EMBRA_NTP)"
+fi
+# The display console (run-qemu.sh has the same three): EMBRA_KIOSK=0 boots
+# without it, EMBRA_KIOSK=1 asks for it and gives the VM the display,
+# EMBRA_KBD is its keyboard layout and EMBRA_KIOSK_MODE its video mode.
+case "${EMBRA_KIOSK:-}" in
+    0|1) KNOBS="$KNOBS embra.kiosk=${EMBRA_KIOSK}" ;;
+    "") ;;
+    *) echo "WARNING: EMBRA_KIOSK='$EMBRA_KIOSK' is not 0 or 1 and is ignored" >&2 ;;
+esac
+if [ -n "${EMBRA_KIOSK_MODE:-}" ]; then
+    KNOBS="$KNOBS embra.kioskmode=${EMBRA_KIOSK_MODE}"
+fi
+if [ -n "${EMBRA_KBD:-}" ]; then
+    KNOBS="$KNOBS embra.kbd=${EMBRA_KBD}"
 fi
 # The two switches take 1 and nothing else; another value (a stray comma:
 # EMBRA_TUI="1,") would be ignored in silence.
@@ -195,6 +233,73 @@ if [ -n "${EMBRA_USB_HOST:-}" ]; then
     fi
     USB_HOST_ARGS=(-device qemu-xhci,id=xhci-host -device "usb-host,bus=xhci-host.0,vendorid=0x$USB_VENDOR,productid=0x$USB_PRODUCT")
     echo "  USB: this host's device $USB_VENDOR:$USB_PRODUCT is handed to the VM (EMBRA_USB_HOST)"
+fi
+
+# PCI devices of this host handed to the VM through VFIO (EMBRA_PCI_HOST),
+# as run-qemu.sh does it on an x86_64 host: a GPU and its sound function,
+# each slot on a PCIe root port of its own. An aarch64 Linux host with KVM
+# and the UEFI path. Binding a device to vfio-pci is root's and is never done
+# here; what the host lacks is said with the commands that make it
+# (scripts/lib/vfio.sh).
+PCI_HOST_ARGS=()
+if [ -n "${EMBRA_PCI_HOST:-}" ]; then
+    [ "$(uname)" = "Linux" ] || { echo "ERROR: EMBRA_PCI_HOST hands a device over through VFIO, which is Linux's" >&2; exit 2; }
+    [ "$ACCEL_NAME" = "KVM (Linux)" ] || { echo "ERROR: EMBRA_PCI_HOST needs KVM on an aarch64 host: /dev/kvm readable and writable for $(id -un)" >&2; exit 2; }
+    [ "$EMBRA_BOOT" = "uefi" ] || { echo "ERROR: EMBRA_PCI_HOST needs the UEFI path, whose firmware sets the devices up (EMBRA_BOOT=uefi)" >&2; exit 2; }
+    case "$MEMORY" in
+        *G) PCI_MEM_MIB=$(( ${MEMORY%G} * 1024 )) ;;
+        *) PCI_MEM_MIB="${MEMORY%M}" ;;
+    esac
+    # shellcheck source=scripts/lib/vfio.sh
+    . "$(cd "$(dirname "$0")" && pwd)/lib/vfio.sh"
+    PCI_LINES="$(vfio_qemu_args /sys /dev "$PCI_MEM_MIB" "$(ulimit -l)" "$EMBRA_PCI_HOST")" || exit 2
+    while IFS= read -r pci_line; do
+        [ -n "$pci_line" ] && PCI_HOST_ARGS+=("$pci_line")
+    done <<EOF
+$PCI_LINES
+EOF
+    echo "  PCI: this host's $EMBRA_PCI_HOST handed to the VM through VFIO (EMBRA_PCI_HOST)"
+fi
+
+# The display: none (the serial line on this terminal), or a VNC server on
+# the loopback beside it. Headless, the VM has no display card at all, so
+# the OS sees no display and starts no display console for a screen nobody
+# watches. EMBRA_VNC=1, and EMBRA_KIOSK=1 which implies it, give the VM a
+# virtio-gpu (the virt machine has no VGA of its own), a USB keyboard and a
+# USB tablet (it has no PS/2 either; the tablet is an absolute pointer, the
+# kind VNC drives) and the VNC server.
+#
+# EMBRA_VGPU=gl makes that card one that draws through this host's GPU:
+# virtio-gpu-gl-pci, with QEMU's own GL context on a render node of the host
+# and no window (egl-headless), which the VNC server shows. The OS asks the
+# card what it offers and draws the display console through it
+# (crates/embrad/src/display.rs). QEMU has virglrenderer on a Linux host; on
+# a Mac it offers a VM no 3D.
+DISPLAY_ARGS=(-nographic)
+DISPLAY_INPUT=(-device qemu-xhci,id=xhci-display -device usb-kbd,bus=xhci-display.0 -device usb-tablet,bus=xhci-display.0)
+case "${EMBRA_VGPU:-}" in
+    ""|gl) ;;
+    *) echo "ERROR: EMBRA_VGPU must be 'gl' (a virtio-gpu that draws through this host's GPU), got '$EMBRA_VGPU'" >&2; exit 2 ;;
+esac
+if [ "${EMBRA_VGPU:-}" = "gl" ]; then
+    [ "$(uname)" = "Linux" ] || { echo "ERROR: EMBRA_VGPU=gl needs QEMU's virglrenderer, which QEMU has on a Linux host: on a Mac it offers a VM no 3D" >&2; exit 2; }
+    # Held in a variable: no text is piped into a grep that stops at its first match (scripts/lib/image-common.sh).
+    QEMU_DEVICES="$(qemu-system-aarch64 -device help 2>&1 || true)"
+    grep -q -F 'name "virtio-gpu-gl-pci"' <<< "$QEMU_DEVICES" \
+        || { echo "ERROR: EMBRA_VGPU=gl: this QEMU has no virtio-gpu-gl-pci device (it is built without virglrenderer)" >&2; exit 2; }
+    VGPU_DISPLAY="egl-headless"
+    if [ -n "${EMBRA_VGPU_RENDERNODE:-}" ]; then
+        { [ -c "$EMBRA_VGPU_RENDERNODE" ] && [ -r "$EMBRA_VGPU_RENDERNODE" ] && [ -w "$EMBRA_VGPU_RENDERNODE" ]; } \
+            || { echo "ERROR: EMBRA_VGPU_RENDERNODE=$EMBRA_VGPU_RENDERNODE is not a render node $(id -un) may read and write (ls -l /dev/dri)" >&2; exit 2; }
+        VGPU_DISPLAY="egl-headless,rendernode=$EMBRA_VGPU_RENDERNODE"
+    fi
+    DISPLAY_ARGS=(-display "$VGPU_DISPLAY" -object secret,id=vncpw,data=embraos -device virtio-gpu-gl-pci -vnc 127.0.0.1:0,password-secret=vncpw "${DISPLAY_INPUT[@]}")
+    echo "  Display: a virtio-gpu that draws through this host's GPU (EMBRA_VGPU=gl${EMBRA_VGPU_RENDERNODE:+, $EMBRA_VGPU_RENDERNODE}), on VNC at 127.0.0.1:5900, password embraos"
+elif [ "${EMBRA_VNC:-}" = "1" ] || [ "${EMBRA_KIOSK:-}" = "1" ]; then
+    DISPLAY_ARGS=(-display none -object secret,id=vncpw,data=embraos -device virtio-gpu-pci -vnc 127.0.0.1:0,password-secret=vncpw "${DISPLAY_INPUT[@]}")
+    echo "  Display: VNC at 127.0.0.1:5900, password embraos (EMBRA_VNC=1; from another machine: ssh -L 5901:127.0.0.1:5900 <this host>, then localhost:5901)"
+elif [ -n "${EMBRA_VNC:-}" ] && [ "$EMBRA_VNC" != "0" ]; then
+    echo "WARNING: EMBRA_VNC='$EMBRA_VNC' is not 1 and is ignored (the switch is EMBRA_VNC=1)" >&2
 fi
 
 # find_firmware: FW_CODE and FW_VARS for the UEFI path. The virt machine
@@ -327,7 +432,7 @@ if [ "$EMBRA_BOOT" = "direct" ]; then
         -kernel "$KERNEL" \
         -initrd "$INITRD" \
         -append "console=ttyAMA0 ro quiet embra.slot=a $WEB_CMDLINE $KNOBS" \
-        -nographic \
+        "${DISPLAY_ARGS[@]}" \
         ${USB_HOST_ARGS[@]+"${USB_HOST_ARGS[@]}"} \
         -serial mon:stdio \
         -nic "$NIC" \
@@ -357,7 +462,8 @@ qemu-system-aarch64 \
     "${DISK_ARGS[@]}" \
     ${MEDIA_ARGS[@]+"${MEDIA_ARGS[@]}"} \
     -smbios "type=11,value=${SMBIOS_VALUE}" \
-    -nographic \
+    "${DISPLAY_ARGS[@]}" \
     ${USB_HOST_ARGS[@]+"${USB_HOST_ARGS[@]}"} \
+    ${PCI_HOST_ARGS[@]+"${PCI_HOST_ARGS[@]}"} \
     -serial mon:stdio \
     -nic "$NIC"

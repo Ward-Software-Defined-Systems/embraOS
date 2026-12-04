@@ -141,8 +141,8 @@ BR2_PACKAGE_LIBGLVND=y
 # A GPU's own drivers, beside llvmpipe, the block of the x86_64 defconfig:
 # virgl here, and radeonsi, iris, svga and the Vulkan drivers RADV and ANV
 # in buildroot/external.mk; what Kconfig's radeonsi would select, and the
-# Vulkan loader. The display console is still drawn in software on every
-# card of this architecture (crates/embrad/src/display.rs).
+# Vulkan loader. The display console is drawn with them on the cards whose
+# kernel drivers this image carries (crates/embrad/src/display.rs).
 BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_VIRGL=y
 BR2_PACKAGE_LIBDRM_AMDGPU=y
 BR2_PACKAGE_LIBDRM_RADEON=y

@@ -198,13 +198,17 @@ pub struct DisplayConsole {
     /// was asked (`virtual_gpu`): `OpenGL through virgl and no Vulkan`.
     /// None for a machine's own card, which is not asked.
     pub offers: Option<String>,
+    /// The GL a console on the GPU draws with, as its renderer named it
+    /// once it had started: `virgl (LLVMPIPE …) (Mesa; OpenGL ES 3.2 …)`.
+    /// None for a console in software, and until the renderer has said it.
+    pub renderer: Option<String>,
 }
 
 impl DisplayConsole {
     /// The record of a console on `card`, `drawn` so: each one line of
     /// printable characters, cut, never empty.
     pub fn new(card: &str, drawn: &str) -> DisplayConsole {
-        DisplayConsole { card: display_words(card), drawn: display_words(drawn), offers: None }
+        DisplayConsole { card: display_words(card), drawn: display_words(drawn), offers: None, renderer: None }
     }
 
     /// The same record with what the card offers, a line of the same kind.
@@ -213,33 +217,45 @@ impl DisplayConsole {
         self
     }
 
-    /// The file's text: `key=value` lines, `card` and `drawn`, and `offers`
-    /// when the card was asked.
+    /// The same record with the GL the console's renderer named, a line of
+    /// the same kind.
+    pub fn drawing_with(mut self, renderer: &str) -> DisplayConsole {
+        self.renderer = Some(display_words(renderer));
+        self
+    }
+
+    /// The file's text: `key=value` lines, `card` and `drawn`, `offers`
+    /// when the card was asked, and `renderer` once the renderer has named
+    /// its GL.
     pub fn text(&self) -> String {
         let offers = self.offers.as_ref().map(|o| format!("offers={o}\n")).unwrap_or_default();
-        format!("card={}\ndrawn={}\n{offers}", self.card, self.drawn)
+        let renderer = self.renderer.as_ref().map(|r| format!("renderer={r}\n")).unwrap_or_default();
+        format!("card={}\ndrawn={}\n{offers}{renderer}", self.card, self.drawn)
     }
 
     /// The record a file's text holds: `card` and `drawn`, each once,
-    /// `offers` once or not at all, and no other line. A value may hold a
-    /// `=` of its own (`embra.kioskgpu=off`). Anything else is no record.
+    /// `offers` and `renderer` each once or not at all, and no other line.
+    /// A value may hold a `=` of its own (`embra.kioskgpu=off`). Anything
+    /// else is no record.
     pub fn parse(text: &str) -> Option<DisplayConsole> {
-        let (mut card, mut drawn, mut offers) = (None, None, None);
+        let (mut card, mut drawn, mut offers, mut renderer) = (None, None, None, None);
         for line in text.lines() {
             let (key, value) = line.split_once('=')?;
             let slot = match key {
                 "card" => &mut card,
                 "drawn" => &mut drawn,
                 "offers" => &mut offers,
+                "renderer" => &mut renderer,
                 _ => return None,
             };
             if slot.replace(value.to_string()).is_some() {
                 return None;
             }
         }
-        let record = DisplayConsole { card: card?, drawn: drawn?, offers };
+        let record = DisplayConsole { card: card?, drawn: drawn?, offers, renderer };
         let whole = |value: &String| !value.is_empty() && display_words(value) == *value;
-        (whole(&record.card) && whole(&record.drawn) && record.offers.as_ref().is_none_or(whole)).then_some(record)
+        let both = whole(&record.card) && whole(&record.drawn);
+        (both && record.offers.as_ref().is_none_or(whole) && record.renderer.as_ref().is_none_or(whole)).then_some(record)
     }
 
     /// Write the record whole: beside its place, then a rename.
@@ -377,6 +393,22 @@ mod tests {
         assert_eq!(DisplayConsole::parse(&virtual_card.text()), Some(virtual_card.clone()));
         assert_eq!(DisplayConsole::parse(&gpu_text).and_then(|r| r.offers), None, "a machine's own card is not asked");
         for no_record in ["card=card0\ndrawn=x\noffers=\n", "card=card0\ndrawn=x\noffers=a\noffers=b\n", "offers=OpenGL\n", "card=card0\ndrawn=x\noffers=two  spaces\n"] {
+            assert_eq!(DisplayConsole::parse(no_record), None, "{no_record:?}");
+        }
+
+        // The GL a console on the GPU draws with, once its renderer has
+        // named it: one more line, there or not, never twice, never empty,
+        // with the card's offer or without it.
+        let named = virtual_card.clone().drawing_with("virgl (LLVMPIPE (LLVM 17.0.6, 256 bits))\t(Mesa; OpenGL ES 3.2 Mesa 26.3.1)\n");
+        assert_eq!(named.renderer.as_deref(), Some("virgl (LLVMPIPE (LLVM 17.0.6, 256 bits)) (Mesa; OpenGL ES 3.2 Mesa 26.3.1)"));
+        assert!(named.text().ends_with("\noffers=OpenGL through virgl and no Vulkan\nrenderer=virgl (LLVMPIPE (LLVM 17.0.6, 256 bits)) (Mesa; OpenGL ES 3.2 Mesa 26.3.1)\n"), "{}", named.text());
+        assert_eq!(DisplayConsole::parse(&named.text()), Some(named));
+        let own = DisplayConsole::new("card0 (amdgpu, 0000:03:00.0)", "drawn on the GPU by Mesa's radeonsi").drawing_with("AMD Radeon Graphics (radeonsi)");
+        assert_eq!(own.text(), "card=card0 (amdgpu, 0000:03:00.0)\ndrawn=drawn on the GPU by Mesa's radeonsi\nrenderer=AMD Radeon Graphics (radeonsi)\n");
+        assert_eq!(DisplayConsole::parse(&own.text()), Some(own));
+        assert_eq!(DisplayConsole::parse(&gpu_text).and_then(|r| r.renderer), None, "not said yet");
+        assert_eq!(DisplayConsole::new("card0", "drawn").drawing_with("").renderer.as_deref(), Some("unknown"));
+        for no_record in ["card=card0\ndrawn=x\nrenderer=\n", "card=card0\ndrawn=x\nrenderer=a\nrenderer=b\n", "renderer=virgl\n", "card=card0\ndrawn=x\nrenderer=two  spaces\n"] {
             assert_eq!(DisplayConsole::parse(no_record), None, "{no_record:?}");
         }
     }

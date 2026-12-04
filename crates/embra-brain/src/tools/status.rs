@@ -387,11 +387,16 @@ pub struct DisplayConsoleReport {
     /// for a machine's own card, which is not asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offers: Option<String>,
+    /// The GL a console on the GPU draws with, as its renderer named it:
+    /// `virgl (LLVMPIPE …) (Mesa; OpenGL ES 3.2 …)`. Absent for a console
+    /// in software, and until the renderer has said it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<String>,
 }
 
 impl From<embra_boot::DisplayConsole> for DisplayConsoleReport {
     fn from(record: embra_boot::DisplayConsole) -> Self {
-        DisplayConsoleReport { card: record.card, drawn: record.drawn, offers: record.offers }
+        DisplayConsoleReport { card: record.card, drawn: record.drawn, offers: record.offers, renderer: record.renderer }
     }
 }
 
@@ -1282,6 +1287,24 @@ mod native_args_tests {
         assert_eq!(
             v["display_console"],
             serde_json::json!({"card": "card0 (virtio-pci, 0000:01:00.0)", "drawn": "drawn in software (no GPU driver for this card in the image)", "offers": "OpenGL through virgl and no Vulkan"})
+        );
+
+        // A console on the GPU, once its renderer has named the GL it draws
+        // with: one more key, absent until then (every block above).
+        embra_boot::DisplayConsole::new("card0 (virtio-pci, 0000:01:00.0)", "drawn on the GPU by Mesa's virgl")
+            .offering("OpenGL through virgl and no Vulkan")
+            .drawing_with("virgl (LLVMPIPE (LLVM 17.0.6, 256 bits)) (Mesa; OpenGL ES 3.2 Mesa 26.3.1)")
+            .write_to(&machine.display)
+            .unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(
+            v["display_console"],
+            serde_json::json!({
+                "card": "card0 (virtio-pci, 0000:01:00.0)",
+                "drawn": "drawn on the GPU by Mesa's virgl",
+                "offers": "OpenGL through virgl and no Vulkan",
+                "renderer": "virgl (LLVMPIPE (LLVM 17.0.6, 256 bits)) (Mesa; OpenGL ES 3.2 Mesa 26.3.1)"
+            })
         );
 
         // A file that is no record of this shape says nothing.

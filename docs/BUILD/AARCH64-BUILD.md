@@ -113,6 +113,9 @@ EMBRA_DB_VERBOSE=1 ./scripts/run-qemu-aarch64.sh   # opt-in per-request WardSOND
 EMBRA_LOG_LEVEL=info,kg::traversal=debug ./scripts/run-qemu-aarch64.sh   # the brain's log filter (read back with system_logs)
 EMBRA_TUI=1 EMBRA_GRAPHICS=sixel ./scripts/run-qemu-aarch64.sh   # the serial TUI's image protocol: halfblocks | sixel | kitty | iterm2 | auto | off
 EMBRA_NTP=off ./scripts/run-qemu-aarch64.sh    # the time server the OS asks in this boot: none, or EMBRA_NTP=<host>[:<port>] (QUICK-START.md, The clock)
+EMBRA_VNC=1 ./scripts/run-qemu-aarch64.sh      # the display on a VNC server at 127.0.0.1:5900, password embraos: a virtio-gpu, a USB keyboard and a USB tablet
+EMBRA_VNC=1 EMBRA_KBD=de EMBRA_KIOSK_MODE=1280x800 ./scripts/run-qemu-aarch64.sh   # the display console's knobs, as on x86_64 (QUICK-START.md); EMBRA_KIOSK=0 boots without it
+EMBRA_VGPU=gl ./scripts/run-qemu-aarch64.sh    # on a Linux host: that virtio-gpu draws through the host's GPU, and the display console through it
 # EMBRA_FW_CODE=<code.fd> EMBRA_FW_VARS=<vars.fd> name another firmware pair than the host's edk2
 EMBRA_BOOT=direct ./scripts/run-qemu-aarch64.sh    # kernel + initramfs from the host: no firmware, no GRUB menu
 EMBRA_DHCP_START=10.0.2.200 ./scripts/run-qemu-aarch64.sh   # QEMU's DHCP leases this address: the banner's second URL
@@ -144,12 +147,12 @@ EMBRA_DISK_IF=nvme ./scripts/run-qemu-aarch64.sh disk.qcow2   # a disk on that b
 > signature ([UPDATES-AND-BACKUPS.md](../OPERATIONS/UPDATES-AND-BACKUPS.md)).
 
 > **Display window and a bridged network.**
-> `run-qemu-aarch64.sh` has no display switch (the x86_64 launcher's `EMBRA_VNC=1`
-> has no aarch64 counterpart yet) and passes none of the display console's knobs
-> (`EMBRA_KIOSK`, `EMBRA_KBD`, `EMBRA_KIOSK_MODE`). To see the console on a window — the boot log
-> and then the display console, the web console with keyboard and mouse — run QEMU
-> by hand with a virtio-gpu device and a USB keyboard and tablet on xHCI (the
-> `virt` machine has no keyboard or pointer of its own):
+> `EMBRA_VNC=1` gives the VM a display on a VNC server, as the x86_64 launcher
+> does, with the display console's knobs (`EMBRA_KIOSK`, `EMBRA_KBD`,
+> `EMBRA_KIOSK_MODE`). The launcher opens no window of its own. To see the console on a
+> window — the boot log and then the display console, the web console with keyboard
+> and mouse — run QEMU by hand with a virtio-gpu device and a USB keyboard and tablet
+> on xHCI (the `virt` machine has no keyboard or pointer of its own):
 > ```bash
 > cp "$(brew --prefix)/share/qemu/edk2-arm-vars.fd" /tmp/embraos-vars.fd
 > qemu-system-aarch64 -machine virt -accel hvf -cpu host -m 4G -smp 4 \

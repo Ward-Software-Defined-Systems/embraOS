@@ -21,6 +21,11 @@
 #       one; loopback only, tunnel it with ssh -L). The serial line stays on
 #       this terminal. The UEFI path paints GRUB's menu and the boot banner
 #       there; the direct path's kernel line names only the serial console.
+#   EMBRA_VGPU=gl               the VM's display card is a virtio-gpu that draws through this host's
+#       GPU (virtio-vga-gl, QEMU drawing without a window: egl-headless), in place of the standard VGA.
+#       The display console is then drawn through the host's GPU, by Mesa's virgl. It implies
+#       EMBRA_VNC=1. A Linux host and a QEMU built with virglrenderer; EMBRA_VGPU_RENDERNODE=<node>
+#       names the host's render node (/dev/dri/renderD128) where QEMU's own pick is not the one meant.
 #   EMBRA_ISO=<embraos.iso>     boot the installer medium first; the image argument is then the
 #                               TARGET disk (a blank qemu-img disk, raw or .qcow2, the installer writes)
 #   EMBRA_ISO_AS=cdrom|usb      the medium as a virtual DVD (default) or a USB stick on xHCI (the hybrid GPT path)
@@ -43,7 +48,7 @@
 #   EMBRA_NTP=<host>[:<port>]|off   embra.ntp: the time server the OS asks in
 #       this boot (else /network time's, the DHCP lease's, then time.cloudflare.com); off asks none
 # The display console's knobs. They reach the kernel line, and act on a VM
-# that has the display (EMBRA_VNC=1, which EMBRA_KIOSK=1 implies):
+# that has the display (EMBRA_VNC=1, which EMBRA_KIOSK=1 and EMBRA_VGPU=gl imply):
 #   EMBRA_KIOSK=0|1             embra.kiosk: the display console off, or on; the OS's default is on with a display
 #   EMBRA_KBD=<layout>          embra.kbd: the display console's keyboard layout (us)
 #   EMBRA_KIOSK_MODE=<W>x<H>    embra.kioskmode: the display console's video mode (1920x1080 where the display offers it); native = the display's own
@@ -262,8 +267,33 @@ fi
 # display that exists). EMBRA_VNC=1, and EMBRA_KIOSK=1 which implies it,
 # give the VM standard VGA, a USB tablet (an absolute pointer, the kind VNC
 # drives) beside the PS/2 keyboard, and the VNC server.
+#
+# EMBRA_VGPU=gl gives the VM a virtio-gpu that draws through this host's GPU
+# in place of the standard VGA: virtio-vga-gl, with QEMU's own GL context on
+# a render node of the host and no window (egl-headless), which the VNC
+# server shows. The OS asks the card what it offers and draws the display
+# console through it (crates/embrad/src/display.rs). QEMU has virglrenderer
+# on a Linux host; on a Mac it offers a VM no 3D.
 DISPLAY_ARGS=(-nographic -vga none)
-if [ "${EMBRA_VNC:-}" = "1" ] || [ "${EMBRA_KIOSK:-}" = "1" ]; then
+case "${EMBRA_VGPU:-}" in
+    ""|gl) ;;
+    *) echo "ERROR: EMBRA_VGPU must be 'gl' (a virtio-gpu that draws through this host's GPU), got '$EMBRA_VGPU'" >&2; exit 2 ;;
+esac
+if [ "${EMBRA_VGPU:-}" = "gl" ]; then
+    [ "$(uname)" = "Linux" ] || { echo "ERROR: EMBRA_VGPU=gl needs QEMU's virglrenderer, which QEMU has on a Linux host: on a Mac it offers a VM no 3D" >&2; exit 2; }
+    # Held in a variable: no text is piped into a grep that stops at its first match (scripts/lib/image-common.sh).
+    QEMU_DEVICES="$(qemu-system-x86_64 -device help 2>&1 || true)"
+    grep -q -F 'name "virtio-vga-gl"' <<< "$QEMU_DEVICES" \
+        || { echo "ERROR: EMBRA_VGPU=gl: this QEMU has no virtio-vga-gl device (it is built without virglrenderer)" >&2; exit 2; }
+    VGPU_DISPLAY="egl-headless"
+    if [ -n "${EMBRA_VGPU_RENDERNODE:-}" ]; then
+        { [ -c "$EMBRA_VGPU_RENDERNODE" ] && [ -r "$EMBRA_VGPU_RENDERNODE" ] && [ -w "$EMBRA_VGPU_RENDERNODE" ]; } \
+            || { echo "ERROR: EMBRA_VGPU_RENDERNODE=$EMBRA_VGPU_RENDERNODE is not a render node $(id -un) may read and write (ls -l /dev/dri)" >&2; exit 2; }
+        VGPU_DISPLAY="egl-headless,rendernode=$EMBRA_VGPU_RENDERNODE"
+    fi
+    DISPLAY_ARGS=(-display "$VGPU_DISPLAY" -object secret,id=vncpw,data=embraos -vga none -device virtio-vga-gl -vnc 127.0.0.1:0,password-secret=vncpw -device qemu-xhci -device usb-tablet)
+    echo "  Display: a virtio-gpu that draws through this host's GPU (EMBRA_VGPU=gl${EMBRA_VGPU_RENDERNODE:+, $EMBRA_VGPU_RENDERNODE}), on VNC at 127.0.0.1:5900, password embraos"
+elif [ "${EMBRA_VNC:-}" = "1" ] || [ "${EMBRA_KIOSK:-}" = "1" ]; then
     DISPLAY_ARGS=(-display none -object secret,id=vncpw,data=embraos -vga std -vnc 127.0.0.1:0,password-secret=vncpw -device qemu-xhci -device usb-tablet)
     echo "  Display: VNC at 127.0.0.1:5900, password embraos (EMBRA_VNC=1; from another machine: ssh -L 5901:127.0.0.1:5900 <this host>, then localhost:5901)"
 elif [ -n "${EMBRA_VNC:-}" ] && [ "$EMBRA_VNC" != "0" ]; then

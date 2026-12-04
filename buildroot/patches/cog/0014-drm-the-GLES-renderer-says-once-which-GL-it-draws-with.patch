@@ -1,0 +1,36 @@
+From: William Mangum <william@wsds.io>
+Subject: [PATCH] drm: the GLES renderer says once which GL it draws with
+
+The GLES renderer draws the frames on the GL of the card it was given, and
+nothing said which GL that turned out to be. The card's kernel driver does
+not tell: a virtual GPU whose host gives it no 3D, and a GBM device that
+was opened in software, sit behind the same driver as the GPU's own GL, and
+Mesa's loader takes its software renderer for them without a word. A run
+on such a card could not be told from a run on the GPU afterwards.
+
+The renderer now says its GL once, as soon as its context is current: the
+renderer's name, its vendor and its version, in one message of the
+launcher's log.
+
+Upstream: not yet submitted (embraOS carries this until it is).
+Signed-off-by: William Mangum <william@wsds.io>
+---
+--- a/platform/drm/cog-drm-gles-renderer.c
++++ b/platform/drm/cog-drm-gles-renderer.c
+@@ -354,6 +354,16 @@
+ 
+     bool ok = cog_gl_renderer_initialize(&self->gl_render, error);
+ 
++    /* Which GL draws the frames, said once: its renderer, its vendor and its
++     * version. A card's kernel driver is the same whether the GL behind it is
++     * the GPU's or software (a virtual GPU whose host gives it no 3D, a GBM
++     * device opened in software), and this line is what tells them apart. */
++    const char *gl_renderer = (const char *) glGetString(GL_RENDERER);
++    const char *gl_vendor = (const char *) glGetString(GL_VENDOR);
++    const char *gl_version = (const char *) glGetString(GL_VERSION);
++    g_message("drm: the GLES renderer draws with %s (%s; %s)", gl_renderer ? gl_renderer : "an unnamed renderer",
++              gl_vendor ? gl_vendor : "no vendor", gl_version ? gl_version : "no version");
++
+     eglMakeCurrent(self->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+ 
+     self->drm_fd_source =
