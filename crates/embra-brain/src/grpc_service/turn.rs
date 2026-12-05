@@ -288,12 +288,18 @@ async fn handle_turn(
             // OpenAI-compat preset surfaces as a SystemMessage as before.
             let provider_kind = ProviderKind::from_str(&loaded_config.api_provider)
                 .unwrap_or(ProviderKind::Anthropic);
-            // A native model whose chat template writes the reasoning of
-            // earlier turns into its prompt gets it back with them, and a
-            // turn it leads is stored with its reasoning
-            // (`native::Dialect::keeps_reasoning`).
-            let keeps_reasoning = provider_kind == ProviderKind::Native
-                && crate::provider::openai_compat::native::keeps_reasoning(&loaded_config.openai_compat.native_model);
+            // A model whose chat template writes the reasoning of earlier
+            // turns into its prompt gets it back with them, and a turn it
+            // leads is stored with its reasoning: a native model by its
+            // family's dialect, a local server's by its name
+            // (`openai_compat::keeps_reasoning`). Anthropic and Gemini carry
+            // their thinking in blocks of their own and are sent none.
+            let keeps_reasoning = match provider_kind.wire() {
+                crate::provider::Wire::OpenAiCompat(preset) => {
+                    crate::provider::openai_compat::keeps_reasoning(preset, loaded_config.openai_compat.fields(preset).1)
+                }
+                crate::provider::Wire::Anthropic | crate::provider::Wire::Gemini => false,
+            };
             if provider_kind == ProviderKind::Gemini {
                 let model_id = resolve_gemini_model_id(&loaded_config);
                 info!(

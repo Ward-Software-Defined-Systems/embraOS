@@ -446,12 +446,16 @@ fn request_error(base_url: &str, e: reqwest::Error) -> ProviderError {
 ///   think at their highest setting, no level above it; and Inkling 2
 ///   Mini on Ollama, which then thinks at `high`, below its `xhigh` and
 ///   `max` (`model/renderers/inkling2.go` in Ollama's source).
+///
+/// A Qwen3.8 or a Qwen4 build is told by its name ([`is_qwen38_or_qwen4`]),
+/// the same test that says it reads its earlier reasoning
+/// ([`keeps_reasoning`]).
 pub(crate) fn reasoning_effort_for_model(model_id: &str) -> Option<&'static str> {
     let lower = model_id.to_lowercase();
     if OLLAMA_CLOUD_MAX_FAMILIES.iter().any(|f| lower.contains(f)) {
         return Some("max");
     }
-    if lower.contains("qwen3.8") || lower.contains("qwen4") {
+    if is_qwen38_or_qwen4(&lower) {
         return Some("xhigh");
     }
     if lower.starts_with("gpt-oss") || lower.contains("/gpt-oss") {
@@ -472,6 +476,38 @@ pub(crate) fn reasoning_effort_for_model(model_id: &str) -> Option<&'static str>
         return Some("high");
     }
     None
+}
+
+/// A Qwen3.8 or a Qwen4 build, by the name a server lists it under, in any
+/// server's spelling (`qwen3.8:27b-mxfp8`, `qwen/qwen3.8-27b`,
+/// `Qwen4-35B-A3B-Q4_K_M.gguf`); `lower` is the name in lower case.
+fn is_qwen38_or_qwen4(lower: &str) -> bool {
+    lower.contains("qwen3.8") || lower.contains("qwen4")
+}
+
+/// A model whose chat template writes the reasoning of earlier turns into
+/// its prompt, by the name a local server lists it under: a Qwen3.8 or
+/// Qwen4 build ([`is_qwen38_or_qwen4`]) and Inkling 2 Mini. Ollama's
+/// renderers for the three write every assistant message's thinking
+/// (`model/renderers/` in Ollama's source: `qwen3.8`, `qwen4`,
+/// `inkling2`), and the models' own templates do the same. Qwen3.5's
+/// renderer, which the Qwen3.6 tags use, Gemma 4's and Nemotron's write it
+/// only after the operator's last message, and those models are sent none.
+fn reads_earlier_reasoning(model_id: &str) -> bool {
+    let lower = model_id.to_lowercase();
+    is_qwen38_or_qwen4(&lower) || lower.contains("inkling-2") || lower.contains("inkling2")
+}
+
+/// Whether the reasoning of a session's earlier turns goes back to this
+/// preset's model with them, and a turn the model leads is stored with its
+/// reasoning (`brain::Message::reasoning`): a native model by its family's
+/// dialect (`native::Dialect::keeps_reasoning`), a local server's model by
+/// its name ([`reads_earlier_reasoning`]).
+pub(crate) fn keeps_reasoning(preset: OpenAiCompatPreset, model_id: &str) -> bool {
+    match preset {
+        OpenAiCompatPreset::Native => native::keeps_reasoning(model_id),
+        OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => reads_earlier_reasoning(model_id),
+    }
 }
 
 /// STATE file holding a preset's bearer token (mode 0600; written by the
@@ -1636,6 +1672,80 @@ mod tests {
             rows.push(tag);
         }
         assert!(rows.len() >= 13 && rows.contains(&"qwen4:35b-a3b-nvfp4") && rows.contains(&"qwen/qwen3.8-27b"), "the rows were found: {rows:?}");
+    }
+
+    /// Every row of the two local servers on the recommended models page:
+    /// the Qwen3.8, Qwen4 and Inkling 2 Mini rows get the reasoning of
+    /// their earlier turns back, by the tag the row names, and no other row
+    /// does. The family is read from the row's Model column, apart from the
+    /// test the code makes of the tag: a row the two disagree on fails.
+    #[test]
+    fn on_the_local_servers_the_models_whose_templates_write_earlier_reasoning_get_it_back_and_no_other_does() {
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md")).unwrap();
+        let (mut rows, mut kept) = (0usize, Vec::new());
+        for line in page.lines().filter(|line| line.starts_with("| Ollama |") || line.starts_with("| LM Studio |")) {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let (model, tag) = (cells[2], cells[3].trim_matches('`'));
+            let preset = if line.starts_with("| Ollama |") { OpenAiCompatPreset::Ollama } else { OpenAiCompatPreset::LmStudio };
+            let template_writes_it = ["Qwen3.8 ", "Qwen4 ", "Inkling 2 Mini "].iter().any(|family| model.starts_with(family));
+            assert_eq!(keeps_reasoning(preset, tag), template_writes_it, "{line}");
+            if template_writes_it {
+                kept.push(tag);
+            }
+            rows += 1;
+        }
+        assert!(rows >= 13, "the rows were found: {rows}");
+        for tag in ["qwen3.8:27b-mxfp8", "qwen3.8-flash-next:125b-mlx", "inkling-2-mini:26b-a5b-nvfp4", "qwen4:35b-a3b-nvfp4", "qwen/qwen3.8-27b"] {
+            assert!(kept.contains(&tag), "{tag} among {kept:?}");
+        }
+        // A name the page does not have is told the same way; a Qwen3.5
+        // or Qwen3.6 build, a Gemma and a cloud model are sent none.
+        for (preset, tag, keeps) in [
+            (OpenAiCompatPreset::LmStudio, "Qwen4-35B-A3B-Q4_K_M.gguf", true),
+            (OpenAiCompatPreset::Ollama, "inkling2-mini:latest", true),
+            (OpenAiCompatPreset::Ollama, "qwen3.6:27b-mxfp8", false),
+            (OpenAiCompatPreset::LmStudio, "qwen/qwen3.5-9b", false),
+            (OpenAiCompatPreset::Ollama, "gemma4:31b-mxfp8", false),
+            (OpenAiCompatPreset::Ollama, "deepseek-v4.1-flash:cloud", false),
+        ] {
+            assert_eq!(keeps_reasoning(preset, tag), keeps, "{tag}");
+        }
+    }
+
+    /// A stored turn's reasoning reaches each local server's model in front
+    /// of the answer, under the name that server reads: the history as the
+    /// turn loop makes it (`media::replay::put_back_reasoning`), the request
+    /// body as the server receives it.
+    #[tokio::test]
+    async fn a_stored_turns_reasoning_reaches_each_local_server_under_the_name_it_reads() {
+        use crate::brain::Message;
+        for (preset, model, field, other) in [
+            (OpenAiCompatPreset::Ollama, "qwen3.8:27b-mxfp8", "reasoning", "reasoning_content"),
+            (OpenAiCompatPreset::LmStudio, "qwen/qwen3.8-27b", "reasoning", "reasoning_content"),
+        ] {
+            let server = MockServer::start().await;
+            let body = sse_body(&[r#"{"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"4731"},"finish_reason":"stop"}]}"#]);
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body).insert_header("content-type", "text/event-stream"))
+                .mount(&server)
+                .await;
+            let history = vec![
+                Message::user("Think of a number."),
+                Message::assistant("Chosen").with_reasoning(Some("The number is 4731.".to_string())),
+                Message::user("Which number?"),
+            ];
+            let mut api: Vec<ApiMessage> = history.iter().map(crate::media::replay::legacy_message_to_api).collect();
+            crate::media::replay::put_back_reasoning(&mut api, &history);
+            let provider = OpenAICompatProvider::new(preset, server.uri(), None, model.to_string());
+            let _stream = provider.stream_turn(&api, &system_bundle(), &ToolManifest { wire_json: json!([]) }, LlmRequestOptions::default()).await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let sent: JsonValue = serde_json::from_slice(&requests[0].body).unwrap();
+            let answer = sent["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").expect("the earlier answer is sent");
+            assert_eq!(answer[field], "The number is 4731.", "{preset:?}: {answer}");
+            assert!(answer.get(other).is_none(), "{preset:?} is sent the reasoning once: {answer}");
+            assert_eq!(answer["content"], "Chosen", "{preset:?}: {answer}");
+        }
     }
 
     #[test]

@@ -100,8 +100,8 @@ mod transcript_segments_tests {
     fn the_turn_loop_puts_back_records_and_stores_reasoning() {
         let code = include_str!("turn.rs");
         for line in [
-            "let keeps_reasoning = provider_kind == ProviderKind::Native",
-            "&& crate::provider::openai_compat::native::keeps_reasoning(&loaded_config.openai_compat.native_model);",
+            "let keeps_reasoning = match provider_kind.wire() {",
+            "crate::provider::openai_compat::keeps_reasoning(preset, loaded_config.openai_compat.fields(preset).1)",
             "media::replay::put_back_reasoning(&mut api_messages, &history);",
             ".with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),",
         ] {

@@ -68,7 +68,7 @@ fn inline_text_cost(r: &AttachmentRef) -> u64 {
 
 /// Put the reasoning a turn kept back in front of its answer, for a model
 /// whose chat template writes the reasoning of earlier turns into its prompt
-/// (`native::Dialect::keeps_reasoning`; the caller asks that). `api` is
+/// (`openai_compat::keeps_reasoning`; the caller asks that). `api` is
 /// [`history_to_api`]'s list for `history`, one message for one. A turn
 /// that kept none is left as it is, and so is every operator's turn.
 pub fn put_back_reasoning(api: &mut [ApiMessage], history: &[Message]) {
