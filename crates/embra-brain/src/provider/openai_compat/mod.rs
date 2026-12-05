@@ -434,22 +434,24 @@ fn request_error(base_url: &str, e: reqwest::Error) -> ProviderError {
 ///   card's default and LM Studio's. Ollama serves it at `medium` when
 ///   nothing is sent (`server/model_thinking.go`). Checked before the
 ///   `-thinking` arm, whose `"high"` Qwen3.8 does not list.
+/// - `qwen4` → `"xhigh"` — the top of `low|high|xhigh`, above the `high`
+///   its model card runs at and Ollama's renderer writes when nothing is
+///   sent (`model/renderers/qwen4.go`, which takes `medium` as `high` and
+///   `max` as `xhigh`).
 /// - `gpt-oss*`, OpenAI o-series (`o1-mini`/`o1-preview`/`o3-mini`/
 ///   `o3-pro`/`o4-mini`), `-thinking`/`_thinking` variants, and
 ///   `deepseek-r1`/`deepseek-r2` → `"high"`.
 /// - Everything else → `None`. Of the models under evaluation that is
 ///   Qwen3.6, Gemma 4 and Nemotron 3.5 Super, which with nothing sent
-///   think at their highest setting, no level above it; Inkling 2
+///   think at their highest setting, no level above it; and Inkling 2
 ///   Mini on Ollama, which then thinks at `high`, below its `xhigh` and
-///   `max` (`model/renderers/inkling2.go` in Ollama's source); and Qwen4
-///   35B-A3B on Ollama, which then thinks at `high` too, its model card's
-///   own default, below its `xhigh` (`model/renderers/qwen4.go`).
+///   `max` (`model/renderers/inkling2.go` in Ollama's source).
 pub(crate) fn reasoning_effort_for_model(model_id: &str) -> Option<&'static str> {
     let lower = model_id.to_lowercase();
     if OLLAMA_CLOUD_MAX_FAMILIES.iter().any(|f| lower.contains(f)) {
         return Some("max");
     }
-    if lower.contains("qwen3.8") {
+    if lower.contains("qwen3.8") || lower.contains("qwen4") {
         return Some("xhigh");
     }
     if lower.starts_with("gpt-oss") || lower.contains("/gpt-oss") {
@@ -512,6 +514,8 @@ const OLLAMA_CLOUD_MAX_FAMILIES: [&str; 4] =
 /// `/api/show` for the four Ollama Cloud models (`low|high|max`; off is
 /// not an `/effort` level), and Ollama's Nemotron 3.5 Super renderer
 /// (`medium`, beside on and off; its LM Studio build does not load yet).
+/// Read 2026-12-04: Qwen4-35B-A3B's model card (`xhigh` | `high`, its
+/// default | `low`; no `medium`; off is not an `/effort` level here).
 /// Unknown families return `None`.
 pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static str]> {
     let lower = model_id.to_lowercase();
@@ -529,6 +533,9 @@ pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static s
     }
     if lower.contains("qwen3.8") {
         return Some(&["low", "medium", "xhigh"]);
+    }
+    if lower.contains("qwen4") {
+        return Some(&["low", "high", "xhigh"]);
     }
     if lower.contains("nemotron-3.5-super") {
         return Some(&["medium"]);
@@ -1542,6 +1549,10 @@ mod tests {
         }
         // Ollama's Nemotron 3.5 Super renderer: `medium`, beside on and off.
         assert_eq!(known_effort_ladder("nemotron-3.5-super:120b-a12b-nvfp4"), Some(&["medium"][..]));
+        // Qwen4's model card: three levels, and no `medium` among them.
+        for model in ["qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b-q4_K_M", "qwen/qwen4-35b-a3b"] {
+            assert_eq!(known_effort_ladder(model), Some(&["low", "high", "xhigh"][..]), "{model}");
+        }
         // Qwen3.6 and Gemma 4 are on or off → no hint, no warning basis.
         assert_eq!(known_effort_ladder("qwen/qwen3.6-27b"), None);
         assert_eq!(known_effort_ladder("gemma4:12b-mlx"), None);
@@ -1563,6 +1574,11 @@ mod tests {
             "mlx-community/Qwen3.8-27B-bf16",
             "qwen3.8-27b",
         ] {
+            assert_eq!(reasoning_effort_for_model(model), Some("xhigh"), "{model}");
+        }
+        // Qwen4 35B-A3B, by any build's name: the top of its three levels,
+        // above the `high` it runs at when nothing is sent.
+        for model in ["qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b-q4_K_M", "qwen4:35b-a3b", "qwen4", "qwen/qwen4-35b-a3b", "Qwen4-35B-A3B-Q4_K_M.gguf"] {
             assert_eq!(reasoning_effort_for_model(model), Some("xhigh"), "{model}");
         }
     }
@@ -1587,20 +1603,39 @@ mod tests {
 
     #[test]
     fn a_model_under_evaluation_without_a_preset_runs_at_its_servers_default() {
-        // Nothing is sent, and Ollama's renderer then takes the model's own
-        // default, `high` for both, below the top of their levels: the
-        // Effort column of the recommended models page says `none (high)`
-        // for each. No ladder is claimed either, so `/effort` neither
+        // Nothing is sent to Inkling 2 Mini, and Ollama's renderer then
+        // takes the model's own default, `high`, below the top of its
+        // levels: the Effort column of the recommended models page says
+        // `none (high)`. No ladder is claimed either, so `/effort` neither
         // hints nor warns.
-        for model in ["inkling-2-mini:26b-a5b-nvfp4", "qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b", "qwen4"] {
-            assert_eq!(reasoning_effort_for_model(model), None, "{model}");
-            assert_eq!(known_effort_ladder(model), None, "{model}");
-        }
+        let model = "inkling-2-mini:26b-a5b-nvfp4";
+        assert_eq!(reasoning_effort_for_model(model), None);
+        assert_eq!(known_effort_ladder(model), None);
         let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md")).unwrap();
-        for tag in ["inkling-2-mini:26b-a5b-nvfp4", "qwen4:35b-a3b-nvfp4"] {
-            let row = page.lines().find(|line| line.starts_with("| Ollama |") && line.contains(&format!("`{tag}`"))).unwrap_or_else(|| panic!("no row for {tag}"));
-            assert!(row.contains("| none (`high`) | under evaluation |"), "{row}");
+        let row = page.lines().find(|line| line.starts_with("| Ollama |") && line.contains(&format!("`{model}`"))).expect("its row");
+        assert!(row.contains("| none (`high`) | under evaluation |"), "{row}");
+    }
+
+    /// The page's Effort column against the routing, for every row of the
+    /// two local servers: a level in backticks where one is sent, and
+    /// `none (…)` where nothing is. A preset that the page does not say,
+    /// or one the page says and the code does not send, fails here.
+    #[test]
+    fn the_recommended_models_page_says_what_each_local_row_is_sent() {
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md")).unwrap();
+        let header = "| Server | Model | Tag | Size | Context | Effort sent (default) | Status |";
+        assert!(page.contains(header), "the table's columns are the ones this test reads");
+        let mut rows = Vec::new();
+        for line in page.lines().filter(|line| line.starts_with("| Ollama |") || line.starts_with("| LM Studio |")) {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let (tag, effort) = (cells[3].trim_matches('`'), cells[6]);
+            match reasoning_effort_for_model(tag) {
+                Some(level) => assert_eq!(effort, format!("`{level}`"), "{tag} is sent {level}: {line}"),
+                None => assert!(effort.starts_with("none ("), "{tag} is sent nothing: {line}"),
+            }
+            rows.push(tag);
         }
+        assert!(rows.len() >= 13 && rows.contains(&"qwen4:35b-a3b-nvfp4") && rows.contains(&"qwen/qwen3.8-27b"), "the rows were found: {rows:?}");
     }
 
     #[test]
@@ -1615,6 +1650,7 @@ mod tests {
             "kimi-k3:cloud",
             "qwen3.8:27b-mxfp8",
             "qwen/qwen3.8-27b",
+            "qwen4:35b-a3b-nvfp4",
             "gpt-oss:20b",
             "o3-mini",
         ] {
