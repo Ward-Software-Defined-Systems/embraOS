@@ -9,7 +9,8 @@ description = "embraOS self-hosted web console (HTTPS :3345) — enterprise shel
 embra-common = { workspace = true }
 # The lease record and the console URLs the boot banner prints (`console_url.rs`).
 embra-boot = { path = "../embra-boot" }
-embra-tools-core = { path = "../embra-tools-core" }
+# `login`: the console passphrase is checked here (embra_tools_core::login).
+embra-tools-core = { path = "../embra-tools-core", features = ["login"] }
 tokio = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }

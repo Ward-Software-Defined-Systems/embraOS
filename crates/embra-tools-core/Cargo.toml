@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+# `login`: the console passphrase's hash and check (`login.rs`), for the three
+# programs that guard a console (embra-web, embra-console, embra-brain). The
+# web page and the updater leave it off, so neither carries the hash.
+[features]
+login = ["dep:argon2"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# 0.5.3: 0.6 asks for blake2 0.11 and with it a second line of `digest`.
+argon2 = { version = "0.5.3", optional = true, default-features = false, features = ["alloc", "password-hash", "zeroize"] }

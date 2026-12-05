@@ -9,7 +9,8 @@ license-file.workspace = true
 embra-boot = { path = "../embra-boot" }
 embra-common = { workspace = true }
 embra-tool-macro = { path = "../embra-tool-macro" }
-embra-tools-core = { path = "../embra-tools-core" }
+# `login`: the console passphrase is checked here (embra_tools_core::login).
+embra-tools-core = { path = "../embra-tools-core", features = ["login"] }
 embra-guardian = { path = "../embra-guardian" }
 tokio = { workspace = true }
 tonic = { workspace = true }

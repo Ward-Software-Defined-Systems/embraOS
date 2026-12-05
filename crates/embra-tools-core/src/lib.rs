@@ -10,6 +10,8 @@ pub use serde_json::Value as JsonValue;
 
 pub mod font;
 pub mod json_tokens;
+#[cfg(feature = "login")]
+pub mod login;
 pub mod mask;
 pub mod theme;
 pub use json_tokens::{JsonToken, JsonTokenKind, tokenize_line};
