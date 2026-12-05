@@ -47,10 +47,10 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > the conversational model on the
 > machine itself. The image carries llama.cpp's model server, and the first-boot wizard's
 > third answer, or `/native install <model>` and `/native use <model>` in a session, puts
-> one of four models on the machine itself, on its GPU where the image has the GPU's backend
+> one of five models on the machine itself, on its GPU where the image has the GPU's backend
 > (CUDA for NVIDIA's GPUs and Vulkan for AMD's and Intel's) and on its processor
 > elsewhere: Qwen3.5 4B or 9B, or, on a machine
-> with the memory for it (about 20 GB in use), Qwen3.8 27B or Inkling 2 Mini. They are this
+> with the memory for it (about 20 GB in use), Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B. They are this
 > project's own conversions of their makers' weights, downloaded at your request or uploaded
 > through the web console. Each keeps its maker's license, and Inkling 2 Mini also comes with
 > Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/),
@@ -284,7 +284,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Identity Graph](docs/MULTI-GRAPH/IDENTITY-GRAPH.md)** | The sealed IDENTITY+SOUL graph — format, the Learning-Mode import, KG projection, prompt rendering, and the re-seal migration ceremony |
 | **[Open Problems](docs/OPEN-PROBLEMS.md)** | Unresolved design questions tracked at the architecture level |
 | **[Recommended Local Models](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)** | Vetted models and server configuration for the Ollama / LM Studio backends |
-| **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the four models and what they need, a model's files, `/native`, the `native_ask` tool |
+| **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the five models and what they need, a model's files, `/native`, the `native_ask` tool |
 | **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, and how to test it |
 | **[Guardian Tool Examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)** | Paste-ready dynamic-tool modules (embra-guardian-v1) |
 | **[Guardian Advanced Example](docs/GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md)** | The shipped flagship: a worked end-to-end Guardian tool |
