@@ -192,7 +192,7 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "partitions by GPT name, grubenv, the release stamp,",
     "the network's and clock's records, the web token,",
     "native models, the PDF readers' paths, the licence,",
-    "the GPU modules, the reader of a GPU's figures",
+    "the GPU modules, a GPU's figures, a VM's GPU asked",
     "embra-update · backups, restores, signed releases,",
     "the installer, DATA's growth, a native model's files",
     "wardsondb · vendored fork, reached over REST only",
@@ -257,12 +257,12 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "embra.mode=update|backup|restore|install runs embra-update on both consoles in place of the services: the signed release into the other slot, a snapshot, a restore, the installer",
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
     "/network: a card's own address, the machine's name, the time servers and the Wi-Fi networks, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
-    "GPUs: a card's driver loaded where it is a module (Intel's xe, NVIDIA's; embra.gpu=0: none) · the display console on the card's GL or in software · a native model on a GPU (Vulkan, CUDA) or the processor",
+    "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
     "native models (experimental): one llama-server on 127.0.0.1:8091 while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
     "a stop — /reboot now (SIGTERM, a restart) or /reboot halt (SIGUSR2, a power-off): the services stopped in reverse order, every other process ended, the workspace, DATA and STATE unmounted",
 ])
 slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initramfs /init = embra-init", KERNEL, [
-    "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi, xe, NVIDIA's · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
+    "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi and the GPUs' · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
     "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console, on the GPU or in software",
     "on the kernel line: console=tty0 console=ttyS0 | ttyAMA0 · embra.slot=a|b",
     "embra-init (sync, no tokio): mounts proc, sys, dev → / from the slot's partition by GPT name (rootfs_a | rootfs_b), read-only → /embra/state from state → /embra/data from data → chroot → exec /sbin/embrad",
@@ -274,7 +274,7 @@ slab(Y_GRUB, H_GRUB, "UEFI firmware · GRUB 2.12 on the EFI System Partition · 
     "the installer ISO: a GRUB of its own (El Torito for a DVD, a GPT for a USB stick) boots the same kernel with embra.mode=install; embra-update install writes the five partitions, DATA to the end of the disk",
 ])
 slab(Y_HOST, H_HOST, "Where it runs · one disk, converted or installed", QEMU, [
-    "QEMU (run-qemu.sh, run-qemu-aarch64.sh): kvm | hvf · -m 4G · the firmware on pflash (EMBRA_BOOT=uefi, default) | -kernel + -initrd (direct) · -serial mon:stdio · EMBRA_VNC=1 gives the x86_64 VM a display",
+    "QEMU (run-qemu.sh, run-qemu-aarch64.sh): kvm | hvf · -m 4G · the firmware on pflash (EMBRA_BOOT=uefi, default) | -kernel + -initrd (direct) · -serial mon:stdio · EMBRA_VNC=1 gives the VM a display",
     "-nic user: hostfwd 3345 → every host interface, 8443 → the host's loopback · QEMU's DHCP leases 10.0.2.15 · a bridged or a real NIC answers on 3345 and 8443; every other port listens on loopback alone",
     "hypervisors: vmware/embraos.ova and .vmdk (ESXi, Fusion) · hyper-v/embraos.vhdx (generation 2) · parallels/embraos.vmx with its VMDK · any of them, and bare metal: embraos.iso as a DVD or a USB stick",
     "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 4 GiB each, an xz SquashFS with its kernel and initrds · state ext4 256 MiB · data ext4 4 GiB, grown at boot",

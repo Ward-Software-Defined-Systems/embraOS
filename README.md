@@ -48,7 +48,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > machine itself. The image carries llama.cpp's model server, and the first-boot wizard's
 > third answer, or `/native install <model>` and `/native use <model>` in a session, puts
 > one of four models on the machine itself, on its GPU where the image has the GPU's backend
-> (on x86_64, CUDA for NVIDIA's GPUs and Vulkan for AMD's and Intel's) and on its processor
+> (CUDA for NVIDIA's GPUs and Vulkan for AMD's and Intel's) and on its processor
 > elsewhere: Qwen3.5 4B or 9B, or, on a machine
 > with the memory for it (about 20 GB in use), Qwen3.8 27B or Inkling 2 Mini. They are this
 > project's own conversions of their makers' weights, downloaded at your request or uploaded
@@ -235,7 +235,7 @@ The runtime services that implement those layers:
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 122 tools, session manager, knowledge graph, Learning Mode. |
 | `embra-web` | 3345 | HTTPS web console (default UI); wraps embra-console in xterm.js over a PTY→WebSocket bridge. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
 | `udevd` | — | eudev, for the display console's keyboard and mouse. Not essential: a boot goes on without it. |
-| `embra-kiosk` | — | The display console: the web console rendered on the machine's own display by cog (WPE WebKit), drawn on the GPU where the image has a driver for the card (Mesa's for AMD's and Intel's, NVIDIA's own for NVIDIA's) and in software elsewhere. Started where the machine has a display; not essential. |
+| `embra-kiosk` | — | The display console: the web console rendered on the machine's own display by cog (WPE WebKit), drawn on the GPU where the image has a driver for the card (Mesa's for AMD's and Intel's, and for a virtual machine's own GPU where the hypervisor offers OpenGL; NVIDIA's own for NVIDIA's) and in software elsewhere. Started where the machine has a display; not essential. |
 | `embra-console` | — | Conversational TUI (serial; PTY-child of embra-web in default mode). |
 | `embrad` | PID 1 | Init, service supervisor, soul verification gate, 5-second reconciliation loop. |
 | `embra-guardian` | in-process | `syn` validator + `wasmtime` sandbox for dynamic tools (both authoring paths replicant-checked; intelligence proposals also operator-approved); capability-broker host imports. |
