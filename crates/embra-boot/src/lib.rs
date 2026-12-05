@@ -20,6 +20,7 @@
 pub mod clock;
 pub mod cmdline;
 pub mod console;
+pub mod console_login;
 pub mod disks;
 pub mod documents;
 pub mod esp;
@@ -36,6 +37,7 @@ pub mod net;
 pub mod net_lease;
 pub mod net_settings;
 pub mod partitions;
+mod private_file;
 pub mod release;
 pub mod slot;
 pub mod virtual_gpu;

@@ -172,6 +172,21 @@ fn main() -> Result<()> {
         }
     }
 
+    // Step 5.2: a boot from the menu's "Forget the console passphrase" entry
+    // (`embra.loginreset=1`) removes the console login's record before any
+    // console can read it, and says so on both consoles.
+    if pid == 1 {
+        let outcome = boot::forget_console_login(&cmdline, std::path::Path::new(embra_boot::console_login::DIR));
+        if let Some(line) = boot::login_reset_line(&outcome) {
+            console::emit(&format!("[embrad] {line}"));
+        }
+        match outcome {
+            boot::LoginReset::Failed(why) => warn!("the console login's record could not be removed: {why}"),
+            boot::LoginReset::Removed => info!("the console login's record was removed (embra.loginreset=1)"),
+            boot::LoginReset::NotAsked | boot::LoginReset::NoneThere => {}
+        }
+    }
+
     // Step 5.3: DATA grows to its disk's end when a gibibyte or more follows
     // it (the installer's disk, a VM disk enlarged since), before any
     // service touches it; nothing is said unless it grew or failed.

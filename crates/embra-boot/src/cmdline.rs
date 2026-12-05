@@ -225,6 +225,10 @@ pub const LICENSE_KEY: &str = "embra.license";
 /// STATE and DATA from the disk that holds that partition, so that a second
 /// disk with the same layout is never taken for the one that was started.
 pub const ESP_KEY: &str = "embra.esp";
+/// `embra.loginreset=1`: embrad removes the console login's record before
+/// the services start (`console_login`), the way back for a forgotten
+/// console passphrase; the boot menu's Diagnostics submenu offers it.
+pub const LOGIN_RESET_KEY: &str = "embra.loginreset";
 
 /// What embrad runs: the services, or one maintenance job from the boot
 /// menu (`embra.mode=update|backup|restore`), or the installer from the
@@ -552,6 +556,20 @@ impl Cmdline {
         self.last(LICENSE_KEY) == Some("accept")
     }
 
+    /// `embra.loginreset=1`: the console login's record is removed at this
+    /// boot. The last `1` or `0` wins, any other value is ignored.
+    pub fn login_reset(&self) -> bool {
+        let mut reset = false;
+        for t in &self.tokens {
+            match t.as_str() {
+                "embra.loginreset=1" => reset = true,
+                "embra.loginreset=0" => reset = false,
+                _ => {}
+            }
+        }
+        reset
+    }
+
     /// `embra.esp=<partition identifier>`, the partition the boot menu was
     /// read from: the last value that is written as a GPT identifier is.
     /// GRUB says `none` of a device that is no partition; that, and any
@@ -635,6 +653,30 @@ mod tests {
         assert!(!Cmdline::parse("embra.nativegpu=on").native_draft(), "another knob's word is not this one's");
         let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
         assert!(menu.contains("echo \"  embra.nativedraft=on "), "the boot menu's list of knobs");
+    }
+
+    /// `embra.loginreset=1` asks for the console login's record to be
+    /// removed at this boot; the boot menu offers it as an entry of its own
+    /// and names it in its list of knobs.
+    #[test]
+    fn embra_loginreset_1_asks_for_the_reset_and_the_last_word_wins() {
+        assert!(!Cmdline::parse("quiet").login_reset(), "without the knob the record stays");
+        assert!(Cmdline::parse("embra.loginreset=1").login_reset());
+        assert!(!Cmdline::parse("embra.loginreset=1 embra.loginreset=0").login_reset(), "the last word wins");
+        assert!(Cmdline::parse("embra.loginreset=0 embra.loginreset=1").login_reset());
+        assert!(!Cmdline::parse("embra.loginreset=yes").login_reset(), "a value that is neither is ignored");
+        assert!(!Cmdline::parse("embra.login=1").login_reset(), "another word is not this one");
+    }
+
+    #[test]
+    fn the_boot_menu_has_the_reset_entry_and_names_the_knob_in_its_list() {
+        let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
+        let entry = "    menuentry \"Forget the console passphrase at this boot (embra.loginreset=1)\" {\n        shift\n        boot_slot \"$slot_active\" \"$active_dev\" \"embra.loginreset=1 $*\"\n    }\n";
+        let diagnostics = menu.find("submenu \"Diagnostics\"").expect("the Diagnostics submenu");
+        let at = menu.find(entry).expect("the entry boots the active slot with the knob and what the editor adds");
+        assert!(at > diagnostics, "the entry is in the Diagnostics submenu");
+        assert!(menu.contains("echo \"  embra.loginreset=1 "), "the boot menu's list of knobs");
+        assert_eq!(LOGIN_RESET_KEY, "embra.loginreset");
     }
 
     /// Both boot menus read the machine's SMBIOS OEM string for the

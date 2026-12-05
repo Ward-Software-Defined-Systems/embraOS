@@ -44,6 +44,47 @@ pub fn remove_empty_engine_marker(data_dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// What a boot made of the console login's record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginReset {
+    /// The kernel line does not ask for it: the record stays.
+    NotAsked,
+    /// The record is gone: the next console is asked to set a passphrase.
+    Removed,
+    /// Asked for, and there was no record.
+    NoneThere,
+    /// Asked for, and the record could not be removed (why).
+    Failed(String),
+}
+
+/// Removes the console login's record when the kernel line says
+/// `embra.loginreset=1`: the way back for a forgotten passphrase, from the
+/// boot menu's Diagnostics submenu. Called before any service starts, so no
+/// console reads the record that is being removed.
+pub fn forget_console_login(cmdline: &Cmdline, dir: &Path) -> LoginReset {
+    if !cmdline.login_reset() {
+        return LoginReset::NotAsked;
+    }
+    match embra_boot::console_login::remove(dir) {
+        Ok(true) => LoginReset::Removed,
+        Ok(false) => LoginReset::NoneThere,
+        Err(e) => LoginReset::Failed(e.to_string()),
+    }
+}
+
+/// The line both consoles are shown for a reset, or none when none was
+/// asked for.
+pub fn login_reset_line(outcome: &LoginReset) -> Option<String> {
+    match outcome {
+        LoginReset::NotAsked => None,
+        LoginReset::Removed => Some(
+            "the console passphrase is forgotten (embra.loginreset=1): the first console that attaches is asked to set a new one".to_string(),
+        ),
+        LoginReset::NoneThere => Some("embra.loginreset=1: no console passphrase was set on this machine; nothing to forget".to_string()),
+        LoginReset::Failed(why) => Some(format!("embra.loginreset=1: the console passphrase could not be forgotten ({why}); it stays as it was")),
+    }
+}
+
 /// Where the confirmation stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirmed {
@@ -346,6 +387,38 @@ mod tests {
         assert!(!remove_empty_engine_marker(&dir).unwrap());
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "fjall");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `embra.loginreset=1` removes the console login's record, and only
+    /// it: a boot without the knob leaves the record, and a boot with it
+    /// says on both consoles what it did. `main` does it after the
+    /// maintenance dispatch and before the services, so no console reads
+    /// the record that goes.
+    #[test]
+    fn embra_loginreset_removes_the_record_before_any_service_and_says_so() {
+        use embra_boot::console_login::{self as login, Idle, Standing};
+        let dir = std::env::temp_dir().join(format!("embrad-login-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let set = Standing::Set { hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".to_string(), idle: Idle::After(30), at: 1 };
+        login::write(&dir, &set).unwrap();
+        assert_eq!(forget_console_login(&Cmdline::parse("quiet embra.web=1"), &dir), LoginReset::NotAsked);
+        assert_eq!(login::read(&dir), set, "without the knob the record stays");
+        assert_eq!(login_reset_line(&LoginReset::NotAsked), None, "and nothing is said");
+        assert_eq!(forget_console_login(&Cmdline::parse("embra.loginreset=1 embra.loginreset=0"), &dir), LoginReset::NotAsked);
+        assert_eq!(forget_console_login(&Cmdline::parse("quiet embra.loginreset=1"), &dir), LoginReset::Removed);
+        assert_eq!(login::read(&dir), Standing::Unset);
+        assert!(login_reset_line(&LoginReset::Removed).unwrap().contains("asked to set a new one"));
+        assert_eq!(forget_console_login(&Cmdline::parse("embra.loginreset=1"), &dir), LoginReset::NoneThere);
+        assert!(login_reset_line(&LoginReset::NoneThere).unwrap().contains("nothing to forget"));
+        assert!(login_reset_line(&LoginReset::Failed("read-only".to_string())).unwrap().contains("stays as it was"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let main = include_str!("main.rs");
+        let reset = main.find("boot::forget_console_login(&cmdline").expect("main asks for the reset");
+        let dispatch = main.find("modes::resolve(mode, scheduled)").expect("the maintenance dispatch");
+        let services = main.find("async fn run(").expect("the services start in run");
+        let called = main.find("run(&cmdline").expect("main calls run");
+        assert!(dispatch < reset && reset < called && reset < services, "after the dispatch, before the services");
     }
 
     /// One disk with the layout: nothing is said. Two: which disk this

@@ -76,60 +76,19 @@ pub fn read(dir: &Path) -> Option<String> {
     well_formed(token).then(|| token.to_string())
 }
 
-/// The directory, private to root from its creation.
-fn make_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
-}
-
-/// A file in the directory, written whole and private: a temporary file
-/// beside it, created 0600, synced and renamed over, and the directory
-/// synced, so a power cut leaves the old file or the new one.
-fn write_private(dir: &Path, name: &str, text: &str) -> io::Result<()> {
-    use io::Write;
-    make_dir(dir)?;
-    let path = dir.join(name);
-    let tmp = dir.join(format!("{name}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, &path)?;
-    // The rename is in the directory: synced too, where the platform lets a
-    // directory be opened and synced.
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
-
 /// Stores a token. One that is not well formed is refused: what is stored
 /// is what `read` takes.
 pub fn store(dir: &Path, token: &str) -> io::Result<()> {
     if !well_formed(token) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not an access token"));
     }
-    write_private(dir, TOKEN_NAME, &format!("{token}\n"))
+    crate::private_file::write(dir, TOKEN_NAME, &format!("{token}\n"))
 }
 
 /// The operator's request for a new token (the brain, for `/web-token
 /// rotate`).
 pub fn ask_rotation(dir: &Path) -> io::Result<()> {
-    write_private(dir, ROTATE_NAME, "")
+    crate::private_file::write(dir, ROTATE_NAME, "")
 }
 
 /// Whether a new token has been asked for and not made yet.
