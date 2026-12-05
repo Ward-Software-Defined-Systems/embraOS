@@ -323,7 +323,8 @@ pub struct NativeModel {
 
 /// The checkpoints a prompt keeps at most: positions the server can return
 /// to when a prompt comes back changed (the reasoning of the last answer is
-/// not sent again, so every turn returns to the end of its own prompt).
+/// not sent again to most families, so a turn returns to the end of its own
+/// prompt; a family that keeps it goes on from where the server stood).
 /// llama.cpp's own number, named so that the cache's limit and it agree.
 pub const CHECKPOINTS_MAX: u64 = 32;
 

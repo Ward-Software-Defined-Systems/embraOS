@@ -288,6 +288,11 @@ async fn handle_turn(
             // OpenAI-compat preset surfaces as a SystemMessage as before.
             let provider_kind = ProviderKind::from_str(&loaded_config.api_provider)
                 .unwrap_or(ProviderKind::Anthropic);
+            // A native model whose card keeps the reasoning of earlier turns
+            // in its prompt gets it back with them, and a turn it leads is
+            // stored with its reasoning (`native::Dialect::keeps_reasoning`).
+            let keeps_reasoning = provider_kind == ProviderKind::Native
+                && crate::provider::openai_compat::native::keeps_reasoning(&loaded_config.openai_compat.native_model);
             if provider_kind == ProviderKind::Gemini {
                 let model_id = resolve_gemini_model_id(&loaded_config);
                 info!(
@@ -615,6 +620,9 @@ async fn handle_turn(
                 media::history_image_bytes_for(provider_kind),
             )
             .await;
+            if keeps_reasoning {
+                media::replay::put_back_reasoning(&mut api_messages, &history);
+            }
             // Attached files ride the model-facing text ahead of the
             // operator's words, inside the turn's one text block. What is
             // persisted stays `msg.content` plus the refs.
@@ -748,6 +756,11 @@ async fn handle_turn(
             // persisted only the final segment; narration the operator
             // watched live never reached history).
             let mut persisted_segments = TranscriptSegments::default();
+            // What each model call of the turn reasoned, in order: stored
+            // beside the turn's text for a model that keeps the reasoning of
+            // earlier turns (`keeps_reasoning`), and dropped otherwise. Never
+            // part of the transcript's text.
+            let mut reasoning_segments = TranscriptSegments::default();
             // Text the operator saw stream in as tokens that no `Done` closed:
             // the partial of a stop that cut the stream, or a synthetic token
             // (the silent-end diagnostic, the cap fallbacks). The turn's
@@ -803,6 +816,7 @@ async fn handle_turn(
             // Track text from the most recent turn for persistence fallback.
             last_response_text = turn_text(&current_turn);
             persisted_segments.push(&last_response_text);
+            reasoning_segments.push(&turn_reasoning(&current_turn));
             undelivered = undelivered_after(&current_turn);
             // A cut turn's partial is not part of the conversation: the
             // messages stay the request as it was sent.
@@ -906,6 +920,7 @@ async fn handle_turn(
                         }
                         last_response_text = turn_text(&current_turn);
                         persisted_segments.push(&last_response_text);
+                        reasoning_segments.push(&turn_reasoning(&current_turn));
                         undelivered = undelivered_after(&current_turn);
                         if !is_cut(&current_turn) {
                             api_messages.push(ApiMessage::assistant_blocks(
@@ -981,6 +996,7 @@ async fn handle_turn(
                             let final_text = turn_text(&final_turn);
                             let stopped_in_stream = final_turn.outcome
                                 == TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop);
+                            reasoning_segments.push(&turn_reasoning(&final_turn));
                             api_messages.push(ApiMessage::assistant_blocks(final_turn.content));
                             persisted_segments.push(&final_text);
                             if !final_text.is_empty() {
@@ -1373,6 +1389,7 @@ async fn handle_turn(
                         current_turn = next;
                         last_response_text = turn_text(&current_turn);
                         persisted_segments.push(&last_response_text);
+                        reasoning_segments.push(&turn_reasoning(&current_turn));
                         undelivered = undelivered_after(&current_turn);
                         if !is_cut(&current_turn) {
                             api_messages.push(ApiMessage::assistant_blocks(
@@ -1526,7 +1543,8 @@ async fn handle_turn(
                 // stays, and the next turn carries the same events.
                 let turn = [
                     Message::user_with_attachments(&msg.content, turn_refs.clone()),
-                    Message::assistant_with_attachments(&final_text, turn_assistant_refs.clone()),
+                    Message::assistant_with_attachments(&final_text, turn_assistant_refs.clone())
+                        .with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),
                 ];
                 let events_seen_at = first_call_completed.then_some(turn_started);
                 // The meta write that follows the history write removes the
@@ -2187,6 +2205,23 @@ pub(super) fn tool_result_sizes(calls: &[Block], results: &[Block]) -> String {
         }
     }
     format!("{} ({} results, {} B total)", parts.join(", "), parts.len(), total)
+}
+
+/// What a model call reasoned, as the OpenAI-compatible wire would send it
+/// back (`conv::reasoning_of`); empty when it reasoned nothing, and for a
+/// provider whose thinking is no such block.
+pub(super) fn turn_reasoning(turn: &AssistantTurn) -> String {
+    crate::provider::openai_compat::conv::reasoning_of(&turn.content).unwrap_or_default()
+}
+
+/// The reasoning a turn is stored with: the calls' reasoning, joined as
+/// the turn's text is, for a model that keeps the reasoning of earlier
+/// turns and a turn that ran to its end. A turn the operator stopped or a
+/// failed call cut is stored without: what it reasoned is no part of a
+/// conversation the model goes on from.
+pub(super) fn kept_reasoning(keeps: bool, last: &AssistantTurn, calls: &TranscriptSegments) -> Option<String> {
+    let ran_to_its_end = !matches!(last.outcome, TurnOutcome::EarlyStop(_) | TurnOutcome::Pause);
+    (keeps && ran_to_its_end).then(|| calls.joined()).filter(|reasoning| !reasoning.is_empty())
 }
 
 pub(super) fn turn_text(turn: &AssistantTurn) -> String {

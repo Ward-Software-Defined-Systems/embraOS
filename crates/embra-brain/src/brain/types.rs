@@ -18,6 +18,16 @@ pub struct Message {
     /// reject image blocks on assistant turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<AttachmentRef>>,
+    /// What the model reasoned in the turn before it wrote `content`, on an
+    /// assistant turn led by a native model whose card keeps the reasoning
+    /// of earlier turns in its prompt (`native::Dialect::keeps_reasoning`):
+    /// each model call's reasoning, a blank line between two, as the turn's
+    /// text is joined. Serde-additive: absent for every other turn, which
+    /// serializes as before. It goes back to such a model in front of the
+    /// answer (`media::replay::put_back_reasoning`) and to no other; no
+    /// console and no session tool shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 /// Persisted pointer to one attachment. An image: `id` names it in the
@@ -49,6 +59,7 @@ impl Message {
             role: "user".into(),
             content: content.into(),
             attachments: None,
+            reasoning: None,
         }
     }
 
@@ -57,6 +68,7 @@ impl Message {
             role: "assistant".into(),
             content: content.into(),
             attachments: None,
+            reasoning: None,
         }
     }
 
@@ -74,6 +86,12 @@ impl Message {
 
     pub fn attachment_refs(&self) -> &[AttachmentRef] {
         self.attachments.as_deref().unwrap_or(&[])
+    }
+
+    /// The turn's reasoning beside its answer; none when there was none.
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning = reasoning.filter(|r| !r.trim().is_empty());
+        self
     }
 }
 
@@ -101,5 +119,22 @@ mod attachment_serde_tests {
         .unwrap();
         assert_eq!(m.attachment_refs().len(), 1);
         assert_eq!(m.attachment_refs()[0].name, "a.png");
+    }
+
+    #[test]
+    fn a_turn_without_reasoning_is_stored_as_before_and_one_with_it_carries_it() {
+        // No key for a turn that kept none: every history document written
+        // before the field, and every turn of another provider, is the same
+        // bytes.
+        let plain = Message::assistant("ok").with_reasoning(None);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"role":"assistant","content":"ok"}"#);
+        let blank = Message::assistant("ok").with_reasoning(Some("  \n".into()));
+        assert_eq!(serde_json::to_string(&blank).unwrap(), r#"{"role":"assistant","content":"ok"}"#);
+        let kept = Message::assistant("391").with_reasoning(Some("17 times 23 is 391.".into()));
+        assert_eq!(serde_json::to_string(&kept).unwrap(), r#"{"role":"assistant","content":"391","reasoning":"17 times 23 is 391."}"#);
+        let back: Message = serde_json::from_str(r#"{"role":"assistant","content":"391","reasoning":"17 times 23 is 391."}"#).unwrap();
+        assert_eq!(back.reasoning.as_deref(), Some("17 times 23 is 391."));
+        let old: Message = serde_json::from_str(r#"{"role":"assistant","content":"ok"}"#).unwrap();
+        assert!(old.reasoning.is_none());
     }
 }

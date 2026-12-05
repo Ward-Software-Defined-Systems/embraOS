@@ -201,6 +201,20 @@ pub fn reasoning_block(content: &str) -> Block {
     }))
 }
 
+/// The reasoning of one model call, out of its blocks: what
+/// [`assistant_blocks_to_wire`] would send back for them, one reasoning
+/// block a line. None when the call reasoned nothing.
+pub fn reasoning_of(blocks: &[Block]) -> Option<String> {
+    let parts: Vec<String> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::ProviderOpaque(v) => extract_reasoning_content(v),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 /// Extract reasoning content from a `Block::ProviderOpaque` payload.
 /// Returns None if the payload is not a reasoning-tagged opaque.
 fn extract_reasoning_content(v: &JsonValue) -> Option<String> {
@@ -497,6 +511,23 @@ mod tests {
         assert_eq!(reasoning.as_deref(), Some("considering options"));
         let calls = tool_calls.as_ref().unwrap();
         assert_eq!(calls[0].id, "call_1");
+    }
+
+    #[test]
+    fn the_reasoning_of_a_call_is_read_out_of_its_blocks_as_it_would_be_sent_back() {
+        let call = vec![
+            reasoning_block("first thought"),
+            Block::Text("an answer".to_string()),
+            reasoning_block("second thought"),
+            Block::ProviderOpaque(json!({"type": "thinking", "thinking": "another provider's", "signature": "sig"})),
+            // A block of another kind is none, whatever it carries under `content`.
+            Block::ProviderOpaque(json!({"kind": "summary", "content": "not reasoning"})),
+        ];
+        assert_eq!(reasoning_of(&call).as_deref(), Some("first thought\nsecond thought"));
+        let OpenAIMessage::Assistant { reasoning, .. } = assistant_blocks_to_wire(&call).unwrap() else { panic!("an assistant message") };
+        assert_eq!(reasoning, reasoning_of(&call), "the same text the wire carries");
+        assert_eq!(reasoning_of(&[Block::Text("an answer".to_string())]), None);
+        assert_eq!(reasoning_of(&[reasoning_block("")]), None, "an empty block is none");
     }
 
     #[test]

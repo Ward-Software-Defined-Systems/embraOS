@@ -49,6 +49,71 @@ mod transcript_segments_tests {
     use futures::stream;
     use tokio::sync::mpsc;
 
+    /// What a turn is stored with of its reasoning: every call's, a blank
+    /// line between two, for a model that keeps the reasoning of earlier
+    /// turns and a turn that ran to its end; nothing for another model, for
+    /// a turn the operator stopped, for one a failed call cut, and for one
+    /// that reasoned nothing. Another provider's thinking block is no
+    /// reasoning of this kind.
+    #[test]
+    fn a_turn_is_stored_with_its_reasoning_for_a_model_that_keeps_it_and_a_turn_that_ended() {
+        use super::{kept_reasoning, turn_reasoning};
+        use crate::provider::openai_compat::conv::reasoning_block;
+        let call = |blocks: Vec<Block>, outcome| AssistantTurn { content: blocks, outcome, stop_details: None };
+        let tool = Block::ToolCall { id: "t1".into(), name: "time".into(), args: serde_json::json!({}), provider_opaque: None };
+        let first = call(vec![reasoning_block("I need the time tool."), tool], TurnOutcome::ToolUse);
+        let last = call(vec![reasoning_block("It is 12:34; say so."), Block::Text("It is 12:34.".into())], TurnOutcome::EndTurn);
+        assert_eq!(turn_reasoning(&first), "I need the time tool.");
+        let anthropic = call(vec![Block::ProviderOpaque(serde_json::json!({"type": "thinking", "thinking": "x", "signature": "s"})), Block::Text("y".into())], TurnOutcome::EndTurn);
+        assert_eq!(turn_reasoning(&anthropic), "");
+
+        let mut calls = TranscriptSegments::default();
+        calls.push(&turn_reasoning(&first));
+        calls.push(&turn_reasoning(&last));
+        assert_eq!(kept_reasoning(true, &last, &calls).as_deref(), Some("I need the time tool.\n\nIt is 12:34; say so."));
+        assert_eq!(kept_reasoning(false, &last, &calls), None, "a model that keeps none");
+        // The iteration cap's summary leaves the last tool call as the
+        // turn's state, and an answer cut at its length is an answer.
+        for ended in [TurnOutcome::ToolUse, TurnOutcome::MaxTokens] {
+            assert!(kept_reasoning(true, &call(Vec::new(), ended), &calls).is_some(), "{ended:?}");
+        }
+        for cut in [
+            TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop),
+            TurnOutcome::EarlyStop(EarlyStopReason::CallFailed),
+            TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded),
+            TurnOutcome::Pause,
+        ] {
+            assert_eq!(kept_reasoning(true, &call(Vec::new(), cut), &calls), None, "{cut:?}");
+        }
+        assert_eq!(kept_reasoning(true, &last, &TranscriptSegments::default()), None, "a turn that reasoned nothing");
+    }
+
+    /// The turn loop's lines that carry reasoning from one turn to the
+    /// next. No test drives a whole turn, so these are read in the source:
+    /// the model's family decides, the history's kept reasoning is put
+    /// back before the turn's first call, what each model call reasoned
+    /// joins the turn's record at the four places a call's answer does
+    /// (the first call, a resumed one, each call after tool results, the
+    /// summary after the iteration cap), and the record is stored with
+    /// the answer.
+    #[test]
+    fn the_turn_loop_puts_back_records_and_stores_reasoning() {
+        let code = include_str!("turn.rs");
+        for line in [
+            "let keeps_reasoning = provider_kind == ProviderKind::Native",
+            "&& crate::provider::openai_compat::native::keeps_reasoning(&loaded_config.openai_compat.native_model);",
+            "media::replay::put_back_reasoning(&mut api_messages, &history);",
+            ".with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),",
+        ] {
+            assert_eq!(code.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(code.matches("reasoning_segments.push(&turn_reasoning(&current_turn));").count(), 3);
+        assert_eq!(code.matches("reasoning_segments.push(&turn_reasoning(&final_turn));").count(), 1);
+        let put_back = code.find("media::replay::put_back_reasoning(").unwrap();
+        let first_call = code.find("let mut current_turn = call.run(&api_messages, &mut stop_check).await;").expect("the turn's first call");
+        assert!(put_back < first_call, "the reasoning is back before the first call reads the messages");
+    }
+
     #[test]
     fn single_segment_joined_is_byte_identical() {
         // No-tool turns must persist exactly as they did pre-accumulator.
@@ -3274,11 +3339,13 @@ mod replay_tests {
                     bytes: 100,
                     path: "/embra/workspace/MEDIA/poster.png".into(),
                 }]),
+                reasoning: None,
             },
             Message {
                 role: "assistant".into(),
                 content: "a poster".into(),
                 attachments: None,
+                reasoning: None,
             },
         ];
         replay_history(&tx, "main", &history).await;

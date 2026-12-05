@@ -66,6 +66,21 @@ fn inline_text_cost(r: &AttachmentRef) -> u64 {
     r.bytes.min(TEXT_INLINE_MAX as u64)
 }
 
+/// Put the reasoning a turn kept back in front of its answer, for a model
+/// whose card keeps the reasoning of earlier turns in its prompt
+/// (`native::Dialect::keeps_reasoning`; the caller asks that). `api` is
+/// [`history_to_api`]'s list for `history`, one message for one. A turn
+/// that kept none is left as it is, and so is every operator's turn.
+pub fn put_back_reasoning(api: &mut [ApiMessage], history: &[Message]) {
+    debug_assert_eq!(api.len(), history.len(), "one message of the list for one of the history");
+    for (message, stored) in api.iter_mut().zip(history) {
+        let (ApiMessage::Assistant { content }, Some(reasoning)) = (message, stored.reasoning.as_deref()) else { continue };
+        if stored.role == "assistant" && !reasoning.trim().is_empty() {
+            content.insert(0, crate::provider::openai_compat::conv::reasoning_block(reasoning));
+        }
+    }
+}
+
 /// Convert persisted history to IR, loading inline images from the store
 /// under the ceiling: [`MEDIA_HISTORY_MAX_IMAGES`] images and
 /// `image_bytes_max` raw bytes, the budget of the turn's provider.
@@ -212,6 +227,42 @@ mod tests {
 
     fn count_images(msg: &ApiMessage) -> usize {
         msg.content().iter().filter(|b| matches!(b, Block::Image(_))).count()
+    }
+
+    /// A turn's kept reasoning stands in front of its answer, and nowhere
+    /// else: no operator's turn gets one, a turn that kept none stays one
+    /// text block, and the list is as long as it was. On the wire that is
+    /// the assistant message's reasoning, which goes to a native model's
+    /// server as `reasoning_content` (`native::messages`, guard
+    /// `an_earlier_steps_reasoning_goes_back_under_the_name_the_server_reads`).
+    #[tokio::test]
+    async fn the_reasoning_a_turn_kept_goes_back_in_front_of_its_answer() {
+        let dir = TempDir::new();
+        let store = MediaStore::at(&dir.0);
+        let mut odd = Message::user("and a user's turn with the field, which nothing writes");
+        odd.reasoning = Some("never sent".into());
+        let history = vec![
+            Message::user("Choose a number."),
+            Message::assistant("I have chosen one.").with_reasoning(Some("I pick 7391.".into())),
+            Message::user("And again."),
+            Message::assistant("Done."),
+            odd,
+        ];
+        let plain = history_to_api(&store, &history, MEDIA_HISTORY_MAX_BYTES).await;
+        let mut kept = plain.clone();
+        put_back_reasoning(&mut kept, &history);
+        assert_eq!(kept.len(), plain.len());
+        let ApiMessage::Assistant { content } = &kept[1] else { panic!("an assistant turn") };
+        assert_eq!(content.len(), 2, "{content:?}");
+        assert_eq!(crate::provider::openai_compat::conv::reasoning_of(content).as_deref(), Some("I pick 7391."));
+        assert!(matches!(&content[1], Block::Text(t) if t == "I have chosen one."), "the answer after it: {content:?}");
+        for at in [0, 2, 3, 4] {
+            assert_eq!(format!("{:?}", kept[at]), format!("{:?}", plain[at]), "message {at} is as it was");
+        }
+        let wire = serde_json::to_value(crate::provider::openai_compat::conv::ir_messages_to_wire(&kept).unwrap()).unwrap();
+        assert_eq!(wire[1]["reasoning"], "I pick 7391.", "{wire}");
+        assert_eq!(wire[1]["content"], "I have chosen one.");
+        assert!(wire[3].get("reasoning").is_none() && wire[3].get("reasoning_content").is_none(), "{wire}");
     }
 
     #[tokio::test]

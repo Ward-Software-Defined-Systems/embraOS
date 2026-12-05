@@ -15,9 +15,22 @@
 //!   then renders the step as the model wrote it, and the server continues
 //!   from what it has: measured with one tool call, 369 tokens were reused
 //!   and 36 read, against 289 and 54 with `reasoning`, which the server
-//!   ignores. (No reasoning is kept from one turn to the next, which is
-//!   what the Qwen3 cards ask for; Qwen4's card keeps it unless told
-//!   otherwise, and its dialect says what that comes to.)
+//!   ignores.
+//! - The reasoning of an earlier turn goes back with it to a family whose
+//!   dialect says so (`Dialect::keeps_reasoning`), which is Qwen4: its card
+//!   keeps it in the prompt unless told otherwise (`preserve_thinking`).
+//!   The brain stores a turn's reasoning beside its answer for such a
+//!   family (`brain::Message::reasoning`) and puts it back in front of the
+//!   answer when the history is replayed
+//!   (`media::replay::put_back_reasoning`). What the other cards and
+//!   templates do with it (the cards as read, the templates as llama.cpp
+//!   v1.1.1 renders them): Qwen3.5's card asks for no thinking in the
+//!   history and its template drops what is sent; Qwen3.8's card keeps it
+//!   by default as Qwen4's does and its template writes it; Inkling 2
+//!   Mini's card says nothing of it and its template writes it. Neither of
+//!   the last two is sent any: the 27B's window is the dearest of the
+//!   catalogue and its own level is `xhigh`, so what a session would then
+//!   take wants measuring first.
 //! - An image goes as an image when the model server was started with the
 //!   model's image file (embrad's status says so), as the presets send one.
 //!   A server without the file answers an image with an error, so there an
@@ -62,6 +75,11 @@ pub(crate) struct Dialect {
     /// has no switch: the template's least, at which the model still thinks
     /// a little. None for a family that can stop thinking.
     pub(crate) least: Option<&'static str>,
+    /// Whether the reasoning of earlier turns goes back to the model with
+    /// them. Where it does, the brain stores a turn's reasoning beside its
+    /// answer and replays both (the module's account says which cards keep
+    /// it and which of them are given it).
+    pub(crate) keeps_reasoning: bool,
 }
 
 /// Qwen3.5's model card (read 2026-11-22, the same for the 4B and the 9B;
@@ -75,6 +93,7 @@ const QWEN35: Dialect = Dialect {
     own_level: None,
     off: "low",
     least: None,
+    keeps_reasoning: false,
 };
 
 /// Qwen3.8's model card and chat template (read 2026-11-23): thinking is
@@ -87,6 +106,7 @@ const QWEN38: Dialect = Dialect {
     own_level: Some("xhigh"),
     off: "off",
     least: None,
+    keeps_reasoning: false,
 };
 
 /// Inkling 2's model card and chat template (read 2026-11-25, and tried on
@@ -108,6 +128,7 @@ const INKLING2: Dialect = Dialect {
     own_level: Some("high"),
     off: "none",
     least: Some("none"),
+    keeps_reasoning: false,
 };
 
 /// Qwen4's model card and chat template (read 2026-12-04, and tried on the
@@ -123,9 +144,12 @@ const INKLING2: Dialect = Dialect {
 /// (`medium`, `max`: "not supported by the chat template, supported
 /// levels: low, high, xhigh"), by the template with HTTP 500 otherwise.
 /// The card keeps the reasoning of earlier turns in the prompt unless told
-/// otherwise (`preserve_thinking`); embraOS sends none from one turn to
-/// the next, for this family as for the others, and the template then
-/// writes those turns without any.
+/// otherwise (`preserve_thinking`), and embraOS does as the card for this
+/// family (`keeps_reasoning`): tried on the same server, a number that
+/// stood in an earlier turn's reasoning alone was named when that reasoning
+/// went back as `reasoning_content` and was not when nothing went back,
+/// where the template writes the earlier answer after an empty
+/// `<think></think>`.
 const QWEN4: Dialect = Dialect {
     thinking: Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0 },
     direct: Sampling { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5 },
@@ -133,6 +157,7 @@ const QWEN4: Dialect = Dialect {
     own_level: Some("high"),
     off: "off",
     least: None,
+    keeps_reasoning: true,
 };
 
 /// What a family takes.
@@ -178,6 +203,13 @@ pub(crate) fn thinking(family: Family, effort: Option<&str>) -> Thinks {
         Some(word) => Thinks::On(dialect.levels.iter().copied().find(|level| *level == word)),
         None => Thinks::On(None),
     }
+}
+
+/// Whether the reasoning of earlier turns goes back to this model with
+/// them (`Dialect::keeps_reasoning`); false for a name the catalogue does
+/// not have.
+pub(crate) fn keeps_reasoning(model_id: &str) -> bool {
+    contract::by_id(model_id).is_some_and(|model| dialect(model.family).keeps_reasoning)
 }
 
 /// Whether a native model thinks, by the operator's `/effort` for it.
@@ -523,6 +555,21 @@ mod tests {
         let body = serde_json::to_value(request()).unwrap();
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["messages", "model", "reasoning_effort", "stream"], "as before the fields existed");
+    }
+
+    /// The reasoning of earlier turns goes back to Qwen4 and to no other
+    /// family, by the model's name in the catalogue; a name the catalogue
+    /// does not have is given none.
+    #[test]
+    fn earlier_reasoning_goes_back_to_qwen4_and_to_no_other_family() {
+        for model in contract::CATALOGUE.iter() {
+            assert_eq!(dialect(model.family).keeps_reasoning, model.family == Family::Qwen4, "{}", model.id);
+            assert_eq!(keeps_reasoning(model.id), model.family == Family::Qwen4, "{}", model.id);
+        }
+        assert!(keeps_reasoning("qwen4-35b-a3b"));
+        for other in ["qwen3.5-4b", "qwen3.8-27b", "inkling-2-mini", "qwen4", "qwen4:35b-a3b-nvfp4", ""] {
+            assert!(!keeps_reasoning(other), "{other:?}");
+        }
     }
 
     #[test]
