@@ -19,8 +19,9 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<AttachmentRef>>,
     /// What the model reasoned in the turn before it wrote `content`, on an
-    /// assistant turn led by a native model whose card keeps the reasoning
-    /// of earlier turns in its prompt (`native::Dialect::keeps_reasoning`):
+    /// assistant turn led by a native model whose chat template writes the
+    /// reasoning of earlier turns into its prompt
+    /// (`native::Dialect::keeps_reasoning`):
     /// each model call's reasoning, a blank line between two, as the turn's
     /// text is joined. Serde-additive: absent for every other turn, which
     /// serializes as before. It goes back to such a model in front of the

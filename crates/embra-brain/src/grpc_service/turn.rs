@@ -288,9 +288,10 @@ async fn handle_turn(
             // OpenAI-compat preset surfaces as a SystemMessage as before.
             let provider_kind = ProviderKind::from_str(&loaded_config.api_provider)
                 .unwrap_or(ProviderKind::Anthropic);
-            // A native model whose card keeps the reasoning of earlier turns
-            // in its prompt gets it back with them, and a turn it leads is
-            // stored with its reasoning (`native::Dialect::keeps_reasoning`).
+            // A native model whose chat template writes the reasoning of
+            // earlier turns into its prompt gets it back with them, and a
+            // turn it leads is stored with its reasoning
+            // (`native::Dialect::keeps_reasoning`).
             let keeps_reasoning = provider_kind == ProviderKind::Native
                 && crate::provider::openai_compat::native::keeps_reasoning(&loaded_config.openai_compat.native_model);
             if provider_kind == ProviderKind::Gemini {
