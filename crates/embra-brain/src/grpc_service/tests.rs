@@ -2595,6 +2595,7 @@ mod key_setup_model_step_tests {
                 pending_session_delete: Arc::new(Mutex::new(None)),
                 pending_backup_restore: Arc::new(Mutex::new(None)),
                 license: license::Gate::without_a_text(),
+                login: Arc::new(super::login::Flow::nowhere()),
             };
             let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
             handle_provider_command(arg, &tx, &ctx).await;
@@ -2630,6 +2631,7 @@ mod key_setup_model_step_tests {
             pending_session_delete: Arc::new(Mutex::new(None)),
             pending_backup_restore: Arc::new(Mutex::new(None)),
             license: license::Gate::without_a_text(),
+            login: Arc::new(super::login::Flow::nowhere()),
         };
         // The switch: refused, with the way to a model.
         let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
@@ -4089,7 +4091,7 @@ mod wizard_stage_tests {
             WizardRig {
                 say,
                 said: tokio_stream::wrappers::ReceiverStream::new(said),
-                commands: SetupCommands::new(&tx, &pending),
+                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere())),
                 stage: Arc::new(watch::channel(OperatingMode::Setup as i32).0),
                 // No database answers here: a stage that reads the stored
                 // configuration finds none.

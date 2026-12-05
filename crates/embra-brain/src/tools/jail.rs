@@ -651,6 +651,8 @@ mod read_tests {
             ("/embra/state/network/wifi", "the operator's STATE partition"),
             ("/embra/state/web-console", "the operator's STATE partition"),
             ("/embra/state/web-console/token", "the operator's STATE partition"),
+            ("/embra/state/console-login", "the operator's STATE partition"),
+            ("/embra/state/console-login/record", "the operator's STATE partition"),
             ("/embra/ephemeral/net/secret", "the Wi-Fi passphrases"),
             ("/embra/ephemeral/net/secret/wlan0.conf", "the Wi-Fi passphrases"),
             ("/embra/ephemeral/embra-kiosk.log", "the display console's own files (its log and its profile carry the web console's access token)"),

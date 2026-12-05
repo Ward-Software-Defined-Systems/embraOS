@@ -125,6 +125,9 @@ pub async fn security_check(db: &WardsonDbClient) -> String {
         crate::learning::seal_state(db).await.status_word()
     ));
 
+    // The console login, as `/login` says it: never the hash.
+    output.push_str(&format!("Console login: {}\n", crate::login::summary(&crate::login::Login::machine().standing())));
+
     // The storage mounts and their flags, from the kernel's own table.
     match tokio::fs::read_to_string("/proc/mounts").await {
         Ok(mounts) => output.push_str(&storage_report(&mounts)),

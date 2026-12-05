@@ -570,6 +570,9 @@ pub(super) enum SetupCommand {
     Font,
     /// The licence's text: the first boot's first question is about it.
     License,
+    /// The console login (`/login`, `/lock`): the first boot's second
+    /// question is about it.
+    Login,
     /// A native model's file (experimental) is installed, watched and
     /// removed while the setup runs: the setup's own question may be
     /// waiting for a download.
@@ -594,6 +597,7 @@ pub(super) fn setup_command(command: &str) -> SetupCommand {
         "/ca" => SetupCommand::Ca,
         "/font" => SetupCommand::Font,
         "/license" => SetupCommand::License,
+        "/lock" | "/login" => SetupCommand::Login,
         "/native" => SetupCommand::Native,
         "/network" => SetupCommand::Network,
         "/reboot" => SetupCommand::Reboot,
@@ -607,7 +611,7 @@ pub(super) fn setup_command(command: &str) -> SetupCommand {
 /// the command but that it was not run: the word may be one no command has.
 pub(super) fn later_notice(command: &str) -> String {
     let shown: String = command.trim().chars().take(40).collect();
-    format!("Not run: {shown}. Commands are answered once setup is complete (the configuration, then Learning Mode); until then /backup, /ca, /font, /license, /native, /network, /reboot, /theme and /web-token are.")
+    format!("Not run: {shown}. Commands are answered once setup is complete (the configuration, then Learning Mode); until then /backup, /ca, /font, /license, /lock, /login, /native, /network, /reboot, /theme and /web-token are.")
 }
 
 /// What the stages before a session do with a client's frame: the
@@ -624,20 +628,29 @@ pub(super) fn later_notice(command: &str) -> String {
 /// (`/theme`, and its font and the size of its text, `/font`), and a native
 /// model's file is installed and watched there (`/native`: the setup's own
 /// question may wait for a download), and the licence's text is read there,
-/// which the first question is about (`/license`). So `/backup`, `/ca`,
-/// `/font`, `/license`, `/native`, `/network`, `/reboot`, `/theme` and
-/// `/web-token` are answered as in a session (of `/native`, the forms that
-/// change no stored configuration), the confirmation of a restore is taken,
-/// and any other command gets one line.
+/// which the first question is about (`/license`), and the console login is
+/// set there, which the second is about (`/login`, `/lock`). So `/backup`,
+/// `/ca`, `/font`, `/license`, `/lock`, `/login`, `/native`, `/network`,
+/// `/reboot`, `/theme` and `/web-token` are answered as in a session (of
+/// `/native`, the forms that change no stored configuration), the answers
+/// of the console login's open question and the confirmation of a restore
+/// are taken, and any other command gets one line.
 #[derive(Clone)]
 pub(crate) struct SetupCommands {
     tx: mpsc::Sender<Result<ConversationResponse, Status>>,
     pending_restore: Arc<Mutex<Option<PendingBackupRestore>>>,
+    /// The stream's console login (`login::Flow`), whose question takes the
+    /// messages that answer it.
+    login: Arc<super::login::Flow>,
 }
 
 impl SetupCommands {
-    pub(super) fn new(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>) -> Self {
-        SetupCommands { tx: tx.clone(), pending_restore: Arc::clone(pending_restore) }
+    pub(super) fn new(
+        tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+        pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>,
+        login: &Arc<super::login::Flow>,
+    ) -> Self {
+        SetupCommands { tx: tx.clone(), pending_restore: Arc::clone(pending_restore), login: Arc::clone(login) }
     }
 
     /// The client's stream, which the door answers on: a stage that is
@@ -651,6 +664,13 @@ impl SetupCommands {
     /// the frame was taken here, or it is one the stages never read (an
     /// attach).
     pub(crate) async fn take(&self, req: ConversationRequest) -> Option<String> {
+        // The console login's open question takes its answers first: a
+        // passphrase is never the stage's (the wizard would store it as a
+        // name, Learning Mode would send it to the model). A command ends
+        // the question and is answered below.
+        if self.login.take(&req, &self.tx).await {
+            return None;
+        }
         match req.request_type {
             Some(conversation_request::RequestType::UserMessage(um)) => {
                 // A pending `/backup restore`: this message is its answer,
@@ -672,6 +692,7 @@ impl SetupCommands {
                     SetupCommand::License => {
                         super::license::handle_license_command(&cmd.args, &self.tx, &crate::license::License::machine()).await;
                     }
+                    SetupCommand::Login => self.login.command(&cmd.command, &cmd.args, &self.tx).await,
                     SetupCommand::Native => {
                         use crate::native_model::{Env, jobs::Jobs};
                         super::native::handle_native_before_a_session(&cmd.args, &self.tx, &Env::in_force(), Jobs::shared()).await
@@ -800,14 +821,16 @@ mod backup_tests {
     }
 
     /// Before a session the operator's messages go to the stage, `/backup`,
-    /// `/ca`, `/font`, `/license`, `/native`, `/network`, `/reboot`, `/theme`
-    /// and `/web-token` are answered, and any other command gets its one
-    /// line: none is dropped without a word.
+    /// `/ca`, `/font`, `/license`, `/lock`, `/login`, `/native`, `/network`,
+    /// `/reboot`, `/theme` and `/web-token` are answered, and any other
+    /// command gets its one line: none is dropped without a word. A message
+    /// that answers the console login's open question is the question's, and
+    /// never the stage's.
     #[tokio::test]
     async fn before_a_session_backup_ca_native_network_reboot_theme_and_web_token_are_answered_and_any_other_command_is_told_to_wait() {
         let (tx, mut rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
-        let door = SetupCommands::new(&tx, &pending);
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()));
 
         assert_eq!(door.take(message("Embra")).await.as_deref(), Some("Embra"), "an answer is the stage's");
         assert!(said(&mut rx).is_empty(), "and nothing is said about it");
@@ -882,8 +905,29 @@ mod backup_tests {
             assert_eq!(door.take(command(other, "now")).await, None);
             let line = said(&mut rx);
             assert_eq!(line, vec![later_notice(other)], "{other}");
-            assert!(line[0].starts_with(&format!("Not run: {other}.")) && line[0].contains("/backup, /ca, /font, /license, /native, /network, /reboot, /theme and /web-token are"), "{line:?}");
+            assert!(line[0].starts_with(&format!("Not run: {other}.")) && line[0].contains("/backup, /ca, /font, /license, /lock, /login, /native, /network, /reboot, /theme and /web-token are"), "{line:?}");
         }
+
+        // `/login` and `/lock` are the commands themselves: here a machine
+        // without STATE, so how the login stands and nothing to lock with.
+        assert_eq!(door.take(command("/login", "")).await, None);
+        let login = said(&mut rx);
+        assert_eq!(login.len(), 1);
+        assert!(login[0].starts_with("Console login: no console passphrase is set"), "{login:?}");
+        assert_eq!(door.take(command("/lock", "")).await, None);
+        let lock = said(&mut rx);
+        assert!(lock.len() == 1 && lock[0].starts_with("Nothing to lock with"), "{lock:?}");
+        // Where STATE is, `/login set` asks for the passphrase, and the
+        // answers are the question's and never the stage's.
+        let (scratch_login, _root) = crate::login::test_support::scratch("door");
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::of(scratch_login.clone())));
+        assert_eq!(door.take(command("/login", "set")).await, None);
+        for answer in ["open sesame now", "open sesame now"] {
+            assert_eq!(door.take(message(answer)).await, None, "a passphrase is never the stage's");
+        }
+        assert!(matches!(scratch_login.standing(), embra_boot::console_login::Standing::Set { .. }));
+        assert_eq!(door.take(message("Embra")).await.as_deref(), Some("Embra"), "the next message is the stage's again");
+        let _ = said(&mut rx);
 
         // A frame the stages never read is still not theirs, and says nothing.
         let attach = ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach::default())) };
@@ -899,7 +943,7 @@ mod backup_tests {
     async fn before_a_session_the_next_message_answers_a_pending_restore_and_a_command_cancels_it() {
         let (tx, mut rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
-        let door = SetupCommands::new(&tx, &pending);
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()));
 
         *pending.lock().await = Some(PendingBackupRestore { name: "2026-11-12_101200_manual".into() });
         assert_eq!(door.take(message("Embra")).await, None, "the wizard never gets it as an answer");
@@ -928,11 +972,16 @@ mod backup_tests {
         assert_eq!(setup_command("/web-tokens"), SetupCommand::Later);
         assert_eq!(setup_command("/ca"), SetupCommand::Ca);
         assert_eq!(setup_command("/license"), SetupCommand::License);
+        assert_eq!(setup_command("/login"), SetupCommand::Login);
+        assert_eq!(setup_command("/lock"), SetupCommand::Login);
+        assert_eq!(setup_command("/logins"), SetupCommand::Later);
         assert_eq!(setup_command("/licenses"), SetupCommand::Later);
         assert_eq!(setup_command("/cas"), SetupCommand::Later);
         assert_eq!(setup_command("/backups"), SetupCommand::Later);
         assert_eq!(setup_command(""), SetupCommand::Later);
-        assert!(later_notice(&"/x".repeat(100)).len() < 240, "a long word is cut");
+        let long = "/x".repeat(100);
+        let notice = later_notice(&long);
+        assert!(notice.contains(&long[..40]) && !notice.contains(&long[..41]), "a long word is cut at 40 characters");
     }
 
     /// The stages before a session read the stream in two places: the

@@ -6,6 +6,7 @@ mod attach;
 mod ca;
 mod learning_loop;
 pub(crate) mod license;
+pub(crate) mod login;
 mod native;
 mod network;
 mod provider_setup;
@@ -228,13 +229,14 @@ impl BrainService for BrainGrpcService {
                 pending_session_delete: pending_session_delete.clone(),
                 pending_backup_restore: pending_backup_restore.clone(),
                 license: license::Gate::machine(),
+                login: Arc::new(login::Flow::machine()),
             };
 
             // Before a session (the wizard and Learning Mode below) a
             // command is answered or told to wait, never dropped: `/backup`
             // and `/reboot` work during the first boot's setup, which is
             // where a machine that was installed again is restored.
-            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore);
+            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login);
 
             // Check for first-run: no config in WardSONDB
             let is_first_run = config::load_config(&db).await.is_err();
@@ -913,16 +915,22 @@ struct ServiceCtx {
     pending_backup_restore: Arc<Mutex<Option<update::PendingBackupRestore>>>,
     /// The licence's question on this console (`license::Gate`).
     license: license::Gate,
+    /// The console login's question on this console (`login::Flow`): the
+    /// door before a session holds the same one.
+    login: Arc<login::Flow>,
 }
 
 /// One request a console sent, in the operational loop.
 ///
 /// The licence comes first: while the text this release carries is not
 /// accepted on the machine, a console's input waits for the answer
-/// (`license::Gate::hold`), and the question follows an attach. Only what
-/// a console sends comes this way. A trigger's turn, and the turn
-/// `/continue` hands over, are the brain's own and go to `handle_request`
-/// as they did.
+/// (`license::Gate::hold`), and the question follows an attach. Then the
+/// console login's question, while one is open on this console: a message
+/// is its answer and goes no further (`login::Flow::take`), and on a machine
+/// with no record the question follows the boot's first attach once the
+/// licence is settled. Only what a console sends comes this way. A
+/// trigger's turn, and the turn `/continue` hands over, are the brain's own
+/// and go to `handle_request` as they did.
 async fn console_request(
     req: ConversationRequest,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -933,6 +941,9 @@ async fn console_request(
 ) {
     let attach = matches!(req.request_type, Some(conversation_request::RequestType::SessionAttach(_)));
     let Some(req) = ctx.license.hold(req, tx).await else { return };
+    if ctx.login.take(&req, tx).await {
+        return;
+    }
     if let Err(e) = handle_request(req, tx, ctx, config_tz, api_key, stop_rx).await {
         error!("Error handling request: {}", e);
         let _ = tx
@@ -946,6 +957,7 @@ async fn console_request(
     }
     if attach {
         ctx.license.after_attach(tx).await;
+        ctx.login.after_attach(tx, ctx.license.open()).await;
     }
 }
 

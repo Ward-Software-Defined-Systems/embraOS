@@ -282,6 +282,7 @@ impl Rig {
             pending_session_delete: Arc::new(Mutex::new(None)),
             pending_backup_restore: Arc::new(Mutex::new(None)),
             license: license::Gate::without_a_text(),
+            login: Arc::new(super::login::Flow::nowhere()),
         };
         let (stop_tx, stop_rx) = watch::channel(0u64);
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }

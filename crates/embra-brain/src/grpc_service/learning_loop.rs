@@ -860,7 +860,7 @@ mod loop_tests {
                 let in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let (stop_tx, stop_rx) = watch::channel(0u64);
                 let pending = Arc::new(Mutex::new(None));
-                let commands = SetupCommands::new(&tx, &pending);
+                let commands = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()));
                 let stage = Arc::new(watch::channel(OperatingMode::Learning as i32).0);
                 let ended = run_learning_loop(
                     &mut incoming,

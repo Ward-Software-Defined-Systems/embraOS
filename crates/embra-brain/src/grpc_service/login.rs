@@ -1,0 +1,370 @@
+//! The console login at a console: the first boot's question, the question
+//! once a boot on a configured machine that has no record, `/login` and
+//! `/lock`.
+//!
+//! The record and its writes are `crate::login`'s. Here is what a console
+//! is asked and told. A question's state is the stream's own (`Flow`, a
+//! field of `ServiceCtx`, and of the door before a session): two consoles
+//! answer two questions, and an answer reads the record again first, so a
+//! passphrase set at another console meanwhile is kept and said. A
+//! passphrase is always a secret prompt's answer, never a command's
+//! argument, and no reply shows it or its hash.
+//!
+//! The question on a configured machine holds nothing back: it follows the
+//! first attach of a boot after the licence is settled, and the console is
+//! free for anything else at once (a command ends the question).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use embra_boot::console_login::{DEFAULT_IDLE_MINUTES, Idle, Standing};
+use embra_tools_core::login as passphrase;
+use tokio::sync::mpsc;
+use tonic::Status;
+
+use embra_common::proto::brain::{
+    ConversationRequest, ConversationResponse, SetupFieldType, SetupPrompt, SystemMessage, SystemMessageType, conversation_request, conversation_response,
+};
+
+use crate::login::{Checked, Login, idle_words, summary};
+
+type Tx = mpsc::Sender<Result<ConversationResponse, Status>>;
+
+/// The question: what a console passphrase is, before the choice.
+pub(crate) const QUESTION: &str = "Console login: a passphrase that every console asks for (the display, a browser, the serial line), beside the URL's token. A console locks after 30 minutes without input, and /lock locks every console at once.";
+/// The choice that sets one.
+pub(crate) const SET_ONE: &str = "Set a passphrase";
+/// The choice that turns the login off.
+pub(crate) const NO_LOGIN: &str = "No login on this machine";
+/// The choice that leaves it for the next boot (a configured machine's
+/// question alone).
+pub(crate) const LATER: &str = "Ask me at the next boot";
+/// The new passphrase's prompt.
+pub(crate) const NEW_PROMPT: &str = "The console passphrase: at least 8 characters, not beginning with /. An empty answer goes back.";
+/// The prompt that asks for it again.
+pub(crate) const AGAIN_PROMPT: &str = "The same passphrase again:";
+/// The current passphrase's prompt, before a change or turning it off.
+pub(crate) const CURRENT_PROMPT: &str = "The current console passphrase:";
+
+const DIFFER: &str = "The two passphrases differ: nothing was set. Type it again.";
+const LEFT: &str = "The console login's question is closed: nothing was changed.";
+const WRONG: &str = "That is not the console passphrase: nothing was changed.";
+const KEPT: &str = "The console login was settled at another console meanwhile: it is kept, and nothing was changed here.";
+
+/// Whether this boot's question on a configured machine was asked, at any
+/// console: it is asked once a boot.
+static ASKED_THIS_BOOT: AtomicBool = AtomicBool::new(false);
+
+async fn say(tx: &Tx, content: String, kind: SystemMessageType) {
+    let _ = tx
+        .send(Ok(ConversationResponse {
+            response_type: Some(conversation_response::ResponseType::System(SystemMessage { content, msg_type: kind as i32 })),
+        }))
+        .await;
+}
+
+async fn prompt(tx: &Tx, field_type: SetupFieldType, prompt: &str, options: Vec<String>) {
+    let _ = tx
+        .send(Ok(ConversationResponse {
+            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
+                field_type: field_type as i32,
+                prompt: prompt.to_string(),
+                options,
+                default_value: String::new(),
+            })),
+        }))
+        .await;
+}
+
+async fn ask_choice(tx: &Tx, first_boot: bool) {
+    let mut options = vec![SET_ONE.to_string(), NO_LOGIN.to_string()];
+    if !first_boot {
+        options.push(LATER.to_string());
+    }
+    prompt(tx, SetupFieldType::Selector, QUESTION, options).await;
+}
+
+async fn ask_secret(tx: &Tx, text: &str) {
+    prompt(tx, SetupFieldType::Secret, text, Vec::new()).await;
+}
+
+/// Where a console's login question stands. No `Debug`: a step holds the
+/// first of two passphrases until the second arrives.
+#[derive(Default)]
+enum Step {
+    #[default]
+    Idle,
+    /// Set one, none on this machine, or (a configured machine's) later.
+    Choice { first_boot: bool },
+    /// A new passphrase; `change` is the idle time a change keeps.
+    New { first_boot: bool, change: Option<Idle> },
+    /// The same again.
+    Again { first_boot: bool, change: Option<Idle>, first: String },
+    /// The current passphrase, before a change or turning the login off.
+    Current { then: Then },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    Change,
+    Off,
+}
+
+/// One answer to the question that stands: what the console is told and
+/// asked next, and where the question then stands (`Step::Idle` when it is
+/// settled). An answer that would set a passphrase reads the record again
+/// first: one settled at another console meanwhile is kept.
+async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
+    match step {
+        Step::Idle => Step::Idle,
+        Step::Choice { first_boot } => {
+            if login.standing() != Standing::Unset {
+                say(tx, KEPT.to_string(), SystemMessageType::Info).await;
+                return Step::Idle;
+            }
+            match text.trim() {
+                SET_ONE => {
+                    ask_secret(tx, NEW_PROMPT).await;
+                    Step::New { first_boot, change: None }
+                }
+                NO_LOGIN => {
+                    match login.turn_off() {
+                        Ok(()) => say(tx, "No console login on this machine: the consoles ask for the URL's token alone. /login set sets a passphrase.".to_string(), SystemMessageType::Info).await,
+                        Err(why) => say(tx, format!("Nothing was set: {why}."), SystemMessageType::Error).await,
+                    }
+                    Step::Idle
+                }
+                LATER if !first_boot => {
+                    say(tx, "Nothing was set: the question comes again at the next boot, and /login set sets a passphrase before then.".to_string(), SystemMessageType::Info).await;
+                    Step::Idle
+                }
+                _ => {
+                    ask_choice(tx, first_boot).await;
+                    Step::Choice { first_boot }
+                }
+            }
+        }
+        Step::New { first_boot, change } => {
+            if text.trim().is_empty() {
+                if change.is_none() && login.standing() == Standing::Unset {
+                    ask_choice(tx, first_boot).await;
+                    return Step::Choice { first_boot };
+                }
+                say(tx, "Nothing was changed.".to_string(), SystemMessageType::Info).await;
+                return Step::Idle;
+            }
+            if let Some(why) = passphrase::refusal(text) {
+                say(tx, format!("Not set: {why}."), SystemMessageType::Error).await;
+                ask_secret(tx, NEW_PROMPT).await;
+                return Step::New { first_boot, change };
+            }
+            ask_secret(tx, AGAIN_PROMPT).await;
+            Step::Again { first_boot, change, first: text.to_string() }
+        }
+        Step::Again { first_boot, change, first } => {
+            if passphrase::trimmed(text) != passphrase::trimmed(&first) {
+                say(tx, DIFFER.to_string(), SystemMessageType::Error).await;
+                ask_secret(tx, NEW_PROMPT).await;
+                return Step::New { first_boot, change };
+            }
+            match change {
+                None => {
+                    if matches!(login.standing(), Standing::Set { .. } | Standing::Unreadable(_)) {
+                        say(tx, KEPT.to_string(), SystemMessageType::Info).await;
+                        return Step::Idle;
+                    }
+                    let idle = Idle::After(DEFAULT_IDLE_MINUTES);
+                    match login.set(&first, idle).await {
+                        Ok(()) => {
+                            say(
+                                tx,
+                                format!(
+                                    "The console passphrase is set. Every console asks for it now, and locks {}: /lock locks them at once, /lock after <minutes>|never changes the time, /login says how the login stands.",
+                                    idle_words(idle)
+                                ),
+                                SystemMessageType::Info,
+                            )
+                            .await
+                        }
+                        Err(why) => say(tx, format!("Not set: {why}."), SystemMessageType::Error).await,
+                    }
+                }
+                Some(idle) => match login.set(&first, idle).await {
+                    Ok(()) => say(tx, "The console passphrase is changed: every console asks for the new one.".to_string(), SystemMessageType::Info).await,
+                    Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
+                },
+            }
+            Step::Idle
+        }
+        Step::Current { then } => match login.check(text).await {
+            Checked::Right => match then {
+                Then::Change => {
+                    let idle = login.standing().idle().unwrap_or(Idle::After(DEFAULT_IDLE_MINUTES));
+                    ask_secret(tx, NEW_PROMPT).await;
+                    Step::New { first_boot: false, change: Some(idle) }
+                }
+                Then::Off => {
+                    match login.turn_off() {
+                        Ok(()) => say(tx, "The console login is off: no console asks for a passphrase. /login set sets one again.".to_string(), SystemMessageType::Info).await,
+                        Err(why) => say(tx, format!("Not turned off: {why}."), SystemMessageType::Error).await,
+                    }
+                    Step::Idle
+                }
+            },
+            Checked::Wrong => {
+                say(tx, WRONG.to_string(), SystemMessageType::Error).await;
+                Step::Idle
+            }
+            Checked::NoneSet => {
+                say(tx, format!("Nothing was changed: {}.", summary(&login.standing())), SystemMessageType::Info).await;
+                Step::Idle
+            }
+        },
+    }
+}
+
+/// The first boot's question, after the licence and before the name, on
+/// the wizard's own stream of answers. Nothing is asked where STATE is not
+/// (a test of the production entry, a development stack), nor where a
+/// record is there already (a wizard that started again, an instance
+/// restored during the setup).
+pub(crate) async fn first_boot(tx: &Tx, answers: &mut mpsc::Receiver<String>, login: &Login) -> anyhow::Result<()> {
+    if !login.state_present() || login.standing() != Standing::Unset {
+        return Ok(());
+    }
+    ask_choice(tx, true).await;
+    let mut step = Step::Choice { first_boot: true };
+    while !matches!(step, Step::Idle) {
+        let text = answers.recv().await.ok_or_else(|| anyhow::anyhow!("setup channel closed during the console login step"))?;
+        step = answer(step, &text, login, tx).await;
+    }
+    Ok(())
+}
+
+/// The console login on one console's stream.
+pub(crate) struct Flow {
+    login: Arc<Login>,
+    step: tokio::sync::Mutex<Step>,
+    /// Whether this boot's question was asked: the machine's one flag, a
+    /// test's own.
+    asked_this_boot: &'static AtomicBool,
+}
+
+impl Flow {
+    /// The machine's.
+    pub(crate) fn machine() -> Flow {
+        Flow { login: Arc::new(Login::machine()), step: tokio::sync::Mutex::new(Step::Idle), asked_this_boot: &ASKED_THIS_BOOT }
+    }
+
+    /// A test's, with a boot of its own.
+    #[cfg(test)]
+    pub(crate) fn of(login: Login) -> Flow {
+        Flow { login: Arc::new(login), step: tokio::sync::Mutex::new(Step::Idle), asked_this_boot: Box::leak(Box::new(AtomicBool::new(false))) }
+    }
+
+    /// A machine without STATE: nothing is asked, and the commands say how
+    /// the login stands.
+    #[cfg(test)]
+    pub(crate) fn nowhere() -> Flow {
+        Flow::of(Login::at("/nonexistent/embra-console-login", "/nonexistent/embra-console-lock"))
+    }
+
+    /// A message while a question is open is its answer, and is taken here
+    /// (`true`); a command ends the question first, since it is no answer.
+    pub(crate) async fn take(&self, req: &ConversationRequest, tx: &Tx) -> bool {
+        let mut step = self.step.lock().await;
+        if matches!(*step, Step::Idle) {
+            return false;
+        }
+        match &req.request_type {
+            Some(conversation_request::RequestType::UserMessage(message)) => {
+                let open = std::mem::take(&mut *step);
+                *step = answer(open, &message.content, &self.login, tx).await;
+                true
+            }
+            Some(conversation_request::RequestType::SlashCommand(_)) => {
+                *step = Step::Idle;
+                say(tx, LEFT.to_string(), SystemMessageType::Info).await;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// After a console's attach on a configured machine: the question, once
+    /// a boot, where no record is and the licence is settled.
+    pub(crate) async fn after_attach(&self, tx: &Tx, license_open: bool) {
+        if license_open || !self.login.state_present() || self.login.standing() != Standing::Unset {
+            return;
+        }
+        if self.asked_this_boot.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let mut step = self.step.lock().await;
+        if matches!(*step, Step::Idle) {
+            ask_choice(tx, false).await;
+            *step = Step::Choice { first_boot: false };
+        }
+    }
+
+    /// `/login` and `/lock`, in a session and before one.
+    pub(crate) async fn command(&self, command: &str, args: &str, tx: &Tx) {
+        let standing = self.login.standing();
+        let set = matches!(standing, Standing::Set { .. });
+        let args = args.trim();
+        match (command.trim(), args) {
+            ("/login", "") => say(tx, format!("Console login: {}.", summary(&standing)), SystemMessageType::Info).await,
+            ("/login", "set") => {
+                if !self.login.state_present() {
+                    say(tx, "Not set: this machine has no STATE to keep a passphrase on.".to_string(), SystemMessageType::Error).await;
+                } else if set {
+                    say(tx, "A console passphrase is set already: /login passphrase changes it.".to_string(), SystemMessageType::Info).await;
+                } else if let Standing::Unreadable(_) = standing {
+                    say(tx, format!("Not set: {}.", summary(&standing)), SystemMessageType::Error).await;
+                } else {
+                    ask_secret(tx, NEW_PROMPT).await;
+                    *self.step.lock().await = Step::New { first_boot: false, change: None };
+                }
+            }
+            ("/login", "passphrase") | ("/login", "off") => {
+                if !set {
+                    say(tx, format!("Nothing to change: {}.", summary(&standing)), SystemMessageType::Info).await;
+                } else {
+                    ask_secret(tx, CURRENT_PROMPT).await;
+                    let then = if args == "off" { Then::Off } else { Then::Change };
+                    *self.step.lock().await = Step::Current { then };
+                }
+            }
+            ("/lock", "") => {
+                if !set {
+                    say(tx, format!("Nothing to lock with: {}. /login set sets a passphrase.", summary(&standing)), SystemMessageType::Info).await;
+                } else {
+                    match self.login.lock() {
+                        Ok(()) => say(tx, "Every console is locked: each asks for the console passphrase.".to_string(), SystemMessageType::Info).await,
+                        Err(why) => say(tx, format!("Not locked: {why}."), SystemMessageType::Error).await,
+                    }
+                }
+            }
+            ("/lock", rest) if rest.starts_with("after") => {
+                let value = rest.trim_start_matches("after").trim();
+                let idle = match value {
+                    "never" => Some(Idle::Never),
+                    minutes => minutes.parse::<u32>().ok().filter(|m| *m > 0).map(Idle::After),
+                };
+                match idle {
+                    None => say(tx, "Usage: /lock after <minutes>|never. The minutes are a whole number, one or more.".to_string(), SystemMessageType::Error).await,
+                    Some(_) if !set => say(tx, format!("Nothing to change: {}.", summary(&standing)), SystemMessageType::Info).await,
+                    Some(idle) => match self.login.set_idle(idle) {
+                        Ok(()) => say(tx, format!("The consoles lock {}.", idle_words(idle)), SystemMessageType::Info).await,
+                        Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
+                    },
+                }
+            }
+            ("/login", _) => say(tx, "Usage: /login [set|passphrase|off]. A passphrase is asked for, never typed after the command.".to_string(), SystemMessageType::Error).await,
+            _ => say(tx, "Usage: /lock, or /lock after <minutes>|never.".to_string(), SystemMessageType::Error).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

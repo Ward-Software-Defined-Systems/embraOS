@@ -925,12 +925,13 @@ pub async fn run_config_wizard_grpc(
     db: &WardsonDbClient,
 ) -> Result<SystemConfig> {
     use crate::native_model::{Env, jobs::Jobs};
-    run_config_wizard_with(tx, response_rx, db, &Env::in_force(), Jobs::shared(), &crate::license::License::machine()).await
+    run_config_wizard_with(tx, response_rx, db, &Env::in_force(), Jobs::shared(), &crate::license::License::machine(), &crate::login::Login::machine()).await
 }
 
 /// The wizard, with where a native model's records and updater are, the
-/// brain's jobs, and the licence's text and record: the machine's own in
-/// `run_config_wizard_grpc`, a test's in a test.
+/// brain's jobs, the licence's text and record, and the console login's
+/// record: the machine's own in `run_config_wizard_grpc`, a test's in a
+/// test.
 pub(crate) async fn run_config_wizard_with(
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     response_rx: &mut mpsc::Receiver<String>,
@@ -938,6 +939,7 @@ pub(crate) async fn run_config_wizard_with(
     native_env: &crate::native_model::Env,
     native_jobs: &crate::native_model::jobs::Jobs,
     license: &crate::license::License,
+    login: &crate::login::Login,
 ) -> Result<SystemConfig> {
     // Welcome
     let _ = tx.send(Ok(ConversationResponse {
@@ -969,6 +971,13 @@ pub(crate) async fn run_config_wizard_with(
             }
         }
     }
+
+    // Step 0b: the console login, after the licence and before the name: a
+    // passphrase every console asks for, or none on this machine. The
+    // answers read the record again, so one settled at another console's
+    // wizard meanwhile is kept; a wizard that starts again finds the record
+    // and asks nothing, and nothing is asked where STATE is not.
+    crate::grpc_service::login::first_boot(tx, response_rx, login).await?;
 
     // Step 1: Name
     let _ = tx.send(Ok(ConversationResponse {
@@ -1275,7 +1284,7 @@ pub(crate) async fn run_config_wizard_with(
         .to_lowercase();
     if confirm.contains("no") || confirm == "2" {
         // Restart — recursive call (simple approach for now)
-        return Box::pin(run_config_wizard_with(tx, response_rx, db, native_env, native_jobs, license)).await;
+        return Box::pin(run_config_wizard_with(tx, response_rx, db, native_env, native_jobs, license, login)).await;
     }
 
     // Save config — populate the legacy api_key (active provider's
@@ -2478,11 +2487,100 @@ mod wizard_channel_tests {
         assert_eq!(key_prompt.field_type, SetupFieldType::Secret as i32);
     }
 
+    /// No STATE: the console login asks nothing.
+    fn no_login() -> crate::login::Login {
+        crate::login::Login::at("/nonexistent/embra-console-login", "/nonexistent/embra-console-lock")
+    }
+
     /// A machine whose image carries no licence text: the wizard asks
     /// nothing about it. The tests that are not about the licence run on
     /// one.
     fn no_license() -> crate::license::License {
         crate::license::License::at("/nonexistent/embra-license-text", "/nonexistent/embra-license-acceptance")
+    }
+
+    /// The first boot asks for the console login after the licence and
+    /// before the name: set a passphrase (asked twice, as secrets) or none on
+    /// this machine; the record is on STATE and the passphrase checks
+    /// against it. A wizard that starts again finds the record and asks
+    /// nothing, and a machine without STATE is asked nothing at all.
+    #[tokio::test]
+    async fn the_first_boot_sets_the_passphrase_after_the_license_and_before_the_name() {
+        use crate::grpc_service::login::{AGAIN_PROMPT, NEW_PROMPT, NO_LOGIN, QUESTION, SET_ONE};
+        use embra_boot::console_login::{Idle, Standing};
+        let (_root, the_license) = crate::license::test_support::machine("config-wizard-login", true);
+        let (_native_root, env) = crate::native_model::test_support::machine("config-wizard-login");
+        let jobs = crate::native_model::jobs::Jobs::default();
+        let db = WardsonDbClient::from_url("http://127.0.0.1:9");
+        let (login, _login_root) = crate::login::test_support::scratch("wizard");
+        let run = |answers: Vec<&'static str>, login: crate::login::Login| {
+            let (env, jobs, db, the_license) = (env.clone(), jobs.clone(), &db, &the_license);
+            async move {
+                let (tx, mut prompts) = mpsc::channel(256);
+                let (answer_tx, mut response_rx) = mpsc::channel::<String>(64);
+                for answer in answers {
+                    answer_tx.send(answer.to_string()).await.unwrap();
+                }
+                drop(answer_tx);
+                let err = super::run_config_wizard_with(&tx, &mut response_rx, db, &env, &jobs, the_license, &login).await.unwrap_err().to_string();
+                drop(tx);
+                let mut frames = Vec::new();
+                while let Some(Ok(f)) = prompts.recv().await {
+                    frames.push(f);
+                }
+                (err, frames)
+            }
+        };
+        let accept = "I accept the license";
+        // Accepted; the login's question, then nobody answers.
+        let (err, frames) = run(vec![accept], login.clone()).await;
+        assert!(err.contains("setup channel closed during the console login step"), "{err}");
+        let asked = setup_prompts(&frames);
+        assert_eq!(asked.len(), 2, "the licence's question, then the login's");
+        assert_eq!(asked[1].field_type, SetupFieldType::Selector as i32);
+        assert_eq!(asked[1].prompt, QUESTION);
+        assert_eq!(asked[1].options, [SET_ONE, NO_LOGIN], "no later at a first boot");
+        // A passphrase, twice: secrets, then the name.
+        let (err, frames) = run(vec![SET_ONE, "  open sesame now ", "open sesame now"], login.clone()).await;
+        assert!(err.contains("setup channel closed during the name step"), "{err}");
+        let asked = setup_prompts(&frames);
+        let shape: Vec<(i32, &str)> = asked.iter().map(|p| (p.field_type, p.prompt.as_str())).collect();
+        assert_eq!(
+            shape,
+            [
+                (SetupFieldType::Selector as i32, QUESTION),
+                (SetupFieldType::Secret as i32, NEW_PROMPT),
+                (SetupFieldType::Secret as i32, AGAIN_PROMPT),
+                (SetupFieldType::Text as i32, "What would you like to name your intelligence?"),
+            ],
+            "the licence is settled already, so the login comes first, then the name"
+        );
+        let Standing::Set { idle, .. } = login.standing() else { panic!("a passphrase is set: {:?}", login.standing()) };
+        assert_eq!(idle, Idle::After(30));
+        assert_eq!(login.check("open sesame now").await, crate::login::Checked::Right);
+        // A wizard that starts again asks nothing of the login.
+        let (_, frames) = run(vec![], login.clone()).await;
+        assert!(setup_prompts(&frames).iter().all(|p| p.prompt != QUESTION));
+        // No login on this machine: the record says off.
+        let (off, _off_root) = crate::login::test_support::scratch("wizard-off");
+        let (err, _) = run(vec![NO_LOGIN], off.clone()).await;
+        assert!(err.contains("setup channel closed during the name step"), "{err}");
+        assert!(matches!(off.standing(), Standing::Off { .. }));
+        // A machine without STATE is asked nothing: the name follows the licence.
+        let (fresh_root, fresh_license) = crate::license::test_support::machine("config-wizard-login-nostate", true);
+        let _ = fresh_root;
+        let (tx, mut prompts) = mpsc::channel(256);
+        let (answer_tx, mut response_rx) = mpsc::channel::<String>(64);
+        answer_tx.send(accept.to_string()).await.unwrap();
+        drop(answer_tx);
+        let err = super::run_config_wizard_with(&tx, &mut response_rx, &db, &env, &jobs, &fresh_license, &no_login()).await.unwrap_err().to_string();
+        drop(tx);
+        let mut frames = Vec::new();
+        while let Some(Ok(f)) = prompts.recv().await {
+            frames.push(f);
+        }
+        assert!(err.contains("setup channel closed during the name step"), "{err}");
+        assert!(setup_prompts(&frames).iter().all(|p| p.prompt != QUESTION), "no STATE, no question");
     }
 
     /// The first boot asks about the licence before the name: the notice
@@ -2509,7 +2607,7 @@ mod wizard_channel_tests {
                     answer_tx.send(answer.to_string()).await.unwrap();
                 }
                 drop(answer_tx);
-                let err = super::run_config_wizard_with(&tx, &mut response_rx, db, &env, &jobs, the_license).await.unwrap_err().to_string();
+                let err = super::run_config_wizard_with(&tx, &mut response_rx, db, &env, &jobs, the_license, &no_login()).await.unwrap_err().to_string();
                 drop(tx);
                 let mut frames = Vec::new();
                 while let Some(Ok(f)) = prompts.recv().await {
@@ -2588,7 +2686,7 @@ mod wizard_channel_tests {
                     answer_tx.send(answer.to_string()).await.unwrap();
                 }
                 drop(answer_tx);
-                let err = super::run_config_wizard_with(&tx, &mut response_rx, db, &env, &jobs, &no_license()).await.unwrap_err().to_string();
+                let err = super::run_config_wizard_with(&tx, &mut response_rx, db, &env, &jobs, &no_license(), &no_login()).await.unwrap_err().to_string();
                 drop(tx);
                 let mut frames = Vec::new();
                 while let Some(Ok(f)) = prompts.recv().await {

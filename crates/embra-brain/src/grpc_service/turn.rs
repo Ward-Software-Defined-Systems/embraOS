@@ -43,6 +43,7 @@ async fn handle_turn(
         pending_session_delete,
         pending_backup_restore,
         license: the_license,
+        login: _,
     } = ctx;
     let self_in_turn = in_turn.clone();
     match req.request_type {

@@ -123,6 +123,11 @@ System:
                                  every browser is signed out, and the new URL is on the serial console and in
                                  the display console's menu
   /license                       The embraOS license: how it stands on this machine, and its whole text
+  /login                         The console login: whether a passphrase is set, and the idle time; /login set,
+                                 /login passphrase and /login off set, change or turn it off (the passphrase is
+                                 asked for, never typed after the command)
+  /lock                          Lock every console now; /lock after <minutes>|never changes the time after which a
+                                 console locks itself
   /theme                         Show the web console's themes and the one in use; /theme <name> sets it for the whole
                                  machine: every browser, the phone's page and the display console follow, and this
                                  serial console keeps its terminal's colours; /theme reset goes back to the default

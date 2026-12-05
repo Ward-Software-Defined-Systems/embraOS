@@ -286,7 +286,25 @@ pub struct SystemStatus {
     /// display, an image without one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_console: Option<DisplayConsoleReport>,
+    /// The console login (`/login`): whether a passphrase is set and when
+    /// the consoles lock. Never the passphrase's hash.
+    pub console_login: ConsoleLoginReport,
     pub embedding: EmbeddingHealth,
+}
+
+/// The console login as the status says it: `none`, `off`, `set` or
+/// `unreadable`, and the sentence `/login` says.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ConsoleLoginReport {
+    pub state: &'static str,
+    pub said: String,
+}
+
+impl ConsoleLoginReport {
+    fn of(login: &crate::login::Login) -> ConsoleLoginReport {
+        let standing = login.standing();
+        ConsoleLoginReport { state: crate::login::state_word(&standing), said: crate::login::summary(&standing) }
+    }
 }
 
 /// The native model that is asked for, and its server.
@@ -412,6 +430,8 @@ pub(crate) struct Machine {
     /// The native models' records, and the kernel's records of the
     /// processes (`proc`), where an Intel GPU's use is read.
     pub(crate) native: crate::native_model::Env,
+    /// The console login's record.
+    pub(crate) login: crate::login::Login,
 }
 
 impl Machine {
@@ -420,6 +440,7 @@ impl Machine {
             drm: std::path::PathBuf::from(embra_boot::gpu_meter::SYSFS_DRM),
             display: std::path::PathBuf::from(embra_boot::status::DISPLAY_CONSOLE_PATH),
             native: crate::native_model::Env::in_force(),
+            login: crate::login::Login::machine(),
         }
     }
 }
@@ -531,6 +552,7 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
                 .collect()
         },
         display_console: embra_boot::DisplayConsole::read_from(&machine.display).map(DisplayConsoleReport::from),
+        console_login: ConsoleLoginReport::of(&machine.login),
         embedding: EmbeddingHealth {
             failures_write: failures.write,
             failures_query: failures.query,
@@ -1203,6 +1225,7 @@ mod native_args_tests {
             native_model: None,
             gpus: Vec::new(),
             display_console: None,
+            console_login: ConsoleLoginReport { state: "none", said: crate::login::summary(&embra_boot::console_login::Standing::Unset) },
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -1251,7 +1274,8 @@ mod native_args_tests {
     /// A machine of a test's own: no card, no record of a native model.
     fn machine(tag: &str) -> (std::path::PathBuf, Machine) {
         let (root, native) = crate::native_model::test_support::machine(&format!("status-{tag}"));
-        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native })
+        let login = crate::login::Login::at(root.join("state/console-login"), root.join("run/console-lock"));
+        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login })
     }
 
     /// The report says which card the display console is on and how it is
@@ -1562,6 +1586,7 @@ mod slot_report_tests {
             native_model: None,
             gpus: Vec::new(),
             display_console: None,
+            console_login: ConsoleLoginReport { state: "none", said: crate::login::summary(&embra_boot::console_login::Standing::Unset) },
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let json = serde_json::to_value(&s).unwrap();

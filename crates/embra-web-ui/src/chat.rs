@@ -588,6 +588,8 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("/theme", "the look of the web console, this page and the display: pick one for the whole machine"),
         ("/font", "the font and the size of the text of the web console, this page and the display: pick them for the whole machine"),
         ("/license", "the embraOS license: how it stands on this machine, and its whole text"),
+        ("/login", "the console login: whether a passphrase is set; set, passphrase or off (the passphrase is asked for)"),
+        ("/lock", "lock every console now; after <minutes>|never sets when a console locks itself"),
         ("/feedback-loop", "trigger the feedback loop (experimental)"),
     ]),
 ];
