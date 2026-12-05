@@ -420,7 +420,7 @@ mod tests {
         let refused = |id: &str, bytes: Option<u64>, free: u64, job: bool| upload_refusal(&root, &terms(&root), id, bytes, free, job).unwrap_err();
         let r = refused("qwen3.5-27b", Some(1), u64::MAX, false);
         assert_eq!(r.status, StatusCode::NOT_FOUND);
-        assert_eq!(r.error, "\"qwen3.5-27b\" is not a native model of this release (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini");
+        assert_eq!(r.error, "\"qwen3.5-27b\" is not a native model of this release (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b");
         for traversal in ["../etc", "a/b", "", ".hidden"] {
             assert_eq!(refused(traversal, Some(1), u64::MAX, false).status, StatusCode::NOT_FOUND, "{traversal:?}: an id is a catalogue's or nothing");
         }

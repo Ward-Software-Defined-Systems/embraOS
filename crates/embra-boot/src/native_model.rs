@@ -180,9 +180,9 @@ pub struct CatalogueFile {
 /// prompts stay in the server, 101 MiB each on the 4B, and that is the
 /// growth [`NativeModel::growth_mib`] counts.
 ///
-/// The three Qwen models were measured with llama.cpp 1.0.0, and Inkling 2
+/// The three Qwen3 models were measured with llama.cpp 1.0.0, and Inkling 2
 /// Mini with 1.1.0. With 1.1.1 as the image builds it now, under glibc, the
-/// three Qwen figures came out 34 to 36 MiB higher at a window of 32,768
+/// three Qwen3 figures came out 34 to 36 MiB higher at a window of 32,768
 /// tokens and Inkling 2 Mini's own memory 6 MiB higher, and the lines
 /// stayed as they are.
 ///
@@ -192,6 +192,18 @@ pub struct CatalogueFile {
 /// answers on subjects far apart, when the file's part had stopped growing:
 /// 5,480 MiB after the two answers, 7,235 after six, 7,414 after 48 and
 /// less than 1 MiB more for each of the last ten.
+///
+/// Qwen4 35B-A3B is a mixture of experts too, and beside its experts it
+/// looks rows up in a table of n-gram embeddings, sixteen rows for a token:
+/// 13,428 MiB of its file, which no text reads whole. So it is the one
+/// model here that takes less than its file. Its own memory is 16,063 MiB
+/// at a window of 32,768 tokens, and of its file it had read 2,770 MiB
+/// after the two answers, 4,810 after six and 5,558 after the same 48,
+/// with about 10 MiB more for each of the last ten: the table's rows that
+/// a text first needs. The figure is the 48 answers'; what a session reads
+/// beyond it are pages of the file, which the kernel takes back when it
+/// wants them. It was measured with llama.cpp 1.1.1 as the image builds it
+/// under glibc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
     /// In use when the model is loaded with a window of 32,768 tokens,
@@ -209,13 +221,15 @@ pub struct Memory {
     /// 149.62 MiB for the 27B). Inkling 2 Mini's is its recurrent state
     /// (3.66 MiB) and the caches of the layers that attend to a window of
     /// 1,024 tokens: 163.67 MiB for a position past that window, as the
-    /// server says when it keeps one.
+    /// server says when it keeps one. Qwen4 35B-A3B's is its recurrent
+    /// state, 63.09 MiB.
     pub checkpoint: u32,
     /// What a prompt the server keeps for later takes for every 1,024
     /// tokens of it: the attention cache of that many tokens (32 MiB with
     /// the eight attention layers of the 4B and the 9B, 64 MiB with the
     /// 27B's sixteen, 32 MiB with the eight passes of Inkling 2 Mini's
-    /// layers that attend to the whole prompt).
+    /// layers that attend to the whole prompt, 25 MiB with Qwen4 35B-A3B's
+    /// ten, which keep two heads' keys and values and an index's keys).
     pub state_per_1024: u32,
 }
 
@@ -252,6 +266,11 @@ pub enum Family {
     /// of effort its chat template names, down to a least at which it still
     /// thinks a little. It refuses any other word.
     Inkling2,
+    /// Thinking is on or off, and when on at one of the three levels of
+    /// effort the model's chat template names, the middle one when none is
+    /// named. It refuses any other word, and a level beside the switch
+    /// turned off.
+    Qwen4,
 }
 
 /// A model of the catalogue: two files of one revision of a repository.
@@ -348,8 +367,9 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// each repository with a card that names the source revision, the commands
 /// and the hashes. Each is the maker's own repository at one revision,
 /// converted to GGUF and quantised to Q4_K_M with the llama.cpp the image's
-/// model server was built from when it was made: 1.0.0 for the three Qwen
-/// models, and 1.1.0 for Inkling 2 Mini, whose architecture 1.0.0 does not
+/// model server was built from when it was made: 1.0.0 for the three Qwen3
+/// models, 1.1.0 for Inkling 2 Mini, whose architecture 1.0.0 does not
+/// know, and 1.1.1 for Qwen4 35B-A3B, whose architecture 1.1.0 does not
 /// know. Each file was hashed where it was made; the hub's own record of
 /// each published file says the same size and sha256, and a second
 /// conversion gave the same bytes.
@@ -375,7 +395,7 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// AVX2 half a minute. With AVX2 the two formats take the same time. F16
 /// cannot hold the smallest values of BF16: of a projector's values 0.03 to
 /// 0.05 % differ between the two, by 3e-8 at most.
-pub const CATALOGUE: [NativeModel; 4] = [
+pub const CATALOGUE: [NativeModel; 5] = [
     NativeModel {
         id: "qwen3.5-4b",
         label: "Qwen3.5 4B",
@@ -469,6 +489,29 @@ pub const CATALOGUE: [NativeModel; 4] = [
         default_context: DEFAULT_CONTEXT,
         largest_context: 1_048_576,
         memory: Memory { at_32768: 17_887, per_32768: 1_025, images: 614, first_image: 154, checkpoint: 164, state_per_1024: 32 },
+    },
+    NativeModel {
+        id: "qwen4-35b-a3b",
+        label: "Qwen4 35B-A3B",
+        maker: QWEN,
+        family: Family::Qwen4,
+        file: "Qwen4-35B-A3B-Q4_K_M.gguf",
+        quantisation: "Q4_K_M",
+        bytes: 36_078_191_936,
+        sha256: "ba347f0f774c9bd6d408195f764f33b4c23be9f4e3400d0ce95796697460d08c",
+        images: CatalogueFile {
+            file: "mmproj-Qwen4-35B-A3B-F16.gguf",
+            bytes: 899_283_168,
+            sha256: "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
+        },
+        image_tokens: IMAGE_TOKENS,
+        repository: "William-WSDS/Qwen4-35B-A3B-GGUF",
+        revision: "9aa5dbddfa29dd38a1e040921b2854fcb95ac951",
+        licence: "Apache-2.0",
+        use_policy: None,
+        default_context: DEFAULT_CONTEXT,
+        largest_context: 1_048_576,
+        memory: Memory { at_32768: 21_621, per_32768: 800, images: 863, first_image: 323, checkpoint: 64, state_per_1024: 26 },
     },
 ];
 
@@ -1483,8 +1526,32 @@ mod tests {
         assert_eq!(inkling.cache_mib(65_536), 165 + 32 * 164 + 64 * 32);
         assert_eq!(inkling.cache_mib(65_536), 7_461);
         assert_eq!(inkling.growth_mib(DEFAULT_CONTEXT, true), 32 * 164 + 7_461 + 154);
+        // Qwen4 35B-A3B, a mixture of experts with a table of n-gram
+        // embeddings beside them: its own memory, measured (16,063, 16,860
+        // and 18,461 MiB: 800 MiB for every 32,768 tokens of window, which
+        // is the two attention caches the server says it allocates), and
+        // the 5,558 MiB of its file it had read after 48 answers. Its image
+        // file adds 863 MiB.
+        let qwen4 = by_id("qwen4-35b-a3b").unwrap();
+        assert_eq!([32_768, 65_536, 131_072].map(|window| qwen4.loaded_mib(window, false)), [21_621, 22_421, 24_021]);
+        assert_eq!(qwen4.loaded_mib(DEFAULT_CONTEXT, true), 23_284);
+        // A position it keeps is its recurrent state (63.09 MiB), and a
+        // kept prompt 25.05 MiB for every 1,024 tokens.
+        assert_eq!(qwen4.cache_mib(65_536), 65 + 32 * 64 + 64 * 26);
+        assert_eq!(qwen4.cache_mib(65_536), 3_777);
+        assert_eq!(qwen4.growth_mib(DEFAULT_CONTEXT, true), 32 * 64 + 3_777 + 323);
         for model in &CATALOGUE {
-            assert!(model.memory.at_32768 as u64 > model.bytes / (1024 * 1024), "{}: more than its file", model.id);
+            // A model takes more than its file, since the server copies the
+            // larger part of the weights. Qwen4 35B-A3B alone takes less:
+            // 13,428 MiB of its file are its table of n-gram embeddings, of
+            // which a text reads the rows it needs.
+            let file = model.bytes / (1024 * 1024);
+            let takes = u64::from(model.memory.at_32768);
+            if model.family == Family::Qwen4 {
+                assert!(file - 13_428 < takes && takes < file, "{}: less than its file, by less than its table", model.id);
+            } else {
+                assert!(takes > file, "{}: more than its file", model.id);
+            }
             assert!(model.loaded_mib(model.largest_context, true) > model.loaded_mib(model.default_context, true));
         }
     }
@@ -1504,7 +1571,7 @@ mod tests {
     #[test]
     fn the_catalogue_pins_two_files_of_one_revision_per_model() {
         let ids: Vec<&str> = CATALOGUE.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini"]);
+        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"]);
         for model in &CATALOGUE {
             assert_eq!(by_id(model.id), Some(model));
             // The id is a directory's name and the name the server answers to.
@@ -1524,7 +1591,7 @@ mod tests {
             assert!(!model.label.is_empty() && !model.licence.is_empty() && !model.quantisation.is_empty());
             // Whose model it is, as the model is told: its family's maker.
             let maker = match model.family {
-                Family::Qwen35 | Family::Qwen38 => "Alibaba's Qwen family",
+                Family::Qwen35 | Family::Qwen38 | Family::Qwen4 => "Alibaba's Qwen family",
                 Family::Inkling2 => "Thinking Machines Lab",
             };
             assert_eq!(model.maker, maker);
@@ -1550,11 +1617,11 @@ mod tests {
             );
             assert_eq!(model.image_tokens, IMAGE_TOKENS);
         }
-        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 17_478_094_272]);
-        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 639_348_512]);
-        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Inkling2]);
+        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 17_478_094_272, 36_078_191_936]);
+        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 639_348_512, 899_283_168]);
+        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Inkling2, Family::Qwen4]);
         // The window each was trained for, as its own configuration gives it.
-        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 1_048_576]);
+        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 1_048_576, 1_048_576]);
         // No two files of the catalogue have one size: an upload that names
         // no model is told apart by its size as well.
         let mut sizes: Vec<u64> = CATALOGUE.iter().flat_map(|m| Part::ALL.map(|part| m.part(part).bytes)).collect();
@@ -2148,7 +2215,7 @@ mod tests {
     fn a_policy_on_a_models_use_is_named_with_its_licence_and_its_notice_fits_a_console() {
         for model in &CATALOGUE {
             match (model.family, model.use_policy) {
-                (Family::Qwen35 | Family::Qwen38, None) => assert_eq!(model.licence_words(), "Apache-2.0"),
+                (Family::Qwen35 | Family::Qwen38 | Family::Qwen4, None) => assert_eq!(model.licence_words(), "Apache-2.0"),
                 (Family::Inkling2, Some(policy)) => {
                     assert_eq!(model.licence_words(), "Apache-2.0, with its maker's Model Acceptable Use Policy");
                     assert_eq!((policy.name, policy.reviewed), ("Model Acceptable Use Policy", "July 15, 2026"));
@@ -2163,6 +2230,24 @@ mod tests {
                 }
                 (family, policy) => panic!("{}: {family:?} with {policy:?}", model.id),
             }
+        }
+    }
+
+    /// LICENSE, Schedule A, lists the native models a release may offer, and
+    /// by its Section 16 "changes as models are added to or removed from
+    /// the Software's catalogue": every model of the catalogue is named
+    /// there as the operator reads it, with the repository of its maker
+    /// that it was made from. The text is the operator's; a model that
+    /// joins waits here for his line.
+    #[test]
+    fn the_licences_schedule_names_every_model_of_the_catalogue() {
+        let text = include_str!("../../../LICENSE");
+        let (_, schedule) = text.split_once("SCHEDULE A: THIRD-PARTY MODEL TERMS FOR NATIVE MODELS").expect("Schedule A");
+        let schedule = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
+        for model in &CATALOGUE {
+            assert!(schedule.contains(model.label), "LICENSE, Schedule A, does not name {}", model.label);
+            let source = format!("/{}", model.label.replace(' ', "-"));
+            assert!(schedule.contains(&source), "LICENSE, Schedule A, does not name the repository {} was made from (…{source})", model.label);
         }
     }
 

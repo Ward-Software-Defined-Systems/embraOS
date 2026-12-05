@@ -633,7 +633,7 @@ WSDS, AND RELEASE CLAIMS AGAINST WSDS.
 
 SCHEDULE A: THIRD-PARTY MODEL TERMS FOR NATIVE MODELS
 
-As of November 26, 2026
+As of December 4, 2026
 
 A.1 ABOUT NATIVE MODELS
 
@@ -656,9 +656,9 @@ A.2 MODELS AND WHERE THEIR TERMS ARE FOUND
 
    A release of the Software may offer some or all of the models below.
 
-   Qwen3.5 4B, Qwen3.5 9B, and Qwen3.8 27B
-   Source:      Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B, and Qwen/Qwen3.8-27B on
-                huggingface.co
+   Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, and Qwen4 35B-A3B
+   Source:      Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B, Qwen/Qwen3.8-27B, and
+                Qwen/Qwen4-35B-A3B on huggingface.co
    License:     Apache License, Version 2.0
 
    Inkling 2 Mini

@@ -219,6 +219,13 @@ impl License {
         };
         match record {
             Ok(accepted) if accepted.sha256 == text.sha256 => Standing::Accepted(accepted),
+            // A version's text is not one text for ever: Schedule A lists the
+            // native models and, by the licence's own Section 16, changes as
+            // the catalogue does, under the version line it had.
+            Ok(accepted) if accepted.version == text.version => Standing::Open(format!(
+                "the acceptance recorded is of another text of {} than this release carries: its Schedule A, which lists the native models, changes with the catalogue",
+                text.version
+            )),
             Ok(accepted) => Standing::Open(format!("the acceptance recorded is of another text of the license ({}), and this release carries {}", accepted.version, text.version)),
             Err(why) => Standing::Open(format!("the acceptance's record is not valid ({why})")),
         }
@@ -495,6 +502,26 @@ mod tests {
         let second = updated.accept(AT_A_SESSION).unwrap();
         assert_eq!((second.version.as_str(), second.by.as_str()), ("Version 2.1, January 5, 2027", "session"));
         assert!(!updated.open());
+
+        // The same version with another text, as a release brings that has another catalogue of native models:
+        // open again, and the sentence does not name one version twice as if it were two.
+        let schedule = REPOSITORY_TEXT.replacen("\nA.1 ABOUT NATIVE MODELS\n", "\nA.1 ABOUT THE NATIVE MODELS\n", 1);
+        assert_ne!(schedule, REPOSITORY_TEXT);
+        std::fs::write(root.join("image/LICENSE"), &schedule).unwrap();
+        std::fs::write(root.join("state/license-acceptance"), accepted.to_text()).unwrap();
+        let same_version = License::at(root.join("image/LICENSE"), root.join("state/license-acceptance"));
+        assert_eq!(
+            same_version.standing(),
+            Standing::Open(format!(
+                "the acceptance recorded is of another text of {} than this release carries: its Schedule A, which lists the native models, changes with the catalogue",
+                text.version
+            ))
+        );
+        assert!(same_version.open());
+        assert!(same_version.question().unwrap().0.contains(&format!("\n{}. It is for personal and academic\n", text.version)));
+        let third = same_version.accept(AT_A_SESSION).unwrap();
+        assert_eq!((third.version.as_str(), third.sha256 == accepted.sha256), (text.version.as_str(), false));
+        assert!(!same_version.open());
 
         // A record that is not whole, or carries what the parser does not know, settles nothing.
         for (record, part) in [

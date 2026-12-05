@@ -547,6 +547,15 @@ mod tests {
         }
         assert_eq!(level_of(Family::Inkling2, Some("medium"), false), None, "a call that does not think has no level");
         assert_eq!((dialect(Family::Inkling2).off, dialect(Family::Inkling2).least), ("none", Some("none")));
+        // The fourth family: its three levels, and no level of another family's.
+        for level in ["low", "high", "xhigh"] {
+            assert_eq!(level_of(Family::Qwen4, Some(level), true), Some(level));
+        }
+        for no_level in [None, Some("medium"), Some("max"), Some("off")] {
+            assert_eq!(level_of(Family::Qwen4, no_level, true), None, "{no_level:?}");
+        }
+        assert_eq!(level_of(Family::Qwen4, Some("xhigh"), false), None, "a call that does not think has no level");
+        assert_eq!((dialect(Family::Qwen4).off, dialect(Family::Qwen4).least), ("off", None));
     }
 
     /// A PNG of one colour, as a file a call can name.

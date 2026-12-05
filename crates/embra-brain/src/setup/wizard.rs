@@ -1336,7 +1336,7 @@ mod tests {
             assert_eq!(said(&mut resp_rx).await, native_notice());
             let asked = question(&mut resp_rx).await;
             assert_eq!(asked.field_type, SetupFieldType::Selector as i32);
-            assert_eq!(asked.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", NATIVE_BACK], "the catalogue, then the way back");
+            assert_eq!(asked.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b", NATIVE_BACK], "the catalogue, then the way back");
             assert_eq!(asked.default_value, "qwen3.5-4b");
             assert!(
                 asked.prompt.starts_with("Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): not installed, downloaded first, about 5.3 GB of memory when loaded; "),
@@ -1370,7 +1370,7 @@ mod tests {
             user_tx.send("cancel".to_string()).await.unwrap();
             assert_eq!(said(&mut resp_rx).await, "Stopping the install of qwen3.5-9b.");
             assert_eq!(said(&mut resp_rx).await, "The install of qwen3.5-9b was stopped. What arrived is kept, and the next install goes on from it.");
-            assert_eq!(question(&mut resp_rx).await.options.len(), 5);
+            assert_eq!(question(&mut resp_rx).await.options.len(), 6);
             assert_eq!(native::read_settings(&env.settings), Ok(None));
 
             // Picked again, and this time the file comes.
@@ -1414,7 +1414,7 @@ mod tests {
             let asked = question(&mut resp_rx).await;
             assert_eq!(
                 asked.prompt,
-                "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): installed, about 6.9 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded. This machine has 7.5 GB of memory, 6.3 GB of it free for a model now."
+                "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): installed, about 6.9 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded. This machine has 7.5 GB of memory, 6.3 GB of it free for a model now."
             );
             // The 9B takes more at its load than the machine has free: said, and asked again.
             user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
@@ -1531,7 +1531,7 @@ mod tests {
     fn the_native_notice_says_what_the_model_leads_and_names_the_identity_import() {
         let notice = native_notice();
         assert!(
-            notice.starts_with("A native model (experimental) runs on this machine's own processor: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B or Inkling 2 Mini. They answer slower than a hosted model, and the smaller ones with less judgement. "),
+            notice.starts_with("A native model (experimental) runs on this machine's own processor: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B. They answer slower than a hosted model, and the smaller ones with less judgement. "),
             "{notice}"
         );
         for must in ["leads Learning Mode", "the seal is permanent", "can be imported instead", "Imported_Intelligence", "/provider --setup"] {
@@ -1583,7 +1583,7 @@ mod tests {
                     "Not accepted: inkling-2-mini was not picked, and nothing was changed. Pick another model, or go back to a provider.",
                     "{answer:?}"
                 );
-                assert_eq!(question(&mut resp_rx).await.options.len(), 5, "the model question again");
+                assert_eq!(question(&mut resp_rx).await.options.len(), 6, "the model question again");
                 assert!(!native::terms_settled(inkling, &env.terms()), "{answer:?}");
                 assert_eq!(native::read_settings(&env.settings), Ok(None), "{answer:?}: nothing was asked of embrad");
             }

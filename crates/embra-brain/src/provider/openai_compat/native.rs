@@ -16,7 +16,8 @@
 //!   from what it has: measured with one tool call, 369 tokens were reused
 //!   and 36 read, against 289 and 54 with `reasoning`, which the server
 //!   ignores. (No reasoning is kept from one turn to the next, which is
-//!   what the model card asks for.)
+//!   what the Qwen3 cards ask for; Qwen4's card keeps it unless told
+//!   otherwise, and its dialect says what that comes to.)
 //! - An image goes as an image when the model server was started with the
 //!   model's image file (embrad's status says so), as the presets send one.
 //!   A server without the file answers an image with an error, so there an
@@ -109,12 +110,38 @@ const INKLING2: Dialect = Dialect {
     least: Some("none"),
 };
 
+/// Qwen4's model card and chat template (read 2026-12-04, and tried on the
+/// build server with llama.cpp v1.1.1). Thinking is sampled as Qwen3.8's
+/// is, and its depth is one of three levels, `low`, `high` and `xhigh`,
+/// `high` when none is named: `medium` is no word of this template, and
+/// `high` none of Qwen3.8's. The template has the switch beside the level
+/// and refuses the two when they disagree: a level beside the switch
+/// turned off is answered HTTP 500 ("Conflicting thinking settings"). So
+/// off is the switch alone, and a level travels only with the switch on,
+/// which is what [`shape`] sends. Another word is refused as well: by the
+/// server itself with HTTP 400 when it is a word the server knows
+/// (`medium`, `max`: "not supported by the chat template, supported
+/// levels: low, high, xhigh"), by the template with HTTP 500 otherwise.
+/// The card keeps the reasoning of earlier turns in the prompt unless told
+/// otherwise (`preserve_thinking`); embraOS sends none from one turn to
+/// the next, for this family as for the others, and the template then
+/// writes those turns without any.
+const QWEN4: Dialect = Dialect {
+    thinking: Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0 },
+    direct: Sampling { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5 },
+    levels: &["low", "high", "xhigh"],
+    own_level: Some("high"),
+    off: "off",
+    least: None,
+};
+
 /// What a family takes.
 pub(crate) fn dialect(family: Family) -> &'static Dialect {
     match family {
         Family::Qwen35 => &QWEN35,
         Family::Qwen38 => &QWEN38,
         Family::Inkling2 => &INKLING2,
+        Family::Qwen4 => &QWEN4,
     }
 }
 
@@ -397,6 +424,59 @@ mod tests {
         }
         // The switch still travels (the template reads nothing of it): one shape of request for every family.
         assert_eq!(shaped(Some("none"))["chat_template_kwargs"], json!({"enable_thinking": false}));
+    }
+
+    /// The fourth family has a switch and three levels of its own, and its
+    /// template refuses the two when they disagree: a level is sent with
+    /// the switch on and never with it off, and off is the switch alone.
+    #[test]
+    fn a_family_whose_template_refuses_a_level_beside_off_is_sent_one_or_the_other() {
+        let d = dialect(Family::Qwen4);
+        assert_eq!((d.levels, d.own_level, d.off, d.least), (&["low", "high", "xhigh"][..], Some("high"), "off", None));
+        for level in ["low", "high", "xhigh"] {
+            assert_eq!(thinking(Family::Qwen4, Some(level)), Thinks::On(Some(level)));
+        }
+        // `medium` is Qwen3.8's and `max` another provider's: neither is a word of this template.
+        for no_level in [None, Some("medium"), Some("max"), Some("minimal"), Some(""), Some("HIGH")] {
+            assert_eq!(thinking(Family::Qwen4, no_level), Thinks::On(None), "{no_level:?}");
+        }
+        assert_eq!(thinking(Family::Qwen4, Some("off")), Thinks::Off);
+
+        let shaped = |effort: Option<&str>| {
+            let mut body = request();
+            body.reasoning_effort = Some("max".to_string());
+            shape(&mut body, Family::Qwen4, effort);
+            serde_json::to_value(&body).unwrap()
+        };
+        // A level: sent with the switch on, and the card's sampling for thinking.
+        for level in ["low", "high", "xhigh"] {
+            let body = shaped(Some(level));
+            assert_eq!(body["reasoning_effort"], level);
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}));
+            assert_eq!(
+                (body["temperature"].as_f64(), body["top_p"].as_f64(), body["top_k"].as_u64(), body["min_p"].as_f64(), body["presence_penalty"].as_f64()),
+                (Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0)),
+                "{level}"
+            );
+        }
+        // No level, and a word that is none of the template's: the switch on, and no word in the request.
+        for effort in [None, Some("medium"), Some("max")] {
+            let body = shaped(effort);
+            assert!(body.get("reasoning_effort").is_none(), "{effort:?}: {body}");
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}));
+        }
+        // Off: the switch alone, with the direct sampling. Neither a level nor the word `off` goes beside it.
+        let off = shaped(Some("off"));
+        assert!(off.get("reasoning_effort").is_none(), "{off}");
+        assert_eq!(off["chat_template_kwargs"], json!({"enable_thinking": false}));
+        assert_eq!((off["temperature"].as_f64(), off["top_p"].as_f64(), off["presence_penalty"].as_f64()), (Some(0.7), Some(0.8), Some(1.5)));
+        // No request of this family has a level beside the switch turned off, whatever is stored.
+        for stored in [None, Some("off"), Some("low"), Some("high"), Some("xhigh"), Some("medium"), Some("none"), Some("max")] {
+            let body = shaped(stored);
+            let on = body["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap();
+            assert!(on || body.get("reasoning_effort").is_none(), "{stored:?}: {body}");
+            assert_ne!(body.get("reasoning_effort").and_then(|v| v.as_str()), Some("off"), "{stored:?}");
+        }
     }
 
     fn request() -> OpenAIChatRequest {

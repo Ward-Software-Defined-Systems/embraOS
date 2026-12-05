@@ -169,6 +169,7 @@ Native models are experimental. A model runs on the processor of either architec
 | Qwen3.5 9B (`qwen3.5-9b`) | 7,945 MiB |
 | Qwen3.8 27B (`qwen3.8-27b`) | 20,525 MiB |
 | Inkling 2 Mini (`inkling-2-mini`) | 19,526 MiB |
+| Qwen4 35B-A3B (`qwen4-35b-a3b`) | 23,284 MiB |
 
 The model server grows from there as a session goes on. [NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) has the figures, the files' sizes and what a smaller window saves.
 

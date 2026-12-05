@@ -1095,13 +1095,13 @@ mod tests {
         let oc = config_of("anthropic", serde_json::json!({})).openai_compat;
         let (prompt, state) = native_model_selection(Some("qwen3.5-9b"), &oc, hands(&env));
         assert_eq!(prompt.field_type, SetupFieldType::Selector as i32);
-        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "inkling-2-mini"], "the model kept loaded first");
+        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"], "the model kept loaded first");
         assert_eq!(prompt.default_value, "qwen3.5-9b");
         // Each model with what it takes when it is loaded: the 4B as it
         // stands here, without its image file; the 9B as an install brings it.
         assert_eq!(
             prompt.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded."
+            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded."
         );
         // The machine's memory beside them, when the kernel says it; and a
         // window stored for a model is the one its figure is for.
@@ -1110,7 +1110,7 @@ mod tests {
         let (with_machine, _) = native_model_selection(None, &narrowed, hands(&env));
         assert_eq!(
             with_machine.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
+            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
         );
         std::fs::remove_dir_all(&env.proc).unwrap();
         assert!(matches!(state.preset, OpenAiCompatPreset::Native) && state.model_only && state.native.is_some());
@@ -1118,7 +1118,7 @@ mod tests {
 
         // None kept loaded: the catalogue's own order.
         let (prompt, _) = native_model_selection(None, &oc, hands(&env));
-        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini"]);
+        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"]);
         // Every model of the catalogue is offered, and each is a name `/model` takes.
         for model in &contract::CATALOGUE {
             assert!(prompt.options.iter().any(|id| id == model.id), "{}", model.id);
@@ -1127,7 +1127,7 @@ mod tests {
         }
         assert_eq!(
             native_model_choice("qwen3.5-27b").unwrap_err(),
-            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini. /model alone picks from the list."
+            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b. /model alone picks from the list."
         );
 
         // A download that stopped, and a file nobody checked.
@@ -1580,6 +1580,45 @@ mod tests {
         assert!(said.starts_with("Thinking is on for qwen3.5-4b. A native model has no levels (experimental)"), "{said}");
     }
 
+    /// The fourth family's levels are its own three, `high` the one it takes
+    /// when none is named: `medium`, a level of Qwen3.8's, is refused here,
+    /// and `high`, which Qwen3.8 refuses, is taken.
+    #[test]
+    fn effort_on_qwen4_takes_low_high_and_xhigh_and_refuses_medium() {
+        let mut oc = config::OpenAiCompatConfig::default();
+        oc.set_model(OpenAiCompatPreset::Native, "qwen4-35b-a3b");
+        let stored = |oc: &config::OpenAiCompatConfig| oc.effort_for_preset(OpenAiCompatPreset::Native).map(str::to_string);
+        let run = |args: &str, oc: &mut config::OpenAiCompatConfig| apply_native_effort(args, oc);
+
+        let (changed, said, kind) = run("", &mut oc);
+        assert_eq!((changed, kind), (false, SystemMessageType::Info));
+        assert_eq!(
+            said,
+            "Thinking is on at the model's own level, high (the default) for qwen4-35b-a3b. This native model (experimental) thinks at one of its levels (low, high, xhigh): /effort <level> sets one, /effort on is its own (high), and /effort off answers without thinking first. A change takes effect on your next message."
+        );
+        for level in ["low", "high", "xhigh"] {
+            let (changed, said, kind) = run(level, &mut oc);
+            assert_eq!((changed, kind), (true, SystemMessageType::Info));
+            assert_eq!(said, format!("Thinking is on for qwen4-35b-a3b at {level}. Takes effect on your next message."));
+            assert_eq!(stored(&oc).as_deref(), Some(level));
+        }
+        for no_level in ["medium", "max"] {
+            let (changed, said, kind) = run(no_level, &mut oc);
+            assert_eq!((changed, kind), (false, SystemMessageType::Error), "{no_level}");
+            assert_eq!(said, format!("'{no_level}' is no level of qwen4-35b-a3b: it takes low, high, xhigh. Nothing was changed."));
+            assert_eq!(stored(&oc).as_deref(), Some("xhigh"));
+        }
+        let (changed, said, _) = run("off", &mut oc);
+        assert!(changed && said.starts_with("Thinking is off for qwen4-35b-a3b: it answers without thinking first."), "{said}");
+        assert_eq!(stored(&oc).as_deref(), Some("off"));
+        for back in ["on", "reset"] {
+            let (changed, said, _) = run(back, &mut oc);
+            assert!(changed);
+            assert_eq!(said, "Thinking is on for qwen4-35b-a3b at its own level, high (the default). Takes effect on your next message.");
+            assert_eq!(stored(&oc), None);
+        }
+    }
+
     /// A model whose family has no switch for thinking: `/effort off` and the
     /// family's own word for its least level both store that level and say
     /// what it comes to; the levels of other providers are levels of its
@@ -1651,16 +1690,16 @@ mod tests {
         assert_eq!(parse_native("context 65,536"), stored(S::Context(ContextAction::Set(65_536))));
         assert_eq!(parse_native("Context Reset"), stored(S::Context(ContextAction::Reset)));
         for (bad, why) in [
-            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
-            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
+            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
             ("use qwen3.5-4b qwen3.5-9b", "'qwen3.5-9b' is not a number of tokens."),
-            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
-            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
+            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
             ("use qwen3.5-4b 4096 now", "/native use takes one model and, after it, one number of tokens."),
-            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
-            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
-            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
-            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini."),
+            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
+            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
+            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
+            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b."),
             ("off now", "/native off takes nothing after it."),
             ("list all", "/native list takes nothing after it."),
             ("context many", "'many' is not a number of tokens."),
@@ -2022,7 +2061,8 @@ mod tests {
              qwen3.5-9b  Qwen3.5 9B: Apache-2.0; nothing beside its licence.\n  \
              qwen3.8-27b  Qwen3.8 27B: Apache-2.0; nothing beside its licence.\n  \
              inkling-2-mini  Inkling 2 Mini: Apache-2.0, with its maker's Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, of July 15, 2026): \
-             not accepted on this machine. /native terms inkling-2-mini shows it, and /native accept inkling-2-mini accepts it."
+             not accepted on this machine. /native terms inkling-2-mini shows it, and /native accept inkling-2-mini accepts it.\n  \
+             qwen4-35b-a3b  Qwen4 35B-A3B: Apache-2.0; nothing beside its licence."
         );
         handle_native_before_a_session("terms inkling-2-mini", &tx, &env, &jobs).await;
         assert_eq!(
