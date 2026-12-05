@@ -108,7 +108,14 @@ pub fn use_status() -> RwSignal<StatusData> {
     let sig = RwSignal::new(StatusData::default());
     spawn_local(async move {
         loop {
-            if let Ok(resp) = gloo_net::http::Request::get("/api/status").send().await
+            let answer = gloo_net::http::Request::get("/api/status").send().await;
+            // The console login ended this browser's session: the page
+            // shows the login.
+            if answer.as_ref().is_ok_and(|resp| resp.status() == 423) {
+                crate::login::reload();
+                return;
+            }
+            if let Ok(resp) = answer
                 && let Ok(data) = resp.json::<StatusData>().await
             {
                 if let Some(theme) = data.theme.as_deref() {

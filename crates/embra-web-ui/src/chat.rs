@@ -1176,6 +1176,13 @@ pub fn ChatApp() -> impl IntoView {
                                     view! { <span class="row-state down">"disconnected"</span> }.into_any()
                                 }}
                             </div>
+                            {use_context::<crate::login::LoginSet>().is_some_and(|s| s.0).then(|| view! {
+                                <div class="sheet-row svc login">
+                                    <span class="row-cmd">"Console login: a passphrase is set"</span>
+                                    <button class="sheet-action"
+                                        on:click=move |_| crate::login::lock_now()>"Lock"</button>
+                                </div>
+                            })}
                             <div class="sheet-row svc role">
                                 {move || if writes.get() {
                                     view! { <span class="row-cmd">"This console writes"</span> }.into_any()
@@ -1302,6 +1309,12 @@ async fn run_ws_forever(
             }
         }
 
+        // A handshake the login refused ends with no close code of its
+        // own: whether the console is locked is asked before the next try.
+        if crate::login::fetch_state().await.is_some_and(|s| !s.open) {
+            crate::login::reload();
+            return;
+        }
         TimeoutFuture::new(backoff_ms).await;
         backoff_ms = (backoff_ms * 2).min(10_000);
     }
@@ -1406,6 +1419,11 @@ async fn run_ws_once(
             }
             Ok(WsMessage::Bytes(_)) => {
                 // /ws/chat is text-only; ignore stray binary.
+            }
+            // The console login ended this browser's session.
+            Err(gloo_net::websocket::WebSocketError::ConnectionClose(close)) if close.code == crate::login::LOCK_CLOSE_CODE => {
+                crate::login::reload();
+                return ExitReason::Ok;
             }
             Err(e) => return ExitReason::Err(format!("recv: {e:?}")),
         }

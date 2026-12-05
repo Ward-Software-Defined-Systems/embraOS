@@ -802,6 +802,15 @@ pub fn App() -> impl IntoView {
                         on:click=move |_| palette_open.update(|b| *b = !*b)>
                         "⌘ Commands"
                     </button>
+                    // The console login's Lock: every console locks, this
+                    // one included, at a question too and with the brain
+                    // away (it is embra-web's `POST /api/lock`).
+                    {use_context::<crate::login::LoginSet>().is_some_and(|s| s.0).then(|| view! {
+                        <button class="btn ghost" title="Lock every console now: each asks for the console passphrase"
+                            on:click=move |_| crate::login::lock_now()>
+                            "Lock"
+                        </button>
+                    })}
                     // Media wave: pick an image, a document or a text file → upload →
                     // `/attach <id|path>` typed into the console. Drop/paste
                     // on the terminal do the same (embra-term.js).

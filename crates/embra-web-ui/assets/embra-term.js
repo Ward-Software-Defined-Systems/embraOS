@@ -12,6 +12,12 @@
   let roleCb = null;
   let lastRole = "observer", lastOwner = "none";
   let reconnectTimer = null;
+  // The console login (embra-web's login.rs): set when the page is about to
+  // show the login; no socket reconnects after it.
+  let quiet = false;
+  // The beforeunload listener of the upload that runs, taken away when the
+  // page has to go (embraQuiet).
+  let uploadLeave = null;
   // Reconnect pacing (#30): 1 s after a loss, doubling to 10 s while the
   // socket keeps closing at once; a socket that stayed open for
   // RECONNECT_STABLE_MS was working, so the next wait is 1 s again.
@@ -75,17 +81,71 @@
         if (roleCb) roleCb(lastRole, lastOwner);
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (quiet) return;
+      // The console login ended this console's session (a lock, the idle
+      // time, another passphrase): the page shows the login.
+      if (ev && ev.code === EMBRA_LOCK_CLOSE) { embraLocked(); return; }
       if (openedAt && Date.now() - openedAt >= RECONNECT_STABLE_MS) reconnectDelay = RECONNECT_BASE_MS;
       openedAt = 0;
       const secs = Math.round(reconnectDelay / 1000);
       term.write(`\r\n\x1b[90m[embra-web] connection lost — reconnecting in ${secs} s…\x1b[0m\r\n`);
-      if (!reconnectTimer) reconnectTimer = setTimeout(() => {
-        reconnectTimer = null; connect();
+      if (!reconnectTimer) reconnectTimer = setTimeout(async () => {
+        reconnectTimer = null;
+        // A handshake the login refused ends without a close code of its
+        // own: the page asks whether the console is locked before it tries
+        // again, and shows the login if so.
+        if (await embraLoginLocked()) { embraLocked(); return; }
+        if (!quiet) connect();
       }, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
     };
   }
+
+  // The close code of a socket the console login ended (embra-web's
+  // `login::LOCK_CLOSE_CODE`).
+  const EMBRA_LOCK_CLOSE = 4423;
+
+  // Whether the console login wants this browser to log in: `GET
+  // /api/login` says the console is not open to it. Anything else (an older
+  // web console, no answer) is no.
+  async function embraLoginLocked() {
+    try {
+      const resp = await fetch("/api/login", { cache: "no-store" });
+      if (!resp.ok) return resp.status === 423;
+      const said = await resp.json();
+      return said && said.open === false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // The page shows the login: everything that runs stops, and the page is
+  // loaded again (the console login's page, `Root`).
+  function embraLocked() {
+    window.embraQuiet();
+    window.location.reload();
+  }
+
+  // Stop what runs before the page goes: no socket reconnects, and an
+  // upload ends without the browser asking first.
+  window.embraQuiet = function () {
+    quiet = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (uploadLeave) { window.removeEventListener("beforeunload", uploadLeave); uploadLeave = null; }
+    // One upload runs at a time, a backup's or a model's (`backupXhr`).
+    if (backupXhr) try { backupXhr.abort(); } catch (e) {}
+  };
+
+  // The display console's pointer and fences, by themselves: the login's
+  // page has them before any terminal (Root calls it), and embraTermInit
+  // again; the second call does nothing.
+  let kioskReady = false;
+  window.embraKioskInit = function () {
+    if (kioskReady) return;
+    kioskReady = true;
+    embraKioskSetup();
+  };
 
   // The display console's pointer and fences (see embraTermInit).
   function embraKioskSetup() {
@@ -164,7 +224,7 @@
       const rows = what.urls ? el("div", "ks-body", null) : null;
       if (rows) {
         box.appendChild(rows);
-        box.appendChild(el("div", "ks-note", "The URL carries the console\u2019s access token: whoever has it has the console, until /web-token rotate makes a new one. The browser asks about the certificate once (embraOS-CA)."));
+        box.appendChild(el("div", "ks-note", "The URL carries the console\u2019s access token: whoever has it reaches the console, which asks for the console passphrase too where one is set, until /web-token rotate makes a new one. The browser asks about the certificate once (embraOS-CA)."));
       }
       const bye = el("button", "ks-close", "Close");
       bye.type = "button";
@@ -174,6 +234,7 @@
       if (!rows) return;
       try {
         const resp = await fetch("/api/console-url", { cache: "no-store" });
+        if (resp.status === 423) throw new Error("log in first: the console's URL is shown once this console is unlocked");
         if (!resp.ok) throw new Error("the web console answered " + resp.status);
         const data = await resp.json();
         for (const row of (data.urls || [])) {
@@ -571,7 +632,7 @@
     // rendering).
     const kiosk = /(?:^\?|&)kiosk=1(?:&|$)/.test(window.location.search);
     window.embraKiosk = kiosk;
-    if (kiosk) embraKioskSetup();
+    if (kiosk) window.embraKioskInit();
     // The font and its size are the page's (`--font-term`, `--term-fs`:
     // app.css and the root's inline style are the one source); 15 when the
     // size cannot be read. A font whose faces are not in yet is taken when
@@ -889,12 +950,18 @@
     const over = (text, ok) => {
       backupXhr = null;
       window.removeEventListener("beforeunload", leave);
+      if (uploadLeave === leave) uploadLeave = null;
       card.end(text, ok);
     };
     xhr.open("PUT", route);
     xhr.responseType = "json";
     xhr.setRequestHeader("Content-Type", "application/gzip");
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) card.progress(e.loaded, e.total); };
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) card.progress(e.loaded, e.total);
+      // The upload is the operator's input: the console login's idle time
+      // does not cut it (at most one ping a minute, `embraActivity`).
+      if (window.embraActivity) window.embraActivity();
+    };
     xhr.upload.onload = () => {
       sent = true;
       card.say("Sent " + embraMb(file.size) + "; the machine is checking the archive\u2026");
@@ -922,6 +989,7 @@
     xhr.onabort = () => over("Upload cancelled. Nothing was kept.", false);
     card.action("Cancel", () => xhr.abort());
     window.addEventListener("beforeunload", leave);
+    uploadLeave = leave;
     xhr.send(file);
   };
 
@@ -982,12 +1050,18 @@
     const over = (text, ok) => {
       backupXhr = null;
       window.removeEventListener("beforeunload", leave);
+      if (uploadLeave === leave) uploadLeave = null;
       card.end(text, ok);
     };
     xhr.open("PUT", route);
     xhr.responseType = "json";
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) card.progress(e.loaded, e.total); };
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) card.progress(e.loaded, e.total);
+      // The upload is the operator's input: the console login's idle time
+      // does not cut it (at most one ping a minute, `embraActivity`).
+      if (window.embraActivity) window.embraActivity();
+    };
     xhr.upload.onload = () => {
       sent = true;
       card.say("Sent " + embraMb(file.size) + "; the machine is finishing its check against the catalogue\u2026");
@@ -1013,6 +1087,7 @@
     xhr.onabort = () => over("Upload cancelled. Nothing was kept.", false);
     card.action("Cancel", () => xhr.abort());
     window.addEventListener("beforeunload", leave);
+    uploadLeave = leave;
     xhr.send(file);
   };
 

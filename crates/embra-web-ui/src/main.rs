@@ -3,6 +3,7 @@ mod app;
 mod chat;
 mod font;
 mod json_view;
+mod login;
 mod status;
 mod term;
 mod theme;
@@ -19,11 +20,35 @@ fn main() {
     leptos::mount::mount_to_body(Root);
 }
 
+/// The console login first (`login.rs`): `GET /api/login` once, then the
+/// login view or the shell, never both, so that the shell's sockets open
+/// only for a browser the console is open to.
 #[component]
 fn Root() -> impl IntoView {
-    match current_mode() {
-        Mode::Chat => view! { <chat::ChatApp /> }.into_any(),
-        Mode::Kiosk | Mode::Desktop => view! { <app::App /> }.into_any(),
+    let mode = current_mode();
+    let gate = RwSignal::new(login::Gate::Asking);
+    leptos::task::spawn_local(async move {
+        let state = login::fetch_state().await;
+        gate.set(login::gate_of(state.as_ref()));
+    });
+    move || match gate.get() {
+        login::Gate::Asking => view! { <div class="login-wait"></div> }.into_any(),
+        login::Gate::Locked { unreadable } => {
+            if mode == Mode::Kiosk {
+                login::kiosk_init();
+            }
+            view! { <login::LoginView unreadable /> }.into_any()
+        }
+        login::Gate::Open { set } => {
+            provide_context(login::LoginSet(set));
+            if set {
+                login::install_activity();
+            }
+            match mode {
+                Mode::Chat => view! { <chat::ChatApp /> }.into_any(),
+                Mode::Kiosk | Mode::Desktop => view! { <app::App /> }.into_any(),
+            }
+        }
     }
 }
 
