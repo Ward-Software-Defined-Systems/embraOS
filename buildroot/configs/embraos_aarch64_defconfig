@@ -121,8 +121,9 @@ BR2_PACKAGE_DOSFSTOOLS=y
 BR2_PACKAGE_DOSFSTOOLS_MKFS_FAT=y
 
 # The display console (Phase 2), the block of the x86_64 defconfig: WPE WebKit
-# through cog's DRM platform, drawn in software, input through libinput over
-# eudev. The aarch64 launcher has no display switch yet; the console is
+# through cog's DRM platform, drawn on the card's GPU where the image has a
+# GL for it and in software elsewhere, input through libinput over eudev.
+# EMBRA_VNC=1 on the aarch64 launcher gives the VM a display; the console is
 # validated under QEMU on Apple Silicon with a display, a keyboard and a
 # tablet given by hand (docs/BUILD/AARCH64-BUILD.md, which also notes the
 # memory WebKit's compile wants in Docker).
