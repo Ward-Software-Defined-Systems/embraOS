@@ -180,9 +180,11 @@ pub struct CatalogueFile {
 /// prompts stay in the server, 101 MiB each on the 4B, and that is the
 /// growth [`NativeModel::growth_mib`] counts.
 ///
-/// The three Qwen models were measured with llama.cpp 1.0.0. With 1.1.0,
-/// which the image builds now, each of their figures came out 22 to 26 MiB
-/// higher at every window, and the lines stayed as they are.
+/// The three Qwen models were measured with llama.cpp 1.0.0, and Inkling 2
+/// Mini with 1.1.0. With 1.1.1 as the image builds it now, under glibc, the
+/// three Qwen figures came out 34 to 36 MiB higher at a window of 32,768
+/// tokens and Inkling 2 Mini's own memory 6 MiB higher, and the lines
+/// stayed as they are.
 ///
 /// A model that is a mixture of experts reads, of the part of its file it
 /// reads in place, the experts a token is routed to, so two short answers

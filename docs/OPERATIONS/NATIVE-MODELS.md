@@ -1,6 +1,6 @@
 # Native models (experimental)
 
-A native model is a language model that runs on the machine itself. The image carries llama.cpp's server (`/usr/bin/llama-server`, llama.cpp v1.1.0); embrad runs it for one model on DATA, on loopback alone, and the brain reaches it as a third OpenAI-compatible preset beside Ollama and LM Studio. A turn on a native model sends nothing off the machine and takes no key.
+A native model is a language model that runs on the machine itself. The image carries llama.cpp's server (`/usr/bin/llama-server`, llama.cpp v1.1.1); embrad runs it for one model on DATA, on loopback alone, and the brain reaches it as a third OpenAI-compatible preset beside Ollama and LM Studio. A turn on a native model sends nothing off the machine and takes no key.
 
 **Experimental.** Every surface that names a native model says so. This is what it means:
 
