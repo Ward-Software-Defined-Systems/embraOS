@@ -52,6 +52,10 @@ pub enum ClientMsg {
         #[serde(default)]
         session: String,
     },
+    /// The operator takes control: this page becomes the one console that
+    /// writes, every other one observes (`arbiter.rs`). Never sent to the
+    /// brain.
+    Takeover,
 }
 
 impl ClientMsg {
@@ -65,18 +69,58 @@ impl ClientMsg {
             }
             ClientMsg::Slash { command, .. } => format!("slash {command}"),
             ClientMsg::Attach { .. } => "attach".to_string(),
+            ClientMsg::Takeover => "takeover".to_string(),
         }
     }
 
     /// Whether the message is the operator's input for the console login's
-    /// idle time (`login.rs`): a message and a command are; an attach is the
-    /// page's own, sent at every connection.
+    /// idle time (`login.rs`): a message, a command and a takeover are; an
+    /// attach is the page's own, sent at every connection.
     pub fn is_input(&self) -> bool {
         match self {
-            ClientMsg::Msg { .. } | ClientMsg::Slash { .. } => true,
+            ClientMsg::Msg { .. } | ClientMsg::Slash { .. } | ClientMsg::Takeover => true,
             ClientMsg::Attach { .. } => false,
         }
     }
+}
+
+/// What a chat frame does, by the sender's role (`chat_action`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChatAction {
+    /// To the brain.
+    Forward,
+    /// The sender becomes the writer.
+    Takeover,
+    /// Not sent: the sender observes, and is told so ([`OBSERVER_REFUSAL`]).
+    Refuse,
+}
+
+/// The one-writer rule on the chat page, pure: a message and a command reach
+/// the brain from the writer alone; an attach (it only reads) passes from
+/// anyone; a takeover is honoured from anyone, as the terminal's is
+/// (`ws::terminal_action`). The handler asks `Arbiter::is_writer` and
+/// performs the action.
+pub fn chat_action(msg: &ClientMsg, writer: bool) -> ChatAction {
+    match msg {
+        ClientMsg::Takeover => ChatAction::Takeover,
+        ClientMsg::Attach { .. } => ChatAction::Forward,
+        ClientMsg::Msg { .. } | ClientMsg::Slash { .. } if writer => ChatAction::Forward,
+        ClientMsg::Msg { .. } | ClientMsg::Slash { .. } => ChatAction::Refuse,
+    }
+}
+
+/// What an observer's message or command is answered with, as a warning
+/// line on its page; nothing of it reaches the brain.
+pub const OBSERVER_REFUSAL: &str = "Not sent: another console writes and this one observes. Take control to send from here.";
+
+/// A role frame of the arbiter (`{"t":"role","role":…,"owner":…}`) as the
+/// chat page's own frame, [`ServerMsg::Role`]; none for anything else.
+pub fn role_msg(arbiter_frame: &str) -> Option<ServerMsg> {
+    let v: serde_json::Value = serde_json::from_str(arbiter_frame).ok()?;
+    if v["t"] != "role" {
+        return None;
+    }
+    Some(ServerMsg::Role { role: v["role"].as_str()?.to_string(), owner: v["owner"].as_str()?.to_string() })
 }
 
 /// What the bridge sends back to the browser over `/ws/chat`.
@@ -158,13 +202,17 @@ pub enum ServerMsg {
     },
     /// Transport / decode error originating from this bridge.
     Error { message: String },
+    /// This page's role among the consoles (`arbiter.rs`): `writer` or
+    /// `observer`, and the id of the console that writes (`none` when no
+    /// console does).
+    Role { role: String, owner: String },
 }
 
 impl ClientMsg {
     /// Convert to the apid wire type. Note `apid::UserMessage` only has
     /// `content` (timestamp is dropped at apid; the brain stamps its own
-    /// on receipt).
-    pub fn into_proto(self) -> apid::ConversationRequest {
+    /// on receipt). A takeover is the page's own and has none.
+    pub fn into_proto(self) -> Option<apid::ConversationRequest> {
         use conversation_request::RequestType;
         let request_type = match self {
             ClientMsg::Msg { text, attachment_ids, file_paths } => {
@@ -180,10 +228,11 @@ impl ClientMsg {
             ClientMsg::Attach { session } => RequestType::SessionAttach(apid::SessionAttach {
                 session_name: session,
             }),
+            ClientMsg::Takeover => return None,
         };
-        apid::ConversationRequest {
+        Some(apid::ConversationRequest {
             request_type: Some(request_type),
-        }
+        })
     }
 }
 
@@ -324,7 +373,7 @@ mod media_bridge_tests {
             r#"{"t":"msg","text":"","attachment_ids":["att-20260820T153012Z-1a2b3c4d"]}"#,
         )
         .unwrap();
-        let req = m.into_proto();
+        let req = m.into_proto().expect("a message reaches the brain");
         match req.request_type {
             Some(conversation_request::RequestType::UserMessage(um)) => {
                 assert_eq!(um.attachment_ids, vec!["att-20260820T153012Z-1a2b3c4d"]);
@@ -365,7 +414,7 @@ mod media_bridge_tests {
             r#"{"t":"msg","text":"read this","file_paths":["uploads/notes.md"]}"#,
         )
         .unwrap();
-        match m.into_proto().request_type {
+        match m.into_proto().and_then(|req| req.request_type) {
             Some(conversation_request::RequestType::UserMessage(um)) => {
                 assert_eq!(um.content, "read this");
                 assert!(um.attachment_ids.is_empty());
@@ -465,6 +514,52 @@ mod frame_tests {
     /// Each frame of the brain's becomes the JSON the browser switches on:
     /// the tag, the field names and the booleans are pinned, and a response
     /// with no variant is no frame (#54).
+    /// The one-writer rule on the chat page: a message and a command from
+    /// the writer alone; an attach and a takeover from anyone (#B12).
+    #[test]
+    fn only_the_writer_sends_a_chat_message_or_a_command_and_anyone_may_attach_or_take_over() {
+        let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
+        let slash = || ClientMsg::Slash { command: "status".into(), args: String::new() };
+        let attach = || ClientMsg::Attach { session: String::new() };
+        for (writer, expected) in [(true, ChatAction::Forward), (false, ChatAction::Refuse)] {
+            assert_eq!(chat_action(&msg(), writer), expected, "a message (writer: {writer})");
+            assert_eq!(chat_action(&slash(), writer), expected, "a command (writer: {writer})");
+            assert_eq!(chat_action(&attach(), writer), ChatAction::Forward, "an attach (writer: {writer})");
+            assert_eq!(chat_action(&ClientMsg::Takeover, writer), ChatAction::Takeover, "a takeover (writer: {writer})");
+        }
+        // The takeover is the page's own: it never reaches the brain.
+        let m: ClientMsg = serde_json::from_str(r#"{"t":"takeover"}"#).unwrap();
+        assert!(matches!(m, ClientMsg::Takeover));
+        assert_eq!(m.kind(), "takeover");
+        assert!(m.into_proto().is_none());
+    }
+
+    /// The arbiter's role frame reaches the chat page as a frame of its own,
+    /// its JSON pinned; nothing else is read as one.
+    #[test]
+    fn the_role_frame_reaches_the_chat_page_with_its_json_pinned() {
+        let arbiter = crate::arbiter::Arbiter::new();
+        let (writer, mut writer_rx) = arbiter.connect();
+        let (_observer, mut observer_rx) = arbiter.connect();
+        let last = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+            let mut last = None;
+            while let Ok(f) = rx.try_recv() {
+                last = Some(f);
+            }
+            last.expect("a role frame")
+        };
+        let as_json = |frame: &str| serde_json::to_value(role_msg(frame).expect("a role frame")).unwrap();
+        assert_eq!(as_json(&last(&mut writer_rx)), json!({"t": "role", "role": "writer", "owner": writer.to_string()}));
+        assert_eq!(as_json(&last(&mut observer_rx)), json!({"t": "role", "role": "observer", "owner": writer.to_string()}));
+        arbiter.disconnect(writer);
+        assert_eq!(as_json(&last(&mut observer_rx)), json!({"t": "role", "role": "observer", "owner": "none"}));
+        for other in [r#"{"t":"token","text":"x"}"#, "not json", r#"{"t":"role"}"#] {
+            assert!(role_msg(other).is_none(), "{other}");
+        }
+        let refusal = serde_json::to_value(ServerMsg::System { content: OBSERVER_REFUSAL.into(), kind: "warning".into() }).unwrap();
+        assert_eq!(refusal, json!({"t": "system", "content": OBSERVER_REFUSAL, "kind": "warning"}));
+    }
+
     #[test]
     fn each_brain_frame_becomes_its_json_frame() {
         assert_eq!(

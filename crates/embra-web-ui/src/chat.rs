@@ -14,6 +14,13 @@
 //! and are shown in the side sheet. They never enter the message timeline
 //! and are never sent back (REASONING-STREAM-01).
 //!
+//! The page is one console among the machine's (the display console, a
+//! desktop browser's terminal): one writes, the others observe (embra-web's
+//! `arbiter.rs`). Its role arrives as `ServerMsg::Role`; while it observes,
+//! a send or a command first asks the operator to take control, the
+//! desktop's two steps (`send_step`), and the takeover goes out before the
+//! message.
+//!
 //! WS connection is auto-reconnected with exponential backoff (1 → 2 → 4
 //! → 8 → 10 s cap). During disconnect the Send button is disabled.
 //! There's no outbound queue — messages typed mid-disconnect would
@@ -46,6 +53,9 @@ enum ClientMsg {
     /// answer). Both empty for a plain text turn; the bridge defaults
     /// them, so older bridges parse.
     Msg { text: String, attachment_ids: Vec<String>, file_paths: Vec<String> },
+    /// The operator took control: this page writes, every other console
+    /// observes. Sent before the message that asked for it.
+    Takeover,
     Slash { command: String, args: String },
     Attach { session: String },
 }
@@ -98,6 +108,12 @@ enum ServerMsg {
     Reasoning {
         #[serde(default)]
         text: String,
+    },
+    /// This page's role among the consoles: `writer` or `observer`.
+    Role {
+        role: String,
+        #[serde(default)]
+        owner: String,
     },
     /// An image became visible (attached / tool-produced / replayed).
     /// `url` is the serving route — the frame never carries bytes.
@@ -697,6 +713,32 @@ fn services_health(s: &StatusData) -> &'static str {
     }
 }
 
+// ── One writer ───────────────────────────────────────────────────────
+
+/// What a send does by the page's role: the writer's goes out at once; an
+/// observer's waits for the operator to take control (the desktop's two
+/// steps: the send, then "Take control").
+#[derive(Debug, PartialEq, Eq)]
+enum SendStep {
+    Send,
+    AskForControl,
+}
+
+fn send_step(writes: bool) -> SendStep {
+    if writes { SendStep::Send } else { SendStep::AskForControl }
+}
+
+/// A send that waits for the takeover: what the operator asked for.
+#[derive(Clone)]
+enum Held {
+    /// The composer's text and attachments, as they stand.
+    Composer,
+    /// A command from a sheet.
+    Slash(String, String),
+    /// A question's answer, and whether it is a secret.
+    Answer(String, bool),
+}
+
 // ── ChatApp root ─────────────────────────────────────────────────────
 
 #[component]
@@ -724,6 +766,12 @@ pub fn ChatApp() -> impl IntoView {
     let reasoning_open = RwSignal::new(false);
     // Phase 3c — interactive wizard prompt overlay state.
     let current_setup = RwSignal::new(None::<SetupData>);
+    // Whether this page writes (`ServerMsg::Role`); until the first role
+    // frame it is taken to, and embra-web refuses an observer's send anyway.
+    let writes = RwSignal::new(true);
+    // The send that waits for the operator to take control, and its sheet.
+    let held = RwSignal::new(None::<Held>);
+    let takeover_open = RwSignal::new(false);
     // Service-health snapshot (5 s poll loop shared with the desktop UI).
     let status = use_status();
     // Media wave: images picked/pasted/dropped into the composer, and
@@ -751,10 +799,16 @@ pub fn ChatApp() -> impl IntoView {
             session_name,
             reasoning,
             current_setup,
+            writes,
         ));
     });
 
     let send_msg = move || {
+        if send_step(writes.get_untracked()) == SendStep::AskForControl {
+            held.set(Some(Held::Composer));
+            takeover_open.set(true);
+            return;
+        }
         let text = input.get();
         let trimmed = text.trim();
         // Uploaded images and text files ride with this message; a failed
@@ -816,6 +870,11 @@ pub fn ChatApp() -> impl IntoView {
     // services / future flows). Mirrors `send_msg`'s local-echo +
     // outbound-send pattern but takes the command + args directly.
     let dispatch_slash = move |command: String, args: String| {
+        if send_step(writes.get_untracked()) == SendStep::AskForControl {
+            held.set(Some(Held::Slash(command, args)));
+            takeover_open.set(true);
+            return;
+        }
         let display = if args.is_empty() {
             command.clone()
         } else {
@@ -837,6 +896,11 @@ pub fn ChatApp() -> impl IntoView {
         if text.is_empty() {
             return;
         }
+        if send_step(writes.get_untracked()) == SendStep::AskForControl {
+            held.set(Some(Held::Answer(text, secret)));
+            takeover_open.set(true);
+            return;
+        }
         // A secret's echo is the mask: the value never enters the timeline.
         let shown = if secret { SECRET_ECHO.to_string() } else { text.clone() };
         messages.update(|m| m.push(Arc::new(Bubble::User { text: shown, images: Vec::new(), files: Vec::new() })));
@@ -844,6 +908,28 @@ pub fn ChatApp() -> impl IntoView {
             let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new() });
         }
         reasoning.set(String::new());
+    };
+
+    // "Take control": the takeover goes out first, then what was held, in
+    // that order on the one socket, so the message reaches the brain from
+    // the writer. The role frame that follows confirms the role.
+    let take_control = move || {
+        if let Some(tx) = outbound.get_untracked() {
+            let _ = tx.unbounded_send(ClientMsg::Takeover);
+        }
+        writes.set(true);
+        takeover_open.set(false);
+        match held.get_untracked() {
+            Some(Held::Composer) => send_msg(),
+            Some(Held::Slash(command, args)) => dispatch_slash(command, args),
+            Some(Held::Answer(text, secret)) => send_text(text, secret),
+            None => {}
+        }
+        held.set(None);
+    };
+    let keep_observing = move || {
+        held.set(None);
+        takeover_open.set(false);
     };
 
     let on_dragover = move |e: leptos::ev::DragEvent| {
@@ -859,6 +945,8 @@ pub fn ChatApp() -> impl IntoView {
         <div class="chat-app" on:dragover=on_dragover on:drop=on_drop>
             <ChatTopBar
                 connected
+                writes
+                takeover_open
                 thinking
                 thinking_tool
                 session_name
@@ -1040,6 +1128,30 @@ pub fn ChatApp() -> impl IntoView {
                 </div>
             })}
 
+            // ── Takeover sheet: the desktop's two steps ───────────
+            {move || takeover_open.get().then(|| view! {
+                <div class="sheet-bg" on:click=move |_| keep_observing()>
+                    <div class="sheet" on:click=move |e: MouseEvent| e.stop_propagation()>
+                        <div class="sheet-head">
+                            <span class="sheet-title">"Take control of the console?"</span>
+                            <button class="sheet-close"
+                                on:click=move |_| keep_observing()>"×"</button>
+                        </div>
+                        <div class="sheet-body">
+                            <div class="sheet-empty">
+                                "Another console writes now. It becomes read-only, and this one sends."
+                            </div>
+                            <div class="sheet-newrow">
+                                <button class="sheet-action"
+                                    on:click=move |_| keep_observing()>"Cancel"</button>
+                                <button class="sheet-action"
+                                    on:click=move |_| take_control()>"Take control"</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            })}
+
             // ── Theme sheet ────────────────────────────────────────
             {move || theme_open.get().then(|| view! { <crate::theme::ThemePicker open=theme_open sheet=true /> })}
             {move || font_open.get().then(|| view! { <crate::font::FontPicker open=font_open sheet=true /> })}
@@ -1060,6 +1172,20 @@ pub fn ChatApp() -> impl IntoView {
                                     view! { <span class="row-state up">"connected"</span> }.into_any()
                                 } else {
                                     view! { <span class="row-state down">"disconnected"</span> }.into_any()
+                                }}
+                            </div>
+                            <div class="sheet-row svc role">
+                                {move || if writes.get() {
+                                    view! { <span class="row-cmd">"This console writes"</span> }.into_any()
+                                } else {
+                                    view! {
+                                        <span class="row-cmd">"This console observes: another one writes"</span>
+                                        <button class="sheet-action"
+                                            on:click=move |_| {
+                                                services_open.set(false);
+                                                takeover_open.set(true);
+                                            }>"Take control"</button>
+                                    }.into_any()
                                 }}
                             </div>
                             <div class="sheet-section">"Backend services"</div>
@@ -1133,6 +1259,7 @@ async fn run_ws_forever(
     session_name: RwSignal<String>,
     reasoning: RwSignal<String>,
     current_setup: RwSignal<Option<SetupData>>,
+    writes: RwSignal<bool>,
 ) {
     let mut backoff_ms: u32 = 1000;
     loop {
@@ -1149,6 +1276,7 @@ async fn run_ws_forever(
             session_name,
             reasoning,
             current_setup,
+            writes,
         )
         .await;
 
@@ -1196,6 +1324,7 @@ async fn run_ws_once(
     session_name: RwSignal<String>,
     reasoning: RwSignal<String>,
     current_setup: RwSignal<Option<SetupData>>,
+    writes: RwSignal<bool>,
 ) -> ExitReason {
     let ws = match WebSocket::open(&ws_url()) {
         Ok(ws) => ws,
@@ -1256,6 +1385,11 @@ async fn run_ws_once(
                     );
                     continue;
                 };
+                // The page's role: nothing of the timeline.
+                if let ServerMsg::Role { role, .. } = &srv {
+                    writes.set(role == "writer");
+                    continue;
+                }
                 handle_server_msg(
                     srv,
                     messages,
@@ -1497,6 +1631,8 @@ fn handle_server_msg(
                 m.push(Arc::new(Bubble::File(FileCard { path, name, byte_size, media_type, origin, caption, url })));
             });
         }
+        // Taken by the socket loop before this function: the page's role.
+        ServerMsg::Role { .. } => {}
         ServerMsg::Error { message } => {
             messages.update(|m| {
                 m.push(Arc::new(Bubble::System {
@@ -1513,6 +1649,8 @@ fn handle_server_msg(
 #[component]
 fn ChatTopBar(
     connected: RwSignal<bool>,
+    writes: RwSignal<bool>,
+    takeover_open: RwSignal<bool>,
     thinking: RwSignal<bool>,
     thinking_tool: RwSignal<String>,
     session_name: RwSignal<String>,
@@ -1581,6 +1719,13 @@ fn ChatTopBar(
                 // tells a fault.
                 <span class="ct-mark" aria-hidden="true">{move || health_mark(health_class())}</span>
             </button>
+            // While another console writes: said in words, and a tap asks
+            // to take control.
+            {move || (connected.get() && !writes.get()).then(|| view! {
+                <button class="ct-observing"
+                    title="Another console writes; tap to take control"
+                    on:click=move |_| takeover_open.set(true)>"observing"</button>
+            })}
             {move || {
                 if reasoning.with(|r| r.is_empty()) {
                     view! { <span></span> }.into_any()
@@ -2133,6 +2278,26 @@ where
             </button>
         </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod one_writer_tests {
+    use super::*;
+
+    /// While another console writes, a send or a command asks the operator
+    /// to take control first; the takeover is the page's own frame, the one
+    /// embra-web reads (`chat_bridge::ClientMsg::Takeover`), and the role
+    /// frame embra-web sends is read as this page's role.
+    #[test]
+    fn a_send_while_observing_asks_for_control_and_the_takeover_is_its_own_frame() {
+        assert_eq!(send_step(false), SendStep::AskForControl);
+        assert_eq!(send_step(true), SendStep::Send);
+        assert_eq!(serde_json::to_string(&ClientMsg::Takeover).unwrap(), r#"{"t":"takeover"}"#);
+        let role: ServerMsg = serde_json::from_str(r#"{"t":"role","role":"observer","owner":"3"}"#).unwrap();
+        assert!(matches!(role, ServerMsg::Role { ref role, ref owner } if role == "observer" && owner == "3"));
+        let role: ServerMsg = serde_json::from_str(r#"{"t":"role","role":"writer","owner":"none"}"#).unwrap();
+        assert!(matches!(role, ServerMsg::Role { ref role, .. } if role == "writer"));
     }
 }
 

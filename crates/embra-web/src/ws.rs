@@ -306,6 +306,32 @@ mod gate_tests {
         assert_eq!(terminal_action(TerminalFrame::Control(ClientControl::Key { code: "NoSuchKey".into() }), true), TerminalAction::Nothing);
     }
 
+    /// One arbiter for both kinds of console: a chat page that takes over
+    /// makes the terminal's writer an observer, whose typing then reaches no
+    /// console, and the chat page's message is sent; the terminal takes the
+    /// role back the same way.
+    #[test]
+    fn a_chat_client_that_takes_over_makes_the_terminals_writer_an_observer() {
+        use crate::chat_bridge::{ChatAction, ClientMsg, chat_action};
+        let arb = Arbiter::new();
+        let (terminal, _terminal_rx) = arb.connect();
+        let (chat, _chat_rx) = arb.connect();
+        let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
+        assert_eq!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), arb.is_writer(terminal)), TerminalAction::Write(b"x".to_vec()));
+        assert_eq!(chat_action(&msg(), arb.is_writer(chat)), ChatAction::Refuse, "the chat page observes");
+        assert_eq!(chat_action(&ClientMsg::Takeover, arb.is_writer(chat)), ChatAction::Takeover);
+        arb.takeover(chat);
+        assert_eq!(chat_action(&msg(), arb.is_writer(chat)), ChatAction::Forward);
+        assert_eq!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), arb.is_writer(terminal)), TerminalAction::Nothing);
+        assert_eq!(terminal_action(TerminalFrame::Control(ClientControl::Takeover), arb.is_writer(terminal)), TerminalAction::Takeover);
+        arb.takeover(terminal);
+        assert_eq!(chat_action(&msg(), arb.is_writer(chat)), ChatAction::Refuse);
+        // A chat page that leaves while it writes frees the role, as a terminal does.
+        arb.takeover(chat);
+        arb.disconnect(chat);
+        assert!(!arb.is_writer(terminal));
+    }
+
     /// The console login's idle time starts again on the operator's input
     /// alone: a chat message or command, a terminal's typing and its
     /// takeover. A chat's attach (sent at every connection), a resize and an
@@ -316,6 +342,7 @@ mod gate_tests {
         assert!(!ClientMsg::Attach { session: String::new() }.is_input());
         assert!(ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] }.is_input());
         assert!(ClientMsg::Slash { command: "status".into(), args: String::new() }.is_input());
+        assert!(ClientMsg::Takeover.is_input(), "a chat page's takeover, as a terminal's");
         let resize = || TerminalFrame::Control(ClientControl::Resize { cols: 100, rows: 30, xpixel: 0, ypixel: 0 });
         assert!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), true).is_input());
         assert!(terminal_action(TerminalFrame::Control(ClientControl::Key { code: "Enter".into() }), true).is_input());

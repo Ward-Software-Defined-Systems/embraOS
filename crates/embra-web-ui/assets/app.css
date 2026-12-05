@@ -537,6 +537,13 @@ body.is-observer .term-wrap {
   font-size: var(--fs-12); color: var(--txt-dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 8em;
 }
+/* Said while another console writes (`ChatTopBar`): a tap asks to take control. */
+.ct-observing {
+  font: inherit; font-size: var(--fs-12);
+  background: transparent; color: var(--txt);
+  border: 1px solid var(--control-line); border-radius: 999px;
+  padding: 6px 10px; cursor: pointer; flex-shrink: 0;
+}
 .ct-toggle {
   font: inherit; font-size: var(--fs-12);
   background: transparent; color: var(--txt-dim);

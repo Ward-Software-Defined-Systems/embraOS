@@ -16,6 +16,13 @@
 //! are reported back to the browser as a `ServerMsg::Error` and the
 //! affected message is skipped — only stream-level failures terminate
 //! the connection.
+//!
+//! The chat page is one more console under the arbiter (`arbiter.rs`), as
+//! every terminal page is: a message and a command reach the brain from the
+//! console that writes alone (`chat_bridge::chat_action`), an observer's are
+//! answered with a line on its page, an attach passes from anyone, and a
+//! takeover from anyone makes the page the writer. Its role reaches the page
+//! as a frame of its own (`ServerMsg::Role`).
 
 use axum::Extension;
 use axum::extract::State;
@@ -30,7 +37,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 
-use crate::chat_bridge::{ClientMsg, ServerMsg, brain_to_server_msg};
+use crate::chat_bridge::{ChatAction, ClientMsg, OBSERVER_REFUSAL, ServerMsg, brain_to_server_msg, chat_action, role_msg};
 use crate::login::Admission;
 use crate::state::AppState;
 
@@ -82,15 +89,36 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
             return;
         }
     };
-    // The receipt lines (Embra #21): the chat attached, each message by its
-    // kind and size, the chat detached — never the text.
-    tracing::info!("chat attached");
+    // One more console under the arbiter: the first is the writer, the rest
+    // observe. The receipt lines (Embra #21): the chat attached with its id
+    // and role, each message by its kind and size, a refusal, a takeover,
+    // the chat detached — never the text.
+    let (id, mut roles) = st.arbiter.connect();
+    tracing::info!(client = id, writer = st.arbiter.is_writer(id), "chat attached");
+    // The lines the browser's side asks to show (an observer's refusal).
+    let (notice_tx, mut notices) = mpsc::channel::<String>(8);
 
     // gRPC → WS, until the console login ends the session.
     let mut to_client = tokio::spawn(async move {
         loop {
             let next = tokio::select! {
                 next = resp_stream.message() => next,
+                Some(frame) = roles.recv() => {
+                    // The page's role among the consoles, as a frame of its own.
+                    let Some(json) = role_msg(&frame).and_then(|msg| serde_json::to_string(&msg).ok()) else {
+                        continue;
+                    };
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Some(line) = notices.recv() => {
+                    if sender.send(Message::Text(line.into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 () = ended.ended() => {
                     let _ = sender.send(crate::login::lock_close()).await;
                     return "the console login ended the session";
@@ -124,8 +152,9 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
         "the gateway's side ended"
     });
 
-    // WS → gRPC. Drops `req_tx` on exit, which closes the request
-    // stream and lets the brain see EOF on its side.
+    // WS → gRPC, by the one-writer rule. Drops `req_tx` on exit, which
+    // closes the request stream and lets the brain see EOF on its side.
+    let arbiter = st.arbiter.clone();
     let mut from_client = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -136,12 +165,30 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
                         tracing::warn!(bytes = t.len(), "chat frame dropped: not a client message");
                         continue;
                     };
-                    tracing::info!(kind = %client_msg.kind(), bytes = t.len(), "chat message received");
-                    if client_msg.is_input() {
-                        admission.touch();
-                    }
-                    if req_tx.send(client_msg.into_proto()).await.is_err() {
-                        break; // request stream closed
+                    let writer = arbiter.is_writer(id);
+                    tracing::info!(client = id, writer, kind = %client_msg.kind(), bytes = t.len(), "chat message received");
+                    match chat_action(&client_msg, writer) {
+                        ChatAction::Forward => {
+                            if client_msg.is_input() {
+                                admission.touch();
+                            }
+                            let Some(req) = client_msg.into_proto() else { continue };
+                            if req_tx.send(req).await.is_err() {
+                                break; // request stream closed
+                            }
+                        }
+                        ChatAction::Takeover => {
+                            admission.touch();
+                            tracing::info!(client = id, "chat takeover");
+                            arbiter.takeover(id);
+                        }
+                        ChatAction::Refuse => {
+                            tracing::info!(client = id, kind = %client_msg.kind(), "chat message refused: the page observes");
+                            let line = ServerMsg::System { content: OBSERVER_REFUSAL.to_string(), kind: "warning".to_string() };
+                            if let Ok(json) = serde_json::to_string(&line) {
+                                let _ = notice_tx.try_send(json);
+                            }
+                        }
                     }
                 }
                 Message::Close(_) => break,
@@ -162,7 +209,8 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
             "the browser's side ended"
         }
     };
-    tracing::info!(reason = side, "chat detached");
+    st.arbiter.disconnect(id);
+    tracing::info!(client = id, reason = side, "chat detached");
 }
 
 /// One apid frame as the browser's text frame: the opaque payload decoded
