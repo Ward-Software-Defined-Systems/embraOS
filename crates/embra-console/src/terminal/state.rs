@@ -43,6 +43,9 @@ pub enum SetupStep {
     /// The licence the OS is released under: the first boot's first
     /// question. A selector whose first option accepts nothing.
     License,
+    /// The console login: the first boot's second question (a selector),
+    /// and the passphrase asked as a secret, twice.
+    Login,
     Timezone,
     Confirm,
 }
@@ -532,6 +535,10 @@ impl AppState {
         if lower.contains("do you accept") {
             // The licence's own question names it; any other is a model's terms.
             if lower.contains("do you accept the embraos proprietary license") { SetupStep::License } else { SetupStep::Terms }
+        } else if lower.contains("console login") || lower.contains("console passphrase") || lower.contains("same passphrase again") {
+            // Ahead of the generic arms: the login's question names a
+            // browser and the serial line on its way.
+            SetupStep::Login
         } else if lower.contains("provider")
             || (lower.contains("which") && (lower.contains("gemini") || lower.contains("claude")))
         {
@@ -585,6 +592,7 @@ impl AppState {
                 SetupStep::ModelSelect => "↑/↓ to choose model, Enter to confirm",
                 SetupStep::ModelInstall => "Enter for progress, or cancel to stop it...",
                 SetupStep::Terms | SetupStep::License => "↑/↓ to choose, Enter to answer",
+                SetupStep::Login => "↑/↓ to choose, or type the passphrase, then Enter",
                 SetupStep::Timezone => "Enter timezone (or press Enter for default)...",
                 SetupStep::Confirm => "Enter 1 to confirm or 2 to restart...",
             },
@@ -760,6 +768,30 @@ mod native_render_tests {
         let mut app = AppState::new();
         app.mode = AppMode::Setup(SetupState { step: SetupStep::Terms });
         assert_eq!(app.input_placeholder(), "↑/↓ to choose, Enter to answer");
+    }
+
+    /// The console login's question and its secret prompts are a step of
+    /// their own, read here in the brain's own words
+    /// (`embra-brain/src/grpc_service/login.rs`): the question names a
+    /// browser and the serial line on its way, and no prompt of it is the
+    /// name's.
+    #[test]
+    fn the_terminal_console_names_the_passphrase_step_by_its_words() {
+        let brain = include_str!("../../../embra-brain/src/grpc_service/login.rs");
+        let words = |name: &str| -> String {
+            let start = brain.find(&format!("pub(crate) const {name}: &str = \"")).unwrap_or_else(|| panic!("{name} in the brain"));
+            let rest = &brain[start..];
+            let open = rest.find('"').unwrap() + 1;
+            let close = rest[open..].find("\";").unwrap();
+            rest[open..open + close].to_string()
+        };
+        for name in ["QUESTION", "NEW_PROMPT", "AGAIN_PROMPT", "CURRENT_PROMPT"] {
+            assert_eq!(AppState::infer_setup_step(&words(name)), SetupStep::Login, "{name}");
+        }
+        assert_eq!(AppState::infer_setup_step("What would you like to name your intelligence?"), SetupStep::Name);
+        let mut app = AppState::new();
+        app.mode = AppMode::Setup(SetupState { step: SetupStep::Login });
+        assert_eq!(app.input_placeholder(), "↑/↓ to choose, or type the passphrase, then Enter");
     }
 
     /// The first boot's first question, about the licence the OS is

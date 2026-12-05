@@ -9,6 +9,8 @@ embra-common = { workspace = true }
 # The secret-argument mask the mobile chat uses too, and the JSON tokenizer.
 # `login`: the console passphrase is checked here (embra_tools_core::login).
 embra-tools-core = { path = "../embra-tools-core", features = ["login"] }
+# The console login's record and lock stamp (`terminal/lock.rs`).
+embra-boot = { path = "../embra-boot" }
 tokio = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }

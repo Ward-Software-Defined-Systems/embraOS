@@ -8,6 +8,7 @@ mod backend;
 mod commands;
 pub mod graphics;
 mod input_layout;
+mod lock;
 mod render;
 pub mod state;
 mod ui;
@@ -39,6 +40,42 @@ use tokio::sync::mpsc;
 /// The console's screen. Its backend never asks the terminal where the
 /// cursor is — see `backend.rs` for why `Terminal::clear()` would.
 type Screen = Terminal<backend::QuietBackend<CrosstermBackend<std::io::Stdout>>>;
+
+/// The console login's record and lock stamp as they are now.
+fn login_now() -> (embra_boot::console_login::Standing, Option<String>) {
+    use embra_boot::console_login::{DIR, LOCK_PATH, lock_stamp, read};
+    (read(std::path::Path::new(DIR)), lock_stamp(std::path::Path::new(LOCK_PATH)))
+}
+
+/// A key while the console is locked: typed into the passphrase, and
+/// Enter checks it against the record on the blocking pool.
+async fn lock_key(lock: &mut lock::Lock, key: event::KeyEvent) {
+    if lock.key(key) == lock::LockKey::Submit
+        && let Some(typed) = lock.submit(std::time::Instant::now())
+    {
+        let right = tokio::task::spawn_blocking(move || lock::check(&typed, &login_now().0)).await.unwrap_or(false);
+        lock.answered(std::time::Instant::now(), right);
+    }
+}
+
+/// The passphrase, on the screen alone, before the conversation is opened.
+async fn unlock(terminal: &mut Screen, lock: &mut lock::Lock, term_rx: &mut mpsc::Receiver<Event>) -> Result<()> {
+    while lock.locked() {
+        terminal.draw(|f| ui::draw_lock(f, lock))?;
+        tokio::select! {
+            Some(ev) = term_rx.recv() => match ev {
+                Event::Key(key) => lock_key(lock, key).await,
+                Event::Paste(text) => lock.paste(&text),
+                _ => {}
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                let (standing, stamp) = login_now();
+                lock.look(std::time::Instant::now(), &standing, stamp);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Raw mode, and the ratatui terminal for the transport the console is on.
 fn open_screen(web_pty: bool, cols: u16, rows: u16) -> Result<Screen> {
@@ -111,9 +148,23 @@ async fn run_tui(
     override_cols: Option<u16>,
     override_rows: Option<u16>,
 ) -> Result<()> {
-    say!("[TUI]", "opening conversation...");
-    let (in_tx, mut out_rx) = client.open_conversation("").await?;
-    say!("[TUI]", "conversation opened");
+    // The console login: where a passphrase is set, the screen comes up
+    // first and asks for it, and the conversation is opened after it. With
+    // no record, or the login off, the order is as it always was.
+    let web_pty = std::env::var("EMBRA_WEB_PTY").is_ok();
+    let mut lock = {
+        let (standing, stamp) = login_now();
+        lock::Lock::new(std::time::Instant::now(), web_pty, &standing, stamp)
+    };
+    let conversation = if lock.locked() {
+        say!("[TUI]", "the console passphrase is asked first");
+        None
+    } else {
+        say!("[TUI]", "opening conversation...");
+        let opened = client.open_conversation("").await?;
+        say!("[TUI]", "conversation opened");
+        Some(opened)
+    };
 
     // Determine terminal size: CLI override > TIOCGWINSZ > default 80x24
     let (detected_cols, detected_rows) = terminal::size().unwrap_or((0, 0));
@@ -126,7 +177,6 @@ async fn run_tui(
     // Web/PTY console (EMBRA_WEB_PTY=1 — spawned by embra-web with no
     // columns/rows override): the PTY has a real, dynamic winsize driven by
     // xterm.js, so use the size-tracking backend that reflows on resize.
-    let web_pty = std::env::var("EMBRA_WEB_PTY").is_ok();
 
     // Media wave: in-TUI image pane protocol. Resolved BEFORE raw mode
     // and before the event-reader thread because `auto` writes/reads
@@ -176,6 +226,18 @@ async fn run_tui(
         }
     });
 
+    // The conversation, once the passphrase was given where one is asked
+    // for. Its lines go to the log alone now: the screen is up.
+    let (in_tx, mut out_rx) = match conversation {
+        Some(opened) => opened,
+        None => {
+            unlock(&mut terminal_tui, &mut lock, &mut term_rx).await?;
+            tracing::info!("console passphrase given; opening conversation");
+            client.open_conversation("").await?
+        }
+    };
+    let mut next_look = std::time::Instant::now();
+
     // EXPR-01: 3-second polling tick for the expression panel.
     // Separate from the 200ms animation tick so the panel can change while
     // nothing else is happening.
@@ -193,7 +255,19 @@ async fn run_tui(
     // Main event loop
     loop {
         app.trim_history();
-        terminal_tui.draw(|f| ui::draw(f, &mut app))?;
+        // The console login's look, every 200 ms whatever the loop is busy
+        // with: the idle time, a new lock stamp, another passphrase.
+        let now = std::time::Instant::now();
+        if now >= next_look {
+            let (standing, stamp) = login_now();
+            lock.look(now, &standing, stamp);
+            next_look = now + Duration::from_millis(200);
+        }
+        if lock.locked() {
+            terminal_tui.draw(|f| ui::draw_lock(f, &lock))?;
+        } else {
+            terminal_tui.draw(|f| ui::draw(f, &mut app))?;
+        }
 
         if app.should_quit {
             break;
@@ -216,7 +290,13 @@ async fn run_tui(
             // Terminal events
             Some(ev) = term_rx.recv() => {
                 match ev {
-                    Event::Key(key) => handle_key_event(key, &mut app, &in_tx).await?,
+                    // While locked every key goes to the passphrase.
+                    Event::Key(key) if lock.locked() => lock_key(&mut lock, key).await,
+                    Event::Paste(text) if lock.locked() => lock.paste(&text),
+                    Event::Key(key) => {
+                        lock.input(std::time::Instant::now());
+                        handle_key_event(key, &mut app, &in_tx).await?
+                    }
                     // PTY/web mode: xterm.js → embra-web → TIOCSWINSZ →
                     // crossterm Event::Resize, OR a bare SIGWINCH from
                     // embra-web on every browser attach (a same-size
@@ -251,7 +331,10 @@ async fn run_tui(
                     // the mode set, which embra-web sends on every attach; a
                     // serial terminal once `open_screen` set it) or the web
                     // editor's injection.
-                    Event::Paste(s) => apply_paste(&mut app, &s),
+                    Event::Paste(s) => {
+                        lock.input(std::time::Instant::now());
+                        apply_paste(&mut app, &s)
+                    }
                     _ => {}
                 }
             }

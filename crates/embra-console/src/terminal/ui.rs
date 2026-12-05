@@ -11,6 +11,24 @@ use ratatui::{
 use super::render::{self, StyledLine, StyledSegment};
 use super::state::{AppMode, AppState, SetupStep, ShowTools};
 
+/// The serial console while it is locked: the lock alone, nothing of the
+/// conversation.
+pub(crate) fn draw_lock(f: &mut Frame, lock: &super::lock::Lock) {
+    let area = f.area();
+    let mut lines = vec![Line::from(Span::styled("embraOS: this console is locked.", Style::default().add_modifier(Modifier::BOLD))), Line::from("")];
+    if lock.unreadable() {
+        lines.push(Line::from("The console login's record cannot be read, and every console stays locked."));
+        lines.push(Line::from("Restart the machine and choose \"Forget the console passphrase at this boot\" under Diagnostics in the boot menu."));
+    } else {
+        lines.push(Line::from(format!("The console passphrase: {}_", lock.shown())));
+        lines.push(Line::from(lock.said().unwrap_or("").to_string()));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Enter checks it; Esc empties the line.", Style::default().fg(Color::DarkGray))));
+    }
+    let block = Block::default().borders(Borders::ALL).title(" Console login ");
+    f.render_widget(Paragraph::new(Text::from(lines)).block(block).wrap(Wrap { trim: false }), area);
+}
+
 pub fn draw(f: &mut Frame, app: &mut AppState) {
     let available_width = f.area().width.saturating_sub(2) as usize; // minus borders
     // Input height from the same char-wrap packing that renders the text and
@@ -233,6 +251,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &AppState) {
                 SetupStep::ModelSelect | SetupStep::ModelInstall => "Model",
                 SetupStep::Terms => "Terms",
                 SetupStep::License => "License",
+                SetupStep::Login => "Console login",
                 SetupStep::Timezone => "Timezone",
                 SetupStep::Confirm => "Confirm",
             };
