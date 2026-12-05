@@ -439,9 +439,11 @@ fn request_error(base_url: &str, e: reqwest::Error) -> ProviderError {
 ///   `deepseek-r1`/`deepseek-r2` → `"high"`.
 /// - Everything else → `None`. Of the models under evaluation that is
 ///   Qwen3.6, Gemma 4 and Nemotron 3.5 Super, which with nothing sent
-///   think at their highest setting, no level above it; and Inkling 2
+///   think at their highest setting, no level above it; Inkling 2
 ///   Mini on Ollama, which then thinks at `high`, below its `xhigh` and
-///   `max` (`model/renderers/inkling2.go` in Ollama's source).
+///   `max` (`model/renderers/inkling2.go` in Ollama's source); and Qwen4
+///   35B-A3B on Ollama, which then thinks at `high` too, its model card's
+///   own default, below its `xhigh` (`model/renderers/qwen4.go`).
 pub(crate) fn reasoning_effort_for_model(model_id: &str) -> Option<&'static str> {
     let lower = model_id.to_lowercase();
     if OLLAMA_CLOUD_MAX_FAMILIES.iter().any(|f| lower.contains(f)) {
@@ -1580,6 +1582,24 @@ mod tests {
             "nativ-community/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
         ] {
             assert_eq!(reasoning_effort_for_model(model), None, "{model}");
+        }
+    }
+
+    #[test]
+    fn a_model_under_evaluation_without_a_preset_runs_at_its_servers_default() {
+        // Nothing is sent, and Ollama's renderer then takes the model's own
+        // default, `high` for both, below the top of their levels: the
+        // Effort column of the recommended models page says `none (high)`
+        // for each. No ladder is claimed either, so `/effort` neither
+        // hints nor warns.
+        for model in ["inkling-2-mini:26b-a5b-nvfp4", "qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b", "qwen4"] {
+            assert_eq!(reasoning_effort_for_model(model), None, "{model}");
+            assert_eq!(known_effort_ladder(model), None, "{model}");
+        }
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md")).unwrap();
+        for tag in ["inkling-2-mini:26b-a5b-nvfp4", "qwen4:35b-a3b-nvfp4"] {
+            let row = page.lines().find(|line| line.starts_with("| Ollama |") && line.contains(&format!("`{tag}`"))).unwrap_or_else(|| panic!("no row for {tag}"));
+            assert!(row.contains("| none (`high`) | under evaluation |"), "{row}");
         }
     }
 
