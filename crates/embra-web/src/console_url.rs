@@ -17,8 +17,6 @@
 //! from the cards' records as they stand at the request: a lease that came
 //! after the banner was printed is in the menu all the same.
 
-use std::net::IpAddr;
-
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{StatusCode, header};
@@ -31,12 +29,6 @@ use crate::state::AppState;
 
 /// What a caller that is not on this machine is told. Never the token.
 pub const ELSEWHERE: &str = "embraOS web console: the console's URL is shown on the machine's own display only.\n";
-
-/// Whether a connection came from this machine itself: a loopback address,
-/// an IPv4 one mapped into IPv6 included.
-fn on_this_machine(peer: IpAddr) -> bool {
-    peer.to_canonical().is_loopback()
-}
 
 /// The banner's URLs, each with where it works, in the banner's order.
 fn named_urls(token: &str, leases: &[Lease]) -> Value {
@@ -55,7 +47,7 @@ fn named_urls(token: &str, leases: &[Lease]) -> Value {
 }
 
 pub async fn api_console_url(State(st): State<AppState>, ConnectInfo(Peer(peer)): ConnectInfo<Peer>) -> Response {
-    if !on_this_machine(peer.ip()) {
+    if !embra_common::on_this_machine(peer.ip()) {
         return (
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],

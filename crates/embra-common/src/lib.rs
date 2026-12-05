@@ -39,6 +39,15 @@ pub const GRPC_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// download path from it.
 pub const WORKSPACE_ROOT: &str = "/embra/workspace";
 
+/// Whether a connection came from this machine itself: a loopback address,
+/// an IPv4 one mapped into IPv6 included. Read from the peer the listener
+/// accepted, never from a header. embra-web shows the console's URL to such
+/// a caller alone (`console_url.rs`), and apid's REST port answers it its
+/// version and the status (`rest.rs`).
+pub fn on_this_machine(peer: std::net::IpAddr) -> bool {
+    peer.to_canonical().is_loopback()
+}
+
 /// The embra-web route that serves a workspace file for download:
 /// `/api/files/<path under the workspace>`, percent-encoded with the
 /// RFC 3986 unreserved characters and `/` left as they are. `None` for a

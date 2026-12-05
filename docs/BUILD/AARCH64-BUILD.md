@@ -252,12 +252,11 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 
 > **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50002, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
 > and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes;
-> other machines on the host's network reach the web console and nothing else, and only with the URL embraOS printed at boot. apid's REST routes are `/health`,
-> `/version` and `/status` (the brain's status incl. the LLM provider probe; 503 while
-> the brain is away). Test:
+> other machines on the host's network reach the web console and nothing else, and only with the URL embraOS printed at boot. apid's REST port answers `/health`
+> to any caller; `/version` and `/status` (the brain's status incl. the LLM provider
+> probe) answer the machine itself alone, and the host is refused them with 403. Test:
 > ```bash
 > curl http://localhost:8443/health
-> curl http://localhost:8443/status
 > ```
 
 > **Backup & restore:** macOS can't loop-mount the image natively, so
@@ -939,7 +938,7 @@ The regression checklist for this host. Run it after any canonical-build bump:
 2. **Config Wizard + Learning Mode** in the browser at the URL embraOS printed at
    boot (`https://localhost:3345/embraOS?token=…`; accept the embraOS-CA cert) — name, the provider gateway or direct, LLM provider
    + credentials, timezone; full soul-formation conversation; soul sealed.
-3. **REST gateway:** from the host, `curl http://localhost:8443/health` → healthy; `curl http://localhost:8443/status` → `ok:true` with the `services` map.
+3. **REST gateway:** from the host, `curl http://localhost:8443/health` → healthy; `/version` and `/status` answer the machine itself alone (403 from the host), and the `services` map is the web console's status strip.
 4. **Conversation session** — tool dispatch, memory writes to WardSONDB, session
    persistence; `/status` shows WardSONDB connected with populated collections.
 5. **Guardian (embra-guardian-v1):** define a dynamic tool and invoke it — exercises

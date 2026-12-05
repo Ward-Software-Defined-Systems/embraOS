@@ -64,16 +64,19 @@ async fn main() -> anyhow::Result<()> {
             .expect("gRPC server failed");
     });
 
-    // REST server: every interface. It answers three read-only GETs
-    // (`/health`, `/version`, `/status`), and the build guides check a boot
-    // from the host with them through QEMU's forward of this port.
+    // REST server: every interface, so that the build guides can check a
+    // boot from the host through QEMU's forward of this port with
+    // `/health`. `/version` and `/status` answer this machine alone
+    // (`rest.rs`): the router is served with each connection's peer.
     let rest_addr: std::net::SocketAddr = format!("0.0.0.0:{}", config.rest_port).parse()?;
     let rest_router = rest::build_router(backends.clone());
 
     let rest_handle = tokio::spawn(async move {
         info!("REST server listening on {}", rest_addr);
         let listener = tokio::net::TcpListener::bind(rest_addr).await.expect("REST bind failed");
-        axum::serve(listener, rest_router).await.expect("REST server failed");
+        axum::serve(listener, rest_router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .expect("REST server failed");
     });
 
     // Wait for either server to exit (shouldn't happen)
