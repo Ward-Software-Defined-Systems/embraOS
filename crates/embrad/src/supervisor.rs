@@ -1640,7 +1640,7 @@ fn banner_token_note(stored: bool, kiosk: bool) -> String {
     } else {
         "it is shown here only"
     };
-    format!("{token}; the URL is the credential, and {shown}.")
+    format!("{token}; the URL is the credential, with the console passphrase where one is set (/login), and {shown}.")
 }
 
 /// The display console's environment: the console URL with the access
@@ -2369,7 +2369,7 @@ mod web_token_tests {
     fn the_banner_says_whether_the_token_stays_and_where_the_url_is_shown() {
         let kept = banner_token_note(true, false);
         assert!(kept.contains("stays the same across boots") && kept.contains("/web-token rotate"), "{kept}");
-        assert!(kept.ends_with("the URL is the credential, and it is shown here only."), "{kept}");
+        assert!(kept.ends_with("the URL is the credential, with the console passphrase where one is set (/login), and it is shown here only."), "{kept}");
         let unstored = banner_token_note(false, true);
         assert!(unstored.starts_with("This boot's access token") && unstored.contains("the next boot makes another"), "{unstored}");
         assert!(unstored.contains("the display console's menu"), "{unstored}");

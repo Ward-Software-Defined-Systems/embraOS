@@ -1035,4 +1035,21 @@ mod tests {
         assert!(!state_excluded(Path::new("pki/halt_reason")));
         assert!(!state_excluded(Path::new("soul.sha256")));
     }
+
+    /// The console login is the instance's, unlike the access token, which
+    /// is the machine's: a snapshot holds its record and a restore brings it
+    /// back, and so does the host's backup script. A backup from before a
+    /// passphrase was set carries none, and its restore leaves none.
+    #[test]
+    fn a_snapshot_holds_the_console_login_and_a_restore_brings_it_back() {
+        let login = embra_boot::console_login::DIR_NAME;
+        assert_eq!(login, "console-login");
+        assert!(!state_excluded(Path::new(login)), "a snapshot holds the record");
+        assert!(!state_excluded(Path::new(&format!("{login}/{}", embra_boot::console_login::RECORD_NAME))));
+        assert!(!STATE_KEPT_BY_RESTORE.contains(&login), "a restore brings back the backup's, or none");
+        let script = include_str!("../../../scripts/embraos-backup.sh");
+        let own = script.lines().find(|l| l.starts_with("STATE_MACHINE_OWN=(")).expect("the script's list of the machine's own entries");
+        assert!(!own.contains(login), "{own}");
+        assert!(own.contains(embra_boot::web_token::DIR_NAME), "the list read is the one the token is on: {own}");
+    }
 }

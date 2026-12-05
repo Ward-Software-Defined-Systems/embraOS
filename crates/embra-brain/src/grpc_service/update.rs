@@ -359,7 +359,7 @@ const BACKUP_USAGE: &str = "Usage: /backup create [label] | list | restore <name
 /// console's token, and never prints the console's URL.
 pub(super) fn upload_instructions() -> String {
     format!(
-        "A backup comes back through the web console, from a browser on another machine: in the sidebar, /backup with the action upload, then the .tar.gz that was downloaded. The machine checks the archive while it arrives; a file that is not a backup of embraOS, a damaged one or one cut short is refused, and nothing of it is kept. Taken in, it is listed by /backup list as uploaded and restored like any other: /backup restore <name> and /reboot now, which are answered during setup too, or the boot menu's Restore entry. Its name is the file's without .tar.gz, or the one typed in the form. Without a browser, the same route takes the file from the command line of another machine: curl -T <file>.tar.gz 'https://<this machine>:3345{BACKUP_ROUTE}<name>?token=<the console's token>', with --cacert <this machine's CA certificate>, or -k to accept the console's certificate unseen: it is from this machine's own CA."
+        "A backup comes back through the web console, from a browser on another machine: in the sidebar, /backup with the action upload, then the .tar.gz that was downloaded. The machine checks the archive while it arrives; a file that is not a backup of embraOS, a damaged one or one cut short is refused, and nothing of it is kept. Taken in, it is listed by /backup list as uploaded and restored like any other: /backup restore <name> and /reboot now, which are answered during setup too, or the boot menu's Restore entry. Its name is the file's without .tar.gz, or the one typed in the form. Without a browser, the same route takes the file from the command line of another machine: curl -T <file>.tar.gz 'https://<this machine>:3345{BACKUP_ROUTE}<name>?token=<the console's token>', with --cacert <this machine's CA certificate>, or -k to accept the console's certificate unseen: it is from this machine's own CA. Where a console passphrase is set, curl logs in first and keeps the session: curl -c cookies -H 'Content-Type: application/json' --data @- 'https://<this machine>:3345/api/login?token=<the console's token>', with {{\"passphrase\": \"…\"}} typed on its input, then -b cookies on the upload."
     )
 }
 
@@ -1061,13 +1061,14 @@ mod backup_tests {
     #[test]
     fn the_upload_command_says_how_and_prints_no_address_or_token_of_its_own() {
         let said = upload_instructions();
-        for expected in ["the action upload", "/api/backups/<name>", "/backup restore <name>", "is refused", "token=<the console's token>", "https://<this machine>:3345"] {
+        for expected in ["the action upload", "/api/backups/<name>", "/backup restore <name>", "is refused", "token=<the console's token>", "https://<this machine>:3345", "/api/login", "-b cookies"] {
             assert!(said.contains(expected), "missing {expected:?}: {said}");
         }
         assert!(BACKUP_USAGE.contains("| upload |") && BACKUP_USAGE.contains("/backup upload says how"));
         // The route the console serves, as embra-web names it.
         let web = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-web/src/server.rs")).expect("embra-web's routes");
         assert!(web.contains("\"/api/backups/{name}\"") && web.contains("put(crate::backups::api_backup_put)"), "embra-web takes a PUT on the backups route");
+        assert!(web.contains("\"/api/login\"") && web.contains(".post(crate::login::api_login_post)"), "embra-web takes the passphrase at the route the hint names");
     }
 }
 

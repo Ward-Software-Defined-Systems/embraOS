@@ -7,7 +7,8 @@
 //! another machine cannot be pointed at the console without them. This
 //! route gives them to the display console's own browser and to nobody
 //! else. Its caller has passed the token gate like every other (`access.rs`),
-//! so it holds the token it is shown; and its connection comes from this
+//! and the console login where a passphrase is set (`login.rs`), so it holds
+//! the token it is shown; and its connection comes from this
 //! machine itself, a loopback peer, as cog's does (`https://127.0.0.1:3345`).
 //! A browser elsewhere is refused: it has the URL it came by, and a script
 //! on its page gets no way to read the token the HttpOnly cookie keeps from

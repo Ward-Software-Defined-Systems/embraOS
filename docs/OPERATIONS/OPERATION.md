@@ -38,6 +38,22 @@ In Learning Mode a call that fails ends no phase: the phase stays where it was, 
 
 **Deleting a session** is a conversation, not a keystroke: `/sessions delete <name>` has the intelligence summarize the session and ask why you're removing it. Your reply is the reason and the approval: durable learnings are preserved to the knowledge graph (`remember`) as memories of that session, and only then does the system soft-delete it. The system then records the deletion and your reason as a memory, linked to what was preserved; the session's summary goes with the session. Deletion is soft for 7 days — the session leaves the listings (`/sessions` ends with one line that names the deleted sessions still in their grace period) and can't be attached, but `/sessions restore <name>` brings it back intact until the database's TTL reaper removes the data for good. Any slash command during the flow cancels it (but for the four the console answers itself, `/help`, `/ml`, `/media` and `/show-tools`, and for `/stop`, which is no command to the brain but a call of its own); a declining reply aborts it; the `learning` session (the sealed identity record) can never be deleted.
 
+## The console login
+
+Every console of embraOS asks for the console passphrase where one is set, beside the URL's token: the display console, a browser's page, the phone's page, and the serial console on a boot with `embra.tui=1`. The first boot asks for it after the licence's question (set one, typed twice, or none on this machine), and a machine that has none is asked once a boot at its first console, with a choice that asks again at the next boot. `/login` says how it stands; `/login set`, `/login passphrase` and `/login off` set it, change it and turn it off, the last two with the current passphrase ([COMMAND-REFERENCE.md](COMMAND-REFERENCE.md)). A passphrase has at least 8 characters, does not begin with `/` and is never typed after a command: it is asked for as a secret.
+
+- **Locking.** A console locks itself after 30 minutes without input (`/lock after <minutes>|never` changes the time for the machine). `/lock`, and the **Lock** control of the web console and of the phone's services sheet, lock every console at once. Typing, a command, a takeover and an upload count as input; a status poll and an open page do not.
+- **Logging in.** A locked page shows the login: one field. After three wrong answers in a row from one address each further answer waits a second, doubling to thirty; nobody is locked out. A browser's session lasts until the idle time, a lock, or a change of the passphrase.
+- **Where it is kept.** The passphrase's Argon2id hash and the idle time are on STATE (`/embra/state/console-login/record`), which no tool reads. The record is the instance's: a backup carries it and a restore brings it back.
+- **A forgotten passphrase.** Restart the machine and choose **Forget the console passphrase at this boot** under **Diagnostics** in the boot menu (`embra.loginreset=1`): the record is removed before any service starts, and the next console is asked to set one.
+
+What each layer stops:
+
+| Layer | Stops | Does not stop |
+|---|---|---|
+| The URL's token | Someone on the network who does not have the URL | Anyone who has seen the URL; anyone at the display |
+| The console passphrase | Someone at a console that was left open or left alone | Someone who can restart the machine from its boot menu: the reset entry, the serial TUI's entry, the other slot while it holds a release from before the login, or another system started from it reads an unencrypted disk |
+
 ## Keyboard Shortcuts
 
 **embraOS TUI** — in-conversation:

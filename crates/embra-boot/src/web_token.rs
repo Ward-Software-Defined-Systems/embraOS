@@ -1,7 +1,9 @@
 //! The web console's access token, kept on STATE.
 //!
 //! Every request to the web console carries the token (embra-web's
-//! `access.rs`). embrad makes it once, stores it here and hands it to
+//! `access.rs`), and while a console passphrase is set the sockets and the
+//! routes under `/api/` want a session as well (`console_login`, embra-web's
+//! `login.rs`). embrad makes it once, stores it here and hands it to
 //! embra-web and to the display console at every boot, so the console's URL
 //! stays the same across boots and a bookmark keeps working. The operator
 //! asks for a new one with `/web-token rotate`: the brain writes the request

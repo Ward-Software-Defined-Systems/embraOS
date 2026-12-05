@@ -115,7 +115,7 @@ handed to the VM (`EMBRA_USB_HOST`), the VM's memory, processors and processor m
 (`EMBRA_MEMORY`, `EMBRA_CPUS`, `EMBRA_CPU`), the firmware pair and the display
 switches (the note below says what `EMBRA_VNC=1` meets on a Mac).
 
-Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (name, the provider gateway or direct, LLM
+Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (the licence's question, the console passphrase, name, the provider gateway or direct, LLM
 provider + credentials, timezone), then Learning Mode forms and seals the soul.
 Once the soul is sealed, run `/embeddings backfill` once: the seed knowledge packs
 load before the wizard writes a configuration, so their nodes have no vectors until
