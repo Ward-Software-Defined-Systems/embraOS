@@ -457,6 +457,24 @@ impl Cmdline {
         gpu
     }
 
+    /// `embra.nativedraft=on`: the model server drafts tokens from the block
+    /// a model's file carries for that (`NativeModel::drafts`) and checks a
+    /// draft in one step (llama.cpp's `--spec-type draft-mtp`). Off without
+    /// the word: on a processor a model writes slower with it, so it is for
+    /// a GPU that holds the model. The last `on` or `off` wins, any other
+    /// value is ignored.
+    pub fn native_draft(&self) -> bool {
+        let mut draft = false;
+        for t in &self.tokens {
+            match t.as_str() {
+                "embra.nativedraft=on" => draft = true,
+                "embra.nativedraft=off" => draft = false,
+                _ => {}
+            }
+        }
+        draft
+    }
+
     /// `embra.kbd=<layout>`, the display console's keyboard layout; the
     /// last non-empty value.
     pub fn keyboard_layout(&self) -> Option<&str> {
@@ -606,6 +624,17 @@ mod tests {
         assert!(!Cmdline::parse("embra.nativegpu=off").native_gpu());
         assert!(Cmdline::parse("embra.nativegpu=off embra.nativegpu=on").native_gpu(), "the last word wins");
         assert!(Cmdline::parse("embra.nativegpu=0").native_gpu(), "a value that is neither is ignored");
+    }
+
+    #[test]
+    fn embra_nativedraft_on_asks_for_the_draft_and_no_word_asks_for_none() {
+        assert!(!Cmdline::parse("quiet").native_draft(), "without the knob no draft: a processor writes slower with one");
+        assert!(Cmdline::parse("embra.nativedraft=on").native_draft());
+        assert!(!Cmdline::parse("embra.nativedraft=on embra.nativedraft=off").native_draft(), "the last word wins");
+        assert!(!Cmdline::parse("embra.nativedraft=1").native_draft(), "a value that is neither is ignored");
+        assert!(!Cmdline::parse("embra.nativegpu=on").native_draft(), "another knob's word is not this one's");
+        let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
+        assert!(menu.contains("echo \"  embra.nativedraft=on "), "the boot menu's list of knobs");
     }
 
     /// Both boot menus read the machine's SMBIOS OEM string for the

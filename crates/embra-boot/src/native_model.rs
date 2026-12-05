@@ -319,6 +319,11 @@ pub struct NativeModel {
     pub largest_context: u32,
     /// What the model server takes with it, as measured.
     pub memory: Memory,
+    /// Whether the file carries a block for drafting tokens ahead of the
+    /// model (`<architecture>.nextn_predict_layers` in the file's own
+    /// metadata), which the model server uses in a boot that asks for it
+    /// (`embra.nativedraft=on`) and leaves unread otherwise.
+    pub drafts: bool,
 }
 
 /// The checkpoints a prompt keeps at most: positions the server can return
@@ -419,6 +424,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
         default_context: DEFAULT_CONTEXT,
         largest_context: 262_144,
         memory: Memory { at_32768: 3_780, per_32768: 1_025, images: 646, first_image: 315, checkpoint: 51, state_per_1024: 33 },
+        drafts: true,
     },
     NativeModel {
         id: "qwen3.5-9b",
@@ -442,6 +448,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
         default_context: DEFAULT_CONTEXT,
         largest_context: 262_144,
         memory: Memory { at_32768: 6_039, per_32768: 1_026, images: 880, first_image: 353, checkpoint: 51, state_per_1024: 33 },
+        drafts: true,
     },
     NativeModel {
         id: "qwen3.8-27b",
@@ -467,6 +474,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
         default_context: DEFAULT_CONTEXT,
         largest_context: 262_144,
         memory: Memory { at_32768: 17_586, per_32768: 2_050, images: 889, first_image: 587, checkpoint: 150, state_per_1024: 65 },
+        drafts: true,
     },
     NativeModel {
         id: "inkling-2-mini",
@@ -490,6 +498,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
         default_context: DEFAULT_CONTEXT,
         largest_context: 1_048_576,
         memory: Memory { at_32768: 17_887, per_32768: 1_025, images: 614, first_image: 154, checkpoint: 164, state_per_1024: 32 },
+        drafts: false,
     },
     NativeModel {
         id: "qwen4-35b-a3b",
@@ -513,6 +522,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
         default_context: DEFAULT_CONTEXT,
         largest_context: 1_048_576,
         memory: Memory { at_32768: 21_621, per_32768: 800, images: 863, first_image: 323, checkpoint: 64, state_per_1024: 26 },
+        drafts: true,
     },
 ];
 
@@ -2240,6 +2250,19 @@ mod tests {
     /// there as the operator reads it, with the repository of its maker
     /// that it was made from. The text is the operator's; a model that
     /// joins waits here for his line.
+    /// Which files carry a block for drafting, as each file's own metadata
+    /// says (`nextn_predict_layers` 1 in the four Qwen files, the key
+    /// absent from Inkling 2 Mini's; read with llama.cpp's gguf-py). The
+    /// model server is given the draft's argument for these and for no
+    /// other: it ends at its start when asked to draft with a file that
+    /// has no such block.
+    #[test]
+    fn the_models_that_draft_are_the_ones_whose_files_carry_the_block() {
+        let drafting: Vec<&str> = CATALOGUE.iter().filter(|model| model.drafts).map(|model| model.id).collect();
+        assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"]);
+        assert!(!by_id("inkling-2-mini").unwrap().drafts);
+    }
+
     #[test]
     fn the_licences_schedule_names_every_model_of_the_catalogue() {
         let text = include_str!("../../../LICENSE");

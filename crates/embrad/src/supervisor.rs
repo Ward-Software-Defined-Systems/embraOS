@@ -185,7 +185,7 @@ impl Supervisor {
             web_token_rotation_failed: false,
             boot_stdio: None,
             services: Vec::new(),
-            model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()),
+            model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()).drafting(cmdline.native_draft()),
             cmdline,
             kiosk: false,
             kiosk_card: None,

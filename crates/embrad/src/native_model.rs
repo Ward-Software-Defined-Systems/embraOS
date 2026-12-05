@@ -405,6 +405,9 @@ pub(crate) struct Keeper {
     /// A server on a GPU ended before it answered: the next start of these
     /// settings is on the processor.
     gpu_failed: bool,
+    /// The boot asks for the draft (`embra.nativedraft=on`): a model whose
+    /// file carries the block is started with [`draft_args`].
+    draft: bool,
 }
 
 /// The server's arguments: one file, one name, one window, one slot, on
@@ -449,6 +452,20 @@ pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool, device: 
     .map(|s| s.to_string())
     .chain(if images { image_args(wanted, paths) } else { Vec::new() })
     .collect()
+}
+
+/// What the server is told more in a boot that asks for the draft
+/// (`embra.nativedraft=on`), for a model whose file carries the block
+/// (`NativeModel::drafts`): the model drafts tokens ahead of itself from
+/// that block and checks a draft in one step, with llama.cpp's own number
+/// of tokens a draft. Nothing for another model, whose server would end at
+/// its start. A boot has to ask because a draft wrote slower wherever it was
+/// measured but once: Qwen4 35B-A3B on a processor (every setting of the
+/// draft slower than none), the same model shared between a 12 GB GPU and
+/// the processor (3.6 to 18 tokens a second against 23 to 30), and the 4B
+/// whole on that GPU as fast as without, faster in one long answer.
+pub(crate) fn draft_args(model: &native::NativeModel) -> Vec<String> {
+    if model.drafts { vec!["--spec-type".to_string(), "draft-mtp".to_string()] } else { Vec::new() }
 }
 
 /// What the server is told of the model's image file: the file, and how
@@ -583,7 +600,14 @@ impl Keeper {
             reasked_for_start: 0,
             ended_once: false,
             gpu_failed: false,
+            draft: false,
         }
+    }
+
+    /// Whether this boot asks for the draft (`Cmdline::native_draft`).
+    pub(crate) fn drafting(mut self, draft: bool) -> Self {
+        self.draft = draft;
+        self
     }
 
     /// The server's process.
@@ -897,9 +921,11 @@ impl Keeper {
         // The GPU the program listed first by `chosen_device`, unless the
         // line says no GPU or one ended before it answered.
         let device = if self.gpu && !self.gpu_failed { self.devices.as_deref().and_then(native::chosen_device).cloned() } else { None };
+        let drafts = self.draft && wanted.model.drafts;
         let mut command = server_program(&self.paths.server);
         command
             .args(server_args(&wanted, &self.paths, images, device.as_ref()))
+            .args(if self.draft { draft_args(wanted.model) } else { Vec::new() })
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -912,12 +938,13 @@ impl Keeper {
                     warn!("native model: the kernel was not told to end the model server first ({e})");
                 }
                 info!(
-                    "native model: started {} for {} with a window of {} tokens, {}, {} (pid {:?})",
+                    "native model: started {} for {} with a window of {} tokens, {}, {}{} (pid {:?})",
                     self.paths.server.display(),
                     wanted.model.id,
                     wanted.context,
                     if images { "with its image file" } else { "to read text alone: its image file is not installed" },
                     device_words(device.as_ref()),
+                    if drafts { ", drafting from its own block (embra.nativedraft=on)" } else { "" },
                     child.id()
                 );
                 self.server = Some(Server { child, wanted, images, ready: false, device });
@@ -1828,6 +1855,34 @@ mod tests {
         assert_eq!((device.name.as_str(), device.unified, device.total_mib), ("Vulkan0", true, 98304));
         assert_eq!(rig.questions(), 1, "the list is asked for once");
         keeper.stop().await;
+    }
+
+    /// `embra.nativedraft=on`: a model whose file carries the block is
+    /// started with the draft's two words after every other argument, and
+    /// a boot without the word starts it as before. A model whose file has
+    /// no such block is given none in either boot.
+    #[tokio::test]
+    async fn embra_nativedraft_on_starts_a_model_that_carries_the_block_with_the_draft() {
+        assert!(MODEL.drafts, "the rig's model carries the block");
+        assert_eq!(draft_args(MODEL), ["--spec-type", "draft-mtp"]);
+        let inkling = native::by_id("inkling-2-mini").unwrap();
+        assert!(draft_args(inkling).is_empty(), "a file without the block is asked for no draft");
+        for (asked, tag) in [(true, "draft"), (false, "nodraft")] {
+            let rig = Rig::new(tag, "exec sleep 30");
+            rig.want(Some(&Wanted::new(MODEL)));
+            let mut keeper = Keeper::with_paths(true, false, rig.paths.clone()).drafting(asked);
+            keeper.backend_ticks_max = u32::MAX;
+            keeper.tick().await;
+            rig.started(1).await;
+            let plain = server_args(&Wanted::new(MODEL), &rig.paths, false, None);
+            let mut expected = plain.clone();
+            if asked {
+                expected.extend(draft_args(MODEL));
+            }
+            assert_eq!(rig.args(), expected, "asked: {asked}");
+            assert_eq!(rig.args().iter().any(|a| a == "--spec-type"), asked);
+            keeper.stop().await;
+        }
     }
 
     /// `embra.nativegpu=off`: no wait and no GPU, on the same machine.
