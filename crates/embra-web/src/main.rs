@@ -24,6 +24,7 @@ mod media;
 mod models;
 mod config;
 mod console_url;
+mod login;
 mod metrics;
 mod pty_bridge;
 mod server;
@@ -123,7 +124,12 @@ async fn main() -> anyhow::Result<()> {
         model_terms: Arc::from(std::path::Path::new(models::MODEL_TERMS)),
         model_upload: Arc::new(tokio::sync::Mutex::new(())),
         trust_addr: cfg.trust_addr.clone(),
+        // The console login (`login.rs`): its record on STATE and the lock
+        // stamp on `/run`, read at each request; its keeper looks once a
+        // second.
+        login: login::Gate::new(embra_boot::console_login::DIR, embra_boot::console_login::LOCK_PATH),
     };
+    tokio::spawn(login::keep(state.login.clone()));
 
     server::serve(&cfg, state, server_config).await
 }

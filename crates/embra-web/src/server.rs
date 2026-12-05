@@ -3,7 +3,8 @@
 //!
 //! The router: the four sockets, the `/api/*` doors and the embedded
 //! frontend under `/embraOS` (`assets.rs`), every route behind the token
-//! gate (`access.rs`).
+//! gate (`access.rs`), and the sockets and the doors behind the console
+//! login as well while a passphrase is set (`login.rs`).
 
 use std::io;
 use std::net::SocketAddr;
@@ -127,12 +128,22 @@ impl Connected<axum::serve::IncomingStream<'_, RustlsListener>> for Peer {
     }
 }
 
-pub async fn serve(
-    cfg: &WebConfig,
-    state: AppState,
-    server_config: ServerConfig,
-) -> anyhow::Result<()> {
-    let app = Router::new()
+/// The router over plain TCP, for the tests that open a socket through it.
+#[cfg(test)]
+impl Connected<axum::serve::IncomingStream<'_, TcpListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+/// The routes. While a console passphrase is set, every socket and every
+/// `/api/` route but the login's wants a session (`login::require_session`,
+/// a route layer, so it runs for these routes alone); the login's two routes
+/// and the fallback (the page and its assets) are served on the token alone,
+/// since the page is what shows the login. The token's layer is outermost
+/// and is asked first, of every request.
+pub(crate) fn router(state: AppState) -> Router {
+    let guarded = Router::new()
         .route("/ws/terminal", get(ws_terminal))
         .route("/ws/chat", get(ws_chat))
         .route("/ws/activity", get(ws_activity))
@@ -179,11 +190,37 @@ pub async fn serve(
         .route("/api/console-url", get(api_console_url))
         // The CA certificate, for a browser to import once (`ca.rs`).
         .route("/api/ca.crt", get(api_ca_cert))
+        // The page's Lock control: every console locks. It wants a session
+        // like the rest: a lock from someone without the passphrase would
+        // lock the operator out again and again.
+        .route("/api/lock", post(crate::login::api_lock))
+        // The page's ping on the operator's keys, pointer and touch: input,
+        // so the session's idle time starts again.
+        .route("/api/activity", post(crate::login::api_activity))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::login::require_session));
+    Router::new()
+        .merge(guarded)
+        // The login itself, on the token alone: how it stands, and the
+        // passphrase.
+        .route(
+            "/api/login",
+            get(crate::login::api_login_get)
+                .post(crate::login::api_login_post)
+                .layer(DefaultBodyLimit::max(crate::login::LOGIN_BODY_LIMIT)),
+        )
         .fallback(static_handler)
         // The gate (`access.rs`) over every route and the fallback: the
         // access token in the query once, the cookie after, 401 otherwise.
         .layer(axum::middleware::from_fn_with_state(state.clone(), access::require_token))
-        .with_state(state);
+        .with_state(state)
+}
+
+pub async fn serve(
+    cfg: &WebConfig,
+    state: AppState,
+    server_config: ServerConfig,
+) -> anyhow::Result<()> {
+    let app = router(state);
 
     let addr = format!("0.0.0.0:{}", cfg.port);
     let tcp = TcpListener::bind(&addr).await?;

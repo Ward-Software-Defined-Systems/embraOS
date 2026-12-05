@@ -1693,7 +1693,9 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tonic",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

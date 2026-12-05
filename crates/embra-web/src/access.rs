@@ -7,7 +7,9 @@
 //! WebSocket handshakes included, is let through on the cookie; anything
 //! else on `:3345` gets 401. The token is 128 bits as 32 lowercase hex
 //! characters, compared over its whole length whatever matches. The
-//! arbiter keeps its role: who types, among those who hold the token.
+//! arbiter keeps its role: who types, among those who hold the token. While
+//! a console passphrase is set, the sockets and the routes under `/api/`
+//! want a session as well (`login.rs`): the token is asked first.
 //!
 //! The cookie is `SameSite=Strict`, which keeps it from a page on another
 //! site; a page on another port of the same host is the same site, gets the
@@ -65,7 +67,7 @@ pub fn startup_line(from_env: bool, port: u16, token: &str) -> String {
 /// Compared over the whole length whatever matches: no early return on a
 /// byte, so the time taken says nothing about where the first difference
 /// is. The lengths may differ, and that is visible; the token's is fixed.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -225,7 +227,7 @@ pub fn admit(method: &Method, uri: &Uri, headers: &HeaderMap, expected: &str) ->
     Decision::Pass
 }
 
-fn refusal(status: StatusCode, notice: &'static str) -> Response {
+pub(crate) fn refusal(status: StatusCode, notice: &'static str) -> Response {
     (
         status,
         [

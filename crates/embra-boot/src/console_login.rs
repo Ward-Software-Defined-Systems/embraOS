@@ -17,7 +17,8 @@
 //!
 //! The lock signal is a stamp on the boot's `/run`, sixteen fresh hex
 //! characters a lock. A console that sees the stamp change locks: `/lock`
-//! writes one, and so does every change of the record.
+//! and the web page's Lock control write one. A passphrase set, changed or
+//! turned off locks the consoles by itself: each reads the record.
 
 use std::io;
 use std::path::Path;

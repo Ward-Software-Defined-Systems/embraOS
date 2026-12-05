@@ -14,12 +14,14 @@
 //! the TUI only emits diffs, so a new tab would otherwise stay blank until
 //! a real window resize.
 
+use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 
+use crate::login::Admission;
 use crate::state::AppState;
 
 /// Sent to every browser as it attaches, before any console output. The
@@ -84,8 +86,9 @@ fn key_to_bytes(code: &str) -> Option<&'static [u8]> {
 pub async fn ws_terminal(
     ws: WebSocketUpgrade,
     State(st): State<AppState>,
+    Extension(admission): Extension<Admission>,
 ) -> Response {
-    bounded(ws).on_upgrade(move |socket| handle_socket(socket, st))
+    bounded(ws).on_upgrade(move |socket| handle_socket(socket, st, admission))
 }
 
 /// A frame from the browser, as the gate reads it.
@@ -101,6 +104,15 @@ enum TerminalAction {
     Resize { cols: u16, rows: u16, xpixel: u16, ypixel: u16 },
     Takeover,
     Nothing,
+}
+
+impl TerminalAction {
+    /// Whether the action is the operator's input for the console login's
+    /// idle time (`login.rs`): typing and a takeover. A resize is the
+    /// browser's, and an observer's dropped frame is nothing.
+    fn is_input(&self) -> bool {
+        matches!(self, TerminalAction::Write(_) | TerminalAction::Takeover)
+    }
 }
 
 /// The writer's gate, pure: raw bytes, typed input, a key and a resize
@@ -125,8 +137,9 @@ fn terminal_action(frame: TerminalFrame, writer: bool) -> TerminalAction {
     }
 }
 
-async fn handle_socket(socket: WebSocket, st: AppState) {
+async fn handle_socket(socket: WebSocket, st: AppState, admission: Admission) {
     let (mut sender, mut receiver) = socket.split();
+    let mut ended = admission.clone();
     let mut output = st.bridge.subscribe();
     let (id, mut ctrl_rx) = st.arbiter.connect();
     // The receipt lines (Embra #21): a browser attaching, taking over and
@@ -143,7 +156,9 @@ async fn handle_socket(socket: WebSocket, st: AppState) {
     st.bridge.repaint();
 
     // To-client: one task owns the WS sink, multiplexing PTY output
-    // (binary, all roles) and arbiter role frames (text).
+    // (binary, all roles) and arbiter role frames (text), and closes the
+    // socket when the console login ends its session. It answers why it
+    // ended.
     let mut to_client = tokio::spawn(async move {
         // The terminal mode the console set before this browser was
         // listening, ahead of the repaint bytes (see ATTACH_PREAMBLE).
@@ -152,7 +167,7 @@ async fn handle_socket(socket: WebSocket, st: AppState) {
             .await
             .is_err()
         {
-            return;
+            return "the output side closed";
         }
         loop {
             tokio::select! {
@@ -178,8 +193,13 @@ async fn handle_socket(socket: WebSocket, st: AppState) {
                     }
                     None => break,
                 },
+                () = ended.ended() => {
+                    let _ = sender.send(crate::login::lock_close()).await;
+                    return "the console login ended the session";
+                }
             }
         }
+        "the output side closed"
     });
 
     // From-client: writer-gated input; takeover from anyone. The task
@@ -206,7 +226,11 @@ async fn handle_socket(socket: WebSocket, st: AppState) {
                 Message::Close(_) => break "the browser closed",
                 _ => continue,
             };
-            match terminal_action(frame, arbiter.is_writer(id)) {
+            let action = terminal_action(frame, arbiter.is_writer(id));
+            if action.is_input() {
+                admission.touch();
+            }
+            match action {
                 TerminalAction::Write(bytes) => {
                     forwarded += bytes.len();
                     bridge.write_input(bytes).await
@@ -223,9 +247,9 @@ async fn handle_socket(socket: WebSocket, st: AppState) {
     });
 
     tokio::select! {
-        _ = &mut to_client => {
+        ended = &mut to_client => {
             from_client.abort();
-            tracing::info!(client = id, reason = "the output side closed", "terminal detached");
+            tracing::info!(client = id, reason = ended.unwrap_or("the output task failed"), "terminal detached");
         }
         ended = &mut from_client => {
             to_client.abort();
@@ -280,5 +304,24 @@ mod gate_tests {
         assert_eq!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), arb.is_writer(b)), TerminalAction::Write(b"x".to_vec()));
         assert_eq!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), arb.is_writer(a)), TerminalAction::Nothing);
         assert_eq!(terminal_action(TerminalFrame::Control(ClientControl::Key { code: "NoSuchKey".into() }), true), TerminalAction::Nothing);
+    }
+
+    /// The console login's idle time starts again on the operator's input
+    /// alone: a chat message or command, a terminal's typing and its
+    /// takeover. A chat's attach (sent at every connection), a resize and an
+    /// observer's dropped frame are not input.
+    #[test]
+    fn an_attach_frame_is_no_input_and_a_message_is() {
+        use crate::chat_bridge::ClientMsg;
+        assert!(!ClientMsg::Attach { session: String::new() }.is_input());
+        assert!(ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] }.is_input());
+        assert!(ClientMsg::Slash { command: "status".into(), args: String::new() }.is_input());
+        let resize = || TerminalFrame::Control(ClientControl::Resize { cols: 100, rows: 30, xpixel: 0, ypixel: 0 });
+        assert!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), true).is_input());
+        assert!(terminal_action(TerminalFrame::Control(ClientControl::Key { code: "Enter".into() }), true).is_input());
+        assert!(terminal_action(TerminalFrame::Control(ClientControl::Takeover), false).is_input());
+        assert!(!terminal_action(TerminalFrame::Binary(b"x".to_vec()), false).is_input(), "an observer's bytes");
+        assert!(!terminal_action(resize(), true).is_input());
+        assert!(!terminal_action(resize(), false).is_input());
     }
 }

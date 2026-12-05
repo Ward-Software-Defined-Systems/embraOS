@@ -17,6 +17,7 @@
 //! affected message is skipped — only stream-level failures terminate
 //! the connection.
 
+use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
@@ -30,14 +31,16 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 
 use crate::chat_bridge::{ClientMsg, ServerMsg, brain_to_server_msg};
+use crate::login::Admission;
 use crate::state::AppState;
 
-pub async fn ws_chat(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
-    crate::ws::bounded(ws).on_upgrade(move |socket| handle_chat_socket(socket, st))
+pub async fn ws_chat(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(admission): Extension<Admission>) -> Response {
+    crate::ws::bounded(ws).on_upgrade(move |socket| handle_chat_socket(socket, st, admission))
 }
 
-async fn handle_chat_socket(socket: WebSocket, st: AppState) {
+async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admission) {
     let (mut sender, mut receiver) = socket.split();
+    let mut ended = admission.clone();
 
     // Parse the apid address into a tonic Endpoint up-front. Address
     // shape is validated by the operator at boot, so a failure here
@@ -83,10 +86,17 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState) {
     // kind and size, the chat detached — never the text.
     tracing::info!("chat attached");
 
-    // gRPC → WS.
+    // gRPC → WS, until the console login ends the session.
     let mut to_client = tokio::spawn(async move {
         loop {
-            match resp_stream.message().await {
+            let next = tokio::select! {
+                next = resp_stream.message() => next,
+                () = ended.ended() => {
+                    let _ = sender.send(crate::login::lock_close()).await;
+                    return "the console login ended the session";
+                }
+            };
+            match next {
                 Ok(Some(apid_resp)) => {
                     let frame = match translate_apid_payload(&apid_resp.payload) {
                         Ok(Some(frame)) => frame,
@@ -111,6 +121,7 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState) {
                 }
             }
         }
+        "the gateway's side ended"
     });
 
     // WS → gRPC. Drops `req_tx` on exit, which closes the request
@@ -126,6 +137,9 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState) {
                         continue;
                     };
                     tracing::info!(kind = %client_msg.kind(), bytes = t.len(), "chat message received");
+                    if client_msg.is_input() {
+                        admission.touch();
+                    }
                     if req_tx.send(client_msg.into_proto()).await.is_err() {
                         break; // request stream closed
                     }
@@ -139,9 +153,9 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState) {
     // Either direction terminating tears down the other — symmetric
     // shutdown.
     let side = tokio::select! {
-        _ = &mut to_client => {
+        ended = &mut to_client => {
             from_client.abort();
-            "the gateway's side ended"
+            ended.unwrap_or("the gateway's task failed")
         }
         _ = &mut from_client => {
             to_client.abort();

@@ -1,0 +1,493 @@
+//! The console login on the web console: the layer over the router, the
+//! login route, the keeper, and the sockets a session holds.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode, header};
+use embra_boot::console_login::{self, Idle, Standing};
+use embra_tools_core::login::{Cost, hash_with};
+use futures_util::StreamExt;
+use tower::ServiceExt;
+
+use super::*;
+use crate::server::Peer;
+use crate::state::AppState;
+
+const T: &str = "0123456789abcdef0123456789abcdef";
+const PASSPHRASE: &str = "open sesame now";
+const SMALL: Cost = Cost { kib: 64, passes: 1, lanes: 1 };
+
+/// A passphrase's record in the directory, hashed at a small cost: the hash.
+fn set_passphrase(dir: &Path, passphrase: &str, idle: Idle) -> String {
+    let hash = hash_with(passphrase, b"sixteen salt b's", SMALL).unwrap();
+    console_login::write(dir, &Standing::Set { hash: hash.clone(), idle, at: 1 }).unwrap();
+    hash
+}
+
+fn cookies(session: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut value = format!("embra_token={T}");
+    if let Some(id) = session {
+        value.push_str(&format!("; {SESSION_COOKIE}={id}"));
+    }
+    headers.insert(header::COOKIE, value.parse().unwrap());
+    headers
+}
+
+fn request(method: Method, path: &str, cookie: &str, body: Body) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(path).header(header::HOST, "localhost:3345");
+    if !cookie.is_empty() {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let mut req = builder.body(body).unwrap();
+    let peer: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(Peer(peer)));
+    req
+}
+
+/// What the router answers, under an outer deadline: a handler that hangs
+/// fails the test instead of holding it.
+async fn send(state: &AppState, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+    let resp = tokio::time::timeout(Duration::from_secs(60), crate::server::router(state.clone()).oneshot(req))
+        .await
+        .expect("the router answers within the deadline")
+        .unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let body = tokio::time::timeout(Duration::from_secs(60), axum::body::to_bytes(resp.into_body(), 1 << 20))
+        .await
+        .map(|b| b.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default())
+        .unwrap_or_default();
+    (status, headers, body)
+}
+
+/// Every route of `server::router` with its first method, read from the
+/// source, each parameter given a value: a route added later is classified
+/// by the tests below without being named in them.
+fn routes() -> Vec<(Method, String)> {
+    let source = include_str!("../server.rs");
+    let start = source.find("pub(crate) fn router(").expect("the router's function");
+    let body = &source[start..start + source[start..].find("\n}\n").expect("its end")];
+    let mut found = Vec::new();
+    for piece in body.split(".route(").skip(1) {
+        let piece = piece.trim_start();
+        let path = piece.strip_prefix('"').and_then(|p| p.split_once('"')).map(|(p, _)| p).expect("a quoted path");
+        let after = piece[path.len() + 2..].trim_start().strip_prefix(',').expect("a comma after the path").trim_start();
+        let method = match after.split('(').next().map(str::trim) {
+            Some("get") => Method::GET,
+            Some("post") => Method::POST,
+            Some("put") => Method::PUT,
+            other => panic!("{path}: a method the test does not know: {other:?}"),
+        };
+        let path = path.replace("{*path}", "notes.txt").replace("{id}", "x1").replace("{name}", "b1");
+        found.push((method, path));
+    }
+    assert!(found.len() >= 22, "every route: {found:?}");
+    found
+}
+
+/// The routes that are served without a session: the login's own.
+const OPEN_ROUTES: &[&str] = &["/api/login"];
+
+fn state_with(passphrase: Option<Idle>) -> (AppState, Option<String>) {
+    let (state, _input) = AppState::stub();
+    let hash = passphrase.map(|idle| set_passphrase(state.login.dir(), PASSPHRASE, idle));
+    (state, hash)
+}
+
+#[tokio::test]
+async fn the_token_is_asked_before_the_session() {
+    let (state, _) = state_with(Some(Idle::After(30)));
+    // No token: the token's 401, whatever the login would say.
+    let (status, _, body) = send(&state, request(Method::GET, "/api/status", "", Body::empty())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.contains("passphrase"), "nothing of the login before the token: {body}");
+    // The token and a write from another origin: the origin's 403.
+    let mut req = request(Method::POST, "/api/stop", &format!("embra_token={T}"), Body::empty());
+    req.headers_mut().insert(header::ORIGIN, "https://elsewhere.example:3345".parse().unwrap());
+    assert_eq!(send(&state, req).await.0, StatusCode::FORBIDDEN);
+    // The token and no session: the login's 423.
+    let (status, _, body) = send(&state, request(Method::GET, "/api/status", &format!("embra_token={T}"), Body::empty())).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(body, LOCKED);
+}
+
+#[tokio::test]
+async fn the_page_and_the_login_routes_need_no_session_and_every_other_route_does() {
+    let (state, _) = state_with(Some(Idle::After(30)));
+    let token = format!("embra_token={T}");
+    for (method, path) in routes() {
+        let (status, _, body) = send(&state, request(method.clone(), &path, &token, Body::empty())).await;
+        if OPEN_ROUTES.contains(&path.as_str()) {
+            assert_ne!(status, StatusCode::LOCKED, "{method} {path} is the login's own");
+        } else {
+            assert_eq!((status, body.as_str()), (StatusCode::LOCKED, LOCKED), "{method} {path} wants a session");
+        }
+    }
+    // The page and an asset are served on the token alone: the page shows
+    // the login.
+    for path in ["/embraOS", "/embraOS?kiosk=1"] {
+        let (status, _, body) = send(&state, request(Method::GET, path, &token, Body::empty())).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("<html") || body.contains("<!DOCTYPE"), "{path} is the page");
+    }
+    let (status, _, body) = send(&state, request(Method::GET, "/api/login", &token, Body::empty())).await;
+    assert_eq!(status, StatusCode::OK);
+    let said: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(said, json!({ "login": "set", "open": false, "idle_minutes": 30 }));
+}
+
+#[tokio::test]
+async fn with_no_passphrase_set_every_request_passes_as_before() {
+    for off in [false, true] {
+        let (state, _) = state_with(None);
+        if off {
+            console_login::write(state.login.dir(), &Standing::Off { at: 1 }).unwrap();
+        }
+        let token = format!("embra_token={T}");
+        for (method, path) in routes() {
+            let (status, _, body) = send(&state, request(method.clone(), &path, &token, Body::empty())).await;
+            assert_ne!(status, StatusCode::LOCKED, "{method} {path} (off: {off}): {body}");
+        }
+        let (_, _, body) = send(&state, request(Method::GET, "/api/login", &token, Body::empty())).await;
+        let said: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let login = if off { "off" } else { "none" };
+        assert_eq!(said, json!({ "login": login, "open": true, "idle_minutes": null }));
+        // A login or a lock with nothing to log in with is refused, and says so.
+        let (status, _, body) = send(
+            &state,
+            request(Method::POST, "/api/login", &token, Body::from(format!("{{\"passphrase\":\"{PASSPHRASE}\"}}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _, body) = send(&state, request(Method::POST, "/api/lock", &token, Body::empty())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("/login set"), "{body}");
+        assert!(console_login::lock_stamp(state.login.lock_path()).is_none(), "nothing was locked");
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_keeps_the_console_locked() {
+    let (state, _) = state_with(None);
+    std::fs::create_dir_all(state.login.dir()).unwrap();
+    std::fs::write(state.login.dir().join(console_login::RECORD_NAME), "state=set\nhash=$argon2id$v=19$x\n").unwrap();
+    let token = format!("embra_token={T}");
+    for (method, path) in routes() {
+        if OPEN_ROUTES.contains(&path.as_str()) {
+            continue;
+        }
+        let (status, _, body) = send(&state, request(method.clone(), &path, &token, Body::empty())).await;
+        assert_eq!((status, body.as_str()), (StatusCode::LOCKED, UNREADABLE), "{method} {path}");
+    }
+    let (_, _, body) = send(&state, request(Method::GET, "/api/login", &token, Body::empty())).await;
+    let said: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(said, json!({ "login": "unreadable", "open": false, "idle_minutes": null }));
+    // No passphrase opens it: the boot menu's reset is the way back.
+    let (status, headers, body) = send(
+        &state,
+        request(Method::POST, "/api/login", &token, Body::from(format!("{{\"passphrase\":\"{PASSPHRASE}\"}}"))),
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (StatusCode::LOCKED, UNREADABLE));
+    assert!(headers.get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn the_right_passphrase_opens_a_session_and_sets_the_cookie_http_only_secure_and_strict() {
+    let (state, _) = state_with(Some(Idle::After(30)));
+    let token = format!("embra_token={T}");
+    let (status, headers, body) = send(
+        &state,
+        request(Method::POST, "/api/login", &token, Body::from(format!("{{\"passphrase\":\"  {PASSPHRASE} \"}}"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = headers.get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).expect("a session cookie").to_string();
+    let (pair, attributes) = cookie.split_once("; ").unwrap();
+    let id = pair.strip_prefix("embra_session=").expect("the session's cookie");
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    assert_eq!(attributes, "Path=/; Secure; HttpOnly; SameSite=Strict");
+    assert!(!cookie.contains(T), "the session is not the token");
+    // The session opens every route that wanted it.
+    let with_session = format!("embra_token={T}; {pair}");
+    let (status, _, _) = send(&state, request(Method::GET, "/api/sessions", &with_session, Body::empty())).await;
+    assert_ne!(status, StatusCode::LOCKED);
+    let (_, _, body) = send(&state, request(Method::GET, "/api/login", &with_session, Body::empty())).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["open"], json!(true));
+    // A body that is no login is refused without a check.
+    let (status, _, _) = send(&state, request(Method::POST, "/api/login", &token, Body::from("passphrase=x"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_passphrase_opens_nothing_and_the_next_attempt_waits_longer() {
+    let (state, _) = state_with(Some(Idle::After(30)));
+    let gate = state.login.clone();
+    let from: IpAddr = "192.0.2.7".parse().unwrap();
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        let start = Instant::now();
+        let resp = gate.log_in(from, "not it at all".to_string()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none(), "a wrong passphrase opens nothing");
+        waits.push(Instant::now().duration_since(start).as_secs());
+    }
+    assert_eq!(waits, [0, 0, 0, 1, 2, 4], "three at once, then a wait that doubles");
+    assert_eq!(gate.session_count(), 0);
+    // Another address is not held back by this one's answers.
+    let start = Instant::now();
+    let other: IpAddr = "192.0.2.8".parse().unwrap();
+    assert_eq!(gate.log_in(other, "not it either".to_string()).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(Instant::now().duration_since(start), Duration::ZERO);
+    // The right passphrase waits its address's turn too, then opens a
+    // session and clears the count.
+    let start = Instant::now();
+    let resp = gate.log_in(from, PASSPHRASE.to_string()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(Instant::now().duration_since(start).as_secs(), 8);
+    let start = Instant::now();
+    assert_eq!(gate.log_in(from, "wrong once more".to_string()).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(Instant::now().duration_since(start), Duration::ZERO, "the count starts again");
+    // An IPv4 address mapped into IPv6 is the same address.
+    let mapped: IpAddr = "::ffff:192.0.2.8".parse().unwrap();
+    for _ in 0..2 {
+        assert_eq!(gate.log_in(mapped, "not it".to_string()).await.status(), StatusCode::FORBIDDEN);
+    }
+    let start = Instant::now();
+    assert_eq!(gate.log_in(other, "not it".to_string()).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(Instant::now().duration_since(start).as_secs(), 1, "its fourth wrong answer in a row");
+}
+
+#[tokio::test]
+async fn the_live_session_is_taken_when_several_session_cookies_are_sent() {
+    let (state, hash) = state_with(Some(Idle::After(30)));
+    let gate = state.login.clone();
+    let id = gate.open_session(&hash.unwrap(), None).unwrap();
+    let stale = "ffffffffffffffffffffffffffffffff";
+    for value in [
+        format!("embra_token={T}; {SESSION_COOKIE}={stale}; {SESSION_COOKIE}={id}"),
+        format!("{SESSION_COOKIE}={id}; embra_token={T}; {SESSION_COOKIE}={stale}"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, value.parse().unwrap());
+        assert!(matches!(gate.admit(&headers), Admit::Pass(_)), "{value}");
+    }
+    // Two Cookie headers, the live one in the second.
+    let mut headers = HeaderMap::new();
+    headers.append(header::COOKIE, format!("{SESSION_COOKIE}={stale}").parse().unwrap());
+    headers.append(header::COOKIE, format!("{SESSION_COOKIE}={id}").parse().unwrap());
+    assert!(matches!(gate.admit(&headers), Admit::Pass(_)));
+    // Only stale ones: locked.
+    assert!(matches!(gate.admit(&cookies(Some(stale))), Admit::Locked));
+    assert!(matches!(gate.admit(&cookies(None)), Admit::Locked));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_table_is_bounded_and_the_least_recently_used_goes_first() {
+    let (state, hash) = state_with(Some(Idle::Never));
+    let (gate, hash) = (state.login.clone(), hash.unwrap());
+    let mut ids = Vec::new();
+    for _ in 0..MAX_SESSIONS {
+        ids.push(gate.open_session(&hash, None).unwrap());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    // The first is used again: the second is now the least recently used.
+    assert!(matches!(gate.admit(&cookies(Some(&ids[0]))), Admit::Pass(_)));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let newest = gate.open_session(&hash, None).unwrap();
+    assert_eq!(gate.session_count(), MAX_SESSIONS);
+    assert!(matches!(gate.admit(&cookies(Some(&ids[1]))), Admit::Locked), "the least recently used went");
+    for id in [&ids[0], &ids[2], &ids[MAX_SESSIONS - 1], &newest] {
+        assert!(matches!(gate.admit(&cookies(Some(id))), Admit::Pass(_)), "{id} stays");
+    }
+}
+
+/// Whether the admission's socket has been told to end, without waiting
+/// for it: a bounded wait on the paused clock.
+async fn told(admission: &mut Admission) -> bool {
+    tokio::time::timeout(Duration::from_millis(1), admission.ended()).await.is_ok()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_without_input_for_the_idle_time_is_ended_and_its_sockets_are_told() {
+    let (state, hash) = state_with(Some(Idle::After(30)));
+    let (gate, hash) = (state.login.clone(), hash.unwrap());
+    let almost = Duration::from_secs(29 * 60 + 58);
+    let id = gate.open_session(&hash, None).unwrap();
+    let Admit::Pass(mut socket) = gate.admit(&cookies(Some(&id))) else { panic!("the session admits") };
+    let with_session = format!("embra_token={T}; {SESSION_COOKIE}={id}");
+    tokio::time::advance(almost).await;
+    gate.tick(Instant::now());
+    assert!(!told(&mut socket).await, "within the idle time");
+    // A write through the router is input: the page's ping.
+    let (status, _, _) = send(&state, request(Method::POST, "/api/activity", &with_session, Body::empty())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::advance(almost).await;
+    gate.tick(Instant::now());
+    assert!(!told(&mut socket).await, "the ping started the time again");
+    // A read is not input, and the time runs out from the ping.
+    let (status, _, _) = send(&state, request(Method::GET, "/api/models", &with_session, Body::empty())).await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    gate.tick(Instant::now());
+    assert!(told(&mut socket).await, "thirty minutes without input");
+    assert!(matches!(gate.admit(&cookies(Some(&id))), Admit::Locked));
+    assert_eq!(gate.session_count(), 0);
+    let (status, _, _) = send(&state, request(Method::POST, "/api/activity", &with_session, Body::empty())).await;
+    assert_eq!(status, StatusCode::LOCKED, "an ended session is not woken by a ping");
+    // A socket's own input starts the time again.
+    let id = gate.open_session(&hash, None).unwrap();
+    let Admit::Pass(mut socket) = gate.admit(&cookies(Some(&id))) else { panic!("the session admits") };
+    tokio::time::advance(almost).await;
+    socket.touch();
+    tokio::time::advance(almost).await;
+    gate.tick(Instant::now());
+    assert!(!told(&mut socket).await);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    gate.tick(Instant::now());
+    assert!(told(&mut socket).await);
+    // The layer holds the idle time between the keeper's looks too.
+    let (state, hash) = state_with(Some(Idle::After(1)));
+    let id = state.login.open_session(&hash.unwrap(), None).unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(matches!(state.login.admit(&cookies(Some(&id))), Admit::Locked), "before any look");
+    // Never: no time ends a session.
+    let (state, hash) = state_with(Some(Idle::Never));
+    let id = state.login.open_session(&hash.unwrap(), None).unwrap();
+    tokio::time::advance(Duration::from_secs(400 * 24 * 3600)).await;
+    state.login.tick(Instant::now());
+    assert!(matches!(state.login.admit(&cookies(Some(&id))), Admit::Pass(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_lock_stamp_ends_every_session_within_a_tick() {
+    let (state, hash) = state_with(Some(Idle::After(30)));
+    let (gate, hash) = (state.login.clone(), hash.unwrap());
+    let ids = [gate.open_session(&hash, None).unwrap(), gate.open_session(&hash, None).unwrap()];
+    let mut sockets: Vec<Admission> = ids
+        .iter()
+        .map(|id| match gate.admit(&cookies(Some(id))) {
+            Admit::Pass(a) => a,
+            _ => panic!("the session admits"),
+        })
+        .collect();
+    // `/lock` at another console: a new stamp, which the next look reads.
+    console_login::lock_now(gate.lock_path()).unwrap();
+    for id in &ids {
+        assert!(matches!(gate.admit(&cookies(Some(id))), Admit::Locked), "the layer reads the stamp at once");
+    }
+    gate.tick(Instant::now());
+    for socket in &mut sockets {
+        assert!(told(socket).await);
+    }
+    // The page's Lock control ends this embra-web's sessions without a look.
+    let id = gate.open_session(&hash, console_login::lock_stamp(gate.lock_path())).unwrap();
+    let Admit::Pass(mut socket) = gate.admit(&cookies(Some(&id))) else { panic!("a new session admits") };
+    assert_eq!(gate.lock().status(), StatusCode::OK);
+    assert!(told(&mut socket).await);
+    assert_eq!(gate.session_count(), 0);
+    // A passphrase changed at another console ends the sessions of the old one.
+    let id = gate.open_session(&hash, console_login::lock_stamp(gate.lock_path())).unwrap();
+    let Admit::Pass(mut socket) = gate.admit(&cookies(Some(&id))) else { panic!("a new session admits") };
+    set_passphrase(gate.dir(), "another passphrase", Idle::After(30));
+    assert!(matches!(gate.admit(&cookies(Some(&id))), Admit::Locked));
+    gate.tick(Instant::now());
+    assert!(told(&mut socket).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_passphrase_that_is_set_ends_the_sockets_opened_without_one() {
+    let (state, _) = state_with(None);
+    let gate = state.login.clone();
+    let Admit::Pass(mut opened) = gate.admit(&cookies(None)) else { panic!("no passphrase admits") };
+    gate.tick(Instant::now());
+    assert!(!told(&mut opened).await, "nothing changed");
+    set_passphrase(gate.dir(), PASSPHRASE, Idle::After(30));
+    gate.tick(Instant::now());
+    assert!(told(&mut opened).await, "a passphrase is set where none was");
+    assert!(matches!(gate.admit(&cookies(None)), Admit::Locked));
+    // "No login" at a first boot leaves the consoles that are open as they are.
+    let (state, _) = state_with(None);
+    let gate = state.login.clone();
+    let Admit::Pass(mut opened) = gate.admit(&cookies(None)) else { panic!("no passphrase admits") };
+    console_login::write(gate.dir(), &Standing::Off { at: 2 }).unwrap();
+    gate.tick(Instant::now());
+    assert!(!told(&mut opened).await, "the login turned off ends no socket");
+    // And from off, a passphrase set ends them.
+    set_passphrase(gate.dir(), PASSPHRASE, Idle::After(30));
+    gate.tick(Instant::now());
+    assert!(told(&mut opened).await);
+}
+
+/// A socket of the router, over plain TCP, ends with the lock's close code
+/// when the console locks, and the same handshake is refused after.
+#[tokio::test]
+async fn a_feed_socket_ends_when_its_session_does() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::{Error, Message as WsMessage};
+
+    let (state, hash) = state_with(Some(Idle::After(30)));
+    let gate = state.login.clone();
+    let app = crate::server::router(state);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(tcp, app.into_make_service_with_connect_info::<Peer>()).await });
+    let hash = hash.unwrap();
+    for route in ["/ws/activity", "/ws/tools", "/ws/terminal"] {
+        let id = gate.open_session(&hash, console_login::lock_stamp(gate.lock_path())).unwrap();
+        let handshake = |id: &str| {
+            let mut req = format!("ws://{addr}{route}?token={T}").into_client_request().unwrap();
+            req.headers_mut().insert(header::COOKIE, format!("{SESSION_COOKIE}={id}").parse().unwrap());
+            req
+        };
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(30), tokio_tungstenite::connect_async(handshake(&id)))
+            .await
+            .expect("the handshake within the deadline")
+            .expect("the session opens the socket");
+        // The socket is up: its first frame.
+        let first = tokio::time::timeout(Duration::from_secs(30), socket.next()).await.expect("a first frame");
+        assert!(matches!(first, Some(Ok(_))), "{route}: {first:?}");
+        assert_eq!(gate.lock().status(), StatusCode::OK);
+        let close = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(frame) = socket.next().await {
+                if let Ok(WsMessage::Close(frame)) = frame {
+                    return frame;
+                }
+            }
+            None
+        })
+        .await
+        .expect("the close within the deadline")
+        .expect("a close frame");
+        assert_eq!(u16::from(close.code), LOCK_CLOSE_CODE, "{route}");
+        assert_eq!(close.reason.as_str(), "locked");
+        match tokio_tungstenite::connect_async(handshake(&id)).await {
+            Err(Error::Http(resp)) => assert_eq!(resp.status(), StatusCode::LOCKED, "{route}"),
+            other => panic!("{route}: the ended session opens no socket: {:?}", other.map(|_| ())),
+        }
+    }
+    server.abort();
+}
+
+#[test]
+fn the_pages_lock_has_no_password_hashing_crate() {
+    let lock = include_str!("../../../embra-web-ui/Cargo.lock");
+    assert!(lock.contains("name = \"embra-tools-core\""), "the page's lock is read");
+    for package in ["argon2", "password-hash", "blake2"] {
+        assert!(!lock.contains(&format!("name = \"{package}\"")), "the page carries {package}");
+    }
+}
+
+#[test]
+fn a_request_is_input_unless_it_reads() {
+    for method in [Method::GET, Method::HEAD] {
+        assert!(!is_input(&method), "{method}");
+    }
+    for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+        assert!(is_input(&method), "{method}");
+    }
+}

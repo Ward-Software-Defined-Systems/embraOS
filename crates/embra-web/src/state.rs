@@ -65,6 +65,9 @@ pub struct AppState {
     /// The file that names the machine's font and size
     /// (`embra_tools_core::font`).
     pub font_file: Arc<std::path::Path>,
+    /// The console login (`login.rs`): the record and the lock stamp it
+    /// reads, its sessions and the wrong answers it counts.
+    pub login: crate::login::Gate,
 }
 
 impl AppState {
@@ -104,6 +107,9 @@ impl AppState {
             model_upload: Arc::new(tokio::sync::Mutex::new(())),
             trust_addr: "http://127.0.0.1:1".to_string(),
             font_file: Arc::from(theme_file.with_file_name("font").as_path()),
+            // No record in the test's directory: no passphrase, every request
+            // passes. A test of the login writes one there.
+            login: crate::login::Gate::new(theme_file.with_file_name("console-login"), theme_file.with_file_name("console-lock")),
             theme_file: Arc::from(theme_file.as_path()),
         };
         (state, input_rx)

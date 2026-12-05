@@ -67,6 +67,16 @@ impl ClientMsg {
             ClientMsg::Attach { .. } => "attach".to_string(),
         }
     }
+
+    /// Whether the message is the operator's input for the console login's
+    /// idle time (`login.rs`): a message and a command are; an attach is the
+    /// page's own, sent at every connection.
+    pub fn is_input(&self) -> bool {
+        match self {
+            ClientMsg::Msg { .. } | ClientMsg::Slash { .. } => true,
+            ClientMsg::Attach { .. } => false,
+        }
+    }
 }
 
 /// What the bridge sends back to the browser over `/ws/chat`.

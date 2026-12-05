@@ -3,18 +3,21 @@
 //! feed publishes; what the browser sends is read and dropped. No arbiter
 //! role: an observer sees the same picture as the writer.
 
+use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 
+use crate::login::Admission;
 use crate::state::AppState;
 
-pub async fn ws_activity(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
-    crate::ws::bounded(ws).on_upgrade(move |socket| handle_activity_socket(socket, st))
+pub async fn ws_activity(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(mut admission): Extension<Admission>) -> Response {
+    crate::ws::bounded(ws).on_upgrade(move |socket| async move { handle_activity_socket(socket, st, &mut admission).await })
 }
 
-async fn handle_activity_socket(socket: WebSocket, st: AppState) {
+/// Until the browser leaves, or the console login ends its session.
+async fn handle_activity_socket(socket: WebSocket, st: AppState, admission: &mut Admission) {
     let (mut sender, mut receiver) = socket.split();
     let (first, mut feed) = st.activity.subscribe();
     if sender.send(Message::Text(first.into())).await.is_err() {
@@ -38,6 +41,10 @@ async fn handle_activity_socket(socket: WebSocket, st: AppState) {
                 // Nothing is accepted from the browser on this socket.
                 Some(Ok(_)) => {}
             },
+            () = admission.ended() => {
+                let _ = sender.send(crate::login::lock_close()).await;
+                break;
+            }
         }
     }
 }
