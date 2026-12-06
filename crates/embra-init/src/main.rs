@@ -10,6 +10,8 @@
 #[cfg(target_os = "linux")]
 use embra_boot::console::BootConsole;
 
+mod volumes;
+
 /// One line on both consoles, prefixed like every embra-init line.
 #[cfg(target_os = "linux")]
 macro_rules! say {
@@ -43,8 +45,12 @@ fn main() {
         eprintln!("[embra-init]      partition rootfs_a|rootfs_b by GPT name, on the disk that holds the partition the boot menu");
         eprintln!("[embra-init]      was read from, embra.esp=<identifier>; without it the first disk that carries the name, the");
         eprintln!("[embra-init]      Phase 1 name rootfs, then /dev/vda2) → /mnt/root");
-        eprintln!("[embra-init]   3. Mount STATE (GPT name state on that disk, then /dev/vda3) → /mnt/root/embra/state");
-        eprintln!("[embra-init]   4. Mount DATA (GPT name data on that disk, then /dev/vda4) → /mnt/root/embra/data");
+        eprintln!("[embra-init]   3. Find STATE and DATA (GPT names state and data on that disk, then /dev/vda4 and /dev/vda5,");
+        eprintln!("[embra-init]      which are mounted only when plain) and tell each: plain ext4 or LUKS2 (cryptsetup's dump)");
+        eprintln!("[embra-init]   4. Mount them → /mnt/root/embra/state and /mnt/root/embra/data: plain ones as they are (a check");
+        eprintln!("[embra-init]      first for one that says it has errors), encrypted ones after the disk passphrase, typed at");
+        eprintln!("[embra-init]      the display or the serial line (the slot's cryptsetup, run in its root); an encryption under");
+        eprintln!("[embra-init]      way, or embra.mode=encrypt: neither mounted, tmpfs in their place, the mark for embrad");
         eprintln!("[embra-init]   5. Mount ephemeral tmpfs → /mnt/root/embra/ephemeral");
         eprintln!("[embra-init]   6. Switch root to /mnt/root (move the mount, chroot; pivot_root fails from an initramfs)");
         eprintln!("[embra-init]   7. exec /sbin/embrad");
@@ -133,7 +139,7 @@ fn boot(console: &mut BootConsole) -> Result<(), Box<dyn std::error::Error>> {
     }
     let disk = boot_disk(console, &cmdline);
     let disk = disk.as_deref();
-    let rootfs_dev = resolve_partition(console, disk, &rootfs_names, "/dev/vda2")?;
+    let (rootfs_dev, _) = resolve_partition(console, disk, &rootfs_names, "/dev/vda2")?;
     if disk.is_none() {
         say_of_other_disks(console, &rootfs_names);
     }
@@ -151,34 +157,38 @@ fn boot(console: &mut BootConsole) -> Result<(), Box<dyn std::error::Error>> {
         None::<&str>,
     )?;
 
-    // Step 3: Mount STATE partition
-    let state_path = format!("{}/embra/state", NEWROOT);
-    std::fs::create_dir_all(&state_path)?;
-    let data_flags = DATA_FLAGS;
-
-    let state_dev = resolve_partition(console, disk, &[slot::STATE_PARTITION], "/dev/vda3")?;
-    say!(console, "Mounting STATE partition from {} (nosuid,nodev,noexec)", state_dev.display());
-    mount(
-        Some(state_dev.as_path()),
-        state_path.as_str(),
-        Some("ext4"),
-        data_flags,
-        None::<&str>,
-    )?;
-
-    // Step 4: Mount DATA partition
-    let data_path = format!("{}/embra/data", NEWROOT);
-    std::fs::create_dir_all(&data_path)?;
-
-    let data_dev = resolve_partition(console, disk, &[slot::DATA_PARTITION], "/dev/vda4")?;
-    say!(console, "Mounting DATA partition from {} (nosuid,nodev,noexec)", data_dev.display());
-    mount(
-        Some(data_dev.as_path()),
-        data_path.as_str(),
-        Some("ext4"),
-        data_flags,
-        None::<&str>,
-    )?;
+    // Steps 3 and 4: STATE and DATA. Each is told by its first bytes, and a
+    // LUKS2 one by cryptsetup's own dump (`volumes`, stage C of the plan of
+    // 2026-12-05). Two plain volumes are mounted as they always were, with
+    // nothing else run for them unless one says it has errors. The
+    // fallback names /dev/vda4 and /dev/vda5 are the five-partition
+    // layout's, and a volume found by them is mounted only when plain.
+    // Each partition's line is said where a boot of two plain volumes has
+    // always said it, just before its mount, and before anything else on
+    // every other boot.
+    let (state_dev, state_legacy, state_line) = find_partition(disk, &[slot::STATE_PARTITION], "/dev/vda4")?;
+    let (data_dev, data_legacy, data_line) = find_partition(disk, &[slot::DATA_PARTITION], "/dev/vda5")?;
+    let mut view = View::default();
+    let state = look(&mut view, "STATE", &state_dev, state_legacy)?;
+    let data = look(&mut view, "DATA", &data_dev, data_legacy)?;
+    let encrypt_line = cmdline.mode().ok() == Some(BootMode::Encrypt);
+    let boot = volumes::decide(state, data, encrypt_line);
+    if boot != volumes::Boot::Plain {
+        say!(console, "{state_line}");
+        say!(console, "{data_line}");
+    }
+    match boot {
+        volumes::Boot::Plain => {
+            say!(console, "{state_line}");
+            mount_volume(console, &mut view, "STATE", &state_dev, "state")?;
+            say!(console, "{data_line}");
+            mount_volume(console, &mut view, "DATA", &data_dev, "data")?;
+        }
+        volumes::Boot::Unlock => unlock_and_mount(console, &mut view, &state_dev, &data_dev)?,
+        volumes::Boot::Encrypting(asked) => encryption_boot(console, &mut view, &asked)?,
+        volumes::Boot::Refused(why) => return Err(why.into()),
+    }
+    view.take_away()?;
 
     switch_and_exec(console)
 }
@@ -239,6 +249,237 @@ fn install_boot(console: &mut BootConsole, cmdline: &embra_boot::Cmdline) -> Res
     say!(console, "The medium stays mounted at /run/embra/media for the installer");
 
     switch_and_exec(console)
+}
+
+/// The view of the root cryptsetup and e2fsck are given in the initramfs:
+/// a tmpfs on its /run (cryptsetup's locks, the encryption's mark; kept,
+/// and embrad then mounts none of its own, as in the install boot) and
+/// /dev, /proc and /sys bound into it for the calls, taken away again
+/// before the switch moves the real ones there. Set up on the first call
+/// alone: a boot of two plain volumes without errors sets up none.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct View {
+    run: bool,
+    bound: bool,
+}
+
+/// What the view binds into the root, in the order it binds them.
+#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "the view is the initramfs's, on Linux"))]
+const VIEW_BOUND: [&str; 3] = ["dev", "proc", "sys"];
+
+#[cfg(target_os = "linux")]
+impl View {
+    fn up(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        use nix::mount::{mount, MsFlags};
+        if !self.run {
+            let run = format!("{NEWROOT}/run");
+            mount(Some("tmpfs"), run.as_str(), Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, None::<&str>)
+                .map_err(|e| format!("mount tmpfs on {run}: {e}"))?;
+            self.run = true;
+        }
+        if !self.bound {
+            for d in VIEW_BOUND {
+                let target = format!("{NEWROOT}/{d}");
+                mount(Some(format!("/{d}").as_str()), target.as_str(), None::<&str>, MsFlags::MS_BIND, None::<&str>)
+                    .map_err(|e| format!("bind /{d} on {target}: {e}"))?;
+            }
+            self.bound = true;
+        }
+        Ok(())
+    }
+
+    /// The bind mounts go, in the reverse order; /run stays.
+    fn take_away(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.bound {
+            for d in VIEW_BOUND.iter().rev() {
+                let target = format!("{NEWROOT}/{d}");
+                nix::mount::umount2(target.as_str(), nix::mount::MntFlags::MNT_DETACH).map_err(|e| format!("unmount {target}: {e}"))?;
+            }
+            self.bound = false;
+        }
+        Ok(())
+    }
+
+    fn root() -> &'static std::path::Path {
+        std::path::Path::new(NEWROOT)
+    }
+
+    /// cryptsetup's working directory, inside the root.
+    fn dir() -> &'static std::path::Path {
+        std::path::Path::new("/run")
+    }
+}
+
+/// One volume, as the boot sees it: its first bytes, and for a LUKS2 one
+/// cryptsetup's dump (run from the slot's root). A volume found by the
+/// fallback name is taken only as plain ext4.
+#[cfg(target_os = "linux")]
+fn look(view: &mut View, name: &str, dev: &std::path::Path, legacy: bool) -> Result<volumes::Volume, Box<dyn std::error::Error>> {
+    use embra_boot::luks::{self, VolumeKind};
+    use volumes::Volume;
+    let first = luks::first_bytes(dev).map_err(|e| format!("{name}: {} cannot be read: {e}", dev.display()))?;
+    let kind = luks::classify(&first);
+    if legacy && !matches!(kind, VolumeKind::Ext4 { .. }) {
+        return Err(format!("{name} was found by the fallback name {}, and a volume found that way is mounted only when it is plain ext4", dev.display()).into());
+    }
+    Ok(match kind {
+        VolumeKind::Ext4 { errors, encrypting } => Volume::Plain { errors, encrypting },
+        VolumeKind::Luks1 => Volume::Luks1,
+        VolumeKind::Other => Volume::Other,
+        VolumeKind::Luks2 => {
+            view.up()?;
+            let dev_s = dev.to_string_lossy();
+            let out = luks::command(View::root(), View::dir(), &["luksDump", "--dump-json-metadata", &dev_s])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("{} could not be started from the slot's root: {e}", luks::CRYPTSETUP))?;
+            if out.status.success() {
+                Volume::Luks2 { unfinished: luks::dump_says_reencrypting(&String::from_utf8_lossy(&out.stdout)) }
+            } else {
+                Volume::Luks2Unreadable
+            }
+        }
+    })
+}
+
+/// e2fsck -p on a volume whose ext4 says it has errors (resize2fs sets that
+/// while it works: a cut during the encryption's shrink leaves it). A
+/// volume e2fsck cannot set right is mounted all the same, as before.
+#[cfg(target_os = "linux")]
+fn check_if_flagged(console: &mut BootConsole, view: &mut View, name: &str, dev: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use embra_boot::luks::{self, VolumeKind};
+    let Ok(first) = luks::first_bytes(dev) else { return Ok(()) };
+    if !matches!(luks::classify(&first), VolumeKind::Ext4 { errors: true, .. }) {
+        return Ok(());
+    }
+    view.up()?;
+    say!(console, "{name}'s filesystem says it has errors: checking it (e2fsck -p)");
+    let status = luks::tool(luks::E2FSCK, View::root(), View::dir())
+        .arg("-p")
+        .arg(dev)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("{} could not be started from the slot's root: {e}", luks::E2FSCK))?;
+    match status.code() {
+        Some(0) => say!(console, "{name}: e2fsck found nothing to fix"),
+        Some(c @ (1 | 2)) => say!(console, "{name}: e2fsck fixed its errors (exit {c})"),
+        c => say!(
+            console,
+            "{name}: e2fsck could not fix every error ({}); it is mounted as it is, as before",
+            c.map(|c| format!("exit {c}")).unwrap_or_else(|| "no exit code".into())
+        ),
+    }
+    Ok(())
+}
+
+/// A volume mounted where it goes, checked first when it says it has errors.
+#[cfg(target_os = "linux")]
+fn mount_volume(console: &mut BootConsole, view: &mut View, name: &str, dev: &std::path::Path, sub: &str) -> Result<(), Box<dyn std::error::Error>> {
+    check_if_flagged(console, view, name, dev)?;
+    let path = format!("{NEWROOT}/embra/{sub}");
+    std::fs::create_dir_all(&path)?;
+    say!(console, "Mounting {name} partition from {} (nosuid,nodev,noexec)", dev.display());
+    nix::mount::mount(Some(dev), path.as_str(), Some("ext4"), DATA_FLAGS, None::<&str>)?;
+    Ok(())
+}
+
+/// The block device of an open mapping: `/dev/mapper/<name>`, which
+/// libdevmapper makes itself, or the `dm-N` sysfs names it by.
+#[cfg(target_os = "linux")]
+fn mapping_device(mapping: &str) -> std::path::PathBuf {
+    let node = std::path::Path::new("/dev/mapper").join(mapping);
+    if node.exists() {
+        return node;
+    }
+    std::fs::read_dir("/sys/class/block")
+        .ok()
+        .and_then(|entries| {
+            entries.flatten().find(|e| std::fs::read_to_string(e.path().join("dm/name")).is_ok_and(|n| n.trim() == mapping)).map(|e| std::path::Path::new("/dev").join(e.file_name()))
+        })
+        .unwrap_or(node)
+}
+
+/// cryptsetup's open of one volume, the passphrase on its standard input.
+#[cfg(target_os = "linux")]
+fn open_volume(dev: &std::path::Path, mapping: &str, secret: &embra_boot::console::Secret) -> (embra_boot::luks::Outcome, String) {
+    use embra_boot::luks::{self, Outcome};
+    use std::io::Write;
+    use std::process::Stdio;
+    let dev_s = dev.to_string_lossy();
+    let child = luks::command(View::root(), View::dir(), &["open", "--type", "luks2", "--disable-keyring", "--key-file", "-", &dev_s, mapping])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return (Outcome::Failed(None), format!("{} could not be started from the slot's root: {e}", luks::CRYPTSETUP)),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(secret.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let why = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            (luks::outcome(out.status.code()), why)
+        }
+        Err(e) => (Outcome::Failed(None), format!("cryptsetup could not be waited for: {e}")),
+    }
+}
+
+/// Both volumes opened with the disk passphrase (`volumes::unlock`), then
+/// mounted from their mappings, each checked first when it says it has
+/// errors.
+#[cfg(target_os = "linux")]
+fn unlock_and_mount(console: &mut BootConsole, view: &mut View, state_dev: &std::path::Path, data_dev: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use embra_boot::luks;
+    view.up()?;
+    let volumes = [(state_dev, luks::STATE_MAPPING), (data_dev, luks::DATA_MAPPING)];
+    let mut prompt = BootConsole::open_interactive();
+    {
+        let mut say_line = |l: &str| say!(console, "{l}");
+        volumes::unlock(
+            &["STATE", "DATA"],
+            &mut || prompt.prompt_secret(volumes::PROMPT).ok().flatten(),
+            &mut |i, secret| open_volume(volumes[i].0, volumes[i].1, secret),
+            &mut say_line,
+        )?;
+    }
+    for ((_, mapping), (name, sub)) in volumes.iter().zip([("STATE", "state"), ("DATA", "data")]) {
+        let dev = mapping_device(mapping);
+        say!(console, "{name} is open as {}", dev.display());
+        mount_volume(console, view, name, &dev, sub)?;
+    }
+    Ok(())
+}
+
+/// An encryption boot: STATE and DATA are tmpfs, as in the install boot,
+/// the volumes are not mounted, and `luks::RESUME_MARK` under the root's
+/// /run tells embrad to run the updater's encryption whatever the kernel
+/// line says.
+#[cfg(target_os = "linux")]
+fn encryption_boot(console: &mut BootConsole, view: &mut View, asked: &volumes::Asked) -> Result<(), Box<dyn std::error::Error>> {
+    use nix::mount::mount;
+    view.up()?;
+    match asked {
+        volumes::Asked::Menu => say!(console, "Encryption boot: chosen in the boot menu (embra.mode=encrypt)"),
+        volumes::Asked::Volumes(why) => say!(console, "Encryption boot: {why}"),
+    }
+    for (sub, size) in [("state", "size=64M"), ("data", "size=256M")] {
+        let path = format!("{NEWROOT}/embra/{sub}");
+        std::fs::create_dir_all(&path)?;
+        mount(Some("tmpfs"), path.as_str(), Some("tmpfs"), DATA_FLAGS, Some(size))?;
+    }
+    let mark = format!("{NEWROOT}{}", embra_boot::luks::RESUME_MARK);
+    if let Some(dir) = std::path::Path::new(&mark).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&mark, volumes::mark_text(asked)).map_err(|e| format!("the encryption's mark {mark}: {e}"))?;
+    say!(console, "STATE and DATA are tmpfs for this boot and the volumes are not mounted: embrad runs the encryption");
+    Ok(())
 }
 
 /// The tail every boot shares: the ephemeral tmpfs, the pseudo-filesystems
@@ -438,14 +679,25 @@ fn say_of_other_disks(console: &mut BootConsole, rootfs_names: &[&str]) {
 /// one is an error. Without a disk, over every disk, else `legacy` when
 /// that node exists (a disk without GPT names, under a printed warning),
 /// else an error naming what was looked for.
+/// A partition by its GPT name, said on both consoles; `true` beside it
+/// when the legacy name (`legacy`) was taken in its place.
 #[cfg(target_os = "linux")]
-fn resolve_partition(console: &mut BootConsole, disk: Option<&str>, names: &[&str], legacy: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+fn resolve_partition(console: &mut BootConsole, disk: Option<&str>, names: &[&str], legacy: &str) -> Result<(std::path::PathBuf, bool), Box<dyn std::error::Error>> {
+    let (path, by_legacy, line) = find_partition(disk, names, legacy)?;
+    say!(console, "{line}");
+    Ok((path, by_legacy))
+}
+
+/// A partition by its GPT name, and the line that says where it is (or that
+/// the legacy name was taken), for the caller to say where it belongs.
+#[cfg(target_os = "linux")]
+fn find_partition(disk: Option<&str>, names: &[&str], legacy: &str) -> Result<(std::path::PathBuf, bool, String), Box<dyn std::error::Error>> {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     if let Some(disk) = disk {
         return match embra_boot::partitions::wait_for_partition_on(disk, names, WAIT) {
             Some((name, path)) => {
-                say!(console, "partition '{name}' is {}", path.display());
-                Ok(path)
+                let line = format!("partition '{name}' is {}", path.display());
+                Ok((path, false, line))
             }
             None => Err(format!(
                 "disk {disk}, which the boot menu was read from, has no partition named {} after {}s; another disk's is never taken in its place",
@@ -456,12 +708,12 @@ fn resolve_partition(console: &mut BootConsole, disk: Option<&str>, names: &[&st
         };
     }
     if let Some((name, path)) = embra_boot::partitions::wait_for_partition(names, WAIT) {
-        say!(console, "partition '{name}' is {}", path.display());
-        return Ok(path);
+        let line = format!("partition '{name}' is {}", path.display());
+        return Ok((path, false, line));
     }
     if std::path::Path::new(legacy).exists() {
-        say!(console, "WARNING: no partition named {} within {}s; falling back to {legacy}", names.join(" or "), WAIT.as_secs());
-        return Ok(std::path::PathBuf::from(legacy));
+        let line = format!("WARNING: no partition named {} within {}s; falling back to {legacy}", names.join(" or "), WAIT.as_secs());
+        return Ok((std::path::PathBuf::from(legacy), true, line));
     }
     Err(format!("no partition named {} appeared within {}s, and {legacy} does not exist", names.join(" or "), WAIT.as_secs()).into())
 }
@@ -532,5 +784,59 @@ mod embrad_environment_tests {
         assert!(body.contains("execve(&embrad, &args, &env)?;"));
         // Split, so that this line is not the match.
         assert!(!main.contains(concat!("exec", "v(&")), "no exec that hands on the whole environment");
+    }
+}
+
+/// The view cryptsetup is given of the root (`View`) is taken away before
+/// the switch moves the real /dev, /proc and /sys there: `boot` takes it
+/// away after the volumes and before `switch_and_exec`, and `take_away`
+/// unmounts what `up` bound, from the same list. /run is not on it: it is
+/// kept. Mounting needs root; the VM proofs read /proc/mounts.
+#[cfg(test)]
+mod view_tests {
+    #[test]
+    fn the_view_cryptsetup_is_given_of_the_root_is_taken_away_before_the_switch() {
+        assert_eq!(super::VIEW_BOUND, ["dev", "proc", "sys"]);
+        let src = include_str!("main.rs");
+        let boot = &src[src.find("\nfn boot(").expect("boot")..];
+        let boot = &boot[..boot.find("\n}\n").expect("its end")];
+        let decided = boot.find("let boot = volumes::decide(").expect("the decision");
+        let away = boot.find("    view.take_away()?;\n").expect("the view is taken away");
+        let switch = boot.rfind("\n    switch_and_exec(console)").expect("the switch");
+        assert!(decided < away && away < switch, "after the volumes, before the switch");
+        let view = &src[src.find("\nimpl View {").expect("impl View")..];
+        let view = &view[..view.find("\n}\n").expect("its end")];
+        assert!(view.contains("for d in VIEW_BOUND {") && view.contains("for d in VIEW_BOUND.iter().rev() {"), "one list, bound and unbound");
+        assert!(!view.contains("umount2(run") && !view.contains("/run\", nix::mount::MntFlags"), "/run is kept");
+    }
+
+    /// A boot of two plain volumes says its lines in the order it always
+    /// did: each partition's line just before its mount (C12 of the plan
+    /// of 2026-12-05: an unencrypted boot reads word for word as before).
+    #[test]
+    fn a_plain_boot_says_each_partition_just_before_its_mount() {
+        let src = include_str!("main.rs");
+        let plain = &src[src.find("        volumes::Boot::Plain => {\n").expect("the plain arm")..];
+        let plain = &plain[..plain.find("\n        }\n").expect("its end")];
+        let order = ["say!(console, \"{state_line}\");", "mount_volume(console, &mut view, \"STATE\"", "say!(console, \"{data_line}\");", "mount_volume(console, &mut view, \"DATA\""];
+        let at: Vec<usize> = order.iter().map(|o| plain.find(o).unwrap_or_else(|| panic!("{o}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!(src.contains("    if boot != volumes::Boot::Plain {\n        say!(console, \"{state_line}\");\n        say!(console, \"{data_line}\");\n    }\n"), "every other boot says both first");
+    }
+
+    /// An encryption boot puts tmpfs where STATE and DATA go, mounts no
+    /// volume, and leaves the mark under the root's /run, which the view
+    /// keeps, with the text that says who asked.
+    #[test]
+    fn an_encryption_boot_mounts_neither_volume_and_leaves_its_mark() {
+        let src = include_str!("main.rs");
+        let f = &src[src.find("\nfn encryption_boot(").expect("encryption_boot")..];
+        let f = &f[..f.find("\n}\n").expect("its end")];
+        assert!(f.contains("for (sub, size) in [(\"state\", \"size=64M\"), (\"data\", \"size=256M\")] {"), "tmpfs for both");
+        assert!(f.contains("mount(Some(\"tmpfs\"), path.as_str(), Some(\"tmpfs\"), DATA_FLAGS, Some(size))?;"));
+        assert!(!f.contains("mount_volume(") && !f.contains("open_volume(") && !f.contains("Some(\"ext4\")"), "no volume mounted or opened");
+        assert!(f.contains("format!(\"{NEWROOT}{}\", embra_boot::luks::RESUME_MARK)") && f.contains("std::fs::write(&mark, volumes::mark_text(asked))"), "the mark, under the root");
+        assert!(f.find("view.up()?;").expect("the view, for /run") < f.find("std::fs::write(&mark").unwrap(), "/run is there before the mark");
+        assert_eq!(embra_boot::luks::RESUME_MARK, "/run/embra/encrypt-resume");
     }
 }
