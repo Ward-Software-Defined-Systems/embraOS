@@ -1166,7 +1166,7 @@ mod tests {
         let roots = temp_roots("model-lock");
         let model = tiny("tiny", CONTENT);
         let models = models_dir(&roots);
-        let held = job_lock(&models).ok().expect("the first job takes the lock");
+        let held = job_lock(&models).expect("the first job takes the lock");
         for outcome in [
             import_with(&roots, &model, Part::Model, CONTENT, &mut Vec::new(), &LIMITS),
             verify_command(&roots, &model, &mut Vec::new()),

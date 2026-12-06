@@ -60,6 +60,34 @@ impl Operator {
         }
     }
 
+    /// A secret: the disk passphrase. On the boot consoles nothing typed is
+    /// shown or copied (`BootConsole::prompt_secret`); on stdio (a
+    /// developer's run) the line as typed, its line end taken off. Never
+    /// trimmed: the spaces are the passphrase's. `None` when nobody can
+    /// answer.
+    pub fn ask_secret(&mut self, prompt: &str) -> Option<embra_boot::console::Secret> {
+        use embra_boot::console::Secret;
+        match self {
+            Operator::Boot(console) => console.prompt_secret(prompt).ok().flatten(),
+            Operator::Stdio => {
+                let mut out = io::stdout();
+                let _ = out.write_all(prompt.as_bytes());
+                let _ = out.flush();
+                let mut line = String::new();
+                match io::stdin().read_line(&mut line) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Secret::from_line(line.as_bytes()),
+                }
+            }
+            #[cfg(test)]
+            Operator::Scripted { answers, transcript } => {
+                transcript.extend_from_slice(prompt.as_bytes());
+                transcript.push(b'\n');
+                answers.pop_front().and_then(|a| Secret::from_line(a.as_bytes()))
+            }
+        }
+    }
+
     /// A prompt and the line that answers it, trimmed; `None` when nobody can.
     pub fn ask(&mut self, prompt: &str) -> Option<String> {
         match self {

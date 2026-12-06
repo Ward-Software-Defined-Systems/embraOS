@@ -155,9 +155,36 @@ fn grow(p: &Plan, op: &mut Operator) -> Result<u64, String> {
     let new_len = last + 1 - p.start_sectors;
     // 2. The kernel's view of the partition, while it is mounted.
     blkpg_resize(&disk_dev, n, p.start_sectors * 512, new_len * 512)?;
-    // 3. The filesystem, online.
-    run(&resize2fs, &[part_dev])?;
+    // 3. The filesystem, online: on an encrypted DATA its mapping first,
+    //    then the filesystem on the mapping (`after_the_partition`).
+    let (mapping, filesystem) = after_the_partition(&part_dev, embra_boot::luks::mapping_over_in(Path::new("/sys"), &p.partition));
+    if let Some(name) = mapping {
+        let out = embra_boot::luks::command(Path::new("/"), Path::new("/run"), &["resize", &name])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("{} could not be run: {e}", embra_boot::luks::CRYPTSETUP))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("cryptsetup resize {name} failed ({}): {}", out.status, err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()));
+        }
+    }
+    run(&resize2fs, &[filesystem])?;
     Ok(new_len)
+}
+
+/// What grows after the partition: an encrypted DATA's mapping (its name,
+/// for `cryptsetup resize`, which needs no passphrase: embra-init opens the
+/// mappings with `--disable-keyring`, so the key is in the table), and the
+/// device whose filesystem resize2fs grows: the mapping's, or the
+/// partition's on a machine that is not encrypted.
+fn after_the_partition(part_dev: &str, mapping: Option<String>) -> (Option<String>, String) {
+    match mapping {
+        Some(name) => {
+            let dev = format!("/dev/mapper/{name}");
+            (Some(name), dev)
+        }
+        None => (None, part_dev.to_string()),
+    }
 }
 
 /// `BLKPG` with `BLKPG_RESIZE_PARTITION` on the whole disk: the in-core
@@ -214,6 +241,23 @@ fn blkpg_resize(_disk_dev: &str, _number: u32, _start_bytes: u64, _len_bytes: u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mapping_over_data_is_resized_before_its_filesystem() {
+        assert_eq!(after_the_partition("/dev/vda5", None), (None, "/dev/vda5".to_string()), "not encrypted: the partition, as before");
+        assert_eq!(
+            after_the_partition("/dev/vda5", Some("embra-data".into())),
+            (Some("embra-data".to_string()), "/dev/mapper/embra-data".to_string()),
+            "encrypted: the mapping, then the filesystem on it"
+        );
+        let src = include_str!("grow.rs");
+        let grow = &src[src.find("fn grow(p: &Plan").expect("grow")..];
+        let grow = &grow[..grow.find("\n}\n").expect("its end")];
+        let partition = grow.find("blkpg_resize(").expect("the partition");
+        let mapping = grow.find("&[\"resize\", &name]").expect("the mapping");
+        let filesystem = grow.find("run(&resize2fs, &[filesystem])").expect("the filesystem");
+        assert!(partition < mapping && mapping < filesystem, "partition, mapping, filesystem");
+    }
 
     fn geometry(len: u64, disk: u64, last: bool) -> disks::Geometry {
         disks::Geometry { disk: "vda".into(), partition: "vda5".into(), number: 5, start_sectors: 4_851_712, len_sectors: len, disk_sectors: disk, last }

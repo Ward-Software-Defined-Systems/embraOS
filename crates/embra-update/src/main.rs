@@ -21,6 +21,7 @@ mod boot_menu;
 mod cli;
 mod console;
 mod db;
+mod encrypt;
 mod fetch;
 mod grow;
 mod import;
@@ -46,6 +47,7 @@ pub const EXIT_REFUSED: u8 = 2;
 pub const EXIT_NOTHING: u8 = 3;
 
 /// What a command came to.
+#[derive(Debug)]
 pub enum Outcome {
     Done,
     /// The precondition that stopped it; nothing was changed.
@@ -192,11 +194,13 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
         }
         Command::Status => Ok(update::status_command(op)),
         Command::Rollback => Ok(update::rollback_command(op)),
-        Command::Install { media, disk, yes, console: _, force, upgrade, allow_downgrade, accept_license } => {
-            let wanted = install::Wanted { disk: disk.as_deref(), yes, upgrade, allow_downgrade, accept_license };
+        Command::Install { media, disk, yes, console: _, force, upgrade, allow_downgrade, accept_license, passphrase_file } => {
+            let wanted = install::Wanted { disk: disk.as_deref(), yes, upgrade, allow_downgrade, accept_license, passphrase_file: passphrase_file.as_deref() };
             Ok(install::install_command(std::path::Path::new(&media), wanted, force, op))
         }
         Command::GrowData { console: _ } => Ok(grow::grow_data_command(op)),
+        Command::Encrypt { console: _ } => Ok(encrypt::encrypt_command(op)),
+        Command::Passphrase { console: _ } => Ok(encrypt::passphrase_command(op)),
         Command::BootMenu { console: _ } => Ok(boot_menu::boot_menu_command(op)),
         Command::ModelList => Ok(models::list_command(&roots, op)),
         Command::ModelInstall { model } => Ok(models::install_command(&roots, model, op)),

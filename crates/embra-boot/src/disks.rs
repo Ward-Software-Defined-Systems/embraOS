@@ -1,6 +1,8 @@
 //! The whole disks an installer may write, from sysfs, each with the reason
 //! it is not offered when there is one: it holds the installation medium,
-//! something on it is mounted, or it is smaller than the layout.
+//! something on it is mounted, a mapping is open on it (an encrypted
+//! volume's, which `/proc/mounts` names by the mapping and not the disk),
+//! or it is smaller than the layout.
 
 use std::path::Path;
 
@@ -75,6 +77,8 @@ pub fn list(sys_block: &Path, mounts: &str, media_source: Option<&str>, min_byte
                 (Some("holds the installation medium".to_string()), false)
             } else if mounted.iter().any(|m| parent_disk_in(sys_block, m) == name) {
                 (Some("mounted".to_string()), false)
+            } else if held(&entry) {
+                (Some("in use: a mapping is open on it".to_string()), false)
             } else if bytes < min_bytes {
                 (Some(format!("too small: embraOS needs at least {} MiB", min_bytes / (1024 * 1024))), true)
             } else {
@@ -83,6 +87,14 @@ pub fn list(sys_block: &Path, mounts: &str, media_source: Option<&str>, min_byte
             Disk { name, bytes, model, bus, removable, excluded, too_small }
         })
         .collect()
+}
+
+/// Whether a disk or one of its partitions has holders (`holders/` in
+/// sysfs): a device-mapper mapping open on it, such as an encrypted volume's.
+fn held(disk: &Path) -> bool {
+    let has = |dir: &Path| std::fs::read_dir(dir.join("holders")).is_ok_and(|mut d| d.next().is_some());
+    has(disk)
+        || std::fs::read_dir(disk).is_ok_and(|entries| entries.flatten().any(|e| e.path().join("partition").is_file() && has(&e.path())))
 }
 
 /// The disk a block device name belongs to, by sysfs: a whole disk is an
@@ -195,6 +207,21 @@ mod tests {
         assert!(by("vda").offered());
         assert_eq!(by("vda").model, "virtio disk");
         assert_eq!(by("mmcblk0").bus, "mmc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disk_with_an_open_mapping_is_not_offered() {
+        let dir = fake_tree();
+        std::fs::create_dir_all(dir.join("sda/sda2/holders/dm-0")).unwrap();
+        std::fs::create_dir_all(dir.join("vda/holders")).unwrap();
+        let disks = list(&dir, "", None, 1);
+        let by = |n: &str| disks.iter().find(|d| d.name == n).unwrap();
+        assert_eq!(by("sda").excluded.as_deref(), Some("in use: a mapping is open on it"), "a partition's holder");
+        assert!(by("vda").offered(), "an empty holders directory holds nothing");
+        std::fs::create_dir_all(dir.join("vda/holders/dm-1")).unwrap();
+        let disks = list(&dir, "", None, 1);
+        assert_eq!(disks.iter().find(|d| d.name == "vda").unwrap().excluded.as_deref(), Some("in use: a mapping is open on it"), "the disk's own");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

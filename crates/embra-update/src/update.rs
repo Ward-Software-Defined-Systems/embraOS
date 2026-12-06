@@ -310,6 +310,14 @@ pub fn apply_command(
     }
     let _ = writeln!(out, "verify: sha256 matches the signed manifest (streamed and read back)");
     let other = target.other;
+    if let Some(refusal) = unlock_refusal(
+        crate::encrypt::this_machine_is_encrypted(),
+        || slot_io::missing_files(other, &target.dev, &[crate::encrypt::UNLOCKS.to_string()]),
+        other,
+        &format!("{} {}", checked.manifest.version, checked.manifest.build_id),
+    ) {
+        return Outcome::Refused(format!("{refusal}; it is written but not staged, and GRUB will not boot it"));
+    }
     let staged = esp::with_env_mut(&target.esp, |env| {
         let mut st = BootState::from_env(env);
         st.stage(other);
@@ -380,6 +388,14 @@ pub fn rollback_command(out: &mut impl Write) -> Outcome {
     if status.status_of(other) == Some(SlotStatus::Pending) || status.pending == Some(other) {
         return Outcome::Refused(format!("refused: slot {other} is staged and untried; reboot to try it, or apply again"));
     }
+    if let Some(refusal) = unlock_refusal(
+        crate::encrypt::this_machine_is_encrypted(),
+        || slot_io::missing_files(other, &dev, &[crate::encrypt::UNLOCKS.to_string()]),
+        other,
+        &format!("{} {}", release.version, release.build_id),
+    ) {
+        return Outcome::Refused(refusal);
+    }
     let Some(esp_dev) = partitions::find_partition_beside_root(slot::ESP_PARTITION) else {
         return Outcome::Refused(format!("refused: no partition named {}", slot::ESP_PARTITION));
     };
@@ -397,10 +413,44 @@ pub fn rollback_command(out: &mut impl Write) -> Outcome {
     }
 }
 
+/// On a machine whose STATE and DATA are encrypted, a slot whose release
+/// cannot open them (its root holds no cryptsetup) would not start: it is
+/// never made the default, by a rollback or by an update's stage. `None`
+/// on a machine that is not encrypted, or for a slot that can.
+fn unlock_refusal(encrypted: bool, missing: impl FnOnce() -> Result<Vec<String>, String>, slot: Slot, release: &str) -> Option<String> {
+    if !encrypted {
+        return None;
+    }
+    match missing() {
+        Ok(m) if m.is_empty() => None,
+        Ok(_) => Some(format!("refused: STATE and DATA are encrypted, and slot {slot} holds embraOS {release}, which cannot open them: it would not start")),
+        Err(e) => Some(format!("refused: STATE and DATA are encrypted, and slot {slot} could not be read to see whether it can open them: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::test_support::{key_pair, sample, sign_b64};
+
+    #[test]
+    fn a_rollback_to_a_release_that_cannot_unlock_is_refused_on_an_encrypted_machine() {
+        let without = || Ok(vec![crate::encrypt::UNLOCKS.to_string()]);
+        let with = || Ok(Vec::new());
+        let refused = unlock_refusal(true, without, Slot::B, "0.30.0 abc").expect("refused");
+        assert!(refused.contains("slot b holds embraOS 0.30.0 abc, which cannot open them"), "{refused}");
+        assert_eq!(unlock_refusal(true, with, Slot::B, "0.31.0 def"), None, "a release that can");
+        assert_eq!(unlock_refusal(false, || panic!("not read on a machine that is not encrypted"), Slot::B, "x"), None);
+        assert!(unlock_refusal(true, || Err("no filesystem".into()), Slot::A, "x").is_some_and(|r| r.contains("could not be read")));
+        // Both commands ask before the ESP is written: the rollback before it
+        // activates the slot, the update before it stages the slot it wrote.
+        let src = include_str!("update.rs");
+        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other);")] {
+            let body = &src[src.find(start).expect(start)..];
+            let asked = body.find("unlock_refusal(").expect("asked");
+            assert!(asked < body.find(write).expect(write), "{start}: asked before {write}");
+        }
+    }
 
     fn checked(running: (&str, &str), published: (&str, &str), base: &str) -> Checked {
         let (kp, public) = key_pair();

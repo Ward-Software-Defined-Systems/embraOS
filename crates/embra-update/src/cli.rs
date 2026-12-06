@@ -15,11 +15,17 @@ pub const USAGE: &str = "usage: embra-update <command> [flags]
   apply [--yes] [--console] [--allow-downgrade] [--source <url>] [--tag <v…>]   write the release into the inactive slot and stage it
   status                                                         the booted, active and pending slots and what each holds
   rollback                                                       make the other slot the default again
-  install --media <dir> [--disk <name>] [--yes] [--upgrade] [--allow-downgrade] [--accept-license] [--console] [--force]
+  install --media <dir> [--disk <name>] [--yes] [--upgrade] [--allow-downgrade] [--accept-license] [--passphrase-file <f>] [--console] [--force]
                                                                  write embraOS from the installation medium to a local disk, or (--upgrade,
                                                                  and the installer's own question) into the other slot of the installation
                                                                  the disk holds, STATE and DATA kept. The licence is shown and asked about
-                                                                 first; --accept-license accepts it on the command line, and --yes needs it
+                                                                 first; --accept-license accepts it on the command line, and --yes needs it.
+                                                                 A clean install asks whether to encrypt STATE and DATA; with --yes, the
+                                                                 first line of --passphrase-file encrypts them, and without it they are not
+  encrypt [--console]                                            in an encryption boot: STATE and DATA become LUKS2 volumes where they are, under one
+                                                                 disk passphrase, or an encryption under way is taken up where it stopped
+  passphrase [--console]                                         in a passphrase boot: the disk passphrase changed on STATE and DATA (the current one,
+                                                                 then the new one twice)
   grow-data [--console]                                          give DATA the rest of its disk when a gibibyte or more follows it
   boot-menu [--console]                                          put this release's boot menu on the ESP when this boot is of the default slot and both
                                                                  slots hold the files the menu reads; GRUB's loader and grubenv are left (embrad runs it
@@ -47,9 +53,11 @@ pub enum Command {
     Apply { source: Option<String>, tag: Option<String>, yes: bool, console: bool, allow_downgrade: bool },
     Status,
     Rollback,
-    Install { media: String, disk: Option<String>, yes: bool, console: bool, force: bool, upgrade: bool, allow_downgrade: bool, accept_license: bool },
+    Install { media: String, disk: Option<String>, yes: bool, console: bool, force: bool, upgrade: bool, allow_downgrade: bool, accept_license: bool, passphrase_file: Option<String> },
     GrowData { console: bool },
     BootMenu { console: bool },
+    Encrypt { console: bool },
+    Passphrase { console: bool },
     ModelList,
     ModelInstall { model: &'static NativeModel },
     ModelImport { model: &'static NativeModel, part: Part },
@@ -69,6 +77,8 @@ impl Command {
                 | Command::Install { console: true, .. }
                 | Command::GrowData { console: true }
                 | Command::BootMenu { console: true }
+                | Command::Encrypt { console: true }
+                | Command::Passphrase { console: true }
         )
     }
 }
@@ -122,6 +132,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut disk: Option<String> = None;
     let mut upgrade = false;
     let mut accept_license = false;
+    let mut passphrase_file: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
@@ -146,6 +157,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--disk" => disk = Some(value("--disk")?),
             "--upgrade" => upgrade = true,
             "--accept-license" => accept_license = true,
+            "--passphrase-file" => passphrase_file = Some(value("--passphrase-file")?),
             s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
             s => positionals.push(s.to_string()),
         }
@@ -203,6 +215,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::GrowData { console })
         }
+        "encrypt" | "passphrase" => {
+            if !positionals.is_empty() {
+                return Err(format!("{sub} takes no positional: {}", positionals.join(" ")));
+            }
+            Ok(if sub == "encrypt" { Command::Encrypt { console } } else { Command::Passphrase { console } })
+        }
         "boot-menu" => {
             if !positionals.is_empty() {
                 return Err(format!("boot-menu takes no positional: {}", positionals.join(" ")));
@@ -219,7 +237,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             if !positionals.is_empty() {
                 return Err(format!("install takes no positional: {}", positionals.join(" ")));
             }
-            Ok(Command::Install { media, disk, yes, console, force, upgrade, allow_downgrade, accept_license })
+            Ok(Command::Install { media, disk, yes, console, force, upgrade, allow_downgrade, accept_license, passphrase_file })
         }
         "model-list" => {
             if !positionals.is_empty() {
@@ -294,16 +312,16 @@ mod tests {
         assert!(p("snapshot --console").unwrap().console() && p("apply --console").unwrap().console() && !p("status").unwrap().console());
         assert_eq!(
             p("install --media /run/embra/media --disk vda --yes --console"),
-            Ok(Command::Install { media: "/run/embra/media".into(), disk: Some("vda".into()), yes: true, console: true, force: false, upgrade: false, allow_downgrade: false, accept_license: false })
+            Ok(Command::Install { media: "/run/embra/media".into(), disk: Some("vda".into()), yes: true, console: true, force: false, upgrade: false, allow_downgrade: false, accept_license: false , passphrase_file: None })
         );
         assert_eq!(
             p("install --media /run/embra/media --upgrade --disk vda --yes --allow-downgrade"),
-            Ok(Command::Install { media: "/run/embra/media".into(), disk: Some("vda".into()), yes: true, console: false, force: false, upgrade: true, allow_downgrade: true, accept_license: false })
+            Ok(Command::Install { media: "/run/embra/media".into(), disk: Some("vda".into()), yes: true, console: false, force: false, upgrade: true, allow_downgrade: true, accept_license: false , passphrase_file: None })
         );
         assert!(!p("install --media /run/embra/media").unwrap().console());
         assert_eq!(
             p("install --media /run/embra/media --disk vda --yes --accept-license"),
-            Ok(Command::Install { media: "/run/embra/media".into(), disk: Some("vda".into()), yes: true, console: false, force: false, upgrade: false, allow_downgrade: false, accept_license: true })
+            Ok(Command::Install { media: "/run/embra/media".into(), disk: Some("vda".into()), yes: true, console: false, force: false, upgrade: false, allow_downgrade: false, accept_license: true , passphrase_file: None })
         );
         assert!(p("install").unwrap_err().contains("--media"));
         assert!(p("install --media /m --disk /dev/sda").unwrap_err().contains("not a disk name"));

@@ -20,6 +20,16 @@
 //! The installer keeps no record of an acceptance: an upgrade writes
 //! nothing to STATE.
 //!
+//! A clean install asks, once its plan is known and before anything is
+//! written, whether STATE and DATA are encrypted (`encryption_choice`):
+//! LUKS2 under one disk passphrase, asked twice, with ext4 made inside each
+//! opened volume. An unattended run encrypts with `--passphrase-file`'s
+//! passphrase and otherwise installs unencrypted, and says so: a passphrase
+//! on the kernel line would be readable in /proc/cmdline. An upgrade in
+//! place of an encrypted installation asks for no passphrase: it writes
+//! neither volume, and DATA's engine, which it cannot read there, is the
+//! installed release's.
+//!
 //! An upgrade in place leaves the partitions, STATE and DATA as they are: the
 //! medium's squashfs goes into the slot that is not the default, the ESP's
 //! loader and `grub.cfg` are replaced with the medium's while `grubenv`
@@ -36,8 +46,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use embra_boot::console::Secret;
 use embra_boot::media::InstallManifest;
-use embra_boot::{BootState, BootStatus, GrubEnv, Release, Slot, SlotStatus, disks, esp, layout, partitions, slot::PARTITION_NAMES};
+use embra_boot::{BootState, BootStatus, GrubEnv, Release, Slot, SlotStatus, disks, esp, layout, luks, partitions, slot::PARTITION_NAMES};
 
 use crate::Outcome;
 use crate::console::Operator;
@@ -53,8 +64,14 @@ pub trait Steps {
     /// GPT name, for the lines that say how far it is.
     fn write_rootfs(&mut self, part: &str, name: &str, op: &mut Operator) -> Result<(), String>;
     fn format_ext4(&mut self, part: &str, label: &str) -> Result<(), String>;
+    /// An encrypted install: `part` made a LUKS2 volume under the passphrase.
+    fn luks_format(&mut self, part: &str, s: &Secret) -> Result<(), String>;
+    /// Opened as `mapping`: the mapping's device.
+    fn luks_open(&mut self, part: &str, mapping: &str, s: &Secret) -> Result<String, String>;
+    fn luks_close(&mut self, mapping: &str) -> Result<(), String>;
     fn boot_files(&mut self, part: &str) -> Result<(), String>;
-    fn verify(&mut self, disk: &str, rootfs_part: &str, esp_part: &str) -> Result<String, String>;
+    /// The disk read back; with `encrypted`, both volumes' headers too.
+    fn verify(&mut self, disk: &str, rootfs_part: &str, esp_part: &str, encrypted: bool) -> Result<String, String>;
     /// An upgrade: the ESP's loader and `grub.cfg` replaced with the
     /// medium's; `grubenv` stays.
     fn refresh_boot_files(&mut self, part: &str) -> Result<(), String>;
@@ -64,8 +81,10 @@ pub trait Steps {
     fn verify_upgrade(&mut self, slot: Slot, rootfs_part: &str, esp_part: &str) -> Result<String, String>;
 }
 
-/// The phases on `disk`, each announced; `Err` names the phase and its reason.
-pub fn run_phases(steps: &mut dyn Steps, disk: &str, op: &mut Operator) -> Result<String, String> {
+/// The phases on `disk`, each announced; `Err` names the phase and its
+/// reason. With a passphrase, STATE and DATA are LUKS2 volumes, each
+/// formatted, opened, given its ext4 and closed.
+pub fn run_phases(steps: &mut dyn Steps, disk: &str, encrypt: Option<&Secret>, op: &mut Operator) -> Result<String, String> {
     let dev = |n: u32| format!("/dev/{}", layout::partition_dev(disk, n));
     let [esp, rootfs_a, _rootfs_b, state, data] = [dev(1), dev(2), dev(3), dev(4), dev(5)];
     let starts = layout::planned_starts_mib();
@@ -79,13 +98,26 @@ pub fn run_phases(steps: &mut dyn Steps, disk: &str, op: &mut Operator) -> Resul
     steps.format_esp(&esp).map_err(|e| format!("esp: {e}"))?;
     op.line(&format!("rootfs_a: the medium's rootfs → {rootfs_a}"));
     steps.write_rootfs(&rootfs_a, "rootfs_a", op).map_err(|e| format!("rootfs_a: {e}"))?;
-    op.line(&format!("state: ext4, label STATE ({state})"));
-    steps.format_ext4(&state, "STATE").map_err(|e| format!("state: {e}"))?;
-    op.line(&format!("data: ext4, label DATA ({data})"));
-    steps.format_ext4(&data, "DATA").map_err(|e| format!("data: {e}"))?;
+    for (part, name, label, mapping) in [(&state, "state", "STATE", luks::STATE_MAPPING), (&data, "data", "DATA", luks::DATA_MAPPING)] {
+        match encrypt {
+            None => {
+                op.line(&format!("{name}: ext4, label {label} ({part})"));
+                steps.format_ext4(part, label).map_err(|e| format!("{name}: {e}"))?;
+            }
+            Some(s) => {
+                op.line(&format!("{name}: LUKS2 under the disk passphrase, ext4 inside, label {label} ({part})"));
+                steps.luks_format(part, s).map_err(|e| format!("{name}: {e}"))?;
+                let mapped = steps.luks_open(part, mapping, s).map_err(|e| format!("{name}: {e}"))?;
+                let made = steps.format_ext4(&mapped, label);
+                let closed = steps.luks_close(mapping);
+                made.map_err(|e| format!("{name}: {e}"))?;
+                closed.map_err(|e| format!("{name}: {e}"))?;
+            }
+        }
+    }
     op.line(&format!("boot files: GRUB's loader, grub.cfg, grubenv (slot A active) in EFI/BOOT → {esp}"));
     steps.boot_files(&esp).map_err(|e| format!("boot files: {e}"))?;
-    let summary = steps.verify(disk, &rootfs_a, &esp).map_err(|e| format!("verify: {e}"))?;
+    let summary = steps.verify(disk, &rootfs_a, &esp, encrypt.is_some()).map_err(|e| format!("verify: {e}"))?;
     op.line(&format!("verify: {summary}"));
     Ok(summary)
 }
@@ -218,6 +250,43 @@ pub struct Wanted<'a> {
     /// (`embra.license=accept` on the kernel line). An unattended run needs
     /// it; with it nothing is asked about the licence.
     pub accept_license: bool,
+    /// `--passphrase-file <path>`: an unattended clean install encrypts
+    /// STATE and DATA with the passphrase on the file's first line.
+    pub passphrase_file: Option<&'a str>,
+}
+
+/// What a clean install says before it asks whether to encrypt.
+pub const ENCRYPT_QUESTION: &str = "Disk encryption: STATE and DATA can be LUKS2 volumes under one disk passphrase. Every start of this machine then asks for it at its display or its serial line, after an update's restart and after a power cut too, and a forgotten passphrase loses what they hold. The boot menu's \"Encrypt STATE and DATA\" encrypts them later as well.";
+/// What an unattended clean install without a passphrase file says.
+pub const UNATTENDED_PLAIN: &str = "Unattended: STATE and DATA are not encrypted (a passphrase on the kernel line would be readable in /proc/cmdline); \"Encrypt STATE and DATA\" in the boot menu encrypts them later.";
+
+/// Whether a clean install encrypts STATE and DATA, and under which
+/// passphrase: asked once the plan is a clean install and before anything
+/// is written. `--yes` asks nothing: the passphrase file's, or unencrypted.
+pub fn encryption_choice(wanted: Wanted<'_>, op: &mut Operator) -> Result<Option<Secret>, Outcome> {
+    if wanted.yes {
+        let Some(path) = wanted.passphrase_file else {
+            op.line(UNATTENDED_PLAIN);
+            return Ok(None);
+        };
+        let mut bytes = std::fs::read(path).map_err(|e| Outcome::Refused(format!("refused: the passphrase file {path}: {e}; nothing was changed")))?;
+        let first_line = bytes.split(|b| *b == b'\n').next().unwrap_or(&[]).to_vec();
+        bytes.iter_mut().for_each(|b| *b = 0);
+        let secret = Secret::from_line(&first_line);
+        let secret = secret.ok_or_else(|| Outcome::Refused("refused: the passphrase file's first line is longer than 512 bytes; nothing was changed".into()))?;
+        if let Some(why) = luks::new_passphrase_refusal(secret.as_bytes()) {
+            return Err(Outcome::Refused(format!("refused: the passphrase file's passphrase: {why} Nothing was changed")));
+        }
+        op.line("STATE and DATA are encrypted under the passphrase of the passphrase file");
+        return Ok(Some(secret));
+    }
+    op.line(ENCRYPT_QUESTION);
+    match op.ask("Encrypt STATE and DATA? [y/n, q = reboot without installing]: ").as_deref().map(str::trim) {
+        Some("y" | "Y" | "yes") => {}
+        Some("n" | "N" | "no") => return Ok(None),
+        _ => return Err(Outcome::Refused("install: nothing chosen; nothing was changed".into())),
+    }
+    crate::encrypt::new_passphrase(op).map(Some).ok_or_else(|| Outcome::Refused("install: no passphrase was typed; nothing was changed".into()))
 }
 
 /// What the installer shows before it asks about the licence. The wording
@@ -336,6 +405,8 @@ pub struct Installed {
     /// The files the medium's boot menu reads from a slot that the default
     /// slot does not hold; `Err` when the menu could not be read for them.
     pub fallback_lacks: Result<Vec<String>, String>,
+    /// STATE and DATA are LUKS2 volumes (their first bytes say so).
+    pub encrypted: bool,
 }
 
 impl Installed {
@@ -370,7 +441,8 @@ impl Installed {
             }
             text
         };
-        format!("{disk} holds an embraOS installation: {}; {}.", slot_text(Slot::A), slot_text(Slot::B))
+        let encrypted = if self.encrypted { " STATE and DATA are encrypted: an upgrade asks for no passphrase, and DATA's engine is the installed release's." } else { "" };
+        format!("{disk} holds an embraOS installation: {}; {}.{encrypted}", slot_text(Slot::A), slot_text(Slot::B))
     }
 }
 
@@ -686,7 +758,8 @@ fn probe(disk: &str, media: &Path) -> Found {
         Err(e) => Err(format!("{}: {e}", menu_path.display())),
     };
     let data_engine = data_engine_of(&format!("/dev/{}", layout::partition_dev(disk, 5)));
-    Found::Installed(Box::new(Installed { state, releases, slot_bytes, data_engine, fallback_lacks }))
+    let encrypted = [4, 5].iter().all(|n| luks::first_bytes(&dev(*n)).is_ok_and(|b| luks::classify(&b) == luks::VolumeKind::Luks2));
+    Found::Installed(Box::new(Installed { state, releases, slot_bytes, data_engine, fallback_lacks, encrypted }))
 }
 
 /// DATA's engine marker (`wardsondb/.engine`), through a read-only mount
@@ -756,7 +829,11 @@ pub fn install_command(media: &Path, wanted: Wanted<'_>, force: bool, op: &mut O
     let mut real = Real { media: media.to_path_buf(), manifest: manifest.clone(), disk_bytes: disk.bytes };
     match plan {
         Plan::Clean => {
-            match run_phases(&mut real, &disk.name, op) {
+            let secret = match encryption_choice(wanted, op) {
+                Ok(s) => s,
+                Err(o) => return o,
+            };
+            match run_phases(&mut real, &disk.name, secret.as_ref(), op) {
                 Ok(_) => {}
                 Err(e) => return Outcome::Failed(format!("install on {} stopped at {e}; the disk holds no bootable system yet", disk.name)),
             }
@@ -809,6 +886,27 @@ fn run(tool_path: &Path, args: &[String]) -> Result<(), String> {
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
         Err(format!("{} {}: {} ({})", tool_path.display(), args.join(" "), err.lines().last().unwrap_or("").trim(), out.status))
+    }
+}
+
+/// cryptsetup from the installer's root, in /run, the passphrase (or none)
+/// on its standard input.
+fn luks_call(args: &[&str], s: Option<&Secret>) -> Result<(), String> {
+    let mut child = luks::command(Path::new("/"), Path::new("/run"), args)
+        .stdin(if s.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{} could not be started: {e}", luks::CRYPTSETUP))?;
+    if let (Some(s), Some(mut stdin)) = (s, child.stdin.take()) {
+        stdin.write_all(s.as_bytes()).map_err(|e| format!("the passphrase could not be handed to cryptsetup: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("cryptsetup could not be waited for: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(format!("cryptsetup {}: {} ({})", args[0], err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim(), out.status))
     }
 }
 
@@ -930,9 +1028,28 @@ impl Steps for Real {
         result
     }
 
-    fn verify(&mut self, disk: &str, rootfs_part: &str, esp_part: &str) -> Result<String, String> {
+    fn luks_format(&mut self, part: &str, s: &Secret) -> Result<(), String> {
+        luks_call(&["luksFormat", "--type", "luks2", "--sector-size", "512", "--key-file", "-", part], Some(s))
+    }
+
+    fn luks_open(&mut self, part: &str, mapping: &str, s: &Secret) -> Result<String, String> {
+        luks_call(&["open", "--type", "luks2", "--disable-keyring", "--key-file", "-", part, mapping], Some(s))?;
+        Ok(format!("/dev/mapper/{mapping}"))
+    }
+
+    fn luks_close(&mut self, mapping: &str) -> Result<(), String> {
+        luks_call(&["close", mapping], None)
+    }
+
+    fn verify(&mut self, disk: &str, rootfs_part: &str, esp_part: &str, encrypted: bool) -> Result<String, String> {
         let sgdisk = tool(&["/usr/sbin/sgdisk", "/sbin/sgdisk", "/usr/bin/sgdisk"])?;
         run(&sgdisk, &["-v".into(), format!("/dev/{disk}")])?;
+        if encrypted {
+            for n in [4, 5] {
+                let part = format!("/dev/{}", layout::partition_dev(disk, n));
+                luks_call(&["isLuks", "--type", "luks2", &part], None).map_err(|e| format!("{part} holds no LUKS2 header: {e}"))?;
+            }
+        }
         let release = crate::slot::release_of(Slot::A, Path::new(rootfs_part))?
             .ok_or_else(|| format!("{rootfs_part} holds no release stamp"))?;
         if release.version != self.manifest.version || release.build_id != self.manifest.build_id {
@@ -946,7 +1063,8 @@ impl Steps for Real {
         if env.get("slot_active") != Some("a") {
             return Err("grubenv does not say slot_active=a".into());
         }
-        Ok(format!("{}: both GPT headers, slot A holds {} ({}), grubenv says slot A", disk, release.version, release.build_id))
+        let volumes = if encrypted { ", STATE and DATA are LUKS2" } else { "" };
+        Ok(format!("{}: both GPT headers, slot A holds {} ({}), grubenv says slot A{volumes}", disk, release.version, release.build_id))
     }
 
     /// The medium's loader and `grub.cfg` over the disk's. Every file is
@@ -1108,9 +1226,17 @@ mod tests {
         fn partition(&mut self, _d: &str) -> Result<(), String> { self.step("partition") }
         fn format_esp(&mut self, _p: &str) -> Result<(), String> { self.step("esp") }
         fn write_rootfs(&mut self, _p: &str, _name: &str, _op: &mut Operator) -> Result<(), String> { self.step("rootfs") }
-        fn format_ext4(&mut self, _p: &str, label: &str) -> Result<(), String> { self.step(&label.to_lowercase()) }
+        fn format_ext4(&mut self, p: &str, label: &str) -> Result<(), String> {
+            let on = if p.starts_with("/dev/mapper/") { " on the mapping" } else { "" };
+            self.step(&format!("{}{on}", label.to_lowercase()))
+        }
+        fn luks_format(&mut self, p: &str, _s: &Secret) -> Result<(), String> { self.step(&format!("luks-format {p}")) }
+        fn luks_open(&mut self, p: &str, mapping: &str, _s: &Secret) -> Result<String, String> { self.step(&format!("luks-open {p}")).map(|_| format!("/dev/mapper/{mapping}")) }
+        fn luks_close(&mut self, mapping: &str) -> Result<(), String> { self.step(&format!("luks-close {mapping}")) }
         fn boot_files(&mut self, _p: &str) -> Result<(), String> { self.step("boot") }
-        fn verify(&mut self, d: &str, _r: &str, _e: &str) -> Result<String, String> { self.step("verify").map(|_| format!("{d} verified")) }
+        fn verify(&mut self, d: &str, _r: &str, _e: &str, encrypted: bool) -> Result<String, String> {
+            self.step(if encrypted { "verify with the headers" } else { "verify" }).map(|_| format!("{d} verified"))
+        }
         fn refresh_boot_files(&mut self, _p: &str) -> Result<(), String> { self.step("refresh") }
         fn stage(&mut self, _e: &str, slot: Slot) -> Result<String, String> { self.step("stage").map(|_| format!("slot {} is pending", up(slot))) }
         fn verify_upgrade(&mut self, slot: Slot, _r: &str, _e: &str) -> Result<String, String> { self.step("verify-upgrade").map(|_| format!("slot {} verified", up(slot))) }
@@ -1140,7 +1266,7 @@ mod tests {
     fn installed(in_a: Release) -> Installed {
         let mut state = BootState::from_env(&GrubEnv::new());
         state.set_status(Slot::A, SlotStatus::Ok);
-        Installed { state, releases: [Some(in_a), None], slot_bytes: [2048 << 20; 2], data_engine: None, fallback_lacks: Ok(Vec::new()) }
+        Installed { state, releases: [Some(in_a), None], slot_bytes: [2048 << 20; 2], data_engine: None, fallback_lacks: Ok(Vec::new()), encrypted: false }
     }
 
     fn found(inst: Installed) -> Found {
@@ -1393,15 +1519,84 @@ mod tests {
     fn the_installer_phases_run_in_order_and_stop_at_the_first_failure() {
         let mut rec = Recording { phases: vec![], fail_at: None };
         let mut op = Operator::scripted(&[]);
-        assert_eq!(run_phases(&mut rec, "vda", &mut op).unwrap(), "vda verified");
+        assert_eq!(run_phases(&mut rec, "vda", None, &mut op).unwrap(), "vda verified");
         assert_eq!(rec.phases, ["zap", "partition", "esp", "rootfs", "state", "data", "boot", "verify"]);
         let text = op.transcript();
         assert!(text.contains("esp: FAT16, label ESP (/dev/vda1)") && text.contains("data: ext4, label DATA (/dev/vda5)"), "{text}");
 
         let mut rec = Recording { phases: vec![], fail_at: Some("state") };
-        let err = run_phases(&mut rec, "nvme0n1", &mut Operator::scripted(&[])).unwrap_err();
+        let err = run_phases(&mut rec, "nvme0n1", None, &mut Operator::scripted(&[])).unwrap_err();
         assert_eq!(err, "state: state refused");
         assert_eq!(rec.phases, ["zap", "partition", "esp", "rootfs", "state"], "nothing after the failure");
+    }
+
+    #[test]
+    fn an_encrypted_install_formats_opens_makes_the_filesystem_on_the_mapping_and_closes() {
+        let secret = Secret::from_line(b"open sesame now").unwrap();
+        let mut rec = Recording { phases: vec![], fail_at: None };
+        let mut op = Operator::scripted(&[]);
+        assert_eq!(run_phases(&mut rec, "vda", Some(&secret), &mut op).unwrap(), "vda verified");
+        assert_eq!(
+            rec.phases,
+            [
+                "zap", "partition", "esp", "rootfs",
+                "luks-format /dev/vda4", "luks-open /dev/vda4", "state on the mapping", "luks-close embra-state",
+                "luks-format /dev/vda5", "luks-open /dev/vda5", "data on the mapping", "luks-close embra-data",
+                "boot", "verify with the headers",
+            ]
+        );
+        assert!(op.transcript().contains("state: LUKS2 under the disk passphrase, ext4 inside, label STATE (/dev/vda4)"));
+        // A filesystem that fails is reported after its mapping is closed.
+        let mut rec = Recording { phases: vec![], fail_at: Some("state on the mapping") };
+        let err = run_phases(&mut rec, "vda", Some(&secret), &mut Operator::scripted(&[])).unwrap_err();
+        assert_eq!(err, "state: state on the mapping refused");
+        assert_eq!(rec.phases.last().map(String::as_str), Some("luks-close embra-state"), "closed all the same");
+    }
+
+    #[test]
+    fn a_clean_install_asks_whether_to_encrypt_and_the_passphrase_twice() {
+        let asked = Wanted::default();
+        let mut op = Operator::scripted(&["y", "open sesame now", "something else", "open sesame now", "open sesame now"]);
+        let secret = encryption_choice(asked, &mut op).unwrap().expect("encrypted");
+        assert_eq!(secret.as_bytes(), b"open sesame now");
+        let said = op.transcript();
+        assert!(said.contains(ENCRYPT_QUESTION) && said.contains(crate::encrypt::DIFFER), "{said}");
+        assert!(!said.contains("open sesame now"), "the passphrase is never in the transcript");
+        assert!(encryption_choice(asked, &mut Operator::scripted(&["n"])).unwrap().is_none());
+        assert!(encryption_choice(asked, &mut Operator::scripted(&["q"])).is_err(), "anything else ends the run, nothing changed");
+        // Unattended: nothing asked; unencrypted, and said.
+        let mut op = Operator::scripted(&[]);
+        assert!(encryption_choice(Wanted { yes: true, ..Default::default() }, &mut op).unwrap().is_none());
+        assert!(op.transcript().contains(UNATTENDED_PLAIN));
+        // Unattended with a passphrase file: its first line, by the rules.
+        let dir = std::env::temp_dir().join(format!("embra-install-pass-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pass");
+        std::fs::write(&file, "a rig's passphrase\nanything after\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let wanted = Wanted { yes: true, passphrase_file: Some(&path), ..Default::default() };
+        assert_eq!(encryption_choice(wanted, &mut Operator::scripted(&[])).unwrap().unwrap().as_bytes(), b"a rig's passphrase");
+        std::fs::write(&file, "short\n").unwrap();
+        assert!(encryption_choice(wanted, &mut Operator::scripted(&[])).is_err(), "the rules hold for a file too");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The question comes after the plan and before the phases.
+        let src = include_str!("install.rs");
+        let cmd = &src[src.find("pub fn install_command(").unwrap()..];
+        let (planned, asked, phases) = (cmd.find("let plan = match plan(").unwrap(), cmd.find("encryption_choice(wanted, op)").unwrap(), cmd.find("run_phases(&mut real").unwrap());
+        assert!(planned < asked && asked < phases);
+    }
+
+    #[test]
+    fn an_upgrade_of_an_encrypted_disk_takes_the_installed_releases_engine_and_says_so() {
+        let mut inst = installed(release("0.22.0", "old0000000"));
+        inst.encrypted = true;
+        inst.data_engine = None;
+        let said = inst.describe("vda");
+        assert!(said.contains("STATE and DATA are encrypted: an upgrade asks for no passphrase, and DATA's engine is the installed release's"), "{said}");
+        assert!(offer(&inst, &medium(), false).is_ok(), "the engine the release says");
+        let mut rocks = inst.clone();
+        rocks.releases[0].as_mut().unwrap().engine = "rocksdb".into();
+        assert!(offer(&rocks, &medium(), false).unwrap_err().contains("the disk's database is rocksdb"));
     }
 
     #[test]
@@ -1443,7 +1638,7 @@ mod tests {
         };
         let disks = vec![disk("sda", 40, None), disk("sdb", 8, Some("holds the installation medium")), disk("vda", 20, None), disk("sdc", 4, Some("too small"))];
         let (chosen, text) = choose(&disks, &["2", "vda"]);
-        let (chosen, what) = chosen.ok().expect("chosen");
+        let (chosen, what) = chosen.expect("chosen");
         assert_eq!((chosen.name.as_str(), what), ("vda", Plan::Clean));
         assert!(text.contains("[1] sda") && text.contains("[2] vda") && text.contains("sdb") && text.contains("holds the installation medium"), "{text}");
         assert!(text.contains("Everything on vda (20.0 GiB, vda model) is erased. Type its name (vda) to confirm: "));
@@ -1458,7 +1653,7 @@ mod tests {
     fn a_yes_run_names_its_disk_and_asks_nothing_and_an_excluded_disk_is_refused() {
         let disks = vec![disk("sda", 40, None), disk("sdb", 8, Some("holds the installation medium"))];
         let mut op = Operator::scripted(&[]);
-        assert_eq!(pick_disk(&disks, Some("sda"), true, &mut op).ok().expect("chosen").name, "sda");
+        assert_eq!(pick_disk(&disks, Some("sda"), true, &mut op).expect("chosen").name, "sda");
         assert!(!op.transcript().contains('?'), "nothing asked: {}", op.transcript());
         match pick_disk(&disks, Some("sdb"), true, &mut Operator::scripted(&[])) {
             Err(Outcome::Refused(r)) => assert!(r.contains("holds the installation medium"), "{r}"),
@@ -1627,7 +1822,7 @@ mod tests {
 
     #[test]
     fn an_unattended_upgrade_asks_nothing_and_never_becomes_a_clean_install() {
-        let unattended = Wanted { disk: Some("vda"), yes: true, upgrade: true, allow_downgrade: false, accept_license: false };
+        let unattended = Wanted { disk: Some("vda"), yes: true, upgrade: true, allow_downgrade: false, accept_license: false, passphrase_file: None };
         let (out, text) = planned(&found(installed(release("0.23.0", "old0000000"))), unattended, &[]);
         assert_eq!(out, Ok(Plan::Upgrade { target: Slot::B }));
         assert!(!text.contains('?'), "nothing asked: {text}");
@@ -1650,7 +1845,7 @@ mod tests {
         }
 
         // `--upgrade` without `--yes` goes straight to the upgrade's own confirmation.
-        let asked = Wanted { disk: Some("vda"), yes: false, upgrade: true, allow_downgrade: false, accept_license: false };
+        let asked = Wanted { disk: Some("vda"), yes: false, upgrade: true, allow_downgrade: false, accept_license: false, passphrase_file: None };
         let found = found(installed(release("0.23.0", "old0000000")));
         let (out, text) = planned(&found, asked, &["y"]);
         assert_eq!(out, Ok(Plan::Upgrade { target: Slot::B }));
@@ -1661,7 +1856,7 @@ mod tests {
     #[test]
     fn an_unattended_clean_install_stays_one_on_a_disk_that_holds_an_installation() {
         // `embra.install=<disk>` erased the disk before the upgrade existed, and still does.
-        let unattended = Wanted { disk: Some("vda"), yes: true, upgrade: false, allow_downgrade: false, accept_license: false };
+        let unattended = Wanted { disk: Some("vda"), yes: true, upgrade: false, allow_downgrade: false, accept_license: false, passphrase_file: None };
         let (out, text) = planned(&found(installed(release("0.23.0", "old0000000"))), unattended, &[]);
         assert_eq!(out, Ok(Plan::Clean));
         assert!(!text.contains('?'), "nothing asked: {text}");
