@@ -120,6 +120,18 @@ BR2_PACKAGE_E2FSPROGS_RESIZE2FS=y
 BR2_PACKAGE_DOSFSTOOLS=y
 BR2_PACKAGE_DOSFSTOOLS_MKFS_FAT=y
 
+# Disk encryption (stage C of the plan of 2026-12-05): cryptsetup, run by
+# embra-init in a child that changes its root into the slot's SquashFS and
+# by embra-update, opens STATE and DATA as LUKS2 volumes, converts them in
+# place and changes their passphrase. It selects lvm2 for libdevmapper
+# alone: no volume manager is installed (the standard install is off), and
+# post_build.sh removes device-mapper's udev rules (udev runs for input
+# alone; libdevmapper makes its own nodes with DM_DISABLE_UDEV=1).
+# buildroot/patches/cryptsetup carries one patch: the data an encryption
+# moves is synced before the header is written where it came from.
+BR2_PACKAGE_CRYPTSETUP=y
+# BR2_PACKAGE_LVM2_STANDARD_INSTALL is not set
+
 # The display console (Phase 2), the block of the x86_64 defconfig: WPE WebKit
 # through cog's DRM platform, drawn on the card's GPU where the image has a
 # GL for it and in software elsewhere, input through libinput over eudev.

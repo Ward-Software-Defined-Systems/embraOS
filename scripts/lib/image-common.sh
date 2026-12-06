@@ -1267,6 +1267,7 @@ assert_rootfs_invariants() {
         echo "release signing keys: none yet (scripts/update-signing.pub holds no key; the updater refuses every manifest until one is added)"
     fi
     assert_native_model_runtime "$tgt" "$triple"
+    assert_disk_encryption_runtime "$tgt"
     assert_document_readers "$tgt"
     assert_mesa_runtime "$tgt"
     assert_gpu_modules "$tgt"
@@ -1446,6 +1447,39 @@ NEEDED
     [ "$have" -eq "$count" ] \
         || reject_image "/usr/share/licenses/llama.cpp in the rootfs holds $have files; the recipe installs $count"
     echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | grep -c 'libggml-cpu-') CPU backends${baseline:+ with $baseline}${gpu:+, GPU backends: $gpu}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"
+}
+
+# assert_disk_encryption_runtime <target dir>: what disk encryption needs in
+# the root filesystem (stage C of the plan of 2026-12-05). embra-init runs the
+# slot's /usr/sbin/cryptsetup in a child that changes its root there, and
+# embra-update runs it, e2fsck and resize2fs: all four are here. lvm2 is in
+# the build for libdevmapper alone: no volume manager (`lvm`) and none of the
+# device mapper's udev rules (post_build.sh removes them; udev runs for input
+# alone). The library knows the requirement an unfinished encryption leaves in
+# a header, `online-reencrypt`, which embra-boot's luks.rs reads in
+# `luksDump`'s JSON. assert_rootfs_programs_load holds the program's
+# libraries like every other's.
+assert_disk_encryption_runtime() {
+    local tgt="$1" f lib="" n=0
+    for f in usr/sbin/cryptsetup sbin/e2fsck sbin/resize2fs; do
+        [ -x "$tgt/$f" ] \
+            || reject_image "/$f is missing from the rootfs (BR2_PACKAGE_CRYPTSETUP, BR2_PACKAGE_E2FSPROGS_RESIZE2FS): STATE and DATA are opened, converted and grown with it"
+    done
+    for f in "$tgt/usr/sbin/lvm" "$tgt/sbin/lvm"; do
+        [ ! -e "$f" ] || reject_image "${f#"$tgt"} is in the rootfs: lvm2 is built for libdevmapper alone (# BR2_PACKAGE_LVM2_STANDARD_INSTALL is not set)"
+    done
+    for f in "$tgt"/lib/udev/rules.d/*-dm.rules "$tgt"/lib/udev/rules.d/*-dm-*.rules "$tgt"/usr/lib/udev/rules.d/*-dm.rules "$tgt"/usr/lib/udev/rules.d/*-dm-*.rules; do
+        [ ! -e "$f" ] || reject_image "${f#"$tgt"} is in the rootfs: the device mapper's udev rules are removed (post_build.sh), libdevmapper makes the mappings' nodes"
+    done
+    for f in "$tgt"/usr/lib/libcryptsetup.so.*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        lib="$f"
+        n=$((n + 1))
+    done
+    [ "$n" -eq 1 ] || reject_image "the rootfs holds $n libcryptsetup files under /usr/lib, not one"
+    grep -aq 'online-reencrypt' "$lib" \
+        || reject_image "${lib#"$tgt"} does not name the requirement online-reencrypt: embra-boot's luks.rs tells an unfinished encryption by it"
+    echo "disk encryption: /usr/sbin/cryptsetup, e2fsck and resize2fs in the rootfs; no volume manager, no device-mapper udev rule; ${lib#"$tgt"} names online-reencrypt"
 }
 
 # assert_document_readers <target directory>: the programs the brain reads a

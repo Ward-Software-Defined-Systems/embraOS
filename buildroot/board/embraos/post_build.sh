@@ -389,6 +389,15 @@ remove_build_records "${TARGET_DIR}"
 rm -f "${TARGET_DIR}/lib/udev/rules.d/80-net-name-slot.rules" \
       "${TARGET_DIR}/etc/init.d/S10udevd" \
       "${TARGET_DIR}/etc/init.d/S30dbus"
+# The device mapper's udev rules, which lvm2 installs beside libdevmapper for
+# cryptsetup (10-dm, 13-dm-disk, 95-dm-notify, under /usr/lib/udev; eudev's
+# own are under /lib/udev): udev here runs for input alone, and libdevmapper
+# makes the mappings' nodes itself (embra-init and embra-update run
+# cryptsetup with DM_DISABLE_UDEV=1). assert_disk_encryption_runtime refuses
+# an image with one of them.
+for d in "${TARGET_DIR}/lib/udev/rules.d" "${TARGET_DIR}/usr/lib/udev/rules.d"; do
+    rm -f "$d"/*-dm.rules "$d"/*-dm-*.rules
+done
 # OpenSSH's install leaves the server's moduli beside the client's config.
 rm -f "${TARGET_DIR}/etc/ssh/moduli"
 

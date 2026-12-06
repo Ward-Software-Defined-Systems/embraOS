@@ -390,3 +390,18 @@ CONFIG_MHI_BUS=y
 CONFIG_QRTR=y
 CONFIG_QRTR_MHI=y
 CONFIG_CRYPTO_MICHAEL_MIC=y
+
+# Disk encryption: STATE and DATA as LUKS2 volumes (embra-init opens them,
+# embra-update converts them; the plan of 2026-12-05, stage C). dm-crypt and
+# what cryptsetup's default cipher, aes-xts-plain64 with a sha256 key
+# derivation's hash, asks of the kernel, built in on both architectures:
+# the image loads no module for them, and arm64's base configuration builds
+# the device mapper and XTS as modules. cryptsetup's own crypto is
+# OpenSSL's, which it tries before the kernel's user-space crypto API
+# (AF_ALG): that API stays out.
+CONFIG_MD=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_CRYPT=y
+CONFIG_CRYPTO_XTS=y
+CONFIG_CRYPTO_AES=y
+CONFIG_CRYPTO_SHA256=y

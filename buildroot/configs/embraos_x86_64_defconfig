@@ -118,6 +118,18 @@ BR2_PACKAGE_E2FSPROGS_RESIZE2FS=y
 BR2_PACKAGE_DOSFSTOOLS=y
 BR2_PACKAGE_DOSFSTOOLS_MKFS_FAT=y
 
+# Disk encryption (stage C of the plan of 2026-12-05): cryptsetup, run by
+# embra-init in a child that changes its root into the slot's SquashFS and
+# by embra-update, opens STATE and DATA as LUKS2 volumes, converts them in
+# place and changes their passphrase. It selects lvm2 for libdevmapper
+# alone: no volume manager is installed (the standard install is off), and
+# post_build.sh removes device-mapper's udev rules (udev runs for input
+# alone; libdevmapper makes its own nodes with DM_DISABLE_UDEV=1).
+# buildroot/patches/cryptsetup carries one patch: the data an encryption
+# moves is synced before the header is written where it came from.
+BR2_PACKAGE_CRYPTSETUP=y
+# BR2_PACKAGE_LVM2_STANDARD_INSTALL is not set
+
 # Wi-Fi: the supplicant (nl80211, WPA2 and WPA3 personal, its control
 # socket for the brain's scan; no wpa_cli, no D-Bus), the regulatory
 # database cfg80211 loads as firmware, and the tool that switches a USB

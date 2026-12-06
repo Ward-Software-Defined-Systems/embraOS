@@ -1,0 +1,37 @@
+From: William Mangum <william@wsds.io>
+Subject: [PATCH] luks2: the data an encryption moves is synced before its header is placed
+
+An encryption in place without a detached header (reencrypt --encrypt
+--reduce-device-size) moves the device's first segment to its new
+offset, and the header is then written over the place that segment was
+read from. The move was written through the data device's O_DIRECT
+descriptor with no flush: on a drive with a volatile write cache, a
+power cut after the header was written could leave the moved data in
+the cache alone, and neither the start of the filesystem nor its copy
+on the disk. The moved data is synced before the function returns (an
+fsync of the data device, which flushes the drive's cache), and a sync
+that fails fails the initialization before any header is placed.
+
+Upstream: not yet submitted (embraOS carries this until it is).
+Signed-off-by: William Mangum <william@wsds.io>
+---
+--- a/lib/luks2/luks2_reencrypt.c
++++ b/lib/luks2/luks2_reencrypt.c
+@@ -2466,6 +2466,17 @@
+ 		goto out;
+ 	}
+ 
++	/*
++	 * The data moved has to be on the disk, past the drive's cache, before
++	 * the caller writes the new header where it came from: a power cut in
++	 * between would otherwise leave neither copy.
++	 */
++	if (fsync(devfd) < 0) {
++		log_dbg(cd, "Failed to sync the data moved to offset %" PRIu64 ".", offset);
++		r = -EIO;
++		goto out;
++	}
++
+ 	r = 0;
+ out:
+ 	crypt_safe_memzero(buffer, buffer_len);

@@ -1306,6 +1306,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&br);
     }
 
+    /// Disk encryption in the image (stage C of the plan of 2026-12-05): both
+    /// defconfigs build cryptsetup, and lvm2 for libdevmapper alone (its
+    /// standard install off: no volume manager in the image).
+    #[test]
+    fn both_defconfigs_ask_for_cryptsetup_without_the_volume_manager() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for defconfig in ["buildroot/configs/embraos_x86_64_defconfig", "buildroot/configs/embraos_aarch64_defconfig"] {
+            let text = std::fs::read_to_string(repo.join(defconfig)).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines.contains(&"BR2_PACKAGE_CRYPTSETUP=y"), "{defconfig}");
+            assert!(lines.contains(&"# BR2_PACKAGE_LVM2_STANDARD_INSTALL is not set"), "{defconfig}: no volume manager");
+            assert!(!lines.iter().any(|l| l.starts_with("BR2_PACKAGE_LVM2_STANDARD_INSTALL=")), "{defconfig}");
+            for kept in ["BR2_PACKAGE_E2FSPROGS=y", "BR2_PACKAGE_E2FSPROGS_RESIZE2FS=y"] {
+                assert!(lines.contains(&kept), "{defconfig}: {kept} (e2fsck and resize2fs convert and grow a volume)");
+            }
+        }
+    }
+
+    /// dm-crypt, XTS, AES and SHA-256 are built in on both architectures by
+    /// the shared fragment, and each architecture's own AES by its own:
+    /// never a module, since the image loads none for them (arm64's base
+    /// configuration builds the device mapper and XTS as modules, which the
+    /// fragment overrides). The kernel's user-space crypto API is not asked
+    /// for: cryptsetup's crypto is OpenSSL's.
+    #[test]
+    fn the_fragments_build_dm_crypt_and_xts_in_on_both_architectures() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lines = |fragment: &str| -> Vec<String> {
+            std::fs::read_to_string(repo.join("buildroot/board/embraos").join(fragment)).unwrap().lines().map(str::to_string).collect()
+        };
+        let shared = lines("linux.fragment");
+        for symbol in ["MD", "BLK_DEV_DM", "DM_CRYPT", "CRYPTO_XTS", "CRYPTO_AES", "CRYPTO_SHA256"] {
+            assert!(shared.contains(&format!("CONFIG_{symbol}=y")), "the shared fragment builds {symbol} in");
+            assert!(!shared.contains(&format!("CONFIG_{symbol}=m")), "{symbol} is no module");
+        }
+        for fragment in [&shared, &lines("linux-x86_64.fragment"), &lines("linux-aarch64.fragment")] {
+            assert!(!fragment.iter().any(|l| l.starts_with("CONFIG_CRYPTO_USER_API")), "no fragment asks for AF_ALG");
+        }
+        let x86 = lines("linux-x86_64.fragment");
+        assert!(x86.contains(&"CONFIG_CRYPTO_AES_NI_INTEL=y".to_string()));
+        let arm = lines("linux-aarch64.fragment");
+        for symbol in ["CRYPTO_AES_ARM64_CE_BLK", "CRYPTO_AES_ARM64_BS", "CRYPTO_AES_ARM64_NEON_BLK"] {
+            assert!(arm.contains(&format!("CONFIG_{symbol}=y")), "the aarch64 fragment builds {symbol} in");
+        }
+        for (name, own) in [("x86_64", &x86), ("aarch64", &arm)] {
+            assert!(!own.iter().any(|l| l.starts_with("CONFIG_DM_CRYPT=") || l.starts_with("CONFIG_CRYPTO_XTS=")), "{name}: the shared fragment is the one place");
+        }
+    }
+
+    /// The image check holds the root filesystem to what disk encryption
+    /// needs: cryptsetup, e2fsck and resize2fs there, no volume manager and
+    /// no device-mapper udev rule (which post_build.sh removes), and a
+    /// library that names the requirement an unfinished encryption leaves.
+    #[test]
+    fn the_image_check_wants_cryptsetup_the_filesystem_tools_and_no_volume_manager() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = std::fs::read_to_string(repo.join("scripts/lib/image-common.sh")).unwrap();
+        let start = script.find("\nassert_disk_encryption_runtime() {").expect("the check");
+        let body = &script[start..start + script[start..].find("\n}\n").expect("its end")];
+        // Each line that looks, not a word of its messages.
+        for needed in [
+            "    for f in usr/sbin/cryptsetup sbin/e2fsck sbin/resize2fs; do\n        [ -x \"$tgt/$f\" ] \\\n",
+            "    for f in \"$tgt/usr/sbin/lvm\" \"$tgt/sbin/lvm\"; do\n        [ ! -e \"$f\" ] || reject_image",
+            "    for f in \"$tgt\"/lib/udev/rules.d/*-dm.rules \"$tgt\"/lib/udev/rules.d/*-dm-*.rules \"$tgt\"/usr/lib/udev/rules.d/*-dm.rules \"$tgt\"/usr/lib/udev/rules.d/*-dm-*.rules; do\n        [ ! -e \"$f\" ] || reject_image",
+            "    for f in \"$tgt\"/usr/lib/libcryptsetup.so.*; do\n        [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue\n",
+            "    [ \"$n\" -eq 1 ] || reject_image",
+            "    grep -aq 'online-reencrypt' \"$lib\" \\\n        || reject_image",
+        ] {
+            assert!(body.contains(needed), "the check has {needed:?}");
+        }
+        assert!(script.contains("\n    assert_disk_encryption_runtime \"$tgt\"\n"), "assert_rootfs_invariants calls it");
+        let post_build = std::fs::read_to_string(repo.join("buildroot/board/embraos/post_build.sh")).unwrap();
+        assert!(
+            post_build.contains("for d in \"${TARGET_DIR}/lib/udev/rules.d\" \"${TARGET_DIR}/usr/lib/udev/rules.d\"; do\n    rm -f \"$d\"/*-dm.rules \"$d\"/*-dm-*.rules\ndone"),
+            "post_build.sh removes the device mapper's rules from both of udev's directories"
+        );
+    }
+
+    /// The tree carries one patch on cryptsetup: the data an encryption in
+    /// place moves is synced before the header is written where it came
+    /// from (a drive's volatile cache would otherwise hold the only copy).
+    #[test]
+    fn the_cryptsetup_patch_syncs_the_moved_data_before_the_header() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = repo.join("buildroot/patches/cryptsetup");
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["0001-luks2-the-data-an-encryption-moves-is-synced-before-its-header-is-placed.patch"]);
+        let patch = std::fs::read_to_string(dir.join(&names[0])).unwrap();
+        assert!(patch.starts_with("From: ") && patch.contains("\nSubject: [PATCH] ") && patch.contains("\nUpstream: ") && patch.contains("\n---\n--- a/lib/luks2/luks2_reencrypt.c\n+++ b/lib/luks2/luks2_reencrypt.c\n"), "the series' form");
+        assert!(patch.contains("\n+\tif (fsync(devfd) < 0) {\n"), "the moved data is synced");
+        assert!(!patch.contains("\ndiff --git") && !patch.contains("\nindex "), "no git lines in the diff");
+    }
+
     /// The GPU modules embrad starts from (`EMBRAOS_GPU_ENTRIES`,
     /// buildroot/board/embraos/gpu.sh) are each a module by a line of a
     /// kernel fragment, or NVIDIA's by its recipe, and each has its directory
