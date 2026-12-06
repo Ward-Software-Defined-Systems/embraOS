@@ -1384,6 +1384,62 @@ mod tests {
         );
     }
 
+    /// `partition_is_luks` (scripts/lib/disk-layout.sh), run by bash on a
+    /// stand-in image whose partition table is a stand-in too: the LUKS
+    /// magic at the partition's start says yes, ext4's first sector and an
+    /// unknown name say no, and the image is not written. Both host scripts
+    /// ask it before they mount or wipe a partition.
+    #[test]
+    fn a_host_script_refuses_an_encrypted_partition_and_changes_nothing() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = std::env::temp_dir().join(format!("embra-boot-luks-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("disk.img");
+        let mut bytes = vec![0u8; 8 * 512];
+        bytes[2 * 512..2 * 512 + 8].copy_from_slice(b"LUKS\xba\xbe\x00\x02");
+        std::fs::write(&image, &bytes).unwrap();
+        let script = format!(
+            "set -euo pipefail\nsource '{}'\npartition_by_name() {{ case \"$2\" in state) echo '2 2' ;; data) echo '4 2' ;; esac; }}\nfor n in state data none; do if partition_is_luks \"$1\" \"$n\"; then echo \"$n yes\"; else echo \"$n no\"; fi; done\n",
+            repo.join("scripts/lib/disk-layout.sh").display()
+        );
+        let out = std::process::Command::new("bash").arg("-c").arg(&script).arg("bash").arg(&image).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "state yes\ndata no\nnone no\n");
+        assert_eq!(std::fs::read(&image).unwrap(), bytes, "nothing written");
+        // The three functions themselves, run on the stand-in with their
+        // writes stubbed: the encrypted partition ends in the refusal and
+        // nothing is mounted or made; the plain one goes on to the mount.
+        let image = dir.join("disk.img");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&image, &bytes).unwrap();
+        for (file, function, args) in [
+            ("scripts/seed-state.sh", "mount_partition", "/mnt/x"),
+            ("scripts/seed-state.sh", "wipe_partition", "STATE"),
+            ("scripts/embraos-backup.sh", "mount_partition", "/mnt/x"),
+        ] {
+            let script = format!(
+                "set -uo pipefail\nsource '{layout}'\npartition_by_name() {{ case \"$2\" in state) echo '2 2' ;; data) echo '4 2' ;; esac; }}\n\
+                 eval \"$(sed -n '/^{function}() {{/,/^}}/p' '{file}')\"\n\
+                 SUDO=''; IMAGE=\"$1\"\n\
+                 die() {{ echo \"REFUSED $*\"; exit 1; }}; log_error() {{ echo \"REFUSED $*\"; }}; log_info() {{ :; }}\n\
+                 mount() {{ echo WRITTEN; }}; mkfs.ext4() {{ echo WRITTEN; }}; mkdir() {{ :; }}\n\
+                 get_partition_geometry() {{ PART_OFFSET=0; PART_SIZE=0; }}\n\
+                 for n in state data; do ( {function} $n {args} ) && echo \"$n went on\"; done\n",
+                layout = repo.join("scripts/lib/disk-layout.sh").display(),
+                file = repo.join(file).display(),
+            );
+            let out = std::process::Command::new("bash").arg("-c").arg(&script).arg("bash").arg(&image).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            let first = said.lines().next().unwrap_or("");
+            assert!(first.starts_with("REFUSED ") && first.contains("'state' is encrypted (LUKS2)") && first.contains("nothing was changed"), "{file} {function}: {said}");
+            assert_eq!(said.matches("WRITTEN").count(), 1, "{file} {function}: the plain one alone is written: {said}");
+            assert!(said.ends_with("data went on\n"), "{file} {function}: the plain one is not refused: {said}");
+        }
+        assert_eq!(std::fs::read(&image).unwrap(), bytes, "nothing written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The tree carries one patch on cryptsetup: the data an encryption in
     /// place moves is synced before the header is written where it came
     /// from (a drive's volatile cache would otherwise hold the only copy).

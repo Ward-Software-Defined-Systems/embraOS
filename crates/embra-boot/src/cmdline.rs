@@ -691,6 +691,20 @@ mod tests {
         assert_eq!(LOGIN_RESET_KEY, "embra.loginreset");
     }
 
+    #[test]
+    fn the_boot_menu_offers_the_encryption_and_the_passphrase_change() {
+        let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
+        let submenu = menu.find("submenu \"Disk encryption\" --id encryption {").expect("a top-level submenu");
+        for (title, mode) in [("Encrypt STATE and DATA", "encrypt"), ("Change the disk passphrase", "passphrase")] {
+            let entry = format!("    menuentry \"{title} (embra.mode={mode})\" {{\n        shift\n        boot_slot \"$slot_active\" \"$active_dev\" \"embra.mode={mode} $*\"\n    }}\n");
+            let at = menu.find(&entry).unwrap_or_else(|| panic!("{title}: the active slot with the mode and what the editor adds"));
+            assert!(at > submenu, "{title} is in the Disk encryption submenu");
+            assert_eq!(BootMode::parse(mode).map(BootMode::name), Some(mode), "a mode embrad knows");
+        }
+        assert!(menu.contains("echo \"  embra.mode=update|backup|restore|encrypt|passphrase "), "the boot menu's list of knobs");
+        assert!(menu.contains("Everything the Diagnostics,\n# Backup and Disk encryption entries read is exported here"), "the submenu's entries see the exported variables");
+    }
+
     /// Both boot menus read the machine's SMBIOS OEM string for the
     /// launcher's knobs, and a machine's firmware has such a string of its
     /// own ("Default string", a board's name, an address). Neither menu

@@ -336,6 +336,11 @@ mount_partition() {
     local part_name=$1
     local mount_point=$2
 
+    if partition_is_luks "$IMAGE" "$part_name"; then
+        log_error "partition '${part_name}' is encrypted (LUKS2): it is not mounted from the host, and its backup is the in-OS one (the boot menu's Back up STATE and DATA); nothing was changed"
+        exit 1
+    fi
+
     mkdir -p "$mount_point"
 
     get_partition_geometry "$part_name"

@@ -246,6 +246,8 @@ get_partition_geometry() {   # get_partition_geometry <gpt name>
 
 mount_partition() {   # mount_partition <gpt name> <mount point>
     local part_name=$1 mount_point=$2
+    ! partition_is_luks "$IMAGE" "$part_name" \
+        || die "partition '${part_name}' is encrypted (LUKS2): it is not mounted from the host; nothing was changed"
     get_partition_geometry "$part_name"
     # mount(8) allocates the loop device itself with autoclear, so umount detaches it.
     $SUDO mount -o loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE} "$IMAGE" "$mount_point"
@@ -259,6 +261,8 @@ mount_partition() {   # mount_partition <gpt name> <mount point>
 
 wipe_partition() {   # wipe_partition <gpt name> <label>
     local part_name=$1 label=$2
+    ! partition_is_luks "$IMAGE" "$part_name" \
+        || die "partition '${part_name}' is encrypted (LUKS2): it is not wiped from the host; nothing was changed"
     get_partition_geometry "$part_name"
     # `mke2fs -E offset=` writes ONLY within [offset, offset+size) — no loop
     # device at all, so this behaves identically on a Linux host and inside the

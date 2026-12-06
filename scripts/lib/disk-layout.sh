@@ -15,3 +15,18 @@ partition_by_name() {
     partx -g -o START,SECTORS,NAME -- "$1" 2>/dev/null \
         | awk -v n="$2" '$3 == n { print $1, $2; exit }'
 }
+
+# partition_is_luks <image> <gpt name>: success when the partition begins
+# with the LUKS magic ("LUKS" 0xba 0xbe): an encrypted STATE or DATA, which
+# a host script neither mounts (it holds no ext4 that a loop mount could
+# read) nor wipes (a wipe would lose it for good). The first sector is read
+# whole by dd and od into a variable, so no reader stops early under
+# pipefail; nothing is written.
+partition_is_luks() {
+    local geometry start head
+    geometry=$(partition_by_name "$1" "$2")
+    [ -n "$geometry" ] || return 1
+    start=${geometry%% *}
+    head=$(dd if="$1" bs=512 skip="$start" count=1 2>/dev/null | od -A n -t x1 -v | tr -d ' \n')
+    [ "${head:0:12}" = "4c554b53babe" ]
+}

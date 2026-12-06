@@ -152,9 +152,9 @@ function boot_slot {
 # A submenu opens a new environment context that holds the exported
 # variables alone (GRUB's grub_env_context_open copies nothing else), so an
 # entry inside one reads an unexported variable as empty: boot_slot would
-# load /boot/@KERNEL_IMAGE@ from the ESP and fail. Everything the Diagnostics
-# and Backup entries read is exported here, once computed. A top-level entry
-# runs in this context and needs none of it.
+# load /boot/@KERNEL_IMAGE@ from the ESP and fail. Everything the Diagnostics,
+# Backup and Disk encryption entries read is exported here, once computed. A
+# top-level entry runs in this context and needs none of it.
 export slot_active slot_try tries_left slot_a_status slot_b_status menu_timeout disk slot_a_dev slot_b_dev active_dev slot_a_title slot_b_title slot_a_present slot_b_present extra esp_uuid esp_knob
 
 set default="slot_${boot_slot}"
@@ -263,7 +263,7 @@ submenu "Diagnostics" --id diagnostics {
         echo "  embra.nativegpu=off         the model server runs a native model on the processor in this boot, never on a GPU"
         echo "  embra.nativedraft=on        the model server drafts tokens from a native model's own block in this boot (slower on a processor)"
         echo "  embra.loginreset=1          the console passphrase is forgotten at this boot: the next console is asked to set one"
-        echo "  embra.mode=update|backup|restore   a maintenance boot instead of the services"
+        echo "  embra.mode=update|backup|restore|encrypt|passphrase   a maintenance boot instead of the services"
         echo "  embra.esp=<identifier>      the partition whose disk the slot, STATE and DATA are taken from (this menu names its own: Boot state shows it)"
         echo "The kernel reads:"
         echo "  nomodeset                   the firmware's framebuffer in place of the graphics driver (a display that stays dark after this menu)"
@@ -285,6 +285,21 @@ submenu "Backup and restore" --id backup {
     menuentry "Restore STATE and DATA (embra.mode=restore)" {
         shift
         boot_slot "$slot_active" "$active_dev" "embra.mode=restore $*"
+    }
+}
+
+# STATE and DATA as LUKS2 volumes, converted where they are, and the disk
+# passphrase changed (embra-update encrypt, passphrase). A machine in the
+# middle of an encryption runs it at every boot whatever entry is chosen
+# (embra-init's mark), until it is finished.
+submenu "Disk encryption" --id encryption {
+    menuentry "Encrypt STATE and DATA (embra.mode=encrypt)" {
+        shift
+        boot_slot "$slot_active" "$active_dev" "embra.mode=encrypt $*"
+    }
+    menuentry "Change the disk passphrase (embra.mode=passphrase)" {
+        shift
+        boot_slot "$slot_active" "$active_dev" "embra.mode=passphrase $*"
     }
 }
 
