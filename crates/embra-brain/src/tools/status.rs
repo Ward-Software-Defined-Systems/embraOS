@@ -289,6 +289,10 @@ pub struct SystemStatus {
     /// The console login (`/login`): whether a passphrase is set and when
     /// the consoles lock. Never the passphrase's hash.
     pub console_login: ConsoleLoginReport,
+    /// Whether STATE and DATA run as LUKS2 volumes: `encrypted`, `not
+    /// encrypted`, `partly encrypted`, or `unknown` while either is not
+    /// mounted (`embra_boot::luks::encryption_word`).
+    pub disk_encryption: &'static str,
     pub embedding: EmbeddingHealth,
 }
 
@@ -432,6 +436,10 @@ pub(crate) struct Machine {
     pub(crate) native: crate::native_model::Env,
     /// The console login's record.
     pub(crate) login: crate::login::Login,
+    /// The kernel's mount table and sysfs, where STATE's and DATA's
+    /// mappings are read.
+    pub(crate) mounts: std::path::PathBuf,
+    pub(crate) sysfs: std::path::PathBuf,
 }
 
 impl Machine {
@@ -441,6 +449,8 @@ impl Machine {
             display: std::path::PathBuf::from(embra_boot::status::DISPLAY_CONSOLE_PATH),
             native: crate::native_model::Env::in_force(),
             login: crate::login::Login::machine(),
+            mounts: std::path::PathBuf::from("/proc/mounts"),
+            sysfs: std::path::PathBuf::from("/sys"),
         }
     }
 }
@@ -553,6 +563,11 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
         },
         display_console: embra_boot::DisplayConsole::read_from(&machine.display).map(DisplayConsoleReport::from),
         console_login: ConsoleLoginReport::of(&machine.login),
+        disk_encryption: {
+            let mounts = std::fs::read_to_string(&machine.mounts).unwrap_or_default();
+            let of = |point: &str| embra_boot::luks::mount_is_encrypted(&mounts, &machine.sysfs, point);
+            embra_boot::luks::encryption_word(of("/embra/state"), of("/embra/data"))
+        },
         embedding: EmbeddingHealth {
             failures_write: failures.write,
             failures_query: failures.query,
@@ -1226,6 +1241,7 @@ mod native_args_tests {
             gpus: Vec::new(),
             display_console: None,
             console_login: ConsoleLoginReport { state: "none", said: crate::login::summary(&embra_boot::console_login::Standing::Unset) },
+            disk_encryption: "unknown",
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -1275,7 +1291,32 @@ mod native_args_tests {
     fn machine(tag: &str) -> (std::path::PathBuf, Machine) {
         let (root, native) = crate::native_model::test_support::machine(&format!("status-{tag}"));
         let login = crate::login::Login::at(root.join("state/console-login"), root.join("run/console-lock"));
-        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login })
+        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login, mounts: root.join("proc-mounts"), sysfs: root.join("sys") })
+    }
+
+    /// The report says whether STATE and DATA are LUKS2 volumes, from the
+    /// mount table and sysfs: encrypted when both are crypt mappings.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_report_says_whether_state_and_data_are_encrypted() {
+        let server = wiremock::MockServer::start().await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (root, machine) = machine("encryption");
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["disk_encryption"], "unknown", "no mount table: neither is mounted");
+        std::fs::write(&machine.mounts, "/dev/vda4 /embra/state ext4 rw 0 0\n/dev/vda5 /embra/data ext4 rw 0 0\n").unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["disk_encryption"], "not encrypted");
+        for (dev, name) in [("dm-0", "embra-state"), ("dm-1", "embra-data")] {
+            let dm = machine.sysfs.join("class/block").join(dev).join("dm");
+            std::fs::create_dir_all(&dm).unwrap();
+            std::fs::write(dm.join("name"), format!("{name}\n")).unwrap();
+            std::fs::write(dm.join("uuid"), format!("CRYPT-LUKS2-00aa-{name}\n")).unwrap();
+        }
+        std::fs::write(&machine.mounts, "/dev/mapper/embra-state /embra/state ext4 rw 0 0\n/dev/mapper/embra-data /embra/data ext4 rw 0 0\n").unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["disk_encryption"], "encrypted");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The report says which card the display console is on and how it is
@@ -1587,6 +1628,7 @@ mod slot_report_tests {
             gpus: Vec::new(),
             display_console: None,
             console_login: ConsoleLoginReport { state: "none", said: crate::login::summary(&embra_boot::console_login::Standing::Unset) },
+            disk_encryption: "unknown",
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
         };
         let json = serde_json::to_value(&s).unwrap();

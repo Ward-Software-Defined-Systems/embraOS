@@ -56,9 +56,25 @@ fn storage_report(mounts: &str) -> String {
     out
 }
 
+/// The `Encryption:` block of `security_check`: STATE and DATA, each as a
+/// LUKS2 crypt mapping or not, from the kernel's mount table and sysfs.
+fn encryption_report(mounts: &str, sysfs: &std::path::Path) -> String {
+    let mut out = String::from("Encryption:\n");
+    for (name, point) in [("STATE", "/embra/state"), ("DATA", "/embra/data")] {
+        let source = mounts.lines().rev().find(|l| l.split_whitespace().nth(1) == Some(point)).and_then(|l| l.split_whitespace().next()).unwrap_or("");
+        let said = match embra_boot::luks::mount_is_encrypted(mounts, sysfs, point) {
+            Some(true) => format!("encrypted (LUKS2, {source})"),
+            Some(false) => format!("not encrypted ({source})"),
+            None => "not mounted".to_string(),
+        };
+        out.push_str(&format!("  {name:<6} {said}\n"));
+    }
+    out
+}
+
 /// The system overview the tool's description promises, and nothing it
 /// does not: processes, load, the listening ports, the seal's state and
-/// the storage mounts' flags.
+/// the storage mounts' flags, STATE's and DATA's encryption among them.
 pub async fn security_check(db: &WardsonDbClient) -> String {
     let mut output = String::from("=== Security Check ===\n");
 
@@ -130,7 +146,10 @@ pub async fn security_check(db: &WardsonDbClient) -> String {
 
     // The storage mounts and their flags, from the kernel's own table.
     match tokio::fs::read_to_string("/proc/mounts").await {
-        Ok(mounts) => output.push_str(&storage_report(&mounts)),
+        Ok(mounts) => {
+            output.push_str(&storage_report(&mounts));
+            output.push_str(&encryption_report(&mounts, std::path::Path::new("/sys")));
+        }
         Err(_) => output.push_str("Storage: /proc/mounts unavailable\n"),
     }
 
@@ -716,7 +735,7 @@ fn parse_ssh_target(target: &str) -> Result<(String, String, u16), String> {
 
 #[cfg(test)]
 mod storage_report_tests {
-    use super::storage_report;
+    use super::{encryption_report, storage_report};
 
     /// `/proc/mounts` as the OS shows it once embra-init and embrad have
     /// mounted: the rootfs read-only, the four writable mounts with the
@@ -805,6 +824,48 @@ tmpfs /embra/ephemeral tmpfs rw,nosuid,nodev,noexec,relatime,size=524288k 0 0
         let empty = storage_report("");
         assert_eq!(empty.lines().count(), 6, "{empty}");
         assert!(empty.lines().skip(1).all(|l| l.ends_with(" not mounted")), "{empty}");
+    }
+
+    /// `/proc/mounts` of an encrypted machine: STATE and DATA from their
+    /// crypt mappings, the workspace a bind of DATA's.
+    const ENCRYPTED: &str = "\
+/dev/vda2 / squashfs ro,relatime,errors=continue 0 0
+/dev/mapper/embra-state /embra/state ext4 rw,nosuid,nodev,noexec,relatime 0 0
+/dev/mapper/embra-data /embra/data ext4 rw,nosuid,nodev,noexec,relatime 0 0
+tmpfs /embra/ephemeral tmpfs rw,nosuid,nodev,noexec,relatime,size=524288k 0 0
+/dev/mapper/embra-data /embra/workspace ext4 rw,nosuid,nodev,noexec,relatime 0 0
+";
+
+    fn sysfs_with_mappings(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("embra-brain-security-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dev, name) in [("dm-0", "embra-state"), ("dm-1", "embra-data")] {
+            let dm = root.join("class/block").join(dev).join("dm");
+            std::fs::create_dir_all(&dm).unwrap();
+            std::fs::write(dm.join("name"), format!("{name}\n")).unwrap();
+            std::fs::write(dm.join("uuid"), format!("CRYPT-LUKS2-0011-{name}\n")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn the_encryption_block_names_each_volume_as_encrypted_or_not() {
+        let sysfs = sysfs_with_mappings("block");
+        let report = encryption_report(ENCRYPTED, &sysfs);
+        assert_eq!(report, "Encryption:\n  STATE  encrypted (LUKS2, /dev/mapper/embra-state)\n  DATA   encrypted (LUKS2, /dev/mapper/embra-data)\n");
+        let report = encryption_report(BOOTED, &sysfs);
+        assert_eq!(report, "Encryption:\n  STATE  not encrypted (/dev/vda3)\n  DATA   not encrypted (/dev/vda4)\n");
+        let report = encryption_report("tmpfs /embra/state tmpfs rw 0 0\n", &sysfs);
+        assert!(report.contains("STATE  not encrypted (tmpfs)") && report.contains("DATA   not mounted"), "{report}");
+        std::fs::remove_dir_all(&sysfs).unwrap();
+    }
+
+    #[test]
+    fn every_boot_mount_reads_ok_on_a_mapping_too() {
+        let report = storage_report(ENCRYPTED);
+        for point in ["/", "/embra/state", "/embra/data", "/embra/workspace", "/embra/ephemeral"] {
+            assert_eq!(words(&report, point).last().map(String::as_str), Some("[ok]"), "{point} in {report}");
+        }
     }
 }
 
@@ -1667,4 +1728,5 @@ mod scan_budget_tests {
         assert!(out.contains("No open ports found.") || out.contains("open port(s) found"), "{out}");
         assert!(!out.contains("Scan cut"), "{out}");
     }
+
 }
