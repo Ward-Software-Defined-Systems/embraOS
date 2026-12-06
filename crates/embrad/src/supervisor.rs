@@ -662,6 +662,11 @@ impl Supervisor {
                         };
                         let _ = writeln!(b, "    \x1b[2membraOS {} ({}, {}){slot}\x1b[0m", release.version, release.build_id, release.engine);
                     }
+                    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+                    let of = |point: &str| embra_boot::luks::mount_is_encrypted(&mounts, Path::new("/sys"), point);
+                    if let Some(line) = banner_encryption_line(embra_boot::luks::encryption_word(of("/embra/state"), of("/embra/data"))) {
+                        let _ = writeln!(b, "    \x1b[2m{line}\x1b[0m");
+                    }
                     // A clock that is still the image's build time: every
                     // certificate date is checked against it, and this is
                     // where the operator learns why they are refused.
@@ -1623,6 +1628,18 @@ fn web_token_dir() -> PathBuf {
 }
 
 /// The banner's line under the console's URLs: what the token in them is,
+/// The banner's line on disk encryption (`embra_boot::luks::encryption_word`):
+/// one for encrypted volumes, and one for a mix (which an encryption boot
+/// finishes); none for a machine that is not encrypted, whose banner reads
+/// as it always did.
+fn banner_encryption_line(word: &str) -> Option<&'static str> {
+    match word {
+        "encrypted" => Some("STATE and DATA are encrypted (LUKS2): every start asks for the disk passphrase; the boot menu's Disk encryption changes it."),
+        "partly encrypted" => Some("Only one of STATE and DATA is encrypted: the boot menu's \"Encrypt STATE and DATA\" finishes the other."),
+        _ => None,
+    }
+}
+
 /// and where the URL is shown. A token that could not be stored is named as
 /// this boot's: the next boot's URL differs.
 fn banner_token_note(stored: bool, kiosk: bool) -> String {
@@ -2044,8 +2061,63 @@ fn settle_the_disks() {
             Closed::Left(e) => warn!("{path}: neither unmounted nor remounted read-only ({e}); its journal is replayed at the next boot"),
         }
     }
+    for (mapping, closed) in close_the_mappings(&|m| Path::new("/dev/mapper").join(m).exists(), &mut close_mapping) {
+        match closed {
+            Ok(()) => info!("{mapping}: closed"),
+            Err(e) => warn!("{mapping}: left open ({e}); nothing on it is lost"),
+        }
+    }
     // SAFETY: as above.
     unsafe { libc::sync(); }
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// The crypt mappings STATE and DATA are open as (`embra_boot::luks`),
+/// closed after their filesystems, DATA's first, each one that is there:
+/// what was closed or why it was left. A mapping still in use (its
+/// filesystem only remounted read-only) is left, and so is one whose close
+/// does not end in `MAPPING_CLOSE`: the machine stops either way.
+fn close_the_mappings(present: &dyn Fn(&str) -> bool, close: &mut dyn FnMut(&str) -> Result<(), String>) -> Vec<(&'static str, Result<(), String>)> {
+    [embra_boot::luks::DATA_MAPPING, embra_boot::luks::STATE_MAPPING]
+        .into_iter()
+        .filter(|m| present(m))
+        .map(|m| (m, close(m)))
+        .collect()
+}
+
+/// How long `cryptsetup close` has before its mapping is left.
+#[cfg(target_os = "linux")]
+const MAPPING_CLOSE: Duration = Duration::from_secs(10);
+
+/// `cryptsetup close <mapping>`, run from the root, within `MAPPING_CLOSE`.
+#[cfg(target_os = "linux")]
+fn close_mapping(mapping: &str) -> Result<(), String> {
+    use embra_boot::luks;
+    let mut child = luks::command(Path::new("/"), Path::new("/run"), &["close", mapping])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{} could not be started: {e}", luks::CRYPTSETUP))?;
+    let deadline = Instant::now() + MAPPING_CLOSE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match luks::outcome(status.code()) {
+                    luks::Outcome::Ok => Ok(()),
+                    luks::Outcome::Busy => Err("in use".into()),
+                    other => Err(format!("cryptsetup close: {other:?}")),
+                };
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cryptsetup close did not end within {} s", MAPPING_CLOSE.as_secs()));
+            }
+            Err(e) => return Err(format!("cryptsetup close could not be waited for: {e}")),
+        }
+    }
 }
 
 /// SIGTERM to every process but PID 1, `LAST_PROCESSES_GRACE` for them to
@@ -2360,6 +2432,15 @@ mod web_token_tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_banner_says_encrypted_volumes_in_one_line_and_nothing_for_plain_ones() {
+        assert!(banner_encryption_line("encrypted").is_some_and(|l| l.starts_with("STATE and DATA are encrypted (LUKS2)")));
+        assert!(banner_encryption_line("partly encrypted").is_some_and(|l| l.contains("Encrypt STATE and DATA")));
+        for word in ["not encrypted", "unknown"] {
+            assert_eq!(banner_encryption_line(word), None, "{word}: the banner reads as before");
+        }
     }
 
     /// What the banner says of the token: kept across boots and how to
@@ -2682,6 +2763,27 @@ mod shutdown_during_restart_tests {
     /// filesystem is remounted read-only, one that is not mounted is passed
     /// over, and any other refusal ends the try.
     #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mappings_are_closed_after_their_filesystems_and_a_busy_one_is_left() {
+        use embra_boot::luks::{DATA_MAPPING, STATE_MAPPING};
+        let mut tried = Vec::new();
+        let closed = close_the_mappings(&|_| true, &mut |m| {
+            tried.push(m.to_string());
+            if m == DATA_MAPPING { Err("in use".into()) } else { Ok(()) }
+        });
+        assert_eq!(tried, [DATA_MAPPING, STATE_MAPPING], "DATA's first, and STATE's after a busy DATA all the same");
+        assert_eq!(closed, [(DATA_MAPPING, Err("in use".to_string())), (STATE_MAPPING, Ok(()))]);
+        let none = close_the_mappings(&|_| false, &mut |_| panic!("no mapping, no close"));
+        assert!(none.is_empty(), "an unencrypted machine runs nothing");
+        // After the filesystems: settle_the_disks unmounts them first.
+        let src = include_str!("supervisor.rs");
+        let settle = &src[src.find("\nfn settle_the_disks() {").expect("settle_the_disks")..];
+        let settle = &settle[..settle.find("\n}\n").expect("its end")];
+        let unmounts = settle.find("for path in DISK_MOUNTS {").expect("the unmounts");
+        let closes = settle.find("close_the_mappings(").expect("the closes");
+        assert!(unmounts < closes, "the mappings after their filesystems");
+    }
+
     #[test]
     fn a_busy_filesystem_is_remounted_read_only_and_one_that_is_not_mounted_is_passed_over() {
         use nix::errno::Errno;

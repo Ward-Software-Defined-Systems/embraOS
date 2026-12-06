@@ -86,7 +86,9 @@ fn main() -> Result<()> {
     };
 
     // The boot mode: a menu entry's job, or the services. An unknown value
-    // is a normal boot under an error line, never a halt.
+    // is a normal boot under an error line, never a halt. The encryption's
+    // mark, which embra-init leaves under the /run it mounted, makes this
+    // an encryption boot whatever the line says.
     let mode = match cmdline.mode() {
         Ok(m) => m,
         Err(e) => {
@@ -94,6 +96,11 @@ fn main() -> Result<()> {
             BootMode::Normal
         }
     };
+    let mark = modes::read_encryption_mark(std::path::Path::new(embra_boot::luks::RESUME_MARK));
+    if let Some(m) = &mark {
+        info!("the encryption's mark is there ({m:?}): this boot runs the encryption");
+    }
+    let mode = modes::mode_for(mode, mark.as_ref());
 
     // Step 4.1: the GPU modules a display controller of the machine asks
     // for (NVIDIA's, Intel's xe), started now and waited for before the
@@ -164,8 +171,11 @@ fn main() -> Result<()> {
                 allow_downgrade: cmdline.allow_downgrade(),
                 accept_license: cmdline.license_accepted(),
             };
-            modes::run_maintenance(m, knobs);
+            let finished = modes::run_maintenance(m, knobs);
             if pid == 1 {
+                if !finished && let Some(modes::EncryptionMark::Volumes(why)) = &mark {
+                    halt_system(&modes::encryption_halt_reason(why));
+                }
                 reboot_system();
             }
             return Ok(());

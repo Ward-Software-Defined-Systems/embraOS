@@ -9,6 +9,13 @@
 //! services and the boot continues, a restore runs and reboots. A menu
 //! entry wins over the marker and leaves it for the following boot.
 //!
+//! Disk encryption's two entries (`embra.mode=encrypt|passphrase`) are
+//! maintenance boots too. embra-init leaves a mark when the volumes are in
+//! the middle of an encryption (`embra_boot::luks::RESUME_MARK`): such a
+//! boot runs the encryption whatever the kernel line says, and one that
+//! cannot take it further halts instead of restarting, since every entry of
+//! the menu would come back to it.
+//!
 //! Everything here runs before the tokio runtime, where stdio is still the
 //! kernel console and no service exists.
 
@@ -30,6 +37,47 @@ const PAUSE: std::time::Duration = std::time::Duration::from_secs(15);
 pub enum Scheduled {
     Snapshot { label: String },
     Restore { name: String },
+}
+
+/// Who asked for an encryption boot: the first line of the mark embra-init
+/// leaves (`volumes::mark_text` there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncryptionMark {
+    /// A boot-menu entry (`embra.mode=encrypt`).
+    Menu,
+    /// The volumes are in the middle of an encryption, for the reason given.
+    Volumes(String),
+}
+
+/// The mark's text. A first line that is not `menu` reads as the volumes'
+/// (the reading that halts rather than loops).
+pub fn parse_encryption_mark(text: &str) -> EncryptionMark {
+    let mut lines = text.lines();
+    match lines.next().map(str::trim) {
+        Some("menu") => EncryptionMark::Menu,
+        _ => EncryptionMark::Volumes(lines.next().unwrap_or("").trim().to_string()),
+    }
+}
+
+/// The mark under /run, which embra-init mounted and left (embrad mounts
+/// no /run of its own then).
+pub fn read_encryption_mark(path: &Path) -> Option<EncryptionMark> {
+    std::fs::read_to_string(path).ok().map(|text| parse_encryption_mark(&text))
+}
+
+/// The mode this boot runs: the kernel line's, or the encryption's when
+/// embra-init left its mark (a backup chosen on a machine in the middle of
+/// an encryption would otherwise snapshot the tmpfs in its volumes' place).
+pub fn mode_for(line: BootMode, mark: Option<&EncryptionMark>) -> BootMode {
+    if mark.is_some() { BootMode::Encrypt } else { line }
+}
+
+/// Why an encryption boot the volumes asked for stops when the updater
+/// could not take it further.
+pub fn encryption_halt_reason(why: &str) -> String {
+    format!(
+        "STATE and DATA are in the middle of an encryption ({why}), and the updater could not take it further (its lines above say why). Every boot of this machine comes back to it, so the machine stops here instead of restarting into it again"
+    )
 }
 
 /// What this boot runs.
@@ -208,36 +256,49 @@ pub fn run_boot_menu() {
     }
 }
 
-/// A menu entry's job. Every exit path reboots (the caller reboots): the
-/// menu is where the operator returns.
-pub fn run_maintenance(mode: BootMode, knobs: InstallKnobs<'_>) {
-    say(&format!("maintenance boot: {}", mode.name()));
-    let install = install_args(knobs);
-    let ran = match mode {
-        BootMode::Update => run_updater(&["apply", "--console"]),
-        BootMode::Backup => run_updater(&["snapshot", "--label", "manual", "--taken-by", "manual", "--console"]),
-        BootMode::Restore => run_updater(&["restore", "--console"]),
-        BootMode::Install => run_updater(&install.iter().map(String::as_str).collect::<Vec<_>>()),
-        BootMode::Encrypt => run_updater(&["encrypt", "--console"]),
-        BootMode::Passphrase => run_updater(&["passphrase", "--console"]),
-        BootMode::Normal => return,
+/// The updater's arguments for a maintenance mode; `None` for a normal boot.
+pub fn updater_args(mode: BootMode, knobs: InstallKnobs<'_>) -> Option<Vec<String>> {
+    let words: &[&str] = match mode {
+        BootMode::Update => &["apply", "--console"],
+        BootMode::Backup => &["snapshot", "--label", "manual", "--taken-by", "manual", "--console"],
+        BootMode::Restore => &["restore", "--console"],
+        BootMode::Install => return Some(install_args(knobs)),
+        BootMode::Encrypt => &["encrypt", "--console"],
+        BootMode::Passphrase => &["passphrase", "--console"],
+        BootMode::Normal => return None,
     };
+    Some(words.iter().map(|w| w.to_string()).collect())
+}
+
+/// A menu entry's job: whether it finished (done, or nothing to do). The
+/// caller reboots, the menu being where the operator returns, except after
+/// an encryption the volumes asked for that did not finish.
+pub fn run_maintenance(mode: BootMode, knobs: InstallKnobs<'_>) -> bool {
+    say(&format!("maintenance boot: {}", mode.name()));
+    let Some(args) = updater_args(mode, knobs) else { return true };
+    let ran = run_updater(&args.iter().map(String::as_str).collect::<Vec<_>>());
     match ran.code {
         Some(0) => {
             say(&format!("{} done; rebooting", mode.name()));
             info!("maintenance {} done", mode.name());
+            true
         }
-        Some(3) => say(&format!("{}: nothing to do; rebooting to the menu", mode.name())),
+        Some(3) => {
+            say(&format!("{}: nothing to do; rebooting to the menu", mode.name()));
+            true
+        }
         Some(2) => {
             say(&format!("{} refused: {}", mode.name(), ran.reason));
             say(&format!("rebooting to the menu in {} s", PAUSE.as_secs()));
             std::thread::sleep(PAUSE);
+            false
         }
         code => {
             say(&format!("{} failed ({}): {}", mode.name(), code.map(|c| c.to_string()).unwrap_or_else(|| "no exit code".into()), ran.reason));
             error!("maintenance {} failed: {}", mode.name(), ran.reason);
             say(&format!("rebooting to the menu in {} s", PAUSE.as_secs()));
             std::thread::sleep(PAUSE);
+            false
         }
     }
 }
@@ -335,6 +396,48 @@ mod tests {
         assert!(not_started.reason.contains("could not be started"), "a job that never ran took no snapshot either");
         // What is put on record is what the brain reads back.
         assert_eq!(FailedSnapshot::parse(&not_started.text()), Some(not_started));
+    }
+
+    #[test]
+    fn a_boot_the_initramfs_marked_runs_the_encryption_whatever_the_line_says() {
+        let volumes = EncryptionMark::Volumes("STATE's encryption is unfinished".into());
+        for line in [BootMode::Normal, BootMode::Backup, BootMode::Restore, BootMode::Update, BootMode::Passphrase, BootMode::Encrypt] {
+            assert_eq!(mode_for(line, Some(&volumes)), BootMode::Encrypt, "{line:?}");
+            assert_eq!(mode_for(line, None), line, "no mark: the line's");
+        }
+        assert_eq!(mode_for(BootMode::Normal, Some(&EncryptionMark::Menu)), BootMode::Encrypt);
+        // The mark as embra-init writes it (`volumes::mark_text`).
+        assert_eq!(parse_encryption_mark("menu\nembra.mode=encrypt on the kernel line\n"), EncryptionMark::Menu);
+        assert_eq!(parse_encryption_mark("volumes\nDATA's encryption is unfinished\n"), EncryptionMark::Volumes("DATA's encryption is unfinished".into()));
+        assert!(matches!(parse_encryption_mark(""), EncryptionMark::Volumes(_)), "an unreadable mark halts rather than loops");
+        let path = std::env::temp_dir().join(format!("embrad-encrypt-mark-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_encryption_mark(&path), None);
+        std::fs::write(&path, "volumes\nSTATE carries the label of an encryption under way\n").unwrap();
+        assert_eq!(read_encryption_mark(&path), Some(EncryptionMark::Volumes("STATE carries the label of an encryption under way".into())));
+        std::fs::remove_file(&path).unwrap();
+        assert!(encryption_halt_reason("x").contains("comes back to it"));
+    }
+
+    #[test]
+    fn an_encryption_boot_runs_the_updaters_encrypt_and_a_passphrase_boot_its_passphrase() {
+        let none = InstallKnobs::default();
+        assert_eq!(updater_args(BootMode::Encrypt, none), Some(vec!["encrypt".to_string(), "--console".to_string()]));
+        assert_eq!(updater_args(BootMode::Passphrase, none), Some(vec!["passphrase".to_string(), "--console".to_string()]));
+        assert_eq!(updater_args(BootMode::Update, none).unwrap()[0], "apply");
+        assert_eq!(updater_args(BootMode::Backup, none).unwrap()[0], "snapshot");
+        assert_eq!(updater_args(BootMode::Restore, none).unwrap()[0], "restore");
+        assert_eq!(updater_args(BootMode::Install, none), Some(install_args(none)));
+        assert_eq!(updater_args(BootMode::Normal, none), None);
+        assert_eq!(resolve(BootMode::Encrypt, Some(Scheduled::Snapshot { label: "nightly".into() })), Decision::Maintenance(BootMode::Encrypt), "the marker waits");
+        // The dispatch halts after an unfinished encryption the volumes
+        // asked for, and reboots after every other job.
+        let main = include_str!("main.rs");
+        let at = main.find("let finished = modes::run_maintenance(m, knobs);").expect("the dispatch keeps the outcome");
+        let tail = &main[at..at + main[at..].find("return Ok(());").expect("its end")];
+        let halt = tail.find("halt_system(&modes::encryption_halt_reason(why))").expect("the halt");
+        assert!(tail[..halt].contains("if !finished && let Some(modes::EncryptionMark::Volumes(why)) = &mark"), "only for the volumes' mark");
+        assert!(halt < tail.find("reboot_system();").expect("the reboot"), "before the reboot");
     }
 
     #[test]
