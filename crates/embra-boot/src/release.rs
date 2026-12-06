@@ -2582,6 +2582,7 @@ mod tests {
             ("usb-storage", "USB_STORAGE"), ("uas", "USB_UAS"), ("sr_mod", "BLK_DEV_SR"), ("mpt3sas", "SCSI_MPT3SAS"), ("megaraid_sas", "MEGARAID_SAS"),
             ("smartpqi", "SCSI_SMARTPQI"), ("aacraid", "SCSI_AACRAID"), ("hpsa", "SCSI_HPSA"), ("mptspi", "FUSION_SPI"), ("mptsas", "FUSION_SAS"),
             ("vmw_pvscsi", "VMWARE_PVSCSI"), ("virtio_blk", "VIRTIO_BLK"), ("virtio_scsi", "SCSI_VIRTIO"), ("hv_storvsc", "HYPERV_STORAGE"), ("ata_piix", "ATA_PIIX"),
+            ("dm-crypt", "DM_CRYPT"),
             ("e1000", "E1000"), ("e1000e", "E1000E"), ("igb", "IGB"), ("igc", "IGC"), ("ixgbe", "IXGBE"), ("i40e", "I40E"), ("ice", "ICE"),
             ("r8169", "R8169"), ("8139cp", "8139CP"), ("tg3", "TIGON3"), ("bnx2", "BNX2"), ("bnx2x", "BNX2X"), ("bnxt_en", "BNXT"),
             ("mlx4_en", "MLX4_EN"), ("mlx5_core", "MLX5_CORE"), ("atlantic", "AQTION"), ("alx", "ALX"), ("r8152", "USB_RTL8152"),

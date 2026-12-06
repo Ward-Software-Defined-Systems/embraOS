@@ -53,6 +53,9 @@ What each layer stops:
 |---|---|---|
 | The URL's token | Someone on the network who does not have the URL | Anyone who has seen the URL; anyone at the display |
 | The console passphrase | Someone at a console that was left open or left alone | Someone who can restart the machine from its boot menu: the reset entry, the serial TUI's entry, the other slot while it holds a release from before the login, or another system started from it reads an unencrypted disk |
+| Disk encryption | Someone who has the machine or its disk while it is powered off or restarted | Someone at a machine that is running and unlocked; a changed kernel or initramfs (the ESP and the slots are not encrypted, and Secure Boot is off) |
+
+The two complete each other: on an encrypted machine every way around the login from the boot menu asks for the disk passphrase first ([Disk encryption](UPDATES-AND-BACKUPS.md#disk-encryption)).
 
 ## Keyboard Shortcuts
 

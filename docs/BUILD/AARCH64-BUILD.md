@@ -552,7 +552,8 @@ interchangeable.
 `seed-state.sh` writes operator-provided files into a built image's STATE/DATA partitions
 before first boot — root CA certificates, knowledge packs, importable intelligence graphs,
 a soul hash. It loop-mounts ext4, which macOS cannot do, so `seed-state-mac.sh` wraps it in
-a privileged Docker container the same way `embraos-backup-mac.sh` does.
+a privileged Docker container the same way `embraos-backup-mac.sh` does. An encrypted STATE
+or DATA is refused, by both scripts, with nothing changed.
 
 The seeding logic itself is arch-neutral (partition layout comes from the one
 `genimage.cfg.in` that builds both arches), so this wrapper is equally correct for x86_64

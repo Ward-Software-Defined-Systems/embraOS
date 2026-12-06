@@ -81,6 +81,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | virtio disks | `virtio_blk`, `virtio_scsi` | Validated | Validated | QEMU |
 | Hyper-V's SCSI controller | `hv_storvsc` | Validated | In the image | Hyper-V |
 | The IDE controller QEMU presents | `ata_piix` | Validated | — | QEMU |
+| STATE and DATA encrypted (LUKS2, `aes-xts-plain64`) | `dm-crypt` | Validated | In the image | QEMU |
 
 A machine may hold more than one installed disk: each boots as itself.
 
