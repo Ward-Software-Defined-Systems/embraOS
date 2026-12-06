@@ -13,7 +13,9 @@
 //! under: where its text is in the root filesystem, and its version line. So
 //! have the programs the brain reads a PDF with, which the image check holds
 //! a root filesystem to, and what a virtual machine's own GPU offers its
-//! guest, which embrad asks of the card. No runtime
+//! guest, which embrad asks of the card. So has disk encryption: what a
+//! volume is, the mappings STATE and DATA are opened as, and the one builder
+//! of a cryptsetup call. No runtime
 //! and no dependency but `libc`: embra-init runs it from the initramfs,
 //! before anything else exists.
 
@@ -30,6 +32,7 @@ pub mod grubenv;
 pub mod layout;
 pub mod license;
 pub mod loopdev;
+pub mod luks;
 pub mod media;
 pub mod names;
 pub mod native_model;

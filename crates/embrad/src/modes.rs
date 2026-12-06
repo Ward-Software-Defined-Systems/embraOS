@@ -218,6 +218,8 @@ pub fn run_maintenance(mode: BootMode, knobs: InstallKnobs<'_>) {
         BootMode::Backup => run_updater(&["snapshot", "--label", "manual", "--taken-by", "manual", "--console"]),
         BootMode::Restore => run_updater(&["restore", "--console"]),
         BootMode::Install => run_updater(&install.iter().map(String::as_str).collect::<Vec<_>>()),
+        BootMode::Encrypt => run_updater(&["encrypt", "--console"]),
+        BootMode::Passphrase => run_updater(&["passphrase", "--console"]),
         BootMode::Normal => return,
     };
     match ran.code {

@@ -231,9 +231,12 @@ pub const ESP_KEY: &str = "embra.esp";
 pub const LOGIN_RESET_KEY: &str = "embra.loginreset";
 
 /// What embrad runs: the services, or one maintenance job from the boot
-/// menu (`embra.mode=update|backup|restore`), or the installer from the
-/// installation medium (`embra.mode=install`: embra-init boots the rootfs
-/// the medium carries), then a reboot.
+/// menu (`embra.mode=update|backup|restore`, and for disk encryption
+/// `embra.mode=encrypt|passphrase`), or the installer from the installation
+/// medium (`embra.mode=install`: embra-init boots the rootfs the medium
+/// carries), then a reboot. An encryption boot runs with STATE and DATA on
+/// tmpfs, as the installer's does: embra-init mounts neither volume
+/// (`luks`); a passphrase boot runs after embra-init has opened both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BootMode {
     #[default]
@@ -242,6 +245,11 @@ pub enum BootMode {
     Backup,
     Restore,
     Install,
+    /// STATE and DATA converted to LUKS2 volumes where they are, or an
+    /// unfinished conversion finished (`embra-update encrypt`).
+    Encrypt,
+    /// The disk passphrase changed (`embra-update passphrase`).
+    Passphrase,
 }
 
 impl BootMode {
@@ -252,6 +260,8 @@ impl BootMode {
             "backup" => Some(BootMode::Backup),
             "restore" => Some(BootMode::Restore),
             "install" => Some(BootMode::Install),
+            "encrypt" => Some(BootMode::Encrypt),
+            "passphrase" => Some(BootMode::Passphrase),
             _ => None,
         }
     }
@@ -263,6 +273,8 @@ impl BootMode {
             BootMode::Backup => "backup",
             BootMode::Restore => "restore",
             BootMode::Install => "install",
+            BootMode::Encrypt => "encrypt",
+            BootMode::Passphrase => "passphrase",
         }
     }
 }
@@ -280,7 +292,7 @@ impl fmt::Display for CmdlineError {
         match self {
             CmdlineError::InvalidSlot(v) => write!(f, "{SLOT_KEY}={v} on the kernel line is not a slot (a or b)"),
             CmdlineError::UnknownMode(v) => {
-                write!(f, "{MODE_KEY}={v} on the kernel line is not a boot mode (update, backup or restore)")
+                write!(f, "{MODE_KEY}={v} on the kernel line is not a boot mode (update, backup, restore, encrypt, passphrase or install)")
             }
         }
     }
@@ -906,6 +918,20 @@ mod install_tests {
         assert_eq!(BootMode::Install.name(), "install");
         assert_eq!(BootMode::parse("install"), Some(BootMode::Install));
         assert!(matches!(Cmdline::parse("embra.mode=rescue").mode(), Err(CmdlineError::UnknownMode(_))));
+    }
+
+    #[test]
+    fn encrypt_and_passphrase_are_boot_modes_and_rescue_is_still_unknown() {
+        for (word, mode) in [("encrypt", BootMode::Encrypt), ("passphrase", BootMode::Passphrase)] {
+            assert_eq!(Cmdline::parse(&format!("embra.mode={word}")).mode(), Ok(mode));
+            assert_eq!(BootMode::parse(word), Some(mode));
+            assert_eq!(mode.name(), word, "the name is the word on the kernel line");
+        }
+        let unknown = Cmdline::parse("embra.mode=rescue").mode().unwrap_err().to_string();
+        for named in ["update", "backup", "restore", "encrypt", "passphrase", "install"] {
+            assert!(unknown.contains(named), "the refusal lists {named}: {unknown}");
+        }
+        assert_eq!(BootMode::parse("encrypted"), None, "the word, not a prefix");
     }
 
     #[test]
