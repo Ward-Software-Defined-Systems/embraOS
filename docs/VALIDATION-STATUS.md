@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-04.
+**As of:** 2026-12-06.
 
 A cell has one of three states:
 
@@ -81,7 +81,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | virtio disks | `virtio_blk`, `virtio_scsi` | Validated | Validated | QEMU |
 | Hyper-V's SCSI controller | `hv_storvsc` | Validated | In the image | Hyper-V |
 | The IDE controller QEMU presents | `ata_piix` | Validated | — | QEMU |
-| STATE and DATA encrypted (LUKS2, `aes-xts-plain64`) | `dm-crypt` | Validated | In the image | QEMU |
+| STATE and DATA encrypted (LUKS2, `aes-xts-plain64`) | `dm-crypt` | Validated | Validated | physical machines, QEMU and Parallels Desktop; VMware Fusion on aarch64 |
 
 A machine may hold more than one installed disk: each boots as itself.
 
@@ -193,7 +193,7 @@ The OS keeps nothing in a TPM. It has no sound.
 | Build host | The x86_64 image | The aarch64 image |
 |---|---|---|
 | Ubuntu 24.04 on x86_64 | Validated | Validated |
-| An Intel Mac, in the build's Linux container | Scripted | — |
-| Apple Silicon, in the build's Linux container | Scripted | Scripted |
+| An Intel Mac, in the build's Linux container | Validated | — |
+| Apple Silicon, in the build's Linux container | Scripted | Validated |
 
 The CUDA backend for native models is built by NVIDIA's compiler, a program of the build host: an x86_64 host builds it for either image, an aarch64 host for the aarch64 image. An x86_64 image built on Apple Silicon has no CUDA backend. The build guides: [QUICK-START.md](BUILD/QUICK-START.md), [INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md), [AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md).
