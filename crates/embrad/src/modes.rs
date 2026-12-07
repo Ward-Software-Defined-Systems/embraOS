@@ -305,25 +305,42 @@ pub fn run_maintenance(mode: BootMode, knobs: InstallKnobs<'_>) -> bool {
 
 /// The snapshot a trial boot takes before the services (`embra.trial=1`
 /// from GRUB: a staged release's first boots), so a copy of STATE and DATA
-/// exists before the new brain migrates the knowledge graph. Idempotent
-/// across the tries (`--once` on the label). A snapshot that cannot be
-/// taken is the reason the caller halts on: the try is counted and GRUB
-/// falls back.
-pub fn run_trial_snapshot(version: &str) -> Result<(), String> {
+/// exists before the new brain migrates the knowledge graph. Taken once for
+/// the staging the trial belongs to (`--once`, and `--staging` with the
+/// one GRUB's block names): a try GRUB repeats keeps the snapshot its first
+/// try took, and a later staging of the same release takes its own. A
+/// block without one (a stager from before stagings) takes the label
+/// alone, as before. A snapshot that cannot be taken is the reason the
+/// caller halts on: the try is counted and GRUB falls back.
+pub fn run_trial_snapshot(version: &str, staging: Option<&str>) -> Result<(), String> {
     let label = format!("pre-v{version}");
     say(&format!("trial boot of v{version}: taking the snapshot \"{label}\" of STATE and DATA before the knowledge graph migrates"));
-    let ran = run_updater(&["snapshot", "--label", &label, "--taken-by", "pending-slot", "--once", "--console"]);
+    let args = trial_snapshot_args(&label, staging);
+    let ran = run_updater(&args.iter().map(String::as_str).collect::<Vec<_>>());
     match ran.code {
         Some(0) => {
             info!("trial snapshot {label} done");
             Ok(())
         }
         Some(3) => {
-            info!("trial snapshot {label} exists from an earlier try");
+            match staging {
+                Some(s) => info!("trial snapshot {label} exists from an earlier try of staging {s}"),
+                None => info!("trial snapshot {label} exists already, and grubenv names no staging"),
+            }
             Ok(())
         }
         _ => Err(ran.reason),
     }
+}
+
+/// The updater's arguments for a trial's snapshot.
+fn trial_snapshot_args(label: &str, staging: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["snapshot", "--label", label, "--taken-by", "pending-slot", "--once"].iter().map(|s| s.to_string()).collect();
+    if let Some(staging) = staging {
+        args.extend(["--staging".to_string(), staging.to_string()]);
+    }
+    args.push("--console".to_string());
+    args
 }
 
 /// A scheduled snapshot, before the services; the boot continues whatever
@@ -385,6 +402,21 @@ mod tests {
     /// A scheduled snapshot is put on record when it did not complete, with
     /// the updater's reason, and in no other case: the record says that a
     /// snapshot the operator asked for is not there.
+    /// A trial's snapshot is asked for once for its staging, which embrad
+    /// reads from GRUB's block before it asks; without one, the label alone.
+    #[test]
+    fn a_trial_snapshot_is_asked_once_for_the_staging_grubenv_names() {
+        let with = trial_snapshot_args("pre-v0.31.0-phase2", Some("0123456789abcdef"));
+        assert_eq!(with, ["snapshot", "--label", "pre-v0.31.0-phase2", "--taken-by", "pending-slot", "--once", "--staging", "0123456789abcdef", "--console"]);
+        let without = trial_snapshot_args("pre-v0.31.0-phase2", None);
+        assert_eq!(without, ["snapshot", "--label", "pre-v0.31.0-phase2", "--taken-by", "pending-slot", "--once", "--console"]);
+        let main = include_str!("main.rs");
+        let step = &main[main.find("if cmdline.trial() && pid == 1 {").expect("the trial's step")..];
+        let step = &step[..step.find("\n    }\n").expect("its end")];
+        let read = step.find("boot::staging_of_this_trial()").expect("the staging is read from grubenv");
+        assert!(read < step.find("modes::run_trial_snapshot(&version, staging.as_deref())").expect("and passed"), "read before the snapshot");
+    }
+
     #[test]
     fn a_scheduled_snapshot_that_did_not_complete_is_put_on_record_and_one_that_did_is_not() {
         let refused = "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot";

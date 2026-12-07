@@ -325,9 +325,15 @@ pub fn apply_command(
     ) {
         return Outcome::Refused(format!("{refusal}; it is written but not staged, and GRUB will not boot it"));
     }
+    // A fresh staging for this one: its trial's snapshot is taken once for
+    // it, whatever an earlier staging of the same release took.
+    let staging = match embra_boot::state::new_staging() {
+        Ok(staging) => staging,
+        Err(e) => return Outcome::Failed(format!("the image is in slot {other} and verified, but no staging could be drawn ({e}); GRUB will not boot it (it is not staged)")),
+    };
     let staged = esp::with_env_mut(&target.esp, |env| {
         let mut st = BootState::from_env(env);
-        st.stage(other);
+        st.stage(other, staging);
         st.apply(env).map(|()| st)
     });
     match staged {
@@ -464,7 +470,7 @@ mod tests {
         // Both commands ask before the ESP is written: the rollback before it
         // activates the slot, the update before it stages the slot it wrote.
         let src = include_str!("update.rs");
-        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other);")] {
+        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other, staging);")] {
             let body = &src[src.find(start).expect(start)..];
             let asked = body.find("unlock_refusal(").expect("asked");
             assert!(asked < body.find(write).expect(write), "{start}: asked before {write}");
@@ -494,7 +500,7 @@ mod tests {
     #[test]
     fn both_writes_of_the_block_put_the_new_state_on_record() {
         let src = include_str!("update.rs");
-        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other);")] {
+        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other, staging);")] {
             let body = &src[src.find(start).expect(start)..];
             let body = &body[..body.find("\n}\n").expect("the function's end")];
             let wrote = body.find(write).expect(write);

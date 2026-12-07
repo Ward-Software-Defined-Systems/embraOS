@@ -403,7 +403,7 @@ mod tests {
         st.set_status(Slot::A, SlotStatus::Ok);
         assert_eq!(state_lines(&st), "active=a\ntry=-\ntries_left=0\nslot_a_status=ok\nslot_b_status=\n", "the lines embrad writes");
         assert_eq!(with_state(&found, &st), found, "the same state rewrites nothing");
-        st.stage(Slot::B);
+        st.stage(Slot::B, "0123456789abcdef".into());
         let staged = with_state(&found, &st);
         assert_eq!(staged, format!("{boot}active=a\ntry=b\ntries_left=3\nslot_a_status=ok\nslot_b_status=pending\n"));
         let s = BootStatus::parse(&staged);
@@ -425,7 +425,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("boot-status");
         let mut st = BootState::from_env(&crate::grubenv::GrubEnv::new());
-        st.stage(Slot::B);
+        st.stage(Slot::B, "0123456789abcdef".into());
         assert!(!record_state_in(&path, &st).unwrap());
         assert!(!path.exists());
         std::fs::write(&path, "slot=a\ntrial=0\nactive=a\ntry=-\n").unwrap();

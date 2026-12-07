@@ -96,7 +96,7 @@ fn main() -> ExitCode {
 fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
     let roots = Roots::os();
     match cmd {
-        Command::Snapshot { label, taken_by, once, force, check, console: _ } => {
+        Command::Snapshot { label, taken_by, once, staging, force, check, console: _ } => {
             if check {
                 // The room alone, for a session about to schedule a snapshot
                 // for the next boot: nothing is written, so a database that
@@ -120,11 +120,11 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
                     "refused: the database is running, so a copy of its files would be inconsistent; a snapshot runs before the services start (the boot menu's entry, or /backup create for the next boot)".into(),
                 ));
             }
-            if once && snapshot::taken_here(&snapshot::list(&roots), &label) {
+            if once && snapshot::taken_here(&snapshot::list(&roots), &label, staging.as_deref()) {
                 return Ok(Outcome::Nothing(format!("snapshot \"{label}\" exists already; nothing to do")));
             }
             let release = embra_boot::Release::read().ok();
-            let record = match snapshot::create(&roots, &label, &taken_by, release.as_ref(), op)? {
+            let record = match snapshot::create(&roots, &label, &taken_by, release.as_ref(), staging.as_deref(), op)? {
                 snapshot::CreateOutcome::Created(r) => *r,
                 snapshot::CreateOutcome::Refused(msg) => return Ok(Outcome::Refused(msg)),
             };

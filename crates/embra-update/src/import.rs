@@ -395,6 +395,7 @@ fn receive(roots: &Roots, name: &str, partial: &Path, source: impl Read, out: &m
         excluded: Vec::new(),
         skipped: Vec::new(),
         created_by: "embra-update import".to_string(),
+        staging: None,
     };
     let record_path = partial.join(RECORD);
     let mut rf = File::create(&record_path).with_context(|| format!("create {}", record_path.display()))?;
@@ -514,7 +515,7 @@ mod tests {
         f.sync_all().unwrap();
         drop(f);
         let mut out = Vec::new();
-        let made = match create(&home, "manual", "manual", Some(&release("fjall")), &mut out).unwrap() {
+        let made = match create(&home, "manual", "manual", Some(&release("fjall")), None, &mut out).unwrap() {
             CreateOutcome::Created(r) => *r,
             CreateOutcome::Refused(m) => panic!("refused: {m}"),
         };

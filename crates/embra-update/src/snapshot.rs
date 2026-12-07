@@ -70,6 +70,11 @@ pub struct Record {
     pub excluded: Vec<String>,
     pub skipped: Vec<String>,
     pub created_by: String,
+    /// The staging a trial boot's snapshot was taken for (grubenv's
+    /// `staging`, `embra_boot::state::BootState::staging`); none for any
+    /// other snapshot, and absent from the file then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -420,7 +425,7 @@ fn holds_a_file(dir: &Path) -> bool {
 /// `<name>.partial`, hashed as it is written and fsynced, the record, then
 /// the rename to its final name. A crash leaves a `.partial` that `list`
 /// reports and `delete` removes.
-pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Release>, out: &mut impl Write) -> Result<CreateOutcome> {
+pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Release>, staging: Option<&str>, out: &mut impl Write) -> Result<CreateOutcome> {
     let plan = plan(roots)?;
     let free = free_bytes(&roots.data()).with_context(|| format!("free space of {}", roots.data().display()))?;
     if let Room::Short(refusal) = room_for(roots, plan.bytes, free) {
@@ -479,6 +484,7 @@ pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Relea
         ],
         skipped: plan.skipped.clone(),
         created_by: "embra-update".to_string(),
+        staging: staging.map(str::to_string),
     };
     let record_path = partial.join(RECORD);
     let mut rf = File::create(&record_path)?;
@@ -529,8 +535,16 @@ pub fn list(roots: &Roots) -> Vec<Listed> {
 /// Whether a complete snapshot with this label was taken here: what
 /// `snapshot --once` asks before a release's first run. An uploaded archive
 /// with the label is another machine's or another time's and does not count.
-pub fn taken_here(entries: &[Listed], label: &str) -> bool {
-    entries.iter().any(|e| e.complete && !e.uploaded() && e.label() == Some(label))
+/// With a staging (a trial boot's) it is a snapshot taken for that staging:
+/// a try GRUB repeats finds the one its first try took, and a later staging
+/// of the same release, whose label is the same, takes its own.
+pub fn taken_here(entries: &[Listed], label: &str, staging: Option<&str>) -> bool {
+    entries.iter().any(|e| {
+        e.complete
+            && !e.uploaded()
+            && e.label() == Some(label)
+            && staging.is_none_or(|s| e.record.as_ref().and_then(|r| r.staging.as_deref()) == Some(s))
+    })
 }
 
 /// Remove the automatic snapshots beyond the newest `KEEP_AUTOMATIC`; a
@@ -738,7 +752,7 @@ mod tests {
         let roots = temp_roots("roundtrip");
         populate(&roots);
         let mut out = Vec::new();
-        let record = match create(&roots, "manual", "manual", Some(&release("fjall")), &mut out).unwrap() {
+        let record = match create(&roots, "manual", "manual", Some(&release("fjall")), None, &mut out).unwrap() {
             CreateOutcome::Created(r) => *r,
             CreateOutcome::Refused(m) => panic!("refused: {m}"),
         };
@@ -914,6 +928,7 @@ mod tests {
             excluded: vec![],
             skipped: vec![],
             created_by: "test".into(),
+            staging: None,
         };
         if !partial {
             fs::write(dir.join(RECORD), serde_json::to_string(&record).unwrap()).unwrap();
@@ -953,6 +968,33 @@ mod tests {
         fs::remove_dir_all(&roots.parent).unwrap();
     }
 
+    /// A trial's snapshot is taken once for its staging: a try GRUB repeats
+    /// finds the one its first try took; a later staging of the same release
+    /// (after a rollback, or another build of it), whose label is the same,
+    /// takes its own; a trial staged by a release from before stagings
+    /// counts any snapshot of the label, as before.
+    #[test]
+    fn a_trial_snapshot_is_taken_once_for_its_staging_and_a_later_staging_takes_its_own() {
+        let roots = temp_roots("staging");
+        populate(&roots);
+        let first = "0123456789abcdef";
+        let record = match create(&roots, "pre-v0.31.0-phase2", "pending-slot", None, Some(first), &mut Vec::new()).unwrap() {
+            CreateOutcome::Created(record) => *record,
+            CreateOutcome::Refused(why) => panic!("refused: {why}"),
+        };
+        assert_eq!(record.staging.as_deref(), Some(first));
+        let entries = list(&roots);
+        assert!(taken_here(&entries, "pre-v0.31.0-phase2", Some(first)), "a try GRUB repeats finds it");
+        assert!(!taken_here(&entries, "pre-v0.31.0-phase2", Some("fedcba9876543210")), "a later staging of the release takes its own");
+        assert!(taken_here(&entries, "pre-v0.31.0-phase2", None), "a trial staged without a staging");
+        assert!(!taken_here(&entries, "pre-v0.32.0-phase2", Some(first)), "another release's label");
+        fake_entry(&roots, "2026-12-01_000000_pre-v0.32.0-phase2", "pre-v0.32.0-phase2", None, false);
+        assert!(!taken_here(&list(&roots), "pre-v0.32.0-phase2", Some(first)), "a snapshot taken for no staging is no staging's");
+        let plain = fs::read_to_string(roots.backups.join("2026-12-01_000000_pre-v0.32.0-phase2").join(RECORD)).unwrap();
+        assert!(!plain.contains("staging"), "a record without one is written as before: {plain}");
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
     /// An uploaded archive keeps the label it was taken under on another
     /// machine or at another time. It is the operator's: the rotation never
     /// removes it, and it never passes for the snapshot a release takes
@@ -966,12 +1008,12 @@ mod tests {
         fake_entry(&roots, "2026-11-02_000000_pre-v0.23.0", "pre-v0.23.0", None, false);
         let entries = list(&roots);
         assert_eq!(entries.iter().filter(|e| e.uploaded()).count(), 2);
-        assert!(!taken_here(&entries, "pre-v0.24.0"), "the uploaded one is not this release's snapshot");
-        assert!(taken_here(&entries, "pre-v0.23.0"));
-        assert!(!taken_here(&entries, "pre-v0.20.0"));
+        assert!(!taken_here(&entries, "pre-v0.24.0", None), "the uploaded one is not this release's snapshot");
+        assert!(taken_here(&entries, "pre-v0.23.0", None));
+        assert!(!taken_here(&entries, "pre-v0.20.0", None));
         assert!(rotate(&roots).unwrap().is_empty(), "two automatic ones taken here: nothing is over the count");
         fake_entry(&roots, "2026-11-03_000000_pre-v0.24.0", "pre-v0.24.0", None, false);
-        assert!(taken_here(&list(&roots), "pre-v0.24.0"));
+        assert!(taken_here(&list(&roots), "pre-v0.24.0", None));
         assert_eq!(rotate(&roots).unwrap(), vec!["2026-11-01_000000_pre-v0.22.0".to_string()]);
         let names: Vec<String> = list(&roots).into_iter().map(|e| e.name).collect();
         assert!(names.contains(&"2026-10-01_000000_pre-v0.21.0".to_string()) && names.contains(&"2026-10-02_000000_pre-v0.24.0".to_string()), "{names:?}");

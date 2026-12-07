@@ -1121,12 +1121,14 @@ impl Steps for Real {
     }
 
     /// The slot staged as an OS update stages one (`BootState::stage`, the
-    /// block rewritten in place): GRUB tries it at the next boots and keeps
-    /// the default until embrad confirms it.
+    /// block rewritten in place, a fresh staging for its trial's snapshot):
+    /// GRUB tries it at the next boots and keeps the default until embrad
+    /// confirms it.
     fn stage(&mut self, esp_part: &str, slot: Slot) -> Result<String, String> {
+        let staging = embra_boot::state::new_staging().map_err(|e| format!("no staging could be drawn: {e}"))?;
         let staged = esp::with_env_mut(Path::new(esp_part), |env| {
             let mut state = BootState::from_env(env);
-            state.stage(slot);
+            state.stage(slot, staging);
             state.apply(env).map(|()| state)
         });
         match staged {
@@ -1729,7 +1731,7 @@ mod tests {
         // writes: it is replaced and staged again, and the line says it.
         let mut inst = installed(release("0.23.0", "old0000000"));
         inst.releases[1] = Some(release("0.23.0", "staged0000"));
-        inst.state.stage(Slot::B);
+        inst.state.stage(Slot::B, "0123456789abcdef".into());
         let (out, text) = planned(&found(inst), interactive(), &["u", "y"]);
         assert_eq!(out, Ok(Plan::Upgrade { target: Slot::B }));
         assert!(text.contains("slot B holds 0.23.0 (build staged0000, fjall), staged with 3 tries left."), "{text}");
@@ -1788,7 +1790,7 @@ mod tests {
         // The medium's build is in the other slot already, staged and not booted: nothing to write again.
         let mut again = base();
         again.releases[1] = Some(release("0.23.1", "new0000000"));
-        again.state.stage(Slot::B);
+        again.state.stage(Slot::B, "0123456789abcdef".into());
         let why = refused(again.clone(), &medium(), false);
         assert!(why.contains("slot B already holds this build (0.23.1, new0000000), staged and not booted yet"), "{why}");
         // Once that trial has failed, or after a rollback, the slot is no longer staged and the upgrade is offered again.

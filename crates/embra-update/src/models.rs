@@ -1784,7 +1784,7 @@ mod tests {
         assert_ne!(MODELS_SUBDIR, crate::paths::DATABASE_DIR);
         assert_ne!(MODELS_SUBDIR, crate::paths::WORKSPACE_DIR);
 
-        let record = match crate::snapshot::create(&roots, "manual", "manual", Some(&release("fjall")), &mut Vec::new()).unwrap() {
+        let record = match crate::snapshot::create(&roots, "manual", "manual", Some(&release("fjall")), None, &mut Vec::new()).unwrap() {
             crate::snapshot::CreateOutcome::Created(record) => *record,
             crate::snapshot::CreateOutcome::Refused(reason) => panic!("refused: {reason}"),
         };

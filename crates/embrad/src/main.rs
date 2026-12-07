@@ -210,7 +210,8 @@ fn main() -> Result<()> {
     // be taken halts: the try is counted, GRUB falls back, nothing changed.
     if cmdline.trial() && pid == 1 {
         let version = Release::read().map(|r| r.version).unwrap_or_else(|_| "unknown".into());
-        if let Err(reason) = modes::run_trial_snapshot(&version) {
+        let staging = boot::staging_of_this_trial();
+        if let Err(reason) = modes::run_trial_snapshot(&version, staging.as_deref()) {
             halt_system(&format!(
                 "pre-update snapshot failed: {reason}; GRUB counts this try and falls back to the previous release when the tries run out"
             ));

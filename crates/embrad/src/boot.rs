@@ -230,6 +230,24 @@ pub fn record_fatal_signals() {
     }
 }
 
+/// The staging this trial belongs to, from GRUB's block on this boot's ESP
+/// (mounted read-only for the read): what the trial's snapshot is taken
+/// for. `None` when the block names none (its slot was staged by a release
+/// from before stagings) or cannot be read, which is logged.
+pub fn staging_of_this_trial() -> Option<String> {
+    let Some(dev) = partitions::find_partition_beside_root(slot::ESP_PARTITION) else {
+        warn!("the trial's staging is not known: no partition named {}", slot::ESP_PARTITION);
+        return None;
+    };
+    match esp::with_env(&dev, BootState::from_env) {
+        Ok(state) => state.staging,
+        Err(e) => {
+            warn!("the trial's staging is not known: grubenv on {} could not be read: {e}", dev.display());
+            None
+        }
+    }
+}
+
 /// Whether the updater is asked to put this slot's boot menu on the ESP
 /// (`embra-update boot-menu`): a boot through GRUB that needed no
 /// confirmation or got it. The updater itself reads whether the slot is the
@@ -353,7 +371,7 @@ mod tests {
     fn the_boot_status_file_names_the_slot_the_trial_and_the_mode() {
         let cmdline = Cmdline::parse("console=ttyS0 embra.slot=b embra.trial=1 embra.web=1");
         let mut state = BootState::default();
-        state.stage(Slot::B);
+        state.stage(Slot::B, "0123456789abcdef".into());
         state.confirm(Slot::B);
         let release = Release::parse("VERSION=0.24.0-phase2\nBUILD_ID=abc\nARCH=x86_64\nENGINE=fjall\nBUILT=2026-11-05T00:00:00Z\n").unwrap();
         let text = status_text(&cmdline, BootMode::Normal, &Confirmed::Yes, Some(&state), Some(&release));
