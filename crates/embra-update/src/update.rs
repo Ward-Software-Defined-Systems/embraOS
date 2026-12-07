@@ -205,6 +205,13 @@ fn trial_unconfirmed(status: &BootStatus) -> bool {
     status.trial && status.confirmed != "yes"
 }
 
+/// Why a slot that is staged and not yet tried is neither written over by
+/// an apply nor made the default by a rollback, and the way that works: no
+/// command takes a staging back, and a reboot tries it.
+fn staged_untried(other: Slot, booted: Slot) -> String {
+    format!("slot {other} is staged and not yet tried: a reboot tries it, and GRUB comes back to slot {booted} if it does not come up")
+}
+
 /// Where the inactive slot is and whether it may be written over.
 struct Target {
     booted: Slot,
@@ -217,7 +224,7 @@ fn target(status: &BootStatus) -> Result<Target, String> {
     let booted = status.slot.ok_or("this boot has no slot on its kernel line (the direct-kernel path), so there is no inactive slot to write")?;
     let other = booted.other();
     if status.pending == Some(other) || status.status_of(other) == Some(SlotStatus::Pending) {
-        return Err(format!("the slot you would overwrite ({other}) is staged and GRUB may fall back to it; confirm this boot first (every service healthy) or embra-update rollback"));
+        return Err(format!("{}; once it has confirmed, an apply writes slot {booted}", staged_untried(other, booted)));
     }
     if trial_unconfirmed(status) || status.pending == Some(booted) {
         return Err("this boot is a trial of a staged slot; let it confirm (every service healthy) before staging another release".into());
@@ -330,6 +337,7 @@ pub fn apply_command(
                 "staged: slot {other} holds {} ({}), pending with {} tries; slot {} stays the default until it confirms. Reboot to apply; GRUB falls back to slot {} if the new release does not come up",
                 checked.manifest.version, checked.manifest.build_id, st.tries_left, target.booted, target.booted
             );
+            put_state_on_record(out, &st);
             Outcome::Done
         }
         Ok(Err(e)) => Outcome::Failed(format!("the image is in slot {other} and verified, but grubenv could not be written: {e}")),
@@ -386,7 +394,7 @@ pub fn rollback_command(out: &mut impl Write) -> Outcome {
         Err(e) => return Outcome::Refused(format!("refused: slot {other} could not be read: {e}")),
     };
     if status.status_of(other) == Some(SlotStatus::Pending) || status.pending == Some(other) {
-        return Outcome::Refused(format!("refused: slot {other} is staged and untried; reboot to try it, or apply again"));
+        return Outcome::Refused(format!("refused: {}; once it has confirmed, a rollback brings slot {booted} back", staged_untried(other, booted)));
     }
     if let Some(refusal) = unlock_refusal(
         crate::encrypt::this_machine_is_encrypted(),
@@ -402,14 +410,25 @@ pub fn rollback_command(out: &mut impl Write) -> Outcome {
     match esp::with_env_mut(&esp_dev, |env| {
         let mut st = BootState::from_env(env);
         st.activate(other);
-        st.apply(env)
+        st.apply(env).map(|()| st)
     }) {
-        Ok(Ok(())) => {
+        Ok(Ok(st)) => {
             let _ = writeln!(out, "slot {other} ({} {}) is the default again; reboot to boot it", release.version, release.build_id);
+            put_state_on_record(out, &st);
             Outcome::Done
         }
         Ok(Err(e)) => Outcome::Failed(format!("grubenv could not be written: {e}")),
         Err(e) => Outcome::Failed(format!("the ESP could not be written: {e}")),
+    }
+}
+
+/// The state just written to GRUB's block, in the running boot's status
+/// file: `/update status` says it, and an apply or a rollback later in the
+/// same boot checks against it (a rollback refuses a slot staged and not
+/// yet tried). A failure is said; what was written stays written.
+fn put_state_on_record(out: &mut impl Write, st: &BootState) {
+    if let Err(e) = embra_boot::status::record_state(st) {
+        let _ = writeln!(out, "note: the boot status could not be brought up to date ({e}): until the next boot, /update status shows the slots as this boot found them");
     }
 }
 
@@ -450,6 +469,40 @@ mod tests {
             let asked = body.find("unlock_refusal(").expect("asked");
             assert!(asked < body.find(write).expect(write), "{start}: asked before {write}");
         }
+    }
+
+    /// A slot staged and not yet tried (in the boot that staged it, now that
+    /// the boot status says so, or in any later one) is written over by no
+    /// apply and made the default by no rollback; each refusal names the
+    /// way that works, and neither sends the operator to the other command.
+    #[test]
+    fn a_staged_slot_is_refused_with_the_way_that_works() {
+        let status = BootStatus::parse("slot=a\ntrial=0\nconfirmed=not-needed\nactive=a\ntry=b\ntries_left=3\nslot_a_status=ok\nslot_b_status=pending\n");
+        let refused = target(&status).err().expect("refused");
+        assert!(refused.starts_with("slot b is staged and not yet tried: a reboot tries it, and GRUB comes back to slot a if it does not come up"), "{refused}");
+        assert!(!refused.contains("rollback") && !refused.contains("confirm this boot"), "{refused}");
+        let src = include_str!("update.rs");
+        let rollback = &src[src.find("pub fn rollback_command(").unwrap()..];
+        assert!(rollback[..rollback.find("\n}\n").unwrap()].contains("staged_untried(other, booted)"), "the rollback says the same");
+        assert!(!src.contains(&["or apply", " again"].concat()), "no refusal sends the operator to the other command");
+    }
+
+    /// Both writes of GRUB's block in a running boot put the new state on
+    /// record after the write (`embra_boot::status::record_state`):
+    /// `/update status` says it, and a rollback in the boot that staged a
+    /// slot finds that slot staged and refuses it.
+    #[test]
+    fn both_writes_of_the_block_put_the_new_state_on_record() {
+        let src = include_str!("update.rs");
+        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other);")] {
+            let body = &src[src.find(start).expect(start)..];
+            let body = &body[..body.find("\n}\n").expect("the function's end")];
+            let wrote = body.find(write).expect(write);
+            let recorded = body.find("put_state_on_record(out, &st);").unwrap_or_else(|| panic!("{start}: puts the state on record"));
+            assert!(wrote < recorded, "{start}: on record after {write}");
+        }
+        let helper = &src[src.find("fn put_state_on_record(").expect("the helper")..];
+        assert!(helper[..helper.find("\n}\n").unwrap()].contains("embra_boot::status::record_state(st)"));
     }
 
     fn checked(running: (&str, &str), published: (&str, &str), base: &str) -> Checked {

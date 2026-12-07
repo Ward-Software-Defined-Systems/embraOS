@@ -1,6 +1,13 @@
 //! The boot status embrad publishes at `/run/embra/boot-status` and every
 //! other reader takes the A/B state from (embra-update, the brain's
 //! `system_status`): the brain and the updater never mount the ESP to read.
+//! Its A/B lines say what GRUB's block holds now: embrad writes them from
+//! the block at boot and when it confirms a trial, and the updater rewrites
+//! them ([`record_state`]) when it changes the block in a running boot (a
+//! slot staged, or the other slot made the default); the boot's own lines
+//! (the slot booted, the trial, the mode, the confirmation, the release)
+//! stay as embrad wrote them. Read stale, the file would let a rollback
+//! make the slot an apply staged in the same boot the default, untried.
 //!
 //! Beside it, what became of a snapshot a session scheduled for this boot
 //! when it did not complete ([`FailedSnapshot`]). `/backup create` leaves a
@@ -27,9 +34,75 @@ use std::io;
 use std::path::Path;
 
 use crate::slot::Slot;
-use crate::state::SlotStatus;
+use crate::state::{BootState, SlotStatus};
 
 pub const STATUS_PATH: &str = "/run/embra/boot-status";
+
+/// The keys of the status file's A/B lines, in the order they are written.
+const STATE_KEYS: [&str; 5] = ["active", "try", "tries_left", "slot_a_status", "slot_b_status"];
+
+/// The status file's A/B lines for `st`: the one renderer of them, for
+/// embrad's writes and the updater's.
+pub fn state_lines(st: &BootState) -> String {
+    format!(
+        "active={}\ntry={}\ntries_left={}\nslot_a_status={}\nslot_b_status={}\n",
+        st.slot_active,
+        st.slot_try.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+        st.tries_left,
+        st.slot_a_status.as_str(),
+        st.slot_b_status.as_str(),
+    )
+}
+
+/// A status file's text with its A/B lines taken from `st`: every other
+/// line kept, in its order, and the A/B lines after them, where embrad
+/// writes them.
+pub fn with_state(text: &str, st: &BootState) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.split_once('=').is_some_and(|(k, _)| STATE_KEYS.contains(&k.trim())) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&state_lines(st));
+    out
+}
+
+/// `text` written beside `path` and renamed over it, so a reader finds the
+/// file before or after the write and never a part of it. The name beside
+/// it carries the writer's process id: embrad and the updater each have
+/// their own.
+pub fn write_whole(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The A/B state the updater has just written to GRUB's block, put into the
+/// status file of the running boot (`path`): what `/update status`,
+/// `/status` and `system_status` read, and what an apply and a rollback
+/// check before they write. `Ok(false)` when there is no status file (a
+/// host that is not embraOS): nothing is written.
+pub fn record_state_in(path: &Path, st: &BootState) -> io::Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    write_whole(path, &with_state(&text, st))?;
+    Ok(true)
+}
+
+/// [`record_state_in`] on the running boot's file.
+pub fn record_state(st: &BootState) -> io::Result<bool> {
+    record_state_in(Path::new(STATUS_PATH), st)
+}
 
 /// The file's fields; the grubenv ones are `None` until embrad read the block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -317,6 +390,50 @@ mod tests {
         let s = BootStatus::parse("slot=a\ntrial=0\nactive=a\ntry=b\ntries_left=2\nslot_b_status=pending\n");
         assert_eq!(s.summary(), "booted a, active a, b pending (2 tries left)");
         assert_eq!(BootStatus::parse("").summary(), "booted -");
+    }
+
+    /// The updater's rewrite after it staged slot b: the A/B lines say the
+    /// block, every line of the boot stays as embrad wrote it, and a file
+    /// written before the block was read gains the lines.
+    #[test]
+    fn the_ab_lines_are_taken_from_the_state_and_every_other_line_is_kept() {
+        let boot = "slot=a\ntrial=0\nmode=normal\nconfirmed=not-needed\nversion=0.31.0-phase2\nbuild_id=abc\narch=x86_64\nengine=fjall\nbuilt=now\n";
+        let found = format!("{boot}active=a\ntry=-\ntries_left=0\nslot_a_status=ok\nslot_b_status=\n");
+        let mut st = BootState::from_env(&crate::grubenv::GrubEnv::new());
+        st.set_status(Slot::A, SlotStatus::Ok);
+        assert_eq!(state_lines(&st), "active=a\ntry=-\ntries_left=0\nslot_a_status=ok\nslot_b_status=\n", "the lines embrad writes");
+        assert_eq!(with_state(&found, &st), found, "the same state rewrites nothing");
+        st.stage(Slot::B);
+        let staged = with_state(&found, &st);
+        assert_eq!(staged, format!("{boot}active=a\ntry=b\ntries_left=3\nslot_a_status=ok\nslot_b_status=pending\n"));
+        let s = BootStatus::parse(&staged);
+        assert_eq!((s.slot, s.trial, s.confirmed.as_str(), s.build_id.as_deref()), (Some(Slot::A), false, "not-needed", Some("abc")));
+        assert_eq!((s.pending, s.status_of(Slot::B)), (Some(Slot::B), Some(SlotStatus::Pending)));
+        assert_eq!(s.summary(), "booted a, active a, b pending (3 tries left)");
+        st.activate(Slot::B);
+        assert_eq!(BootStatus::parse(&with_state(&staged, &st)).summary(), "booted a, active b");
+        let early = "slot=-\ntrial=0\nmode=update\nconfirmed=failed: no esp\n";
+        assert_eq!(with_state(early, &st), format!("{early}{}", state_lines(&st)));
+    }
+
+    /// The running boot's file takes the state whole, by a rename; where
+    /// there is none, none is made.
+    #[test]
+    fn the_state_is_recorded_whole_and_no_file_is_made_where_there_is_none() {
+        let dir = std::env::temp_dir().join(format!("embra-boot-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("boot-status");
+        let mut st = BootState::from_env(&crate::grubenv::GrubEnv::new());
+        st.stage(Slot::B);
+        assert!(!record_state_in(&path, &st).unwrap());
+        assert!(!path.exists());
+        std::fs::write(&path, "slot=a\ntrial=0\nactive=a\ntry=-\n").unwrap();
+        assert!(record_state_in(&path, &st).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), with_state("slot=a\ntrial=0\n", &st));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("boot-status")], "no file beside it is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What embrad writes is what the brain reads, and a file that is not a

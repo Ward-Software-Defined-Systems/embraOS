@@ -15,7 +15,9 @@ use std::io;
 use std::path::Path;
 use tracing::{error, info, warn};
 
-pub const STATUS_PATH: &str = "/run/embra/boot-status";
+/// The status file: the boot crate's path, which every reader opens and the
+/// updater rewrites.
+pub const STATUS_PATH: &str = embra_boot::status::STATUS_PATH;
 
 /// The database's engine marker inside its data directory.
 pub const ENGINE_MARKER: &str = ".engine";
@@ -129,20 +131,17 @@ pub fn status_text(
         out.push_str(&format!("version={}\nbuild_id={}\narch={}\nengine={}\nbuilt={}\n", r.version, r.build_id, r.arch, r.engine, r.built));
     }
     if let Some(st) = state {
-        out.push_str(&format!("active={}\n", st.slot_active));
-        out.push_str(&format!("try={}\n", st.slot_try.map(|s| s.to_string()).unwrap_or_else(|| "-".into())));
-        out.push_str(&format!("tries_left={}\n", st.tries_left));
-        out.push_str(&format!("slot_a_status={}\n", st.slot_a_status.as_str()));
-        out.push_str(&format!("slot_b_status={}\n", st.slot_b_status.as_str()));
+        out.push_str(&embra_boot::status::state_lines(st));
     }
     out
 }
 
-/// Write the status file; a failure is logged, never fatal.
+/// Write the status file whole (the updater rewrites its A/B lines in a
+/// running boot, so a write is never seen in part); a failure is logged,
+/// never fatal.
 pub fn write_status(cmdline: &Cmdline, mode: BootMode, confirmed: &Confirmed, state: Option<&BootState>, release: Option<&Release>) {
     let text = status_text(cmdline, mode, confirmed, state, release);
-    let dir = std::path::Path::new(STATUS_PATH).parent().expect("a path with a parent");
-    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(STATUS_PATH, text)) {
+    if let Err(e) = embra_boot::status::write_whole(Path::new(STATUS_PATH), &text) {
         warn!("boot status could not be written to {STATUS_PATH}: {e}");
     }
 }
