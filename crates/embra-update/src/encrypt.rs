@@ -220,7 +220,7 @@ pub fn encrypt_with(steps: &mut dyn Steps, volumes: &[Volume; 2], op: &mut Opera
         }
         if let Some((release, false)) = steps.other_slot() {
             op.line(&format!(
-                "The other slot holds embraOS {release}, which cannot open encrypted volumes: once STATE and DATA are encrypted it is no fallback (GRUB's own and a rollback would not start)."
+                "The other slot holds embraOS {release}, which cannot open encrypted volumes: once STATE and DATA are encrypted it is no fallback. GRUB does not start it on its own; chosen by hand in the boot menu it halts at its start and changes nothing, and a rollback to it is refused. The next update replaces it."
             ));
             if !typed_yes(op.ask("Type yes to go on: ").as_deref()) {
                 return Outcome::Refused("encryption: not confirmed; nothing was changed".into());

@@ -381,7 +381,14 @@ fn a_fallback_slot_that_cannot_unlock_must_be_confirmed() {
     let mut op = Operator::scripted(&["yes", "no"]);
     assert!(matches!(encrypt_with(&mut m, &volumes(), &mut op), Outcome::Refused(_)));
     assert!(m.log.is_empty());
-    assert!(op.transcript().contains("The other slot holds embraOS 0.30.0 (abc), which cannot open encrypted volumes"));
+    let said = op.transcript();
+    assert!(said.contains("The other slot holds embraOS 0.30.0 (abc), which cannot open encrypted volumes"), "{said}");
+    // What the operator is told is what happens: GRUB's own fallback goes back
+    // to the running slot, never to this one (the ladder of grub.cfg.in); the
+    // slot starts only when it is chosen by hand, and halts in its embra-init.
+    assert!(said.contains("GRUB does not start it on its own"), "{said}");
+    assert!(said.contains("chosen by hand in the boot menu it halts at its start"), "{said}");
+    assert!(said.contains("a rollback to it is refused"), "{said}");
     let mut op = Operator::scripted(&["yes", "yes", PASS, PASS]);
     assert!(matches!(encrypt_with(&mut m, &volumes(), &mut op), Outcome::Done));
     // A slot that can open them is not asked about.

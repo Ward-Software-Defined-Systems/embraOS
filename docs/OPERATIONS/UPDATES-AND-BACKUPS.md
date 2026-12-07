@@ -52,7 +52,7 @@ A power cut is taken up at the next start. Each volume is labelled `embra-encryp
 
 **A forgotten passphrase cannot be recovered.** There is no recovery key: what STATE and DATA hold is lost, and a clean install starts over. A backup taken on the machine lives on DATA and is encrypted with it; a backup downloaded through the web console is a plain `tar.gz`, readable by whoever has the file.
 
-**The other slot.** A release from before disk encryption cannot open the volumes. Once they are encrypted, `/update rollback` refuses to make such a slot the default, and an OS update refuses to stage a release that cannot open them.
+**The other slot.** A release from before disk encryption cannot open the volumes. Once they are encrypted, `/update rollback` refuses to make such a slot the default, and an OS update refuses to stage a release that cannot open them. GRUB does not start such a slot on its own: its fallback after a trial that failed is the slot that was running. Chosen by hand in the boot menu, such a slot halts at its start and changes nothing. The next update replaces it.
 
 **From the build host.** `scripts/seed-state.sh` and `scripts/embraos-backup.sh` refuse an encrypted partition and change nothing: the backup of an encrypted machine is its own (Backup and restore, above).
 
