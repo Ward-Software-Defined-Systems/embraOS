@@ -15,7 +15,7 @@ import os
 import subprocess
 
 OUT = os.path.dirname(os.path.abspath(__file__))
-W, H = 1200, 1215
+W, H = 1200, 1228
 SCALE = 2
 
 # ---------------------------------------------------------------- palette --
@@ -101,7 +101,7 @@ text(1104, 32, "start order", size=9.4, fill=DIM)
 # ------------------------------------------------------------------ UI band --
 band(40, 50, 1120, 100, "UIs · a browser, the machine's own display, the serial line")
 box(60, 78, 190, 64, "Web console · desktop", ["xterm.js over /ws/terminal", "sidebar, activity strip, Tools tab", "Leptos/WASM app at /embraOS"], UI, size=9.8)
-box(260, 78, 180, 64, "Web console · mobile", ["chat mode over /ws/chat", "a viewport of 768 px or less", "same URL, same token"], UI, size=9.8)
+box(260, 78, 180, 64, "Web console · mobile", ["chat mode over /ws/chat", "a viewport of 768 px or less", "same URL, token, passphrase"], UI, size=9.8)
 box(450, 78, 226, 64, "Display console", ["the web console on the machine's own", "display, keyboard and mouse · cog on", "WPE WebKit · ⑥ udevd  ⑦ embra-kiosk"], UI, size=9.8)
 box(686, 78, 186, 64, "Serial TUI", ["embra.tui=1 · no image rebuild", "the serial line of a VM or a board", "embra-web is not started"], UI, size=9.8)
 text(884, 86, "Any machine with the console's URL:", size=9.8, fill=DETAIL)
@@ -116,7 +116,7 @@ band(40, 172, 1120, 512, "Services · one glibc binary each · supervised by emb
 box(60, 200, 420, 72, "embra-web", [
     "web console server · TLS certificate minted by trustd at every start",
     "/ws/terminal PTY bridge · /ws/chat · /ws/activity · /ws/tools · /api/*",
-    "serves embra-web-ui (Leptos/WASM) at /embraOS · gated by the access token",
+    "serves embra-web-ui at /embraOS · the token, then the console passphrase",
 ], WEB, order=5, port="HTTPS :3345")
 box(520, 200, 340, 72, "embra-console", [
     "conversational TUI (ratatui over crossterm)",
@@ -209,7 +209,7 @@ box(880, 560, 280, 110, "Writable mounts", [
 
 # ------------------------------------------------------------------ arrows --
 # UIs → embra-web / embra-console
-arrow([(150, 142), (150, 199)], "HTTPS + WS :3345 · the access token", (158, 172))
+arrow([(150, 142), (150, 199)], "HTTPS + WS :3345 · the access token", (158, 160), label2="then the console passphrase")
 arrow([(350, 142), (350, 199)], "over the NIC", (358, 172))
 arrow([(466, 142), (466, 199)], "on 127.0.0.1 · the token in COG_URL", (474, 172))
 arrow([(780, 142), (780, 199)], "ttyS0 | ttyAMA0", (788, 172))
@@ -245,7 +245,7 @@ def slab(y, h, title, color, lines, order_note=None):
 # The four slabs stack with a 24 px gap for the connector's label; a slab is
 # 35 px to its first line and 12.6 px a line after it.
 Y_EMBRAD, H_EMBRAD = 712, 146
-Y_KERNEL, H_KERNEL = Y_EMBRAD + H_EMBRAD + 24, 82
+Y_KERNEL, H_KERNEL = Y_EMBRAD + H_EMBRAD + 24, 95
 Y_GRUB, H_GRUB = Y_KERNEL + H_KERNEL + 24, 82
 Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 84
 assert Y_HOST + H_HOST + 37 == H, "the canvas ends 37 px under the last slab"
@@ -266,9 +266,10 @@ slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initra
     "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console, on the GPU or in software",
     "on the kernel line: console=tty0 console=ttyS0 | ttyAMA0 · embra.slot=a|b",
     "embra-init (sync, no tokio): mounts proc, sys, dev → / from the slot's partition by GPT name (rootfs_a | rootfs_b), read-only → /embra/state from state → /embra/data from data → chroot → exec /sbin/embrad",
+    "an encrypted STATE and DATA (LUKS2 over dm-crypt): the disk passphrase is asked at the boot console, its display and keyboard or its serial line, and the slot's own cryptsetup opens both before the mounts",
 ])
 slab(Y_GRUB, H_GRUB, "UEFI firmware · GRUB 2.12 on the EFI System Partition · the A/B state in grubenv", KERNEL, [
-    "UEFI, Secure Boot off (OVMF, AAVMF, a hypervisor's, a board's) → EFI/BOOT/BOOTX64.EFI | BOOTAA64.EFI · the menu: slot A, slot B, Diagnostics, Update, Backup and restore, Reboot, Halt, Firmware setup",
+    "UEFI, Secure Boot off (OVMF, AAVMF, a hypervisor's, a board's) → EFI/BOOT/BOOT{X64,AA64}.EFI · the menu: slot A, slot B, Diagnostics, Update, Backup and restore, Disk encryption, Reboot, Halt, Firmware setup",
     "grubenv: slot_active · slot_try · tries_left 3-2-1-0 · a status per slot — a staged slot boots with embra.trial=1 while tries last, failed at zero; embrad confirms, embra-update stages or rolls back",
     "the slot's kernel and initrds (microcode, firmware, initramfs) loaded from its SquashFS (squash4 + xzio) · a QEMU launcher's EMBRA_* knobs arrive as one SMBIOS type 11 string the menu appends to the kernel line",
     "the installer ISO: a GRUB of its own (El Torito for a DVD, a GPT for a USB stick) boots the same kernel with embra.mode=install; embra-update install writes the five partitions, DATA to the end of the disk",
@@ -277,7 +278,7 @@ slab(Y_HOST, H_HOST, "Where it runs · one disk, converted or installed", QEMU, 
     "QEMU (run-qemu.sh, run-qemu-aarch64.sh): kvm | hvf · -m 4G · the firmware on pflash (EMBRA_BOOT=uefi, default) | -kernel + -initrd (direct) · -serial mon:stdio · EMBRA_VNC=1 gives the VM a display",
     "-nic user: hostfwd 3345 → every host interface, 8443 → the host's loopback · QEMU's DHCP leases 10.0.2.15 · a bridged or a real NIC answers on 3345 and 8443; every other port listens on loopback alone",
     "hypervisors: vmware/embraos.ova and .vmdk (ESXi, Fusion) · hyper-v/embraos.vhdx (generation 2) · parallels/embraos.vmx with its VMDK · any of them, and bare metal: embraos.iso as a DVD or a USB stick",
-    "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 4 GiB each, an xz SquashFS with its kernel and initrds · state ext4 256 MiB · data ext4 4 GiB, grown at boot",
+    "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 4 GiB each, an xz SquashFS · state ext4 256 MiB · data ext4 4 GiB, grown at boot · both LUKS2 when encrypted",
 ])
 # embrad → trustd (the soul gate)
 arrow([(660, Y_EMBRAD), (660, 659)], "VerifySoul at boot", (668, 690), label_dy=0)
