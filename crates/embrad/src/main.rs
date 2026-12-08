@@ -311,6 +311,9 @@ fn prepare(pid: u32) -> Result<Cmdline> {
         // A program lost to a fault is written into the kernel's log from
         // here on: before any service, so that the first one is covered.
         boot::record_fatal_signals();
+        // Before any service and any client of one: no client's connection
+        // is given a service's port.
+        boot::reserve_listened_ports();
     }
     let cmdline = Cmdline::read();
     supervisor::prepare_environment();

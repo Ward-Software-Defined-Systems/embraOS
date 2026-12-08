@@ -230,6 +230,38 @@ pub fn record_fatal_signals() {
     }
 }
 
+/// The ports embraOS's own services listen on, each on this machine: the
+/// web console (3345), the database (8090), the native model's server
+/// (`embra_boot::native_model::PORT`), apid's REST port (8443), and apid,
+/// trustd and the brain (50000, 50001, 50002). Those three lie in the
+/// kernel's range of the ports it gives a client's connection (32768 to
+/// 60999 unless the machine says otherwise). A client that dials one of
+/// them while its service is not listening can be given that very port as
+/// its own: the connection reaches itself, and once closed it keeps the
+/// port for a minute (TIME_WAIT), in which the service is refused it. A
+/// restarted brain was refused 50002 that way, `Address already in use`
+/// for a minute, while embrad's health check dialled it. The kernel gives a
+/// reserved port to no client.
+pub const LISTENED_PORTS: [u16; 7] = [3345, 8090, embra_boot::native_model::PORT, 8443, 50000, 50001, 50002];
+
+/// The kernel's list of the ports it gives no client, under `/proc/sys`.
+pub const RESERVED_PORTS: &str = "net/ipv4/ip_local_reserved_ports";
+
+/// The services' ports reserved under `proc_sys`, one list.
+pub fn reserve_listened_ports_in(proc_sys: &Path) -> io::Result<()> {
+    let list: Vec<String> = LISTENED_PORTS.iter().map(u16::to_string).collect();
+    std::fs::write(proc_sys.join(RESERVED_PORTS), format!("{}\n", list.join(",")))
+}
+
+/// PID 1's own call, once at boot, before any service: a client that dials
+/// a service before it listens never takes the service's port.
+pub fn reserve_listened_ports() {
+    match reserve_listened_ports_in(Path::new("/proc/sys")) {
+        Ok(()) => info!("the services' ports are given to no client's connection: {LISTENED_PORTS:?}"),
+        Err(e) => warn!("the services' ports could not be reserved (/proc/sys/{RESERVED_PORTS}: {e}): a client that dials one while its service is down can take it"),
+    }
+}
+
 /// The staging this trial belongs to, from GRUB's block on this boot's ESP
 /// (mounted read-only for the read): what the trial's snapshot is taken
 /// for. `None` when the block names none (its slot was staged by a release
@@ -348,6 +380,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("kernel/print-fatal-signals")).unwrap(), "1\n");
         assert_eq!(FATAL_SIGNAL_SWITCHES, ["kernel/print-fatal-signals", "debug/exception-trace"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The services' ports go to the kernel as one list, which replaces the
+    /// one it had.
+    #[test]
+    fn the_listened_ports_are_written_as_one_list_for_the_kernel() {
+        let dir = std::env::temp_dir().join(format!("embrad-reserved-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("net/ipv4")).unwrap();
+        std::fs::write(dir.join(RESERVED_PORTS), "\n").unwrap();
+        reserve_listened_ports_in(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(RESERVED_PORTS)).unwrap(), "3345,8090,8091,8443,50000,50001,50002\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A kernel without the file: an error, which the boot logs and goes on.
+        assert!(reserve_listened_ports_in(&dir).is_err());
     }
 
     /// The record is turned on by PID 1 alone (a development host's kernel

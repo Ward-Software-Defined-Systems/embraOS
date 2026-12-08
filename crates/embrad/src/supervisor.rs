@@ -866,6 +866,16 @@ impl Supervisor {
                 while Instant::now() < deadline {
                     // Simple TCP connect check — full gRPC health check can come later
                     match tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port)).await {
+                        // A connection that reached itself is no service:
+                        // nothing listened, and the kernel gave the dial the
+                        // port it dialled (`boot::LISTENED_PORTS` keeps that
+                        // from happening). Closed without a TIME_WAIT, which
+                        // would keep the port from the service a minute.
+                        Ok(stream) if reached_itself(stream.local_addr().ok(), stream.peer_addr().ok()) => {
+                            let _ = stream.set_zero_linger();
+                            drop(stream);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
                         Ok(_) => return Ok(()),
                         Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
                     }
@@ -1228,6 +1238,12 @@ impl Supervisor {
     pub fn service_status(&self, index: usize) -> &ServiceStatus {
         &self.services[index].status
     }
+}
+
+/// Whether a connection reached itself: its two ends are one address and
+/// one port, which a dial to a port nothing listens on can come to.
+fn reached_itself(local: Option<std::net::SocketAddr>, peer: Option<std::net::SocketAddr>) -> bool {
+    local.is_some() && local == peer
 }
 
 /// How long a service has to exit on SIGTERM before it is killed.
@@ -2323,6 +2339,47 @@ mod web_token_tests {
     use super::*;
 
     /// A supervisor in web mode over a token directory of the test's own.
+    /// Every port a service is started on or a health check dials is one
+    /// the kernel gives no client (`boot::LISTENED_PORTS`), the native
+    /// model's server's too, and the list names no other.
+    #[test]
+    fn every_port_a_service_listens_on_is_given_to_no_clients_connection() {
+        let mut sup = web_mode("ports");
+        let dir = sup.web_token_dir.clone();
+        sup.register_services_with(true, true, Path::new("/nonexistent/embrad-test/drm"));
+        let mut ports = std::collections::BTreeSet::from([embra_boot::native_model::PORT]);
+        for svc in &sup.services {
+            match &svc.def.health_check {
+                HealthCheck::Grpc { port, .. } => {
+                    ports.insert(*port);
+                }
+                HealthCheck::Http { url, .. } => {
+                    let port = url.trim_start_matches("http://").split('/').next().and_then(|a| a.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok());
+                    ports.insert(port.unwrap_or_else(|| panic!("{}: a port in {url}", svc.def.name)));
+                }
+                HealthCheck::ProcessAlive => {}
+            }
+            for pair in svc.def.args.windows(2) {
+                if matches!(pair[0].as_str(), "--port" | "--grpc-port" | "--rest-port") {
+                    ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("{}: {} {}", svc.def.name, pair[0], pair[1])));
+                }
+            }
+        }
+        assert_eq!(ports, crate::boot::LISTENED_PORTS.into_iter().collect(), "the ports the services listen on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection whose two ends are one address and port reached itself
+    /// and is no service; any other is.
+    #[test]
+    fn a_connection_that_reached_itself_is_no_service() {
+        let at = |s: &str| Some(s.parse::<std::net::SocketAddr>().unwrap());
+        assert!(reached_itself(at("127.0.0.1:50002"), at("127.0.0.1:50002")));
+        assert!(!reached_itself(at("127.0.0.1:41234"), at("127.0.0.1:50002")));
+        assert!(!reached_itself(None, None), "ends that could not be read are no such connection");
+        assert!(!reached_itself(None, at("127.0.0.1:50002")));
+    }
+
     fn web_mode(tag: &str) -> Supervisor {
         let mut sup = Supervisor::with_cmdline(Cmdline::parse("embra.web=1"));
         sup.web_token_dir = std::env::temp_dir().join(format!("embrad-web-token-test-{tag}-{}", std::process::id()));
