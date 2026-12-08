@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-06.
+**As of:** 2026-12-07.
 
 A cell has one of three states:
 
@@ -53,7 +53,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | Processors | Architecture | State | Validated with |
 |---|---|---|---|
 | Intel | x86_64 | Validated | Celeron J4105 and N5105, Core i7-5500U, Xeon E3-1230 v5, Core i9-13900H with its performance and efficiency cores |
-| AMD | x86_64 | Validated | Ryzen 5 5560U |
+| AMD | x86_64 | Validated | Ryzen 5 5560U and Ryzen AI Max+ 395 |
 | A processor without AVX | x86_64 | Validated | QEMU's own processor models |
 | Arm Cortex-A | aarch64 | Validated | Cortex-A76 |
 | Apple Silicon, under a hypervisor | aarch64 | Validated | under HVF, Parallels and Fusion |
@@ -96,7 +96,7 @@ A machine may hold more than one installed disk: each boots as itself.
 | Intel 10 GbE | `ixgbe` | In the image | In the image | |
 | Intel X710 and XL710, 10 to 40 GbE | `i40e` | Validated | In the image | X710 at 10 Gb/s |
 | Intel E810, up to 100 GbE | `ice` | In the image | In the image | |
-| Realtek gigabit and 2.5 GbE | `r8169` | Validated | In the image | RTL8168h |
+| Realtek gigabit and 2.5 GbE | `r8169` | Validated | In the image | RTL8168h; RTL8125 at 2.5 Gb/s |
 | Realtek RTL8139C+ | `8139cp` | In the image | In the image | |
 | Broadcom NetXtreme | `tg3`, `bnx2`, `bnx2x`, `bnxt_en` | In the image | In the image | |
 | NVIDIA and Mellanox ConnectX | `mlx4_en`, `mlx5_core` | In the image | In the image | |
@@ -117,7 +117,7 @@ Each driver is a module, with its firmware in the image. A network is joined wit
 |---|---|---|---|---|
 | Intel: the 5000 and 6000 series, Wireless-AC 7260 to Wi-Fi 6E AX211, Wi-Fi 7 BE200 and BE201 | `iwlwifi` | Validated | In the image | Wireless-AC 3165, Wireless-AC 7265, Wi-Fi 6 AX200 |
 | MediaTek MT7921 and MT7922 | `mt7921e`, `mt7921u`, `mt7921s` | Validated | In the image | MT7922 on PCIe |
-| MediaTek MT7925, MT7615 and MT7663 | `mt7925e`, `mt7925u`, `mt7615e`, `mt7663u` | In the image | In the image | |
+| MediaTek MT7925, MT7615 and MT7663 | `mt7925e`, `mt7925u`, `mt7615e`, `mt7663u` | Validated | In the image | MT7925 on PCIe |
 | MediaTek MT76x0, MT76x2 and MT7601U | `mt76x0u`, `mt76x0e`, `mt76x2u`, `mt76x2e`, `mt7601u` | In the image | In the image | |
 | Ralink RT2800, RT3xxx and RT5xxx | `rt2800usb`, `rt2800pci` | In the image | Validated | RT3572 on USB |
 | Realtek 8822, 8821, 8723, 8812 and 8814 | `rtw88` | In the image | In the image | |
@@ -134,7 +134,7 @@ The display console needs a card the kernel has a driver for. A card without one
 |---|---|---|---|---|
 | Intel graphics, up to Meteor Lake | `i915` | Validated | — | the graphics of Celeron J4105 and N5105, Core i7-5500U and Core i9-13900H |
 | Intel graphics, from Lunar Lake on, and an Arc card from Battlemage on | `xe` (module) | In the image | In the image | |
-| AMD Radeon | `amdgpu` (a module on aarch64) | Validated | In the image | the graphics of a Ryzen 5 5560U |
+| AMD Radeon | `amdgpu` (a module on aarch64) | Validated | In the image | the graphics of a Ryzen 5 5560U; the Radeon 8060S of a Ryzen AI Max+ 395 |
 | AMD Radeon, cards from before `amdgpu` | `radeon` | Validated | — | a laptop's second card, which its driver powers off |
 | NVIDIA, from Turing on | `nvidia` (module) | Validated | In the image | GeForce RTX 3080 Ti, handed to a QEMU VM by its host |
 | ASPEED management controllers | `ast` | Validated | In the image | AST2400 |
@@ -151,7 +151,7 @@ How the display console is drawn, and where a native model runs:
 
 | Card | The display console | A native model |
 |---|---|---|
-| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: In the image | On the GPU, through Vulkan: In the image |
+| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: Validated on x86_64, In the image on aarch64 | On the GPU, through Vulkan: Validated on x86_64, In the image on aarch64 |
 | Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On the GPU, through Vulkan: Validated under `i915`, In the image under `xe` on either architecture |
 | NVIDIA | On the GPU, through NVIDIA's own libraries: Validated on x86_64, In the image on aarch64 | On the GPU, through CUDA: Validated on x86_64, In the image on aarch64 |
 | A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the host's GPU, through Vulkan (Mesa's Venus), where the hypervisor offers Vulkan: In the image; on the processor elsewhere: Validated |
