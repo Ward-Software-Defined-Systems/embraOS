@@ -117,3 +117,12 @@ CONFIG_VGA_SWITCHEROO=y
 # Disk encryption: AES-NI for dm-crypt's XTS (the shared fragment builds
 # dm-crypt in).
 CONFIG_CRYPTO_AES_NI_INTEL=y
+
+# No sound. The OS plays none, and the base configuration's HD Audio driver
+# found no codec on an AMD or an Intel machine's controllers and said so at
+# every boot (`Cannot probe codecs, giving up`, twice on a Ryzen AI Max+ 395).
+# Its 34 options go, and ACPI's audio table with them; nothing else moves
+# (`olddefconfig` on the x86_64 image's configuration). The aarch64 kernel
+# keeps the base configuration's sound: the Raspberry Pi's display driver
+# (vc4) depends on it.
+# CONFIG_SOUND is not set

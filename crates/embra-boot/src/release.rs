@@ -1324,6 +1324,24 @@ mod tests {
         }
     }
 
+    /// The x86_64 kernel has no sound: the OS plays none, and the HD Audio
+    /// driver of the base configuration said at every boot that it found no
+    /// codec. The aarch64 kernel keeps its base configuration's sound, which
+    /// the Raspberry Pi's display driver (vc4) depends on: the line is the
+    /// x86_64 fragment's and no other's.
+    #[test]
+    fn the_x86_64_kernel_has_no_sound_and_the_aarch64_kernel_keeps_what_vc4_needs() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lines = |fragment: &str| -> Vec<String> {
+            std::fs::read_to_string(repo.join("buildroot/board/embraos").join(fragment)).unwrap().lines().map(str::to_string).collect()
+        };
+        let off = "# CONFIG_SOUND is not set".to_string();
+        assert!(lines("linux-x86_64.fragment").contains(&off), "the x86_64 fragment turns sound off");
+        for fragment in ["linux.fragment", "linux-aarch64.fragment"] {
+            assert!(!lines(fragment).iter().any(|l| l.contains("CONFIG_SOUND") || l.contains("CONFIG_SND")), "{fragment} leaves sound as the base configuration has it");
+        }
+    }
+
     /// dm-crypt, XTS, AES and SHA-256 are built in on both architectures by
     /// the shared fragment, and each architecture's own AES by its own:
     /// never a module, since the image loads none for them (arm64's base
