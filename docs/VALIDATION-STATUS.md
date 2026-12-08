@@ -73,7 +73,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | USB disks that attach as UAS | `uas` | Validated | In the image | a virtual stick |
 | DVD drives, for the installer | `sr_mod` | Validated | Validated | a virtual drive |
 | Broadcom and LSI SAS HBAs and their RAID volumes | `mpt3sas` | Validated | In the image | LSI SAS2008, a RAID volume of 30 TB |
-| Broadcom and LSI MegaRAID | `megaraid_sas` | In the image | In the image | |
+| Broadcom and LSI MegaRAID | `megaraid_sas` | Validated | In the image | SAS3108 (a PERC H730P), a RAID volume |
 | Microchip and Adaptec SmartRAID, SmartHBA and RAID | `smartpqi`, `aacraid` | In the image | In the image | |
 | HPE Smart Array | `hpsa` | In the image | In the image | |
 | VMware's LSI Logic Parallel and SAS controllers | `mptspi`, `mptsas` | Validated | In the image | ESXi |
@@ -93,13 +93,13 @@ A machine may hold more than one installed disk: each boots as itself.
 | Intel gigabit, on a board or a card | `e1000e` | Validated | In the image | a laptop's port; QEMU's card |
 | Intel I210, I211 and I350 | `igb` | Validated | In the image | I210 |
 | Intel I225 and I226, 2.5 GbE | `igc` | In the image | In the image | |
-| Intel 10 GbE | `ixgbe` | In the image | In the image | |
+| Intel 10 GbE | `ixgbe` | Validated | In the image | 82599 at 10 Gb/s |
 | Intel X710 and XL710, 10 to 40 GbE | `i40e` | Validated | In the image | X710 at 10 Gb/s |
 | Intel E810, up to 100 GbE | `ice` | In the image | In the image | |
 | Realtek gigabit and 2.5 GbE | `r8169` | Validated | In the image | RTL8168h; RTL8125 at 2.5 Gb/s |
 | Realtek RTL8139C+ | `8139cp` | In the image | In the image | |
 | Broadcom NetXtreme | `tg3`, `bnx2`, `bnx2x`, `bnxt_en` | In the image | In the image | |
-| NVIDIA and Mellanox ConnectX | `mlx4_en`, `mlx5_core` | In the image | In the image | |
+| NVIDIA and Mellanox ConnectX | `mlx4_en`, `mlx5_core` | Validated | In the image | ConnectX-4 Lx at 10 Gb/s, on `mlx5_core` |
 | Marvell AQtion | `atlantic` | In the image | In the image | |
 | Qualcomm Atheros Killer and AR81xx | `alx` | In the image | In the image | |
 | USB Ethernet adapters | `r8152`, `ax88179_178a`, `asix`, `cdc_ether`, `cdc_ncm` | Validated | In the image | AX88179A, through `cdc_ncm` |
