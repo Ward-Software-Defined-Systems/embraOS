@@ -378,6 +378,22 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
             out.latency_ms = Some(started.elapsed().as_millis() as u64);
             out.key_state = Some("valid".into());
             let present = models.iter().any(|m| m == &t.model);
+            // A native model's server that lists another model is the one
+            // before it: the operator asked for this one (`/native use`),
+            // and embrad starts it at its next look. The two records say
+            // that it is coming, as for a server that does not answer yet,
+            // and nothing is announced.
+            let coming = !present
+                && match preset {
+                    OpenAiCompatPreset::Native => {
+                        matches!(crate::native_model::no_answer(native, &t.model), crate::native_model::NoAnswer::Starting)
+                    }
+                    OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => false,
+                };
+            if coming {
+                out.loading = true;
+                return out;
+            }
             out.model_present = Some(present);
             if !present {
                 out.error = Some(format!(
@@ -1179,6 +1195,45 @@ mod tests {
         let p = probe_openai_compat(&target(ProviderKind::Ollama, "m", "http://127.0.0.1:1"), OpenAiCompatPreset::Ollama, &env).await;
         assert!(!p.reachable && !p.loading);
         assert_eq!(p.error.as_deref(), Some("network: connection refused: http://127.0.0.1:1/v1/models"));
+    }
+
+    /// A native model's server that still answers for the model before:
+    /// the operator asked for another (`/native use`), and embrad starts it
+    /// at its next look. The model is coming: loading, and nothing is
+    /// announced. Once embrad says the server runs the model asked for, a
+    /// list without it is the model missing, said once, as before.
+    #[tokio::test]
+    async fn a_native_server_still_serving_the_model_before_is_a_model_coming_and_nothing_is_announced() {
+        use crate::native_model::test_support::{machine, status};
+        use embra_boot::native_model::{self as contract, ServiceState, Wanted};
+        let (_root, env) = machine("probe-model-before");
+        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        let nine = Wanted::new(contract::by_id("qwen3.5-9b").unwrap());
+        let server = native_server(&["qwen3.5-4b"], ResponseTemplate::new(404)).await;
+        let t = target(ProviderKind::Native, "qwen3.5-9b", &server.uri());
+        contract::write_settings(&env.settings, Some(&nine)).unwrap();
+
+        // embrad still runs the 4B, and has not looked at the record yet; or
+        // it has, and has not stopped the 4B's server yet.
+        for said in [status(ServiceState::Ready, Some(four), ""), status(ServiceState::Off, None, "")] {
+            contract::write_status(&env.status, &said).unwrap();
+            let p = probe_openai_compat(&t, OpenAiCompatPreset::Native, &env).await;
+            assert!(p.reachable && p.loading && p.model_present.is_none() && p.error.is_none(), "{said:?}: {p:?}");
+            assert!(transition_events(None, &p).is_empty(), "nothing to announce while the model is coming");
+        }
+
+        // embrad says the server runs the 9B and the list lacks it: missing.
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(nine), "")).unwrap();
+        let p = probe_openai_compat(&t, OpenAiCompatPreset::Native, &env).await;
+        assert!(p.reachable && !p.loading && p.model_present == Some(false), "{p:?}");
+        let n = transition_events(None, &p);
+        assert_eq!(n.len(), 1);
+        assert!(n[0].message.starts_with("Configured model 'qwen3.5-9b' was not found on native ("), "{}", n[0].message);
+
+        // A server preset's list without its model is the model missing, whatever the records say.
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(four), "")).unwrap();
+        let p = probe_openai_compat(&target(ProviderKind::Ollama, "qwen3.5-9b", &server.uri()), OpenAiCompatPreset::Ollama, &env).await;
+        assert!(p.reachable && !p.loading && p.model_present == Some(false), "{p:?}");
     }
 
     /// A native model's window is the server's to say at each probe: a
