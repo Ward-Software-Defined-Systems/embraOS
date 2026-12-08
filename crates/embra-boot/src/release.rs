@@ -2481,6 +2481,138 @@ mod tests {
         assert!(read("scripts/lib/image-common.sh").contains("        libs=\"$libs libnvidia-rmapi-tegra.so.$version\"\n"), "the image check holds the aarch64 image to it");
     }
 
+    /// AMD's microcode comes from the linux-firmware release
+    /// `buildroot/package/embra-amd-microcode` pins (Buildroot's own release
+    /// has none for most of AMD's newer processors). `assert_amd_microcode`
+    /// (scripts/lib/image-common.sh), run on a stand-in root filesystem and a
+    /// hash file of the recipe's form: the pinned files under that release's
+    /// licence text pass; a file of another release, a file missing, a file
+    /// left beside the pinned ones, another licence text or none, a hash
+    /// file without microcode and no hash file each stop the image and
+    /// remove it. The recipe's hash file is of the form the check reads and
+    /// names what the recipe installs, the recipe writes the directory
+    /// whole, post_build.sh wants the licence, and `assert_boot_initrds`
+    /// holds the directory to the recipe before it compares the microcode
+    /// archive with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_build_holds_amds_microcode_to_the_release_its_recipe_pins() {
+        use std::path::PathBuf;
+        use std::process::Command;
+        const SHELL: &str = r#"set -euo pipefail; BUILDROOT_DIR="$2"; source "$1"; AMD_MICROCODE_PINS="$3"; assert_amd_microcode "$4""#;
+        const LICENCE: &str = "LICENSE.amd-ucode";
+        const TERMS: &str = "Copyright (C) 2010-2025 Advanced Micro Devices, Inc., All rights reserved.\n";
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+
+        // The recipe's hash file: one `sha256  <hash>  <name>` line a file,
+        // the names the ones the recipe installs in the directory, and the
+        // licence text.
+        let recipe = read("buildroot/package/embra-amd-microcode/embra-amd-microcode.mk");
+        let hashes = read("buildroot/package/embra-amd-microcode/embra-amd-microcode.hash");
+        let mut named: Vec<&str> = hashes
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| {
+                let fields: Vec<&str> = l.split("  ").collect();
+                assert!(
+                    fields.len() == 3 && fields[0] == "sha256" && fields[1].len() == 64 && fields[1].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "a line of the form the check reads: {l}"
+                );
+                fields[2]
+            })
+            .collect();
+        let mut installed: Vec<&str> = recipe.split("\nEMBRA_AMD_MICROCODE_FILES = \\\n").nth(1).expect("the recipe lists its files").lines().map_while(|l| l.strip_prefix('\t')).map(|l| l.trim_end_matches(" \\")).collect();
+        assert!(installed.iter().filter(|f| f.starts_with("microcode_amd") && f.ends_with(".bin")).count() >= 6, "the release's microcode files: {installed:?}");
+        installed.push(LICENCE);
+        named.sort_unstable();
+        installed.sort_unstable();
+        assert_eq!(named, installed, "the hash file names each file the recipe installs and the licence text");
+        assert!(recipe.contains("\n\trm -rf $(TARGET_DIR)/lib/firmware/amd-ucode\n"), "the recipe writes the directory whole");
+        assert!(recipe.contains("\t$(INSTALL) -D -m 0644 $(@D)/LICENSE.amd-ucode \\\n\t\t$(TARGET_DIR)/usr/share/licenses/amd-microcode/LICENSE.amd-ucode\n"), "the recipe installs the release's licence text where the check reads it");
+        assert!(
+            read("buildroot/board/embraos/post_build.sh").contains("[ -s \"${TARGET_DIR}/usr/share/licenses/amd-microcode/LICENSE.amd-ucode\" ] || "),
+            "post_build.sh stops on a target without AMD's licence text"
+        );
+        let library = read("scripts/lib/image-common.sh");
+        assert!(
+            library.contains("\nAMD_MICROCODE_PINS=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")/../..\" && pwd)/buildroot/package/embra-amd-microcode/embra-amd-microcode.hash\"\n"),
+            "the check reads the recipe's hash file"
+        );
+        let initrds = library.split("\nassert_boot_initrds() {\n").nth(1).and_then(|s| s.split("\n}\n").next()).expect("assert_boot_initrds is in the library");
+        let call = initrds.find("\n        assert_amd_microcode \"$tgt\"\n");
+        let compare = initrds.find("\n        cat \"$tgt\"/lib/firmware/amd-ucode/microcode_amd*.bin | cmp -s - \"$tmp/kernel/x86/microcode/AuthenticAMD.bin\"");
+        assert!(matches!((call, compare), (Some(c), Some(m)) if c < m), "assert_boot_initrds holds the directory to the recipe, then compares the archive with it");
+
+        // The check, on a stand-in root filesystem.
+        let root = std::env::temp_dir().join(format!("embra-amd-microcode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (br, tgt) = (root.join("br"), root.join("target"));
+        let image = br.join("output/images/embraos.img");
+        let dir = tgt.join("lib/firmware/amd-ucode");
+        let terms = tgt.join("usr/share/licenses/amd-microcode").join(LICENCE);
+        let write = |path: &Path, bytes: &[u8]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let release = ["microcode_amd.bin", "microcode_amd.bin.asc", "microcode_amd_fam1ah.bin", "microcode_amd_fam1ah.bin.asc", "README"];
+        let tree = || {
+            let _ = std::fs::remove_dir_all(&tgt);
+            for name in release {
+                write(&dir.join(name), format!("{name} of the pinned release").as_bytes());
+            }
+            write(&terms, TERMS.as_bytes());
+        };
+        let sha256 = |path: &Path| {
+            let out = Command::new("sha256sum").arg(path).output().expect("sha256sum runs");
+            String::from_utf8_lossy(&out.stdout)[..64].to_owned()
+        };
+        // A hash file of the recipe's form for the stand-in tree's files.
+        let pins = |name: &str, files: &[&str]| -> PathBuf {
+            let mut lines = String::from("# Locally computed from a stand-in release.\n");
+            for file in files {
+                let path = if *file == LICENCE { terms.clone() } else { dir.join(file) };
+                lines += &format!("sha256  {}  {file}\n", sha256(&path));
+            }
+            let path = root.join(name);
+            std::fs::write(&path, lines).unwrap();
+            path
+        };
+        let check = |hashes: &Path| {
+            write(&image, b"");
+            let out = Command::new("bash").arg("-c").arg(SHELL).arg("bash").arg(repo.join("scripts/lib/image-common.sh")).arg(&br).arg(hashes).arg(&tgt).output().expect("bash runs the check");
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), image.exists())
+        };
+        tree();
+        let mut all = release.to_vec();
+        all.push(LICENCE);
+        let pinned = pins("pinned.hash", &all);
+        let (code, out, err, kept) = check(&pinned);
+        assert_eq!((code, err.as_str(), kept), (Some(0), "", true), "{out}");
+        assert!(out.contains("microcode: /lib/firmware/amd-ucode holds the 5 files buildroot/package/embra-amd-microcode pins, 2 of them microcode, under that release's licence text"), "{out}");
+
+        let without_microcode = pins("without-microcode.hash", &["README", LICENCE]);
+        let refused: [(&str, &Path, &dyn Fn()); 8] = [
+            // A file of Buildroot's own release in place of the pinned one.
+            ("/lib/firmware/amd-ucode/microcode_amd_fam1ah.bin is not the file buildroot/package/embra-amd-microcode pins", &pinned, &|| write(&dir.join("microcode_amd_fam1ah.bin"), b"the release Buildroot carries")),
+            ("/lib/firmware/amd-ucode/README is not the file buildroot/package/embra-amd-microcode pins (its sha256 is none: the file is absent)", &pinned, &|| std::fs::remove_file(dir.join("README")).unwrap()),
+            // A file the pinned release does not have, left in the directory.
+            ("/lib/firmware/amd-ucode/microcode_amd_fam19h.bin is no file of the release", &pinned, &|| write(&dir.join("microcode_amd_fam19h.bin"), b"left by another release")),
+            ("/lib/firmware/amd-ucode/.microcode_amd_fam1ah.bin.partial is no file of the release", &pinned, &|| write(&dir.join(".microcode_amd_fam1ah.bin.partial"), b"half a file")),
+            ("AMD's licence text on the rootfs", &pinned, &|| write(&terms, b"Copyright (C) 2010-2022 Advanced Micro Devices, Inc., All rights reserved.\n")),
+            ("AMD's licence text on the rootfs", &pinned, &|| std::fs::remove_file(&terms).unwrap()),
+            ("names no microcode file", &without_microcode, &|| ()),
+            ("AMD's microcode has no hash file", Path::new("/nonexistent/embra-amd-microcode.hash"), &|| ()),
+        ];
+        for (reason, hashes, change) in refused {
+            tree();
+            change();
+            let (code, out, err, kept) = check(hashes);
+            assert!(code == Some(1) && !kept && err.contains(reason), "status {code:?}, the image kept: {kept}, looked for: {reason}\n{out}\n{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A recipe of this tree that is built from a download (it has a hash
     /// file) builds again from its source when the recipe changes: it is in
     /// the cleaning list of each architecture whose defconfig selects it, or,

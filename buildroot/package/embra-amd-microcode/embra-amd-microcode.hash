@@ -1,0 +1,25 @@
+# Locally computed from the files of linux-firmware's tag 20261124, fetched
+# from gitlab.com/kernel-firmware/linux-firmware and compared byte for byte
+# with git.kernel.org's copy of the same tag. Each microcode file's signature
+# (the .asc beside it) verifies with gpg against the key it names, published
+# on keyserver.ubuntu.com as AMD's microcode signing key: FC7C6C505DAFCC14
+# 718357CAE4BE5339F328AE73 for the families' files, 916A770823A7B27AADE0
+# 1565A5E8DBC98C0108B4 for microcode_amd.bin. microcode_amd_fam1ah.bin,
+# walked as the kernel's early loader walks a container, carries 0x0b700037
+# for family 1Ah model 70h. The licence text (LICENSES/LICENSE.amd-ucode
+# there) is the one of 20251011 but for its copyright line, which ends in
+# 2025 where that one ends in 2022.
+sha256  8a9d9e8b788e31e61cddc03cb1eeab5db99e0f667128943ff0780e6437d2e43e  microcode_amd.bin
+sha256  6f1b2c6db7f81261cb7a53f115bfe1a1cd6ebc4c885bee9abe7c8b221b9f1c72  microcode_amd.bin.asc
+sha256  9d4a668410e72a4bdb86dc23e4261eca04daa83456ada02504115223f356981a  microcode_amd_fam15h.bin
+sha256  fd98937958db63acfde3aad9d7a54ddff44ec2e13fe7d6db93d0537bbe146aa7  microcode_amd_fam15h.bin.asc
+sha256  e02ad653b39c975d6c52674b50f23727bb6706bab7b4e5b391a4ce229e7ff121  microcode_amd_fam16h.bin
+sha256  a4cd78b33295bc1a9c023657d7ac66dbae06449874a5c86a522a74788ed68cc9  microcode_amd_fam16h.bin.asc
+sha256  966e4b796ec689c618868d08f8a37f347b0e7bfce4ae9df793e08471d363b7d0  microcode_amd_fam17h.bin
+sha256  7305b8cd3e66e517c5340d3ac477145ec83a102a226aed4197950d080f7d15e6  microcode_amd_fam17h.bin.asc
+sha256  c614d6db8056c5c67a9189b225124127d56990a190305bcb3927d50e132de7dd  microcode_amd_fam19h.bin
+sha256  2f6b2b71859e29c329995f1bb3802505b1f40182a92e779a90ab38a13e0cd8f7  microcode_amd_fam19h.bin.asc
+sha256  a6b22566f5aac770bdeae5610d417ee35ffd4af13eeaa624a2995f57e2d5b274  microcode_amd_fam1ah.bin
+sha256  98f65f9b68a3fffa0a1052e2a81415ddb20e8b9cc2c9b93656f3f3d1dc8884ea  microcode_amd_fam1ah.bin.asc
+sha256  26e642516eaf2a21c762de9c3995e22b91efdc71762c6dd1dbb1d549375d2037  README
+sha256  2103bd999f77522c5ab5fd35df0579ed00e2a6b885f6f8ebd444e97ffa482991  LICENSE.amd-ucode

@@ -91,6 +91,15 @@ LLAMA_CPP_RECIPE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/
 # family.
 MT7922_FIRMWARE_PINS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/package/embra-mt7922-firmware/embra-mt7922-firmware.hash"
 
+# AMD's microcode is pinned by a recipe as well:
+# buildroot/package/embra-amd-microcode names a release of linux-firmware,
+# and its hash file the sha256 of each file of that release's amd-ucode
+# directory and of AMD's licence text. The release Buildroot's own package
+# carries has no microcode for most of AMD's newer processors.
+# assert_amd_microcode proves that the image holds the pinned files and
+# nothing else there, under that release's licence text.
+AMD_MICROCODE_PINS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/package/embra-amd-microcode/embra-amd-microcode.hash"
+
 # The embedding model (KG-02), pinned by sha256 like CI's Bootlin SDK: the
 # payload is fetched, never committed, and a changed upstream file fails
 # the build instead of silently shipping different weights. Verified
@@ -942,14 +951,54 @@ assert_mt7921_power_tables() {
     echo "firmware: the driver takes the power table of each mt7921 family firmware on the rootfs ($(echo $walked | wc -w | tr -d ' ') walked); the MT7922's two files are the pinned ones, under the licence text the rootfs carries"
 }
 
+# assert_amd_microcode <target dir>: /lib/firmware/amd-ucode holds the files
+# of the linux-firmware release buildroot/package/embra-amd-microcode pins
+# and nothing else, each by the sha256 the recipe's hash file names, and
+# AMD's licence text of that release is on the rootfs under
+# /usr/share/licenses/amd-microcode: AMD's licence asks for its text with
+# every copy, and the text of Buildroot's own release (under
+# /usr/share/licenses/linux-firmware) is another. The release Buildroot's
+# package carries has no microcode for most of AMD's newer processors, so a
+# directory of that release's files, or a file of it left beside the pinned
+# ones, would reach /boot/ucode.cpio: post_build.sh packs every
+# microcode_amd*.bin of the directory, and assert_boot_initrds compares the
+# archive with them. Guard: the_build_holds_amds_microcode_to_the_release_its_recipe_pins
+# (embra-boot), on stand-in files.
+assert_amd_microcode() {
+    local tgt="$1" dir="$1/lib/firmware/amd-ucode" pin name have pinned="" microcode=0 entry
+    [ -f "$AMD_MICROCODE_PINS" ] || reject_image "AMD's microcode has no hash file ($AMD_MICROCODE_PINS)"
+    while read -r pin name; do
+        case "$name" in LICENSE.amd-ucode) continue ;; microcode_amd*.bin) microcode=$((microcode + 1)) ;; esac
+        pinned="$pinned $name"
+        have="$(sha256_of "$dir/$name" 2>/dev/null || true)"
+        [ "$have" = "$pin" ] \
+            || reject_image "/lib/firmware/amd-ucode/$name is not the file buildroot/package/embra-amd-microcode pins (its sha256 is ${have:-none: the file is absent}): the recipe was not selected or sourced (buildroot/Config.in), or linux-firmware's own install ran after it"
+    done < <(sed -n 's/^sha256  \([0-9a-f]\{64\}\)  \([A-Za-z0-9_.-]\{1,\}\)$/\1 \2/p' "$AMD_MICROCODE_PINS")
+    [ "$microcode" -gt 0 ] || reject_image "$AMD_MICROCODE_PINS names no microcode file (microcode_amd*.bin)"
+    for entry in "$dir"/* "$dir"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case " $pinned " in
+            *" ${entry##*/} "*) ;;
+            *) reject_image "/lib/firmware/amd-ucode/${entry##*/} is no file of the release buildroot/package/embra-amd-microcode pins: the recipe writes the directory whole, and post_build.sh packs every microcode file in it into /boot/ucode.cpio" ;;
+        esac
+    done
+    pin="$(sed -n 's/^sha256  \([0-9a-f]\{64\}\)  LICENSE\.amd-ucode$/\1/p' "$AMD_MICROCODE_PINS")"
+    have="$(sha256_of "$tgt/usr/share/licenses/amd-microcode/LICENSE.amd-ucode" 2>/dev/null || true)"
+    { [ -n "$pin" ] && [ "$have" = "$pin" ]; } \
+        || reject_image "AMD's licence text on the rootfs (/usr/share/licenses/amd-microcode/LICENSE.amd-ucode) is not the text of the release the microcode is pinned to ($AMD_MICROCODE_PINS): AMD's licence asks for its text with every copy, and the recipe installs it with the files"
+    echo "microcode: /lib/firmware/amd-ucode holds the $(echo $pinned | wc -w | tr -d ' ') files buildroot/package/embra-amd-microcode pins, $microcode of them microcode, under that release's licence text"
+}
+
 # assert_boot_initrds <target dir> <triple>: the two initrds post_build.sh
 # wrote beside the repository's. ucode.cpio is a newc archive (070701) and,
 # on x86_64, carries the two microcode files as the concatenations the
 # kernel's early loader reads (GenuineIntel.bin from Intel's bundle at the
-# version the recipe pins, AuthenticAMD.bin from linux-firmware's amd-ucode,
-# and with the first the licence of that bundle on the rootfs); on another
-# architecture it is the empty archive. firmware.cpio.gz is a gzip'd newc
-# archive with every probe-time blob under lib/firmware.
+# version the recipe pins, and with it the licence of that bundle on the
+# rootfs; AuthenticAMD.bin from /lib/firmware/amd-ucode, held to the
+# linux-firmware release buildroot/package/embra-amd-microcode pins by
+# assert_amd_microcode); on another architecture it is the empty archive.
+# firmware.cpio.gz is a gzip'd newc archive with every probe-time blob under
+# lib/firmware.
 # assert_cpio_parents_precede <cpio -tv listing> <archive name>: every
 # directory on a member's path is a member of its own, listed before it. The
 # kernel's cpio unpacker creates no parent directory and skips a file whose
@@ -977,7 +1026,7 @@ assert_boot_initrds() {
     assert_cpio_parents_precede "$listing" "/boot/ucode.cpio"
     if [ "$arch" = "x86_64" ]; then
         [ -s "$tmp/kernel/x86/microcode/GenuineIntel.bin" ] || reject_image "/boot/ucode.cpio lacks kernel/x86/microcode/GenuineIntel.bin (BR2_PACKAGE_EMBRA_INTEL_MICROCODE puts intel-ucode/ in the images directory)"
-        [ -s "$tmp/kernel/x86/microcode/AuthenticAMD.bin" ] || reject_image "/boot/ucode.cpio lacks kernel/x86/microcode/AuthenticAMD.bin (linux-firmware's amd-ucode family)"
+        [ -s "$tmp/kernel/x86/microcode/AuthenticAMD.bin" ] || reject_image "/boot/ucode.cpio lacks kernel/x86/microcode/AuthenticAMD.bin (BR2_PACKAGE_EMBRA_AMD_MICROCODE writes /lib/firmware/amd-ucode)"
         # Intel's files and licence are the pinned bundle's and nothing else:
         # the comparison is with the build directory of the version the recipe
         # names, so a bundle Buildroot never built, an images directory another
@@ -989,6 +1038,7 @@ assert_boot_initrds() {
             || reject_image "Intel's microcode bundle $ucode_version was not built ($ucode_bundle/.stamp_images_installed is missing): check that the x86_64 defconfig selects BR2_PACKAGE_EMBRA_INTEL_MICROCODE and that buildroot/Config.in sources its Config.in"
         cat "$ucode_bundle"/intel-ucode/* | cmp -s - "$tmp/kernel/x86/microcode/GenuineIntel.bin" \
             || reject_image "/boot/ucode.cpio's GenuineIntel.bin is not the concatenation of the intel-ucode files of Intel's bundle $ucode_version ($ucode_bundle): the images directory holds another bundle's files"
+        assert_amd_microcode "$tgt"
         cat "$tgt"/lib/firmware/amd-ucode/microcode_amd*.bin | cmp -s - "$tmp/kernel/x86/microcode/AuthenticAMD.bin" \
             || reject_image "/boot/ucode.cpio's AuthenticAMD.bin is not the concatenation of /lib/firmware/amd-ucode/microcode_amd*.bin"
         [ -s "$tgt/usr/share/licenses/intel-microcode/license" ] \

@@ -108,9 +108,10 @@ rm -rf "$FW_STAGE"
 # AuthenticAMD}.bin, each the concatenation of the vendor's files. Intel's
 # come from the bundle package/embra-intel-microcode pins: its recipe writes
 # them into the images directory (BINARIES_DIR), the directory whole, and
-# keeps them off the rootfs; AMD's from linux-firmware's amd-ucode family. On
-# another architecture the archive is empty, so GRUB's line is the same
-# everywhere.
+# keeps them off the rootfs; AMD's from /lib/firmware/amd-ucode, which
+# package/embra-amd-microcode writes whole with the files of the
+# linux-firmware release it pins. On another architecture the archive is
+# empty, so GRUB's line is the same everywhere.
 UC_STAGE="$(mktemp -d)"
 case "$RUST_TARGET" in
     x86_64-*)
@@ -122,7 +123,10 @@ case "$RUST_TARGET" in
         # come from, and a rootfs without it stops here.
         [ -s "${TARGET_DIR}/usr/share/licenses/intel-microcode/license" ] || { echo "ERROR: /usr/share/licenses/intel-microcode/license is missing from the target (the embra-intel-microcode recipe installs it)" >&2; exit 1; }
         cat "${BINARIES_DIR}"/intel-ucode/* > "${UC_STAGE}/kernel/x86/microcode/GenuineIntel.bin"
-        ls "${TARGET_DIR}"/lib/firmware/amd-ucode/microcode_amd*.bin > /dev/null 2>&1 || { echo "ERROR: /lib/firmware/amd-ucode/microcode_amd*.bin is missing (linux-firmware's amd-ucode family)" >&2; exit 1; }
+        ls "${TARGET_DIR}"/lib/firmware/amd-ucode/microcode_amd*.bin > /dev/null 2>&1 || { echo "ERROR: /lib/firmware/amd-ucode/microcode_amd*.bin is missing (BR2_PACKAGE_EMBRA_AMD_MICROCODE)" >&2; exit 1; }
+        # AMD's licence asks for its text with every copy of the microcode:
+        # the recipe installs the text of the release the files come from.
+        [ -s "${TARGET_DIR}/usr/share/licenses/amd-microcode/LICENSE.amd-ucode" ] || { echo "ERROR: /usr/share/licenses/amd-microcode/LICENSE.amd-ucode is missing from the target (the embra-amd-microcode recipe installs it)" >&2; exit 1; }
         cat "${TARGET_DIR}"/lib/firmware/amd-ucode/microcode_amd*.bin > "${UC_STAGE}/kernel/x86/microcode/AuthenticAMD.bin"
         (cd "$UC_STAGE" && printf 'kernel\nkernel/x86\nkernel/x86/microcode\nkernel/x86/microcode/GenuineIntel.bin\nkernel/x86/microcode/AuthenticAMD.bin\n' | cpio -o -H newc --quiet > "${TARGET_DIR}/boot/ucode.cpio")
         ;;

@@ -50,7 +50,7 @@ image_arch() {
             BUILDROOT_DEFCONFIG="embraos_x86_64_defconfig"
             KERNEL_NAME="bzImage"
             KERNEL_FRAGMENTS="buildroot/board/embraos/linux.fragment buildroot/board/embraos/linux-x86_64.fragment"
-            RECIPES_CLEANED="embra-llama-cpp embra-shaderc:embra-llama-cpp embra-cuda:embra-llama-cpp embra-mt7922-firmware embra-intel-microcode embra-nvidia"
+            RECIPES_CLEANED="embra-llama-cpp embra-shaderc:embra-llama-cpp embra-cuda:embra-llama-cpp embra-mt7922-firmware embra-intel-microcode embra-amd-microcode embra-nvidia"
             MODULES_AFTER_KERNEL="embra-nvidia"
             LAUNCHER="./scripts/run-qemu.sh"
             ;;

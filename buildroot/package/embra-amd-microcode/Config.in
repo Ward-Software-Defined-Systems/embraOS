@@ -1,0 +1,17 @@
+config BR2_PACKAGE_EMBRA_AMD_MICROCODE
+	bool "embra-amd-microcode"
+	depends on BR2_x86_64
+	depends on BR2_PACKAGE_LINUX_FIRMWARE_AMD_UCODE
+	help
+	  AMD's processor microcode at the release of linux-firmware
+	  embraOS pins: the version in embra-amd-microcode.mk, each
+	  file's sha256 in the hash file beside it. The recipe writes
+	  /lib/firmware/amd-ucode whole with that release's files, over
+	  the ones of Buildroot's linux-firmware package, whose release
+	  has no microcode for most of AMD's newer processors (the
+	  recipe's comment has the account), and installs AMD's licence
+	  text of that release under /usr/share/licenses/amd-microcode.
+	  post_build.sh packs the microcode into /boot/ucode.cpio for
+	  the kernel's early loader.
+
+	  https://gitlab.com/kernel-firmware/linux-firmware
