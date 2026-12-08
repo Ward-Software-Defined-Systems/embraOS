@@ -83,6 +83,15 @@ const BACKEND_NAME_MAX: usize = 40;
 /// and restores of STATE and DATA: a model is downloaded again, not backed
 /// up.
 pub const MODELS_DIR: &str = "/embra/data/models";
+
+/// What the model server's GPU drivers keep of the code they compile for
+/// the GPU: Mesa's compiled shaders (a Vulkan backend's pipelines, on an AMD
+/// or Intel GPU) and the kernels NVIDIA's driver compiles from PTX for a GPU
+/// the build has no machine code for. On DATA and outside the snapshots and
+/// restores, like the models: it is the machine's, and kept across boots.
+/// Each driver keys what it keeps on the GPU and its own build, and passes
+/// over what another wrote.
+pub const SHADER_CACHE_DIR: &str = "/embra/data/native-model-cache";
 /// The directory of the settings on STATE.
 pub const SETTINGS_DIR: &str = "/embra/state/native-model";
 /// The settings: the model embrad keeps loaded.

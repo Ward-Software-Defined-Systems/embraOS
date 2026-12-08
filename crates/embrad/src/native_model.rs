@@ -137,6 +137,9 @@ pub(crate) struct Paths {
     /// The kernel's DRM class in sysfs: which driver a render node's device
     /// has.
     pub sys_drm: PathBuf,
+    /// Where the server's GPU drivers keep what they compile
+    /// ([`native::SHADER_CACHE_DIR`]).
+    pub cache: PathBuf,
     /// What a virtual machine's own card offers, asked of its render node
     /// ([`embra_boot::virtual_gpu::ask`]); a test has cards of its own.
     pub ask_card: crate::display::Ask,
@@ -158,6 +161,7 @@ impl Paths {
             backend_dir: PathBuf::from(native::BACKEND_DIR),
             dev: PathBuf::from("/dev"),
             sys_drm: PathBuf::from("/sys/class/drm"),
+            cache: PathBuf::from(native::SHADER_CACHE_DIR),
             ask_card: virtual_gpu::ask,
             host: native::HOST.to_string(),
             port: native::PORT,
@@ -233,6 +237,21 @@ fn server_program(server: &Path) -> Command {
         });
     }
     command
+}
+
+/// Where the server's GPU drivers keep what they compile, each in a
+/// directory of its own under `cache`: Mesa's shaders and CUDA's kernels
+/// from PTX. The server has no `HOME`, and without these each driver would
+/// look under root's home on the read-only root and keep nothing: Mesa
+/// says so in the server's log (`Failed to create /root/.cache for shader
+/// cache (Read-only file system)---disabling`), and every start compiled
+/// again what the model's first calls needed. Measured with llama.cpp
+/// 1.1.1's Vulkan backend: 51 of the 58 pipelines the 4B's start and first
+/// calls compile took Mesa's RADV 3.3 s for the Radeon 8060S's GPU (gfx1151,
+/// compiled on a Ryzen 7 5800X), and 5 ms from its cache; on NVIDIA's own
+/// Vulkan driver the 58 took 25 s, and 31 ms from its cache.
+fn cache_env(cache: &Path) -> [(&'static str, PathBuf); 2] {
+    [("MESA_SHADER_CACHE_DIR", cache.join("mesa")), ("CUDA_CACHE_PATH", cache.join("cuda"))]
 }
 
 /// Whether this machine may run a model on a GPU: the server's build has a
@@ -411,7 +430,11 @@ pub(crate) struct Keeper {
 }
 
 /// The server's arguments: one file, one name, one window, one slot, on
-/// loopback, without the web page; the GPU it runs the model on, or none,
+/// loopback, without the web page, and no web page of any origin answered
+/// (`--cors-origins localhost`: same-origin requests alone, and a request
+/// without an `Origin`, which is every one of the brain's and embrad's; the
+/// server's default, `*`, answers a page of any site the machine's browser
+/// shows, and its log says so at every start); the GPU it runs the model on, or none,
 /// with the model fitted into that GPU's memory as llama.cpp fits it, a
 /// margin of it left free (`native::FIT_TARGET_MIB`). Every one is named,
 /// so that no default of a later llama.cpp moves the server.
@@ -441,6 +464,8 @@ pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool, device: 
         // The build has no web page; the switch says so to the server too.
         // `--no-webui` is the name llama.cpp 1.0.0 calls deprecated.
         "--no-ui",
+        "--cors-origins",
+        "localhost",
         "--device",
         device.map_or("none", |d| d.name.as_str()),
         "--fit",
@@ -922,8 +947,15 @@ impl Keeper {
         // line says no GPU or one ended before it answered.
         let device = if self.gpu && !self.gpu_failed { self.devices.as_deref().and_then(native::chosen_device).cloned() } else { None };
         let drafts = self.draft && wanted.model.drafts;
+        let cache = cache_env(&self.paths.cache);
+        for (_, dir) in &cache {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                warn!("native model: {} cannot keep what the GPU's driver compiles ({e}); it compiles it again at the next start", dir.display());
+            }
+        }
         let mut command = server_program(&self.paths.server);
         command
+            .envs(cache)
             .args(server_args(&wanted, &self.paths, images, device.as_ref()))
             .args(if self.draft { draft_args(wanted.model) } else { Vec::new() })
             .stdin(Stdio::null())
@@ -938,14 +970,14 @@ impl Keeper {
                     warn!("native model: the kernel was not told to end the model server first ({e})");
                 }
                 info!(
-                    "native model: started {} for {} with a window of {} tokens, {}, {}{} (pid {:?})",
+                    "native model: started {} for {} with a window of {} tokens, {}, {}{} (pid {})",
                     self.paths.server.display(),
                     wanted.model.id,
                     wanted.context,
                     if images { "with its image file" } else { "to read text alone: its image file is not installed" },
                     device_words(device.as_ref()),
                     if drafts { ", drafting from its own block (embra.nativedraft=on)" } else { "" },
-                    child.id()
+                    child.id().map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
                 );
                 self.server = Some(Server { child, wanted, images, ready: false, device });
                 self.reasked_for_start = 0;
@@ -1058,6 +1090,7 @@ mod tests {
                 backend_dir: dir.join("llama-cpp"),
                 dev: dir.join("dev"),
                 sys_drm: dir.join("sys/class/drm"),
+                cache: dir.join("cache"),
                 ask_card: card_of_the_rig,
                 host: "127.0.0.1".to_string(),
                 port,
@@ -1274,6 +1307,7 @@ mod tests {
                 "--ctx-checkpoints", "32",
                 "--cache-ram", "3796",
                 "--no-ui",
+                "--cors-origins", "localhost",
                 "--device", "none",
                 "--fit", "on",
                 "--fit-target", "1024",
@@ -1380,6 +1414,12 @@ mod tests {
         let env = std::fs::read_to_string(rig.dir.join("env")).unwrap();
         assert!(!env.contains("EMBRA_NATIVE_TEST_SECRET") && !env.contains("sk-never"), "{env}");
         assert!(!env.lines().any(|l| l.starts_with("HOME=") || l.starts_with("PATH=/")), "nothing is handed on: {env}");
+        // But where its GPU drivers keep what they compile: there, and made.
+        for (key, dir) in [("MESA_SHADER_CACHE_DIR", "mesa"), ("CUDA_CACHE_PATH", "cuda")] {
+            let dir = rig.paths.cache.join(dir);
+            assert!(env.lines().any(|l| l == format!("{key}={}", dir.display())), "{key}: {env}");
+            assert!(dir.is_dir(), "{} is made before the start", dir.display());
+        }
         let asked_env = std::fs::read_to_string(rig.dir.join("question-env")).unwrap();
         assert!(!asked_env.contains("sk-never") && !asked_env.lines().any(|l| l.starts_with("HOME=") || l.starts_with("PATH=/")), "{asked_env}");
 
