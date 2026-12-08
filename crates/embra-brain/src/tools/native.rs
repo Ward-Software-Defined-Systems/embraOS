@@ -345,6 +345,20 @@ async fn ask_into(provider: OpenAICompatProvider, asked: &Asked<'_>, limit: Dura
         if let Some(level) = asked.level.filter(|_| asked.thinking) {
             answer.insert("effort".into(), json!(level));
         }
+        // A family whose chat template has no switch for thinking is asked
+        // for its least level when the call says no thinking, and reasons a
+        // little all the same: said beside the reasoning, so that it is not
+        // read as the call's fault.
+        if let Some(least) = dialect(asked.model.family).least.filter(|_| !asked.thinking) {
+            answer.insert("effort".into(), json!(least));
+            answer.insert(
+                "thinking_note".into(),
+                json!(format!(
+                    "{} cannot stop thinking: asked not to, it was asked for its least level ({least}), and it reasons a little all the same",
+                    asked.model.label
+                )),
+            );
+        }
         answer.insert("text".into(), json!(text.join("\n")));
         if !reasoning.is_empty() {
             answer.insert("reasoning".into(), json!(reasoning));
@@ -444,6 +458,40 @@ mod tests {
     }
 
     const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// A model whose chat template has no switch for thinking (Inkling 2
+    /// Mini) is asked for its least level when the call says no thinking,
+    /// and reasons a little all the same: the answer names the level and
+    /// says so beside the reasoning. Asked to think it says nothing of it,
+    /// and neither does a model with a switch asked not to.
+    #[tokio::test]
+    async fn a_model_that_cannot_stop_thinking_says_so_when_asked_not_to() {
+        let server = model_server(sse(&[
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"Count."}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"1"},"finish_reason":"stop"}]}"#,
+        ]))
+        .await;
+        let inkling = embra_boot::native_model::by_id("inkling-2-mini").expect("the catalogue's Inkling 2 Mini");
+        let on_inkling = |tag: &str| {
+            let (_root, env) = machine(tag);
+            OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, inkling.id.to_string()).with_native_env(env)
+        };
+
+        let answer = ask(on_inkling("ask-inkling-off"), &Asked { model: inkling, thinking: false, ..asked("Count to 1.", &[]) }, DAY).await.unwrap();
+        assert_eq!((answer["thinking"].as_bool(), answer["effort"].as_str(), answer["reasoning"].as_str()), (Some(false), Some("none"), Some("Count.")));
+        assert_eq!(
+            answer["thinking_note"].as_str(),
+            Some("Inkling 2 Mini cannot stop thinking: asked not to, it was asked for its least level (none), and it reasons a little all the same")
+        );
+        let answer = ask(on_inkling("ask-inkling-on"), &Asked { model: inkling, ..asked("Count to 1.", &[]) }, DAY).await.unwrap();
+        assert!(answer.get("thinking_note").is_none(), "{answer}");
+        let answer = ask(provider(&server, "ask-four-off"), &Asked { thinking: false, ..asked("Count to 1.", &[]) }, DAY).await.unwrap();
+        assert!(answer.get("thinking_note").is_none() && answer.get("effort").is_none(), "{answer}");
+
+        // What was asked of the server: the least level, the switch with it.
+        let sent = bodies(&server).await;
+        assert_eq!((sent[0]["reasoning_effort"].as_str(), &sent[0]["chat_template_kwargs"]), (Some("none"), &json!({"enable_thinking": false})));
+    }
 
     /// The three forms a call takes: no tools, tools by name, the whole
     /// list. Each is the request a native turn sends, with what the call
