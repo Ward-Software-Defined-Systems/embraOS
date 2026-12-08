@@ -52,7 +52,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 
 | Processors | Architecture | State | Validated with |
 |---|---|---|---|
-| Intel | x86_64 | Validated | Celeron J4105 and N5105, Core i7-5500U, Xeon E3-1230 v5, Core i9-13900H with its performance and efficiency cores |
+| Intel | x86_64 | Validated | Celeron J4105 and N5105, Core i7-5500U, Xeon E3-1230 v5, Core i9-13900H with its performance and efficiency cores, Xeon Gold 6148 and 5218 in two sockets |
 | AMD | x86_64 | Validated | Ryzen 5 5560U and Ryzen AI Max+ 395 |
 | A processor without AVX | x86_64 | Validated | QEMU's own processor models |
 | Arm Cortex-A | aarch64 | Validated | Cortex-A76 |
@@ -136,7 +136,7 @@ The display console needs a card the kernel has a driver for. A card without one
 | Intel graphics, from Lunar Lake on, and an Arc card from Battlemage on | `xe` (module) | In the image | In the image | |
 | AMD Radeon | `amdgpu` (a module on aarch64) | Validated | In the image | the graphics of a Ryzen 5 5560U; the Radeon 8060S of a Ryzen AI Max+ 395 |
 | AMD Radeon, cards from before `amdgpu` | `radeon` | Validated | — | a laptop's second card, which its driver powers off |
-| NVIDIA, from Turing on | `nvidia` (module) | Validated | In the image | GeForce RTX 3080 Ti, handed to a QEMU VM by its host |
+| NVIDIA, from Turing on | `nvidia` (module) | Validated | In the image | GeForce RTX 3080 Ti, handed to a QEMU VM by its host; NVIDIA A2 |
 | ASPEED management controllers | `ast` | Validated | In the image | AST2400 |
 | Matrox G200 management controllers | `mgag200` | Validated | In the image | G200eW |
 | virtio-gpu | `virtio_gpu` | Validated | Validated | QEMU; Parallels |
