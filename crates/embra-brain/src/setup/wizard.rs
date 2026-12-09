@@ -424,7 +424,7 @@ pub fn native_notice() -> String {
         .filter_map(|m| m.use_policy.map(|policy| format!(" {} also comes with its maker's {} ({}), which you are asked to accept when you pick it.", m.label, policy.name, policy.url)))
         .collect();
     format!(
-        "A native model (experimental) runs on this machine's own processor: {}. They answer slower than a hosted model, and the smaller ones with less judgement. \
+        "A native model (experimental) runs on this machine: {}. They answer slower than a hosted model, and the smaller ones with less judgement. \
          Each keeps its maker's licence.{terms} \
          The model you pick leads Learning Mode, where this intelligence's identity is written with you and sealed, and the seal is permanent. \
          An identity written beforehand can be imported instead: Learning Mode offers the graphs in Imported_Intelligence before it begins. \
@@ -1531,7 +1531,7 @@ mod tests {
     fn the_native_notice_says_what_the_model_leads_and_names_the_identity_import() {
         let notice = native_notice();
         assert!(
-            notice.starts_with("A native model (experimental) runs on this machine's own processor: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B. They answer slower than a hosted model, and the smaller ones with less judgement. "),
+            notice.starts_with("A native model (experimental) runs on this machine: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B. They answer slower than a hosted model, and the smaller ones with less judgement. "),
             "{notice}"
         );
         for must in ["leads Learning Mode", "the seal is permanent", "can be imported instead", "Imported_Intelligence", "/provider --setup"] {
