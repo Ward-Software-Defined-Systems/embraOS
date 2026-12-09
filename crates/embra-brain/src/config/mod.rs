@@ -71,7 +71,7 @@ pub struct SystemConfig {
     #[serde(default = "default_api_provider")]
     pub api_provider: String,
     /// The Gemini chat model: the alias `/model` stores
-    /// (`"gemini-3.1-pro"`, `"gemini-4-argon"`), which the brain's
+    /// (`"gemini-3.1-pro"`, `"gemini-4-carbon"`), which the brain's
     /// resolver maps to the API id. `None` means the default,
     /// `gemini-3.1-pro-preview`. Any other value is sent as typed, such
     /// as `gemini-3.1-pro-preview-customtools` (spec D8) when the
@@ -647,7 +647,7 @@ const PROVIDER_ANTHROPIC_OPUS48_LABEL: &str = "Anthropic Claude Opus 4.8";
 const PROVIDER_ANTHROPIC_FABLE51_LABEL: &str = "Anthropic Claude Fable 5.1";
 const PROVIDER_ANTHROPIC_FABLE_LABEL: &str = "Anthropic Claude Fable 5";
 const PROVIDER_GEMINI_LABEL: &str = "Google Gemini 3.1 Pro";
-const PROVIDER_GEMINI_ARGON_LABEL: &str = "Google Gemini 4 Argon";
+const PROVIDER_GEMINI_CARBON_LABEL: &str = "Google Gemini 4 Carbon";
 const PROVIDER_OLLAMA_LABEL: &str = "Ollama (OpenAI-compat)";
 const PROVIDER_LM_STUDIO_LABEL: &str = "LM Studio (OpenAI-compat)";
 
@@ -663,7 +663,7 @@ pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 9] = [
     PROVIDER_ANTHROPIC_FABLE51_LABEL,
     PROVIDER_ANTHROPIC_FABLE_LABEL,
     PROVIDER_GEMINI_LABEL,
-    PROVIDER_GEMINI_ARGON_LABEL,
+    PROVIDER_GEMINI_CARBON_LABEL,
     PROVIDER_OLLAMA_LABEL,
     PROVIDER_LM_STUDIO_LABEL,
 ];
@@ -679,11 +679,11 @@ pub(crate) const ANTHROPIC_WIZARD_LABELS: [&str; 5] = [
     PROVIDER_ANTHROPIC_FABLE_LABEL,
 ];
 pub(crate) const GEMINI_WIZARD_LABELS: [&str; 2] =
-    [PROVIDER_GEMINI_LABEL, PROVIDER_GEMINI_ARGON_LABEL];
+    [PROVIDER_GEMINI_LABEL, PROVIDER_GEMINI_CARBON_LABEL];
 
 fn provider_from_label(label: &str) -> ProviderKind {
     match label {
-        PROVIDER_GEMINI_LABEL | PROVIDER_GEMINI_ARGON_LABEL => ProviderKind::Gemini,
+        PROVIDER_GEMINI_LABEL | PROVIDER_GEMINI_CARBON_LABEL => ProviderKind::Gemini,
         PROVIDER_OLLAMA_LABEL => ProviderKind::Ollama,
         PROVIDER_LM_STUDIO_LABEL => ProviderKind::LmStudio,
         // All Anthropic labels map here; the chosen model is captured
@@ -718,7 +718,7 @@ pub(crate) fn anthropic_model_from_label(label: &str) -> Option<String> {
 pub(crate) fn gemini_model_from_label(label: &str) -> Option<String> {
     match label {
         PROVIDER_GEMINI_LABEL => Some("gemini-3.1-pro".to_string()),
-        PROVIDER_GEMINI_ARGON_LABEL => Some("gemini-4-argon".to_string()),
+        PROVIDER_GEMINI_CARBON_LABEL => Some("gemini-4-carbon".to_string()),
         _ => None,
     }
 }
@@ -889,7 +889,7 @@ async fn validate_api_key_for(
         ),
         (ValidationResult::Forbidden, ProviderKind::Gemini) => ApiKeyCheck::Invalid(
             "Forbidden — likely missing billing on the Gemini API. \
-             Verify at aistudio.google.com — Gemini 3.1 Pro and Gemini 4 Argon require a billed (paid-tier) account."
+             Verify at aistudio.google.com — Gemini 3.1 Pro and Gemini 4 Carbon require a billed (paid-tier) account."
                 .into(),
         ),
         (ValidationResult::Forbidden, ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native) => {
@@ -1843,7 +1843,7 @@ mod provider_label_tests {
         ANTHROPIC_WIZARD_LABELS, GEMINI_WIZARD_LABELS,
         PROVIDER_ANTHROPIC_FABLE51_LABEL, PROVIDER_ANTHROPIC_FABLE_LABEL,
         PROVIDER_ANTHROPIC_OPUS48_LABEL, PROVIDER_ANTHROPIC_OPUS55_LABEL,
-        PROVIDER_ANTHROPIC_OPUS5_LABEL, PROVIDER_GEMINI_ARGON_LABEL, PROVIDER_GEMINI_LABEL,
+        PROVIDER_ANTHROPIC_OPUS5_LABEL, PROVIDER_GEMINI_CARBON_LABEL, PROVIDER_GEMINI_LABEL,
         PROVIDER_WIZARD_LABELS,
     };
     use crate::provider::ProviderKind;
@@ -1900,8 +1900,8 @@ mod provider_label_tests {
             Some("gemini-3.1-pro")
         );
         assert_eq!(
-            gemini_model_from_label(PROVIDER_GEMINI_ARGON_LABEL).as_deref(),
-            Some("gemini-4-argon")
+            gemini_model_from_label(PROVIDER_GEMINI_CARBON_LABEL).as_deref(),
+            Some("gemini-4-carbon")
         );
     }
 

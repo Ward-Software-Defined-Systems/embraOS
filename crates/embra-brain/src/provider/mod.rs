@@ -242,7 +242,7 @@ pub struct LlmRequestOptions {
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// Human-readable model identifier for the status bar.
-    /// Anthropic: `"opus-5"`. Gemini: `"gemini-3.1-pro"` or `"gemini-4-argon"`.
+    /// Anthropic: `"opus-5"`. Gemini: `"gemini-3.1-pro"` or `"gemini-4-carbon"`.
     fn display_name(&self) -> &str;
 
     /// Which provider this is. Test-only: the running brain always knows

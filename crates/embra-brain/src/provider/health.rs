@@ -900,7 +900,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/gemini/v1beta/models/gemini-4-argon"))
+            .and(path("/gemini/v1beta/models/gemini-4-carbon"))
             .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
             .expect(1)
             .mount(&server)
@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(p.endpoint, gateway_host);
         let gemini = target(
             ProviderKind::Gemini,
-            "gemini-4-argon",
+            "gemini-4-carbon",
             &format!("{}/gemini", server.uri()),
         );
         let p = probe(Some(&gemini)).await;

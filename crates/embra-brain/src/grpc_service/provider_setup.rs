@@ -1826,12 +1826,15 @@ pub(super) fn anthropic_model_options() -> String {
 /// configs. Anything else is not selectable, but still resolves as typed
 /// when it comes from env or config.
 pub(crate) fn parse_gemini_model_choice(s: &str) -> Option<(&'static str, &'static str)> {
-    use crate::provider::gemini::{ARGON_MODEL, DEFAULT_DISPLAY_NAME, DEFAULT_MODEL};
+    use crate::provider::gemini::{CARBON_MODEL, DEFAULT_DISPLAY_NAME, DEFAULT_MODEL};
     match s.trim().to_ascii_lowercase().as_str() {
         "gemini-3.1-pro" | "3.1-pro" | "gemini-3.1-pro-preview" => {
             Some((DEFAULT_MODEL, DEFAULT_DISPLAY_NAME))
         }
-        "gemini-4-argon" | "4-argon" | "argon" => Some((ARGON_MODEL, ARGON_MODEL)),
+        "gemini-4-carbon" | "4-carbon" | "carbon" => Some((CARBON_MODEL, CARBON_MODEL)),
+        // Gemini 4 Argon is retired: Google answers its id with Carbon,
+        // so a stored or typed Argon name is Carbon's alias.
+        "gemini-4-argon" | "4-argon" | "argon" => Some((CARBON_MODEL, CARBON_MODEL)),
         _ => None,
     }
 }
@@ -1839,7 +1842,7 @@ pub(crate) fn parse_gemini_model_choice(s: &str) -> Option<(&'static str, &'stat
 /// The selectable Gemini models in display order: the alias of every arm
 /// in [`parse_gemini_model_choice`]. `/model` prints it; a test keeps the
 /// two in step.
-pub(crate) const GEMINI_MODEL_CHOICES: [&str; 2] = ["gemini-3.1-pro", "gemini-4-argon"];
+pub(crate) const GEMINI_MODEL_CHOICES: [&str; 2] = ["gemini-3.1-pro", "gemini-4-carbon"];
 
 pub(super) fn gemini_model_options() -> String {
     GEMINI_MODEL_CHOICES.join(", ")
@@ -2112,7 +2115,7 @@ pub(super) async fn handle_gemini_model_command(
         send(
             format!(
                 "Gemini model: {current}. Options: {options}. \
-                 Use `/model gemini-4-argon` to switch (takes effect on your next message)."
+                 Use `/model gemini-4-carbon` to switch (takes effect on your next message)."
             ),
             SystemMessageType::Info,
         )

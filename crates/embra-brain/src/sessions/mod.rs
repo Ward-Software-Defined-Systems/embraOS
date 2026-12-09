@@ -1208,14 +1208,14 @@ mod recorded_model_tests {
     fn a_new_session_records_the_model_of_the_provider_it_is_created_under() {
         let mut cfg = SystemConfig::boot_fallback(String::new(), "UTC".to_string());
         cfg.anthropic_model = Some("fable-5".to_string());
-        cfg.gemini_model = Some("gemini-4-argon".to_string());
+        cfg.gemini_model = Some("gemini-4-carbon".to_string());
         cfg.openai_compat.ollama_model = "qwen3.8:27b".to_string();
         cfg.openai_compat.lm_studio_model = "qwen/qwen3.8-27b".to_string();
         cfg.openai_compat.native_model = "qwen3.5-4b".to_string();
         for kind in ProviderKind::ALL {
             let its_own = match kind {
                 ProviderKind::Anthropic => "fable-5",
-                ProviderKind::Gemini => "gemini-4-argon",
+                ProviderKind::Gemini => "gemini-4-carbon",
                 ProviderKind::Ollama => "qwen3.8:27b",
                 ProviderKind::LmStudio => "qwen/qwen3.8-27b",
                 ProviderKind::Native => "qwen3.5-4b",

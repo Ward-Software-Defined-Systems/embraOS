@@ -1,5 +1,5 @@
 //! Gemini provider: `gemini-3.1-pro-preview` (the default) and
-//! `gemini-4-argon`, via the public Generative Language API.
+//! `gemini-4-carbon`, via the public Generative Language API.
 //!
 //! Submodules:
 //! - [`wire`] — Gemini-shaped request / response types.
@@ -45,8 +45,11 @@ use wire::{
 /// another, and the name it is shown under.
 pub const DEFAULT_MODEL: &str = "gemini-3.1-pro-preview";
 pub const DEFAULT_DISPLAY_NAME: &str = "gemini-3.1-pro";
-/// Gemini 4 Argon: selectable, not the default. Its id is its alias.
-pub const ARGON_MODEL: &str = "gemini-4-argon";
+/// Gemini 4 Carbon: selectable, not the default. Its id is its alias.
+/// Google retired Gemini 4 Argon to it: requests that name Argon are
+/// answered by Carbon, and a choice that names Argon takes Carbon here
+/// (`parse_gemini_model_choice`).
+pub const CARBON_MODEL: &str = "gemini-4-carbon";
 /// The provider's own host. Every URL is built on the base the provider was
 /// given (this one direct, the provider gateway's `{url}/gemini` through
 /// `provider::gateway::base_for`, [`GeminiProvider::with_base_url`]) and
@@ -56,7 +59,7 @@ pub(crate) const V1BETA: &str = "/v1beta";
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 64,000 output tokens: under the 65,536 that a synchronous request of
-/// Gemini 3.1 Pro or Gemini 4 Argon may produce (Argon's longer output
+/// Gemini 3.1 Pro or Gemini 4 Carbon may produce (Carbon's longer output
 /// needs its long-decode mode, which embraOS does not use).
 /// `thinking_level` is `high` unless the operator lowers it via
 /// `/effort` (mapped by [`thinking_level_for`]). Thinking cannot be
@@ -66,7 +69,7 @@ pub(crate) const THINKING_LEVEL: &str = "high";
 
 /// Map the canonical embraOS effort ladder (`low|medium|high|xhigh|max`)
 /// onto Gemini's `thinkingLevel` (`low|medium|high` on 3.1 Pro and on
-/// 4 Argon, which also requires the field; thinking cannot be
+/// 4 Carbon, which also requires the field; thinking cannot be
 /// disabled). `xhigh`/`max` have no Gemini equivalent above `high`, so
 /// they clamp to it; anything unrecognized is the default.
 pub(crate) fn thinking_level_for(level: &str) -> &'static str {
@@ -78,7 +81,7 @@ pub(crate) fn thinking_level_for(level: &str) -> &'static str {
 }
 
 /// The name a Gemini model id is shown under: the default's short form,
-/// and any other id as itself (`gemini-4-argon`, the customtools id).
+/// and any other id as itself (`gemini-4-carbon`, the customtools id).
 pub fn display_name_for(model_id: &str) -> String {
     if model_id == DEFAULT_MODEL {
         DEFAULT_DISPLAY_NAME.to_string()
@@ -89,7 +92,7 @@ pub fn display_name_for(model_id: &str) -> String {
 
 /// Whether a model takes the explicit context cache (`cachedContents`).
 /// Google: it "can be manually enabled on Gemini 3 and 2.5 models", and
-/// "is not supported for Gemini 4 Argon (`gemini-4-argon`) and onward".
+/// that "all Gemini 4 models support implicit caching only".
 /// Every other id, `*-latest` aliases included, relies on the implicit
 /// caching all models have.
 pub(crate) fn explicit_cache_supported(model_id: &str) -> bool {
@@ -144,7 +147,7 @@ impl GeminiProvider {
         Self::with_model(api_key, DEFAULT_MODEL.to_string())
     }
 
-    /// Construct with a model id: the default, `gemini-4-argon`, or an
+    /// Construct with a model id: the default, `gemini-4-carbon`, or an
     /// id set by hand, such as `gemini-3.1-pro-preview-customtools`
     /// (spec D8: the default ignoring custom tools).
     pub fn with_model(api_key: String, model_id: String) -> Self {
@@ -600,7 +603,7 @@ mod tests {
     #[test]
     fn display_name_for_shortens_the_default_only() {
         assert_eq!(display_name_for(DEFAULT_MODEL), DEFAULT_DISPLAY_NAME);
-        assert_eq!(display_name_for("gemini-4-argon"), "gemini-4-argon");
+        assert_eq!(display_name_for("gemini-4-carbon"), "gemini-4-carbon");
         assert_eq!(
             display_name_for("gemini-3.1-pro-preview-customtools"),
             "gemini-3.1-pro-preview-customtools"
@@ -619,6 +622,7 @@ mod tests {
             assert!(explicit_cache_supported(id), "{id} takes the explicit cache");
         }
         for id in [
+            "gemini-4-carbon",
             "gemini-4-argon",
             "gemini-4-argon-cyber-permissive",
             "gemini-pro-latest",
@@ -670,10 +674,10 @@ mod tests {
     }
 
     #[test]
-    fn an_argon_provider_carries_no_cache_manager() {
+    fn a_carbon_provider_carries_no_cache_manager() {
         let db = Arc::new(WardsonDbClient::from_url("http://127.0.0.1:1"));
-        let argon = GeminiProvider::with_model("k".into(), "gemini-4-argon".into()).with_cache(db.clone());
-        assert!(argon.cache.is_none());
+        let carbon = GeminiProvider::with_model("k".into(), "gemini-4-carbon".into()).with_cache(db.clone());
+        assert!(carbon.cache.is_none());
         let default = GeminiProvider::new("k".into()).with_cache(db);
         assert!(default.cache.is_some());
     }

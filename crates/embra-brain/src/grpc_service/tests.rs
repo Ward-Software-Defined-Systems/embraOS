@@ -479,9 +479,14 @@ mod native_loop_tests {
         let cfg = empty_config();
         assert_eq!(display_model_for("anthropic", &cfg), "opus-5");
         assert_eq!(display_model_for("gemini", &cfg), "gemini-3.1-pro");
-        let mut argon = empty_config();
-        argon.gemini_model = Some("gemini-4-argon".into());
-        assert_eq!(display_model_for("gemini", &argon), "gemini-4-argon");
+        let mut carbon = empty_config();
+        carbon.gemini_model = Some("gemini-4-carbon".into());
+        assert_eq!(display_model_for("gemini", &carbon), "gemini-4-carbon");
+        // Gemini 4 Argon is retired: an instance that stored it shows and
+        // runs Carbon.
+        let mut retired = empty_config();
+        retired.gemini_model = Some("gemini-4-argon".into());
+        assert_eq!(display_model_for("gemini", &retired), "gemini-4-carbon");
         // Unknown defaults to anthropic display (defensive — never
         // shows an empty model name).
         assert_eq!(display_model_for("unknown", &cfg), "opus-5");
@@ -550,12 +555,16 @@ mod native_loop_tests {
             "gemini-3.1-pro-preview"
         );
         assert_eq!(
-            resolve_gemini_model_id_inner(None, Some("gemini-4-argon")),
-            "gemini-4-argon"
+            resolve_gemini_model_id_inner(None, Some("gemini-4-carbon")),
+            "gemini-4-carbon"
         );
         assert_eq!(
-            resolve_gemini_model_id_inner(Some("argon"), Some("gemini-3.1-pro")),
-            "gemini-4-argon"
+            resolve_gemini_model_id_inner(None, Some("gemini-4-argon")),
+            "gemini-4-carbon"
+        );
+        assert_eq!(
+            resolve_gemini_model_id_inner(Some("carbon"), Some("gemini-3.1-pro")),
+            "gemini-4-carbon"
         );
     }
 
@@ -2044,10 +2053,10 @@ mod soul_sealed_mode_change_tests {
     #[test]
     fn brain_field_shows_the_selected_gemini_model() {
         let mut c = cfg("Embra", "Etc/UTC", "gemini");
-        c.gemini_model = Some("gemini-4-argon".into());
+        c.gemini_model = Some("gemini-4-carbon".into());
         let resp = soul_sealed_mode_change(&c);
         assert!(
-            mode_change(&resp).message.contains("Brain: gemini-4-argon"),
+            mode_change(&resp).message.contains("Brain: gemini-4-carbon"),
             "got: {}",
             mode_change(&resp).message
         );
@@ -2257,9 +2266,13 @@ mod gemini_model_tests {
             ("gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3.1-pro"),
             ("3.1-pro", "gemini-3.1-pro-preview", "gemini-3.1-pro"),
             ("Gemini-3.1-Pro-Preview", "gemini-3.1-pro-preview", "gemini-3.1-pro"),
-            (" argon ", "gemini-4-argon", "gemini-4-argon"),
-            ("4-argon", "gemini-4-argon", "gemini-4-argon"),
-            ("gemini-4-argon", "gemini-4-argon", "gemini-4-argon"),
+            (" carbon ", "gemini-4-carbon", "gemini-4-carbon"),
+            ("4-carbon", "gemini-4-carbon", "gemini-4-carbon"),
+            ("Gemini-4-Carbon", "gemini-4-carbon", "gemini-4-carbon"),
+            // Gemini 4 Argon's names take Carbon, which Google answers them with.
+            (" argon ", "gemini-4-carbon", "gemini-4-carbon"),
+            ("4-argon", "gemini-4-carbon", "gemini-4-carbon"),
+            ("gemini-4-argon", "gemini-4-carbon", "gemini-4-carbon"),
         ] {
             assert_eq!(parse_gemini_model_choice(input), Some((id, alias)), "{input}");
         }
@@ -2359,15 +2372,24 @@ mod gemini_model_tests {
     #[tokio::test]
     async fn a_gemini_model_pick_is_saved_probed_and_shown() {
         let db_server = gemini_config_db().await;
-        let (said, status, saved) = run_model_command(&db_server, "argon").await;
+        let (said, status, saved) = run_model_command(&db_server, "carbon").await;
         assert_eq!(
             said,
-            vec!["Gemini model set to gemini-4-argon. Takes effect on your next message.".to_string()]
+            vec!["Gemini model set to gemini-4-carbon. Takes effect on your next message.".to_string()]
         );
         assert_eq!(status.len(), 1);
-        assert!(status[0].contains("Brain: gemini-4-argon"), "{}", status[0]);
+        assert!(status[0].contains("Brain: gemini-4-carbon"), "{}", status[0]);
         assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0]["gemini_model"], "gemini-4-argon");
+        assert_eq!(saved[0]["gemini_model"], "gemini-4-carbon");
+
+        // Gemini 4 Argon's name, retired, saves Carbon's alias.
+        let db_server = gemini_config_db().await;
+        let (said, _, saved) = run_model_command(&db_server, "argon").await;
+        assert_eq!(
+            said,
+            vec!["Gemini model set to gemini-4-carbon. Takes effect on your next message.".to_string()]
+        );
+        assert_eq!(saved[0]["gemini_model"], "gemini-4-carbon");
         assert_eq!(saved[0]["api_provider"], "gemini");
 
         // The alias is saved, not the API id (`gemini-3.1-pro-preview`):
@@ -2387,14 +2409,14 @@ mod gemini_model_tests {
         let (said, status, saved) = run_model_command(&db_server, "gemini-5").await;
         assert_eq!(
             said,
-            vec!["'gemini-5' is not a recognized Gemini model. Options: gemini-3.1-pro, gemini-4-argon.".to_string()]
+            vec!["'gemini-5' is not a recognized Gemini model. Options: gemini-3.1-pro, gemini-4-carbon.".to_string()]
         );
         assert!(status.is_empty());
         assert!(saved.is_empty());
 
         // No name: the current model and the options, nothing saved.
         let (said, _, saved) = run_model_command(&db_server, "").await;
-        assert!(said[0].starts_with("Gemini model: gemini-3.1-pro. Options: gemini-3.1-pro, gemini-4-argon."), "{}", said[0]);
+        assert!(said[0].starts_with("Gemini model: gemini-3.1-pro. Options: gemini-3.1-pro, gemini-4-carbon."), "{}", said[0]);
         assert!(saved.is_empty());
     }
 }
@@ -2443,11 +2465,14 @@ mod key_setup_model_step_tests {
         assert_eq!(p.options[0], "Anthropic Claude Opus 5.5");
         assert_eq!(p.default_value, "Anthropic Claude Opus 5.5");
 
+        let p = cloud_model_selection(ProviderKind::Gemini, &cfg("gemini", None, Some("gemini-4-carbon")));
+        assert_eq!(p.options, labels(&["Google Gemini 4 Carbon", "Google Gemini 3.1 Pro"]));
+        // An instance that stored the retired Argon is on Carbon, which leads.
         let p = cloud_model_selection(ProviderKind::Gemini, &cfg("gemini", None, Some("gemini-4-argon")));
-        assert_eq!(p.options, labels(&["Google Gemini 4 Argon", "Google Gemini 3.1 Pro"]));
+        assert_eq!(p.options, labels(&["Google Gemini 4 Carbon", "Google Gemini 3.1 Pro"]));
         // No stored choice: the default is current, and it leads already.
         let p = cloud_model_selection(ProviderKind::Gemini, &cfg("gemini", None, None));
-        assert_eq!(p.options, labels(&["Google Gemini 3.1 Pro", "Google Gemini 4 Argon"]));
+        assert_eq!(p.options, labels(&["Google Gemini 3.1 Pro", "Google Gemini 4 Carbon"]));
 
         // A current model that no label names keeps the wizard order and
         // is named in the prompt.
@@ -2467,8 +2492,8 @@ mod key_setup_model_step_tests {
         let (a, g) = (ProviderKind::Anthropic, ProviderKind::Gemini);
         assert_eq!(model_alias_for_pick(a, "Anthropic Claude Fable 5.1").as_deref(), Some("fable-5.1"));
         assert_eq!(model_alias_for_pick(a, " opus-5 ").as_deref(), Some("opus-5"));
-        assert_eq!(model_alias_for_pick(a, "Google Gemini 4 Argon"), None);
-        assert_eq!(model_alias_for_pick(g, "Google Gemini 4 Argon").as_deref(), Some("gemini-4-argon"));
+        assert_eq!(model_alias_for_pick(a, "Google Gemini 4 Carbon"), None);
+        assert_eq!(model_alias_for_pick(g, "Google Gemini 4 Carbon").as_deref(), Some("gemini-4-carbon"));
         assert_eq!(model_alias_for_pick(g, "3.1-pro").as_deref(), Some("gemini-3.1-pro"));
         assert_eq!(model_alias_for_pick(g, "Anthropic Claude Opus 5"), None);
         assert_eq!(model_alias_for_pick(g, "hello there"), None);
@@ -2549,13 +2574,13 @@ mod key_setup_model_step_tests {
         // Gemini is the active provider: the pick takes effect at once.
         let db_server = config_db("gemini").await;
         let (said, status, saved, left) =
-            run_pick(&db_server, ProviderKind::Gemini, "Google Gemini 4 Argon").await;
+            run_pick(&db_server, ProviderKind::Gemini, "Google Gemini 4 Carbon").await;
         assert_eq!(
             said,
-            vec!["Gemini model set to gemini-4-argon. Takes effect on your next message.".to_string()]
+            vec!["Gemini model set to gemini-4-carbon. Takes effect on your next message.".to_string()]
         );
-        assert!(status[0].contains("Brain: gemini-4-argon"), "{}", status[0]);
-        assert_eq!(saved[0]["gemini_model"], "gemini-4-argon");
+        assert!(status[0].contains("Brain: gemini-4-carbon"), "{}", status[0]);
+        assert_eq!(saved[0]["gemini_model"], "gemini-4-carbon");
         assert_eq!(left, None);
 
         // Anthropic set up while Gemini is active: saved for a later switch.
