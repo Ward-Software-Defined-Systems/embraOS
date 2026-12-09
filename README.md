@@ -30,10 +30,9 @@
 > Apple Silicon; VMware ESXi 8.0 U2 (the OVA and the ISO); Microsoft Hyper-V generation 2
 > (the VHDX and the ISO); VMware Fusion on Apple Silicon (the ISO); Parallels Desktop 26.5
 > on an Intel Mac (the machine it imports and the ISO) and Parallels Desktop on Apple
-> Silicon (the ISO); and bare metal on seven machines so far: a YouYeeToo X1 single-board
-> computer, a Lenovo ThinkPad E550 laptop, an AWOW NY41S stick PC, a Beelink SER mini PC
-> with an AMD processor, a Supermicro X11SSW-F server board, a Minisforum mini PC with a
-> hybrid Intel processor, and a Raspberry Pi 5 through a UEFI firmware. The drivers of
+> Silicon (the ISO); and bare metal on twelve machines so far, among them a GMKtec EVO-X2
+> mini PC with an AMD Ryzen AI Max+ 395, an Intel MacBook Pro, two Lenovo ThinkPad
+> laptops and a Minisforum mini PC with a hybrid Intel processor. The drivers of
 > wired hardware and of the common Wi-Fi card families, with their firmware, and the CPU
 > microcode are in the image. The latest release,
 > `v0.31.0-phase2`, publishes the installer ISOs (x86_64 and aarch64, one per storage
@@ -48,8 +47,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > machine itself. The image carries llama.cpp's model server, and the first-boot wizard's
 > third answer, or `/native install <model>` and `/native use <model>` in a session, puts
 > one of five models on the machine itself, on its GPU where the image has the GPU's backend
-> (CUDA for NVIDIA's GPUs and Vulkan for AMD's and Intel's) and on its processor
-> elsewhere: Qwen3.5 4B or 9B, or, on a machine
+> (CUDA for NVIDIA's GPUs, and Vulkan for AMD's and Intel's and for the host's GPU behind
+> a virtual machine's) and on its processor elsewhere: Qwen3.5 4B or 9B, or, on a machine
 > with the memory for it (about 20 GB in use), Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B. They are this
 > project's own conversions of their makers' weights, downloaded at your request or uploaded
 > through the web console. Each keeps its maker's license, and Inkling 2 Mini also comes with
@@ -97,8 +96,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > **`Qwen3.8-27b`** — both dense, so 27B means 27B active. The preferred pick is
 > `Qwen3.8-27b` at BF16 on Ollama, `qwen3.8:27b-mlx-bf16`. Experiment freely with
 > others; these are the confirmed two. The native models that run on the machine
-> itself (above) are four-bit conversions for the machine's own processor, two of them
-> far smaller, and are not among them. This is about the
+> itself (above) are four-bit conversions that run on its GPU or its processor, two of
+> them far smaller, and are not among them. This is about the
 > **conversational** model only: the knowledge graph's semantic search uses a separate,
 > much smaller sentence-embedding model that ships inside the image and runs in-process —
 > nothing to pull, configure or pay for, whichever backend you pick, and it stays local
@@ -197,7 +196,7 @@ Build from source: **[docs/BUILD/QUICK-START.md](docs/BUILD/QUICK-START.md)** (A
 ## What Happens When You Run It
 
 ### 1. Configuration
-A minimal setup: name the intelligence, say whether the providers are reached directly or through WSDS Local AI Gateway, or whether a model runs natively on the machine (experimental), choose your LLM provider (Anthropic Claude, Google Gemini, Ollama, or LM Studio), provide the corresponding credentials (API key for Anthropic/Gemini, or endpoint URL + optional bearer + model selection for OpenAI-compat presets), confirm your timezone. The native answer has no provider and no key: it asks which model and downloads its file.
+A minimal setup: accept the licence, say whether every console asks for a passphrase, name the intelligence, say whether the providers are reached directly or through WSDS Local AI Gateway, or whether a model runs natively on the machine (experimental), choose your LLM provider (Anthropic Claude, Google Gemini, Ollama, or LM Studio), provide the corresponding credentials (API key for Anthropic/Gemini, or endpoint URL + optional bearer + model selection for OpenAI-compat presets), confirm your timezone. The native answer has no provider and no key: it asks which model and downloads its file.
 
 ### 2. Learning Mode
 A six-phase guided setup (`UserConfiguration → IdentityFormation → SoulDefinition → InitialToolset → Confirmation → Complete`, `crates/embra-brain/src/learning/mod.rs:12–19`) walks through user profile, identity, values, and toolset — or, after the user-profile phase, offers importing a pre-built intelligence graph from `Imported_Intelligence/`. On approval the identity and values become a canonical IDENTITY+SOUL graph, serialized with `serde_json::to_string_pretty`, hashed with SHA-256, and the hash is written to `/embra/state/soul.sha256`. Subsequent boots verify the hash via `embra-trustd` and HALT on mismatch.
@@ -207,7 +206,7 @@ You're dropped into a conversational session — no shell, no command line. All 
 
 Sessions are named, stored in WardSONDB, and survive disconnection. Reconnect and the full history is restored with an auto-generated briefing on what changed while you were away.
 
-Day-to-day operation, the session model, keyboard shortcuts, themes, fonts and accessibility, and current limitations: **[docs/OPERATIONS/OPERATION.md](docs/OPERATIONS/OPERATION.md)**.
+Day-to-day operation, the session model, keyboard shortcuts, the console login, themes, fonts and accessibility, and current limitations: **[docs/OPERATIONS/OPERATION.md](docs/OPERATIONS/OPERATION.md)**.
 
 ---
 
@@ -233,13 +232,13 @@ The runtime services that implement those layers:
 | `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y, service certs 1y). |
 | `embra-apid` | 50000 / 8443 | gRPC + REST gateway, proxies brain RPCs. |
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 122 tools, session manager, knowledge graph, Learning Mode. |
-| `embra-web` | 3345 | HTTPS web console (default UI); wraps embra-console in xterm.js over a PTY→WebSocket bridge. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
+| `embra-web` | 3345 | HTTPS web console (default UI); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
 | `udevd` | — | eudev, for the display console's keyboard and mouse. Not essential: a boot goes on without it. |
 | `embra-kiosk` | — | The display console: the web console rendered on the machine's own display by cog (WPE WebKit), drawn on the GPU where the image has a driver for the card (Mesa's for AMD's and Intel's, and for a virtual machine's own GPU where the hypervisor offers OpenGL; NVIDIA's own for NVIDIA's) and in software elsewhere. Started where the machine has a display; not essential. |
 | `embra-console` | — | Conversational TUI (serial; PTY-child of embra-web in default mode). |
 | `embrad` | PID 1 | Init, service supervisor, soul verification gate, 5-second reconciliation loop. |
 | `embra-guardian` | in-process | `syn` validator + `wasmtime` sandbox for dynamic tools (both authoring paths replicant-checked; intelligence proposals also operator-approved); capability-broker host imports. |
-| `embra-update` | — | The OS's backups, updates and installs: snapshots and restores of STATE and DATA, an uploaded backup checked and taken in, the signed release fetched, verified and written into the inactive slot, the installer of the ISO, DATA grown to the disk's end, the ESP's boot menu kept the default slot's, and the files of the native models (experimental). Run by `embrad` in the maintenance boots, before a trial boot's services, at every normal boot and once a boot's services are healthy, by the brain for `/backup`, `/update` and `/native`, for its own check for a newer release and for the `update_check` tool, and by `embra-web` for an uploaded backup and an uploaded model file. |
+| `embra-update` | — | The OS's backups, updates and installs: snapshots and restores of STATE and DATA, an uploaded backup checked and taken in, the signed release fetched, verified and written into the inactive slot, the installer of the ISO (an encrypted clean install too), STATE and DATA encrypted where they are and the disk passphrase changed (the boot menu's Disk encryption), DATA grown to the disk's end, the ESP's boot menu kept the default slot's, and the files of the native models (experimental). Run by `embrad` in the maintenance boots, before a trial boot's services, at every normal boot and once a boot's services are healthy, by the brain for `/backup`, `/update` and `/native`, for its own check for a newer release and for the `update_check` tool, and by `embra-web` for an uploaded backup and an uploaded model file. |
 
 embrad also keeps helper processes that are no services of this table: one `udhcpc` for each card on DHCP and one `wpa_supplicant` for each Wi-Fi card, started and stopped as the cards come and go, and one `llama-server` on the machine's loopback while a native model is kept loaded (experimental).
 
@@ -275,15 +274,17 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Roadmap](docs/ROADMAP.md)** | Phase 0–5 delivery status, the post-Sprint-5 embra-web / embra-guardian v1 increments, Sprint 6 — the final Phase 1 sprint — the code-review pit stop, and Phase 2 |
 | **[Change Log](docs/CHANGE-LOG.md)** | Merge log, anchored on tagged releases |
 | **[Platform Compatibility](docs/VALIDATION-STATUS.md)** | The hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on |
-| **[Operation](docs/OPERATIONS/OPERATION.md)** | The session model, keyboard shortcuts, themes, fonts and accessibility, current limitations |
+| **[Operation](docs/OPERATIONS/OPERATION.md)** | The session model, keyboard shortcuts, the console login, themes, fonts and accessibility, current limitations |
 | **[Command Reference](docs/OPERATIONS/COMMAND-REFERENCE.md)** | Every slash command |
-| **[Updates and Backups](docs/OPERATIONS/UPDATES-AND-BACKUPS.md)** | The two OS slots and GRUB's A/B state, in-OS backups and restores, the signed OS update |
+| **[Updates and Backups](docs/OPERATIONS/UPDATES-AND-BACKUPS.md)** | The two OS slots and GRUB's A/B state, in-OS backups and restores, the signed OS update, disk encryption |
 | **[Tool Reference](docs/OPERATIONS/TOOL-REFERENCE.md)** | All 122 built-in tools by category, plus workspace / GitHub / SSH safety notes |
 | **[System Design](docs/SYSTEM-DESIGN.md)** | The 7-layer continuity architecture, the boot chain and disk layout, network exposure and trust boundaries, the five LLM providers, reasoning controls, prompt caching |
 | **[Knowledge Graph](docs/MULTI-GRAPH/KNOWLEDGE-GRAPH.md)** | The cross-session memory graph — promotion at creation, link candidates, auto-derived edges, auto-enrichment, retrieval ranking, in-OS embeddings, the thirteen `knowledge_*` tools |
 | **[Identity Graph](docs/MULTI-GRAPH/IDENTITY-GRAPH.md)** | The sealed IDENTITY+SOUL graph — format, the Learning-Mode import, KG projection, prompt rendering, and the re-seal migration ceremony |
 | **[Open Problems](docs/OPEN-PROBLEMS.md)** | Unresolved design questions tracked at the architecture level |
 | **[Recommended Local Models](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)** | Vetted models and server configuration for the Ollama / LM Studio backends |
+| **[Nemotron vs Qwen3.8 Benchmark](docs/LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md)** | A long-context benchmark: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and LM Studio |
+| **[Local AI Gateway](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)** | Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks |
 | **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the five models and what they need, a model's files, `/native`, the `native_ask` tool |
 | **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, and how to test it |
 | **[Guardian Tool Examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)** | Paste-ready dynamic-tool modules (embra-guardian-v1) |

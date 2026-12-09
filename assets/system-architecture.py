@@ -185,16 +185,16 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "embedded in embra-web, runs in the browser",
     "embra-common · tonic codegen of proto/",
     "(common, trust, brain, apid)",
-    "embra-tools-core · embra-tool-macro",
-    "the tool registry (#[embra_tool])",
+    "embra-tools-core · embra-tool-macro (the registry)",
     "embra-init · the initramfs /init (below)",
     "embra-boot · the boot contract: the kernel line,",
     "partitions by GPT name, grubenv, the release stamp,",
-    "the network's and clock's records, the web token,",
+    "the boot status, the network's and clock's records,",
+    "the web token, the console login, disk encryption,",
     "native models, the PDF readers' paths, the licence,",
     "the GPU modules, a GPU's figures, a VM's GPU asked",
     "embra-update · backups, restores, signed releases,",
-    "the installer, DATA's growth, a native model's files",
+    "the installer, disk encryption, DATA's growth, models",
     "wardsondb · vendored fork, reached over REST only",
 ], KERNEL, size=9.6, lead=10.2)
 box(880, 560, 280, 110, "Writable mounts", [
@@ -253,8 +253,8 @@ assert Y_HOST + H_HOST + 37 == H, "the canvas ends 37 px under the last slab"
 slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB, [
     "starts the services in order ① → ⑤, then ⑥ ⑦ where the machine has a display (a boot goes on without those two) · soul gate: VerifySoul through trustd — a mismatch halts the boot, a missing soul is a first run",
     "any exit is restarted, 1 s · 2ⁿ up to 30 s, ten in a burst halts the service · 5 s reconciliation loop · bind-mounts /embra/workspace · makes the web token once, keeps it on STATE and prints the URL on both consoles",
-    "before the services: the image's and STATE's CA certificates merged · DATA grown to the end of its disk · a trial boot (embra.trial=1) snapshots STATE and DATA and is confirmed once every service is healthy",
-    "embra.mode=update|backup|restore|install runs embra-update on both consoles in place of the services: the signed release into the other slot, a snapshot, a restore, the installer",
+    "before the services: their ports given to no client · CA certificates merged · DATA grown to the end of its disk · a trial boot (embra.trial=1) snapshots STATE and DATA and is confirmed once every service is healthy",
+    "embra.mode=update|backup|restore|install|encrypt|passphrase runs embra-update on both consoles in place of the services: an update, a snapshot, a restore, the installer, the disk's encryption, its passphrase",
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
     "/network: a card's own address, the machine's name, the time servers and the Wi-Fi networks, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
     "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
@@ -270,7 +270,7 @@ slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initra
 ])
 slab(Y_GRUB, H_GRUB, "UEFI firmware · GRUB 2.12 on the EFI System Partition · the A/B state in grubenv", KERNEL, [
     "UEFI, Secure Boot off (OVMF, AAVMF, a hypervisor's, a board's) → EFI/BOOT/BOOT{X64,AA64}.EFI · the menu: slot A, slot B, Diagnostics, Update, Backup and restore, Disk encryption, Reboot, Halt, Firmware setup",
-    "grubenv: slot_active · slot_try · tries_left 3-2-1-0 · a status per slot — a staged slot boots with embra.trial=1 while tries last, failed at zero; embrad confirms, embra-update stages or rolls back",
+    "grubenv: slot_active · slot_try · tries_left 3-2-1-0 · staging · a status per slot — a staged slot boots with embra.trial=1 while tries last, failed at zero; embrad confirms, embra-update stages or rolls back",
     "the slot's kernel and initrds (microcode, firmware, initramfs) loaded from its SquashFS (squash4 + xzio) · a QEMU launcher's EMBRA_* knobs arrive as one SMBIOS type 11 string the menu appends to the kernel line",
     "the installer ISO: a GRUB of its own (El Torito for a DVD, a GPT for a USB stick) boots the same kernel with embra.mode=install; embra-update install writes the five partitions, DATA to the end of the disk",
 ])
