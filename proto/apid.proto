@@ -28,8 +28,6 @@ service EmbraAPI {
   rpc GetSoulStatus(GetSoulStatusRequest) returns (GetSoulStatusResponse);
 
   // --- System management ---
-  rpc SystemHealth(SystemHealthRequest) returns (SystemHealthResponse);
-  rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
   rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
 
   // --- Gateway health ---
@@ -99,32 +97,6 @@ message GetSoulStatusRequest {}
 message GetSoulStatusResponse { bytes payload = 1; }
 
 // --- System management ---
-message SystemHealthRequest {}
-message SystemHealthResponse {
-  embra.common.HealthStatus overall = 1;
-  repeated ServiceHealth services = 2;
-}
-
-message ServiceHealth {
-  string name = 1;
-  embra.common.HealthStatus status = 2;
-  uint64 uptime_seconds = 3;
-  string pid = 4;
-}
-
-message ListServicesRequest {}
-message ListServicesResponse {
-  repeated ServiceInfo services = 1;
-}
-
-message ServiceInfo {
-  string name = 1;
-  string state = 2;  // "running", "stopped", "failed"
-  uint32 pid = 3;
-  uint64 uptime_seconds = 4;
-  string health_endpoint = 5;
-}
-
 message GetVersionRequest {}
 message GetVersionResponse {
   string embraos_version = 1;

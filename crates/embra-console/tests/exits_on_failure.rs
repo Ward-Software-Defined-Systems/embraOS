@@ -230,12 +230,6 @@ impl EmbraApi for Gateway {
     async fn get_soul_status(&self, _: Request<GetSoulStatusRequest>) -> Result<Response<GetSoulStatusResponse>, Status> {
         Err(not_here())
     }
-    async fn system_health(&self, _: Request<SystemHealthRequest>) -> Result<Response<SystemHealthResponse>, Status> {
-        Err(not_here())
-    }
-    async fn list_services(&self, _: Request<ListServicesRequest>) -> Result<Response<ListServicesResponse>, Status> {
-        Err(not_here())
-    }
     async fn get_version(&self, _: Request<GetVersionRequest>) -> Result<Response<GetVersionResponse>, Status> {
         Err(not_here())
     }

@@ -333,24 +333,6 @@ impl EmbraApi for EmbraApiImpl {
 
     // --- System management ---
 
-    async fn system_health(&self, _request: Request<SystemHealthRequest>) -> Result<Response<SystemHealthResponse>, Status> {
-        Ok(Response::new(SystemHealthResponse {
-            overall: common::HealthStatus::Healthy as i32,
-            services: vec![], // TODO: populate in sub-sprint
-        }))
-    }
-
-    async fn list_services(&self, _request: Request<ListServicesRequest>) -> Result<Response<ListServicesResponse>, Status> {
-        // TODO: embrad should expose service state; for now return static list
-        Ok(Response::new(ListServicesResponse {
-            services: vec![
-                ServiceInfo { name: "wardsondb".into(), state: "running".into(), pid: 0, uptime_seconds: 0, health_endpoint: "http://127.0.0.1:8090/_health".into() },
-                ServiceInfo { name: "embra-trustd".into(), state: "running".into(), pid: 0, uptime_seconds: 0, health_endpoint: "grpc://127.0.0.1:50001".into() },
-                ServiceInfo { name: "embra-brain".into(), state: "running".into(), pid: 0, uptime_seconds: 0, health_endpoint: "grpc://127.0.0.1:50002".into() },
-            ],
-        }))
-    }
-
     async fn get_version(&self, _request: Request<GetVersionRequest>) -> Result<Response<GetVersionResponse>, Status> {
         Ok(Response::new(GetVersionResponse {
             embraos_version: env!("CARGO_PKG_VERSION").to_string(),
