@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-07.
+**As of:** 2026-12-09.
 
 A cell has one of three states:
 
