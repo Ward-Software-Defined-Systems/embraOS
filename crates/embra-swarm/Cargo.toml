@@ -1,0 +1,16 @@
+[package]
+name = "embra-swarm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+# The swarm's protocol (experimental) with no I/O. This manifest names no
+# runtime, no socket and no TLS library, and the sources read no clock and
+# open no file: embra-swarmd hands the protocol what arrives and the time,
+# and carries out what it hands back. Its tests run whole swarms in a
+# simulated network.
+[dependencies]
+embra-common = { path = "../embra-common" }
+prost = { workspace = true }
+ring = "0.17"
+sha2 = { workspace = true }
