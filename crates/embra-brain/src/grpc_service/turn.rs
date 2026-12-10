@@ -1454,7 +1454,7 @@ async fn handle_turn(
             } else if kept_for_continue {
                 Some((SystemMessageType::Warning, format!("{} {CONTINUE_HINT}", cut_notice(current_turn.outcome))))
             } else {
-                terminal_outcome_notice(current_turn.outcome, current_turn.stop_details.as_ref())
+                terminal_outcome_notice(current_turn.outcome, current_turn.stop_details.as_ref(), provider_kind)
             };
             if current_turn.outcome == TurnOutcome::EarlyStop(EarlyStopReason::Refusal) {
                 warn!(
@@ -2327,6 +2327,27 @@ pub(super) fn cut_notice(outcome: TurnOutcome) -> &'static str {
 pub(super) const CONTINUE_HINT: &str =
     "/continue sends that call once more with everything the turn held; a message of yours starts a new turn, which is told what was cut.";
 
+/// What the operator reads of a turn that ended at its length. A turn sends
+/// a native model's server no `max_tokens`, and llama.cpp's server stops an
+/// answer once the prompt and the answer have filled the context window (its
+/// context shift is off): there the length is the window, and the ways on
+/// are those of a request over the window. Every other provider's is the
+/// output-token limit.
+fn at_the_length(provider: ProviderKind) -> &'static str {
+    use crate::provider::Wire;
+    use crate::provider::openai_compat::OpenAiCompatPreset;
+    match provider.wire() {
+        Wire::OpenAiCompat(OpenAiCompatPreset::Native) => {
+            "The answer stopped at the end of the context window the native model is loaded with — the reply above \
+             may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or \
+             continue in a new session (/new <name>)."
+        }
+        Wire::Anthropic | Wire::Gemini | Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
+            "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought."
+        }
+    }
+}
+
 /// Operator-facing notice for a terminal turn outcome, emitted post-loop by
 /// the driver so a refusal or truncation can never end a turn silently.
 /// `None` for the normal outcomes — `EndTurn` needs no frame, and
@@ -2335,15 +2356,11 @@ pub(super) const CONTINUE_HINT: &str =
 pub(super) fn terminal_outcome_notice(
     outcome: TurnOutcome,
     stop_details: Option<&StopDetails>,
+    provider: ProviderKind,
 ) -> Option<(SystemMessageType, String)> {
     match outcome {
         TurnOutcome::EndTurn | TurnOutcome::ToolUse | TurnOutcome::Pause => None,
-        TurnOutcome::MaxTokens => Some((
-            SystemMessageType::Warning,
-            "Response hit the output-token limit (max_tokens) — the reply above may be \
-             truncated mid-thought."
-                .to_string(),
-        )),
+        TurnOutcome::MaxTokens => Some((SystemMessageType::Warning, at_the_length(provider).to_string())),
         // The Anthropic API offers server-side fallback-to-another-model on
         // refusal (`betas: ["server-side-fallback-2026-06-01"]` + a
         // `fallbacks` param), and it is opt-in; embraOS deliberately does

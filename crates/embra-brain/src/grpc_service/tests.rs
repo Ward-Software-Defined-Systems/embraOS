@@ -2878,6 +2878,7 @@ mod terminal_outcome_tests {
         CUT_NOTICE, STREAM_ENDED_NOTICE, cut_notice, final_assistant_text, is_cut, terminal_outcome_notice,
         undelivered_after,
     };
+    use crate::provider::ProviderKind;
     use crate::provider::ir::{AssistantTurn, Block, EarlyStopReason, StopDetails, TurnOutcome};
     use embra_common::proto::brain::SystemMessageType;
 
@@ -2890,6 +2891,7 @@ mod terminal_outcome_tests {
         let (kind, msg) = terminal_outcome_notice(
             TurnOutcome::EarlyStop(EarlyStopReason::Refusal),
             Some(&details),
+            ProviderKind::Anthropic,
         )
         .expect("refusal must produce a frame");
         assert_eq!(kind, SystemMessageType::Error);
@@ -2912,6 +2914,7 @@ mod terminal_outcome_tests {
             let (kind, msg) = terminal_outcome_notice(
                 TurnOutcome::EarlyStop(EarlyStopReason::Refusal),
                 details.as_ref(),
+                ProviderKind::Anthropic,
             )
             .expect("refusal must produce a frame");
             assert_eq!(kind, SystemMessageType::Error);
@@ -2923,17 +2926,51 @@ mod terminal_outcome_tests {
     #[test]
     fn max_tokens_notice_is_warning_frame() {
         let (kind, msg) =
-            terminal_outcome_notice(TurnOutcome::MaxTokens, None).expect("frame");
+            terminal_outcome_notice(TurnOutcome::MaxTokens, None, ProviderKind::Anthropic).expect("frame");
         assert_eq!(kind, SystemMessageType::Warning);
         assert!(msg.contains("max_tokens"), "{msg}");
 
         // Non-refusal early stops get a generic Error frame (Gemini
         // Safety/Recitation/Malformed + Anthropic StopSequence).
         let (kind, msg) =
-            terminal_outcome_notice(TurnOutcome::EarlyStop(EarlyStopReason::Safety), None)
+            terminal_outcome_notice(TurnOutcome::EarlyStop(EarlyStopReason::Safety), None, ProviderKind::Gemini)
                 .expect("frame");
         assert_eq!(kind, SystemMessageType::Error);
         assert!(msg.contains("Safety"), "{msg}");
+    }
+
+    /// A turn sends a native model's server no `max_tokens`, and llama.cpp's
+    /// server stops an answer once the prompt and the answer have filled the
+    /// context window: a turn that ends at its length there is told so, with
+    /// the ways on of a request over the window, and never of an output-token
+    /// limit nothing set. Every other provider keeps the output-token limit's
+    /// words, and the provider changes no other notice.
+    #[test]
+    fn on_a_native_model_a_turn_that_ends_at_its_length_is_told_the_context_window_and_the_ways_on() {
+        let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, ProviderKind::Native).expect("frame");
+        assert_eq!(kind, SystemMessageType::Warning);
+        assert_eq!(
+            msg,
+            "The answer stopped at the end of the context window the native model is loaded with — the reply above may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or continue in a new session (/new <name>)."
+        );
+        for provider in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::Ollama, ProviderKind::LmStudio] {
+            let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, provider).expect("frame");
+            assert_eq!(kind, SystemMessageType::Warning);
+            assert_eq!(msg, "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought.", "{provider:?}");
+        }
+        let others = [
+            TurnOutcome::EarlyStop(EarlyStopReason::Refusal),
+            TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow),
+            TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded),
+            TurnOutcome::EarlyStop(EarlyStopReason::CallFailed),
+            TurnOutcome::EarlyStop(EarlyStopReason::Safety),
+        ];
+        for outcome in others {
+            let anthropic = terminal_outcome_notice(outcome, None, ProviderKind::Anthropic);
+            for provider in ProviderKind::ALL {
+                assert_eq!(terminal_outcome_notice(outcome, None, provider), anthropic, "{outcome:?} on {provider:?}");
+            }
+        }
     }
 
     /// A context-window stop is truncation, not a refusal: a Warning with
@@ -2944,6 +2981,7 @@ mod terminal_outcome_tests {
         let (kind, msg) = terminal_outcome_notice(
             TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow),
             None,
+            ProviderKind::Anthropic,
         )
         .expect("frame");
         assert_eq!(kind, SystemMessageType::Warning);
@@ -2964,7 +3002,9 @@ mod terminal_outcome_tests {
     #[test]
     fn end_turn_tool_use_pause_produce_no_notice() {
         for outcome in [TurnOutcome::EndTurn, TurnOutcome::ToolUse, TurnOutcome::Pause] {
-            assert_eq!(terminal_outcome_notice(outcome, None), None);
+            for provider in ProviderKind::ALL {
+                assert_eq!(terminal_outcome_notice(outcome, None, provider), None, "{provider:?}");
+            }
         }
     }
 
@@ -2976,7 +3016,7 @@ mod terminal_outcome_tests {
     fn a_stream_ended_turn_is_a_cut_turn_with_a_notice_of_its_own() {
         let outcome = TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded);
         let (kind, msg) =
-            terminal_outcome_notice(outcome, None).expect("a closed stream must produce a frame");
+            terminal_outcome_notice(outcome, None, ProviderKind::Ollama).expect("a closed stream must produce a frame");
         assert_eq!(kind, SystemMessageType::Warning);
         assert_eq!(msg, STREAM_ENDED_NOTICE);
         assert!(msg.contains("closed the stream") && !msg.contains("the error is above"), "{msg}");
@@ -3001,11 +3041,11 @@ mod terminal_outcome_tests {
     fn a_blocked_prompt_is_said_with_its_reason_and_is_no_cut_turn() {
         let outcome = TurnOutcome::EarlyStop(EarlyStopReason::PromptBlocked);
         let details = StopDetails { category: Some("SAFETY".into()), explanation: None };
-        let (kind, msg) = terminal_outcome_notice(outcome, Some(&details)).expect("a notice");
+        let (kind, msg) = terminal_outcome_notice(outcome, Some(&details), ProviderKind::Gemini).expect("a notice");
         assert_eq!(kind, SystemMessageType::Warning);
         assert!(msg.starts_with("Gemini blocked this prompt and generated nothing (block reason: SAFETY)."), "{msg}");
         assert!(msg.contains("rephrase the message"), "{msg}");
-        let (_, bare) = terminal_outcome_notice(outcome, None).expect("a notice without details");
+        let (_, bare) = terminal_outcome_notice(outcome, None, ProviderKind::Gemini).expect("a notice without details");
         assert!(bare.contains("(block reason: no reason given)"), "{bare}");
 
         let blocked = AssistantTurn { content: Vec::new(), outcome, stop_details: Some(details) };
@@ -3419,7 +3459,7 @@ mod operator_stop_tests {
 
     #[test]
     fn operator_stop_notice_is_warning_not_provider_error() {
-        let (kind, msg) = terminal_outcome_notice(STOPPED, None).expect("notice");
+        let (kind, msg) = terminal_outcome_notice(STOPPED, None, crate::provider::ProviderKind::Anthropic).expect("notice");
         assert_eq!(kind, SystemMessageType::Warning);
         assert!(msg.contains("stopped by operator"));
         // Must not read as a provider action — the generic arm's wording.
@@ -3626,6 +3666,7 @@ mod operator_stop_tests {
         super::terminal_outcome_notice(
             TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop),
             None,
+            crate::provider::ProviderKind::Anthropic,
         )
     }
 
@@ -3708,7 +3749,7 @@ mod operator_stop_tests {
             outcome: cut,
             stop_details: None,
         };
-        let notice = super::terminal_outcome_notice(cut, None);
+        let notice = super::terminal_outcome_notice(cut, None, crate::provider::ProviderKind::Anthropic);
         let frames = super::closing_frames(false, true, super::undelivered_after(&partial), notice);
         assert_eq!(frames.len(), 2, "{frames:?}");
         assert_eq!(done_text(&frames[0]), "Two plus two is");
