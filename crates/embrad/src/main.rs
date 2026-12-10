@@ -332,6 +332,11 @@ async fn run(cmdline: &Cmdline, mode: BootMode, built: Option<i64>) -> Result<St
     // Define services in dependency order
     supervisor.register_services();
 
+    // The model server's first record, before the brain starts: a request
+    // of the brain's then finds a server that is coming, and waits for it,
+    // where without a record it took this machine for one without embrad.
+    supervisor.announce_model_server();
+
     // Start all services — this calls embra-trustd for soul verification
     // and HALTs the system if it fails. Any other startup failure comes
     // back here and halts PID 1 with its reason.

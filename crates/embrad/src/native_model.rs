@@ -72,6 +72,12 @@ const LOG_KEEP: u64 = 1024 * 1024;
 const LOG_LAST_LINE_WINDOW: u64 = 4096;
 /// The kernel ends the process with the highest score first.
 const OOM_SCORE_ADJ: &str = "1000";
+/// Why no model server runs while the kernel line switches native models off.
+const SWITCHED_OFF: &str = "native models are switched off on the kernel line (embra.native=0)";
+/// The reason the first record of a boot gives for a model that is asked
+/// for ([`Keeper::announce`]): the reconcile loop, which starts the server,
+/// begins once the services are up.
+pub(crate) const BEFORE_THE_SERVICES: &str = "embrad starts the model server once the services are up";
 /// How many ticks the program's answer to the backend's question is looked
 /// for before the question is ended: two minutes. With the CPU backends alone
 /// the program answers in a fraction of a second (20 ms once its files were
@@ -562,6 +568,11 @@ fn read_start(path: &Path, max: u64) -> String {
     String::from_utf8_lossy(&start).into_owned()
 }
 
+/// Why no server runs for settings that could not be taken.
+fn not_taken(reason: &str) -> String {
+    format!("the settings were not taken ({reason})")
+}
+
 /// The status to write, or `None` when it is what was written last. `since`
 /// says when the state began: it moves when anything of the state does, and
 /// stays when the one thing new is the backend's name, which arrives a tick
@@ -650,21 +661,49 @@ impl Keeper {
         self.pid().into_iter().chain(asked).collect()
     }
 
+    /// The settings as the keeper follows them.
+    fn settings(&self) -> Followed {
+        match native::read_settings(&self.paths.settings) {
+            Err(reason) => Followed::Refused(reason),
+            Ok(None) => Followed::Nothing,
+            Ok(Some(wanted)) => Followed::Model(wanted, native::installed_part(wanted.model, Part::Images, &self.paths.models) == Installed::Verified),
+        }
+    }
+
+    /// The first record of a boot, written before any service starts
+    /// (`Supervisor::announce_model_server`): what the settings ask, as the
+    /// first look will find it, with nothing started and no program asked.
+    /// A model that can be started is `starting`. The brain starts after
+    /// this and reads the record from its first request on: without one it
+    /// took the machine for one without embrad and sent the request to a
+    /// port nobody listens on until the reconcile loop's first look has
+    /// started the server (a resume briefing at a boot did, and was cut).
+    pub(crate) fn announce(&mut self) {
+        if !self.enabled {
+            self.publish(ServiceState::Disabled, None, SWITCHED_OFF.to_string());
+            return;
+        }
+        match self.settings() {
+            Followed::Refused(reason) => self.publish(ServiceState::Unavailable, None, not_taken(&reason)),
+            Followed::Nothing => self.publish(ServiceState::Off, None, String::new()),
+            Followed::Model(wanted, _) => match self.file_of(&wanted) {
+                Ok(()) => self.publish(ServiceState::Starting, Some(wanted), BEFORE_THE_SERVICES.to_string()),
+                Err(why) => self.publish(ServiceState::Unavailable, Some(wanted), why),
+            },
+        }
+    }
+
     /// One look at the settings and at the server. Never waits for a model
     /// to load; ending a server takes its grace at most.
     pub(crate) async fn tick(&mut self) {
         if !self.enabled {
-            self.publish(ServiceState::Disabled, None, "native models are switched off on the kernel line (embra.native=0)".to_string());
+            self.publish(ServiceState::Disabled, None, SWITCHED_OFF.to_string());
             return;
         }
         // Whatever the settings say by now: a program that was asked is
         // looked at until it has answered, and collected.
         self.look_at_the_answer().await;
-        let followed = match native::read_settings(&self.paths.settings) {
-            Err(reason) => Followed::Refused(reason),
-            Ok(None) => Followed::Nothing,
-            Ok(Some(wanted)) => Followed::Model(wanted, native::installed_part(wanted.model, Part::Images, &self.paths.models) == Installed::Verified),
-        };
+        let followed = self.settings();
         if self.followed.as_ref() != Some(&followed) {
             // Other settings: what ran for the ones before ends, and every
             // count begins again.
@@ -677,7 +716,7 @@ impl Keeper {
         }
         let wanted = match followed {
             Followed::Refused(reason) => {
-                self.publish(ServiceState::Unavailable, None, format!("the settings were not taken ({reason})"));
+                self.publish(ServiceState::Unavailable, None, not_taken(&reason));
                 return;
             }
             Followed::Nothing => {
@@ -1895,6 +1934,64 @@ mod tests {
         assert_eq!((device.name.as_str(), device.unified, device.total_mib), ("Vulkan0", true, 98304));
         assert_eq!(rig.questions(), 1, "the list is asked for once");
         keeper.stop().await;
+    }
+
+    /// Before the services start, the record the brain reads says what the
+    /// settings ask, with no server started and no program asked: the brain
+    /// starts after it, and a request it sends early (a resume briefing at a
+    /// boot) finds a server that is coming and waits for it. Without a record
+    /// the brain took the machine for one without embrad and sent the request
+    /// to a port nobody listened on yet. The first look goes on from there
+    /// as it always did.
+    #[tokio::test]
+    async fn the_first_record_of_a_boot_is_written_before_the_services_and_starts_nothing() {
+        let rig = Rig::new("announce", "exec sleep 30");
+        rig.has_gpu();
+        rig.program_does("exec sleep 30", NAMES_STRIX);
+        // Nothing asked for.
+        rig.keeper().announce();
+        assert_eq!((rig.status().state, rig.status().model), (ServiceState::Off, None));
+
+        // A model: coming, with its window, and nothing done yet.
+        let wanted = Wanted::new(MODEL);
+        rig.want(Some(&wanted));
+        let mut keeper = rig.patient_keeper();
+        keeper.announce();
+        let first = rig.status();
+        assert_eq!((first.state, first.model, first.context, first.pid), (ServiceState::Starting, Some(MODEL), Some(wanted.context), None));
+        assert_eq!(first.reason, BEFORE_THE_SERVICES);
+        assert!(keeper.pids().is_empty() && matches!(keeper.backend, Backend::Unasked), "nothing started and nothing asked");
+        assert_eq!((rig.starts(), rig.questions()), (0, 0));
+        // The reconcile loop's first look: the program is asked for its
+        // list, as at any boot, and the server started on the GPU it names.
+        keeper.tick().await;
+        let looked = rig.status();
+        assert_eq!((looked.state, looked.model), (ServiceState::Starting, Some(MODEL)));
+        assert!(looked.reason.contains("which GPU"), "{}", looked.reason);
+        tick_until_started(&rig, &mut keeper, 1).await;
+        keeper.stop().await;
+
+        // A model whose file is not there: said at once, as the first look says it.
+        let nine = native::by_id("qwen3.5-9b").expect("in the catalogue");
+        rig.want(Some(&Wanted::new(nine)));
+        rig.keeper().announce();
+        let first = rig.status();
+        assert_eq!((first.state, first.model, first.reason.as_str()), (ServiceState::Unavailable, Some(nine), "qwen3.5-9b is not installed"));
+        // Settings this release cannot take.
+        std::fs::write(&rig.paths.settings, "model=not-a-model\n").unwrap();
+        rig.keeper().announce();
+        let first = rig.status();
+        assert_eq!(first.state, ServiceState::Unavailable);
+        assert!(first.reason.starts_with("the settings were not taken ("), "{}", first.reason);
+        // Native models switched off on the kernel line.
+        Keeper::with_paths(false, true, rig.paths.clone()).announce();
+        assert_eq!((rig.status().state, rig.status().reason.as_str()), (ServiceState::Disabled, SWITCHED_OFF));
+
+        // And `main` writes it before it starts the services, the brain among them.
+        let main = include_str!("main.rs");
+        let announce = main.find("supervisor.announce_model_server();").expect("main writes the first record");
+        let services = main.find("supervisor.start_all()").expect("main starts the services");
+        assert!(announce < services, "the first record comes before the services");
     }
 
     /// `embra.nativedraft=on`: a model whose file carries the block is

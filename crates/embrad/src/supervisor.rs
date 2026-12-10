@@ -205,6 +205,14 @@ impl Supervisor {
         self.model_server.tick().await;
     }
 
+    /// The model server's first record of the boot, before any service
+    /// starts: what the settings ask, nothing started yet
+    /// (`native_model::Keeper::announce`). The reconcile loop's ticks take
+    /// it from there.
+    pub fn announce_model_server(&mut self) {
+        self.model_server.announce();
+    }
+
     /// Register all embraOS services in dependency order: `start_all`
     /// starts them in the order they are registered here.
     pub fn register_services(&mut self) {
