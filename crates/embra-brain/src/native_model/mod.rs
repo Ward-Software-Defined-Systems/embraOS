@@ -821,13 +821,17 @@ fn said_of_server(asked: Option<&Wanted>, status: &Status, with_backend: bool) -
 }
 
 /// What the records say of a model server that does not answer on its port.
+/// The provider probe asks it, and a request that found nobody listening
+/// (`openai_compat::native::until_loaded`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NoAnswer {
     /// One is coming: embrad has not followed the record yet, or it started
-    /// the server and the server does not listen yet.
+    /// the server and the server does not listen yet (it opens its port once
+    /// its backends have started).
     Starting,
-    /// None will come: why, as a phrase that stands after a colon.
-    NotLoaded(String),
+    /// None will come, and why: the probe says its reason (`why`), a
+    /// request its sentence.
+    NotLoaded(Refusal),
     /// The records do not say: no status, or one that says the server
     /// answers.
     Unknown,
@@ -837,7 +841,7 @@ pub(crate) fn no_answer(env: &Env, model: &str) -> NoAnswer {
     let (wanted, status) = env.records();
     match gate(&wanted, status.as_ref(), model) {
         Gate::Wait => NoAnswer::Starting,
-        Gate::No(refusal) => NoAnswer::NotLoaded(refusal.why),
+        Gate::No(refusal) => NoAnswer::NotLoaded(refusal),
         Gate::Go => match status.map(|s| s.state) {
             Some(ServiceState::Loading | ServiceState::Starting) => NoAnswer::Starting,
             Some(ServiceState::Ready | ServiceState::Off | ServiceState::Disabled | ServiceState::Unavailable | ServiceState::Halted) | None => {
@@ -1522,13 +1526,17 @@ mod tests {
             (status(ServiceState::Ready, Some(four()), ""), NoAnswer::Unknown),
             (
                 status(ServiceState::Halted, Some(four()), "the model server ended 3 times before it answered"),
-                // The reason alone: the probe's notice names `/native` itself.
-                NoAnswer::NotLoaded("the native model is not loaded: the model server ended 3 times before it answered".into()),
+                NoAnswer::NotLoaded(Refusal { why: "the native model is not loaded: the model server ended 3 times before it answered".into(), see_native: true }),
             ),
         ] {
             contract::write_status(&env.status, &said).unwrap();
             assert_eq!(no_answer(&env, "qwen3.5-4b"), expected, "{said:?}");
         }
+        // The probe says the reason alone, since its notice names `/native`
+        // itself; a request says the sentence that names it.
+        let NoAnswer::NotLoaded(refusal) = no_answer(&env, "qwen3.5-4b") else { panic!("halted") };
+        assert_eq!(refusal.why, "the native model is not loaded: the model server ended 3 times before it answered");
+        assert_eq!(refusal.sentence(), "the native model is not loaded: the model server ended 3 times before it answered. /native shows what the model server is doing");
         // A status nobody can read is no status.
         std::fs::write(&env.status, "state=asleep\n").unwrap();
         assert_eq!(no_answer(&env, "qwen3.5-4b"), NoAnswer::Unknown);

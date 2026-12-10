@@ -34,7 +34,12 @@
 //!   A server without the file answers an image with an error, so there an
 //!   image is a line that says one was attached and how the file is got.
 //! - While the server reads the model's file it answers 503: the request
-//!   waits and is sent again, as long as the model wait allows.
+//!   waits and is sent again, as long as the model wait allows. Before that
+//!   it does not listen at all: embrad has started it, and it opens its port
+//!   once its backends have started (CUDA's and Vulkan's first, when it is
+//!   given a GPU). A request that finds nobody listening asks embrad's
+//!   records each time: it waits the same way while they say a server is
+//!   coming, and is told at once, in embrad's words, when none will come.
 //! - The server is asked how far it has read the prompt (`return_progress`):
 //!   while it reads, every piece of the prompt is a frame of the stream
 //!   with the count so far. A call that is ended from outside knows what
@@ -50,6 +55,7 @@ use serde_json::json;
 use embra_boot::native_model::{self as contract, Family};
 
 use super::wire::{OpenAIChatRequest, OpenAIMessage, Sampling, UserContent, UserPart};
+use crate::native_model::NoAnswer;
 use crate::provider::ProviderError;
 
 /// What a family of models takes in a request, from its own model card.
@@ -331,32 +337,51 @@ pub(super) fn still_loading_sentence(waited: Duration) -> String {
 }
 
 /// A request to a native model's server, sent until the server answers it.
-/// `first` is what the first sending came to and `again` sends once more.
-/// While the server says that it is reading the model's file the request
-/// waits a second and goes again, until the model wait has run out since the
-/// first sending. Any other failure is the presets' own rule: a server that
-/// could not be reached and a 5xx are tried once more after a second, and
-/// everything else is said as it is.
-pub(super) async fn until_loaded<T, F, Fut>(wait: Duration, first: Result<T, ProviderError>, mut again: F) -> Result<T, ProviderError>
+/// `first` is what the first sending came to, `again` sends once more, and
+/// `nobody` reads embrad's records when no server listened
+/// ([`crate::native_model::no_answer`]). While the server says that it is
+/// reading the model's file the request waits a second and goes again,
+/// until the model wait has run out since the first sending. A server that
+/// did not listen is waited for the same way while the records say one is
+/// coming: embrad has started it and it opens its port once its backends
+/// have started, or embrad has not followed the record yet. Records that say
+/// none will come end the request at once, in embrad's words. Any other
+/// failure is the presets' own rule: a server that could not be reached and
+/// a 5xx are tried once more after a second, and everything else is said as
+/// it is.
+pub(super) async fn until_loaded<T, F, Fut, N>(wait: Duration, first: Result<T, ProviderError>, mut again: F, nobody: N) -> Result<T, ProviderError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, ProviderError>>,
+    N: Fn() -> NoAnswer,
 {
     let started = tokio::time::Instant::now();
     let (mut attempt, mut tried_again) = (first, false);
     loop {
-        match &attempt {
-            Err(ProviderError::Http { status: 503, body }) if is_loading(body) => {
-                if started.elapsed() >= wait {
-                    return Err(ProviderError::Silent(still_loading_sentence(wait)));
+        // Whether the server is on its way: reading the model's file, or
+        // not listening yet while embrad's records say it is coming.
+        let coming = match &attempt {
+            Err(ProviderError::Http { status: 503, body }) => is_loading(body),
+            Err(ProviderError::Connect(_)) => match nobody() {
+                NoAnswer::Starting => true,
+                NoAnswer::NotLoaded(refusal) => return Err(ProviderError::Connect(refusal.sentence())),
+                NoAnswer::Unknown => false,
+            },
+            _ => false,
+        };
+        if coming {
+            if started.elapsed() >= wait {
+                return Err(ProviderError::Silent(still_loading_sentence(wait)));
+            }
+            tokio::time::sleep(LOADING_POLL).await;
+        } else {
+            match &attempt {
+                Err(e) if super::retriable(e) && !tried_again => {
+                    tried_again = true;
+                    tokio::time::sleep(super::RETRY_DELAY).await;
                 }
-                tokio::time::sleep(LOADING_POLL).await;
+                _ => return attempt,
             }
-            Err(e) if super::retriable(e) && !tried_again => {
-                tried_again = true;
-                tokio::time::sleep(super::RETRY_DELAY).await;
-            }
-            _ => return attempt,
         }
         attempt = again().await;
     }
@@ -684,6 +709,16 @@ mod tests {
         Err(ProviderError::Http { status: 503, body: r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#.into() })
     }
 
+    /// Nobody listened on the port.
+    fn refused() -> Answer {
+        Err(ProviderError::Connect("could not connect to 127.0.0.1:8091".into()))
+    }
+
+    /// What embrad's records say in a test, at every look.
+    fn records_say(said: NoAnswer) -> impl Fn() -> NoAnswer {
+        move || said.clone()
+    }
+
     /// The sendings a test scripts: each call takes the next, and the last
     /// one is repeated.
     fn scripted(mut answers: Vec<Answer>) -> (impl FnMut() -> std::future::Ready<Answer>, Sendings) {
@@ -711,7 +746,7 @@ mod tests {
     async fn a_request_waits_while_the_model_loads_and_goes_again_every_second() {
         let start = tokio::time::Instant::now();
         let (again, calls) = scripted(vec![loading(), loading(), loading(), Ok("the answer")]);
-        let answer = within_a_day(until_loaded(Duration::from_secs(300), loading(), again)).await;
+        let answer = within_a_day(until_loaded(Duration::from_secs(300), loading(), again, records_say(NoAnswer::Unknown))).await;
         assert_eq!(answer.unwrap(), "the answer");
         assert_eq!(calls.get(), 4, "sent again four times after the first");
         assert_eq!(start.elapsed(), Duration::from_secs(4), "a second before each");
@@ -721,7 +756,7 @@ mod tests {
     async fn a_load_that_outlasts_the_model_wait_ends_the_request() {
         let start = tokio::time::Instant::now();
         let (again, calls) = scripted(vec![loading()]);
-        let err = within_a_day(until_loaded(Duration::from_secs(300), loading(), again)).await.unwrap_err();
+        let err = within_a_day(until_loaded(Duration::from_secs(300), loading(), again, records_say(NoAnswer::Unknown))).await.unwrap_err();
         let ProviderError::Silent(text) = &err else { panic!("{err:?}") };
         assert!(text.starts_with("the native model was still loading after 5 minutes; the request was dropped."), "{text}");
         assert_eq!(start.elapsed(), Duration::from_secs(300), "at the wait's end, not before and not after");
@@ -733,35 +768,80 @@ mod tests {
     async fn any_other_failure_keeps_the_presets_rule() {
         // An answer at once: nothing is sent again.
         let (again, calls) = scripted(vec![Ok("never")]);
-        assert_eq!(within_a_day(until_loaded(Duration::from_secs(300), Ok("at once"), again)).await.unwrap(), "at once");
+        assert_eq!(within_a_day(until_loaded(Duration::from_secs(300), Ok("at once"), again, records_say(NoAnswer::Unknown))).await.unwrap(), "at once");
         assert_eq!(calls.get(), 0);
 
-        // A server that could not be reached is tried once more after a second, and then said.
-        let refused = || Err(ProviderError::Connect("could not connect to 127.0.0.1:8091".into()));
+        // A server that could not be reached, where embrad's records do not
+        // say one is coming (no status, or one that says it answers): tried
+        // once more after a second, and then said.
         let start = tokio::time::Instant::now();
         let (again, calls) = scripted(vec![refused()]);
-        let err = within_a_day(until_loaded(Duration::from_secs(300), refused(), again)).await.unwrap_err();
+        let err = within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records_say(NoAnswer::Unknown))).await.unwrap_err();
         assert!(matches!(err, ProviderError::Connect(_)), "{err:?}");
         assert_eq!((calls.get(), start.elapsed()), (1, Duration::from_secs(1)));
 
         // Refused, and then loading: the server came up meanwhile, and the request waits for the model.
         let (again, calls) = scripted(vec![loading(), loading(), Ok("loaded")]);
-        assert_eq!(within_a_day(until_loaded(Duration::from_secs(300), refused(), again)).await.unwrap(), "loaded");
+        assert_eq!(within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records_say(NoAnswer::Unknown))).await.unwrap(), "loaded");
         assert_eq!(calls.get(), 3);
 
         // A 503 that is no load is a 5xx like any other: once more, then said.
         let busy = || Err(ProviderError::Http { status: 503, body: "no slot available".into() });
         let (again, calls) = scripted(vec![busy()]);
-        let err = within_a_day(until_loaded(Duration::from_secs(300), busy(), again)).await.unwrap_err();
+        let err = within_a_day(until_loaded(Duration::from_secs(300), busy(), again, records_say(NoAnswer::Unknown))).await.unwrap_err();
         assert!(matches!(err, ProviderError::Http { status: 503, .. }), "{err:?}");
         assert_eq!(calls.get(), 1);
 
         // A 4xx is the server's answer and is not sent again.
         let over = || Err(ProviderError::Http { status: 400, body: "exceed_context_size_error".into() });
         let (again, calls) = scripted(vec![Ok("never")]);
-        let err = within_a_day(until_loaded(Duration::from_secs(300), over(), again)).await.unwrap_err();
+        let err = within_a_day(until_loaded(Duration::from_secs(300), over(), again, records_say(NoAnswer::Unknown))).await.unwrap_err();
         assert!(matches!(err, ProviderError::Http { status: 400, .. }), "{err:?}");
         assert_eq!(calls.get(), 0);
+    }
+
+    /// A server embrad has just started opens its port only once its
+    /// backends have started (CUDA's and Vulkan's first, when it is given a
+    /// GPU). While embrad's records say the server is coming, a request that
+    /// finds nobody listening waits a second and goes again, as it waits
+    /// for a load, under the same model wait. With one retry it was cut:
+    /// a resume briefing at a boot was.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_finds_nobody_listening_waits_while_embrads_records_say_the_server_is_coming() {
+        let start = tokio::time::Instant::now();
+        let (again, calls) = scripted(vec![refused(), refused(), refused(), loading(), Ok("the answer")]);
+        let answer = within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records_say(NoAnswer::Starting))).await;
+        assert_eq!(answer.unwrap(), "the answer");
+        assert_eq!((calls.get(), start.elapsed()), (5, Duration::from_secs(5)), "a second before each sending");
+
+        // Nobody listens until the wait runs out: the load's own sentence.
+        let start = tokio::time::Instant::now();
+        let (again, calls) = scripted(vec![refused()]);
+        let err = within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records_say(NoAnswer::Starting))).await.unwrap_err();
+        let ProviderError::Silent(text) = &err else { panic!("{err:?}") };
+        assert!(text.starts_with("the native model was still loading after 5 minutes; the request was dropped."), "{text}");
+        assert_eq!((calls.get(), start.elapsed()), (300, Duration::from_secs(300)));
+    }
+
+    /// Records that say no server will come end a request that found
+    /// nobody listening at once, in embrad's words, and nothing is sent
+    /// again: read from the records themselves.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_finds_nobody_listening_is_told_at_once_when_embrad_says_none_will_come() {
+        use crate::native_model::test_support::{machine, status};
+        use embra_boot::native_model::{ServiceState, Wanted};
+        let (_root, env) = machine("nobody-none-coming");
+        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        contract::write_settings(&env.settings, Some(&four)).unwrap();
+        let said = "the model server ended 3 times before it answered (signal 6: aborted); nothing more is tried until the settings change";
+        contract::write_status(&env.status, &status(ServiceState::Halted, Some(four), said)).unwrap();
+        let start = tokio::time::Instant::now();
+        let (again, calls) = scripted(vec![Ok("never")]);
+        let records = || crate::native_model::no_answer(&env, "qwen3.5-4b");
+        let err = within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records)).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Connect(_)), "{err:?}");
+        assert_eq!(err.to_string(), format!("the native model is not loaded: {said}. /native shows what the model server is doing"));
+        assert_eq!((calls.get(), start.elapsed()), (0, Duration::ZERO));
     }
 
     /// The server's own answer to a request of 6,010 tokens with a model

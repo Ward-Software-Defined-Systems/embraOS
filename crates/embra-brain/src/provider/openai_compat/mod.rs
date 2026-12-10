@@ -337,11 +337,15 @@ impl OpenAICompatProvider {
             // embrad has followed the record, the one on the port may hold
             // another, and it would answer (`native_model::until_followed`).
             // Then it answers 503 while it reads the model's file, and the
-            // request waits for it (`native::until_loaded`).
+            // request waits for it (`native::until_loaded`); before that it
+            // does not listen while its backends start, and the request
+            // waits as long as embrad's records say it is coming
+            // (`native_model::no_answer`).
             OpenAiCompatPreset::Native => {
                 crate::native_model::until_followed(&self.native_env, &self.model_id, self.model_wait).await?;
                 let attempt = self.post_once(url, body).await;
-                native::until_loaded(self.model_wait, attempt, || self.post_once(url, body))
+                let records = || crate::native_model::no_answer(&self.native_env, &self.model_id);
+                native::until_loaded(self.model_wait, attempt, || self.post_once(url, body), records)
                     .await
                     .map_err(native::in_the_brains_words)
             }
@@ -2053,6 +2057,46 @@ mod tests {
         let studio = OpenAICompatProvider::lm_studio(server.uri(), None, "m".to_string()).with_native_env(env.clone());
         let _ = studio.stream_turn(&turn, &system, &tools, LlmRequestOptions::default()).await.unwrap();
         assert_eq!(sent().await, 4);
+    }
+
+    /// A native model's server that embrad has started does not listen
+    /// until its backends have started. A request that finds nobody on the
+    /// port reads embrad's records at each refusal: it waits while they say
+    /// the server is coming, and ends in embrad's words once they say none
+    /// will come. With one retry a resume briefing at a boot was cut in that
+    /// window. (The wait that ends with an answer is `native`'s own test.)
+    #[tokio::test(start_paused = true)]
+    async fn a_native_request_that_finds_nobody_listening_waits_for_embrads_word() {
+        use embra_boot::native_model::{self as contract, ServiceState, Wanted};
+        // A port nobody listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (_root, env) = crate::native_model::test_support::machine("nobody-listens");
+        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        let status = crate::native_model::test_support::status;
+        contract::write_settings(&env.settings, Some(&four)).unwrap();
+        // embrad has started the server, whose port is not open yet.
+        contract::write_status(&env.status, &status(ServiceState::Loading, Some(four), "")).unwrap();
+        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, format!("http://127.0.0.1:{port}"), None, "qwen3.5-4b".to_string())
+            .with_native_env(env.clone());
+        let (system, tools) = (system_bundle(), empty_manifest());
+        let turn = [ApiMessage::user_text("hi")];
+        let said = "the model server ended 3 times before it answered (signal 6: aborted); nothing more is tried until the settings change";
+        let start = tokio::time::Instant::now();
+        let embrad = async {
+            // The server ends a third time before it answered, half a minute on.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            contract::write_status(&env.status, &status(ServiceState::Halted, Some(four), said)).unwrap();
+        };
+        // A day on the paused clock: a wait without a bound is at it at once.
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(24 * 3600), async {
+            tokio::join!(provider.stream_turn(&turn, &system, &tools, LlmRequestOptions::default()), embrad)
+        })
+        .await
+        .expect("the request ends by its own bound");
+        let Err(err) = answer else { panic!("nobody listens, and a stream came back") };
+        assert!(matches!(err, ProviderError::Connect(_)), "{err:?}");
+        assert_eq!(err.to_string(), format!("the native model is not loaded: {said}. /native shows what the model server is doing"));
+        assert!(start.elapsed() >= Duration::from_secs(30), "it waited for embrad's word: {:?}", start.elapsed());
     }
 
     #[tokio::test]

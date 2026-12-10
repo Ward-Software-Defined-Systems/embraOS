@@ -447,7 +447,7 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
                     out.reachable = true;
                     out.loading = true;
                 }
-                NoAnswer::NotLoaded(why) => out.error = Some(why),
+                NoAnswer::NotLoaded(refusal) => out.error = Some(refusal.why),
                 NoAnswer::Unknown => out.error = Some(e.to_string()),
             }
         }
