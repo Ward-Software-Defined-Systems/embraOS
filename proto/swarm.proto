@@ -76,8 +76,8 @@ message BusMessage {
 // ---------------------------------------------------------------------------
 // The log
 
-// One entry of a member's log. Its hash is the SHA-256 of this message as
-// it is encoded.
+// One entry of a member's log. Its hash is of `body` and `signature` as
+// they were written (crates/embra-swarm/src/log.rs), never of a re-encoding.
 message Envelope {
   bytes body = 1;               // an encoded EnvelopeBody
   bytes signature = 2;

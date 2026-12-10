@@ -1,0 +1,368 @@
+//! The frame: the kinds of message an epoch has, and who may send each.
+//!
+//! Some kinds are built in and every epoch has them: the kinds the service
+//! itself writes to keep the epoch's state (a start's key, a claim, a
+//! removal, the end), and the kinds of the work (a task, a question, an
+//! answer, a report, a decline, a finding, a poll, a proposal). The
+//! intelligences add to them: the epoch's frame declares further kinds and
+//! the terms the members share, and the leader ratifies each change as the
+//! frame's next version. An entry of a kind the frame in effect does not
+//! declare is refused, by every member alike.
+
+use crate::proto::{Frame, KindDecl, Sender};
+use crate::wire::ENVELOPE_MAX;
+
+/// Who may send a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// The term's leader alone.
+    Leader,
+    /// Any member.
+    Any,
+}
+
+/// What a kind is to the protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The epoch's state: the service writes and reads its payload.
+    State,
+    /// The work: the payload is a member's text, bounded and not read here.
+    Work,
+}
+
+/// A kind's rule, built in or declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub may_send: Who,
+    pub expects_answer: bool,
+    pub max_bytes: usize,
+    pub class: Class,
+}
+
+const fn state(may_send: Who) -> Rule {
+    Rule { may_send, expects_answer: false, max_bytes: ENVELOPE_MAX, class: Class::State }
+}
+
+const fn work(may_send: Who, expects_answer: bool, max_bytes: usize) -> Rule {
+    Rule { may_send, expects_answer, max_bytes, class: Class::Work }
+}
+
+/// A start's first entry: its bus key, vouched for by the member's
+/// certificate.
+pub const KEY: &str = "key";
+/// The leader of a new term says so.
+pub const CLAIM: &str = "claim";
+/// The frame's next version.
+pub const RATIFY: &str = "ratify";
+/// A member is out of the charter: itself (it leaves), or by the leader.
+pub const REMOVE: &str = "remove";
+/// The bus has a new key generation.
+pub const REKEY: &str = "rekey";
+/// The leader pauses the epoch's work, and resumes it.
+pub const PAUSE: &str = "pause";
+pub const RESUME: &str = "resume";
+/// The leader ends the epoch: satisfied, or broken.
+pub const DECLARE: &str = "declare";
+/// Any member's operator ends the epoch.
+pub const VOID: &str = "void";
+
+pub const TASK: &str = "task";
+pub const ASK: &str = "ask";
+pub const POLL: &str = "poll";
+pub const ANSWER: &str = "answer";
+pub const REPORT: &str = "report";
+pub const DECLINE: &str = "decline";
+pub const FINDING: &str = "finding";
+pub const PROPOSE: &str = "propose";
+
+/// The kinds every epoch has. A frame can neither take one away nor say
+/// another thing of it.
+pub const BUILT_IN: &[(&str, Rule)] = &[
+    (KEY, state(Who::Any)),
+    (CLAIM, state(Who::Leader)),
+    (RATIFY, state(Who::Leader)),
+    (REMOVE, state(Who::Any)),
+    (REKEY, state(Who::Leader)),
+    (PAUSE, state(Who::Leader)),
+    (RESUME, state(Who::Leader)),
+    (DECLARE, state(Who::Leader)),
+    (VOID, state(Who::Any)),
+    (TASK, work(Who::Leader, true, 64 << 10)),
+    (ASK, work(Who::Any, true, 64 << 10)),
+    (POLL, work(Who::Any, true, 64 << 10)),
+    (ANSWER, work(Who::Any, false, 256 << 10)),
+    (REPORT, work(Who::Any, false, 256 << 10)),
+    (DECLINE, work(Who::Any, false, 16 << 10)),
+    (FINDING, work(Who::Any, false, 64 << 10)),
+    (PROPOSE, work(Who::Any, false, FRAME_MAX_BYTES)),
+];
+
+/// A frame's encoded size at most: it rides in every swarm turn of every
+/// member.
+pub const FRAME_MAX_BYTES: usize = 8 << 10;
+pub const FRAME_MAX_TERMS: usize = 64;
+pub const FRAME_MAX_KINDS: usize = 16;
+pub const TERM_MAX_BYTES: usize = 64;
+pub const MEANING_MAX_BYTES: usize = 512;
+pub const KIND_NAME_MAX_BYTES: usize = 32;
+
+/// The rule of a built-in kind.
+pub fn built_in(kind: &str) -> Option<Rule> {
+    BUILT_IN.iter().find(|(name, _)| *name == kind).map(|(_, rule)| *rule)
+}
+
+/// The rule of `kind` under `frame`: a built-in kind's own, or the one the
+/// frame declares. `None` is a kind the frame does not have.
+pub fn rule(frame: &Frame, kind: &str) -> Option<Rule> {
+    built_in(kind).or_else(|| frame.kinds.iter().find(|decl| decl.name == kind).map(declared))
+}
+
+fn declared(decl: &KindDecl) -> Rule {
+    let may_send = if decl.may_send == Sender::Leader as i32 { Who::Leader } else { Who::Any };
+    work(may_send, decl.expects_answer, decl.max_bytes as usize)
+}
+
+/// Why a frame is not taken: a sentence that names what is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameFault(pub String);
+
+impl std::fmt::Display for FrameFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn fault<T>(text: String) -> Result<T, FrameFault> {
+    Err(FrameFault(text))
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// A declared kind's name: a lowercase letter, then lowercase letters,
+/// digits, `_` and `-`.
+fn kind_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && name.len() <= KIND_NAME_MAX_BYTES
+}
+
+/// Whether `frame` is one an epoch can have: within its bounds, every term
+/// and kind well formed and named once, no built-in kind named. The brain
+/// asks before it sends a frame; the service asks of every frame that
+/// arrives, the charter's first among them.
+pub fn check(frame: &Frame) -> Result<(), FrameFault> {
+    use prost::Message as _;
+    let size = frame.encoded_len();
+    if size > FRAME_MAX_BYTES {
+        return fault(format!("the frame is {size} bytes; it may be {FRAME_MAX_BYTES} at most"));
+    }
+    if frame.terms.len() > FRAME_MAX_TERMS {
+        return fault(format!("the frame has {} terms; it may have {FRAME_MAX_TERMS} at most", frame.terms.len()));
+    }
+    if frame.kinds.len() > FRAME_MAX_KINDS {
+        return fault(format!("the frame declares {} kinds; it may declare {FRAME_MAX_KINDS} at most", frame.kinds.len()));
+    }
+    for (index, term) in frame.terms.iter().enumerate() {
+        if term.term.trim().is_empty() || term.term.len() > TERM_MAX_BYTES || has_control(&term.term) {
+            return fault(format!("term {}: a term is 1 to {TERM_MAX_BYTES} bytes on one line", index + 1));
+        }
+        if term.meaning.trim().is_empty() || term.meaning.len() > MEANING_MAX_BYTES || has_control(&term.meaning) {
+            return fault(format!("term \"{}\": its meaning is 1 to {MEANING_MAX_BYTES} bytes on one line", term.term));
+        }
+        if frame.terms[..index].iter().any(|earlier| earlier.term == term.term) {
+            return fault(format!("term \"{}\" is there twice", term.term));
+        }
+    }
+    for (index, kind) in frame.kinds.iter().enumerate() {
+        if !kind_name_ok(&kind.name) {
+            return fault(format!(
+                "kind {}: a kind's name is a lowercase letter, then lowercase letters, digits, _ or -, {KIND_NAME_MAX_BYTES} bytes at most",
+                index + 1
+            ));
+        }
+        if built_in(&kind.name).is_some() {
+            return fault(format!("kind \"{}\" is built in: a frame cannot say another thing of it", kind.name));
+        }
+        if frame.kinds[..index].iter().any(|earlier| earlier.name == kind.name) {
+            return fault(format!("kind \"{}\" is declared twice", kind.name));
+        }
+        if frame.kinds[..index].iter().any(|earlier| earlier.ordinal == kind.ordinal) {
+            return fault(format!("kind \"{}\" has the number of another kind", kind.name));
+        }
+        if Sender::try_from(kind.may_send).is_err() {
+            return fault(format!("kind \"{}\": who may send it is the leader, or anyone", kind.name));
+        }
+        if kind.max_bytes == 0 || kind.max_bytes as usize > ENVELOPE_MAX {
+            return fault(format!("kind \"{}\": its size is 1 to {ENVELOPE_MAX} bytes", kind.name));
+        }
+        if kind.meaning.trim().is_empty() || kind.meaning.len() > MEANING_MAX_BYTES || has_control(&kind.meaning) {
+            return fault(format!("kind \"{}\": its meaning is 1 to {MEANING_MAX_BYTES} bytes on one line", kind.name));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `next` may follow `frame` as the epoch's frame: it is the next
+/// version, it is a frame an epoch can have, a kind that stays keeps its
+/// number, and a kind that is new has a number no kind had before
+/// (`used` is the highest number given so far). A number is never given
+/// twice, so a kind's colour on every page of every instance is its own.
+pub fn check_next(frame: &Frame, next: &Frame, used: u32) -> Result<(), FrameFault> {
+    if next.version != frame.version + 1 {
+        return fault(format!("the frame's next version is {}; this one says {}", frame.version + 1, next.version));
+    }
+    check(next)?;
+    for kind in &next.kinds {
+        match frame.kinds.iter().find(|earlier| earlier.name == kind.name) {
+            Some(earlier) if earlier.ordinal != kind.ordinal => {
+                return fault(format!("kind \"{}\" keeps its number {}", kind.name, earlier.ordinal));
+            }
+            Some(_) => {}
+            None if kind.ordinal <= used => {
+                return fault(format!("kind \"{}\" is new and takes a number above {used}", kind.name));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// The highest number a kind of `frame` has.
+pub fn highest_ordinal(frame: &Frame) -> u32 {
+    frame.kinds.iter().map(|kind| kind.ordinal).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::FrameTerm;
+
+    fn kind(name: &str, ordinal: u32) -> KindDecl {
+        KindDecl {
+            name: name.to_string(),
+            may_send: Sender::Any as i32,
+            expects_answer: true,
+            max_bytes: 4096,
+            meaning: "a challenge to a finding".to_string(),
+            ordinal,
+            by: 1,
+        }
+    }
+
+    fn term(term: &str) -> FrameTerm {
+        FrameTerm { term: term.to_string(), meaning: "the cache-invalidation hypothesis".to_string(), by: 0 }
+    }
+
+    /// Every epoch has the built-in kinds: the leader alone sends a task
+    /// and ends the epoch, anyone asks, answers, reports, declines,
+    /// publishes and proposes. What expects an answer starts a turn on its
+    /// receiver.
+    #[test]
+    fn the_built_in_kinds_say_who_sends_what_and_what_is_answered() {
+        let empty = Frame::default();
+        for leaders in [TASK, DECLARE, RATIFY, REKEY, PAUSE, RESUME, CLAIM] {
+            assert_eq!(rule(&empty, leaders).map(|r| r.may_send), Some(Who::Leader), "{leaders}");
+        }
+        for anyones in [ASK, ANSWER, REPORT, DECLINE, FINDING, POLL, PROPOSE, KEY, VOID, REMOVE] {
+            assert_eq!(rule(&empty, anyones).map(|r| r.may_send), Some(Who::Any), "{anyones}");
+        }
+        let answered: Vec<&str> = BUILT_IN.iter().filter(|(_, r)| r.expects_answer).map(|(name, _)| *name).collect();
+        assert_eq!(answered, [TASK, ASK, POLL]);
+        let work: Vec<&str> = BUILT_IN.iter().filter(|(_, r)| r.class == Class::Work).map(|(name, _)| *name).collect();
+        assert_eq!(work, [TASK, ASK, POLL, ANSWER, REPORT, DECLINE, FINDING, PROPOSE]);
+        for (name, rule) in BUILT_IN {
+            assert!(rule.max_bytes <= ENVELOPE_MAX && rule.max_bytes > 0, "{name}");
+            assert_eq!(BUILT_IN.iter().filter(|(other, _)| other == name).count(), 1, "{name} is named once");
+        }
+        assert_eq!(rule(&empty, "challenge"), None, "a kind the frame does not declare");
+    }
+
+    /// A frame adds kinds to the built-in ones: a declared kind has the
+    /// rule the frame gives it, and is of the work.
+    #[test]
+    fn a_declared_kind_has_the_rule_its_frame_gives_it() {
+        let mut challenge = kind("challenge", 1);
+        challenge.may_send = Sender::Leader as i32;
+        let frame = Frame { version: 1, terms: vec![term("K7")], kinds: vec![challenge, kind("yield", 2)] };
+        assert_eq!(check(&frame), Ok(()));
+        assert_eq!(
+            rule(&frame, "challenge"),
+            Some(Rule { may_send: Who::Leader, expects_answer: true, max_bytes: 4096, class: Class::Work })
+        );
+        assert_eq!(rule(&frame, "yield").map(|r| r.may_send), Some(Who::Any));
+        assert_eq!(rule(&frame, TASK), built_in(TASK), "a built-in kind is the same under every frame");
+    }
+
+    /// One way a frame is wrong: what the refusal says first, and the
+    /// change that makes a good frame wrong that way.
+    type Wrong = (&'static str, Box<dyn Fn(&mut Frame)>);
+
+    /// A frame that an epoch cannot have is refused with a sentence that
+    /// names what is wrong.
+    #[test]
+    fn a_frame_an_epoch_cannot_have_is_refused_with_what_is_wrong() {
+        let good = Frame { version: 0, terms: vec![term("K7")], kinds: vec![kind("challenge", 1)] };
+        assert_eq!(check(&good), Ok(()));
+        let faults: Vec<Wrong> = vec![
+            ("kind \"task\" is built in", Box::new(|f| f.kinds[0].name = "task".into())),
+            ("kind 1: a kind's name is a lowercase letter", Box::new(|f| f.kinds[0].name = "Challenge".into())),
+            ("kind 1: a kind's name is a lowercase letter", Box::new(|f| f.kinds[0].name = "9lives".into())),
+            ("kind 1: a kind's name is a lowercase letter", Box::new(|f| f.kinds[0].name = "x".repeat(33))),
+            ("kind \"challenge\" is declared twice", Box::new(|f| f.kinds.push(kind("challenge", 2)))),
+            ("kind \"yield\" has the number of another kind", Box::new(|f| f.kinds.push(kind("yield", 1)))),
+            ("kind \"challenge\": its size is 1 to", Box::new(|f| f.kinds[0].max_bytes = 0)),
+            ("kind \"challenge\": its size is 1 to", Box::new(|f| f.kinds[0].max_bytes = (ENVELOPE_MAX + 1) as u32)),
+            ("kind \"challenge\": who may send it", Box::new(|f| f.kinds[0].may_send = 9)),
+            ("kind \"challenge\": its meaning", Box::new(|f| f.kinds[0].meaning = "two\nlines".into())),
+            ("term 1: a term is 1 to 64 bytes", Box::new(|f| f.terms[0].term = " ".into())),
+            ("term \"K7\": its meaning", Box::new(|f| f.terms[0].meaning = "m".repeat(513))),
+            ("term \"K7\" is there twice", Box::new(|f| f.terms.push(term("K7")))),
+            ("the frame has 65 terms", Box::new(|f| f.terms = (0..65).map(|n| term(&format!("t{n}"))).collect())),
+            ("the frame declares 17 kinds", Box::new(|f| f.kinds = (1..=17).map(|n| kind(&format!("k{n}"), n)).collect())),
+        ];
+        for (says, change) in faults {
+            let mut frame = good.clone();
+            change(&mut frame);
+            let Err(FrameFault(why)) = check(&frame) else { panic!("{says}: refused") };
+            assert!(why.starts_with(says), "{why}");
+        }
+        // Within every count and too large as a whole.
+        let mut large = good.clone();
+        large.terms = (0..40).map(|n| FrameTerm { term: format!("t{n}"), meaning: "m".repeat(500), by: 0 }).collect();
+        let Err(FrameFault(why)) = check(&large) else { panic!("a frame over its size") };
+        assert!(why.starts_with("the frame is ") && why.ends_with("it may be 8192 at most"), "{why}");
+    }
+
+    /// A frame's change is its next version. A kind that stays keeps its
+    /// number, and a new kind takes one that no kind had before, also not a
+    /// kind that was taken out since.
+    #[test]
+    fn a_kinds_number_is_its_own_for_the_epochs_life() {
+        let first = Frame { version: 1, terms: vec![], kinds: vec![kind("challenge", 1), kind("yield", 2)] };
+        let used = highest_ordinal(&first);
+        assert_eq!(used, 2);
+
+        let next = Frame { version: 2, terms: vec![term("K7")], kinds: vec![kind("challenge", 1), kind("merge", 3)] };
+        assert_eq!(check_next(&first, &next, used), Ok(()), "one kind out, one in, one stays");
+
+        let mut wrong = next.clone();
+        wrong.version = 3;
+        assert_eq!(check_next(&first, &wrong, used), Err(FrameFault("the frame's next version is 2; this one says 3".into())));
+        let mut wrong = next.clone();
+        wrong.kinds[0].ordinal = 5;
+        assert_eq!(check_next(&first, &wrong, used), Err(FrameFault("kind \"challenge\" keeps its number 1".into())));
+        let mut wrong = next.clone();
+        wrong.kinds[1].ordinal = 2;
+        assert_eq!(
+            check_next(&first, &wrong, used),
+            Err(FrameFault("kind \"merge\" is new and takes a number above 2".into())),
+            "the number of the kind that was taken out"
+        );
+        let mut wrong = next;
+        wrong.kinds[1].name = "task".into();
+        assert!(check_next(&first, &wrong, used).is_err(), "and it is a frame an epoch can have");
+    }
+}

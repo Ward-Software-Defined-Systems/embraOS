@@ -145,6 +145,81 @@ pub fn voucher_message(epoch: &EpochId, start: StartId, bus_public_key: &[u8]) -
     message
 }
 
+/// The swarm's questions of X.509 as the protocol asks them. The service
+/// answers with this module's functions ([`X509`]); a simulated network
+/// answers from its seed, with no certificate in it.
+pub trait Trust {
+    /// The fingerprint of the key in a CA certificate; `None` for bytes
+    /// that are none.
+    fn key_fp(&self, ca_certificate: &[u8]) -> Option<KeyFp>;
+    /// Whether `leaf` chains to the key in `ca_certificate`, for server and
+    /// client usage both, at `wall_secs`.
+    fn chains(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool;
+    /// Whether `signature` is the certificate's key's over `message`.
+    fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool;
+}
+
+/// The answers of real certificates.
+pub struct X509;
+
+impl Trust for X509 {
+    fn key_fp(&self, ca_certificate: &[u8]) -> Option<KeyFp> {
+        key_fp(ca_certificate).ok()
+    }
+
+    fn chains(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool {
+        candidate(leaf, ca_certificate, wall_secs).is_ok()
+    }
+
+    fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        leaf_signed(leaf, message, signature)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    //! Machines without certificates, for the tests of what stands above
+    //! X.509: a "CA certificate" is a machine's name, a "certificate" names
+    //! its machine, and a "signature" is a hash anyone can make who knows
+    //! the certificate. What X.509 itself holds is this module's own tests.
+
+    use super::{KeyFp, Trust};
+    use sha2::{Digest, Sha256};
+
+    pub(crate) struct FakeTrust;
+
+    pub(crate) fn ca(machine: &str) -> Vec<u8> {
+        format!("ca:{machine}").into_bytes()
+    }
+
+    /// The certificate of `machine`'s start number `start`.
+    pub(crate) fn leaf(machine: &str, start: u64) -> Vec<u8> {
+        format!("leaf:{machine}:{start}").into_bytes()
+    }
+
+    pub(crate) fn sign(leaf: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut hash = Sha256::new();
+        hash.update(leaf);
+        hash.update(message);
+        hash.finalize().to_vec()
+    }
+
+    impl Trust for FakeTrust {
+        fn key_fp(&self, ca_certificate: &[u8]) -> Option<KeyFp> {
+            ca_certificate.starts_with(b"ca:").then(|| KeyFp(Sha256::digest(ca_certificate).into()))
+        }
+
+        fn chains(&self, leaf: &[u8], ca_certificate: &[u8], _wall_secs: u64) -> bool {
+            let Some(machine) = ca_certificate.strip_prefix(b"ca:") else { return false };
+            leaf.strip_prefix(b"leaf:").and_then(|rest| rest.strip_prefix(machine)).is_some_and(|rest| rest.starts_with(b":"))
+        }
+
+        fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool {
+            sign(leaf, message) == signature
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     //! The CAs and certificates trustd would mint, for this crate's tests.

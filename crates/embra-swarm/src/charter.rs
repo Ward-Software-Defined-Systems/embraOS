@@ -1,0 +1,534 @@
+//! The charter: the record an epoch starts from, and each machine's answer
+//! to it.
+//!
+//! The leader's operator forms an epoch with a name, a goal, the machines
+//! that are invited, the order in which they would lead, and the bound on
+//! each instance's swarm turns. Every invited machine answers the charter
+//! as it was written: its soul's clearance, and its signature, by the key
+//! of its certificate, over the charter's hash. The charter is sealed with
+//! the answers beside it. Who accepted is a member from the start; who
+//! refused, or did not answer, is not, and keeps its place in the charter's
+//! lists so that a member's number never changes.
+
+use prost::Message as _;
+use sha2::{Digest, Sha256};
+
+use crate::chain::{Trust, voucher_message};
+use crate::crypto::PUBLIC_KEY_LEN;
+use crate::frame;
+use crate::id::{EpochId, KeyFp, StartId};
+use crate::log::Hash;
+use crate::proto::{Acceptance, AcceptanceBody, Charter, Clearance, KeyRecord, SealedCharter, Verdict};
+use crate::wire::CTX_ACCEPTANCE;
+
+pub const NAME_MAX_BYTES: usize = 64;
+pub const GOAL_MAX_BYTES: usize = 8 << 10;
+/// An instance's name in an epoch: a letter or a digit, then letters,
+/// digits, `_` and `-`.
+pub const INSTANCE_MAX_BYTES: usize = 32;
+/// An epoch has its leader and one member more, at the least.
+pub const MIN_MEMBERS: usize = 2;
+
+/// Why a charter or an answer to one is not taken: a sentence that names
+/// what is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharterFault(pub String);
+
+impl std::fmt::Display for CharterFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn fault<T>(text: impl Into<String>) -> Result<T, CharterFault> {
+    Err(CharterFault(text.into()))
+}
+
+/// The hash of a charter: of its bytes as they were written.
+pub fn charter_hash(bytes: &[u8]) -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"embra-swarm charter v1");
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+pub fn instance_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name.len() <= INSTANCE_MAX_BYTES
+}
+
+/// A charter as it was read: its own bytes, which its hash is of, and what
+/// it says.
+#[derive(Clone, Debug)]
+pub struct CharterView {
+    pub bytes: Vec<u8>,
+    pub sha256: Hash,
+    pub charter: Charter,
+    pub epoch: EpochId,
+    /// Each machine's CA key, in the charter's order of machines.
+    pub fps: Vec<KeyFp>,
+}
+
+impl CharterView {
+    /// Reads a charter and holds it to what an epoch can start from.
+    pub fn read(bytes: &[u8], trust: &dyn Trust) -> Result<Self, CharterFault> {
+        let charter = Charter::decode(bytes).map_err(|e| CharterFault(format!("the charter does not read: {e}")))?;
+        let Some(epoch) = EpochId::from_slice(&charter.epoch_id) else {
+            return fault("the charter's epoch id is not 16 bytes");
+        };
+        if charter.name.trim().is_empty() || charter.name.len() > NAME_MAX_BYTES || charter.name.chars().any(char::is_control) {
+            return fault(format!("the epoch's name is 1 to {NAME_MAX_BYTES} bytes on one line"));
+        }
+        if charter.goal.trim().is_empty() || charter.goal.len() > GOAL_MAX_BYTES {
+            return fault(format!("the epoch's goal is 1 to {GOAL_MAX_BYTES} bytes"));
+        }
+        let count = charter.members.len();
+        if !(MIN_MEMBERS..=crate::MAX_MEMBERS).contains(&count) {
+            return fault(format!("the charter names {count} machines; an epoch has {MIN_MEMBERS} to {}", crate::MAX_MEMBERS));
+        }
+        let mut fps = Vec::with_capacity(count);
+        for (index, member) in charter.members.iter().enumerate() {
+            if !instance_name_ok(&member.instance) {
+                return fault(format!(
+                    "machine {}: an instance's name is a letter or a digit, then letters, digits, _ or -, {INSTANCE_MAX_BYTES} bytes at most",
+                    index + 1
+                ));
+            }
+            if charter.members[..index].iter().any(|earlier| earlier.instance.eq_ignore_ascii_case(&member.instance)) {
+                return fault(format!("the name {} is there twice", member.instance));
+            }
+            let Some(fp) = trust.key_fp(&member.ca_certificate) else {
+                return fault(format!("{}: its CA certificate does not read", member.instance));
+            };
+            if member.ca_key_sha256 != fp.0 {
+                return fault(format!("{}: the key named is not the key in its CA certificate", member.instance));
+            }
+            if fps.contains(&fp) {
+                return fault(format!("{}: its CA key is another machine's too", member.instance));
+            }
+            if member.soul_sha256.len() != 32 {
+                return fault(format!("{}: its soul's seal is not 32 bytes", member.instance));
+            }
+            fps.push(fp);
+        }
+        let mut order: Vec<u32> = charter.order.clone();
+        order.sort_unstable();
+        if order != (0..count as u32).collect::<Vec<_>>() {
+            return fault("the order names every machine once");
+        }
+        if charter.turn_bound == 0 {
+            return fault("the bound is a number of swarm turns an hour, 1 or more");
+        }
+        let Some(first) = &charter.frame else {
+            return fault("the charter has no frame");
+        };
+        if first.version != 0 {
+            return fault("the charter's frame is the frame's version 0");
+        }
+        frame::check(first).map_err(|e| CharterFault(e.0))?;
+        Ok(Self { bytes: bytes.to_vec(), sha256: charter_hash(bytes), charter, epoch, fps })
+    }
+
+    /// How many machines the charter names.
+    pub fn len(&self) -> usize {
+        self.fps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fps.is_empty()
+    }
+
+    /// The one machine that can lead `term` (from 1): the order's next,
+    /// round and round. A term has no other leader, so two machines never
+    /// both lead one.
+    pub fn leader_of(&self, term: u64) -> usize {
+        let place = (term.max(1) - 1) % self.len() as u64;
+        self.charter.order[place as usize] as usize
+    }
+
+    pub fn index_of(&self, fp: &KeyFp) -> Option<usize> {
+        self.fps.iter().position(|have| have == fp)
+    }
+
+    pub fn name(&self, member: usize) -> &str {
+        self.charter.members.get(member).map_or("?", |m| m.instance.as_str())
+    }
+}
+
+/// What the key of a certificate signs to answer a charter.
+pub fn acceptance_message(signed: &[u8]) -> Vec<u8> {
+    [CTX_ACCEPTANCE, signed].concat()
+}
+
+/// A machine's answer to a charter, verified.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub member: usize,
+    pub accepted: bool,
+    pub clearance: Clearance,
+    pub key: KeyRecord,
+}
+
+/// Verifies one machine's answer to `view`: it is that machine's own (its
+/// certificate chains to its CA key, and the certificate's key signed the
+/// answer and vouched for the start's bus key), it is of this charter, and
+/// a machine whose soul refused did not accept.
+pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn Trust, wall_secs: u64) -> Result<Answer, CharterFault> {
+    let body = AcceptanceBody::decode(acceptance.signed.as_slice()).map_err(|e| CharterFault(format!("an answer does not read: {e}")))?;
+    let member = body.member as usize;
+    let Some(machine) = view.charter.members.get(member) else {
+        return fault(format!("an answer of machine {}, which the charter does not name", body.member));
+    };
+    let name = &machine.instance;
+    if body.charter_sha256 != view.sha256 {
+        return fault(format!("{name}'s answer is to another charter"));
+    }
+    let (Some(key), Some(clearance)) = (body.key, body.clearance) else {
+        return fault(format!("{name}'s answer lacks its key or its clearance"));
+    };
+    if key.bus_public_key.len() != PUBLIC_KEY_LEN || key.charter_sha256 != view.sha256 {
+        return fault(format!("{name}'s key record is not of this charter"));
+    }
+    if !trust.chains(&key.leaf_certificate, &machine.ca_certificate, wall_secs) {
+        return fault(format!("{name}'s certificate does not chain to the CA key the charter names for it"));
+    }
+    if !trust.leaf_signed(&key.leaf_certificate, &acceptance_message(&acceptance.signed), &acceptance.signature) {
+        return fault(format!("{name}'s answer is not signed by its certificate's key"));
+    }
+    let vouched = voucher_message(&view.epoch, StartId(key.start_id), &key.bus_public_key);
+    if !trust.leaf_signed(&key.leaf_certificate, &vouched, &key.voucher) {
+        return fault(format!("{name}'s bus key is not vouched for by its certificate's key"));
+    }
+    let verdict = Verdict::try_from(clearance.verdict).unwrap_or(Verdict::Unspecified);
+    let may_join = matches!(verdict, Verdict::Allow | Verdict::Escalate | Verdict::Unjudged);
+    if body.accepted && !may_join {
+        return fault(format!("{name} accepted a charter its soul did not clear"));
+    }
+    Ok(Answer { member, accepted: body.accepted, clearance, key })
+}
+
+/// A sealed charter, verified: the charter, and each machine's answer by
+/// its number.
+#[derive(Clone, Debug)]
+pub struct Sealed {
+    pub view: CharterView,
+    pub answers: Vec<Option<Answer>>,
+}
+
+impl Sealed {
+    pub fn read(sealed: &SealedCharter, trust: &dyn Trust, wall_secs: u64) -> Result<Self, CharterFault> {
+        let view = CharterView::read(&sealed.charter, trust)?;
+        let mut answers: Vec<Option<Answer>> = vec![None; view.len()];
+        for acceptance in &sealed.acceptances {
+            let answer = read_acceptance(&view, acceptance, trust, wall_secs)?;
+            let member = answer.member;
+            if answers[member].is_some() {
+                return fault(format!("{} answered twice", view.name(member)));
+            }
+            answers[member] = Some(answer);
+        }
+        let sealed = Self { view, answers };
+        if !sealed.is_member(sealed.view.leader_of(1)) {
+            return fault("the first machine of the order leads the epoch and has to accept its own charter");
+        }
+        let members = sealed.members().count();
+        if members < MIN_MEMBERS {
+            return fault(format!("{members} machine accepted; an epoch has {MIN_MEMBERS} members at the least"));
+        }
+        Ok(sealed)
+    }
+
+    /// Whether machine `member` is a member from the epoch's start: it
+    /// answered, and accepted.
+    pub fn is_member(&self, member: usize) -> bool {
+        self.answers.get(member).and_then(Option::as_ref).is_some_and(|answer| answer.accepted)
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.view.len()).filter(|member| self.is_member(*member))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::chain::fake;
+    use crate::crypto::BusKey;
+    use crate::proto::{Frame, Member};
+
+    pub(crate) const NAMES: [&str; 3] = ["Embra", "Aspen", "Cerulean"];
+
+    /// A charter of `names`, the first leading, in the fake trust's terms.
+    pub(crate) fn charter_of(names: &[&str]) -> Charter {
+        Charter {
+            epoch_id: vec![3; 16],
+            name: "atlas".to_string(),
+            goal: "Map the three archives and say where they disagree.".to_string(),
+            members: names
+                .iter()
+                .map(|name| {
+                    let ca = fake::ca(name);
+                    Member {
+                        instance: (*name).to_string(),
+                        ca_key_sha256: Sha256::digest(&ca).to_vec(),
+                        ca_certificate: ca,
+                        soul_sha256: vec![7; 32],
+                    }
+                })
+                .collect(),
+            order: (0..names.len() as u32).collect(),
+            turn_bound: 30,
+            frame: Some(Frame::default()),
+            formed_wall_ms: 1_784_505_600_000,
+        }
+    }
+
+    /// The answer of machine `member` to `view`, signed as the fake trust
+    /// signs: its start is its number, its bus key that of its seed.
+    pub(crate) fn answer_of(view: &CharterView, member: usize, accepted: bool, verdict: Verdict) -> Acceptance {
+        let name = view.name(member);
+        let start = member as u64 + 1;
+        let leaf = fake::leaf(name, start);
+        let bus = BusKey::from_seed(&[member as u8 + 1; 32]).public();
+        let key = KeyRecord {
+            start_id: start,
+            bus_public_key: bus.to_vec(),
+            voucher: fake::sign(&leaf, &voucher_message(&view.epoch, StartId(start), &bus)),
+            leaf_certificate: leaf.clone(),
+            charter_sha256: view.sha256.to_vec(),
+        };
+        let clearance = Clearance {
+            verdict: verdict as i32,
+            rationale: "The goal is within what this soul allows.".to_string(),
+            soul_lines: Vec::new(),
+            judge: "anthropic fable-5.2".to_string(),
+            judged_wall_ms: 1_784_505_601_000,
+        };
+        let signed = AcceptanceBody {
+            charter_sha256: view.sha256.to_vec(),
+            member: member as u32,
+            accepted,
+            clearance: Some(clearance),
+            key: Some(key),
+        }
+        .encode_to_vec();
+        Acceptance { signature: fake::sign(&leaf, &acceptance_message(&signed)), signed }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{NAMES, answer_of, charter_of};
+    use super::*;
+    use crate::chain::fake::{self, FakeTrust};
+    use crate::proto::KindDecl;
+
+    fn view() -> CharterView {
+        CharterView::read(&charter_of(&NAMES).encode_to_vec(), &FakeTrust).unwrap()
+    }
+
+    /// A charter is read with its hash, each machine's key, and who leads
+    /// each term: the order's next, round and round, one machine a term.
+    #[test]
+    fn a_charter_is_read_with_its_hash_its_machines_and_who_leads_each_term() {
+        let mut charter = charter_of(&NAMES);
+        charter.order = vec![1, 2, 0];
+        let bytes = charter.encode_to_vec();
+        let view = CharterView::read(&bytes, &FakeTrust).unwrap();
+        assert_eq!(view.sha256, charter_hash(&bytes));
+        assert_eq!(view.epoch, EpochId([3; 16]));
+        assert_eq!(view.len(), 3);
+        assert_eq!(view.name(2), "Cerulean");
+        assert_eq!(view.index_of(&view.fps[1]), Some(1));
+        assert_eq!(view.index_of(&KeyFp([0; 32])), None);
+        assert_eq!((1..=7).map(|term| view.leader_of(term)).collect::<Vec<_>>(), [1, 2, 0, 1, 2, 0, 1]);
+        assert_ne!(charter_hash(&bytes), charter_hash(&charter_of(&["Embra", "Aspen"]).encode_to_vec()));
+    }
+
+    /// One way a charter is wrong: what the refusal says first, and the
+    /// change that makes a good charter wrong that way.
+    type Wrong = (&'static str, Box<dyn Fn(&mut Charter)>);
+
+    /// A charter an epoch cannot start from is refused with what is wrong.
+    #[test]
+    fn a_charter_an_epoch_cannot_start_from_is_refused_with_what_is_wrong() {
+        let faults: Vec<Wrong> = vec![
+            ("the charter's epoch id is not 16 bytes", Box::new(|c| c.epoch_id = vec![1; 8])),
+            ("the epoch's name is 1 to 64 bytes", Box::new(|c| c.name = " ".into())),
+            ("the epoch's name is 1 to 64 bytes", Box::new(|c| c.name = "two\nlines".into())),
+            ("the epoch's goal is 1 to 8192 bytes", Box::new(|c| c.goal = "g".repeat(8193))),
+            ("the charter names 1 machines; an epoch has 2 to 16", Box::new(|c| c.members.truncate(1))),
+            ("machine 2: an instance's name is a letter or a digit", Box::new(|c| c.members[1].instance = "Aspen two".into())),
+            ("the name aspen is there twice", Box::new(|c| c.members[2].instance = "aspen".into())),
+            ("Aspen: its CA certificate does not read", Box::new(|c| c.members[1].ca_certificate = b"nothing".to_vec())),
+            ("Aspen: the key named is not the key in its CA certificate", Box::new(|c| c.members[1].ca_key_sha256 = vec![0; 32])),
+            ("Cerulean: its soul's seal is not 32 bytes", Box::new(|c| c.members[2].soul_sha256 = vec![7; 31])),
+            ("the order names every machine once", Box::new(|c| c.order = vec![0, 1, 1])),
+            ("the order names every machine once", Box::new(|c| c.order = vec![0, 1])),
+            ("the bound is a number of swarm turns an hour", Box::new(|c| c.turn_bound = 0)),
+            ("the charter has no frame", Box::new(|c| c.frame = None)),
+            ("the charter's frame is the frame's version 0", Box::new(|c| c.frame.as_mut().unwrap().version = 1)),
+            (
+                "kind \"task\" is built in",
+                Box::new(|c| c.frame.as_mut().unwrap().kinds.push(KindDecl { name: "task".into(), max_bytes: 1, meaning: "m".into(), ..Default::default() })),
+            ),
+        ];
+        for (says, change) in faults {
+            let mut charter = charter_of(&NAMES);
+            change(&mut charter);
+            let Err(CharterFault(why)) = CharterView::read(&charter.encode_to_vec(), &FakeTrust) else { panic!("{says}: refused") };
+            assert!(why.starts_with(says), "{why}");
+        }
+        // Two machines with one CA key: one machine named twice.
+        let mut charter = charter_of(&NAMES);
+        charter.members[2].ca_certificate = charter.members[1].ca_certificate.clone();
+        charter.members[2].ca_key_sha256 = charter.members[1].ca_key_sha256.clone();
+        let Err(CharterFault(why)) = CharterView::read(&charter.encode_to_vec(), &FakeTrust) else { panic!("refused") };
+        assert_eq!(why, "Cerulean: its CA key is another machine's too");
+        assert!(matches!(CharterView::read(&[0xff; 9], &FakeTrust), Err(CharterFault(why)) if why.starts_with("the charter does not read")));
+    }
+
+    /// A machine's answer is its own over this charter: signed by the key
+    /// of a certificate of its own CA, with the start's bus key vouched for
+    /// by the same key. Any other answer is refused with what is wrong.
+    #[test]
+    fn a_machines_answer_is_its_own_over_this_charter() {
+        let view = view();
+        let good = answer_of(&view, 1, true, Verdict::Allow);
+        let answer = read_acceptance(&view, &good, &FakeTrust, 0).expect("Aspen's answer");
+        assert_eq!((answer.member, answer.accepted), (1, true));
+        assert_eq!(answer.clearance.judge, "anthropic fable-5.2");
+
+        let change = |edit: &dyn Fn(&mut AcceptanceBody), resign_as: Option<&str>| {
+            let mut body = AcceptanceBody::decode(good.signed.as_slice()).unwrap();
+            edit(&mut body);
+            let signed = body.encode_to_vec();
+            let signature = match resign_as {
+                Some(machine) => fake::sign(&fake::leaf(machine, 2), &acceptance_message(&signed)),
+                None => good.signature.clone(),
+            };
+            read_acceptance(&view, &Acceptance { signed, signature }, &FakeTrust, 0).unwrap_err().0
+        };
+        assert_eq!(change(&|b| b.accepted = false, None), "Aspen's answer is not signed by its certificate's key", "altered after it was signed");
+        assert_eq!(change(&|b| b.charter_sha256 = vec![0; 32], Some("Aspen")), "Aspen's answer is to another charter");
+        assert_eq!(change(&|b| b.member = 9, Some("Aspen")), "an answer of machine 9, which the charter does not name");
+        assert_eq!(
+            change(&|b| b.member = 2, Some("Aspen")),
+            "Cerulean's certificate does not chain to the CA key the charter names for it",
+            "Aspen answers in Cerulean's place"
+        );
+        assert_eq!(
+            change(&|b| b.key.as_mut().unwrap().bus_public_key = vec![9; 32], Some("Aspen")),
+            "Aspen's bus key is not vouched for by its certificate's key"
+        );
+        assert_eq!(change(&|b| b.key.as_mut().unwrap().charter_sha256 = vec![0; 32], Some("Aspen")), "Aspen's key record is not of this charter");
+        assert_eq!(change(&|b| b.clearance = None, Some("Aspen")), "Aspen's answer lacks its key or its clearance");
+        assert_eq!(
+            change(&|b| b.clearance.as_mut().unwrap().verdict = Verdict::Refuse as i32, Some("Aspen")),
+            "Aspen accepted a charter its soul did not clear"
+        );
+        let refused = answer_of(&view, 1, false, Verdict::Refuse);
+        assert!(!read_acceptance(&view, &refused, &FakeTrust, 0).unwrap().accepted, "a refusal is an answer too");
+        for joins in [Verdict::Escalate, Verdict::Unjudged] {
+            assert!(read_acceptance(&view, &answer_of(&view, 1, true, joins), &FakeTrust, 0).unwrap().accepted, "{joins:?}");
+        }
+    }
+
+    /// A sealed charter has its leader and one member more at the least.
+    /// Whoever refused or did not answer is no member, and keeps its
+    /// number.
+    #[test]
+    fn a_sealed_charter_has_its_leader_and_one_more_and_who_refused_is_no_member() {
+        let view = view();
+        let seal = |answers: Vec<Acceptance>| Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: answers }, &FakeTrust, 0);
+
+        let sealed = seal(vec![
+            answer_of(&view, 0, true, Verdict::Allow),
+            answer_of(&view, 1, false, Verdict::Refuse),
+            answer_of(&view, 2, true, Verdict::Unjudged),
+        ])
+        .expect("the leader and Cerulean");
+        assert_eq!(sealed.members().collect::<Vec<_>>(), [0, 2], "Aspen refused and keeps the number 1");
+        assert!(!sealed.is_member(1) && !sealed.is_member(9));
+
+        let two = seal(vec![answer_of(&view, 0, true, Verdict::Allow), answer_of(&view, 2, true, Verdict::Allow)]).expect("one did not answer");
+        assert_eq!(two.members().collect::<Vec<_>>(), [0, 2]);
+
+        assert_eq!(
+            seal(vec![answer_of(&view, 1, true, Verdict::Allow), answer_of(&view, 2, true, Verdict::Allow)]).unwrap_err().0,
+            "the first machine of the order leads the epoch and has to accept its own charter"
+        );
+        assert_eq!(
+            seal(vec![answer_of(&view, 0, true, Verdict::Allow), answer_of(&view, 1, false, Verdict::Refuse)]).unwrap_err().0,
+            "1 machine accepted; an epoch has 2 members at the least"
+        );
+        assert_eq!(
+            seal(vec![answer_of(&view, 0, true, Verdict::Allow), answer_of(&view, 1, true, Verdict::Allow), answer_of(&view, 1, true, Verdict::Allow)])
+                .unwrap_err()
+                .0,
+            "Aspen answered twice"
+        );
+    }
+
+    /// The same checks with real certificates: a machine's answer is signed
+    /// by the key of a certificate of its own CA, and no other machine's
+    /// certificate answers in its place.
+    #[test]
+    fn with_real_certificates_a_machines_answer_is_its_certificates() {
+        use crate::chain::X509;
+        use crate::chain::test_support::{Ca, NOW, sign};
+        use crate::crypto::BusKey;
+        use crate::proto::{Frame, Member};
+
+        let cas = [Ca::new(&["localhost"]), Ca::new(&["localhost"])];
+        let charter = Charter {
+            epoch_id: vec![3; 16],
+            name: "atlas".into(),
+            goal: "A goal.".into(),
+            members: ["Embra", "Aspen"]
+                .iter()
+                .zip(&cas)
+                .map(|(name, ca)| Member {
+                    instance: (*name).to_string(),
+                    ca_key_sha256: crate::chain::key_fp(&ca.der()).unwrap().0.to_vec(),
+                    ca_certificate: ca.der(),
+                    soul_sha256: vec![7; 32],
+                })
+                .collect(),
+            order: vec![0, 1],
+            turn_bound: 12,
+            frame: Some(Frame::default()),
+            formed_wall_ms: 0,
+        };
+        let view = CharterView::read(&charter.encode_to_vec(), &X509).expect("a charter of two real machines");
+
+        let answer_by = |ca: &Ca, member: u32| {
+            let (leaf, key) = ca.peer();
+            let bus = BusKey::from_seed(&[5; 32]).public();
+            let record = KeyRecord {
+                start_id: 9,
+                bus_public_key: bus.to_vec(),
+                voucher: sign(&key, &voucher_message(&view.epoch, StartId(9), &bus)),
+                leaf_certificate: leaf,
+                charter_sha256: view.sha256.to_vec(),
+            };
+            let signed = AcceptanceBody {
+                charter_sha256: view.sha256.to_vec(),
+                member,
+                accepted: true,
+                clearance: Some(Clearance { verdict: Verdict::Allow as i32, ..Default::default() }),
+                key: Some(record),
+            }
+            .encode_to_vec();
+            Acceptance { signature: sign(&key, &acceptance_message(&signed)), signed }
+        };
+        assert!(read_acceptance(&view, &answer_by(&cas[1], 1), &X509, NOW).is_ok(), "Aspen's own certificate");
+        assert_eq!(
+            read_acceptance(&view, &answer_by(&cas[0], 1), &X509, NOW).unwrap_err().0,
+            "Aspen's certificate does not chain to the CA key the charter names for it",
+            "Embra's certificate answers in Aspen's place"
+        );
+    }
+}
