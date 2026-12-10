@@ -10,6 +10,8 @@ Every interaction with embraOS happens in a persistent session. Sessions survive
 
 A turn runs on when the console that started it goes away (a phone that loses its connection, a browser tab that is reloaded). A console that attaches to the session while the turn runs is told so: when the turn began, with which message, and how many of its model calls are done. It shows the turn as running, so Esc, `/stop` and the phone's stop button end it from there, and it receives the turn's reply when the turn ends. No briefing is started beside a running turn.
 
+One turn runs at a time on an instance. A message sent while another turn runs (another console's, a reminder's or a cron job's) waits for it and is told so; it starts once that turn is saved, so it reads what that turn wrote. A `/stop` typed at any console ends the turn that runs, whichever console started it.
+
 You can run multiple named sessions for different contexts:
 
 ```

@@ -244,6 +244,15 @@ pub(super) async fn handle_slash_command(
             // Thinking frame tells the consoles that something runs, which
             // is when Esc and the phone's stop button send a stop.
             let msg = if guardian_runs_the_check(args) {
+                // The check is a model call like a turn's, and waits for
+                // the gate like one: no turn runs beside it.
+                if let Some(holder) = ctx.turns.gate.held_by() {
+                    send_msg(tx, holder.told_to_one_who_waits().to_string()).await;
+                    // Busy while it waits, so that this console's stop
+                    // reaches the turn that runs.
+                    send_thinking(tx, true, "").await;
+                }
+                let _pass = ctx.turns.gate.enter(Holder::Check).await;
                 let (in_turn_guard, mut stop_check) = begin_turn(&ctx.in_turn, stop_rx, "guardian");
                 send_thinking(tx, true, GUARDIAN_CHECK_LABEL).await;
                 let msg = crate::guardian::handle_guardian_slash(args, db, stop_check.triggered()).await;
@@ -314,11 +323,17 @@ pub(super) async fn handle_slash_command(
             }
         }
         "/stop" => {
-            // In-band /stop can only ever be READ when no turn is running
-            // (the Converse loop is parked during a turn — that's why the
-            // real stop path is the out-of-band StopTurn unary the clients
-            // fire). Reaching here means there is nothing to stop.
-            send_msg(tx, "No turn in flight — nothing to stop. (While a turn is running, Esc on the console or the ■ button on mobile stops it.)".to_string()).await;
+            // A typed /stop is read by a stream whose own turn is not
+            // running: the Converse loop is parked during one, which is why
+            // a console's stop is the out-of-band StopTurn call. Another
+            // stream's turn may run all the same (a reminder's or a job's on
+            // the console that holds the notifications, another console's),
+            // and then the stop is for that one.
+            if raise_stop(in_turn, &ctx.turns.stop) {
+                send_msg(tx, "Stopping the turn that is running.".to_string()).await;
+            } else {
+                send_msg(tx, "No turn in flight — nothing to stop. (While a turn is running, Esc on the console or the ■ button on mobile stops it.)".to_string()).await;
+            }
         }
         "/sessions" => {
             // Subcommand parse (the /guardian split_once pattern): the

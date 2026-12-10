@@ -2621,6 +2621,7 @@ mod key_setup_model_step_tests {
                 pending_backup_restore: Arc::new(Mutex::new(None)),
                 license: license::Gate::without_a_text(),
                 login: Arc::new(super::login::Flow::nowhere()),
+                turns: Turns::for_a_test(),
             };
             let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
             handle_provider_command(arg, &tx, &ctx).await;
@@ -2657,6 +2658,7 @@ mod key_setup_model_step_tests {
             pending_backup_restore: Arc::new(Mutex::new(None)),
             license: license::Gate::without_a_text(),
             login: Arc::new(super::login::Flow::nowhere()),
+            turns: Turns::for_a_test(),
         };
         // The switch: refused, with the way to a model.
         let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);

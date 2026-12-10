@@ -234,8 +234,9 @@ struct Rig {
     traces: Kept,
     config: Config,
     ctx: ServiceCtx,
-    /// The operator's stop: a turn in flight sees the counter move.
-    stop_tx: watch::Sender<u64>,
+    /// The operator's stop: a turn in flight sees the counter move. It is
+    /// the context's own (`ctx.turns.stop`), so a typed `/stop` moves it too.
+    stop_tx: Arc<watch::Sender<u64>>,
     stop_rx: watch::Receiver<u64>,
 }
 
@@ -272,6 +273,8 @@ impl Rig {
 
         let mut sessions = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
         sessions.active_session = Some(SESSION.to_string());
+        let turns = Turns::for_a_test();
+        let (stop_tx, stop_rx) = (turns.stop.clone(), turns.stop.subscribe());
         let ctx = ServiceCtx {
             db: Arc::new(WardsonDbClient::from_url(&server.uri())),
             session_mgr: Arc::new(RwLock::new(sessions)),
@@ -283,8 +286,8 @@ impl Rig {
             pending_backup_restore: Arc::new(Mutex::new(None)),
             license: license::Gate::without_a_text(),
             login: Arc::new(super::login::Flow::nowhere()),
+            turns,
         };
-        let (stop_tx, stop_rx) = watch::channel(0u64);
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }
     }
 
@@ -1666,4 +1669,91 @@ async fn a_console_that_attaches_to_a_quiet_session_is_told_of_no_turn() {
         "{frames:?}"
     );
     assert!(!frames.iter().any(|f| matches!(f, ResponseType::Thinking(t) if t.is_thinking)), "{frames:?}");
+}
+
+/// Two messages that arrive together are two turns, one after the other.
+/// The second waits at the gate until the first is saved, is told that it
+/// waits, and asks the model with the first exchange in front of its own.
+/// Before the gate (`turn_gate`) each read the history the other had not
+/// written yet, and the mark that a turn runs was cleared by the one that
+/// ended first.
+#[tokio::test]
+async fn two_turns_never_run_at_once_and_the_second_reads_what_the_first_saved() {
+    let rig = Rig::new().await;
+    rig.then(says("One.")).then(says("Two."));
+
+    let (first, second) = tokio::join!(rig.say("first one"), rig.say("second one"));
+
+    assert_eq!(dones(&first), ["One."]);
+    assert_eq!(dones(&second), ["Two."]);
+    assert_eq!(
+        said(&second),
+        ["A turn is running on this instance. Yours starts after it."],
+        "the one that waits is told so, once"
+    );
+    assert_eq!(said(&first), [] as [&str; 0], "the first waited for nobody");
+    assert!(
+        matches!(&second[..2], [ResponseType::System(_), ResponseType::Thinking(t)] if t.is_thinking && t.name.is_empty()),
+        "and its console shows it as busy while it waits, so that a stop from there is sent: {second:?}"
+    );
+
+    let asked = rig.asked().await;
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        conversation(&asked[0]),
+        [json!({"role": "user", "content": "first one"})],
+        "the first turn's call: its own message alone"
+    );
+    assert_eq!(
+        conversation(&asked[1]),
+        [
+            json!({"role": "user", "content": "first one"}),
+            json!({"role": "assistant", "content": "One."}),
+            json!({"role": "user", "content": "second one"}),
+        ],
+        "the second turn's call: the first exchange, read after its save"
+    );
+    assert_eq!(
+        rig.saved(),
+        rows(&[("user", "first one"), ("assistant", "One."), ("user", "second one"), ("assistant", "Two.")])
+    );
+    assert!(!rig.ctx.in_turn.load(Ordering::SeqCst), "no turn is marked as running after both");
+    assert_eq!(rig.ctx.turns.gate.held_by(), None, "and the gate is free");
+}
+
+/// A `/stop` typed at a console whose own stream is idle reaches the turn
+/// that another stream runs: a reminder's or a job's on the console that
+/// holds the notifications, another console's. It was answered "nothing to
+/// stop" while that turn ran on. The deadline is one no loaded machine
+/// reaches when the stop is heard.
+#[tokio::test]
+async fn a_typed_stop_ends_a_turn_that_another_stream_runs() {
+    let rig = Rig::new().await;
+    rig.then_holds();
+
+    let typed_stop = async {
+        rig.script.held.notified().await;
+        rig.command("/stop", "").await
+    };
+    let (frames, stop_frames) = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(rig.say("wait for it"), typed_stop)
+    })
+    .await
+    .expect("the typed stop ends the held call");
+
+    assert_eq!(said(&stop_frames), ["Stopping the turn that is running."]);
+    assert_eq!(dones(&frames), [""]);
+    let told = complaints(&frames);
+    assert!(told.iter().any(|m| m.contains("stopped by operator")), "{told:?}");
+    assert_eq!(
+        rig.saved(),
+        [row("user", "wait for it"), row("assistant", crate::sessions::model_view::OPERATOR_STOP_MARKER)]
+    );
+
+    // With nothing running the same command says so, and arms no stop for
+    // the turn that comes next.
+    let idle = rig.command("/stop", "").await;
+    assert!(said(&idle).iter().all(|m| m.starts_with("No turn in flight")) && said(&idle).len() == 1, "{idle:?}");
+    rig.then(says("Four."));
+    assert_eq!(dones(&rig.say("two plus two?").await), ["Four."]);
 }

@@ -12,6 +12,7 @@ mod network;
 mod provider_setup;
 mod slash;
 mod turn;
+mod turn_gate;
 mod theme;
 mod font;
 mod update;
@@ -26,6 +27,7 @@ use learning_loop::*;
 pub(crate) use provider_setup::*;
 use slash::*;
 pub(crate) use turn::*;
+use turn_gate::{Holder, TurnGate, Turns};
 pub(crate) use update::SetupCommands;
 // The updater as the brain runs it: the operator's commands here, and the
 // update check the brain keeps (`update_check`).
@@ -135,6 +137,9 @@ pub struct BrainGrpcService {
     /// needed. Out-of-band on purpose: the Converse loop awaits each turn
     /// inline, so anything sent on the stream parks behind the turn.
     stop_generation: Arc<watch::Sender<u64>>,
+    /// One turn at a time, across every stream (`turn_gate`): a turn holds
+    /// it from its start through its save.
+    turn_gate: Arc<TurnGate>,
     /// Cross-stream onboarding-stage signal (Setup → Learning →
     /// Operational, carried as `OperatingMode as i32`). Each `converse`
     /// call spawns its own task; while the soul is unsealed every attached
@@ -186,6 +191,7 @@ impl BrainGrpcService {
             pending_backup_restore: Arc::new(Mutex::new(None)),
             onboarding_stage: Arc::new(stage_tx),
             stop_generation: Arc::new(watch::channel(0u64).0),
+            turn_gate: TurnGate::new(),
         }
     }
 }
@@ -215,6 +221,7 @@ impl BrainService for BrainGrpcService {
         let pending_backup_restore = self.pending_backup_restore.clone();
         let onboarding_stage = self.onboarding_stage.clone();
         let stop_rx = self.stop_generation.subscribe();
+        let turns = Turns { gate: self.turn_gate.clone(), stop: self.stop_generation.clone() };
 
         tokio::spawn(async move {
             let mut config_tz = config_tz;
@@ -230,6 +237,7 @@ impl BrainService for BrainGrpcService {
                 pending_backup_restore: pending_backup_restore.clone(),
                 license: license::Gate::machine(),
                 login: Arc::new(login::Flow::machine()),
+                turns,
             };
 
             // Before a session (the wizard and Learning Mode below) a
@@ -564,15 +572,7 @@ impl BrainService for BrainGrpcService {
     }
 
     async fn stop_turn(&self, _request: Request<StopTurnRequest>) -> Result<Response<StopTurnResponse>, Status> {
-        // Bump the stop generation only while a turn is in flight — an
-        // idle press must not arm a stop for the NEXT turn (each turn
-        // snapshots the counter at start, so a pre-turn bump would be
-        // invisible anyway; the in_turn check makes the reply honest).
-        let was_in_turn = self.in_turn.load(Ordering::SeqCst);
-        if was_in_turn {
-            self.stop_generation.send_modify(|v| *v += 1);
-            info!(target: "dispatch", "operator stop requested — signalling in-flight turn");
-        }
+        let was_in_turn = raise_stop(&self.in_turn, &self.stop_generation);
         Ok(Response::new(StopTurnResponse { was_in_turn }))
     }
 
@@ -918,6 +918,9 @@ struct ServiceCtx {
     /// The console login's question on this console (`login::Flow`): the
     /// door before a session holds the same one.
     login: Arc<login::Flow>,
+    /// The gate every turn goes through and the operator's stop: the
+    /// service's own, the same on every stream.
+    turns: Turns,
 }
 
 /// One request a console sent, in the operational loop.

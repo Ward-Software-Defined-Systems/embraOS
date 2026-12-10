@@ -44,6 +44,7 @@ async fn handle_turn(
         pending_backup_restore,
         license: the_license,
         login: _,
+        turns,
     } = ctx;
     let self_in_turn = in_turn.clone();
     match req.request_type {
@@ -113,6 +114,31 @@ async fn handle_turn(
                 }
                 None => {}
             }
+
+            // One turn at a time (`turn_gate`): the gate is held from here
+            // to the end of this arm, through the save and a delete's
+            // execution, on every way out. An answer to a setup step or to
+            // a restore's confirmation, above, is no turn and waits for
+            // none. The stop observer is taken after the wait
+            // (`begin_turn`, below), so a stop that ended the turn before
+            // this one does not end this one.
+            if let Some(holder) = turns.gate.held_by() {
+                send_system(tx, holder.told_to_one_who_waits().to_string(), SystemMessageType::Info).await;
+                // Shown as busy while it waits: a console sends its stop
+                // (Esc, the phone's button) only while it is told that
+                // something runs, and the stop is for the turn that does.
+                // The name is left out; a console keeps the one it has.
+                let _ = tx
+                    .send(Ok(ConversationResponse {
+                        response_type: Some(conversation_response::ResponseType::Thinking(ThinkingState {
+                            is_thinking: true,
+                            name: String::new(),
+                            current_tool: String::new(),
+                        })),
+                    }))
+                    .await;
+            }
+            let _pass = turns.gate.enter(Holder::Turn).await;
 
             // Guided /sessions delete flow. AwaitingKickoff: this message
             // IS the kickoff synthetic the slash arm just dispatched —
@@ -2118,6 +2144,23 @@ impl Drop for InTurnGuard {
         self.0.store(false, Ordering::SeqCst);
         activity::emit(activity::Event::TurnEnded);
     }
+}
+
+/// The operator's stop, from wherever it comes: the `StopTurn` call a
+/// console sends on Esc and the phone's button, and a `/stop` typed at a
+/// console whose own stream is idle while another stream's turn runs.
+///
+/// The counter moves only while a turn is marked as running, and the answer
+/// says whether one was: an idle press must not arm a stop for the next
+/// turn (a turn takes the counter's value at its start, so it would not see
+/// one either), and the reply stays honest.
+pub(super) fn raise_stop(in_turn: &AtomicBool, stop: &watch::Sender<u64>) -> bool {
+    let was_in_turn = in_turn.load(Ordering::SeqCst);
+    if was_in_turn {
+        stop.send_modify(|v| *v += 1);
+        info!(target: "dispatch", "operator stop requested — signalling in-flight turn");
+    }
+    was_in_turn
 }
 
 /// The two halves of the operator stop, handed to a loop that starts turns
