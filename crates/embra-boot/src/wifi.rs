@@ -666,7 +666,11 @@ mod tests {
     /// The kernel is built with the patches of `buildroot/patches/linux`.
     /// Each is one upstream commit and says which: a line of the pinned
     /// kernel that has taken a commit since drops its patch, and nobody can
-    /// tell which that is from a patch that does not name it.
+    /// tell which that is from a patch that does not name it. A stable
+    /// release can take a commit for the files the pinned line has and
+    /// leave out a file only these patches bring: the patch is then that
+    /// commit's hunks for the file alone, and its `Part:` line names the
+    /// stable commit that carries the rest.
     #[test]
     fn every_kernel_patch_is_an_upstream_commit_that_names_itself() {
         let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../buildroot");
@@ -685,6 +689,11 @@ mod tests {
                 "{name}: an Upstream line with the commit of its first line"
             );
             assert!(text.contains("\nSigned-off-by: "), "{name}: the upstream sign-offs are kept");
+            if let Some(at) = text.find("\nPart: ") {
+                let part = &text[at..at + text[at..].find("\n---\n").unwrap_or(text.len() - at)];
+                let stable = part.split(|c: char| !c.is_ascii_hexdigit()).any(|w| w.len() == 40 && w != commit);
+                assert!(stable, "{name}: a patch that carries part of its commit names the stable commit that carries the rest");
+            }
             driver_file_added |= text.contains("\n+++ b/drivers/net/wireless/realtek/rtw89/rtw8852au.c\n");
         }
         // The driver these patches bring is asked for in the fragment, and

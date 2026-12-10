@@ -322,6 +322,10 @@ CONFIG_RTW89_8852BU=m
 # adapter that came with 7.0). Two more of that series are in 6.18.67
 # already, and two, the transmit-status handling for USB, do not apply to
 # it and are left out; the chips 6.18 drives over USB run without them too.
+# A nineteenth is the part of a later commit for this driver alone: the
+# probe passes the driver's own information when a device's id has none.
+# 6.18.66 took that commit for the drivers 6.18 has, and its Part: line
+# names the stable commit.
 # The line is read back like every line here, so a kernel built without the
 # patches stops the image build. A kernel pin that moves to a line with the
 # driver drops the patches and keeps this line.
