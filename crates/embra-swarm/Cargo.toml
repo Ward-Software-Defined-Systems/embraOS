@@ -14,3 +14,12 @@ embra-common = { path = "../embra-common" }
 prost = { workspace = true }
 ring = "0.17"
 sha2 = { workspace = true }
+# X.509 for one question: does this certificate chain to the CA key a member
+# was admitted with. The certificate types and the verifier rustls itself
+# uses, with no TLS around them.
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
+
+[dev-dependencies]
+# The tests mint the CAs and the certificates trustd would.
+rcgen = { workspace = true }

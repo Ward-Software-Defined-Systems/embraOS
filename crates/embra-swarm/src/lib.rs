@@ -10,12 +10,16 @@
 //!
 //! The wire's messages are `embra_common::proto::swarm` (`proto/swarm.proto`).
 
+pub mod chain;
 pub mod crypto;
 pub mod id;
 pub mod time;
 pub mod wire;
 
 pub use embra_common::proto::swarm as proto;
+
+/// The members an epoch has at most.
+pub const MAX_MEMBERS: usize = 16;
 
 #[cfg(test)]
 mod source_guards {
@@ -34,13 +38,12 @@ mod source_guards {
         out
     }
 
-    /// The code of a file without its tests and without this module: a
-    /// test may read a file, and this module names what it looks for.
-    fn code(name: &str, text: &str) -> String {
-        if name == "lib.rs" {
-            return text.split("#[cfg(test)]").next().unwrap_or_default().to_string();
-        }
-        text.split("#[cfg(test)]\nmod tests").next().unwrap_or_default().to_string()
+    /// The code of a file: what stands before its first test-only item.
+    /// The tests and what supports them are at each file's end, and they
+    /// may read a file or draw a random number (this module among them:
+    /// it names what it looks for).
+    fn code(text: &str) -> &str {
+        text.split("#[cfg(test)]").next().unwrap_or_default()
     }
 
     /// The protocol is handed the time and what arrived, and hands back
@@ -50,7 +53,8 @@ mod source_guards {
     #[test]
     fn the_protocol_core_reads_no_clock_and_opens_nothing() {
         for (name, text) in sources() {
-            let code = code(&name, &text);
+            let code = code(&text);
+            assert!(code.len() > 200, "{name}: its code is read");
             for forbidden in ["Instant::now", "SystemTime::now", "std::fs", "std::net", "std::thread", "std::env", "SystemRandom"] {
                 assert!(!code.contains(forbidden), "{name} uses {forbidden}");
             }

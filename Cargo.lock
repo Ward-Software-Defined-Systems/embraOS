@@ -1612,7 +1612,10 @@ version = "0.32.0-phase2"
 dependencies = [
  "embra-common",
  "prost",
+ "rcgen",
  "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
  "sha2",
 ]
 
