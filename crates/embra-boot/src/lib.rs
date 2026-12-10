@@ -15,7 +15,10 @@
 //! a root filesystem to, and what a virtual machine's own GPU offers its
 //! guest, which embrad asks of the card. So has disk encryption: what a
 //! volume is, the mappings STATE and DATA are opened as, and the one builder
-//! of a cryptsetup call. No runtime
+//! of a cryptsetup call. So has the swarm (experimental): the ports and the
+//! group its service speaks on, where its files are, the operator's setting
+//! and embrad's record of the service; and the web console's two pages, with
+//! the URLs the banner prints for each. No runtime
 //! and no dependency but `libc`: embra-init runs it from the initramfs,
 //! before anything else exists.
 
@@ -49,6 +52,8 @@ pub mod web_token;
 pub mod wifi;
 pub mod state;
 pub mod status;
+pub mod swarm;
+pub mod web;
 
 pub use clock::ClockStatus;
 pub use cmdline::{BootMode, Cmdline, CmdlineError, KioskGpu, KioskMode, KioskPaint, TimeServer};

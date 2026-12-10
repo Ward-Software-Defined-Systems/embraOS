@@ -125,6 +125,11 @@ CONFIG_DRM_XE_DISPLAY=y
 # `embra.gpu=0` loads no module and keeps it on VMware too.
 CONFIG_DRM_VMWGFX=m
 CONFIG_IPV6=y
+# The swarm's bus (experimental; crates/embra-swarmd) joins a multicast
+# group on every card, and the kernel's IGMP is this symbol's. Both base
+# configurations set it; it is named here so that the read-back holds an
+# image to it.
+CONFIG_IP_MULTICAST=y
 CONFIG_NF_CONNTRACK=y
 CONFIG_NF_NAT=y
 CONFIG_NETFILTER_XTABLES=y

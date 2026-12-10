@@ -213,11 +213,7 @@ pub struct ConsoleUrl<'a> {
 /// QEMU's user-network address gets no line: it is unreachable from outside
 /// the VM.
 pub fn console_urls<'a>(token: &str, leases: &'a [Lease]) -> Vec<ConsoleUrl<'a>> {
-    let mut urls = vec![ConsoleUrl { url: format!("https://localhost:3345/embraOS?token={token}"), lease: None }];
-    for lease in leases.iter().filter(|l| l.ip != QEMU_USER_IP) {
-        urls.push(ConsoleUrl { url: format!("https://{}:3345/embraOS?token={token}", lease.ip), lease: Some(lease) });
-    }
-    urls
+    crate::web::page_urls(crate::web::Page::Console, token, leases)
 }
 
 /// How a card is configured.

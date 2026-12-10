@@ -1,0 +1,368 @@
+syntax = "proto3";
+package embra.swarm;
+
+// The swarm's wire (experimental): what the embraOS instances of one epoch
+// send each other, on the bus (a multicast group) and on links (TLS between
+// two members), and what each keeps in its log. crates/embra-swarm reads and
+// writes it; crates/embra-swarmd carries it.
+//
+// A datagram's 40-byte header is fixed bytes and no message of this file
+// (crates/embra-swarm/src/wire.rs): it is read before anything is trusted,
+// and it is the seal's associated data. What follows it is of this file.
+//
+// What is signed is signed as bytes. `Signed.body` and `Envelope.body` hold
+// the encoded message as its author wrote it; a receiver verifies those
+// bytes and never a re-encoding, since protobuf has no canonical form.
+
+// ---------------------------------------------------------------------------
+// The bus
+
+// A message and its author's signature: Ed25519 by the bus key of the start
+// that wrote it, over a context string and `body`.
+message Signed {
+  bytes body = 1;
+  bytes signature = 2;
+}
+
+// What an instance says of itself to whoever listens, in the clear. A claim
+// and nothing more: it fills the list an operator invites from, and the
+// pairing is what authenticates. It carries no address (a receiver takes the
+// datagram's source) and no soul seal (the pairing exchanges it).
+message Beacon {
+  uint32 protocol = 1;
+  string instance = 2;          // the instance's name
+  bytes ca_key_sha256 = 3;      // SHA-256 of its machine's CA public key (the SubjectPublicKeyInfo)
+  uint32 link_port = 4;
+  fixed64 start_id = 5;         // drawn at each start of the service
+  bytes bus_public_key = 6;     // Ed25519, 32 bytes: the key this beacon is signed with
+  uint64 session_ms = 7;        // milliseconds since that start
+  bytes epoch_tag = 8;          // empty while the instance is in no epoch
+  string release = 9;
+  bool open = 10;               // its operator opened it to an invitation
+}
+
+enum BrainState {
+  BRAIN_STATE_AWAY = 0;         // no brain is attached to the service
+  BRAIN_STATE_IDLE = 1;
+  BRAIN_STATE_TURN = 2;
+  BRAIN_STATE_TOOL = 3;
+}
+
+// A member's heartbeat: once a second on the bus, and on each link.
+message Pulse {
+  bytes epoch_id = 1;
+  uint32 member = 2;            // the author's index in the charter
+  fixed64 start_id = 3;
+  uint64 session_ms = 4;        // rises within a start: an older one is refused
+  uint64 term = 5;
+  BrainState brain = 6;
+  uint32 able = 7;              // bit i: member i was heard within the window and its brain answers
+  repeated uint64 heads = 8;    // heads[i]: the contiguous, durable head held of member i's log
+  uint64 settled = 9;           // the leader's: how far a majority holds its log
+  uint64 key_term = 10;
+  uint64 key_generation = 11;
+  bool paused = 12;             // its operator paused it: it takes no swarm turn
+  uint32 turns_this_hour = 13;
+}
+
+// The plaintext of a sealed datagram.
+message BusMessage {
+  oneof message {
+    Signed pulse = 1;           // body: a Pulse
+    Envelope entry = 2;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The log
+
+// One entry of a member's log. Its hash is the SHA-256 of this message as
+// it is encoded.
+message Envelope {
+  bytes body = 1;               // an encoded EnvelopeBody
+  bytes signature = 2;
+}
+
+message EntryRef {
+  uint32 author = 1;
+  uint64 seq = 2;
+}
+
+message EnvelopeBody {
+  bytes epoch_id = 1;
+  uint32 author = 2;
+  uint64 seq = 3;               // from 1, per author
+  bytes prev = 4;               // the hash of the author's entry before; empty at seq 1
+  fixed64 start_id = 5;
+  uint64 term = 6;              // the term the author was in
+  uint64 leader_seq = 7;        // how much of that term's leader's log the author had applied
+  uint32 frame_version = 8;     // the frame the entry was written under
+  string kind = 9;
+  repeated uint32 to = 10;      // members; empty is every member
+  EntryRef re = 11;             // the entry this one answers
+  uint64 wall_ms = 12;          // the author's clock: shown, never ordered by
+  bytes payload = 13;           // a state kind's message of this file, or a work kind's text
+}
+
+// `key`, the first entry of every start: it binds the start's bus key to
+// the member. The voucher is ECDSA P-256 with SHA-256 by the certificate's
+// key, over a context string, the epoch, the start and the bus key.
+message KeyRecord {
+  fixed64 start_id = 1;
+  bytes bus_public_key = 2;
+  bytes leaf_certificate = 3;   // DER: the member's PEER certificate of this start
+  bytes voucher = 4;
+  bytes charter_sha256 = 5;
+}
+
+message Member {
+  string instance = 1;
+  bytes ca_key_sha256 = 2;
+  bytes ca_certificate = 3;     // DER, as the machine showed it when it was admitted
+  bytes soul_sha256 = 4;
+}
+
+// The frame: the epoch's shared terms, and the message kinds beyond the
+// built-in ones. A kind's ordinal is given once and never reused.
+message FrameTerm {
+  string term = 1;
+  string meaning = 2;
+  uint32 by = 3;                // the member that proposed it
+}
+
+enum Sender {
+  SENDER_ANY = 0;
+  SENDER_LEADER = 1;
+}
+
+message KindDecl {
+  string name = 1;
+  Sender may_send = 2;
+  bool expects_answer = 3;
+  uint32 max_bytes = 4;
+  string meaning = 5;
+  uint32 ordinal = 6;
+  uint32 by = 7;
+}
+
+message Frame {
+  uint32 version = 1;
+  repeated FrameTerm terms = 2;
+  repeated KindDecl kinds = 3;
+}
+
+// The record an epoch starts from.
+message Charter {
+  bytes epoch_id = 1;           // 16 random bytes
+  string name = 2;
+  string goal = 3;
+  repeated Member members = 4;  // a member's index here is its number everywhere else
+  repeated uint32 order = 5;    // who leads which term: order[(term - 1) mod n]
+  uint32 turn_bound = 6;        // swarm turns an hour, per instance
+  Frame frame = 7;              // version 0: the leader's draft
+  uint64 formed_wall_ms = 8;
+}
+
+enum Verdict {
+  VERDICT_UNSPECIFIED = 0;
+  VERDICT_ALLOW = 1;
+  VERDICT_ESCALATE = 2;         // joined on the operator's word, after the judge was unsure
+  VERDICT_REFUSE = 3;
+  VERDICT_UNJUDGED = 4;         // no model judged: joined on the operator's word
+}
+
+// What a member's soul made of the charter.
+message Clearance {
+  Verdict verdict = 1;
+  string rationale = 2;
+  repeated string soul_lines = 3;
+  string judge = 4;             // the provider and the model that judged; empty when none did
+  uint64 judged_wall_ms = 5;
+}
+
+// A member's answer to a charter, signed (ECDSA P-256 with SHA-256, by its
+// PEER certificate's key) over a context string and the fields before the
+// signature as `signed` holds them.
+message Acceptance {
+  bytes signed = 1;             // an encoded AcceptanceBody
+  bytes signature = 2;
+}
+
+message AcceptanceBody {
+  bytes charter_sha256 = 1;
+  uint32 member = 2;
+  bool accepted = 3;
+  Clearance clearance = 4;
+  KeyRecord key = 5;
+}
+
+message SealedCharter {
+  bytes charter = 1;            // an encoded Charter: the bytes its hash is of
+  repeated Acceptance acceptances = 2;
+}
+
+// `claim`: the leader of a new term says so. The fences name the last
+// entry of each former leader the claimant holds; the evidence is the
+// signed pulses of a majority that no longer hears the leader.
+message Fence {
+  uint32 author = 1;
+  uint64 seq = 2;
+  bytes hash = 3;
+}
+
+message Claim {
+  uint64 term = 1;
+  repeated Fence fences = 2;
+  repeated Signed evidence = 3;
+  bool by_operator = 4;
+}
+
+// `ratify`: the frame's next version.
+message Ratify {
+  EntryRef proposal = 1;        // the `propose` it takes, when it takes one
+  Frame frame = 2;
+}
+
+// `remove`: a member is out of the charter from here on. A member's own
+// (`leave`), or the leader's.
+message Remove {
+  uint32 member = 1;
+  string reason = 2;
+}
+
+// `rekey`: the bus has a new key generation. The key itself goes over links.
+message Rekey {
+  uint64 key_term = 1;
+  uint64 key_generation = 2;
+  bytes check = 3;              // 8 bytes of a hash of the key, for a holder to know it has the right one
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_SATISFIED = 1;
+  OUTCOME_BROKEN = 2;
+  OUTCOME_VOIDED = 3;
+}
+
+// `declare` (the leader's) and `void` (any member's operator): the epoch ends.
+message Declare {
+  Outcome outcome = 1;
+  string note = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Links
+
+// Where a member is reached. Bytes and a scope, never a string, so that an
+// IPv6 link-local address with its card fits.
+message Endpoint {
+  bytes ip = 1;                 // 4 or 16 bytes
+  uint32 scope = 2;
+  uint32 port = 3;
+}
+
+// One frame of a link: a 4-byte length, then this.
+message LinkFrame {
+  oneof frame {
+    Hello hello = 1;
+    Signed pulse = 2;           // the keepalive: the pulse the bus carries
+    Fetch fetch = 3;
+    Entries entries = 4;
+    KeyAsk key_ask = 5;
+    KeyGrant key_grant = 6;
+    Peers peers = 7;
+    Bye bye = 8;
+    Envelope entry = 9;         // an entry pushed as it is written
+    CharterProposal charter_proposal = 10;
+    Acceptance acceptance = 11;
+    SealedCharter sealed_charter = 12;
+    PairHello pair_hello = 13;
+    PairCommit pair_commit = 14;
+    PairNonce pair_nonce = 15;
+    PairReveal pair_reveal = 16;
+    PairVerdict pair_verdict = 17;
+  }
+}
+
+// A member link's first frame, each way.
+message Hello {
+  bytes epoch_id = 1;
+  bytes charter_sha256 = 2;
+  fixed64 start_id = 3;
+  bytes bus_public_key = 4;
+  bytes voucher = 5;
+  uint64 session_ms = 6;
+  uint64 term = 7;
+  repeated uint64 heads = 8;
+  uint64 key_term = 9;
+  uint64 key_generation = 10;
+}
+
+message Fetch {
+  uint32 author = 1;
+  uint64 from_seq = 2;
+  uint64 to_seq = 3;
+}
+
+message Entries {
+  uint32 author = 1;
+  repeated Envelope entries = 2;
+  bool more = 3;
+}
+
+message KeyAsk {}
+
+message KeyGrant {
+  uint64 key_term = 1;
+  uint64 key_generation = 2;
+  bytes key = 3;                // 32 bytes
+}
+
+message PeerEndpoints {
+  uint32 member = 1;
+  repeated Endpoint endpoints = 2;
+}
+
+message Peers {
+  repeated PeerEndpoints peers = 1;
+}
+
+message Bye {
+  string reason = 1;
+}
+
+// The pairing: a candidate link carries these and no other.
+message PairHello {
+  bytes invite_id = 1;          // 16 random bytes
+  string instance = 2;
+  bytes soul_sha256 = 3;
+  string epoch_name = 4;
+  bool leads = 5;               // the sender is the epoch's leader
+}
+
+message PairCommit {
+  bytes sha256 = 1;             // of the inviter's nonce and the session's exporter
+}
+
+message PairNonce {
+  bytes nonce = 1;
+}
+
+message PairReveal {
+  bytes nonce = 1;
+}
+
+enum PairAnswer {
+  PAIR_ANSWER_UNSPECIFIED = 0;
+  PAIR_ANSWER_CONFIRM = 1;      // the operator found the same code on both pages
+  PAIR_ANSWER_REJECT = 2;
+}
+
+message PairVerdict {
+  PairAnswer answer = 1;
+}
+
+message CharterProposal {
+  bytes charter = 1;            // an encoded Charter
+  uint32 member = 2;            // the invited machine's index in it
+}

@@ -21,6 +21,12 @@ pub mod proto {
     pub mod apid {
         tonic::include_proto!("embra.apid");
     }
+
+    /// The swarm's wire (experimental): the bus, the log and the links
+    /// between the embraOS instances of one epoch (`proto/swarm.proto`).
+    pub mod swarm {
+        tonic::include_proto!("embra.swarm");
+    }
 }
 
 // Re-export commonly used types at the crate root for convenience
@@ -93,5 +99,61 @@ mod download_route_tests {
         assert_eq!(file_download_route("/etc/passwd"), None);
         assert_eq!(file_download_route(""), None);
         assert_eq!(percent_encode_path("a b/c?d#e&f"), "a%20b/c%3Fd%23e%26f");
+    }
+}
+
+#[cfg(test)]
+mod swarm_wire_tests {
+    use super::proto::swarm::{BrainState, BusMessage, EntryRef, Envelope, EnvelopeBody, Pulse, Signed, bus_message};
+    use prost::Message;
+
+    /// What is signed is signed as bytes: a pulse and an entry travel as the
+    /// encoded message with a signature beside it, and read back as they
+    /// were written, field for field.
+    #[test]
+    fn a_pulse_and_an_envelope_read_back_as_written() {
+        let pulse = Pulse {
+            epoch_id: vec![7; 16],
+            member: 2,
+            start_id: 0x0102_0304_0506_0708,
+            session_ms: 61_000,
+            term: 3,
+            brain: BrainState::Turn as i32,
+            able: 0b101,
+            heads: vec![12, 0, 9],
+            settled: 11,
+            key_term: 3,
+            key_generation: 1,
+            paused: false,
+            turns_this_hour: 4,
+        };
+        let signed = Signed { body: pulse.encode_to_vec(), signature: vec![1; 64] };
+        let on_the_bus = BusMessage { message: Some(bus_message::Message::Pulse(signed.clone())) }.encode_to_vec();
+        let Some(bus_message::Message::Pulse(read)) = BusMessage::decode(on_the_bus.as_slice()).unwrap().message else {
+            panic!("a pulse")
+        };
+        assert_eq!(read, signed, "the body's bytes and the signature, as written");
+        assert_eq!(Pulse::decode(read.body.as_slice()).unwrap(), pulse);
+
+        let body = EnvelopeBody {
+            epoch_id: vec![7; 16],
+            author: 1,
+            seq: 5,
+            prev: vec![9; 32],
+            start_id: 42,
+            term: 3,
+            leader_seq: 17,
+            frame_version: 2,
+            kind: "report".to_string(),
+            to: vec![0],
+            re: Some(EntryRef { author: 0, seq: 16 }),
+            wall_ms: 1_800_000_000_000,
+            payload: b"done: three files compared".to_vec(),
+        };
+        let entry = Envelope { body: body.encode_to_vec(), signature: vec![2; 64] };
+        let read = Envelope::decode(entry.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read, entry);
+        assert_eq!(EnvelopeBody::decode(read.body.as_slice()).unwrap(), body);
+        assert_eq!(BrainState::try_from(0), Ok(BrainState::Away), "a pulse that names no state is a brain that is away");
     }
 }
