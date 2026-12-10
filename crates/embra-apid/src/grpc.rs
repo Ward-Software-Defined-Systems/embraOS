@@ -97,6 +97,7 @@ pub(crate) fn map_conversation_request(req: ConversationRequest) -> brain::Conve
             conversation_request::RequestType::SessionAttach(sa) => {
                 brain::conversation_request::RequestType::SessionAttach(brain::SessionAttach {
                     session_name: sa.session_name,
+                    mirror: sa.mirror,
                 })
             }
         }),
@@ -487,9 +488,18 @@ mod request_mapping_tests {
 
     #[test]
     fn a_session_attach_maps_its_session_name_and_an_empty_request_stays_empty() {
-        let sa = SessionAttach { session_name: "research".into() };
+        let sa = SessionAttach { session_name: "research".into(), mirror: false };
         match mapped(conversation_request::RequestType::SessionAttach(sa)) {
-            brain::conversation_request::RequestType::SessionAttach(a) => assert_eq!(a.session_name, "research"),
+            brain::conversation_request::RequestType::SessionAttach(a) => {
+                assert_eq!(a.session_name, "research");
+                assert!(!a.mirror, "a console that did not ask is shown its own turns alone");
+            }
+            other => panic!("not an attach: {other:?}"),
+        }
+        // The mirror's flag is the console's to set and goes on as it is: dropped here, a console that asked would be shown nothing.
+        let asks = SessionAttach { session_name: String::new(), mirror: true };
+        match mapped(conversation_request::RequestType::SessionAttach(asks)) {
+            brain::conversation_request::RequestType::SessionAttach(a) => assert!(a.mirror && a.session_name.is_empty()),
             other => panic!("not an attach: {other:?}"),
         }
         assert!(map_conversation_request(ConversationRequest { request_type: None }).request_type.is_none());

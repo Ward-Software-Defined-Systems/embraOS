@@ -97,6 +97,10 @@ message SlashCommand {
 
 message SessionAttach {
   string session_name = 1;  // Empty = restore most recent active session
+  // Show this console the turns that other consoles start in the session,
+  // as they run, between a MIRROR_BEGIN and a MIRROR_END frame. Without it a
+  // console is sent its own turns alone.
+  bool mirror = 2;
 }
 
 message ConversationResponse {
@@ -205,6 +209,8 @@ enum SystemMessageType {
   SYSTEM_MESSAGE_TYPE_NOTIFICATION = 4;    // Proactive engine (reminders, etc.)
   SYSTEM_MESSAGE_TYPE_RECONNECTION = 5;    // Reconnection briefing
   SYSTEM_MESSAGE_TYPE_TRANSCRIPT_RESET = 6; // The frames that follow replay a session's history: the client clears its transcript first. content = the session name
+  SYSTEM_MESSAGE_TYPE_MIRROR_BEGIN = 7;     // A turn this console did not start begins: its frames follow as they are sent to the console that started it. content = "[user] " and the text the turn is saved under
+  SYSTEM_MESSAGE_TYPE_MIRROR_END = 8;       // That turn's last frame was the one before this. content is empty
 }
 
 message ToolExecution {

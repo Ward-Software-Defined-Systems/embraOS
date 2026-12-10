@@ -51,6 +51,11 @@ pub enum ClientMsg {
     Attach {
         #[serde(default)]
         session: String,
+        /// Show this page the turns other consoles start, as they run
+        /// (`SessionAttach.mirror`). A page that does not ask is sent its
+        /// own turns alone, as before.
+        #[serde(default)]
+        mirror: bool,
     },
     /// The operator takes control: this page becomes the one console that
     /// writes, every other one observes (`arbiter.rs`). Never sent to the
@@ -225,8 +230,9 @@ impl ClientMsg {
             ClientMsg::Slash { command, args } => {
                 RequestType::SlashCommand(apid::SlashCommand { command, args })
             }
-            ClientMsg::Attach { session } => RequestType::SessionAttach(apid::SessionAttach {
+            ClientMsg::Attach { session, mirror } => RequestType::SessionAttach(apid::SessionAttach {
                 session_name: session,
+                mirror,
             }),
             ClientMsg::Takeover => return None,
         };
@@ -247,6 +253,10 @@ fn system_msg_kind(t: i32) -> &'static str {
         // The frames that follow replay a session's history: the client
         // clears its timeline first. `content` names the session.
         6 => "reset",
+        // A turn this page did not start, shown as it runs: its row
+        // (`[user] …`), then its frames, then its end.
+        7 => "mirror_begin",
+        8 => "mirror_end",
         _ => "unspecified",
     }
 }
@@ -487,6 +497,8 @@ mod frame_tests {
             (SystemMessageType::Notification, "notification"),
             (SystemMessageType::Reconnection, "reconnection"),
             (SystemMessageType::TranscriptReset, "reset"),
+            (SystemMessageType::MirrorBegin, "mirror_begin"),
+            (SystemMessageType::MirrorEnd, "mirror_end"),
             (SystemMessageType::Unspecified, "unspecified"),
         ] {
             assert_eq!(system_msg_kind(kind as i32), name, "{kind:?}");
@@ -520,7 +532,7 @@ mod frame_tests {
     fn only_the_writer_sends_a_chat_message_or_a_command_and_anyone_may_attach_or_take_over() {
         let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
         let slash = || ClientMsg::Slash { command: "status".into(), args: String::new() };
-        let attach = || ClientMsg::Attach { session: String::new() };
+        let attach = || ClientMsg::Attach { session: String::new(), mirror: false };
         for (writer, expected) in [(true, ChatAction::Forward), (false, ChatAction::Refuse)] {
             assert_eq!(chat_action(&msg(), writer), expected, "a message (writer: {writer})");
             assert_eq!(chat_action(&slash(), writer), expected, "a command (writer: {writer})");

@@ -33,6 +33,24 @@ async fn handle_turn(
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
+    let result = run_request(req, resumed, tx, ctx, config_tz, api_key, stop_rx).await;
+    // A turn that other consoles were shown went through a tee (`mirror`),
+    // which ended with the turn's arm: its last frame is in this stream's
+    // sink before the caller sends the next one, on every way out.
+    ctx.mirror.drain().await;
+    result
+}
+
+/// The request itself: [`handle_turn`] is its one caller.
+async fn run_request(
+    req: ConversationRequest,
+    resumed: Option<crate::sessions::CutTurn>,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) -> anyhow::Result<()> {
     let ServiceCtx {
         db,
         session_mgr,
@@ -45,6 +63,7 @@ async fn handle_turn(
         license: the_license,
         login: _,
         turns,
+        mirror,
     } = ctx;
     let self_in_turn = in_turn.clone();
     match req.request_type {
@@ -189,6 +208,13 @@ async fn handle_turn(
                     }
                 }
             };
+
+            // The turn's sink from here on: this stream's own, or a tee
+            // while another console asked to be shown every turn
+            // (`mirror`). The tee ends with this arm, on every way out, and
+            // `handle_turn` waits for its last frame.
+            let tee = mirror.open(tx, &msg.content);
+            let tx = tee.sender();
 
             // Load config — api_key comes from --api-key flag or env, not WardSONDB
             let loaded_config = config::load_config(db).await.unwrap_or_else(|_| config::SystemConfig::boot_fallback(api_key.to_string(), config_tz.to_string()));
@@ -1924,6 +1950,10 @@ async fn handle_turn(
 
             // Mark active only after the cross-provider check passes.
             session_mgr.write().await.active_session = Some(session_name.clone());
+            // What this console is shown from here on: every turn, or its
+            // own alone (`mirror`). An attach that was refused above leaves
+            // it as it was.
+            mirror.set_all(attach.mirror);
             activity::emit(activity::Event::SessionAttached { name: session_name.clone() });
 
             // Load and send session history so console displays prior
@@ -2025,14 +2055,18 @@ async fn handle_turn(
                         })),
                     }))
                     .await;
-                tokio::spawn(tell_when_the_turn_ends(
-                    turn_events,
-                    tx.clone(),
-                    store.clone(),
-                    session_name.clone(),
-                    open.id.clone(),
-                    open.base_len,
-                ));
+                // A console that is shown the running turn (`mirror`) gets
+                // the turn's end as the turn sends it, once.
+                if !mirror.is_shown_the_running_turn() {
+                    tokio::spawn(tell_when_the_turn_ends(
+                        turn_events,
+                        tx.clone(),
+                        store.clone(),
+                        session_name.clone(),
+                        open.id.clone(),
+                        open.base_len,
+                    ));
+                }
             }
 
             // Resume-briefing trigger: existing session, prior history,

@@ -48,7 +48,7 @@ message UserMessage {
   repeated string file_paths = 3;      // hand-mapped to brain UserMessage.file_paths
 }
 message SlashCommand { string command = 1; string args = 2; }
-message SessionAttach { string session_name = 1; }
+message SessionAttach { string session_name = 1; bool mirror = 2; }
 
 message ConversationResponse {
   bytes payload = 1;  // Serialized embra.brain.ConversationResponse (pass-through)

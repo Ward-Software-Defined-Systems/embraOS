@@ -488,6 +488,18 @@ fn handle_console_event(event: ConsoleEvent, app: &mut AppState) {
                     app.messages.push(row);
                     app.scroll_offset = 0;
                 }
+                // SYSTEM_MESSAGE_TYPE_MIRROR_BEGIN == 7: a turn this console
+                // did not start begins. `content` is the row the turn is
+                // saved under, as a replayed row is written; it is a live
+                // row here, and the turn's own frames follow it.
+                "7" => {
+                    let text = content.strip_prefix("[user] ").unwrap_or(&content);
+                    app.messages.push(DisplayMessage::new_with_tz("user", text, &app.config_tz));
+                    app.scroll_offset = 0;
+                }
+                // SYSTEM_MESSAGE_TYPE_MIRROR_END == 8: that turn's frames
+                // are through. Its `Done` closed its reply; this is no row.
+                "8" => {}
                 other => {
                     // SYSTEM_MESSAGE_TYPE_ERROR == 3. Brain failures during
                     // a turn should not leave stale reasoning on the panel.

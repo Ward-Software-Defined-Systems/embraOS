@@ -339,7 +339,7 @@ mod gate_tests {
     #[test]
     fn an_attach_frame_is_no_input_and_a_message_is() {
         use crate::chat_bridge::ClientMsg;
-        assert!(!ClientMsg::Attach { session: String::new() }.is_input());
+        assert!(!ClientMsg::Attach { session: String::new(), mirror: false }.is_input());
         assert!(ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] }.is_input());
         assert!(ClientMsg::Slash { command: "status".into(), args: String::new() }.is_input());
         assert!(ClientMsg::Takeover.is_input(), "a chat page's takeover, as a terminal's");

@@ -1550,8 +1550,10 @@ fn handle_server_msg(
             // A replayed turn renders as its speaker's bubble; its
             // attachments arrive as `replay:true` media and file frames
             // and are cards already. The attach notice and every other
-            // system row stay muted system bubbles.
-            let bubble = if kind == "reconnection"
+            // system row stay muted system bubbles. A turn another console
+            // started and this page is shown as it runs (`mirror_begin`)
+            // opens with its row, written as a replayed one is.
+            let bubble = if (kind == "reconnection" || kind == "mirror_begin")
                 && let Some(text) = content.strip_prefix("[user] ")
             {
                 Bubble::User { text: text.to_string(), images: Vec::new(), files: Vec::new() }

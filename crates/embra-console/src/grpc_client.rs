@@ -114,7 +114,7 @@ impl BrainClient {
         // Send session attach as first message
         let _ = in_tx.send(ConversationRequest {
             request_type: Some(conversation_request::RequestType::SessionAttach(
-                SessionAttach { session_name: session_name.to_string() }
+                SessionAttach { session_name: session_name.to_string(), mirror: false }
             )),
         }).await;
 

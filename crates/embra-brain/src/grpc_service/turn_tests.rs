@@ -287,6 +287,7 @@ impl Rig {
             license: license::Gate::without_a_text(),
             login: Arc::new(super::login::Flow::nowhere()),
             turns,
+            mirror: Outlet::for_a_test(),
         };
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }
     }
@@ -329,6 +330,28 @@ impl Rig {
             })
             .map(|r| serde_json::from_slice(&r.body).expect("a JSON request"))
             .collect()
+    }
+
+    /// One more console of the same brain: a stream of its own, with its
+    /// own side of the mirror, over the same sessions, gate and stop. With
+    /// it comes the bus as that stream reads it from its start.
+    fn another_console(&self) -> (ServiceCtx, tokio::sync::broadcast::Receiver<mirror::BusEvent>) {
+        let (outlet, events) = self.ctx.mirror.another_stream();
+        let ctx = ServiceCtx {
+            db: self.ctx.db.clone(),
+            session_mgr: self.ctx.session_mgr.clone(),
+            in_turn: self.ctx.in_turn.clone(),
+            pending_provider: self.ctx.pending_provider.clone(),
+            pending_key_setup: self.ctx.pending_key_setup.clone(),
+            pending_openai_compat_setup: self.ctx.pending_openai_compat_setup.clone(),
+            pending_session_delete: self.ctx.pending_session_delete.clone(),
+            pending_backup_restore: self.ctx.pending_backup_restore.clone(),
+            license: license::Gate::without_a_text(),
+            login: Arc::new(super::login::Flow::nowhere()),
+            turns: self.ctx.turns.clone(),
+            mirror: outlet,
+        };
+        (ctx, events)
     }
 
     /// What the model answers to its next call that has no answer yet.
@@ -1528,6 +1551,7 @@ fn attach_to(session: &str) -> ConversationRequest {
     ConversationRequest {
         request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach {
             session_name: session.to_string(),
+            mirror: false,
         })),
     }
 }
@@ -1756,4 +1780,160 @@ async fn a_typed_stop_ends_a_turn_that_another_stream_runs() {
     assert!(said(&idle).iter().all(|m| m.starts_with("No turn in flight")) && said(&idle).len() == 1, "{idle:?}");
     rig.then(says("Four."));
     assert_eq!(dones(&rig.say("two plus two?").await), ["Four."]);
+}
+
+
+/// A console's frames up to the end of a turn it is shown (`MIRROR_END`),
+/// as they come. The deadline is one no loaded machine reaches.
+async fn shown_to_the_end(frames: &mut mpsc::Receiver<Result<ConversationResponse, Status>>) -> Vec<ResponseType> {
+    let mut shown = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(60), frames.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the console is shown the turn to its end; it got {shown:?}"))
+            .expect("its stream is open")
+            .expect("a frame")
+            .response_type
+            .expect("a typed frame");
+        let end = matches!(&frame, ResponseType::System(m) if m.msg_type == SystemMessageType::MirrorEnd as i32);
+        shown.push(frame);
+        if end {
+            return shown;
+        }
+    }
+}
+
+/// A turn's frames went to the console that started it and to no other. A
+/// console that asked at its attach (`SessionAttach.mirror`) is sent
+/// another console's turn as it runs: the row the turn is saved under,
+/// then the very frames the turn's own console is sent, then the end.
+#[tokio::test]
+async fn a_console_that_asked_is_sent_another_consoles_turn_between_its_two_brackets() {
+    let rig = Rig::new().await;
+    let (second, events) = rig.another_console();
+    second.mirror.set_all(true);
+    let (sink, mut frames) = mpsc::channel(256);
+    let _shown = mirror::Shown::start(second.mirror.clone(), events, sink);
+    rig.then(calculates("Let me see.", "2+2")).then(says("Four."));
+
+    let first = rig.say("two plus two?").await;
+    let shown = shown_to_the_end(&mut frames).await;
+
+    assert_eq!(dones(&first), ["Let me see.", "Four."]);
+    let n = shown.len();
+    assert!(
+        matches!(&shown[0], ResponseType::System(m) if m.msg_type == SystemMessageType::MirrorBegin as i32 && m.content == "[user] two plus two?"),
+        "the turn's row first, written as a replayed row is: {:?}",
+        shown[0]
+    );
+    assert!(
+        matches!(&shown[n - 1], ResponseType::System(m) if m.msg_type == SystemMessageType::MirrorEnd as i32 && m.content.is_empty()),
+        "{:?}",
+        shown[n - 1]
+    );
+    assert_eq!(shown[1..n - 1], first[..], "between the two: what the turn's own console was sent, frame for frame");
+    assert!(first.iter().any(|f| matches!(f, ResponseType::Tool(_))), "a tool call among them: {first:?}");
+}
+
+/// A turn that other consoles are shown goes through a tee, which a task
+/// empties into the turn's own console. What that console is sent next
+/// comes after the turn's last frame, also when the turn ended on its way
+/// out with a frame: `handle_turn` waits for the tee.
+#[tokio::test]
+async fn a_turns_last_frame_is_out_before_the_next_requests_first() {
+    let rig = Rig::new().await;
+    let (second, _events) = rig.another_console();
+    second.mirror.set_all(true);
+    // The history cannot be read: the turn says so and ends at once.
+    Mock::given(method("POST"))
+        .and(path(format!("/sessions.{SESSION}.history/query")))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+    let request = ConversationRequest {
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage {
+            content: "two plus two?".to_string(),
+            ..Default::default()
+        })),
+    };
+
+    handle_request(request, &tx, &rig.ctx, "UTC", "", &rig.stop_rx).await.expect("the turn returns");
+    // The caller's next frame, sent the moment the turn has returned.
+    tx.try_send(Ok(ConversationResponse {
+        response_type: Some(ResponseType::System(SystemMessage { content: "next".to_string(), msg_type: SystemMessageType::Info as i32 })),
+    }))
+    .expect("room for one frame");
+    drop(tx);
+
+    let mut sent = Vec::new();
+    while let Some(frame) = rx.recv().await {
+        sent.push(frame.expect("a frame").response_type.expect("a typed frame"));
+    }
+    let said = said(&sent);
+    assert_eq!(said.len(), 2, "{sent:?}");
+    assert!(said[0].starts_with("Could not load the history of session 'main'"), "{said:?}");
+    assert_eq!(said[1], "next");
+}
+
+fn attach_asking(session: &str) -> ConversationRequest {
+    ConversationRequest {
+        request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach {
+            session_name: session.to_string(),
+            mirror: true,
+        })),
+    }
+}
+
+/// A console that attaches while a turn runs is sent the turn's reply when
+/// the turn has ended (`tell_when_the_turn_ends`). One that asked to be
+/// shown every turn gets the running turn's frames from its attach on, its
+/// end among them: it is told that a turn runs and shown as busy, and it is
+/// sent the reply once, as the turn sends it.
+#[tokio::test]
+async fn a_console_that_attaches_during_a_mirrored_turn_is_sent_the_reply_once() {
+    let rig = Rig::new().await;
+    session_is_there(&rig).await;
+    // A console that asks is attached already, so the turn is on the bus.
+    let (second, _second_events) = rig.another_console();
+    second.mirror.set_all(true);
+    // The one that attaches during the turn: its stream reads the bus from
+    // its start, as `converse` has it do.
+    let (third, events) = rig.another_console();
+    let (tx3, mut rx3) = mpsc::channel::<Result<ConversationResponse, Status>>(256);
+    let shown = mirror::Shown::start(third.mirror.clone(), events, tx3.clone());
+    rig.then_holds();
+
+    rig.say_and_stop_at_the_held_call("a question that takes long", async || {
+        handle_request(attach_asking(SESSION), &tx3, &third, "UTC", "", &rig.stop_rx).await.expect("the attach");
+    })
+    .await;
+
+    let mut sent = shown_to_the_end(&mut rx3).await;
+    // Whatever else was on its way: the stream's senders go, and its sink ends.
+    drop(shown);
+    drop(tx3);
+    while let Some(frame) = tokio::time::timeout(std::time::Duration::from_secs(60), rx3.recv())
+        .await
+        .expect("the console's sink ends once nothing is left to send it")
+    {
+        sent.push(frame.expect("a frame").response_type.expect("a typed frame"));
+    }
+
+    let told = sent
+        .iter()
+        .position(|f| matches!(f, ResponseType::System(m) if m.content.starts_with("A turn is running in this session. It began ")))
+        .unwrap_or_else(|| panic!("the console is told that a turn runs: {sent:?}"));
+    assert!(
+        matches!(&sent[told + 1], ResponseType::Thinking(t) if t.is_thinking),
+        "and is shown as busy, so that its stop is sent: {sent:?}"
+    );
+    assert_eq!(dones(&sent), [""], "the stopped turn's one closing frame, from the turn itself: {sent:?}");
+    let complaints = complaints(&sent);
+    assert!(complaints.iter().any(|m| m.contains("stopped by operator")), "the turn's own notice: {sent:?}");
+    assert!(
+        !said(&sent).iter().any(|m| m.starts_with("The turn that was running has ended")),
+        "nothing is said of the turn's end a second time: {sent:?}"
+    );
 }

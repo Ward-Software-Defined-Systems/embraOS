@@ -7,6 +7,7 @@ mod ca;
 mod learning_loop;
 pub(crate) mod license;
 pub(crate) mod login;
+mod mirror;
 mod native;
 mod network;
 mod provider_setup;
@@ -27,6 +28,7 @@ use learning_loop::*;
 pub(crate) use provider_setup::*;
 use slash::*;
 pub(crate) use turn::*;
+use mirror::{MirrorBus, Outlet};
 use turn_gate::{Holder, TurnGate, Turns};
 pub(crate) use update::SetupCommands;
 // The updater as the brain runs it: the operator's commands here, and the
@@ -140,6 +142,8 @@ pub struct BrainGrpcService {
     /// One turn at a time, across every stream (`turn_gate`): a turn holds
     /// it from its start through its save.
     turn_gate: Arc<TurnGate>,
+    /// A turn's frames for the consoles that did not start it (`mirror`).
+    mirror: Arc<MirrorBus>,
     /// Cross-stream onboarding-stage signal (Setup → Learning →
     /// Operational, carried as `OperatingMode as i32`). Each `converse`
     /// call spawns its own task; while the soul is unsealed every attached
@@ -192,6 +196,7 @@ impl BrainGrpcService {
             onboarding_stage: Arc::new(stage_tx),
             stop_generation: Arc::new(watch::channel(0u64).0),
             turn_gate: TurnGate::new(),
+            mirror: MirrorBus::new(),
         }
     }
 }
@@ -222,6 +227,8 @@ impl BrainService for BrainGrpcService {
         let onboarding_stage = self.onboarding_stage.clone();
         let stop_rx = self.stop_generation.subscribe();
         let turns = Turns { gate: self.turn_gate.clone(), stop: self.stop_generation.clone() };
+        let mirror_bus = self.mirror.clone();
+        let outlet = Arc::new(self.mirror.outlet());
 
         tokio::spawn(async move {
             let mut config_tz = config_tz;
@@ -238,6 +245,7 @@ impl BrainService for BrainGrpcService {
                 license: license::Gate::machine(),
                 login: Arc::new(login::Flow::machine()),
                 turns,
+                mirror: outlet.clone(),
             };
 
             // Before a session (the wizard and Learning Mode below) a
@@ -328,6 +336,11 @@ impl BrainService for BrainGrpcService {
                     }
                 }
             }
+
+            // What this console is shown of the turns it does not start
+            // (`mirror`): read from here on, before its first request is
+            // answered, and for as long as this stream lives.
+            let _shown = mirror::Shown::start(outlet, mirror_bus.subscribe(), tx.clone());
 
             // Try to get proactive notifications (only one Converse stream gets them)
             let mut proactive = proactive_rx.try_lock().ok();
@@ -921,6 +934,9 @@ struct ServiceCtx {
     /// The gate every turn goes through and the operator's stop: the
     /// service's own, the same on every stream.
     turns: Turns,
+    /// This stream's side of the mirror: the tee of the turns it starts,
+    /// and whether it asked to be shown the others'.
+    mirror: Arc<Outlet>,
 }
 
 /// One request a console sent, in the operational loop.

@@ -286,7 +286,7 @@ mod tests {
     }
 
     fn attach() -> ConversationRequest {
-        ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach { session_name: String::new() })) }
+        ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach { session_name: String::new(), mirror: false })) }
     }
 
     /// What a stream was sent, in order: a system line as its text, a
