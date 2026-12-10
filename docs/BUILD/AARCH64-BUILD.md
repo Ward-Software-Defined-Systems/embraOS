@@ -658,7 +658,7 @@ moved without its pins: take the `xz_hash` values from
 `https://static.rust-lang.org/dist/channel-rust-<version>.toml` and add a line for each
 tarball.
 
-#### `ERROR: linux-6.18.60.tar.xz does not match its pin` / `no pinned sha256 for linux-…`
+#### `ERROR: linux-6.18.67.tar.xz does not match its pin` / `no pinned sha256 for linux-…`
 
 The kernel is pinned the same way (Step 4a, before Buildroot builds its toolchain, inside the
 Docker pass on a Mac): `LINUX_KERNEL_VERSION` in `scripts/lib/image-common.sh`, the same version in both

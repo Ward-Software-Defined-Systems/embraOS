@@ -60,7 +60,7 @@ TOOLCHAIN_PINS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/rust-toolchain.
 # Buildroot checks no hash for a custom kernel version (linux/linux.mk exempts
 # the tarball unless the version is its latest), so `stage_kernel_tarball`
 # verifies it here, against the line kernel.org signs in sha256sums.asc.
-LINUX_KERNEL_VERSION="${LINUX_KERNEL_VERSION:-6.18.60}"
+LINUX_KERNEL_VERSION="${LINUX_KERNEL_VERSION:-6.18.67}"
 KERNEL_PINS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/linux-kernel.sha256"
 KERNEL_MIRROR="${KERNEL_MIRROR:-https://cdn.kernel.org/pub/linux/kernel}"
 
