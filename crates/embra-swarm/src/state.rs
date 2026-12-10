@@ -1,0 +1,651 @@
+//! The epoch's coordinated state, and the verdict on an entry.
+//!
+//! What every member has to agree on is written by the term's leader alone,
+//! in its own log: the frame's versions, who was removed, a pause, a new
+//! key generation, the end. A term has one possible leader
+//! (`CharterView::leader_of`), and it becomes the leader by its `claim`,
+//! which also names where each former leader's log ends for the epoch (the
+//! fence). So the state is a fold over the leaders' logs, term by term, and
+//! nothing is ever merged.
+//!
+//! Every entry names the state its author had applied when it wrote: the
+//! term, and how far into that term's leader's log. The verdict on an
+//! entry (in effect, or refused, and why) is a function of the entry and
+//! of that state alone, never of when the entry arrived, so every member
+//! reaches the same one.
+
+use std::collections::BTreeMap;
+
+use prost::Message as _;
+
+use crate::charter::Sealed;
+use crate::frame::{self, Class, Who};
+use crate::id::Generation;
+use crate::log::Entry;
+use crate::proto::{Claim, Declare, Frame, Outcome, Ratify, Rekey, Remove};
+
+/// The coordinated state at one point of the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// Bit `i`: machine `i` is a member.
+    pub members: u32,
+    /// The frame's version in effect.
+    pub frame: u32,
+    /// The leader paused the epoch's work.
+    pub paused: bool,
+}
+
+impl View {
+    pub fn is_member(&self, member: usize) -> bool {
+        member < 32 && self.members & (1 << member) != 0
+    }
+
+    pub fn count(&self) -> usize {
+        self.members.count_ones() as usize
+    }
+
+    /// How many members are more than half of them.
+    pub fn majority(&self) -> usize {
+        self.count() / 2 + 1
+    }
+}
+
+/// One term's leader, and the part of its log it led with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TermInfo {
+    leader: usize,
+    /// The first entry of the leader's log that is of this term: its claim
+    /// (or its first entry, in term 1).
+    from: u64,
+    /// Once a later term was claimed: the last entry of this term's leader
+    /// that is in effect.
+    fence: Option<u64>,
+}
+
+/// A change of the coordinated state, where it took effect.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    term: u64,
+    seq: u64,
+    view: View,
+}
+
+/// What became of an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    InEffect,
+    /// Not in effect, for this reason. The entry stays in its author's log
+    /// and is never delivered.
+    Refused(String),
+    /// It cannot be told yet: the term's claim is not held.
+    NeedsClaim(u64),
+    /// It cannot be told yet: the term's leader's log is not applied as far
+    /// as the entry's author had applied it.
+    NeedsLeader { term: u64, upto: u64 },
+}
+
+/// What applying a leader's state entry changed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Applied {
+    /// Nothing of the coordinated state (a work entry of the leader's, a
+    /// start's key).
+    Nothing,
+    Frame(u32),
+    Removed(usize),
+    Rekeyed { generation: Generation, check: Vec<u8> },
+    Paused(bool),
+    Ended(Outcome),
+    /// A state entry that does not hold (a frame the epoch cannot have, a
+    /// removal of nobody): it changes nothing, and why.
+    Void(String),
+}
+
+/// The fold.
+#[derive(Clone, Debug)]
+pub struct EpochState {
+    order: Vec<usize>,
+    initial: View,
+    /// Every version the frame has had; a version is its index.
+    frames: Vec<Frame>,
+    /// The highest number a declared kind has had.
+    ordinals_used: u32,
+    terms: BTreeMap<u64, TermInfo>,
+    changes: Vec<Change>,
+    /// How far the current term's leader's log is applied.
+    applied: u64,
+    generation: Generation,
+    ended: Option<Outcome>,
+}
+
+fn refused<T: Into<String>>(why: T) -> Verdict {
+    Verdict::Refused(why.into())
+}
+
+impl EpochState {
+    /// The state an epoch starts in: the machines that accepted are its
+    /// members, the charter's frame is version 0, the order's first leads
+    /// term 1 from its log's first entry, and the first key generation is
+    /// the one made at the seal.
+    pub fn new(sealed: &Sealed) -> Self {
+        let members = sealed.members().fold(0u32, |mask, member| mask | (1 << member));
+        let frame = sealed.view.charter.frame.clone().unwrap_or_default();
+        let order: Vec<usize> = sealed.view.charter.order.iter().map(|m| *m as usize).collect();
+        let mut terms = BTreeMap::new();
+        terms.insert(1, TermInfo { leader: order[0], from: 1, fence: None });
+        Self {
+            order,
+            initial: View { members, frame: 0, paused: false },
+            ordinals_used: frame::highest_ordinal(&frame),
+            frames: vec![frame],
+            terms,
+            changes: Vec::new(),
+            applied: 0,
+            generation: Generation { term: 1, n: 1 },
+            ended: None,
+        }
+    }
+
+    /// The one machine that can lead `term`.
+    pub fn leader_of(&self, term: u64) -> usize {
+        self.order[((term.max(1) - 1) % self.order.len() as u64) as usize]
+    }
+
+    /// The term in effect: the highest one whose claim is held.
+    pub fn term(&self) -> u64 {
+        self.terms.keys().next_back().copied().unwrap_or(1)
+    }
+
+    pub fn leader(&self) -> usize {
+        self.leader_of(self.term())
+    }
+
+    /// How far the current term's leader's log is applied: what an entry
+    /// written now names as its `leader_seq`.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// The first entry of the current term's leader's log that is of this
+    /// term.
+    pub fn term_from(&self) -> u64 {
+        self.terms.get(&self.term()).map_or(1, |info| info.from)
+    }
+
+    pub fn current(&self) -> View {
+        self.changes.last().map_or(self.initial, |change| change.view)
+    }
+
+    pub fn frame(&self) -> &Frame {
+        &self.frames[self.current().frame as usize]
+    }
+
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub fn ended(&self) -> Option<Outcome> {
+        self.ended
+    }
+
+    /// The fence of a term that is over, for its leader's log.
+    pub fn fence(&self, term: u64) -> Option<u64> {
+        self.terms.get(&term).and_then(|info| info.fence)
+    }
+
+    /// The machines that have led, each with the last term it led: what a
+    /// claim has to fence.
+    pub fn former_leaders(&self) -> Vec<(u64, usize)> {
+        self.terms.iter().map(|(term, info)| (*term, info.leader)).collect()
+    }
+
+    /// The state as an author had it who had applied `seq` of term
+    /// `term`'s leader's log.
+    fn view_at(&self, term: u64, seq: u64) -> View {
+        self.changes
+            .iter()
+            .rev()
+            .find(|change| change.term < term || (change.term == term && change.seq <= seq))
+            .map_or(self.initial, |change| change.view)
+    }
+
+    /// Any member's `void` ends the epoch where it is held: an operator's
+    /// stop waits for no leader.
+    pub fn void(&mut self) {
+        if self.ended.is_none() {
+            self.ended = Some(Outcome::Voided);
+        }
+    }
+
+    /// Takes a claim that was verified (its author is the claimed term's
+    /// one leader, the term is later than this one, its evidence holds):
+    /// the term begins at the claim's place in its author's log, and each
+    /// former leader's log ends, for the epoch, at its fence.
+    ///
+    /// `fences` gives, for a machine that has led, the last entry of its
+    /// log the claimant held. A former leader the claim does not name is
+    /// fenced at what was applied of it here, which the claimant held too
+    /// when it was applied (only what a majority holds is applied).
+    pub fn adopt(&mut self, term: u64, claim_seq: u64, fences: &[(usize, u64)]) -> bool {
+        if term <= self.term() || self.ended.is_some() {
+            return false;
+        }
+        let applied = self.applied;
+        let current = self.term();
+        for (at, info) in self.terms.iter_mut() {
+            if info.fence.is_some() {
+                continue;
+            }
+            let named = fences.iter().find(|(leader, _)| *leader == info.leader).map(|(_, seq)| *seq);
+            let floor = if *at == current { applied } else { info.from.saturating_sub(1) };
+            info.fence = Some(named.unwrap_or(floor).max(floor));
+        }
+        self.terms.insert(term, TermInfo { leader: self.leader_of(term), from: claim_seq, fence: None });
+        // The claim itself is the term's first entry and changes nothing
+        // else: the term's log is applied from the entry after it.
+        self.applied = claim_seq;
+        true
+    }
+
+    /// How far a term's leader's log may still be applied here: to its
+    /// fence when the term is over, without a bound while it is the
+    /// current one (the caller bounds that by what a majority holds).
+    pub fn applicable(&self, term: u64) -> Option<u64> {
+        self.terms.get(&term).map(|info| info.fence.unwrap_or(u64::MAX))
+    }
+
+    /// Applies the entry of the current term's leader that follows what
+    /// was applied. The caller hands them in order, each once, and only
+    /// what a majority holds (or what a later claim fenced in).
+    pub fn apply(&mut self, entry: &Entry) -> Applied {
+        let term = self.term();
+        self.applied = entry.body.seq;
+        if self.ended.is_some() {
+            return Applied::Nothing;
+        }
+        let mut view = self.current();
+        let applied = match entry.body.kind.as_str() {
+            frame::RATIFY => match Ratify::decode(entry.body.payload.as_slice()).ok().and_then(|ratify| ratify.frame) {
+                Some(next) => match frame::check_next(self.frame(), &next, self.ordinals_used) {
+                    Ok(()) => {
+                        self.ordinals_used = self.ordinals_used.max(frame::highest_ordinal(&next));
+                        view.frame = next.version;
+                        self.frames.push(next);
+                        Applied::Frame(view.frame)
+                    }
+                    Err(fault) => Applied::Void(fault.0),
+                },
+                None => Applied::Void("a ratification without a frame".to_string()),
+            },
+            frame::REMOVE => match Remove::decode(entry.body.payload.as_slice()) {
+                Ok(remove) if view.is_member(remove.member as usize) && remove.member as usize != entry.body.author as usize => {
+                    view.members &= !(1 << remove.member);
+                    Applied::Removed(remove.member as usize)
+                }
+                Ok(remove) => Applied::Void(format!("machine {} is no member the leader can remove", remove.member)),
+                Err(e) => Applied::Void(format!("a removal that does not read: {e}")),
+            },
+            frame::REKEY => match Rekey::decode(entry.body.payload.as_slice()) {
+                Ok(rekey) => {
+                    let generation = Generation { term: rekey.key_term, n: rekey.key_generation };
+                    if generation > self.generation {
+                        self.generation = generation;
+                        Applied::Rekeyed { generation, check: rekey.check }
+                    } else {
+                        Applied::Void("a key generation that is not later than the one in effect".to_string())
+                    }
+                }
+                Err(e) => Applied::Void(format!("a rekey that does not read: {e}")),
+            },
+            frame::PAUSE | frame::RESUME => {
+                view.paused = entry.body.kind == frame::PAUSE;
+                Applied::Paused(view.paused)
+            }
+            frame::DECLARE => match Declare::decode(entry.body.payload.as_slice()).map(|declare| Outcome::try_from(declare.outcome)) {
+                Ok(Ok(outcome @ (Outcome::Satisfied | Outcome::Broken))) => {
+                    self.ended = Some(outcome);
+                    Applied::Ended(outcome)
+                }
+                _ => Applied::Void("the leader declares an epoch satisfied or broken".to_string()),
+            },
+            _ => Applied::Nothing,
+        };
+        if view != self.current() {
+            self.changes.push(Change { term, seq: entry.body.seq, view });
+        }
+        applied
+    }
+
+    /// The claim an entry of kind `claim` carries, when it reads.
+    pub fn claim_of(entry: &Entry) -> Option<Claim> {
+        (entry.body.kind == frame::CLAIM).then(|| Claim::decode(entry.body.payload.as_slice()).ok()).flatten()
+    }
+
+    /// The verdict on an entry. An entry that is refused stays in its
+    /// author's log, since the chain needs it, and is never delivered.
+    pub fn verdict(&self, entry: &Entry) -> Verdict {
+        let body = &entry.body;
+        let author = body.author as usize;
+        let (term, upto) = (body.term, body.leader_seq);
+        let Some(info) = self.terms.get(&term) else {
+            return if term > self.term() { Verdict::NeedsClaim(term) } else { refused(format!("no term {term} was claimed")) };
+        };
+        // The state its author wrote under has to be known here.
+        match info.fence {
+            Some(fence) if upto > fence => {
+                return refused("its author had applied entries of a former leader that are not in effect");
+            }
+            None if upto > self.applied => return Verdict::NeedsLeader { term, upto },
+            _ => {}
+        }
+        let view = self.view_at(term, upto);
+        if !view.is_member(author) {
+            return refused("its author is no member there");
+        }
+        if body.frame_version != view.frame {
+            return refused(format!("it was written under frame version {}; version {} was in effect there", body.frame_version, view.frame));
+        }
+        let Some(rule) = frame::rule(&self.frames[view.frame as usize], &body.kind) else {
+            return refused(format!("the frame's version {} declares no kind \"{}\"", view.frame, body.kind));
+        };
+        if rule.may_send == Who::Leader {
+            if author != info.leader {
+                return refused(format!("the kind \"{}\" is the leader's, and its author did not lead term {term}", body.kind));
+            }
+            if info.fence.is_some_and(|fence| body.seq > fence) {
+                return refused(format!("its author led term {term}, and wrote it after that term's log ended for the epoch"));
+            }
+            if body.seq < info.from {
+                return refused(format!("its author wrote it before it led term {term}"));
+            }
+        }
+        if body.payload.len() > rule.max_bytes {
+            return refused(format!("its kind \"{}\" takes {} bytes; it has {}", body.kind, rule.max_bytes, body.payload.len()));
+        }
+        if rule.class == Class::Work {
+            if view.paused {
+                return refused("the epoch's work was paused there");
+            }
+            if let Some(stranger) = body.to.iter().find(|to| !view.is_member(**to as usize)) {
+                return refused(format!("it is addressed to machine {stranger}, which is no member there"));
+            }
+        }
+        Verdict::InEffect
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::chain::fake::FakeTrust;
+    use crate::charter::test_support::{NAMES, answer_of, charter_of};
+    use crate::charter::CharterView;
+    use crate::proto::{Envelope, EnvelopeBody, SealedCharter, Verdict as Clearance};
+
+    /// A sealed charter of the three test machines, all of which accepted.
+    pub(crate) fn sealed_of_three() -> Sealed {
+        let view = CharterView::read(&charter_of(&NAMES).encode_to_vec(), &FakeTrust).unwrap();
+        let acceptances = (0..3).map(|member| answer_of(&view, member, true, Clearance::Allow)).collect();
+        Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances }, &FakeTrust, 0).unwrap()
+    }
+
+    /// An entry of `author` at `seq`, written in `term` with `leader_seq`
+    /// of that term's leader's log applied, under frame `version`.
+    pub(crate) fn entry_at(author: u32, seq: u64, term: u64, leader_seq: u64, version: u32, kind: &str, payload: Vec<u8>) -> Entry {
+        let body = EnvelopeBody {
+            epoch_id: vec![3; 16],
+            author,
+            seq,
+            prev: Vec::new(),
+            start_id: u64::from(author) + 1,
+            term,
+            leader_seq,
+            frame_version: version,
+            kind: kind.to_string(),
+            to: Vec::new(),
+            re: None,
+            wall_ms: 0,
+            payload,
+        };
+        Entry::read(Envelope { body: body.encode_to_vec(), signature: vec![0; 64] }).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{entry_at, sealed_of_three};
+    use super::*;
+    use crate::proto::{KindDecl, Sender};
+
+    fn frame_with(version: u32, kinds: &[(&str, u32)]) -> Frame {
+        Frame {
+            version,
+            terms: Vec::new(),
+            kinds: kinds
+                .iter()
+                .map(|(name, ordinal)| KindDecl {
+                    name: (*name).to_string(),
+                    may_send: Sender::Any as i32,
+                    expects_answer: false,
+                    max_bytes: 64,
+                    meaning: "a challenge to a finding".to_string(),
+                    ordinal: *ordinal,
+                    by: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn ratify(frame: Frame) -> Vec<u8> {
+        Ratify { proposal: None, frame: Some(frame) }.encode_to_vec()
+    }
+
+    /// The epoch starts with the machines that accepted as its members,
+    /// the charter's frame, the order's first as leader, and nothing
+    /// applied.
+    #[test]
+    fn an_epoch_starts_from_its_sealed_charter() {
+        let state = EpochState::new(&sealed_of_three());
+        assert_eq!((state.term(), state.leader(), state.applied()), (1, 0, 0));
+        assert_eq!(state.current(), View { members: 0b111, frame: 0, paused: false });
+        assert_eq!((state.current().count(), state.current().majority()), (3, 2));
+        assert_eq!((1..=5).map(|term| state.leader_of(term)).collect::<Vec<_>>(), [0, 1, 2, 0, 1]);
+        assert_eq!(state.generation(), Generation { term: 1, n: 1 });
+        assert_eq!(state.ended(), None);
+    }
+
+    /// Only the term's leader sends a task: one from another member is
+    /// refused, by every member alike, and stays out of the work.
+    #[test]
+    fn a_task_from_a_member_that_is_not_the_leader_is_refused() {
+        let state = EpochState::new(&sealed_of_three());
+        let from_the_leader = entry_at(0, 2, 1, 0, 0, frame::TASK, b"compare the archives".to_vec());
+        assert_eq!(state.verdict(&from_the_leader), Verdict::InEffect);
+        let from_a_member = entry_at(1, 2, 1, 0, 0, frame::TASK, b"compare the archives".to_vec());
+        assert_eq!(
+            state.verdict(&from_a_member),
+            Verdict::Refused("the kind \"task\" is the leader's, and its author did not lead term 1".into())
+        );
+        // What any member may send.
+        for kind in [frame::ASK, frame::REPORT, frame::DECLINE, frame::FINDING, frame::POLL, frame::PROPOSE, frame::ANSWER] {
+            assert_eq!(state.verdict(&entry_at(2, 2, 1, 0, 0, kind, b"text".to_vec())), Verdict::InEffect, "{kind}");
+        }
+        let declare = entry_at(2, 3, 1, 0, 0, frame::DECLARE, Vec::new());
+        assert!(matches!(state.verdict(&declare), Verdict::Refused(why) if why.contains("is the leader's")), "nor does a member end the epoch");
+    }
+
+    /// A kind the frame does not declare is refused. Once the leader
+    /// ratified a frame that declares it, it is taken from that version on:
+    /// an entry written under the version before stays refused, and one
+    /// written under the new version before its author could have applied
+    /// it waits.
+    #[test]
+    fn a_kind_the_leader_ratified_is_taken_from_that_version_on() {
+        let mut state = EpochState::new(&sealed_of_three());
+        let early = entry_at(1, 2, 1, 0, 0, "challenge", b"that finding is wrong".to_vec());
+        assert_eq!(state.verdict(&early), Verdict::Refused("the frame's version 0 declares no kind \"challenge\"".into()));
+
+        let ahead = entry_at(1, 3, 1, 2, 1, "challenge", b"that finding is wrong".to_vec());
+        assert_eq!(state.verdict(&ahead), Verdict::NeedsLeader { term: 1, upto: 2 }, "the leader's second entry is not applied here yet");
+
+        assert_eq!(state.apply(&entry_at(0, 1, 1, 0, 0, frame::KEY, Vec::new())), Applied::Nothing);
+        assert_eq!(state.apply(&entry_at(0, 2, 1, 1, 0, frame::RATIFY, ratify(frame_with(1, &[("challenge", 1)])))), Applied::Frame(1));
+        assert_eq!((state.applied(), state.current().frame), (2, 1));
+
+        assert_eq!(state.verdict(&ahead), Verdict::InEffect);
+        assert_eq!(state.verdict(&early), Verdict::Refused("the frame's version 0 declares no kind \"challenge\"".into()), "written before it was declared");
+        let stale = entry_at(2, 2, 1, 2, 0, frame::FINDING, b"text".to_vec());
+        assert_eq!(
+            state.verdict(&stale),
+            Verdict::Refused("it was written under frame version 0; version 1 was in effect there".into()),
+            "its author had applied the new frame and wrote under the old one"
+        );
+        let large = entry_at(1, 4, 1, 2, 1, "challenge", vec![b'x'; 65]);
+        assert_eq!(state.verdict(&large), Verdict::Refused("its kind \"challenge\" takes 64 bytes; it has 65".into()));
+    }
+
+    /// A frame the epoch cannot have changes nothing, and neither does a
+    /// second version that reuses a number: the frame in effect stays.
+    #[test]
+    fn a_ratification_that_does_not_hold_changes_nothing() {
+        let mut state = EpochState::new(&sealed_of_three());
+        state.apply(&entry_at(0, 1, 1, 0, 0, frame::RATIFY, ratify(frame_with(1, &[("challenge", 1), ("yield", 2)]))));
+        let skipped = state.apply(&entry_at(0, 2, 1, 1, 1, frame::RATIFY, ratify(frame_with(3, &[]))));
+        assert_eq!(skipped, Applied::Void("the frame's next version is 2; this one says 3".into()));
+        let reused = state.apply(&entry_at(0, 3, 1, 2, 1, frame::RATIFY, ratify(frame_with(2, &[("merge", 2)]))));
+        assert_eq!(reused, Applied::Void("kind \"merge\" is new and takes a number above 2".into()));
+        assert_eq!(state.apply(&entry_at(0, 4, 1, 3, 1, frame::RATIFY, Vec::new())), Applied::Void("a ratification without a frame".into()));
+        assert_eq!((state.current().frame, state.frame().kinds.len(), state.applied()), (1, 2, 4));
+    }
+
+    /// The leader removes a member; from there on its entries are no
+    /// member's, and work addressed to it is refused. The majority is of
+    /// the members that remain.
+    #[test]
+    fn a_member_the_leader_removed_is_no_member_from_there_on() {
+        let mut state = EpochState::new(&sealed_of_three());
+        let before = entry_at(2, 2, 1, 0, 0, frame::FINDING, b"text".to_vec());
+        let removal = entry_at(0, 1, 1, 0, 0, frame::REMOVE, Remove { member: 2, reason: "it left".into() }.encode_to_vec());
+        assert_eq!(state.apply(&removal), Applied::Removed(2));
+        assert_eq!(state.current().members, 0b011);
+        assert_eq!(state.current().majority(), 2, "both of the two that remain");
+
+        assert_eq!(state.verdict(&before), Verdict::InEffect, "what it wrote before it was removed stands");
+        let after = entry_at(2, 3, 1, 1, 0, frame::FINDING, b"text".to_vec());
+        assert_eq!(state.verdict(&after), Verdict::Refused("its author is no member there".into()));
+        let mut to_it = entry_at(0, 2, 1, 1, 0, frame::TASK, b"work".to_vec());
+        to_it.body.to = vec![2];
+        assert_eq!(state.verdict(&to_it), Verdict::Refused("it is addressed to machine 2, which is no member there".into()));
+
+        let itself = entry_at(0, 3, 1, 2, 0, frame::REMOVE, Remove { member: 0, reason: String::new() }.encode_to_vec());
+        assert!(matches!(state.apply(&itself), Applied::Void(_)), "the leader does not remove itself");
+        let again = entry_at(0, 4, 1, 3, 0, frame::REMOVE, Remove { member: 2, reason: String::new() }.encode_to_vec());
+        assert!(matches!(state.apply(&again), Applied::Void(_)));
+    }
+
+    /// While the leader paused the epoch no work is in effect; the state
+    /// kinds are. A resume lifts it.
+    #[test]
+    fn work_written_while_the_epoch_is_paused_is_refused() {
+        let mut state = EpochState::new(&sealed_of_three());
+        assert_eq!(state.apply(&entry_at(0, 1, 1, 0, 0, frame::PAUSE, Vec::new())), Applied::Paused(true));
+        let during = entry_at(1, 2, 1, 1, 0, frame::REPORT, b"text".to_vec());
+        assert_eq!(state.verdict(&during), Verdict::Refused("the epoch's work was paused there".into()));
+        assert_eq!(state.verdict(&entry_at(1, 3, 1, 1, 0, frame::REMOVE, Vec::new())), Verdict::InEffect, "a member may still leave");
+        assert_eq!(state.apply(&entry_at(0, 2, 1, 1, 0, frame::RESUME, Vec::new())), Applied::Paused(false));
+        assert_eq!(state.verdict(&entry_at(1, 4, 1, 2, 0, frame::REPORT, b"text".to_vec())), Verdict::InEffect);
+        assert_eq!(state.verdict(&during), Verdict::Refused("the epoch's work was paused there".into()), "the verdict is of where it was written");
+    }
+
+    /// A later key generation takes effect; one that is not later changes
+    /// nothing. The leader's declaration ends the epoch, and nothing is
+    /// applied after it.
+    #[test]
+    fn a_rekey_and_the_end_are_the_leaders() {
+        let mut state = EpochState::new(&sealed_of_three());
+        let rekey = |n: u64| Rekey { key_term: 1, key_generation: n, check: vec![1; 8] }.encode_to_vec();
+        assert_eq!(
+            state.apply(&entry_at(0, 1, 1, 0, 0, frame::REKEY, rekey(2))),
+            Applied::Rekeyed { generation: Generation { term: 1, n: 2 }, check: vec![1; 8] }
+        );
+        assert!(matches!(state.apply(&entry_at(0, 2, 1, 1, 0, frame::REKEY, rekey(2))), Applied::Void(_)));
+        assert_eq!(state.generation(), Generation { term: 1, n: 2 });
+
+        let declare = |outcome: Outcome| Declare { outcome: outcome as i32, note: "done".into() }.encode_to_vec();
+        assert!(matches!(state.apply(&entry_at(0, 3, 1, 2, 0, frame::DECLARE, declare(Outcome::Voided))), Applied::Void(_)));
+        assert_eq!(state.apply(&entry_at(0, 4, 1, 3, 0, frame::DECLARE, declare(Outcome::Satisfied))), Applied::Ended(Outcome::Satisfied));
+        assert_eq!(state.ended(), Some(Outcome::Satisfied));
+        assert_eq!(state.apply(&entry_at(0, 5, 1, 4, 0, frame::PAUSE, Vec::new())), Applied::Nothing, "nothing is applied after the end");
+        state.void();
+        assert_eq!(state.ended(), Some(Outcome::Satisfied), "an epoch ends once");
+
+        let mut other = EpochState::new(&sealed_of_three());
+        other.void();
+        assert_eq!(other.ended(), Some(Outcome::Voided), "any member's void ends it where it is held");
+    }
+
+    /// A later term begins with its claim. The former leader's log ends for
+    /// the epoch at the claim's fence: what it wrote as leader after that
+    /// is not in effect, and what it wrote before stands. An entry of a
+    /// term whose claim is not held waits.
+    #[test]
+    fn an_entry_past_the_fence_of_a_later_term_is_not_in_effect() {
+        let mut state = EpochState::new(&sealed_of_three());
+        for seq in 1..=3 {
+            state.apply(&entry_at(0, seq, 1, seq - 1, 0, frame::KEY, Vec::new()));
+        }
+        let of_term_two = entry_at(2, 2, 2, 9, 0, frame::REPORT, b"text".to_vec());
+        assert_eq!(state.verdict(&of_term_two), Verdict::NeedsClaim(2));
+
+        // Machine 1 claims term 2 at the ninth entry of its log, holding the first leader's log to its fourth entry.
+        assert!(state.adopt(2, 9, &[(0, 4)]));
+        assert_eq!((state.term(), state.leader(), state.applied(), state.term_from()), (2, 1, 9, 9));
+        assert_eq!(state.fence(1), Some(4));
+        assert_eq!(state.verdict(&of_term_two), Verdict::InEffect);
+
+        let inside = entry_at(0, 4, 1, 3, 0, frame::TASK, b"work".to_vec());
+        assert_eq!(state.verdict(&inside), Verdict::InEffect, "the former leader's task inside the fence");
+        let past = entry_at(0, 5, 1, 3, 0, frame::TASK, b"work".to_vec());
+        assert_eq!(
+            state.verdict(&past),
+            Verdict::Refused("its author led term 1, and wrote it after that term's log ended for the epoch".into())
+        );
+        let knew_too_much = entry_at(2, 3, 1, 5, 0, frame::REPORT, b"text".to_vec());
+        assert_eq!(
+            state.verdict(&knew_too_much),
+            Verdict::Refused("its author had applied entries of a former leader that are not in effect".into())
+        );
+        assert_eq!(state.verdict(&entry_at(0, 6, 1, 3, 0, frame::FINDING, b"text".to_vec())), Verdict::InEffect, "as a member it still writes");
+
+        // The new leader's own entries are its term's from its claim on.
+        assert_eq!(state.verdict(&entry_at(1, 10, 2, 9, 0, frame::TASK, b"work".to_vec())), Verdict::InEffect);
+        assert_eq!(
+            state.verdict(&entry_at(1, 8, 2, 9, 0, frame::TASK, b"work".to_vec())),
+            Verdict::Refused("its author wrote it before it led term 2".into())
+        );
+        assert_eq!(state.verdict(&entry_at(0, 7, 2, 9, 0, frame::TASK, b"work".to_vec())), Verdict::Refused("the kind \"task\" is the leader's, and its author did not lead term 2".into()));
+
+        assert!(!state.adopt(2, 12, &[]), "a term is claimed once");
+        assert!(!state.adopt(1, 12, &[]), "and never an earlier one");
+        assert_eq!(state.former_leaders(), [(1, 0), (2, 1)]);
+    }
+
+    /// A claim that names no fence for a former leader fences it at what
+    /// was applied here: only what a majority held was applied, so the
+    /// claimant held it too.
+    #[test]
+    fn a_former_leader_the_claim_does_not_name_is_fenced_at_what_was_applied() {
+        let mut state = EpochState::new(&sealed_of_three());
+        state.apply(&entry_at(0, 1, 1, 0, 0, frame::KEY, Vec::new()));
+        state.apply(&entry_at(0, 2, 1, 1, 0, frame::PAUSE, Vec::new()));
+        assert!(state.adopt(3, 5, &[]));
+        assert_eq!(state.fence(1), Some(2));
+        assert!(state.current().paused, "what was applied stays in effect");
+        assert_eq!(state.leader(), 2, "term 3 is the third machine's");
+        // A fence below what was applied does not take it back.
+        let mut other = EpochState::new(&sealed_of_three());
+        other.apply(&entry_at(0, 1, 1, 0, 0, frame::KEY, Vec::new()));
+        other.apply(&entry_at(0, 2, 1, 1, 0, frame::PAUSE, Vec::new()));
+        assert!(other.adopt(2, 5, &[(0, 1)]));
+        assert_eq!(other.fence(1), Some(2));
+    }
+}

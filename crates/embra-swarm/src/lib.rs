@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod frame;
 pub mod id;
 pub mod log;
+pub mod state;
 pub mod time;
 pub mod wire;
 
