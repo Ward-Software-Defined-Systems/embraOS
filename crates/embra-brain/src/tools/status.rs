@@ -286,6 +286,12 @@ pub struct SystemStatus {
     /// display, an image without one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_console: Option<DisplayConsoleReport>,
+    /// The swarm on this instance (embraOS-Epoch-Swarm, experimental;
+    /// `/swarm` shows the same): embrad's word for the swarm service, and
+    /// where the instance stands. Omitted on a machine without embrad's
+    /// record of the service whose brain has no stream to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmReport>,
     /// The console login (`/login`): whether a passphrase is set and when
     /// the consoles lock. Never the passphrase's hash.
     pub console_login: ConsoleLoginReport,
@@ -337,6 +343,45 @@ pub struct NativeGpu {
     pub memory_mb: u64,
     /// It shares the machine's memory: the GPU of an AMD or Intel processor.
     pub shares_the_machines_memory: bool,
+}
+
+/// The swarm as the status says it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SwarmReport {
+    /// embrad's word for the swarm service: `off`, `disabled`, `starting`,
+    /// `running`, `halted` or `unavailable`; `unknown` on a machine without
+    /// embrad's record.
+    pub service: String,
+    /// Why, where embrad says: the kernel line's switch, how the service
+    /// ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Where the swarm stands here: `off`, `idle`, `forming`, `invited`,
+    /// `running`, `paused` or `ended`.
+    pub standing: &'static str,
+    /// The epoch this instance is in, and what it is in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::swarm::Role>,
+}
+
+/// What embrad's record and the brain's hub say of the swarm.
+pub(crate) fn swarm_report(record: &std::path::Path, hub: Option<&crate::swarm::hub::Hub>) -> Option<SwarmReport> {
+    let status = embra_boot::swarm::read_status(record).ok().flatten();
+    let standing = hub.map(|hub| hub.standing());
+    let attached = standing.as_ref().is_some_and(|standing| !matches!(standing, crate::swarm::Standing::Off(_)));
+    if status.is_none() && !attached {
+        return None;
+    }
+    let place = standing.as_ref().and_then(|standing| standing.place());
+    Some(SwarmReport {
+        service: status.as_ref().map_or("unknown", |status| status.state.as_str()).to_string(),
+        reason: status.and_then(|status| status.reason),
+        standing: standing.as_ref().map_or("off", crate::swarm::Standing::word),
+        epoch: place.map(|place| place.epoch.clone()),
+        role: place.map(|place| place.role),
+    })
 }
 
 /// What the two records say of the native model, for the report.
@@ -436,6 +481,8 @@ pub(crate) struct Machine {
     pub(crate) native: crate::native_model::Env,
     /// The console login's record.
     pub(crate) login: crate::login::Login,
+    /// embrad's record of the swarm service.
+    pub(crate) swarm: std::path::PathBuf,
     /// The kernel's mount table and sysfs, where STATE's and DATA's
     /// mappings are read.
     pub(crate) mounts: std::path::PathBuf,
@@ -449,6 +496,7 @@ impl Machine {
             display: std::path::PathBuf::from(embra_boot::status::DISPLAY_CONSOLE_PATH),
             native: crate::native_model::Env::in_force(),
             login: crate::login::Login::machine(),
+            swarm: std::path::PathBuf::from(embra_boot::swarm::STATUS_PATH),
             mounts: std::path::PathBuf::from("/proc/mounts"),
             sysfs: std::path::PathBuf::from("/sys"),
         }
@@ -562,6 +610,7 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
                 .collect()
         },
         display_console: embra_boot::DisplayConsole::read_from(&machine.display).map(DisplayConsoleReport::from),
+        swarm: swarm_report(&machine.swarm, crate::swarm::hub::hub().as_deref()),
         console_login: ConsoleLoginReport::of(&machine.login),
         disk_encryption: {
             let mounts = std::fs::read_to_string(&machine.mounts).unwrap_or_default();
@@ -1244,6 +1293,7 @@ mod native_args_tests {
             native_model: None,
             gpus: Vec::new(),
             display_console: None,
+            swarm: None,
             console_login: ConsoleLoginReport { state: "none", said: crate::login::summary(&embra_boot::console_login::Standing::Unset) },
             disk_encryption: "unknown",
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },
@@ -1295,7 +1345,50 @@ mod native_args_tests {
     fn machine(tag: &str) -> (std::path::PathBuf, Machine) {
         let (root, native) = crate::native_model::test_support::machine(&format!("status-{tag}"));
         let login = crate::login::Login::at(root.join("state/console-login"), root.join("run/console-lock"));
-        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login, mounts: root.join("proc-mounts"), sysfs: root.join("sys") })
+        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login, swarm: root.join("run/swarm-status"), mounts: root.join("proc-mounts"), sysfs: root.join("sys") })
+    }
+
+    /// The status says embrad's word for the swarm service and where the
+    /// instance stands, and nothing of either on a machine that has
+    /// neither embrad's record nor a brain with a stream to a service.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_status_says_embrads_word_for_the_swarm_service_and_where_the_instance_stands() {
+        use embra_boot::swarm::{ServiceState, Status, write_status};
+        let server = wiremock::MockServer::start().await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (root, machine) = machine("swarm");
+        let bare = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert!(bare.get("swarm").is_none(), "{bare}");
+        assert_eq!(swarm_report(&machine.swarm, None), None);
+
+        write_status(&machine.swarm, &Status::of(ServiceState::Off)).unwrap();
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["swarm"], serde_json::json!({"service": "off", "standing": "off"}));
+        write_status(&machine.swarm, &Status::because(ServiceState::Disabled, "the swarm is switched off on the kernel line (embra.swarm=0)")).unwrap();
+        assert_eq!(
+            serde_json::to_value(swarm_report(&machine.swarm, None)).unwrap(),
+            serde_json::json!({"service": "disabled", "reason": "the swarm is switched off on the kernel line (embra.swarm=0)", "standing": "off"})
+        );
+
+        // A brain whose stream to the service is up, in an epoch.
+        let (hub, _link) = crate::swarm::hub::test_support::hub_in_epoch(1);
+        write_status(&machine.swarm, &Status::of(ServiceState::Running)).unwrap();
+        hub.set_status(embra_boot::swarm::read_status(&machine.swarm).unwrap());
+        assert_eq!(
+            serde_json::to_value(swarm_report(&machine.swarm, Some(&hub))).unwrap(),
+            serde_json::json!({"service": "running", "standing": "running", "epoch": "3f9a1c2e77b0", "role": "member"})
+        );
+        hub.set_paused_here(true);
+        assert_eq!(swarm_report(&machine.swarm, Some(&hub)).map(|report| report.standing), Some("paused"));
+        // A service started by hand on a machine without embrad.
+        std::fs::remove_file(&machine.swarm).unwrap();
+        hub.set_status(None);
+        hub.set_paused_here(false);
+        assert_eq!(serde_json::to_value(swarm_report(&machine.swarm, Some(&hub))).unwrap()["service"], "unknown");
+        hub.down();
+        assert_eq!(swarm_report(&machine.swarm, Some(&hub)), None, "no record and no stream: nothing to say");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The report says whether STATE and DATA are LUKS2 volumes, from the
@@ -1631,6 +1724,7 @@ mod slot_report_tests {
             native_model: None,
             gpus: Vec::new(),
             display_console: None,
+            swarm: None,
             console_login: ConsoleLoginReport { state: "none", said: crate::login::summary(&embra_boot::console_login::Standing::Unset) },
             disk_encryption: "unknown",
             embedding: EmbeddingHealth { failures_write: 0, failures_query: 0, last_failure: None },

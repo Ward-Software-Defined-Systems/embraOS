@@ -175,6 +175,35 @@ pub enum Invite {
     Address(Endpoint),
 }
 
+/// `name` with the number `n` after it, within what a name may be long.
+fn numbered_name(name: &str, n: usize) -> String {
+    let suffix = format!("-{n}");
+    let room = crate::charter::INSTANCE_MAX_BYTES.saturating_sub(suffix.len());
+    let mut end = name.len().min(room);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &name[..end])
+}
+
+/// The name a machine that calls itself `name` has in an epoch whose
+/// earlier machines are `taken`: its own, or its own with the first number
+/// from 2 that makes it one machine's alone. Names are compared without
+/// regard to case, as a charter compares them.
+pub fn name_in_epoch<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    let free = |candidate: &str| !taken.clone().any(|other| other.eq_ignore_ascii_case(candidate));
+    if free(name) {
+        return name.to_string();
+    }
+    (2..=crate::MAX_MEMBERS + 1).map(|n| numbered_name(name, n)).find(|candidate| free(candidate)).unwrap_or_else(|| name.to_string())
+}
+
+/// Whether `in_charter` is what a machine that calls itself `mine` may be
+/// named in an epoch: its own name, or that name with a number.
+pub fn is_name_in_epoch(in_charter: &str, mine: &str) -> bool {
+    in_charter == mine || (2..=crate::MAX_MEMBERS + 1).any(|n| numbered_name(mine, n) == in_charter)
+}
+
 /// What an operator fills in to form an epoch. The machines are invited in
 /// this order, which is also the order the lead passes in after this
 /// instance.
@@ -1105,7 +1134,14 @@ impl Lobby {
             ca_certificate: self.machine.ca_certificate.clone(),
             soul_sha256: self.machine.soul_sha256.clone(),
         }];
-        members.extend(paired.iter().filter_map(|place| draft.invited[*place].identity.clone()));
+        // A name is one machine's in an epoch. Two instances that call
+        // themselves the same are told apart here, in the order they were
+        // invited: the second is "<name>-2", and so on. The charter says
+        // so to every member, and each one's soul reads it.
+        for mut identity in paired.iter().filter_map(|place| draft.invited[*place].identity.clone()) {
+            identity.instance = name_in_epoch(&identity.instance, members.iter().map(|member| member.instance.as_str()));
+            members.push(identity);
+        }
         let charter = Charter {
             epoch_id: draft.epoch.0.to_vec(),
             name: draft.name.clone(),
@@ -1149,7 +1185,8 @@ impl Lobby {
         }
         let member = proposal.member as usize;
         let read = CharterView::read(&proposal.charter, self.trust.as_ref()).map_err(|fault| fault.0).and_then(|view| {
-            let names_me = view.fps.get(member) == Some(&me) && view.name(member) == name;
+            // Its name there is the one it gave, or that name told apart from an equal one.
+            let names_me = view.fps.get(member) == Some(&me) && is_name_in_epoch(view.name(member), &name);
             let led_by_it = view.fps.get(view.leader_of(1)) == Some(fp);
             if !names_me {
                 Err("it does not name this machine where it says it does".to_string())
@@ -1435,12 +1472,18 @@ mod tests {
 
     impl Room {
         fn lobby_of(machine: usize, start: u64) -> (Lobby, BusKey) {
+            Self::lobby_called(machine, start, NAMES[machine])
+        }
+
+        /// The machine's lobby, with the name its instance gives itself:
+        /// its CA and its certificate are the machine's own whatever it is called.
+        fn lobby_called(machine: usize, start: u64, instance: &str) -> (Lobby, BusKey) {
             let mut seed = [0u8; 32];
             seed[0] = machine as u8 + 1;
             seed[1] = start as u8;
             let bus = BusKey::from_seed(&seed);
             let me = Machine {
-                instance: NAMES[machine].to_string(),
+                instance: instance.to_string(),
                 ca_certificate: fake::ca(NAMES[machine]),
                 soul_sha256: vec![machine as u8 + 7; 32],
                 release: "0.33.0".to_string(),
@@ -1452,7 +1495,12 @@ mod tests {
         }
 
         fn new(machines: usize) -> Self {
-            let (lobbies, bus): (Vec<Lobby>, Vec<BusKey>) = (0..machines).map(|machine| Self::lobby_of(machine, 1)).unzip();
+            Self::called(&NAMES[..machines])
+        }
+
+        fn called(names: &[&str]) -> Self {
+            let machines = names.len();
+            let (lobbies, bus): (Vec<Lobby>, Vec<BusKey>) = (0..machines).map(|machine| Self::lobby_called(machine, 1, names[machine])).unzip();
             let mut room = Self {
                 beacons: (0..machines).map(|_| Beacons::default()).collect(),
                 events: vec![Vec::new(); machines],
@@ -1711,6 +1759,40 @@ mod tests {
         // The inviter goes on handing the charter to each machine that accepted, until it is a member.
         assert_eq!(room.owed[0].iter().map(|owed| (owed.member, owed.reach.clone())).collect::<Vec<_>>(), [(1, Some(reach_of(1))), (2, Some(reach_of(2)))]);
         assert!(room.owed[1].is_empty() && room.links.is_empty(), "the candidate links are closed: the members' links are another matter");
+    }
+
+    /// Instances that call themselves the same form an epoch all the
+    /// same: a name is one machine's in a charter, so the leader's charter
+    /// tells them apart by a number, in the order they were invited, and
+    /// each machine takes the charter that names it so. A charter that
+    /// gives a machine another name than its own, numbered or not, is not
+    /// taken.
+    #[test]
+    fn machines_that_call_themselves_the_same_are_told_apart_in_the_charter() {
+        let mut room = Room::called(&["Embra", "embra", "Embra", "Delta"]);
+        for machine in [1, 2, 3] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2, 3]).unwrap();
+        for machine in [1, 2, 3] {
+            room.confirm_both(0, machine);
+        }
+        let (charter, _, _) = room.charter_before(0).expect("the charter is written");
+        let view = CharterView::read(&charter, &FakeTrust).expect("a charter an epoch can start from");
+        assert_eq!(view.charter.members.iter().map(|machine| machine.instance.as_str()).collect::<Vec<_>>(), ["Embra", "embra-2", "Embra-3", "Delta"]);
+        for machine in [1, 2, 3] {
+            assert_eq!(room.charter_before(machine), Some((charter.clone(), machine, false)), "machine {machine} takes the charter that names it so");
+        }
+
+        assert_eq!(name_in_epoch("Embra", ["Atlas", "Boreas"].into_iter()), "Embra");
+        assert_eq!(name_in_epoch("Embra", ["EMBRA", "embra-2", "Embra-3"].into_iter()), "Embra-4");
+        let long = "a".repeat(32);
+        assert_eq!(name_in_epoch(&long, [long.as_str()].into_iter()), format!("{}-2", "a".repeat(30)), "within what a name may be long");
+        assert!(crate::charter::instance_name_ok(&name_in_epoch(&long, [long.as_str()].into_iter())));
+        assert!(is_name_in_epoch("Embra", "Embra") && is_name_in_epoch("Embra-2", "Embra") && is_name_in_epoch("Embra-17", "Embra"));
+        for other in ["Embra-1", "Embra-18", "Embra-x", "Embra2", "embra-2", "Aspen", "Aspen-2", ""] {
+            assert!(!is_name_in_epoch(other, "Embra"), "{other}");
+        }
     }
 
     /// A machine takes an invitation from one it does not know only while

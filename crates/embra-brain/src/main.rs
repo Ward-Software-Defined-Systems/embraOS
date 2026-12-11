@@ -136,7 +136,7 @@ async fn serve() -> anyhow::Result<()> {
     // (`embra_common::args`, #41); a flag without its value stops the brain.
     let flags = embra_common::args::Flags::parse(
         std::env::args().skip(1),
-        &["--bind", "--port", "--wardsondb-url", "--api-key", "--api-provider", "--github-token"],
+        &["--bind", "--port", "--wardsondb-url", "--api-key", "--api-provider", "--github-token", "--swarmd-addr"],
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let port: u16 = flags.value("--port").map_or(50002, |v| v.parse().expect("Invalid port"));
@@ -300,6 +300,12 @@ async fn serve() -> anyhow::Result<()> {
 
     // Start proactive engine
     let proactive_rx = proactive::start_proactive_engine(&db, &config_tz, &api_key);
+
+    // embraOS-Epoch-Swarm (experimental): the brain's hub, and the loop
+    // that keeps its stream to the swarm service while embrad says the
+    // service runs. `--swarmd-addr` names another service than this
+    // machine's own (a development run).
+    swarm::start(&db, flags.value("--swarmd-addr"));
 
     // Create the gRPC service
     let service = BrainGrpcService::new(db, config_tz, api_key, proactive_rx);

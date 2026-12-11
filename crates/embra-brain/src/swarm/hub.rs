@@ -89,6 +89,9 @@ struct Inner {
     link: Option<Arc<dyn Link>>,
     /// This instance's operator paused its swarm turns.
     paused_here: bool,
+    /// A turn runs on this instance, whoever started it: what its peers
+    /// are told its intelligence is doing.
+    in_turn: bool,
     /// Handed over and not acknowledged, oldest first.
     owed: Vec<Arrival>,
     /// Read by the running turn through `swarm_await`: acknowledged when
@@ -122,7 +125,6 @@ pub(crate) fn hub() -> Option<Arc<Hub>> {
 }
 
 /// Makes `hub` the brain's. A second call keeps the first.
-#[cfg_attr(test, expect(dead_code, reason = "the swarm's loop installs the brain's hub; a test hands its own hub to what it tests, and installs none for the tests beside it"))]
 pub(crate) fn install(hub: Arc<Hub>) {
     let _ = HUB.set(hub);
 }
@@ -144,6 +146,7 @@ impl Hub {
                 view: None,
                 link: None,
                 paused_here: false,
+                in_turn: false,
                 owed: Vec::new(),
                 read: BTreeSet::new(),
                 kept: VecDeque::new(),
@@ -216,6 +219,19 @@ impl Hub {
 
     pub(crate) fn paused_here(&self) -> bool {
         self.lock().paused_here
+    }
+
+    /// A turn began or ended on this instance.
+    pub(crate) fn set_in_turn(&self, in_turn: bool) {
+        let mut inner = self.lock();
+        if inner.in_turn != in_turn {
+            inner.in_turn = in_turn;
+            self.stir.notify_waiters();
+        }
+    }
+
+    pub(crate) fn in_turn(&self) -> bool {
+        self.lock().in_turn
     }
 
     /// The brain's stream to the service is up.

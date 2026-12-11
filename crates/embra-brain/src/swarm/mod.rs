@@ -30,6 +30,8 @@ pub(crate) mod command;
 pub(crate) mod frame;
 pub(crate) mod hub;
 pub(crate) mod kinds;
+pub(crate) mod known;
+pub(crate) mod link;
 pub(crate) mod texts;
 pub(crate) mod view;
 
@@ -134,6 +136,65 @@ pub(crate) fn refused_in_a_swarm_turn(tool: &str, side_effectful: bool, turn: Sw
 pub enum Role {
     Leader,
     Member,
+}
+
+/// Who this instance is to a swarm, asked by the loop at every look: its
+/// name from the stored configuration and its soul's seal from STATE.
+/// `None` while no soul is sealed. The seal's file is read at every look;
+/// the configuration is read once for a seal, so the database is asked when
+/// the brain starts and when a soul was sealed again, and at no other
+/// time: an instance is called in the swarm what it was called then.
+fn who_am_i(db: &crate::db::WardsonDbClient, seal_path: std::path::PathBuf) -> link::WhoAmI {
+    let db = db.clone();
+    let kept: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>> = Default::default();
+    std::sync::Arc::new(move || {
+        let (db, kept, seal_path) = (db.clone(), kept.clone(), seal_path.clone());
+        Box::pin(async move {
+            let seal = std::fs::read_to_string(&seal_path).ok()?.trim().to_string();
+            let soul_sha256 = hex::decode(&seal).ok().filter(|bytes| bytes.len() == 32)?;
+            let held = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let instance = match held {
+                Some((of_seal, name)) if of_seal == seal => name,
+                _ => {
+                    let name = instance_name(&crate::config::load_config(&db).await.ok()?.name);
+                    *kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((seal, name.clone()));
+                    name
+                }
+            };
+            Some(link::Me { instance, soul_sha256 })
+        })
+    })
+}
+
+/// Starts the brain's part of the swarm: its hub, installed for the tools,
+/// and the supervised loop that keeps the stream to the swarm service.
+pub(crate) fn start(db: &crate::db::WardsonDbClient, addr: Option<&str>) {
+    let hub = hub::Hub::new();
+    hub::install(hub.clone());
+    let env = link::Env::in_force(addr, who_am_i(db, std::path::PathBuf::from(crate::learning::SOUL_HASH_PATH)));
+    crate::proactive::supervise("swarm", move || link::keep(hub.clone(), env.clone()));
+}
+
+/// What an instance calls itself in the swarm: its intelligence's name,
+/// as a name a charter can hold (a letter or a digit, then letters, digits,
+/// `_` and `-`, 32 bytes at most). Whatever else the name holds becomes a
+/// `-`, and a name with nothing of it left is `embra`. Two instances that
+/// call themselves the same are told apart by the charter
+/// (`embra_swarm::lobby::name_in_epoch`).
+pub(crate) fn instance_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() || (c == '_' && !out.is_empty()) {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= embra_swarm::charter::INSTANCE_MAX_BYTES {
+            break;
+        }
+    }
+    let out = out.trim_end_matches(['-', '_']);
+    if out.is_empty() { "embra".to_string() } else { out.to_string() }
 }
 
 /// An epoch's id as it is shown, and as its session is named: the first
@@ -247,6 +308,19 @@ impl Standing {
         }
     }
 
+    /// The standing in one word, as the status says it.
+    pub(crate) fn word(&self) -> &'static str {
+        match self {
+            Standing::Off(_) => "off",
+            Standing::Idle => "idle",
+            Standing::Forming => "forming",
+            Standing::Invited => "invited",
+            Standing::Running(_) => "running",
+            Standing::Paused(..) => "paused",
+            Standing::Ended(_) => "ended",
+        }
+    }
+
     /// The epoch whose work goes on here.
     pub(crate) fn running(&self) -> Option<&Place> {
         match self {
@@ -313,6 +387,71 @@ mod tests {
         assert_eq!(MsgId::of(&id.to_ref()), id);
         for bad in ["", "2", "2.", ".17", "2.0", "2.-1", "+2.17", "2.17.1", "02.17", "2.017", "a.b", "2,17", "2.1e3", "99999999999999999999999.1"] {
             assert_eq!(MsgId::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Who an instance is to a swarm: nobody while no soul is sealed, and
+    /// then its name and its seal. The database is asked for the name once
+    /// for a seal, never at every look.
+    #[tokio::test]
+    async fn an_instance_is_nobody_to_a_swarm_until_its_soul_is_sealed() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/config.system/docs/config"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "meta": {}, "data": {
+                "_id": "config", "name": "Embra Prime", "api_key": "", "timezone": "UTC", "deployment_mode": "phase2", "created_at": "", "version": "test",
+                "kg_temporal_window_secs": 1800, "kg_max_traversal_depth": 3, "kg_traversal_depth_ceiling": 5, "kg_edge_candidate_limit": 50, "api_provider": "anthropic"
+            }})))
+            .mount(&server)
+            .await;
+        let db = crate::db::WardsonDbClient::from_url(&server.uri());
+        let dir = std::env::temp_dir().join(format!("embra-brain-swarm-who-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seal = dir.join("soul.sha256");
+        let who = who_am_i(&db, seal.clone());
+
+        assert_eq!(who().await, None, "no seal on STATE");
+        std::fs::write(&seal, "not a seal\n").unwrap();
+        assert_eq!(who().await, None);
+        assert!(server.received_requests().await.unwrap_or_default().is_empty(), "the database is not asked before a soul is sealed");
+
+        std::fs::write(&seal, format!("{}\n", "ab".repeat(32))).unwrap();
+        let me = who().await.expect("sealed");
+        assert_eq!((me.instance.as_str(), me.soul_sha256.as_slice()), ("Embra-Prime", &[0xab; 32][..]));
+        for _ in 0..5 {
+            assert_eq!(who().await.as_ref(), Some(&me));
+        }
+        assert_eq!(server.received_requests().await.unwrap_or_default().len(), 1, "asked once for this seal");
+        // The soul is sealed again: asked once more.
+        std::fs::write(&seal, format!("{}\n", "cd".repeat(32))).unwrap();
+        assert_eq!(who().await.map(|me| me.soul_sha256), Some(vec![0xcd; 32]));
+        assert_eq!(server.received_requests().await.unwrap_or_default().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An instance's name in the swarm is its intelligence's name made
+    /// into one a charter can hold, whatever the operator called it.
+    #[test]
+    fn an_instances_name_in_the_swarm_is_one_a_charter_can_hold() {
+        let long = "x".repeat(40);
+        for (name, swarm) in [
+            ("Embra", "Embra"),
+            ("  Atlas  ", "Atlas"),
+            ("Embra Prime", "Embra-Prime"),
+            ("north_wind-2", "north_wind-2"),
+            ("Émile's   machine!", "mile-s-machine"),
+            ("_under", "under"),
+            ("--", "embra"),
+            ("", "embra"),
+            ("北風", "embra"),
+            ("a/b\\c", "a-b-c"),
+            (long.as_str(), &long[..32]),
+        ] {
+            let made = instance_name(name);
+            assert_eq!(made, swarm, "{name:?}");
+            assert!(embra_swarm::charter::instance_name_ok(&made), "{made}");
         }
     }
 

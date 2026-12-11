@@ -902,9 +902,15 @@ impl Node {
             }
             None => (Role::None, 0, false, 0),
         };
+        // In an epoch the instance is called what its charter calls it:
+        // the name it gave, or that name told apart from an equal one.
+        let name = match &self.run {
+            Some(run) => run.member.sealed().view.name(run.member.me()).to_string(),
+            None => self.machine.instance.clone(),
+        };
         ThisMachine {
             id: self.me.0.to_vec(),
-            name: self.machine.instance.clone(),
+            name,
             role: role as i32,
             member,
             open: self.lobby.is_open(now),
