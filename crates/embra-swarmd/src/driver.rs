@@ -1,0 +1,676 @@
+//! The service's one loop.
+//!
+//! It owns the node (`embra_swarm::node`), which is the whole protocol and
+//! does no I/O: this loop hands it what arrived (a tick, a datagram, a
+//! link's frame, the store's word, what the brain and the operator ask)
+//! and carries out what it hands back. Everything else is a task or a
+//! thread that feeds this loop through one queue: the bus's sockets, each
+//! link, the calls, the store, the gRPC service.
+//!
+//! The clock is read here and nowhere in the protocol: a monotonic one for
+//! every wait, the wall clock for what is shown and for a certificate's
+//! dates.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use embra_swarm::chain::{self, X509};
+use embra_swarm::charter::instance_name_ok;
+use embra_swarm::crypto::Entropy;
+use embra_swarm::id::StartId;
+use embra_swarm::lobby::{Known, LinkId, Machine, Shown};
+use embra_swarm::member::BrainReport;
+use embra_swarm::node::{DialTo, Do, Node, Parts, Stored};
+use embra_swarm::proto::{
+    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Endpoint, EntryRef, Envelope, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest,
+    SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down, brain_up,
+};
+use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
+use prost::Message as _;
+use ring::rand::{SecureRandom as _, SystemRandom};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::config::Config;
+use crate::link::{self, LinkCmd, LinkEvent};
+use crate::store::Store;
+use crate::tls::{Leaf, Peer, Tls};
+use crate::{bus, trust};
+
+/// A member's link carries a pulse every second: one that is quiet this
+/// long is dead. A candidate's waits for operators.
+const MEMBER_QUIET: Duration = Duration::from_secs(20);
+const CALL_WITHIN: Duration = Duration::from_secs(4);
+const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
+/// How many connections are in their handshake at once at most.
+const HANDSHAKES: usize = 32;
+
+/// Random bytes from the system.
+struct SystemEntropy(SystemRandom);
+
+impl Entropy for SystemEntropy {
+    fn fill(&mut self, out: &mut [u8]) {
+        // The system's source of random bytes does not fail on Linux once
+        // it is seeded; a service without it makes no key.
+        self.0.fill(out).unwrap_or_else(|_| panic!("the system gives no random bytes"));
+    }
+}
+
+/// A TLS stream of either end.
+pub type Stream = tokio_rustls::TlsStream<TcpStream>;
+
+/// What the gRPC service asks of the loop.
+pub enum Ask {
+    /// The brain attached: its greeting, and where what is owed to it
+    /// goes.
+    Attach { id: u64, hello: BrainHello, down: mpsc::Sender<BrainDown> },
+    Brain { id: u64, up: brain_up::Up },
+    BrainGone { id: u64 },
+    Send { request: SendRequest, reply: oneshot::Sender<SendReply> },
+    Control { request: ControlRequest, reply: oneshot::Sender<ControlReply> },
+    Read { request: ReadRequest, reply: oneshot::Sender<ReadReply> },
+    Status { reply: oneshot::Sender<Snapshot> },
+    Watch { reply: oneshot::Sender<(Snapshot, broadcast::Receiver<WatchEvent>)> },
+}
+
+/// What arrives at the loop.
+pub enum Input {
+    Datagram(Endpoint, Vec<u8>),
+    /// A link is up: TLS said who is at the other end. `dialled` is the
+    /// call it answers, when this machine made it.
+    LinkUp { stream: Box<Stream>, peer: Peer, from: Endpoint, dialled: Option<DialTo> },
+    DialFailed(DialTo),
+    Persisted { author: usize, seq: u64 },
+    StoreFailed(String),
+    /// This start's certificate, and when it ends.
+    Leaf(Arc<Leaf>, Option<i64>),
+    Ask(Ask),
+}
+
+enum StoreCmd {
+    Append { author: usize, seq: u64, envelope: Envelope },
+    Seal(SealedCharter),
+    Keep(Option<Pending>),
+    Acked(EntryRef),
+    Reach(Vec<PeerEndpoints>),
+    Close,
+}
+
+struct Up {
+    cmds: mpsc::Sender<LinkCmd>,
+    /// The member at the other end, for a member's link, and whether this
+    /// machine made the call.
+    member: Option<usize>,
+    mine: bool,
+}
+
+struct Brain {
+    id: u64,
+    down: mpsc::Sender<BrainDown>,
+}
+
+/// Where this start's certificate comes from.
+pub enum LeafFrom {
+    Trustd(String),
+    /// One that is there already: a test's.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tests hand the service a certificate they minted"))]
+    Given(Arc<Leaf>),
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+fn endpoint_of(from: SocketAddr) -> Endpoint {
+    match from {
+        SocketAddr::V4(v4) => Endpoint { ip: v4.ip().octets().to_vec(), scope: 0, port: u32::from(v4.port()) },
+        SocketAddr::V6(v6) => Endpoint { ip: v6.ip().octets().to_vec(), scope: v6.scope_id(), port: u32::from(v6.port()) },
+    }
+}
+
+fn address_of(reach: &Endpoint) -> Option<SocketAddr> {
+    let port = u16::try_from(reach.port).ok().filter(|port| *port != 0)?;
+    match reach.ip.len() {
+        4 => Some(SocketAddr::from((Ipv4Addr::new(reach.ip[0], reach.ip[1], reach.ip[2], reach.ip[3]), port))),
+        16 => {
+            let octets: [u8; 16] = reach.ip.as_slice().try_into().ok()?;
+            Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, reach.scope)))
+        }
+        _ => None,
+    }
+}
+
+/// The store's thread: every write is synced before its answer, and
+/// nothing of that waits on the loop.
+fn store_thread(mut store: Store, cmds: std::sync::mpsc::Receiver<StoreCmd>, inputs: mpsc::Sender<Input>) {
+    let mut full = false;
+    while let Ok(cmd) = cmds.recv() {
+        let done = match cmd {
+            StoreCmd::Append { author, seq, envelope } => {
+                if !store.has_room() {
+                    if !full {
+                        full = true;
+                        let _ = inputs.blocking_send(Input::StoreFailed("DATA is full: the swarm stores no more entries until there is room".to_string()));
+                    }
+                    continue;
+                }
+                full = false;
+                store.append(author, &envelope).map(|()| {
+                    let _ = inputs.blocking_send(Input::Persisted { author, seq });
+                })
+            }
+            StoreCmd::Seal(sealed) => store.seal(&sealed),
+            StoreCmd::Keep(pending) => store.keep(pending.as_ref()),
+            StoreCmd::Acked(at) => store.acked(at),
+            StoreCmd::Reach(reach) => store.reach(&reach),
+            StoreCmd::Close => store.close(),
+        };
+        if let Err(e) = done {
+            let _ = inputs.blocking_send(Input::StoreFailed(e.to_string()));
+        }
+    }
+}
+
+struct Driver {
+    config: Config,
+    started: Instant,
+    inputs: mpsc::Sender<Input>,
+    link_events: mpsc::Sender<LinkEvent>,
+    store: std::sync::mpsc::Sender<StoreCmd>,
+    stored: Option<Stored>,
+    listener: Option<TcpListener>,
+    leaf: Option<Arc<Leaf>>,
+    leaf_ends: Option<i64>,
+    tls: Option<Arc<Tls>>,
+    hello: Option<BrainHello>,
+    node: Option<Node>,
+    links: HashMap<LinkId, Up>,
+    next_link: LinkId,
+    calling: HashSet<(bool, u64)>,
+    bus: mpsc::Sender<Vec<u8>>,
+    watch: broadcast::Sender<WatchEvent>,
+    brain: Option<Brain>,
+    brain_report: BrainReport,
+    brain_gone: Option<Instant>,
+    random: SystemRandom,
+}
+
+fn call_key(to: DialTo) -> (bool, u64) {
+    match to {
+        DialTo::Member(member) => (true, member as u64),
+        DialTo::Candidate(token) => (false, token),
+    }
+}
+
+const IDLE: BrainReport = BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 };
+
+impl Driver {
+    fn now(&self) -> Time {
+        Time(self.started.elapsed().as_millis() as u64)
+    }
+
+    /// The node is made once this start has its certificate and the
+    /// instance is known: by the brain's greeting, or by the charter of
+    /// the epoch the store holds, so that a member is back in its epoch
+    /// before its brain is.
+    fn make_the_node_when_it_can_be(&mut self) {
+        if self.node.is_some() {
+            return;
+        }
+        let (Some(leaf), Some(stored)) = (&self.leaf, &self.stored) else { return };
+        let mine = chain::key_fp(leaf.ca_certificate()).ok();
+        let of_the_charter = stored.sealed.as_ref().and_then(|sealed| Charter::decode(sealed.charter.as_slice()).ok()).and_then(|charter| {
+            charter.members.into_iter().find(|machine| mine.is_some_and(|fp| machine.ca_key_sha256 == fp.0))
+        });
+        let release = self.hello.as_ref().map(|hello| hello.release.clone()).filter(|release| !release.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let (instance, soul_sha256) = match (&self.hello, of_the_charter) {
+            (_, Some(machine)) => (machine.instance, machine.soul_sha256),
+            (Some(hello), None) => (hello.instance.clone(), hello.soul_sha256.clone()),
+            (None, None) => return,
+        };
+        if !instance_name_ok(&instance) || soul_sha256.len() != 32 {
+            tracing::warn!(%instance, "the brain names this instance in a way the swarm cannot: a letter or a digit, then letters, digits, _ or -, 32 bytes at most, and its soul's seal");
+            self.hello = None;
+            return;
+        }
+        let machine = Machine { instance, ca_certificate: leaf.ca_certificate().to_vec(), soul_sha256, release, link_port: self.config.link_port };
+        let mut start = [0u8; 8];
+        let mut seed = [0u8; 32];
+        if self.random.fill(&mut start).is_err() || self.random.fill(&mut seed).is_err() {
+            tracing::error!("the system gives no random bytes: no start of the swarm");
+            return;
+        }
+        let parts = || Parts { trust: Arc::new(X509), leaf: leaf.clone(), entropy: Box::new(|| Box::new(SystemEntropy(SystemRandom::new()))) };
+        let Some(stored) = self.stored.take() else { return };
+        let had_an_epoch = stored.sealed.is_some();
+        let (now, wall) = (self.now(), wall_ms());
+        let made = Node::new(machine.clone(), StartId(u64::from_le_bytes(start)), seed, parts(), stored, now, wall).or_else(|why| {
+            // The epoch the store holds is not this machine's any more (its
+            // CA key is another one): it is left where it is, and the
+            // instance is in none.
+            tracing::error!(%why, had_an_epoch, "the stored epoch cannot be taken up; the instance is in no epoch");
+            Node::new(machine, StartId(u64::from_le_bytes(start)), seed, parts(), Stored::default(), now, wall)
+        });
+        seed.fill(0);
+        match made {
+            Ok((mut node, outs)) => {
+                if let Some(hello) = &self.hello {
+                    node.known(hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect());
+                }
+                self.node = Some(node);
+                tracing::info!("the swarm's node is up");
+                self.act(outs);
+                if self.brain.is_some() {
+                    self.with_node(|node, now, wall, outs| node.brain(Some(IDLE), now, wall, outs));
+                    self.greet_the_brain();
+                }
+            }
+            Err(why) => tracing::error!(%why, "no node for the swarm"),
+        }
+    }
+
+    fn with_node<R>(&mut self, call: impl FnOnce(&mut Node, Time, u64, &mut Vec<Do>) -> R) -> Option<R> {
+        let (now, wall) = (self.now(), wall_ms());
+        let node = self.node.as_mut()?;
+        let mut outs = Vec::new();
+        let result = call(node, now, wall, &mut outs);
+        self.act(outs);
+        Some(result)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        match &self.node {
+            Some(node) => node.snapshot(self.now(), wall_ms()),
+            // No certificate yet, or no brain: the service is starting.
+            None => Snapshot {
+                phase: Phase::Starting as i32,
+                now_ms: wall_ms(),
+                this: Some(ThisMachine { link_port: u32::from(self.config.link_port), release: env!("CARGO_PKG_VERSION").to_string(), ..ThisMachine::default() }),
+                note: if self.leaf.is_none() { "waiting for its certificate" } else { "waiting for the brain" }.to_string(),
+                ..Snapshot::default()
+            },
+        }
+    }
+
+    fn hand_the_brain(&mut self, down: brain_down::Down) {
+        if let Some(brain) = &self.brain
+            && brain.down.try_send(BrainDown { down: Some(down) }).is_err()
+        {
+            // A brain that does not read is away: what is owed is handed
+            // over again when it attaches.
+            self.brain = None;
+            self.brain_gone = Some(Instant::now());
+        }
+    }
+
+    /// What a brain that attached is told first: the whole state, and what
+    /// it was handed and did not acknowledge.
+    fn greet_the_brain(&mut self) {
+        let snapshot = self.snapshot();
+        self.hand_the_brain(brain_down::Down::Snapshot(snapshot));
+        for delivery in self.node.as_ref().map(Node::owed).unwrap_or_default() {
+            self.hand_the_brain(brain_down::Down::Delivery(delivery));
+        }
+    }
+
+    /// Carries out what the node asked for.
+    fn act(&mut self, outs: Vec<Do>) {
+        for done in outs {
+            match done {
+                Do::Datagram(bytes) => {
+                    let _ = self.bus.try_send(bytes);
+                }
+                Do::Dial { to, reach } => self.call(to, reach),
+                Do::LinkSend { link, frame } => {
+                    // A link whose other end does not read is closed: the loop waits for none.
+                    if self.links.get(&link).is_some_and(|up| up.cmds.try_send(LinkCmd::Send(frame)).is_err()) {
+                        self.links.remove(&link);
+                    }
+                }
+                Do::LinkClose { link, reason } => {
+                    if let Some(up) = self.links.get(&link) {
+                        tracing::debug!(link, %reason, "a link is closed");
+                        let _ = up.cmds.try_send(LinkCmd::Close);
+                    }
+                }
+                Do::Persist { author, seq, envelope } => self.store(StoreCmd::Append { author, seq, envelope }),
+                Do::Seal(sealed) => self.store(StoreCmd::Seal(sealed)),
+                Do::Keep(pending) => self.store(StoreCmd::Keep(pending)),
+                Do::Acked(at) => self.store(StoreCmd::Acked(at)),
+                Do::Reach(reach) => self.store(StoreCmd::Reach(reach)),
+                Do::Closed => self.store(StoreCmd::Close),
+                Do::Deliver(delivery) => self.hand_the_brain(brain_down::Down::Delivery(delivery)),
+                Do::Withdrawn(at) => self.hand_the_brain(brain_down::Down::Withdrawn(at)),
+                Do::Watch(event) => {
+                    let _ = self.watch.send(event.clone());
+                    self.hand_the_brain(brain_down::Down::Event(event));
+                }
+                Do::Trust => {
+                    if let (Some(tls), Some(node)) = (&self.tls, &self.node) {
+                        tls.set_members(&node.pins());
+                    }
+                }
+            }
+        }
+    }
+
+    fn store(&mut self, cmd: StoreCmd) {
+        if self.store.send(cmd).is_err() {
+            tracing::error!("the swarm's store is gone");
+        }
+    }
+
+    /// Calls a machine, at each place it was reached until one answers.
+    fn call(&mut self, to: DialTo, reach: Vec<Endpoint>) {
+        let Some(tls) = self.tls.clone() else { return };
+        if !self.calling.insert(call_key(to)) {
+            return;
+        }
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            for place in reach {
+                let Some(address) = address_of(&place) else { continue };
+                let Ok(Ok(tcp)) = tokio::time::timeout(CALL_WITHIN, TcpStream::connect(address)).await else { continue };
+                let _ = tcp.set_nodelay(true);
+                let now_secs = wall_ms() / 1000;
+                let made = tokio::time::timeout(HANDSHAKE_WITHIN, async {
+                    match to {
+                        DialTo::Member(member) => tls.connect_member(tcp, member, address.ip(), now_secs).await.map(|(stream, peer)| (Stream::from(stream), peer)),
+                        DialTo::Candidate(_) => tls.connect_candidate(tcp, address.ip(), now_secs).await.map(|(stream, peer)| (Stream::from(stream), peer)),
+                    }
+                });
+                match made.await {
+                    Ok(Ok((stream, peer))) => {
+                        let _ = inputs.send(Input::LinkUp { stream: Box::new(stream), peer, from: place, dialled: Some(to) }).await;
+                        return;
+                    }
+                    Ok(Err(e)) => tracing::debug!(%address, error = %format!("{e:#}"), "a call was answered and no link came of it"),
+                    Err(_) => tracing::debug!(%address, "a call's handshake took too long"),
+                }
+            }
+            let _ = inputs.send(Input::DialFailed(to)).await;
+        });
+    }
+
+    /// Takes calls, once this start has its certificate.
+    fn take_calls(&mut self) {
+        let (Some(listener), Some(tls)) = (self.listener.take(), self.tls.clone()) else { return };
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            let handshakes = Arc::new(tokio::sync::Semaphore::new(HANDSHAKES));
+            loop {
+                let Ok((tcp, from)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                };
+                // More callers than this at once are not waited for.
+                let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
+                let (tls, inputs) = (tls.clone(), inputs.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = tcp.set_nodelay(true);
+                    match tokio::time::timeout(HANDSHAKE_WITHIN, tls.accept(tcp, wall_ms() / 1000)).await {
+                        Ok(Ok((stream, peer))) => {
+                            let _ = inputs.send(Input::LinkUp { stream: Box::new(Stream::from(stream)), peer, from: endpoint_of(from), dialled: None }).await;
+                        }
+                        Ok(Err(e)) => tracing::debug!(%from, error = %format!("{e:#}"), "a caller was refused"),
+                        Err(_) => tracing::debug!(%from, "a caller's handshake took too long"),
+                    }
+                });
+            }
+        });
+    }
+
+    fn link_up(&mut self, stream: Stream, peer: Peer, from: Endpoint, dialled: Option<DialTo>) {
+        if let Some(to) = dialled {
+            self.calling.remove(&call_key(to));
+        }
+        let Some(node) = &self.node else { return };
+        let link = self.next_link;
+        self.next_link += 1;
+        let (cmds, rx) = mpsc::channel(link::QUEUE);
+        let member = match &peer {
+            Peer::Member(member) => Some(*member),
+            Peer::Candidate { .. } => None,
+        };
+        let mine = dialled.is_some();
+        // Between two members one link stays: the one the member with the
+        // lower number called. Both ends decide the same.
+        if let (Some(member), Some(me)) = (member, node.member().map(|own| own.me())) {
+            let caller = |mine: bool| if mine { me } else { member };
+            let stays = me.min(member);
+            let other: Option<LinkId> = self.links.iter().find(|(_, up)| up.member == Some(member)).map(|(id, _)| *id);
+            if let Some(other) = other {
+                let others = self.links[&other].mine;
+                if caller(mine) == stays && caller(others) != stays {
+                    let _ = self.links[&other].cmds.try_send(LinkCmd::Close);
+                } else {
+                    return;
+                }
+            }
+        }
+        self.links.insert(link, Up { cmds, member, mine });
+        let quiet = if member.is_some() { MEMBER_QUIET } else { Duration::from_millis(PAIRING_WINDOW_MS + 60_000) };
+        match peer {
+            Peer::Member(member) => self.with_node(|node, now, wall, outs| node.member_link_up(now, wall, link, member, &from, outs)),
+            Peer::Candidate { leaf, ca_certificate, exporter } => {
+                let token = match dialled {
+                    Some(DialTo::Candidate(token)) => Some(token),
+                    _ => None,
+                };
+                let shown = Shown { leaf, ca_certificate, exporter, from };
+                self.with_node(|node, now, wall, outs| node.candidate_link_up(now, wall, link, shown, token, outs))
+            }
+        };
+        // The link reads from here on: what the node sent it already waits in its queue.
+        tokio::spawn(link::run(stream, link, quiet, rx, self.link_events.clone()));
+    }
+
+    fn ask(&mut self, ask: Ask) {
+        match ask {
+            Ask::Attach { id, hello, down } => {
+                self.brain = Some(Brain { id, down });
+                self.brain_gone = None;
+                self.brain_report = IDLE;
+                let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
+                self.hello = Some(hello);
+                if self.node.is_some() {
+                    self.with_node(|node, now, wall, outs| {
+                        node.known(known);
+                        node.brain(Some(IDLE), now, wall, outs);
+                    });
+                    self.greet_the_brain();
+                } else {
+                    self.make_the_node_when_it_can_be();
+                    if self.node.is_none() {
+                        self.greet_the_brain();
+                    }
+                }
+            }
+            Ask::Brain { id, up } => {
+                if self.brain.as_ref().is_none_or(|brain| brain.id != id) {
+                    return;
+                }
+                match up {
+                    brain_up::Up::Hello(hello) => {
+                        let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
+                        self.hello = Some(hello);
+                        self.with_node(|node, _, _, _| node.known(known));
+                    }
+                    brain_up::Up::Report(report) => {
+                        let state = BrainState::try_from(report.state).ok().filter(|state| *state != BrainState::Away).unwrap_or(BrainState::Idle);
+                        self.brain_report = BrainReport { state, paused: report.paused, turns_this_hour: report.turns_this_hour };
+                        let report = self.brain_report;
+                        self.with_node(|node, now, wall, outs| node.brain(Some(report), now, wall, outs));
+                    }
+                    brain_up::Up::Ack(at) => {
+                        self.with_node(|node, _, _, outs| node.ack(at, outs));
+                    }
+                }
+            }
+            Ask::BrainGone { id } => {
+                if self.brain.as_ref().is_some_and(|brain| brain.id == id) {
+                    self.brain = None;
+                    self.brain_gone = Some(Instant::now());
+                }
+            }
+            Ask::Send { request, reply } => {
+                let sent = self.with_node(|node, now, wall, outs| node.send(now, wall, request, outs)).unwrap_or_else(|| Err("the swarm service is starting".to_string()));
+                let _ = reply.send(match sent {
+                    Ok(at) => SendReply { at: Some(at), refused: String::new() },
+                    Err(refused) => SendReply { at: None, refused },
+                });
+            }
+            Ask::Control { request, reply } => {
+                let done = self.with_node(|node, now, wall, outs| node.control(now, wall, request, outs)).unwrap_or_else(|| Err("the swarm service is starting".to_string()));
+                let _ = reply.send(match done {
+                    Ok((message, at)) => ControlReply { ok: true, message, at },
+                    Err(message) => ControlReply { ok: false, message, at: None },
+                });
+            }
+            Ask::Read { request, reply } => {
+                let read = self.node.as_ref().map(|node| node.read(request.author as usize, request.from_seq, request.to_seq, request.max_bytes as usize)).unwrap_or_default();
+                let _ = reply.send(read);
+            }
+            Ask::Status { reply } => {
+                let _ = reply.send(self.snapshot());
+            }
+            Ask::Watch { reply } => {
+                // The snapshot and the changes after it, with none between.
+                let _ = reply.send((self.snapshot(), self.watch.subscribe()));
+            }
+        }
+    }
+
+    fn handle(&mut self, input: Input) {
+        match input {
+            Input::Datagram(from, bytes) => {
+                self.with_node(|node, now, wall, outs| node.datagram(now, wall, &from, &bytes, outs));
+            }
+            Input::LinkUp { stream, peer, from, dialled } => self.link_up(*stream, peer, from, dialled),
+            Input::DialFailed(to) => {
+                self.calling.remove(&call_key(to));
+                self.with_node(|node, _, _, _| node.dial_failed(to));
+            }
+            Input::Persisted { author, seq } => {
+                self.with_node(|node, now, wall, outs| node.persisted(now, wall, author, seq, outs));
+            }
+            Input::StoreFailed(why) => tracing::error!(%why, "the swarm's store"),
+            Input::Leaf(leaf, ends) => {
+                self.tls = Some(Arc::new(Tls::new(leaf.clone())));
+                self.leaf = Some(leaf);
+                self.leaf_ends = ends;
+                self.take_calls();
+                self.make_the_node_when_it_can_be();
+            }
+            Input::Ask(ask) => self.ask(ask),
+        }
+    }
+
+    fn link_event(&mut self, event: LinkEvent) {
+        match event {
+            LinkEvent::Frame(link, frame) => {
+                if self.links.contains_key(&link) {
+                    self.with_node(|node, now, wall, outs| node.link_frame(now, wall, link, frame, outs));
+                }
+            }
+            LinkEvent::Down(link) => {
+                self.links.remove(&link);
+                self.with_node(|node, now, wall, outs| node.link_down(now, wall, link, outs));
+            }
+        }
+    }
+
+    /// Whether the service goes on: it stops, to be started with a new
+    /// certificate, when this start's ends within the month.
+    fn tick(&mut self) -> bool {
+        self.with_node(|node, now, wall, outs| node.tick(now, wall, outs));
+        if self.brain_gone.is_some_and(|since| since.elapsed() >= Duration::from_millis(AWAY_AFTER_MS)) {
+            self.brain_gone = None;
+            self.with_node(|node, now, wall, outs| node.brain(None, now, wall, outs));
+        }
+        let ends_soon = self.leaf_ends.is_some_and(|ends| ends - (wall_ms() / 1000) as i64 <= trust::RENEW_BEFORE_SECS);
+        if ends_soon {
+            tracing::info!("this start's certificate ends within thirty days: the service stops, and is started with a new one");
+        }
+        !ends_soon
+    }
+}
+
+/// What the service is run with: its flags, the socket it takes calls on,
+/// where its certificate comes from, and the queue the gRPC service asks
+/// through.
+pub struct Sources {
+    pub config: Config,
+    pub links: TcpListener,
+    pub leaf: LeafFrom,
+    pub inputs: (mpsc::Sender<Input>, mpsc::Receiver<Input>),
+}
+
+/// Runs the service until it is to be started again.
+pub async fn run(sources: Sources) -> anyhow::Result<()> {
+    let Sources { config, links, leaf, inputs: (inputs, mut arriving) } = sources;
+    let (store, stored) = Store::open(&config.data_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (store_cmds, store_rx) = std::sync::mpsc::channel();
+    let store_inputs = inputs.clone();
+    std::thread::Builder::new().name("swarm-store".to_string()).spawn(move || store_thread(store, store_rx, store_inputs))?;
+
+    let (bus_send, bus_rx) = mpsc::channel(256);
+    let (heard, mut hearing) = mpsc::channel::<(Endpoint, Vec<u8>)>(1024);
+    tokio::spawn(bus::run(config.bus.clone(), config.bus_group, config.bus_port, bus_rx, heard));
+    let (link_events, mut link_arriving) = mpsc::channel(1024);
+    let (watch, _) = broadcast::channel(1024);
+
+    match leaf {
+        LeafFrom::Given(leaf) => {
+            let _ = inputs.send(Input::Leaf(leaf, None)).await;
+        }
+        LeafFrom::Trustd(url) => {
+            let inputs = inputs.clone();
+            tokio::spawn(async move {
+                let (leaf, ends) = trust::ask_until_answered(&url).await;
+                let _ = inputs.send(Input::Leaf(Arc::new(leaf), ends)).await;
+            });
+        }
+    }
+
+    let mut driver = Driver {
+        config,
+        started: Instant::now(),
+        inputs,
+        link_events,
+        store: store_cmds,
+        stored: Some(stored),
+        listener: Some(links),
+        leaf: None,
+        leaf_ends: None,
+        tls: None,
+        hello: None,
+        node: None,
+        links: HashMap::new(),
+        next_link: 1,
+        calling: HashSet::new(),
+        bus: bus_send,
+        watch,
+        brain: None,
+        brain_report: IDLE,
+        brain_gone: None,
+        random: SystemRandom::new(),
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if !driver.tick() {
+                    return Ok(());
+                }
+            }
+            Some(input) = arriving.recv() => driver.handle(input),
+            Some(event) = link_arriving.recv() => driver.link_event(event),
+            Some((from, bytes)) = hearing.recv() => driver.handle(Input::Datagram(from, bytes)),
+        }
+    }
+}

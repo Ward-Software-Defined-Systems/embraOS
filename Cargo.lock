@@ -1621,6 +1621,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "embra-swarmd"
+version = "0.32.0-phase2"
+dependencies = [
+ "anyhow",
+ "embra-boot",
+ "embra-common",
+ "embra-swarm",
+ "libc",
+ "prost",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "embra-tool-macro"
 version = "0.32.0-phase2"
 dependencies = [

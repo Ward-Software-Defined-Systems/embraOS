@@ -26,6 +26,8 @@ members = [
     "crates/embra-tools-core",
     # The swarm's protocol (experimental), with no I/O; embra-swarmd is the shell around it.
     "crates/embra-swarm",
+    # The swarm service: sockets, TLS, the store and the loopback gRPC around that protocol.
+    "crates/embra-swarmd",
 ]
 
 # embra-web-ui is a wasm32 Leptos/Trunk crate with its own toolchain and

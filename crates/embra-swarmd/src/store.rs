@@ -1,0 +1,443 @@
+//! The service's files on DATA: the epoch this machine is in, with its
+//! sealed charter and every member's log, and what is kept of an epoch
+//! that is being formed.
+//!
+//! ```text
+//! <root>/                       0700, the service's own
+//!   format                      "swarm.v1"
+//!   current                     the epoch this machine is in (hex); absent for none
+//!   pending                     an epoch that is being formed (`Pending`); absent for none
+//!   <epoch hex>/
+//!     charter                   the sealed charter, written once
+//!     log/<member>.log          records: a length in four bytes, then the entry; append only
+//!     inbox                     what the brain acknowledged: (member, entry) records
+//!     peers                     where the members were reached
+//! ```
+//!
+//! An entry is written and synced before the service says it holds it:
+//! nothing of an own entry leaves the machine before that, and a head a
+//! pulse names is on disk. A whole file is written beside its place,
+//! synced and renamed. At a start a last record that was cut off is
+//! dropped; that is the only place a log is ever made shorter. No key is
+//! ever written here.
+//!
+//! The logs are the machine's own, like a backup or a model file: they
+//! are in no snapshot of the OS, since a snapshot goes back in time and a
+//! member's own log must never.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use embra_swarm::node::Stored;
+use embra_swarm::proto::{Charter, EntryRef, Envelope, PeerEndpoints, Peers, Pending, SealedCharter};
+use embra_swarm::wire::ENVELOPE_MAX;
+use prost::Message as _;
+
+/// The word of this layout. A service that reads another word uses
+/// nothing of the directory and says so: an older OS slot then stays up
+/// after a rollback.
+pub const FORMAT: &str = "swarm.v1";
+
+/// The most members a charter names: a log's file is its member's number.
+const MEMBERS_MAX: usize = embra_swarm::MAX_MEMBERS;
+/// A record of the inbox: a member's number and an entry's.
+const ACK_LEN: usize = 12;
+/// Storing stops when DATA has less than this free: the updater's reserve.
+pub const FREE_RESERVE: u64 = 256 << 20;
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// The directory is of a layout this build does not know.
+    Format(String),
+    Io(io::Error),
+    /// What is stored does not read: named, with the file.
+    Corrupt(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Format(word) => write!(f, "the swarm's directory is of the layout {word:?}; this build writes {FORMAT:?} and leaves it alone"),
+            Self::Io(e) => write!(f, "the swarm's directory: {e}"),
+            Self::Corrupt(what) => write!(f, "the swarm's directory: {what}"),
+        }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Writes a whole file: beside its place, synced, renamed, and the
+/// directory synced.
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".{}.tmp-{}", path.file_name().and_then(|name| name.to_str()).unwrap_or("file"), std::process::id()));
+    let written = (|| {
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        File::open(dir)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Reads a log: its entries in order, and where its last whole record
+/// ends.
+fn read_log(path: &Path) -> io::Result<(Vec<Envelope>, u64)> {
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) => return Err(e),
+    };
+    let mut entries = Vec::new();
+    let mut at = 0usize;
+    while bytes.len() - at >= 4 {
+        let len = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        if len > ENVELOPE_MAX + 64 || bytes.len() - at - 4 < len {
+            break;
+        }
+        let Ok(envelope) = Envelope::decode(&bytes[at + 4..at + 4 + len]) else { break };
+        entries.push(envelope);
+        at += 4 + len;
+    }
+    Ok((entries, at as u64))
+}
+
+pub struct Store {
+    root: PathBuf,
+    /// The epoch this machine is in: its directory, and its logs as they
+    /// are opened.
+    epoch: Option<PathBuf>,
+    logs: Vec<Option<File>>,
+    inbox: Option<File>,
+}
+
+impl Store {
+    /// Opens the directory and reads what it holds.
+    pub fn open(root: &Path) -> Result<(Self, Stored), StoreError> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+        let format = root.join("format");
+        match fs::read_to_string(&format) {
+            Ok(word) if word.trim() == FORMAT => {}
+            Ok(word) => return Err(StoreError::Format(word.trim().chars().take(40).collect())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => write_whole(&format, format!("{FORMAT}\n").as_bytes())?,
+            Err(e) => return Err(e.into()),
+        }
+        let mut store = Self { root: root.to_path_buf(), epoch: None, logs: Vec::new(), inbox: None };
+        let mut stored = Stored::default();
+        match fs::read(root.join("pending")) {
+            Ok(bytes) => stored.pending = Pending::decode(bytes.as_slice()).ok(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let current = match fs::read_to_string(root.join("current")) {
+            Ok(word) => word.trim().to_string(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((store, stored)),
+            Err(e) => return Err(e.into()),
+        };
+        if current.len() != 32 || !current.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::Corrupt("`current` names no epoch".to_string()));
+        }
+        let dir = root.join(&current);
+        let charter = fs::read(dir.join("charter")).map_err(|e| StoreError::Corrupt(format!("the epoch {current} has no charter: {e}")))?;
+        let sealed = SealedCharter::decode(charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("the charter of the epoch {current} does not read: {e}")))?;
+        let members = Charter::decode(sealed.charter.as_slice()).map(|charter| charter.members.len()).unwrap_or(0);
+        if !(1..=MEMBERS_MAX).contains(&members) {
+            return Err(StoreError::Corrupt(format!("the charter of the epoch {current} names {members} machines")));
+        }
+        for member in 0..members {
+            let path = dir.join("log").join(format!("{member}.log"));
+            let (entries, whole) = read_log(&path)?;
+            // A last record that was cut off as the machine stopped: it was
+            // never said to be held.
+            if fs::metadata(&path).is_ok_and(|meta| meta.len() > whole) {
+                let file = OpenOptions::new().write(true).open(&path)?;
+                file.set_len(whole)?;
+                file.sync_all()?;
+            }
+            stored.logs.push(entries);
+        }
+        if let Ok(bytes) = fs::read(dir.join("inbox")) {
+            for record in bytes.as_chunks::<ACK_LEN>().0 {
+                let author = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                let seq = u64::from_le_bytes([record[4], record[5], record[6], record[7], record[8], record[9], record[10], record[11]]);
+                stored.acked.push(EntryRef { author, seq });
+            }
+        }
+        if let Ok(bytes) = fs::read(dir.join("peers")) {
+            stored.reach = Peers::decode(bytes.as_slice()).map(|peers| peers.peers).unwrap_or_default();
+        }
+        stored.sealed = Some(sealed);
+        store.epoch = Some(dir);
+        store.logs = (0..members).map(|_| None).collect();
+        Ok((store, stored))
+    }
+
+    /// Whether DATA has room for more.
+    pub fn has_room(&self) -> bool {
+        free_bytes(&self.root).is_none_or(|free| free >= FREE_RESERVE)
+    }
+
+    /// The epoch begins: its sealed charter is this machine's epoch from
+    /// here on, and what was kept of forming it is not needed any more.
+    pub fn seal(&mut self, sealed: &SealedCharter) -> Result<(), StoreError> {
+        let charter = Charter::decode(sealed.charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("a charter that does not read: {e}")))?;
+        if charter.epoch_id.len() != 16 || !(1..=MEMBERS_MAX).contains(&charter.members.len()) {
+            return Err(StoreError::Corrupt("a charter without an epoch or without machines".to_string()));
+        }
+        let name = hex(&charter.epoch_id);
+        let dir = self.root.join(&name);
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("log"))?;
+        write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
+        write_whole(&self.root.join("current"), format!("{name}\n").as_bytes())?;
+        remove_if_there(&self.root.join("pending"))?;
+        self.logs = (0..charter.members.len()).map(|_| None).collect();
+        self.inbox = None;
+        self.epoch = Some(dir);
+        Ok(())
+    }
+
+    /// Appends an entry to its author's log and syncs it. `seq` is its
+    /// number, which is its place.
+    pub fn append(&mut self, author: usize, envelope: &Envelope) -> Result<(), StoreError> {
+        let Some(dir) = &self.epoch else { return Err(StoreError::Corrupt("an entry for no epoch".to_string())) };
+        let Some(slot) = self.logs.get_mut(author) else { return Err(StoreError::Corrupt(format!("an entry of machine {author}, which the charter does not name"))) };
+        let file = match slot {
+            Some(file) => file,
+            None => {
+                let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("log").join(format!("{author}.log")))?;
+                file.seek(SeekFrom::End(0))?;
+                slot.insert(file)
+            }
+        };
+        let body = envelope.encode_to_vec();
+        let mut record = Vec::with_capacity(4 + body.len());
+        record.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        record.extend_from_slice(&body);
+        file.write_all(&record)?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    /// The brain took an entry.
+    pub fn acked(&mut self, at: EntryRef) -> Result<(), StoreError> {
+        let Some(dir) = &self.epoch else { return Ok(()) };
+        let file = match &mut self.inbox {
+            Some(file) => file,
+            None => self.inbox.insert(OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("inbox"))?),
+        };
+        let mut record = [0u8; ACK_LEN];
+        record[..4].copy_from_slice(&at.author.to_le_bytes());
+        record[4..].copy_from_slice(&at.seq.to_le_bytes());
+        file.write_all(&record)?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    /// Where the epoch's members were reached.
+    pub fn reach(&mut self, peers: &[PeerEndpoints]) -> Result<(), StoreError> {
+        let Some(dir) = &self.epoch else { return Ok(()) };
+        Ok(write_whole(&dir.join("peers"), &Peers { peers: peers.to_vec() }.encode_to_vec())?)
+    }
+
+    /// Keeps what is to outlast a restart of an epoch that is being
+    /// formed, or forgets it.
+    pub fn keep(&mut self, pending: Option<&Pending>) -> Result<(), StoreError> {
+        let path = self.root.join("pending");
+        match pending {
+            Some(pending) => Ok(write_whole(&path, &pending.encode_to_vec())?),
+            None => Ok(remove_if_there(&path)?),
+        }
+    }
+
+    /// The epoch was put away: this machine is in none. Its directory
+    /// stays, as the record.
+    pub fn close(&mut self) -> Result<(), StoreError> {
+        self.logs.clear();
+        self.inbox = None;
+        self.epoch = None;
+        remove_if_there(&self.root.join("current"))?;
+        Ok(File::open(&self.root)?.sync_all()?)
+    }
+}
+
+/// The bytes free for this process on the filesystem of `path`.
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string that lives through the
+    // call, and `stat` is a buffer of the type's size that the call fills
+    // when it returns 0; it is read only then.
+    let filled = unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } == 0;
+    if !filled {
+        return None;
+    }
+    // SAFETY: the call returned 0, so it wrote the whole structure.
+    let stat = unsafe { stat.assume_init() };
+    // Both are 64 bits wide on the targets the OS is built for.
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embra_swarm::proto::{Endpoint, Member};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-store-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sealed_of(epoch: u8, machines: usize) -> SealedCharter {
+        let members = (0..machines).map(|n| Member { instance: format!("m{n}"), ..Member::default() }).collect();
+        let charter = Charter { epoch_id: vec![epoch; 16], name: "atlas".into(), members, ..Charter::default() };
+        SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new() }
+    }
+
+    fn entry(n: u8, size: usize) -> Envelope {
+        Envelope { body: vec![n; size], signature: vec![n; 64] }
+    }
+
+    /// A directory that is new is given its layout's word and holds
+    /// nothing. What is written is what a later start reads: the charter,
+    /// each member's log in its order, what the brain acknowledged, where
+    /// the members were reached.
+    #[test]
+    fn what_is_stored_is_what_a_later_start_reads() {
+        let root = scratch("reads");
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert!(stored.sealed.is_none() && stored.pending.is_none() && stored.logs.is_empty());
+        assert_eq!(fs::read_to_string(root.join("format")).unwrap(), "swarm.v1\n");
+        assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let sealed = sealed_of(0xab, 3);
+        store.seal(&sealed).unwrap();
+        for n in 1..=3u8 {
+            store.append(0, &entry(n, 100 * usize::from(n))).unwrap();
+        }
+        store.append(2, &entry(9, 70_000)).unwrap();
+        store.acked(EntryRef { author: 0, seq: 2 }).unwrap();
+        store.acked(EntryRef { author: 2, seq: 1 }).unwrap();
+        let reach = vec![PeerEndpoints { member: 1, endpoints: vec![Endpoint { ip: vec![192, 0, 2, 111], scope: 0, port: 3347 }] }];
+        store.reach(&reach).unwrap();
+        assert!(store.append(3, &entry(1, 10)).is_err(), "a machine the charter does not name has no log");
+        drop(store);
+
+        let (_, stored) = Store::open(&root).unwrap();
+        assert_eq!(stored.sealed, Some(sealed));
+        assert_eq!(stored.logs.len(), 3);
+        assert_eq!(stored.logs[0], [entry(1, 100), entry(2, 200), entry(3, 300)]);
+        assert!(stored.logs[1].is_empty());
+        assert_eq!(stored.logs[2], [entry(9, 70_000)]);
+        assert_eq!(stored.acked, [EntryRef { author: 0, seq: 2 }, EntryRef { author: 2, seq: 1 }]);
+        assert_eq!(stored.reach, reach);
+        let epoch = root.join("ab".repeat(16));
+        for file in ["charter", "inbox", "peers", "log/0.log"] {
+            assert_eq!(fs::metadata(epoch.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A machine that stopped while a record was being written holds a
+    /// last record that is cut off: it is dropped at the next start, the
+    /// records before it stay, and the log goes on after them.
+    #[test]
+    fn a_last_record_that_was_cut_off_is_dropped_at_the_start() {
+        let root = scratch("cut");
+        let (mut store, _) = Store::open(&root).unwrap();
+        store.seal(&sealed_of(1, 2)).unwrap();
+        store.append(1, &entry(1, 50)).unwrap();
+        store.append(1, &entry(2, 60)).unwrap();
+        drop(store);
+        let log = root.join("01".repeat(16)).join("log/1.log");
+        let whole = fs::metadata(&log).unwrap().len();
+        for cut in [1u64, 3, 4, 40] {
+            let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+            let mut record = (200u32).to_le_bytes().to_vec();
+            record.extend(vec![7u8; 200]);
+            file.write_all(&record[..cut as usize]).unwrap();
+            drop(file);
+            let (mut store, stored) = Store::open(&root).unwrap();
+            assert_eq!(stored.logs[1], [entry(1, 50), entry(2, 60)], "{cut} bytes of a third record");
+            assert_eq!(fs::metadata(&log).unwrap().len(), whole);
+            // The log goes on where its last whole record ends.
+            if cut == 40 {
+                store.append(1, &entry(3, 70)).unwrap();
+                drop(store);
+                assert_eq!(Store::open(&root).unwrap().1.logs[1].len(), 3);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A directory of a layout this build does not know is left as it is:
+    /// nothing in it is read, written or removed.
+    #[test]
+    fn a_directory_of_another_layout_is_left_alone() {
+        let root = scratch("format");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("format"), "swarm.v9\n").unwrap();
+        fs::write(root.join("current"), "something a later build wrote\n").unwrap();
+        let refused = Store::open(&root).err().expect("another layout");
+        assert_eq!(refused.to_string(), "the swarm's directory is of the layout \"swarm.v9\"; this build writes \"swarm.v1\" and leaves it alone");
+        assert_eq!(fs::read_to_string(root.join("format")).unwrap(), "swarm.v9\n");
+        assert_eq!(fs::read_to_string(root.join("current")).unwrap(), "something a later build wrote\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What is kept of an epoch that is being formed is there at the next
+    /// start and gone once the epoch began or was dropped. An epoch that
+    /// was put away is no longer this machine's, and its directory stays.
+    #[test]
+    fn what_is_being_formed_is_kept_until_it_began_and_an_epoch_until_it_is_put_away() {
+        let root = scratch("pending");
+        let (mut store, _) = Store::open(&root).unwrap();
+        let pending = Pending { leads: true, charter: vec![1, 2, 3], member: 0, ..Pending::default() };
+        store.keep(Some(&pending)).unwrap();
+        drop(store);
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert_eq!(stored.pending, Some(pending.clone()));
+        store.keep(None).unwrap();
+        store.keep(None).unwrap();
+        assert!(Store::open(&root).unwrap().1.pending.is_none());
+
+        store.keep(Some(&pending)).unwrap();
+        store.seal(&sealed_of(2, 2)).unwrap();
+        store.append(0, &entry(1, 10)).unwrap();
+        let (mut again, stored) = Store::open(&root).unwrap();
+        assert!(stored.pending.is_none() && stored.sealed.is_some(), "the epoch began: nothing of forming it is kept");
+        again.close().unwrap();
+        let (_, stored) = Store::open(&root).unwrap();
+        assert!(stored.sealed.is_none() && stored.logs.is_empty());
+        assert!(root.join("02".repeat(16)).join("log/0.log").exists(), "the epoch's directory stays as the record");
+        // Nothing is appended for no epoch.
+        assert!(again.append(0, &entry(2, 10)).is_err());
+        assert!(again.has_room() || free_bytes(&root).is_some_and(|free| free < FREE_RESERVE));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

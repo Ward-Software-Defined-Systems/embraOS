@@ -1,0 +1,316 @@
+//! embra-swarmd — the swarm service (experimental).
+//!
+//! The one program of the OS that talks to other embraOS instances: on the
+//! bus, a multicast group on every card, and on links, TLS between two
+//! machines. embrad keeps it only while the operator switched the swarm
+//! on, under an id of its own. The protocol is `embra-swarm`, which does no
+//! I/O; this program is the shell around it.
+
+mod bus;
+mod config;
+mod driver;
+mod link;
+mod service;
+mod store;
+mod tls;
+mod trust;
+
+use embra_swarm::proto::swarm_service_server::SwarmServiceServer;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tonic::transport::Server;
+use tracing::info;
+
+use crate::config::Config;
+use crate::driver::{LeafFrom, Sources};
+
+/// The default log filter: this crate and every other at INFO. `RUST_LOG`
+/// overrides it when it parses. embrad sets it for no child, and a bare
+/// subscriber would then write errors alone.
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    std::env::var("RUST_LOG").ok().and_then(|spec| tracing_subscriber::EnvFilter::try_new(spec).ok()).unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"))
+}
+
+/// Runs the service on these two sockets: links on the first, the
+/// loopback gRPC on the second.
+async fn serve(config: Config, links: TcpListener, grpc: TcpListener, leaf: LeafFrom) -> anyhow::Result<()> {
+    let inputs = mpsc::channel(1024);
+    let service = service::Service::new(inputs.0.clone());
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc);
+        if let Err(e) = Server::builder().add_service(SwarmServiceServer::new(service)).serve_with_incoming(incoming).await {
+            tracing::error!(error = %e, "the loopback service ended");
+        }
+    });
+    driver::run(Sources { config, links, leaf, inputs }).await
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // The subscriber never prints its own complaint: that is an eprintln!,
+    // a panic when the log stream refuses a write.
+    tracing_subscriber::fmt().with_env_filter(log_filter()).with_ansi(false).log_internal_errors(false).init();
+    let config = Config::from_args();
+    info!(links = %format!("{}:{}", config.link_bind, config.link_port), grpc = %config.grpc, "embra-swarmd starting");
+    let links = TcpListener::bind((config.link_bind, config.link_port)).await?;
+    let grpc = TcpListener::bind(config.grpc).await?;
+    let leaf = LeafFrom::Trustd(config.trustd_url.clone());
+    serve(config, links, grpc, leaf).await
+}
+
+#[cfg(test)]
+mod tests {
+    //! Whole services in one process: each with its own CA, its own
+    //! directory, a socket for links and one for its loopback gRPC, and no
+    //! bus. What stands in for the brain and the operator is a gRPC client.
+
+    use super::*;
+    use crate::config::BusCards;
+    use crate::tls::test_support::Ca;
+    use embra_swarm::proto::swarm_service_client::SwarmServiceClient;
+    use embra_swarm::proto::{
+        AnswerCharter, BrainDown, BrainHello, BrainUp, Clearance, ConfirmCode, ControlRequest, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Phase, SendRequest,
+        Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom, watch_event, watch_frame,
+    };
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tonic::transport::Channel;
+
+    /// The longest any step of a test waits: a step that takes this long
+    /// has failed. Nothing here is timed.
+    const WITHIN: Duration = Duration::from_secs(60);
+
+    /// One service, on a runtime of its own: stopping the runtime closes
+    /// every socket of the service, as its process ending does.
+    struct Machine {
+        client: SwarmServiceClient<Channel>,
+        link_port: u16,
+        up: mpsc::Sender<BrainUp>,
+        down: tonic::Streaming<BrainDown>,
+        dir: PathBuf,
+        runtime: Option<tokio::runtime::Runtime>,
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+            if !self.dir.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+
+    impl Machine {
+        async fn start(tag: &str, name: &str, ca: &Ca) -> Self {
+            let dir = std::env::temp_dir().join(format!("embra-swarmd-{tag}-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self::start_in(dir, name, ca).await
+        }
+
+        async fn start_in(dir: PathBuf, name: &str, ca: &Ca) -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            let leaf = Arc::new(ca.peer());
+            let data_dir = dir.clone();
+            // The sockets are the service's runtime's: bound on it.
+            let bound = runtime.spawn(async move {
+                let links = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let (link_port, grpc_at) = (links.local_addr().unwrap().port(), grpc.local_addr().unwrap());
+                let config = Config {
+                    data_dir,
+                    trustd_url: String::new(),
+                    link_bind: Ipv4Addr::LOCALHOST.into(),
+                    link_port,
+                    grpc: grpc_at,
+                    bus: BusCards::Off,
+                    bus_group: embra_boot::swarm::BUS_GROUP_V4,
+                    bus_port: embra_boot::swarm::BUS_PORT,
+                };
+                tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf)));
+                (link_port, grpc_at)
+            });
+            let (link_port, grpc_at): (u16, SocketAddr) = bound.await.unwrap();
+            let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");
+            // The brain attaches: its instance's name and its soul's seal.
+            let (up, ups) = mpsc::channel(64);
+            let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new() };
+            up.send(BrainUp { up: Some(brain_up::Up::Hello(hello)) }).await.unwrap();
+            let down = client.attach(tokio_stream::wrappers::ReceiverStream::new(ups)).await.expect("the brain attaches").into_inner();
+            Self { client, link_port, up, down, dir, runtime: Some(runtime) }
+        }
+
+        /// Stops the service; its directory stays.
+        fn stop(mut self) -> PathBuf {
+            std::mem::take(&mut self.dir)
+        }
+
+        fn reach(&self) -> InviteWhom {
+            InviteWhom { whom: Some(invite_whom::Whom::Address(Endpoint { ip: vec![127, 0, 0, 1], scope: 0, port: u32::from(self.link_port) })) }
+        }
+
+        async fn snapshot(&mut self) -> Snapshot {
+            self.client.status(StatusRequest {}).await.unwrap().into_inner()
+        }
+
+        async fn control(&mut self, control: Control) -> Result<String, String> {
+            let reply = self.client.control(ControlRequest { control: Some(control) }).await.unwrap().into_inner();
+            if reply.ok { Ok(reply.message) } else { Err(reply.message) }
+        }
+
+        /// Waits until the machine's state is as asked, within the
+        /// deadline.
+        async fn until(&mut self, what: &str, mut is: impl FnMut(&Snapshot) -> bool) -> Snapshot {
+            let waited = tokio::time::timeout(WITHIN, async {
+                loop {
+                    let snapshot = self.snapshot().await;
+                    if is(&snapshot) {
+                        return snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            match waited.await {
+                Ok(snapshot) => snapshot,
+                Err(_) => panic!("{what}: not within the deadline; the machine says {:#?}", self.snapshot().await),
+            }
+        }
+
+        /// The next thing the brain is handed that `pick` takes.
+        async fn handed<T>(&mut self, what: &str, mut pick: impl FnMut(brain_down::Down) -> Option<T>) -> T {
+            let waited = tokio::time::timeout(WITHIN, async {
+                loop {
+                    let down = self.down.message().await.expect("the brain's stream").expect("the brain's stream ended").down.expect("something is handed over");
+                    if let Some(picked) = pick(down) {
+                        return picked;
+                    }
+                }
+            });
+            waited.await.unwrap_or_else(|_| panic!("{what}: not within the deadline"))
+        }
+    }
+
+    fn allow() -> Clearance {
+        Clearance { verdict: Verdict::Allow as i32, rationale: "Within what this soul allows.".to_string(), ..Clearance::default() }
+    }
+
+    /// Forms an epoch of these machines, the first leading: the others are
+    /// opened and invited by their addresses, each pair's operators
+    /// confirm the code, every soul allows, the first starts.
+    async fn form(machines: &mut [Machine]) {
+        let invite: Vec<InviteWhom> = machines[1..].iter().map(Machine::reach).collect();
+        for machine in &mut machines[1..] {
+            machine.control(Control::Open(true)).await.unwrap();
+        }
+        let form = FormEpoch { name: "atlas".to_string(), goal: "Map the archives and say where they disagree.".to_string(), bound: 12, frame: None, invite };
+        machines[0].control(Control::Form(form)).await.unwrap();
+        let invited = machines.len() - 1;
+        let asked = machines[0].until("a code for every machine", |s| s.invitations.len() == invited && s.invitations.iter().all(|row| row.asks_code)).await;
+        for (place, row) in asked.invitations.iter().enumerate() {
+            let other = &mut machines[place + 1];
+            let theirs = other.until("the invited machine's code", |s| s.invitations.first().is_some_and(|row| row.asks_code)).await;
+            assert_eq!(theirs.invitations[0].code, row.code, "one code on both pages");
+            assert_eq!(row.code.len(), 6);
+            let inviter = theirs.invitations[0].peer.clone();
+            other.control(Control::Confirm(ConfirmCode { peer: inviter, same: true })).await.unwrap();
+            machines[0].control(Control::Confirm(ConfirmCode { peer: row.peer.clone(), same: true })).await.unwrap();
+        }
+        for machine in machines.iter_mut() {
+            machine.until("the charter is before its soul", |s| s.can.iter().any(|can| can == "accept")).await;
+            machine.control(Control::Answer(AnswerCharter { accept: true, clearance: Some(allow()) })).await.unwrap();
+        }
+        machines[0].until("every machine accepted", |s| s.can.iter().any(|can| can == "start")).await;
+        assert_eq!(machines[0].control(Control::Start(true)).await.unwrap(), "The epoch began.");
+        let others = machines.len() - 1;
+        for machine in machines.iter_mut() {
+            machine
+                .until("the epoch runs and every member is linked", |s| {
+                    s.phase == Phase::Running as i32 && s.members.iter().filter(|row| row.link == MemberLink::Up as i32).count() == others
+                })
+                .await;
+        }
+    }
+
+    /// Three services form an epoch over TLS links alone and pass a task:
+    /// the member it names is handed it, its report reaches the leader,
+    /// and a watcher of the third is told of both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_services_form_an_epoch_and_pass_a_task() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen"), Ca::new("Cerulean")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen", "Cerulean"].iter().zip(&cas) {
+            machines.push(Machine::start("task", name, ca).await);
+        }
+        let first = machines[0].snapshot().await;
+        assert_eq!(first.phase, Phase::Idle as i32, "a service with its certificate and its brain is in no epoch");
+        let mut watched = machines[2].client.watch(WatchRequest {}).await.unwrap().into_inner();
+        let Some(watch_frame::Frame::Snapshot(_)) = watched.message().await.unwrap().and_then(|frame| frame.frame) else { panic!("a watcher is sent the state first") };
+
+        form(&mut machines).await;
+        let leader = machines[0].snapshot().await;
+        assert_eq!(leader.epoch.as_ref().map(|epoch| (epoch.name.as_str(), epoch.leader, epoch.term)), Some(("atlas", 0, 1)));
+        assert_eq!(leader.members.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Embra", "Aspen", "Cerulean"]);
+
+        let sent = machines[0].client.send(SendRequest { kind: "task".to_string(), to: vec![1], re: None, payload: b"Compare the two archives.".to_vec() }).await.unwrap().into_inner();
+        assert_eq!(sent.refused, "");
+        let task = sent.at.expect("the task's place in the leader's log");
+        let delivery = machines[1].handed("the task", |down| if let brain_down::Down::Delivery(delivery) = down { Some(delivery) } else { None }).await;
+        assert_eq!((delivery.at, delivery.author.as_str()), (Some(task), "Embra"));
+        let body = delivery.body.unwrap();
+        assert_eq!((body.kind.as_str(), body.payload.as_slice(), body.to.as_slice()), ("task", &b"Compare the two archives."[..], &[1][..]));
+        machines[1].up.send(BrainUp { up: Some(brain_up::Up::Ack(task)) }).await.unwrap();
+
+        let report = SendRequest { kind: "report".to_string(), to: vec![0], re: Some(task), payload: b"They differ in three places.".to_vec() };
+        let reported = machines[1].client.send(report).await.unwrap().into_inner().at.expect("the report's place");
+        let delivery = machines[0].handed("the report", |down| if let brain_down::Down::Delivery(delivery) = down { Some(delivery) } else { None }).await;
+        assert_eq!((delivery.at, delivery.author.as_str(), delivery.body.unwrap().re), (Some(reported), "Aspen", Some(task)));
+
+        // The third machine is named by neither: its brain is handed nothing, and its watcher sees both on the wire.
+        let mut seen: Vec<EntryRef> = Vec::new();
+        let told = tokio::time::timeout(WITHIN, async {
+            while !(seen.contains(&task) && seen.contains(&reported)) {
+                let frame = watched.message().await.unwrap().expect("the watcher's stream").frame;
+                if let Some(watch_frame::Frame::Event(event)) = frame
+                    && let Some(watch_event::Change::Entry(entry)) = event.change
+                    && entry.work
+                {
+                    assert_eq!(entry.refused, "");
+                    seen.extend(entry.at);
+                }
+            }
+        });
+        told.await.expect("the watcher is told of the task and the report");
+        assert_eq!(machines[1].client.send(SendRequest { kind: "task".to_string(), to: vec![2], re: None, payload: Vec::new() }).await.unwrap().into_inner().refused, "the kind \"task\" is the leader's, and this instance does not lead");
+
+        let health = machines[2].client.health_check(embra_common::proto::common::HealthCheckRequest {}).await.unwrap().into_inner();
+        assert_eq!((health.service_name.as_str(), health.details.get("phase").map(String::as_str)), ("embra-swarmd", Some("running")));
+    }
+
+    /// A service that is stopped and started again is in its epoch from
+    /// its store, links to the members again, and hands its brain what it
+    /// had not acknowledged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_that_is_started_again_is_in_its_epoch() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("again", name, ca).await);
+        }
+        form(&mut machines).await;
+        let sent = machines[0].client.send(SendRequest { kind: "task".to_string(), to: vec![1], re: None, payload: b"first".to_vec() }).await.unwrap().into_inner();
+        let task = sent.at.unwrap();
+        machines[1].handed("the task", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
+
+        // The second machine's service stops; its directory stays.
+        let dir = machines.pop().unwrap().stop();
+        machines[0].until("the leader hears it no longer", |s| s.members[1].link == MemberLink::Lost as i32).await;
+        let mut again = Machine::start_in(dir, "Aspen", &cas[1]).await;
+        let delivery = again.handed("the task, again", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
+        assert_eq!(delivery, task, "what the brain did not acknowledge is handed over again");
+        again.until("it is in its epoch and linked", |s| s.phase == Phase::Running as i32 && s.members.iter().any(|row| row.link == MemberLink::Up as i32)).await;
+        machines[0].until("the leader hears it again", |s| s.members[1].link == MemberLink::Up as i32).await;
+    }
+}
