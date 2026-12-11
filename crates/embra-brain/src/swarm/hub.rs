@@ -22,6 +22,7 @@ use tokio::sync::{Notify, watch};
 
 use super::budget::HourlyBudget;
 use super::clearance::Checked;
+use super::texts::End;
 use super::view::{Asked, View};
 use super::{MsgId, Off, Pause, Place, Role, Standing, frame, standing_of};
 use embra_tools_core::swarm as page;
@@ -152,6 +153,13 @@ struct Inner {
     /// The soul's judgment of the charter before this instance: the
     /// charter's SHA-256 in hex, and what became of asking.
     clearance: Option<(String, Checked)>,
+    /// The epoch the brain's open session goes on in, by its id as shown:
+    /// the newest session of an epoch whose end the brain has not seen to.
+    /// The service is told it (`BrainHello.epoch_open`).
+    open: Option<String>,
+    /// An epoch its operator put away here (`/swarm dismiss`), and how: the
+    /// runner closes its sessions that are still open.
+    put_away: Option<(String, End)>,
 }
 
 pub(crate) struct Hub {
@@ -204,6 +212,8 @@ impl Hub {
                 kickoff: None,
                 to_judge: None,
                 clearance: None,
+                open: None,
+                put_away: None,
             }),
             standing,
             stir: Notify::new(),
@@ -352,6 +362,59 @@ impl Hub {
 
     pub(crate) fn in_turn(&self) -> bool {
         self.lock().in_turn
+    }
+
+    /// The epoch the brain's open session goes on in, or none. The link
+    /// says it to the service again when it changes.
+    pub(crate) fn set_open(&self, open: Option<String>) {
+        let mut inner = self.lock();
+        if inner.open != open {
+            inner.open = open;
+            self.stir.notify_waiters();
+        }
+    }
+
+    pub(crate) fn open(&self) -> Option<String> {
+        self.lock().open.clone()
+    }
+
+    /// The epoch the brain's open session goes on in, when the service says
+    /// that it holds nothing of it and is in no epoch: its swarm directory
+    /// was lost on this machine. A member of the epoch hands it back.
+    pub(crate) fn lost(&self) -> Option<String> {
+        let inner = self.lock();
+        let open = inner.open.as_ref()?;
+        let view = inner.view.as_ref()?;
+        let named = !view.this.lost_epoch.is_empty() && super::epoch_id(&view.this.lost_epoch) == *open;
+        (view.phase == wire::Phase::Idle && named).then(|| open.clone())
+    }
+
+    /// The epoch the service took back after its swarm directory was lost:
+    /// the name of the member that handed it, and whether the own log is
+    /// read back yet.
+    pub(crate) fn taken_back(&self) -> Option<(String, bool)> {
+        let inner = self.lock();
+        let view = inner.view.as_ref()?;
+        let taken = view.epoch.as_ref()?.taken_back?;
+        let from = view.members.iter().find(|row| row.member == taken.from).map_or_else(|| format!("member {}", taken.from), |row| row.name.clone());
+        Some((from, taken.whole))
+    }
+
+    /// The service reads its own log back: it writes nothing, and no swarm
+    /// turn runs here.
+    pub(crate) fn reading(&self) -> bool {
+        self.taken_back().is_some_and(|(_, whole)| !whole)
+    }
+
+    /// Its operator put an epoch away here: the runner closes the epoch's
+    /// sessions that are still open, as `how` says.
+    pub(crate) fn put_away(&self, epoch: String, how: End) {
+        self.lock().put_away = Some((epoch, how));
+        self.stir.notify_waiters();
+    }
+
+    pub(crate) fn take_put_away(&self) -> Option<(String, End)> {
+        self.lock().put_away.take()
     }
 
     /// The brain's stream to the service is up.

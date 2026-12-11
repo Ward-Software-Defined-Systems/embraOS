@@ -213,6 +213,14 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                 }
                 text
             })
+            .map(|mut text| {
+                if let Some(epoch) = hub.lost() {
+                    text.push_str(&format!(
+                        "\nThe epoch {epoch} this instance's session goes on in is not on this machine any more: its swarm directory was lost. A member of the epoch hands it back once this machine has been unheard for five minutes, and this instance reads its own log back from the members before it takes part again. /swarm dismiss lets it go."
+                    ));
+                }
+                text
+            })
             .unwrap_or_default(),
         Standing::Forming => hub
             .with_view(|view| {
@@ -256,6 +264,8 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
             // When the bound is reached the epoch looks idle, and nothing
             // else says why: the standing does, with when a turn runs next.
             let full = hub.next_slot(now).map(|free| free.saturating_duration_since(now).as_secs().div_ceil(60).max(1));
+            // Read before the view: the hub's lock is held while it is read.
+            let taken = hub.taken_back();
             hub.with_view(|view| {
                 let Some(epoch) = &view.epoch else { return String::new() };
                 let members: Vec<String> = view
@@ -296,6 +306,12 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                     text.push_str(&format!(
                         "\nThe bound is reached: work that arrives waits, and the next swarm turn here runs in about {minutes} {}.",
                         if minutes == 1 { "minute" } else { "minutes" }
+                    ));
+                }
+                if let Some((from, false)) = &taken {
+                    text.push_str(&format!(
+                        "\nThis instance took the epoch back from {} after its swarm directory was lost, and reads its own log back from the members: it writes nothing and runs no swarm turn until it has. /swarm dismiss puts it away.",
+                        shown(from, 64)
                     ));
                 }
                 match &standing {
@@ -788,7 +804,8 @@ mod tests {
             let action = parse(line).unwrap_or_else(|why| panic!("/swarm {line}: {}", why.0));
             let standing = hub.standing();
             let invites = hub.invites();
-            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites, kept: None };
+            let lost = hub.lost();
+            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites, kept: None, lost: lost.as_deref(), reading: hub.reading() };
             match plan(&action, &facts) {
                 Ok(planned) => carry_out(planned, action.word(), &Deps { hub, db: &self.db, paths: &self.paths }).await,
                 Err(reply) => Done::Said(reply),

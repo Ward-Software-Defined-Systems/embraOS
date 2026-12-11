@@ -109,7 +109,9 @@ impl Env {
     }
 }
 
-fn hello(env: &Env, me: &Me) -> wire::BrainUp {
+/// What the brain says of itself, with the epoch its open session goes on
+/// in (`Hub::open`): the first six bytes of its id.
+fn hello(env: &Env, me: &Me, open: Option<&str>) -> wire::BrainUp {
     let known = match known::read(&env.known) {
         Ok(list) => list,
         Err(why) => {
@@ -123,7 +125,7 @@ fn hello(env: &Env, me: &Me) -> wire::BrainUp {
             soul_sha256: me.soul_sha256.clone(),
             release: env!("CARGO_PKG_VERSION").to_string(),
             known: known::for_the_service(&known),
-            epoch_open: Vec::new(),
+            epoch_open: open.and_then(|id| hex::decode(id).ok()).filter(|bytes| bytes.len() == 6).unwrap_or_default(),
         })),
     }
 }
@@ -142,7 +144,8 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
     let client = SwarmServiceClient::new(channel).max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
     let (up, up_rx) = mpsc::channel(UP_QUEUE);
     // The greeting is the stream's first message.
-    up.try_send(hello(env, me)).map_err(|_| "the stream took no greeting".to_string())?;
+    let mut named = hub.open();
+    up.try_send(hello(env, me, named.as_deref())).map_err(|_| "the stream took no greeting".to_string())?;
     let mut down = client.clone().attach(tokio_stream::wrappers::ReceiverStream::new(up_rx)).await.map_err(said)?.into_inner();
     let link = Arc::new(GrpcLink { client, up: up.clone() });
     hub.up(link.clone());
@@ -157,6 +160,14 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
             }
             reported = Some(now);
         }
+        // The epoch the brain's open session goes on in, said again when it changed.
+        let open = hub.open();
+        if open != named {
+            if !link.tell(hello(env, &me, open.as_deref())) {
+                return Ok(());
+            }
+            named = open;
+        }
         let stirred = hub.stirred();
         tokio::select! {
             message = down.message() => match message {
@@ -165,7 +176,7 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
                         // The service is handed the list again: the machine is known from now on.
                         Ok(true) => {
                             info!("swarm: {} is kept as a machine this instance was paired with", machine.name);
-                            link.tell(hello(env, &me));
+                            link.tell(hello(env, &me, named.as_deref()));
                         }
                         Ok(false) => {}
                         Err(why) => warn!("swarm: the machine that was paired is not kept ({why}): a pairing code is asked of it again"),
@@ -187,7 +198,7 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
                 match (env.me)().await {
                     Some(now) if now != me => {
                         me = now;
-                        link.tell(hello(env, &me));
+                        link.tell(hello(env, &me, named.as_deref()));
                     }
                     Some(_) => {}
                     // No sealed soul any more: this instance says nothing to a swarm.
@@ -355,8 +366,10 @@ mod tests {
     /// name, its soul's seal and the machines it knows; the hub's standing
     /// follows what the service then says; a machine that was paired is
     /// kept on STATE and the service is greeted again with it; the brain's
-    /// own state is reported when it changes; and when the stream breaks
-    /// the standing is off until it is up again, greeted anew.
+    /// own state is reported when it changes; the epoch the brain's open
+    /// session goes on in is named, and named again when it changes; and
+    /// when the stream breaks the standing is off until it is up again,
+    /// greeted anew.
     #[tokio::test]
     async fn the_loop_keeps_the_brains_stream_to_the_service_and_says_hello_again_after_it_broke() {
         let dir = std::env::temp_dir().join(format!("embra-brain-swarm-link-{}", std::process::id()));
@@ -430,6 +443,14 @@ mod tests {
         // The soul is sealed again: the service is told who this instance is now.
         *sealed.lock().unwrap() = Some(Me { instance: "boreas".into(), soul_sha256: vec![8; 32] });
         until(&hub, &service, "the new seal is said", || service.hellos().last().is_some_and(|hello| hello.soul_sha256 == vec![8; 32])).await;
+
+        // The epoch the brain's open session goes on in: named in the greeting, said again when it changes.
+        assert!(service.hellos().iter().all(|hello| hello.epoch_open.is_empty()), "no open session of an epoch yet");
+        hub.set_open(Some("3f9a1c2e77b0".into()));
+        until(&hub, &service, "the open epoch is named", || service.hellos().last().is_some_and(|hello| hello.epoch_open == [0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0])).await;
+        assert_eq!(service.hellos().last().unwrap().soul_sha256, vec![8; 32], "with who this instance is");
+        hub.set_open(None);
+        until(&hub, &service, "no epoch is named once none is open", || service.hellos().last().is_some_and(|hello| hello.epoch_open.is_empty())).await;
 
         // The stream breaks: off until it is up again, and greeted anew with what is known.
         let before = service.hellos().len();

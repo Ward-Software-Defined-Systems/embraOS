@@ -64,6 +64,8 @@ pub(crate) fn epoch_record(epoch: &Epoch, when: &str) -> String {
         End::Broken => "its leader declared it broken",
         End::Voided => "an operator voided it",
         End::Left => "this instance left it or was removed, and the epoch may go on without it",
+        End::Lost => "its swarm directory was lost on this machine, and its operator let it go",
+        End::PutAway => "it was put away on this machine before this instance saw its end",
     };
     let reason = cut(epoch.reason, REASON_MAX);
     let reason = if reason.is_empty() { String::new() } else { format!(" What was said of its end: {reason}") };
@@ -79,6 +81,21 @@ pub(crate) fn epoch_record(epoch: &Epoch, when: &str) -> String {
         cut(epoch.goal, GOAL_MAX),
         epoch.session,
     )
+}
+
+/// The record of an epoch put away on the brain's side without a closing
+/// turn (`End::Lost`, `End::PutAway`): what the brain knows of it then is
+/// its id, this instance's part in it, and its session.
+pub(crate) fn shut_record(id: &str, how: End, role: Role, session: &str, when: &str) -> String {
+    let how = match how {
+        End::Lost => "its swarm directory was lost on this machine, and its operator let it go",
+        _ => "it was put away on this machine before this instance saw its end",
+    };
+    let role = match role {
+        Role::Leader => "its leader",
+        Role::Member => "a member",
+    };
+    format!("Epoch {} ended for this instance on {when}: {how}. This instance took part as {role}. Its turns here are in session '{session}'. #{SWARM_EPOCH_TAG}", cut(id, 40))
 }
 
 /// What `record_epoch` did.

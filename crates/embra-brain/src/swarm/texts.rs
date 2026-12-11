@@ -286,6 +286,11 @@ pub(crate) enum End {
     Voided,
     /// This instance left it, or was removed; the epoch may go on.
     Left,
+    /// Its swarm directory was lost on this machine, and its operator let
+    /// it go (or put it away while its own log was being read back).
+    Lost,
+    /// It was put away on this machine before the brain saw its end.
+    PutAway,
 }
 
 impl End {
@@ -295,6 +300,8 @@ impl End {
             End::Broken => "broken",
             End::Voided => "voided",
             End::Left => "left",
+            End::Lost => "lost",
+            End::PutAway => "put away",
         }
     }
 
@@ -304,6 +311,8 @@ impl End {
             End::Broken => "its leader declared it broken",
             End::Voided => "an operator voided it",
             End::Left => "this instance is no member of it any more",
+            End::Lost => "its swarm directory was lost on this machine, and its operator let it go",
+            End::PutAway => "it was put away on this machine before this instance saw its end",
         }
     }
 }
@@ -433,6 +442,26 @@ pub(crate) fn no_answer(tools: &[String]) -> String {
 /// where its consoles are now follows it.
 pub(crate) fn over(epoch: &str, how: End) -> String {
     format!("Epoch {} is over for this instance: {}. The record of it is in the knowledge graph, and /swarm dismiss puts it away.", shown(epoch, 40), how.in_words())
+}
+
+/// What every console is told when an epoch is put away on the brain's
+/// side without a closing turn: lost here, or put away before its end was
+/// seen to.
+pub(crate) fn shut(epoch: &str, how: End) -> String {
+    format!("Epoch {} is put away on this instance: {}. Its sessions are closed.", shown(epoch, 40), how.in_words())
+}
+
+/// What the consoles are told when they are seated in an epoch taken back
+/// after this machine's swarm directory was lost.
+pub(crate) fn taken_back(from: &str, whole: bool) -> String {
+    if whole {
+        format!("The epoch was taken back from {} after this machine's swarm directory was lost, and its own log is read back.", shown(from, 64))
+    } else {
+        format!(
+            "The epoch was taken back from {} after this machine's swarm directory was lost: its own log is read back from the members first, and no swarm turn runs here until it is.",
+            shown(from, 64)
+        )
+    }
 }
 
 /// What every console is told when the epoch goes on in a new session of

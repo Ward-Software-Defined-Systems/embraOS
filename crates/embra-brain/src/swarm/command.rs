@@ -323,6 +323,12 @@ pub(crate) struct Facts<'a> {
     /// service does not answer: an operator holds its own instance's swarm
     /// turns without the service.
     pub kept: Option<&'a Place>,
+    /// The epoch the brain's open session goes on in, when the service holds
+    /// nothing of it: its swarm directory was lost (`Hub::lost`).
+    pub lost: Option<&'a str>,
+    /// The service took the epoch back and reads its own log back
+    /// (`Hub::reading`).
+    pub reading: bool,
 }
 
 /// What is shown.
@@ -583,7 +589,11 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         },
         Action::Dismiss => match standing {
             Ended(_) => ask(Control::Dismiss(true)),
+            // Taken back after the swarm directory was lost, and its own log not read back yet.
+            Running(_) | Paused(..) if facts.reading => ask(Control::Dismiss(true)),
             Running(_) | Paused(..) => Err(not_run("dismiss", "An epoch is put away once it is over: /swarm leave leaves it, /swarm void confirm ends it.")),
+            // Nothing of it is on this machine: it is let go.
+            Idle if facts.lost.is_some() => ask(Control::Dismiss(true)),
             _ => Err(not_run("dismiss", "No epoch that is over waits to be put away.")),
         },
     }
@@ -760,7 +770,7 @@ mod tests {
     fn planned_with(line: &str, standing: &Standing, sealed: bool, paused_here: bool, bound: Option<u32>, invites: &[&str]) -> Result<Planned, Reply> {
         let settings = SwarmSettings { bound, ..Default::default() };
         let invites: Vec<String> = invites.iter().map(|name| name.to_string()).collect();
-        plan(&parse(line).unwrap(), &Facts { standing, sealed, paused_here, settings: &settings, invites: &invites, kept: None })
+        plan(&parse(line).unwrap(), &Facts { standing, sealed, paused_here, settings: &settings, invites: &invites, kept: None, lost: None, reading: false })
     }
 
     fn step(line: &str, standing: &Standing) -> Step {
@@ -964,7 +974,7 @@ mod tests {
     fn a_members_own_pause_is_planned_while_the_service_is_away() {
         let away = Standing::Off(Off::Away("it is starting".to_string()));
         let settings = SwarmSettings::default();
-        let planned = |line: &str, kept: Option<&Place>, paused_here: bool| plan(&parse(line).unwrap(), &Facts { standing: &away, sealed: true, paused_here, settings: &settings, invites: &[], kept });
+        let planned = |line: &str, kept: Option<&Place>, paused_here: bool| plan(&parse(line).unwrap(), &Facts { standing: &away, sealed: true, paused_here, settings: &settings, invites: &[], kept, lost: None, reading: false });
         let member = Place { epoch: "3f9a1c2e77b0".to_string(), role: Role::Member };
         let leader = Place { epoch: "3f9a1c2e77b0".to_string(), role: Role::Leader };
 
@@ -985,7 +995,7 @@ mod tests {
         }
         // A switch that is off is no silence of the service: nothing of an epoch is kept in force then.
         let off = Standing::Off(Off::Switched);
-        let refused = plan(&parse("pause").unwrap(), &Facts { standing: &off, sealed: true, paused_here: false, settings: &settings, invites: &[], kept: Some(&member) }).unwrap_err();
+        let refused = plan(&parse("pause").unwrap(), &Facts { standing: &off, sealed: true, paused_here: false, settings: &settings, invites: &[], kept: Some(&member), lost: None, reading: false }).unwrap_err();
         assert!(refused.text.starts_with("Not run: /swarm pause. embraOS-Epoch-Swarm is switched off"), "{}", refused.text);
     }
 

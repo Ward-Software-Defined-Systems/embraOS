@@ -36,6 +36,7 @@ use crate::swarm::clearance::{self, Checked};
 use crate::swarm::command::{self, Accept, Action, Facts, Invites, NotAForm};
 use crate::swarm::hub::{Arrival, Hub, Kickoff, Seat, Sent};
 use crate::swarm::view::View;
+use crate::swarm::texts::End;
 use crate::swarm::{kinds, texts, MsgId, Off, Pause, Place, Role, Standing, SwarmTurn, ToolPolicy, SESSION_PREFIX};
 use embra_common::proto::swarm as wire;
 use embra_swarm::frame as rules;
@@ -59,16 +60,7 @@ impl Desk<'_> {
             return Some(place);
         }
         let store = self.sessions.read().await.store();
-        let metas = store.list().await.ok()?;
-        let tag = metas
-            .into_iter()
-            .filter(|meta| meta.state != SessionState::Deleted)
-            .filter_map(|meta| {
-                let at = meta.last_active;
-                meta.epoch.filter(|tag| tag.ended.is_none()).map(|tag| (at, tag))
-            })
-            .max_by_key(|(at, _)| *at)
-            .map(|(_, tag)| tag)?;
+        let tag = open_tag(&store).await?;
         if tag.paused {
             self.hub.set_paused_here(true);
         }
@@ -85,14 +77,32 @@ impl Desk<'_> {
             (Standing::Off(Off::Away(_)), Action::Pause | Action::Resume | Action::Leave(_)) => self.kept().await,
             _ => None,
         };
-        let facts = Facts { standing: &standing, sealed, paused_here: hub.paused_here(), settings: &settings, invites: &invites, kept: kept.as_ref() };
+        let (lost, reading) = (hub.lost(), hub.reading());
+        let facts = Facts { standing: &standing, sealed, paused_here: hub.paused_here(), settings: &settings, invites: &invites, kept: kept.as_ref(), lost: lost.as_deref(), reading };
         let planned = match command::plan(action, &facts) {
             Ok(planned) => planned,
             Err(reply) => return reply,
         };
+        // Every dismissal puts the epoch away on the brain's side too: its
+        // sessions that are still open are closed (by the runner, under the
+        // gate). An epoch over whose end was not seen to yet is put away
+        // so; one lost here, or put away while its log was read back, is
+        // lost.
+        let put_away = match (action, &lost, standing.place()) {
+            (Action::Dismiss, Some(epoch), _) => Some((epoch.clone(), End::Lost)),
+            (Action::Dismiss, None, Some(place)) => Some((place.epoch.clone(), if reading { End::Lost } else { End::PutAway })),
+            _ => None,
+        };
         let deps = Deps { hub, db, paths };
         match act::carry_out(planned, action.word(), &deps).await {
-            Done::Said(reply) => reply,
+            Done::Said(reply) => {
+                if let Some((epoch, how)) = put_away
+                    && !reply.refused
+                {
+                    hub.put_away(epoch, how);
+                }
+                reply
+            }
             Done::Form { name, goal, bound } => self.form(name, goal, bound).await,
             Done::Accept(how) => self.accept(how).await,
             Done::Pause(paused) => match standing.place().cloned().or(kept) {
@@ -336,6 +346,21 @@ pub(super) fn held(hub: &Hub, command: &str, args: &str) -> Option<String> {
 
 // ----- the session an instance works in
 
+/// The tag of the newest session of an epoch whose end the brain has not
+/// seen to: the epoch the brain's open session goes on in.
+async fn open_tag(store: &SessionStore) -> Option<EpochTag> {
+    let metas = store.list().await.ok()?;
+    metas
+        .into_iter()
+        .filter(|meta| meta.state != SessionState::Deleted)
+        .filter_map(|meta| {
+            let at = meta.last_active;
+            meta.epoch.filter(|tag| tag.ended.is_none()).map(|tag| (at, tag))
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, tag)| tag)
+}
+
 /// The session of `place`'s epoch that its turns are saved in now, and
 /// whether it is there: the first, `epoch-<id>`, until that one no longer
 /// fit the model's context window and the epoch went on in the next
@@ -394,6 +419,10 @@ pub(super) struct Mover {
 
 impl Mover {
     pub(super) async fn follow(self) {
+        // The epoch the brain's open session goes on in, as the sessions
+        // say it at the brain's start: the service is told it.
+        let store = self.sessions.read().await.store();
+        self.hub.set_open(open_tag(&store).await.map(|tag| tag.id));
         let mut standing = self.hub.subscribe();
         // The first of a run of failures is said, to the log and to the consoles.
         let mut failing = false;
@@ -494,9 +523,14 @@ impl Mover {
         if let Some(flow) = self.pending_session_delete.lock().await.take() {
             self.bus.notice(SystemMessageType::Info, format!("Session delete flow for '{}' cancelled: this instance moves to the session of its epoch.", flow.name));
         }
+        // A session of another epoch that is still open (its end, or its
+        // putting away, was not seen to here) is closed now: the instance is
+        // in one epoch at a time. Where its consoles were to go back to is
+        // where they go back to from this one.
+        let (left_open, closed) = self.close_other_epochs(&store, &place.epoch).await;
         // Where the consoles go back to: where they are now, unless that
         // is an epoch's own session.
-        let came_from = active.clone().filter(|name| !name.starts_with(SESSION_PREFIX));
+        let came_from = active.clone().filter(|name| !name.starts_with(SESSION_PREFIX)).or(left_open);
         let history = if exists {
             store
                 .retag_epoch(&session, |tag| {
@@ -513,16 +547,85 @@ impl Mover {
             store.create_for_epoch(tag).await.map_err(|why| format!("session '{session}' could not be made ({why})"))?;
             Vec::new()
         };
-        if let Some(previous) = &active {
+        // The session the consoles leave is detached, unless it was closed
+        // just now.
+        if let Some(previous) = active.as_ref().filter(|previous| !closed.contains(*previous)) {
             let _ = store.detach(previous).await;
         }
         self.sessions.write().await.active_session = Some(session.clone());
         crate::activity::emit(crate::activity::Event::SessionAttached { name: session.clone() });
         self.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: session.clone() }));
+        self.hub.set_open(Some(place.epoch.clone()));
         info!(target: "sessions", session = %session, epoch = %place.epoch, "the consoles are in the epoch's session");
         let status = self.status_line(Some(&session)).await;
-        self.bus.moved(Moved { why: texts::seated(place, &session, exists), session: Some(session), history, status });
+        let mut why = texts::seated(place, &session, exists);
+        if let Some((from, whole)) = self.hub.taken_back() {
+            why = format!("{why} {}", texts::taken_back(&from, whole));
+        }
+        self.bus.moved(Moved { why, session: Some(session), history, status });
         Ok(())
+    }
+
+    /// Closes the open sessions of every epoch but `epoch`, as put away:
+    /// where their consoles were to go back to, and the sessions closed.
+    async fn close_other_epochs(&self, store: &SessionStore, epoch: &str) -> (Option<String>, Vec<String>) {
+        let Ok(metas) = store.list().await else { return (None, Vec::new()) };
+        let (mut came_from, mut closed) = (None, Vec::new());
+        for meta in metas.into_iter().filter(|meta| meta.state != SessionState::Deleted) {
+            let Some(tag) = meta.epoch.filter(|tag| tag.ended.is_none() && tag.id != epoch) else { continue };
+            if let Err(why) = store.retag_epoch(&meta.name, |tag| tag.ended = Some(End::PutAway.as_str().to_string())).await {
+                warn!("swarm: session '{}' of an earlier epoch does not say that it is put away ({why})", meta.name);
+            }
+            let _ = store.close(&meta.name).await;
+            info!(target: "sessions", session = %meta.name, epoch = %tag.id, "a session of an earlier epoch is closed");
+            came_from = came_from.or(tag.came_from);
+            closed.push(meta.name);
+        }
+        (came_from, closed)
+    }
+
+    /// Puts `epoch` away on the brain's side without a closing turn: each
+    /// of its sessions that is still open says how it ended and is closed,
+    /// its record is written, and the consoles go back to the session they
+    /// came from when they were in one of its sessions. Nothing is done,
+    /// and nothing said, when none of its sessions is open.
+    pub(super) async fn shut(&self, epoch: &str, how: End) -> bool {
+        let (store, active) = {
+            let mgr = self.sessions.read().await;
+            (mgr.store(), mgr.active_session.clone())
+        };
+        let place = Place { epoch: epoch.to_string(), role: Role::Member };
+        let (mut closed, mut came_from, mut role) = (Vec::new(), None, Role::Member);
+        for n in 1.. {
+            let name = place.session_no(n);
+            if !store.session_exists(&name).await.unwrap_or(false) {
+                break;
+            }
+            let Some(tag) = store.get_meta(&name).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
+            role = tag.role;
+            came_from = tag.came_from.or(came_from);
+            if let Err(why) = store.retag_epoch(&name, |tag| tag.ended = Some(how.as_str().to_string())).await {
+                warn!("swarm: session '{name}' does not say that its epoch is put away ({why})");
+            }
+            let _ = store.close(&name).await;
+            closed.push(name);
+        }
+        let Some(newest) = closed.last().cloned() else { return false };
+        match crate::config::load_config(&self.db).await {
+            Ok(cfg) => {
+                let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
+                let text = crate::swarm::record::shut_record(epoch, how, role, &newest, &when);
+                let recorded = crate::tools::remember_record(&self.db, &text, crate::knowledge::types::SemanticCategory::Observation, &newest, &cfg).await;
+                info!(target: "swarm", epoch = %epoch, how = how.as_str(), recorded = ?recorded, "the record of an epoch put away");
+            }
+            Err(why) => warn!("swarm: the record of epoch {epoch} is not written: the stored configuration could not be read ({why})"),
+        }
+        match active.filter(|name| closed.contains(name)) {
+            Some(from) => self.back(&from, came_from, texts::shut(epoch, how)).await,
+            None => self.bus.notice(SystemMessageType::Info, texts::shut(epoch, how)),
+        }
+        self.hub.set_open(open_tag(&store).await.map(|tag| tag.id));
+        true
     }
 
     /// Its operator paused this instance: the consoles go back to the
@@ -1079,6 +1182,12 @@ impl Runner {
             self.kick_off(kickoff).await;
             return Next::Again;
         }
+        if let Some((epoch, how)) = hub.take_put_away() {
+            let _pass = self.mover.gate.enter(Holder::Swarm).await;
+            self.closed.insert(epoch.clone());
+            self.mover.shut(&epoch, how).await;
+            return Next::Again;
+        }
         let standing = hub.standing();
         let to_close = matches!(&standing, Standing::Ended(place) if !self.closed.contains(&place.epoch));
         if !to_close && !matches!(standing, Standing::Running(_)) {
@@ -1099,6 +1208,11 @@ impl Runner {
             }
             _ => return Next::Wait,
         };
+        // The service reads its own log back: no swarm turn runs here before
+        // it writes again.
+        if hub.reading() {
+            return Next::Wait;
+        }
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
         let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
         // A console that was asked something is answered first: its next
@@ -1462,6 +1576,7 @@ impl Runner {
         } else {
             self.mover.bus.notice(SystemMessageType::Info, texts::over(&place.epoch, how));
         }
+        self.mover.hub.set_open(open_tag(&store).await.map(|tag| tag.id));
     }
 
     /// No turn could be run: none is tried for a while, and why is said
@@ -3295,6 +3410,211 @@ mod tests {
 
     // ----- the end of an epoch
 
+    // ----- an epoch whose files are gone on this machine
+
+    /// The service is in no epoch, and holds nothing of the one the brain
+    /// names when `lost`: its swarm directory was lost.
+    fn idle(me: u32, lost: bool) -> wire::BrainDown {
+        let this = wire::ThisMachine { name: ["atlas", "boreas", "cirrus"][me as usize].into(), lost_epoch: if lost { vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0] } else { Vec::new() }, ..Default::default() };
+        wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 70, phase: wire::Phase::Idle as i32, this: Some(this), ..Default::default() })) }
+    }
+
+    /// The service took the epoch back from its leader, and reads its own
+    /// log back until `whole`.
+    fn taken(me: u32, whole: bool) -> wire::BrainDown {
+        let mut snapshot = running(me);
+        snapshot.seq = if whole { 91 } else { 90 };
+        snapshot.epoch.as_mut().unwrap().taken_back = Some(wire::TakenBack { from: 0, whole });
+        wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) }
+    }
+
+    /// The brain names the epoch its open session goes on in. When the
+    /// service says it holds nothing of that epoch (the machine's swarm
+    /// directory was lost), `/swarm` says so, and that a member hands it
+    /// back; `/swarm dismiss` lets it go. Another epoch named lost, or
+    /// none, gets no such word.
+    #[tokio::test]
+    async fn an_epoch_whose_files_are_gone_is_said_so_and_named_to_the_service() {
+        let brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        assert_eq!(brain.hub.open().as_deref(), Some(EPOCH), "the epoch the open session goes on in is named");
+        brain.hub.told(idle(1, false));
+        assert_eq!(brain.hub.lost(), None);
+        assert!(!brain.swarm("").await.text.contains("not on this machine any more"));
+        assert!(brain.swarm("dismiss").await.refused);
+        let mut forming = idle(1, true);
+        if let Some(wire::brain_down::Down::Snapshot(snapshot)) = forming.down.as_mut() {
+            snapshot.phase = wire::Phase::Forming as i32;
+        }
+        brain.hub.told(forming);
+        assert_eq!(brain.hub.lost(), None, "a service that forms an epoch is in one at a time");
+        let mut another = idle(1, true);
+        if let Some(wire::brain_down::Down::Snapshot(snapshot)) = another.down.as_mut() {
+            snapshot.this.as_mut().unwrap().lost_epoch = vec![0xaa, 0x11, 0xbb, 0x22, 0xcc, 0x33];
+        }
+        brain.hub.told(another);
+        assert_eq!(brain.hub.lost(), None, "another epoch than the one the brain names");
+        brain.hub.told(idle(1, true));
+        assert_eq!(brain.hub.lost().as_deref(), Some(EPOCH));
+        let said = brain.swarm("").await.text;
+        assert!(
+            said.contains("The epoch 3f9a1c2e77b0 this instance's session goes on in is not on this machine any more: its swarm directory was lost. A member of the epoch hands it back once this machine has been unheard for five minutes"),
+            "{said}"
+        );
+        assert!(said.ends_with("/swarm dismiss lets it go."), "{said}");
+        let reply = brain.swarm("dismiss").await;
+        assert!(!reply.refused, "{}", reply.text);
+        assert_eq!(brain.link.controls.lock().unwrap().last().and_then(|control| control.control.clone()), Some(wire::control_request::Control::Dismiss(true)));
+    }
+
+    /// A brain that starts again names the epoch its open session goes on
+    /// in from its sessions, before the service says anything.
+    #[tokio::test]
+    async fn a_brain_that_starts_again_names_the_epoch_its_open_session_goes_on_in() {
+        let brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        let again = brain.started_again(Hub::new(), FakeLink::new(1)).await;
+        assert_eq!(again.hub.open(), None);
+        let follows = tokio::spawn(again.mover.clone().follow());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while again.hub.open().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the open epoch is named");
+        assert_eq!(again.hub.open().as_deref(), Some(EPOCH));
+        follows.abort();
+    }
+
+    /// A lost epoch its operator lets go is put away on the brain's side:
+    /// each of its sessions says so and is closed, a record says what
+    /// became of it, the consoles are back in the session they came from,
+    /// and the brain names no open epoch any more.
+    #[tokio::test]
+    async fn a_lost_epoch_is_put_away_on_the_brains_side_and_its_sessions_say_so() {
+        let brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        let mut runner = brain.runner();
+        brain.hub.told(idle(1, true));
+        brain.settle().await;
+        assert!(!brain.swarm("dismiss").await.refused);
+        brain.hub.told(idle(1, false));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+        assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("lost"));
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        assert_eq!(brain.hub.open(), None);
+        let record = nodes(&brain).into_iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).expect("the record");
+        assert!(
+            record.1.starts_with("Epoch 3f9a1c2e77b0 ended for this instance on ") && record.1.contains(": its swarm directory was lost on this machine, and its operator let it go. This instance took part as a member."),
+            "{}",
+            record.1
+        );
+        assert_eq!(runner.step().await, Next::Wait, "once");
+    }
+
+    /// An epoch its operator puts away before the runner saw its end to
+    /// leaves no session open: they are closed, as put away, with no
+    /// closing turn.
+    #[tokio::test]
+    async fn an_epoch_put_away_before_its_end_was_seen_to_leaves_no_open_session() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(over(1, wire::Outcome::Voided, "enough"));
+        assert!(!brain.swarm("dismiss").await.refused);
+        brain.hub.told(idle(1, false));
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(model.asked().await.is_empty(), "no closing turn");
+        assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+        assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("put away"));
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        assert_eq!(brain.hub.open(), None);
+        assert_eq!(runner.step().await, Next::Wait);
+    }
+
+    /// A session of an earlier epoch that is still open is closed when the
+    /// instance enters another epoch, and where its consoles were to go
+    /// back to is where they go back to from the new one.
+    #[tokio::test]
+    async fn a_session_left_open_by_an_earlier_epoch_is_closed_when_the_instance_enters_another() {
+        let brain = Brain::in_epoch(1).await;
+        let store = brain.sessions.read().await.store();
+        let earlier = EpochTag { id: "aa11bb22cc33".into(), role: Role::Member, came_from: Some("main".into()), ended: None, paused: false, led: None };
+        store.create_for_epoch(earlier).await.unwrap();
+        brain.sessions.write().await.active_session = Some("epoch-aa11bb22cc33".into());
+        brain.settle().await;
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION));
+        let old = store.get_meta("epoch-aa11bb22cc33").await.unwrap().unwrap();
+        assert_eq!((old.state, old.epoch.and_then(|tag| tag.ended).as_deref()), (SessionState::Closed, Some("put away")));
+        assert_eq!(brain.tag().await.unwrap().came_from.as_deref(), Some("main"), "where the earlier epoch's consoles were to go back to");
+        assert_eq!(brain.hub.open().as_deref(), Some(EPOCH));
+    }
+
+    /// An epoch taken back after this machine's swarm directory was lost
+    /// is taken up in its session, and the consoles are told from whom,
+    /// and that its own log is read back first.
+    #[tokio::test]
+    async fn an_epoch_that_was_taken_back_is_taken_up_in_its_session_and_the_consoles_are_told_from_whom() {
+        let mut brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        // The machine's directory is lost, and its consoles are elsewhere meanwhile.
+        brain.hub.told(idle(1, true));
+        brain.settle().await;
+        brain.sessions.write().await.active_session = Some("main".into());
+        brain.on_the_bus();
+        let mut console = brain.console();
+        brain.hub.told(taken(1, false));
+        brain.settle().await;
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION));
+        let moved = brain.on_the_bus();
+        assert_eq!(moved, [format!("session:{SESSION}")]);
+        let shown = console.through("info:This instance takes up").await;
+        assert_eq!(
+            shown.last().unwrap(),
+            "info:This instance takes up the work of epoch 3f9a1c2e77b0: its consoles are in the epoch's session 'epoch-3f9a1c2e77b0' again. The epoch was taken back from atlas after this machine's swarm directory was lost: its own log is read back from the members first, and no swarm turn runs here until it is."
+        );
+        let said = brain.swarm("").await.text;
+        assert!(said.contains("This instance took the epoch back from atlas after its swarm directory was lost, and reads its own log back from the members: it writes nothing and runs no swarm turn until it has. /swarm dismiss puts it away."), "{said}");
+    }
+
+    /// An epoch taken back can be put away while its own log is read back:
+    /// its sessions are closed as lost.
+    #[tokio::test]
+    async fn an_epoch_put_away_while_its_log_is_read_back_is_closed_as_lost() {
+        let brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        let mut runner = brain.runner();
+        brain.hub.told(taken(1, false));
+        brain.settle().await;
+        let reply = brain.swarm("dismiss").await;
+        assert!(!reply.refused, "{}", reply.text);
+        assert_eq!(brain.link.controls.lock().unwrap().last().and_then(|control| control.control.clone()), Some(wire::control_request::Control::Dismiss(true)));
+        brain.hub.told(idle(1, false));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("lost"));
+        assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+    }
+
+    /// No swarm turn runs while the service reads its own log back: the
+    /// work waits, and runs once the log is whole.
+    #[tokio::test]
+    async fn no_swarm_turn_runs_while_the_service_reads_its_own_log() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(taken(1, false));
+        brain.settle().await;
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        assert_eq!(runner.step().await, Next::Wait);
+        assert!(model.asked().await.is_empty(), "no turn while the log is read back");
+        model.script.then(says("The east wing has three rooms; one is missing."));
+        brain.hub.told(taken(1, true));
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 1, "the work runs once the log is whole");
+    }
+
     /// The epoch of the test support, over: as its leader declared it.
     fn over(me: u32, end: wire::Outcome, reason: &str) -> wire::BrainDown {
         let mut over = running(me);
@@ -3355,6 +3675,7 @@ mod tests {
         // The session, and the consoles.
         assert_eq!(brain.state(SESSION).await, SessionState::Closed);
         assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("satisfied"));
+        assert_eq!(brain.hub.open(), None, "the service is told that no session of an epoch is open");
         assert_eq!(brain.active().await.as_deref(), Some("main"));
         let shown = console.through("info:Epoch").await;
         assert_eq!(
