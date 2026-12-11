@@ -67,7 +67,7 @@ fn the_swarm_pages_path_is_one_word_in_the_banner_the_server_and_the_page() {
     // The link back names the console's path, and each link is built from this machine's own host and the door's port.
     assert!(page.contains(&format!("other_door(status.console_page.as_ref()?.port, \"{}\")", embra_boot::web::CONSOLE_PATH)), "the console's path is the contract's");
     assert_eq!(crate::assets::Door::Swarm.page().path(), embra_boot::web::SWARM_PATH);
-    assert_eq!(embra_boot::web::swarm_urls("t", &[])[0].url, format!("https://localhost:{}{}?token=t", embra_boot::web::SWARM_PORT, embra_boot::web::SWARM_PATH));
+    assert_eq!(embra_boot::web::swarm_urls("t", &[], None)[0].url, format!("https://localhost:{}{}?token=t", embra_boot::web::SWARM_PORT, embra_boot::web::SWARM_PATH));
 }
 
 /// What another machine wrote reaches the page as text. No view of the

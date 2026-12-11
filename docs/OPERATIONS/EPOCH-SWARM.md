@@ -56,7 +56,7 @@ When the epoch starts, every console of every member is moved into the epoch's o
 
 ## The swarm page
 
-`https://<address>:3346/embraOS_Epoch_Swarm` is a second door of the web console (`embra-web --swarm-port`). The boot banner prints its URLs under the console's, one for each address. The certificate, the access token and the console login are the console's, and a browser that opened one page opens the other by its link: the cookie that carries the token is the host's, whatever the port. The two doors are two origins all the same: a page of one is refused a socket or a write on the other.
+`https://<address>:3346/embraOS_Epoch_Swarm` is a second door of the web console (`embra-web --swarm-port`). The boot banner prints its URLs under the console's, one for each address, and one at the machine's name under `.local` while mDNS answers to it. The certificate, the access token and the console login are the console's, and a browser that opened one page opens the other by its link: the cookie that carries the token is the host's, whatever the port. The two doors are two origins all the same: a page of one is refused a socket or a write on the other.
 
 The page shows one of these, by where the swarm stands on the instance:
 

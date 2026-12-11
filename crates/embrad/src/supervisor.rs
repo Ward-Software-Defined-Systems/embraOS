@@ -670,12 +670,14 @@ impl Supervisor {
                     // 10.0.2.15, which no line names (unreachable from
                     // outside).
                     let leases = embra_boot::net_lease::read();
-                    let urls = embra_boot::net_lease::console_urls(self.web_token.as_deref().unwrap_or(""), &leases);
+                    // The machine's name under `.local`, while mDNS answers to it.
+                    let local = embra_boot::mdns::name_in_use(Path::new(embra_boot::mdns::STATUS_PATH));
+                    let urls = embra_boot::net_lease::console_urls(self.web_token.as_deref().unwrap_or(""), &leases, local.as_deref());
                     for line in banner_url_lines(&urls, leases.is_empty()) {
                         let _ = writeln!(b, "{line}");
                     }
                     // The swarm page, at the same addresses on its own port.
-                    for line in banner_swarm_lines(self.web_token.as_deref().unwrap_or(""), &leases) {
+                    for line in banner_swarm_lines(self.web_token.as_deref().unwrap_or(""), &leases, local.as_deref()) {
                         let _ = writeln!(b, "{line}");
                     }
                     // Printed here and nowhere else, except where the display
@@ -1239,8 +1241,9 @@ impl Supervisor {
             self.services[i].status = ServiceStatus::Failed(e.to_string());
         }
         let leases = embra_boot::net_lease::read();
+        let local = embra_boot::mdns::name_in_use(Path::new(embra_boot::mdns::STATUS_PATH));
         let mut consoles = embra_boot::console::BootConsole::open();
-        for line in new_token_lines(&token, &leases, self.kiosk) {
+        for line in new_token_lines(&token, &leases, local.as_deref(), self.kiosk) {
             consoles.line(&line);
         }
     }
@@ -1367,14 +1370,16 @@ pub(crate) fn is_http_200(response: &str) -> bool {
 /// The display console's launcher: cog on its DRM platform.
 const KIOSK_BIN: &str = "/usr/bin/cog";
 /// The banner's lines for the console's URLs: the forwarded one, then one
-/// for every address on a network with how the machine came by it; and a
-/// line that says so when it holds no address at all.
+/// for every address on a network with how the machine came by it, then the
+/// one at its name under `.local` while mDNS answers to it; and a line that
+/// says so when it holds no address at all.
 fn banner_url_lines(urls: &[embra_boot::net_lease::ConsoleUrl<'_>], no_address: bool) -> Vec<String> {
     use embra_boot::net_lease::Source;
     let mut lines: Vec<String> = urls
         .iter()
         .map(|u| {
             let place = match u.lease {
+                None if u.local => "this machine's name under .local, from a system that resolves such names (mDNS, experimental)".to_string(),
                 None => "QEMU hostfwd; accept the embraOS-CA cert".to_string(),
                 Some(l) if l.source == Source::Static => format!("the address set for {}, {}/{}", l.interface, l.ip, l.prefix),
                 Some(l) => format!("the address DHCP leased to this machine, {}/{} on {}", l.ip, l.prefix, l.interface),
@@ -1391,22 +1396,22 @@ fn banner_url_lines(urls: &[embra_boot::net_lease::ConsoleUrl<'_>], no_address: 
 /// The banner's lines for the swarm page (embraOS-Epoch-Swarm,
 /// experimental): a heading, then its URL at every address the console is
 /// reached at, on the page's own port and path.
-fn banner_swarm_lines(token: &str, leases: &[embra_boot::net_lease::Lease]) -> Vec<String> {
+fn banner_swarm_lines(token: &str, leases: &[embra_boot::net_lease::Lease], local: Option<&str>) -> Vec<String> {
     let mut lines = vec!["    \x1b[2mThe swarm page (embraOS-Epoch-Swarm, experimental):\x1b[0m".to_string()];
-    lines.extend(banner_url_lines(&embra_boot::web::swarm_urls(token, leases), false));
+    lines.extend(banner_url_lines(&embra_boot::web::swarm_urls(token, leases, local), false));
     lines
 }
 
 /// What both consoles are told after the operator's request for a new
 /// access token: what happened, and the console's URLs as the banner prints
 /// them, each with where it works, and the swarm page's after them.
-fn new_token_lines(token: &str, leases: &[embra_boot::net_lease::Lease], kiosk: bool) -> Vec<String> {
-    let urls = embra_boot::net_lease::console_urls(token, leases);
+fn new_token_lines(token: &str, leases: &[embra_boot::net_lease::Lease], local: Option<&str>, kiosk: bool) -> Vec<String> {
+    let urls = embra_boot::net_lease::console_urls(token, leases, local);
     let mut lines = vec![
         "[embrad] The web console has a new access token (/web-token rotate): every browser is signed out. The console is at:".to_string(),
     ];
     lines.extend(banner_url_lines(&urls, leases.is_empty()));
-    lines.extend(banner_swarm_lines(token, leases));
+    lines.extend(banner_swarm_lines(token, leases, local));
     if kiosk {
         lines.push("    \x1b[2mThe display console is on the new URL, and its menu shows it (the right mouse button).\x1b[0m".to_string());
     }
@@ -2579,12 +2584,15 @@ mod web_token_tests {
     #[test]
     fn the_lines_after_a_new_token_name_what_happened_and_the_new_urls() {
         let token = "0123456789abcdef0123456789abcdef";
-        let lines = new_token_lines(token, &[], true);
+        let lines = new_token_lines(token, &[], None, true);
         assert!(lines[0].contains("a new access token") && lines[0].contains("every browser is signed out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("https://localhost:3345/embraOS?token=0123456789abcdef0123456789abcdef")));
         assert!(lines.iter().any(|l| l.contains("https://localhost:3346/embraOS_Epoch_Swarm?token=0123456789abcdef0123456789abcdef")), "the swarm page's URL has the new token too: {lines:?}");
         assert!(lines.last().unwrap().contains("The display console is on the new URL"), "{lines:?}");
-        assert!(!new_token_lines(token, &[], false).iter().any(|l| l.contains("display console")));
+        assert!(!new_token_lines(token, &[], None, false).iter().any(|l| l.contains("display console")));
+        let named = new_token_lines(token, &[], Some("orrery.local"), false);
+        assert!(named.iter().any(|l| l.contains("https://orrery.local:3345/embraOS?token=0123456789abcdef0123456789abcdef")), "{named:?}");
+        assert!(named.iter().any(|l| l.contains("https://orrery.local:3346/embraOS_Epoch_Swarm?token=0123456789abcdef0123456789abcdef")), "{named:?}");
     }
 
     #[test]
@@ -2593,7 +2601,7 @@ mod web_token_tests {
         // with the access token; the records decide what follows
         // (`net_lease::console_urls`).
         let token = "0123456789abcdef0123456789abcdef";
-        let urls = embra_boot::net_lease::console_urls(token, &[]);
+        let urls = embra_boot::net_lease::console_urls(token, &[], None);
         assert_eq!(urls.iter().map(|u| u.url.as_str()).collect::<Vec<_>>(), ["https://localhost:3345/embraOS?token=0123456789abcdef0123456789abcdef"]);
         // A machine without an address says so under its one line.
         let lines = super::banner_url_lines(&urls, true);
@@ -2610,21 +2618,28 @@ mod web_token_tests {
             parse("interface=eth0\nip=10.20.0.5\nmask=24\nmetric=102\nsource=static\n").unwrap(),
             parse("interface=eth1\nip=192.168.1.42\nmask=24\nrouter=192.168.1.1\nmetric=103\nsource=dhcp\n").unwrap(),
         ];
-        let lines = super::banner_url_lines(&embra_boot::net_lease::console_urls(token, &leases), false);
+        let lines = super::banner_url_lines(&embra_boot::net_lease::console_urls(token, &leases, None), false);
         assert_eq!(lines.len(), 3);
         assert!(lines[1].contains("https://10.20.0.5:3345/embraOS?token=") && lines[1].contains("the address set for eth0, 10.20.0.5/24"));
         assert!(lines[2].contains("https://192.168.1.42:3345/embraOS?token=") && lines[2].contains("the address DHCP leased to this machine, 192.168.1.42/24 on eth1"));
 
         // The swarm page is listed with the console: under its heading, at
         // every address the console is reached at, on its own port and path.
-        let swarm = super::banner_swarm_lines(token, &leases);
+        let swarm = super::banner_swarm_lines(token, &leases, None);
         assert_eq!(swarm.len(), 4);
         assert!(swarm[0].contains("The swarm page (embraOS-Epoch-Swarm, experimental):"), "{}", swarm[0]);
         assert!(swarm[1].contains("https://localhost:3346/embraOS_Epoch_Swarm?token=0123456789abcdef0123456789abcdef") && swarm[1].contains("QEMU hostfwd"));
         assert!(swarm[2].contains("https://10.20.0.5:3346/embraOS_Epoch_Swarm?token=") && swarm[2].contains("the address set for eth0"));
         assert!(swarm[3].contains("https://192.168.1.42:3346/embraOS_Epoch_Swarm?token=") && swarm[3].contains("192.168.1.42/24 on eth1"));
         // A machine without an address says so once, under the console's line.
-        assert_eq!(super::banner_swarm_lines(token, &[]).len(), 2);
+        assert_eq!(super::banner_swarm_lines(token, &[], None).len(), 2);
+
+        // While mDNS answers to the machine's name, a line at that name follows the addresses.
+        let named = super::banner_url_lines(&embra_boot::net_lease::console_urls(token, &leases, Some("orrery.local")), false);
+        assert_eq!(named.len(), 4);
+        assert!(named[3].contains("https://orrery.local:3345/embraOS?token=") && named[3].contains("this machine's name under .local"), "{}", named[3]);
+        let swarm = super::banner_swarm_lines(token, &leases, Some("orrery.local"));
+        assert!(swarm[4].contains("https://orrery.local:3346/embraOS_Epoch_Swarm?token=") && swarm[4].contains("(mDNS, experimental)"), "{}", swarm[4]);
     }
 
     /// The web console is told both of its ports: the console's, which

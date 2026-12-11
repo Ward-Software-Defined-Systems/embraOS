@@ -200,20 +200,23 @@ pub fn resolv_text(leases: &[Lease]) -> String {
 }
 
 /// A console URL and the address it is on: `None` for the one through
-/// QEMU's port forward.
+/// QEMU's port forward and for the one at the machine's name under
+/// `.local`, which `local` marks (mDNS, experimental).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleUrl<'a> {
     pub url: String,
     pub lease: Option<&'a Lease>,
+    pub local: bool,
 }
 
 /// The console URLs the banner prints: the one through QEMU's port forward
 /// always, then one for every address this machine holds on a network (a
-/// lease on a bridged network or a real host, an address the operator set).
-/// QEMU's user-network address gets no line: it is unreachable from outside
-/// the VM.
-pub fn console_urls<'a>(token: &str, leases: &'a [Lease]) -> Vec<ConsoleUrl<'a>> {
-    crate::web::page_urls(crate::web::Page::Console, token, leases)
+/// lease on a bridged network or a real host, an address the operator set),
+/// then one at its name under `.local` while mDNS answers to it
+/// (`crate::mdns::name_in_use`). QEMU's user-network address gets no line:
+/// it is unreachable from outside the VM.
+pub fn console_urls<'a>(token: &str, leases: &'a [Lease], local: Option<&str>) -> Vec<ConsoleUrl<'a>> {
+    crate::web::page_urls(crate::web::Page::Console, token, leases, local)
 }
 
 /// How a card is configured.
@@ -408,7 +411,7 @@ mod tests {
         let wired = parse(LEASED).unwrap();
         let fixed = parse("interface=eth0\nip=10.20.0.5\nmask=24\nmetric=102\nsource=static\n").unwrap();
         let leases = [fixed.clone(), wired.clone()];
-        let urls = console_urls(token, &leases);
+        let urls = console_urls(token, &leases, None);
         assert_eq!(
             urls.iter().map(|u| u.url.as_str()).collect::<Vec<_>>(),
             [
@@ -421,9 +424,9 @@ mod tests {
         assert_eq!(urls[2].lease, Some(&wired));
         // QEMU's own DHCP hands out its user-network address: one URL.
         let qemu = [parse("interface=eth0\nip=10.0.2.15\nmask=24\nrouter=10.0.2.2\ndns=10.0.2.3\nmetric=102\nsource=dhcp\n").unwrap()];
-        assert_eq!(console_urls(token, &qemu).len(), 1);
+        assert_eq!(console_urls(token, &qemu, None).len(), 1);
         // No address at all: the forwarded one, as before.
-        assert_eq!(console_urls(token, &[]).len(), 1);
+        assert_eq!(console_urls(token, &[], None).len(), 1);
     }
 
     #[test]

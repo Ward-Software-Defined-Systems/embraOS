@@ -39,13 +39,15 @@ use crate::state::AppState;
 pub const ELSEWHERE: &str = "embraOS web console: the console's URL is shown on the machine's own display only.\n";
 
 /// The banner's URLs, each with where it works, in the banner's order: the
-/// console's, the swarm page's, and the display's own two.
-fn named_urls(token: &str, leases: &[Lease]) -> Value {
+/// console's, the swarm page's, and the display's own two. `local` is the
+/// machine's name under `.local` while mDNS answers to it.
+fn named_urls(token: &str, leases: &[Lease], local: Option<&str>) -> Value {
     let rows = |page: embra_boot::web::Page| -> Vec<Value> {
-        embra_boot::web::page_urls(page, token, leases)
+        embra_boot::web::page_urls(page, token, leases, local)
             .iter()
             .map(|u| {
                 let place = match u.lease {
+                    None if u.local => "on the network, at this machine's name under .local, from a system that resolves such names (mDNS, experimental)".to_string(),
                     None => "from the host of a QEMU VM, through its port forward".to_string(),
                     Some(l) if l.source == Source::Static => format!("on the network, at the address set for {} ({}/{})", l.interface, l.ip, l.prefix),
                     Some(l) => format!("on the network, at the address DHCP leased to this machine ({}/{})", l.ip, l.prefix),
@@ -73,7 +75,8 @@ pub async fn api_console_url(State(st): State<AppState>, ConnectInfo(Peer(peer))
         )
             .into_response();
     }
-    ([(header::CACHE_CONTROL, "no-store")], Json(named_urls(&st.token, &net_lease::read()))).into_response()
+    let local = embra_boot::mdns::name_in_use(&st.mdns_status);
+    ([(header::CACHE_CONTROL, "no-store")], Json(named_urls(&st.token, &net_lease::read(), local.as_deref()))).into_response()
 }
 
 #[cfg(test)]
@@ -107,6 +110,20 @@ mod tests {
         }
     }
 
+    /// While embrad's record says mDNS answers to the machine's name, the
+    /// display's browser is shown the URL at that name too.
+    #[tokio::test]
+    async fn the_machines_name_under_local_is_shown_from_embrads_record() {
+        let (state, _input) = AppState::stub();
+        let running = embra_boot::mdns::Status { state: embra_boot::mdns::State::Running, name: Some("orrery.local".to_string()), reason: None };
+        embra_boot::mdns::write_status(&state.mdns_status, &running).unwrap();
+        let resp = api_console_url(State(state), ConnectInfo(Peer("127.0.0.1:41000".parse().unwrap()))).await;
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let urls: Vec<&str> = v["urls"].as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
+        assert_eq!(urls.last().copied(), Some(format!("https://orrery.local:3345/embraOS?token={T}").as_str()), "{urls:?}");
+    }
+
     /// A caller elsewhere holds the token already (it passed the gate) and
     /// is told nothing more: no token in the answer, whatever its address.
     #[tokio::test]
@@ -126,7 +143,7 @@ mod tests {
     #[test]
     fn the_urls_are_the_banners_each_with_where_it_works() {
         // No address on a network: the forwarded one alone.
-        let alone = named_urls(T, &[]);
+        let alone = named_urls(T, &[], None);
         assert_eq!(alone["urls"].as_array().unwrap().len(), 1);
         assert_eq!(alone["urls"][0]["url"], format!("https://localhost:3345/embraOS?token={T}"));
         assert!(alone["urls"][0]["where"].as_str().unwrap().contains("port forward"));
@@ -135,14 +152,20 @@ mod tests {
             net_lease::parse("interface=eth0\nip=10.20.0.5\nmask=24\nmetric=102\nsource=static\n").unwrap(),
             net_lease::parse("interface=eth1\nip=192.168.1.42\nmask=24\nrouter=192.168.1.1\ndns=192.168.1.1\nmetric=103\nsource=dhcp\n").unwrap(),
         ];
-        let rows = named_urls(T, &leases);
+        let rows = named_urls(T, &leases, None);
         let urls: Vec<&str> = rows["urls"].as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
-        assert_eq!(urls, net_lease::console_urls(T, &leases).iter().map(|u| u.url.as_str()).collect::<Vec<_>>());
+        assert_eq!(urls, net_lease::console_urls(T, &leases, None).iter().map(|u| u.url.as_str()).collect::<Vec<_>>());
         assert_eq!(urls.len(), 3, "a row for every address");
         assert_eq!(rows["urls"][1]["where"], "on the network, at the address set for eth0 (10.20.0.5/24)");
         assert_eq!(rows["urls"][2]["where"], "on the network, at the address DHCP leased to this machine (192.168.1.42/24)");
         // The console's rows are the banner's own function's, as before the swarm page had rows.
-        assert_eq!(urls, embra_boot::web::page_urls(embra_boot::web::Page::Console, T, &leases).iter().map(|u| u.url.as_str()).collect::<Vec<_>>());
+        assert_eq!(urls, embra_boot::web::page_urls(embra_boot::web::Page::Console, T, &leases, None).iter().map(|u| u.url.as_str()).collect::<Vec<_>>());
+
+        // While mDNS answers to the machine's name, a row at that name follows the addresses, for both pages.
+        let named = named_urls(T, &leases, Some("orrery.local"));
+        assert_eq!(named["urls"][3]["url"], format!("https://orrery.local:3345/embraOS?token={T}"));
+        assert_eq!(named["urls"][3]["where"], "on the network, at this machine's name under .local, from a system that resolves such names (mDNS, experimental)");
+        assert_eq!(named["swarm_urls"][3]["url"], format!("https://orrery.local:3346/embraOS_Epoch_Swarm?token={T}"));
     }
 
     /// The swarm page's rows are the console's addresses on its own port
@@ -151,7 +174,7 @@ mod tests {
     #[test]
     fn the_swarm_pages_urls_and_the_displays_two_are_shown_with_the_consoles() {
         let leases = [net_lease::parse("interface=eth0\nip=10.20.0.5\nmask=24\nmetric=102\nsource=static\n").unwrap()];
-        let shown = named_urls(T, &leases);
+        let shown = named_urls(T, &leases, None);
         let swarm: Vec<&str> = shown["swarm_urls"].as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
         assert_eq!(swarm, [format!("https://localhost:3346/embraOS_Epoch_Swarm?token={T}"), format!("https://10.20.0.5:3346/embraOS_Epoch_Swarm?token={T}")]);
         assert_eq!(shown["swarm_urls"][1]["where"], shown["urls"][1]["where"], "an address works for both pages");

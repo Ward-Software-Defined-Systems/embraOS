@@ -285,6 +285,16 @@ impl Keeper {
         Followed { swarm, mdns }
     }
 
+    /// mDNS's record under `embra.swarm=0`: held off while its switch is
+    /// on, and off otherwise, as for any machine that never switched it on.
+    fn held_off(&self) -> mdns::Status {
+        if net_settings::read(&self.paths.network).0.mdns {
+            mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string()))
+        } else {
+            mdns::Status::of(mdns::State::Off)
+        }
+    }
+
     /// mDNS's record while there is no name to answer to.
     fn nameless(&self) -> mdns::Status {
         mdns_record(
@@ -300,7 +310,8 @@ impl Keeper {
     pub(crate) fn announce(&mut self) {
         if !self.enabled {
             self.publish(Status::because(ServiceState::Disabled, SWITCHED_OFF));
-            self.publish_mdns(mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())));
+            let record = self.held_off();
+            self.publish_mdns(record);
             return;
         }
         let followed = self.follow();
@@ -322,7 +333,8 @@ impl Keeper {
     pub(crate) async fn tick(&mut self) {
         if !self.enabled {
             self.publish(Status::because(ServiceState::Disabled, SWITCHED_OFF));
-            self.publish_mdns(mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())));
+            let record = self.held_off();
+            self.publish_mdns(record);
             return;
         }
         let followed = self.follow();
@@ -1044,8 +1056,9 @@ mod tests {
     }
 
     /// `embra.swarm=0` holds mDNS off with the swarm: the responder is part
-    /// of the service, which does not start for either, and mDNS's record
-    /// says why from the first record of the boot on.
+    /// of the service, which does not start for either, and while mDNS is
+    /// switched on its record says why from the first record of the boot
+    /// on; switched off, it says off.
     #[tokio::test]
     async fn embra_swarm_0_starts_no_service_and_the_responders_record_says_so() {
         let _children = crate::supervisor::test_support::CHILDREN.lock().await;
@@ -1060,5 +1073,11 @@ mod tests {
         Keeper::with_paths(false, rig.paths.clone()).announce();
         assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())), "from the first record of the boot on");
         assert_eq!(rig.starts(), 0);
+        // mDNS switched off: off, as on any machine that never switched it on.
+        rig.network(false, Some("orrery"));
+        keeper.tick().await;
+        assert_eq!(rig.mdns_status(), mdns::Status::of(mdns::State::Off));
+        Keeper::with_paths(false, rig.paths.clone()).announce();
+        assert_eq!(rig.mdns_status(), mdns::Status::of(mdns::State::Off));
     }
 }

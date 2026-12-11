@@ -138,6 +138,32 @@ fn swarm_pill(status: Option<&embra_boot::swarm::Status>) -> Option<Value> {
     Some(svc_state(embra_boot::swarm::SERVICE_NAME, state, &detail))
 }
 
+/// mDNS's pill (experimental), from embrad's record of the responder:
+/// `up` while it answers to the machine's name, `off` while `embra.swarm=0`
+/// holds it off, `down` while it starts or asks whether the name is
+/// another machine's, on a conflict, and when it cannot run. None while
+/// mDNS is switched off, as on any machine that never switched it on, and
+/// on a machine without the record.
+fn mdns_pill(status: Option<&embra_boot::mdns::Status>) -> Option<Value> {
+    use embra_boot::mdns::State;
+    let status = status?;
+    let name = status.name.as_deref().unwrap_or("its name under .local");
+    let (state, what) = match status.state {
+        State::Off => return None,
+        State::Disabled => ("off", "off for this boot (embra.swarm=0)".to_string()),
+        State::Starting => ("down", "starting".to_string()),
+        State::Probing => ("down", format!("asking whether another machine answers to {name}")),
+        State::Running => ("up", format!("answering to {name}, :{}/udp", embra_boot::mdns::PORT)),
+        State::Conflict => ("down", format!("stopped: another machine answers to {name}; /network hostname <name> names this one")),
+        State::Unavailable => ("down", "unavailable".to_string()),
+    };
+    let detail = match status.reason.as_deref() {
+        Some(reason) if !reason.is_empty() => format!("mDNS (experimental): {what}: {reason}"),
+        _ => format!("mDNS (experimental): {what}"),
+    };
+    Some(svc_state("mdns", state, &detail))
+}
+
 /// Pull `data.embraos_version` out of apid's `/version` HTTP response.
 fn parse_version(resp: &str) -> Option<String> {
     let body = resp.split("\r\n\r\n").nth(1)?;
@@ -177,6 +203,9 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     }
     if let Some(swarm) = swarm_pill(embra_boot::swarm::read_status(&state.swarm_status).ok().flatten().as_ref()) {
         services.push(swarm);
+    }
+    if let Some(mdns) = mdns_pill(embra_boot::mdns::read_status(&state.mdns_status).ok().flatten().as_ref()) {
+        services.push(mdns);
     }
 
     let version = version_resp
@@ -353,6 +382,29 @@ mod tests {
             json!({"name": "embra-swarmd", "state": "down", "detail": "the swarm service (experimental): halted: it ended three times before it answered"})
         );
         assert_eq!(pill(Status::because(ServiceState::Unavailable, "no program"))["state"], "down");
+    }
+
+    /// mDNS's pill is embrad's word for the responder: absent while mDNS is
+    /// switched off, up while it answers to the name, down on a conflict,
+    /// while it starts or asks and when it cannot run, off while the kernel
+    /// line holds it off.
+    #[test]
+    fn the_responders_pill_is_absent_while_off_and_down_on_a_conflict() {
+        use embra_boot::mdns::{State, Status};
+        let named = |state: State| Status { state, name: Some("orrery.local".to_string()), reason: None };
+        assert_eq!(mdns_pill(None), None);
+        assert_eq!(mdns_pill(Some(&Status::of(State::Off))), None);
+        assert_eq!(mdns_pill(Some(&named(State::Running))), Some(json!({"name": "mdns", "state": "up", "detail": "mDNS (experimental): answering to orrery.local, :5353/udp"})));
+        assert_eq!(
+            mdns_pill(Some(&named(State::Conflict))),
+            Some(json!({"name": "mdns", "state": "down", "detail": "mDNS (experimental): stopped: another machine answers to orrery.local; /network hostname <name> names this one"}))
+        );
+        for state in [State::Starting, State::Probing, State::Unavailable] {
+            assert_eq!(mdns_pill(Some(&named(state))).unwrap()["state"], "down", "{state:?}");
+        }
+        assert_eq!(mdns_pill(Some(&Status::of(State::Disabled))).unwrap()["state"], "off");
+        let unavailable = Status { state: State::Unavailable, name: None, reason: Some("this image has no swarm service".to_string()) };
+        assert_eq!(mdns_pill(Some(&unavailable)).unwrap()["detail"], "mDNS (experimental): unavailable: this image has no swarm service");
     }
 
     #[test]

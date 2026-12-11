@@ -72,6 +72,21 @@ impl Status {
     pub fn of(state: State) -> Self {
         Self { state, name: None, reason: None }
     }
+
+    /// The name the machine answers to under `.local`, or is about to: the
+    /// record's while the responder starts, asks or runs. None on a
+    /// conflict, when the name is another machine's, and while mDNS is off,
+    /// held off or cannot run. The banner and the web console give it a
+    /// URL (`crate::web::page_urls`).
+    pub fn name_in_use(&self) -> Option<&str> {
+        matches!(self.state, State::Starting | State::Probing | State::Running).then_some(self.name.as_deref()).flatten()
+    }
+}
+
+/// The name in use on this machine ([`Status::name_in_use`]), from its
+/// record; `None` without one.
+pub fn name_in_use(path: &Path) -> Option<String> {
+    read_status(path).ok().flatten().and_then(|status| status.name_in_use().map(str::to_string))
 }
 
 /// The record's text: one key a line.
