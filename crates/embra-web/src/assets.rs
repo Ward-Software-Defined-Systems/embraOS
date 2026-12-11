@@ -109,51 +109,126 @@ fn respond(path: &str, body: Body) -> Response {
             .into_response()
 }
 
-/// Where a path goes. The app lives at `/embraOS` alone (William's
-/// choice, 2026-10-15): `/` and the app's file name answer 404, so the
-/// console has one address, the one the boot banner prints. The assets
-/// keep their root paths (`/assets/…`, the Trunk-emitted `.js`/`.wasm`),
-/// which `index.html` references absolutely.
+/// One of the web console's two doors (`server.rs`): the console's own,
+/// and the swarm page's (embraOS-Epoch-Swarm, experimental). Each serves
+/// one page of the same embedded app, at that page's one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Door {
+    Console,
+    Swarm,
+}
+
+impl Door {
+    pub const fn page(self) -> embra_boot::web::Page {
+        match self {
+            Door::Console => embra_boot::web::Page::Console,
+            Door::Swarm => embra_boot::web::Page::Swarm,
+        }
+    }
+
+    const fn other(self) -> Door {
+        match self {
+            Door::Console => Door::Swarm,
+            Door::Swarm => Door::Console,
+        }
+    }
+
+    /// The page's name in a sentence.
+    const fn what(self) -> &'static str {
+        match self {
+            Door::Console => "the console",
+            Door::Swarm => "the swarm page",
+        }
+    }
+}
+
+/// Where a path goes on a door. The app lives at the door's one path
+/// alone, `/embraOS` on the console's (William's choice, 2026-10-15) and
+/// `/embraOS_Epoch_Swarm` on the swarm page's: `/` and the app's file name
+/// answer 404, so each page has one address, the one the boot banner
+/// prints. The assets keep their root paths (`/assets/…`, the
+/// Trunk-emitted `.js`/`.wasm`), which `index.html` references absolutely.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
     /// `index.html`.
     App,
+    /// The other door's page: not served here, and said where it is.
+    OtherDoor,
     /// An embedded file, if one exists at the path.
     Lookup,
     NotFound,
 }
 
-pub fn route(path: &str) -> Route {
-    match path {
-        "embraOS" => Route::App,
-        p if p.starts_with("embraOS/") => Route::App,
-        "" | "index.html" => Route::NotFound,
-        _ => Route::Lookup,
+pub fn route(door: Door, path: &str) -> Route {
+    // A page's path, or anything under it. `embraOS_Epoch_Swarm` begins as
+    // `embraOS` does and is no path under it.
+    let at = |page: embra_boot::web::Page| {
+        let app = page.path().trim_start_matches('/');
+        path == app || path.strip_prefix(app).is_some_and(|rest| rest.starts_with('/'))
+    };
+    if at(door.page()) {
+        Route::App
+    } else if at(door.other().page()) {
+        Route::OtherDoor
+    } else if path.is_empty() || path == "index.html" {
+        Route::NotFound
+    } else {
+        Route::Lookup
     }
 }
 
-/// Router fallback: the app under `/embraOS`, a real embedded asset at
-/// its own path, 404 for everything else.
-pub async fn static_handler(State(st): State<AppState>, uri: Uri) -> Response {
+/// What a door answers for the other door's page: where that page is. No
+/// token is in it, and no host: a browser that came here knows both.
+pub(crate) fn other_door(door: Door, doors: &crate::state::Doors) -> String {
+    let other = door.other();
+    let port = match other {
+        Door::Console => doors.console,
+        Door::Swarm => doors.swarm,
+    };
+    format!("not found: {} is served on port {port} of this machine, at {}", other.what(), other.page().path())
+}
+
+/// A door's fallback: its page at the page's path, a real embedded asset
+/// at its own path, 404 for everything else.
+async fn page(door: Door, st: &AppState, uri: &Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    let served = match route(path) {
+    let served = match route(door, path) {
         Route::App => serve_app(embra_tools_core::theme::read(&st.theme_file).name, &embra_tools_core::font::read(&st.font_file)),
+        Route::OtherDoor => return (StatusCode::NOT_FOUND, other_door(door, &st.doors)).into_response(),
         Route::Lookup => serve(path),
         Route::NotFound => None,
     };
     served.unwrap_or_else(|| (StatusCode::NOT_FOUND, "not found").into_response())
 }
 
+/// The console door's fallback.
+pub async fn static_handler(State(st): State<AppState>, uri: Uri) -> Response {
+    page(Door::Console, &st, &uri).await
+}
+
+/// The swarm page's door's fallback.
+pub async fn swarm_static_handler(State(st): State<AppState>, uri: Uri) -> Response {
+    page(Door::Swarm, &st, &uri).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn get(path: &'static str) -> (StatusCode, header::HeaderMap, Vec<u8>) {
-        let resp = static_handler(State(AppState::stub().0), Uri::from_static(path)).await;
+    async fn get_at(door: Door, path: &'static str) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+        let state = State(AppState::stub().0);
+        let resp = match door {
+            Door::Console => static_handler(state, Uri::from_static(path)).await,
+            Door::Swarm => swarm_static_handler(state, Uri::from_static(path)).await,
+        };
         let status = resp.status();
         let headers = resp.headers().clone();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
         (status, headers, body)
+    }
+
+    async fn get(path: &'static str) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+        get_at(Door::Console, path).await
     }
 
     #[test]
@@ -210,6 +285,39 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "nor is the root");
     }
 
+    /// The swarm page's door serves the same app at the swarm page's own
+    /// path, with the same headers, and the same embedded files at their
+    /// root paths. Each door answers the other's page with where it is:
+    /// its port and its path, and nothing a visitor without the token
+    /// could use.
+    #[tokio::test]
+    async fn the_swarm_page_is_served_at_its_path_on_its_door_alone() {
+        let (status, headers, body) = get_at(Door::Swarm, "/embraOS_Epoch_Swarm").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        let console = get("/embraOS").await.2;
+        assert_eq!(body, console, "one app, two pages of it");
+        assert_eq!(get_at(Door::Swarm, "/embraOS_Epoch_Swarm/wire").await.2, body);
+
+        let (status, _, said) = get_at(Door::Swarm, "/embraOS").await;
+        assert_eq!((status, String::from_utf8(said).unwrap().as_str()), (StatusCode::NOT_FOUND, "not found: the console is served on port 3345 of this machine, at /embraOS"));
+        let (status, _, said) = get_at(Door::Swarm, "/embraOS/sessions").await;
+        assert_eq!((status, said.starts_with(b"not found: the console is served on port 3345")), (StatusCode::NOT_FOUND, true));
+        let (status, _, said) = get("/embraOS_Epoch_Swarm").await;
+        assert_eq!((status, String::from_utf8(said).unwrap().as_str()), (StatusCode::NOT_FOUND, "not found: the swarm page is served on port 3346 of this machine, at /embraOS_Epoch_Swarm"));
+
+        for path in ["/", "/index.html", "/nonexistent/route", "/assets/../../Cargo.toml"] {
+            let (status, _, body) = get_at(Door::Swarm, path).await;
+            assert_eq!((status, body.as_slice()), (StatusCode::NOT_FOUND, &b"not found"[..]), "{path}");
+        }
+        // An embedded file is the same file on both doors.
+        let (status, _, on_swarm) = get_at(Door::Swarm, "/assets/app.css").await;
+        assert_eq!((status, on_swarm), (StatusCode::OK, get("/assets/app.css").await.2));
+    }
+
     #[test]
     fn the_content_type_follows_the_extension_and_the_rest_is_a_download() {
         for (path, ct) in [
@@ -232,6 +340,7 @@ mod tests {
 
     #[test]
     fn the_app_is_served_under_embraos_and_the_assets_at_their_root_paths() {
+        let route = |path| route(Door::Console, path);
         assert_eq!(route("embraOS"), Route::App);
         assert_eq!(route("embraOS/"), Route::App);
         assert_eq!(route("embraOS/anything"), Route::App);
@@ -240,5 +349,23 @@ mod tests {
         assert_eq!(route("assets/app.css"), Route::Lookup);
         assert_eq!(route("embra-web-ui_bg.wasm"), Route::Lookup);
         assert_eq!(route("nope"), Route::Lookup, "an unknown path is looked up and found missing");
+        // The other door's page is neither this door's app nor a file.
+        assert_eq!(route("embraOS_Epoch_Swarm"), Route::OtherDoor);
+        assert_eq!(route("embraOS_Epoch_Swarm/x"), Route::OtherDoor);
+        assert_eq!(route("embraOS_Epoch"), Route::Lookup, "a path that only begins like a page's is a file's");
+    }
+
+    #[test]
+    fn the_swarm_door_routes_its_own_page_and_names_the_consoles() {
+        let route = |path| route(Door::Swarm, path);
+        assert_eq!(route("embraOS_Epoch_Swarm"), Route::App);
+        assert_eq!(route("embraOS_Epoch_Swarm/"), Route::App);
+        assert_eq!(route("embraOS_Epoch_Swarm/wire"), Route::App);
+        assert_eq!(route("embraOS"), Route::OtherDoor);
+        assert_eq!(route("embraOS/sessions"), Route::OtherDoor);
+        assert_eq!(route("embraOS_Epoch_Swarmx"), Route::Lookup);
+        assert_eq!(route(""), Route::NotFound);
+        assert_eq!(route("index.html"), Route::NotFound);
+        assert_eq!(route("assets/app.css"), Route::Lookup);
     }
 }

@@ -5,6 +5,12 @@
 //! frontend under `/embraOS` (`assets.rs`), every route behind the token
 //! gate (`access.rs`), and the sockets and the doors behind the console
 //! login as well while a passphrase is set (`login.rs`).
+//!
+//! Two doors, one process (`serve`): the console's, and the swarm page's on
+//! a port of its own (embraOS-Epoch-Swarm, experimental). Each door has its
+//! router, and a route answers on a door by being listed in that door's
+//! router: no handler asks which door it was reached through. Both show the
+//! one certificate, and both ask the token and the login in the same order.
 
 use std::io;
 use std::net::SocketAddr;
@@ -23,7 +29,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::access;
 use crate::api_tools::api_tools_list;
-use crate::assets::static_handler;
+use crate::assets::{static_handler, swarm_static_handler};
 use crate::ca::api_ca_cert;
 use crate::config::WebConfig;
 use crate::console_url::api_console_url;
@@ -215,19 +221,112 @@ pub(crate) fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The swarm page's door (embraOS-Epoch-Swarm, experimental): the page and
+/// what it needs, and nothing of the console's that it does not. The
+/// conversation pane brings the chat socket with its stop, its media and
+/// its files, and the strip brings the status, the activity feed, the theme
+/// and the font. The terminal, the tool feed, the sessions, the backups,
+/// the models and the CA certificate stay on the console's door: this page
+/// shows what other machines wrote.
+///
+/// A route is on this door by being listed here, behind the same two
+/// layers in the same order as the console's: the token of every request
+/// first, then the session for everything but the login's own routes and
+/// the page.
+pub(crate) fn swarm_router(state: AppState) -> Router {
+    let guarded = Router::new()
+        .route("/ws/chat", get(ws_chat))
+        .route("/ws/activity", get(ws_activity))
+        .route("/api/status", get(api_status))
+        .route("/api/stop", post(api_stop))
+        .route("/api/theme", post(crate::theme::api_theme_set))
+        .route("/api/font", post(crate::font::api_font_set))
+        .route(
+            "/api/media",
+            put(api_media_put).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
+        )
+        .route("/api/media/{id}", get(api_media_get))
+        .route("/api/files/{*path}", get(api_file_get))
+        .route("/api/console-url", get(api_console_url))
+        .route("/api/lock", post(crate::login::api_lock))
+        .route("/api/activity", post(crate::login::api_activity))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::login::require_session));
+    Router::new()
+        .merge(guarded)
+        .route(
+            "/api/login",
+            get(crate::login::api_login_get)
+                .post(crate::login::api_login_post)
+                .layer(DefaultBodyLimit::max(crate::login::LOGIN_BODY_LIMIT)),
+        )
+        .fallback(swarm_static_handler)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), access::require_token))
+        .with_state(state)
+}
+
+/// How long after a failed bind of the swarm page's port it is tried
+/// again, at first and at most: the feeds' own pace.
+const DOOR_RETRY_BASE: Duration = crate::activity_feed::BACKOFF_BASE;
+const DOOR_RETRY_MAX: Duration = crate::activity_feed::BACKOFF_MAX;
+
+/// Keeps the swarm page's door: serves on the listener it is handed, and
+/// binds the port again whenever it has none. A port that is taken is
+/// tried again, from `retry` doubling to `DOOR_RETRY_MAX`, for as long as
+/// the process runs; the first failure of a run of them is logged. Whether
+/// the door is open is said in `doors`.
+async fn keep_swarm_door(first: io::Result<TcpListener>, addr: SocketAddr, acceptor: TlsAcceptor, app: Router, doors: crate::state::Doors, retry: Duration) {
+    let mut bound = first;
+    let mut wait = retry;
+    let mut failing = false;
+    loop {
+        match bound {
+            Ok(tcp) => {
+                if failing {
+                    tracing::info!(%addr, "the swarm page's port is free again");
+                }
+                (failing, wait) = (false, retry);
+                doors.set_swarm_open(true);
+                tracing::info!(%addr, "the swarm page's HTTPS listening");
+                if let Err(e) = axum::serve(RustlsListener::new(tcp, acceptor.clone()), app.clone().into_make_service_with_connect_info::<Peer>()).await {
+                    tracing::warn!(%addr, error = %e, "the swarm page's door closed; it is opened again");
+                }
+                doors.set_swarm_open(false);
+            }
+            Err(e) => {
+                if !failing {
+                    tracing::warn!(%addr, error = %e, "the swarm page's port could not be bound: the console serves without it, and the port is tried again");
+                }
+                failing = true;
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(DOOR_RETRY_MAX);
+        bound = TcpListener::bind(addr).await;
+    }
+}
+
 pub async fn serve(
     cfg: &WebConfig,
     state: AppState,
     server_config: ServerConfig,
 ) -> anyhow::Result<()> {
-    let app = router(state);
-
-    let addr = format!("0.0.0.0:{}", cfg.port);
-    let tcp = TcpListener::bind(&addr).await?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    // The swarm page's port is tried first, so that it was tried by the
+    // time the console's answers; and it is never why the console does
+    // not come up. The console is the one way into the machine.
+    let swarm_addr = SocketAddr::from(([0, 0, 0, 0], cfg.swarm_port));
+    let swarm = TcpListener::bind(swarm_addr).await;
+    let addr = format!("0.0.0.0:{}", cfg.port);
+    let console = TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "embra-web HTTPS listening");
+    serve_on(console, swarm, swarm_addr, acceptor, state, DOOR_RETRY_BASE).await
+}
 
-    axum::serve(RustlsListener::new(tcp, acceptor), app.into_make_service_with_connect_info::<Peer>()).await?;
+/// Both doors on what was bound for them: the console's on its listener,
+/// for as long as the process runs, and the swarm page's kept beside it.
+async fn serve_on(console: TcpListener, swarm: io::Result<TcpListener>, swarm_addr: SocketAddr, acceptor: TlsAcceptor, state: AppState, retry: Duration) -> anyhow::Result<()> {
+    tokio::spawn(keep_swarm_door(swarm, swarm_addr, acceptor.clone(), swarm_router(state.clone()), state.doors.clone(), retry));
+    axum::serve(RustlsListener::new(console, acceptor), router(state).into_make_service_with_connect_info::<Peer>()).await?;
     Ok(())
 }
 
@@ -289,5 +388,130 @@ mod tests {
         let (_server, peer) = server_side.expect("accepted while another client stalled").expect("accept task");
         assert_eq!(peer, speaking_addr, "the accepted connection is the one that spoke");
         drop(stalled);
+    }
+
+    /// Which route answers on which door. Each door's routes are read from
+    /// its router's source and compared with this table, so a route added
+    /// to one door is a decision about the other: it is listed here for
+    /// both, or for one. What the swarm page's door leaves out is the
+    /// console's own: the terminal, the tool feed, the sessions, the
+    /// backups, the models and the CA certificate.
+    #[test]
+    fn each_door_answers_its_own_routes_and_no_other() {
+        use std::collections::BTreeSet;
+        // (the route, on the console's door, on the swarm page's)
+        const TABLE: &[(&str, bool, bool)] = &[
+            ("GET /ws/terminal", true, false),
+            ("GET /ws/chat", true, true),
+            ("GET /ws/activity", true, true),
+            ("GET /ws/tools", true, false),
+            ("GET /api/status", true, true),
+            ("GET /api/tools", true, false),
+            ("GET /api/sessions", true, false),
+            ("POST /api/stop", true, true),
+            ("POST /api/theme", true, true),
+            ("POST /api/font", true, true),
+            ("PUT /api/media", true, true),
+            ("GET /api/media/x1", true, true),
+            ("GET /api/files/notes.txt", true, true),
+            ("GET /api/backups/b1", true, false),
+            ("GET /api/backups/b1/upload-check", true, false),
+            ("GET /api/models", true, false),
+            ("PUT /api/models/x1", true, false),
+            ("GET /api/models/x1/upload-check", true, false),
+            ("GET /api/console-url", true, true),
+            ("GET /api/ca.crt", true, false),
+            ("POST /api/lock", true, true),
+            ("POST /api/activity", true, true),
+            ("GET /api/login", true, true),
+        ];
+        let listed = |function: &str| -> BTreeSet<String> { crate::login::tests::routes_of(function, 1).into_iter().map(|(method, path)| format!("{method} {path}")).collect() };
+        let of_table = |door: fn(&(&str, bool, bool)) -> bool| -> BTreeSet<String> { TABLE.iter().filter(|row| door(row)).map(|row| row.0.to_string()).collect() };
+        assert_eq!(listed("router"), of_table(|row| row.1), "the console's door");
+        assert_eq!(listed("swarm_router"), of_table(|row| row.2), "the swarm page's door");
+        // And through the routers: a route of the console's alone is not found on the swarm page's door.
+    }
+
+    /// The console comes up and serves while the swarm page's port is
+    /// taken by something else, and says that the swarm page's door is
+    /// shut; once the port is free the door opens by itself. Both doors
+    /// show the one certificate, and each answers for its own page alone.
+    #[tokio::test]
+    async fn the_console_serves_while_the_swarm_port_is_taken() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (leaf, ca, key) = crate::tls::mint_for_tests();
+        let server_config = crate::tls::build_server_config(leaf.as_bytes(), key.as_bytes()).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let (state, _input) = AppState::stub();
+        let doors = state.doors.clone();
+        let token = state.token.clone();
+
+        let console = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_addr = console.local_addr().unwrap();
+        // Something else holds the swarm page's port.
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let swarm_addr = taken.local_addr().unwrap();
+        let second = TcpListener::bind(swarm_addr).await;
+        assert!(second.is_err(), "the port is taken");
+        let serving = tokio::spawn(serve_on(console, second, swarm_addr, acceptor, state, Duration::from_millis(20)));
+
+        /// One GET over TLS: the status line, the body, and the certificate the server showed.
+        async fn get(addr: SocketAddr, ca: &str, path: &str) -> (String, String, Vec<u8>) {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut tls = connector(ca).connect(ServerName::try_from("localhost").unwrap(), tcp).await.expect("the handshake");
+            let shown = tls.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec();
+            tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let _ = tls.read_to_end(&mut answer).await;
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+            (head.lines().next().unwrap_or_default().to_string(), body.to_string(), shown)
+        }
+
+        let (status, body, console_cert) = tokio::time::timeout(Duration::from_secs(60), get(console_addr, &ca, &format!("/embraOS?token={token}"))).await.expect("the console answers");
+        assert!(status.contains(" 303 ") || status.contains(" 200 "), "{status}: {body}");
+        assert!(!doors.swarm_open(), "the swarm page's door is shut, and the console serves");
+
+        // The port is given back: the door opens by itself.
+        drop(taken);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !doors.swarm_open() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the swarm page's door opens once its port is free");
+        let page = format!("/embraOS_Epoch_Swarm?token={token}");
+        let (status, _, swarm_cert) = tokio::time::timeout(Duration::from_secs(60), get(swarm_addr, &ca, &page)).await.expect("the swarm page's door answers");
+        assert!(status.contains(" 303 ") || status.contains(" 200 "), "{status}");
+        assert_eq!(swarm_cert, console_cert, "both doors show one certificate");
+
+        // Each door answers for its own page alone, and the console's own routes are not on the swarm page's.
+        let cookie_get = |addr: SocketAddr, path: &'static str| {
+            let (ca, token) = (ca.clone(), token.clone());
+            async move {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut tls = connector(&ca).connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+                tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: embra_token={token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let mut answer = Vec::new();
+                let _ = tls.read_to_end(&mut answer).await;
+                let answer = String::from_utf8_lossy(&answer).into_owned();
+                let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+                (head.lines().next().unwrap_or_default().to_string(), body.to_string())
+            }
+        };
+        let (status, body) = cookie_get(swarm_addr, "/embraOS").await;
+        assert!(status.contains(" 404 ") && body.contains("the console is served on port 3345"), "{status}: {body}");
+        let (status, body) = cookie_get(console_addr, "/embraOS_Epoch_Swarm").await;
+        assert!(status.contains(" 404 ") && body.contains("the swarm page is served on port 3346"), "{status}: {body}");
+        for path in ["/api/sessions", "/api/tools", "/api/models", "/api/ca.crt", "/api/backups/b1"] {
+            let (status, body) = cookie_get(swarm_addr, path).await;
+            assert!(status.contains(" 404 "), "{path} is the console's own: {status}");
+            assert_eq!(body, "not found", "{path}");
+        }
+        let (status, _) = cookie_get(swarm_addr, "/api/status").await;
+        assert!(status.contains(" 200 "), "{status}");
+        serving.abort();
     }
 }

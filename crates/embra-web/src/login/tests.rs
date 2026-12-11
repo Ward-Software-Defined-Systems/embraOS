@@ -14,6 +14,7 @@ use futures_util::StreamExt;
 use tower::ServiceExt;
 
 use super::*;
+use crate::assets::Door;
 use crate::server::Peer;
 use crate::state::AppState;
 
@@ -49,10 +50,19 @@ fn request(method: Method, path: &str, cookie: &str, body: Body) -> Request<Body
     req
 }
 
-/// What the router answers, under an outer deadline: a handler that hangs
-/// fails the test instead of holding it.
+/// What the console's router answers.
 async fn send(state: &AppState, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
-    let resp = tokio::time::timeout(Duration::from_secs(60), crate::server::router(state.clone()).oneshot(req))
+    send_at(Door::Console, state, req).await
+}
+
+/// What a door's router answers, under an outer deadline: a handler that
+/// hangs fails the test instead of holding it.
+async fn send_at(door: Door, state: &AppState, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+    let router = match door {
+        Door::Console => crate::server::router(state.clone()),
+        Door::Swarm => crate::server::swarm_router(state.clone()),
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(60), router.oneshot(req))
         .await
         .expect("the router answers within the deadline")
         .unwrap();
@@ -64,12 +74,23 @@ async fn send(state: &AppState, req: Request<Body>) -> (StatusCode, HeaderMap, S
     (status, headers, body)
 }
 
-/// Every route of `server::router` with its first method, read from the
-/// source, each parameter given a value: a route added later is classified
-/// by the tests below without being named in them.
+/// Every route of the console's router.
 fn routes() -> Vec<(Method, String)> {
+    routes_of("router", 22)
+}
+
+/// The two doors, each with the routes of its router.
+fn doors() -> [(Door, Vec<(Method, String)>); 2] {
+    [(Door::Console, routes()), (Door::Swarm, routes_of("swarm_router", 12))]
+}
+
+/// Every route of one of `server.rs`'s two routers with its first method,
+/// read from the source, each parameter given a value: a route added
+/// later, to either door, is classified by the tests below without being
+/// named in them.
+pub(crate) fn routes_of(function: &str, at_least: usize) -> Vec<(Method, String)> {
     let source = include_str!("../server.rs");
-    let start = source.find("pub(crate) fn router(").expect("the router's function");
+    let start = source.find(&format!("pub(crate) fn {function}(")).expect("the router's function");
     let body = &source[start..start + source[start..].find("\n}\n").expect("its end")];
     let mut found = Vec::new();
     for piece in body.split(".route(").skip(1) {
@@ -85,7 +106,7 @@ fn routes() -> Vec<(Method, String)> {
         let path = path.replace("{*path}", "notes.txt").replace("{id}", "x1").replace("{name}", "b1");
         found.push((method, path));
     }
-    assert!(found.len() >= 22, "every route: {found:?}");
+    assert!(found.len() >= at_least, "every route of {function}: {found:?}");
     found
 }
 
@@ -113,26 +134,39 @@ async fn the_token_is_asked_before_the_session() {
     let (status, _, body) = send(&state, request(Method::GET, "/api/status", &format!("embra_token={T}"), Body::empty())).await;
     assert_eq!(status, StatusCode::LOCKED);
     assert_eq!(body, LOCKED);
+    // The swarm page's door asks in the same order: the token, the origin, the session.
+    let (status, _, body) = send_at(Door::Swarm, &state, request(Method::GET, "/api/status", "", Body::empty())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, _, _) = send_at(Door::Swarm, &state, request(Method::GET, "/embraOS_Epoch_Swarm", "", Body::empty())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the page is behind the token on its own door too");
+    let mut req = request(Method::POST, "/api/stop", &format!("embra_token={T}"), Body::empty());
+    req.headers_mut().insert(header::ORIGIN, "https://localhost:3346".parse().unwrap());
+    assert_eq!(send_at(Door::Swarm, &state, req).await.0, StatusCode::FORBIDDEN, "the request's own host is the console's door: another origin");
+    let (status, _, body) = send_at(Door::Swarm, &state, request(Method::GET, "/api/status", &format!("embra_token={T}"), Body::empty())).await;
+    assert_eq!((status, body.as_str()), (StatusCode::LOCKED, LOCKED));
 }
 
 #[tokio::test]
 async fn the_page_and_the_login_routes_need_no_session_and_every_other_route_does() {
     let (state, _) = state_with(Some(Idle::After(30)));
     let token = format!("embra_token={T}");
-    for (method, path) in routes() {
-        let (status, _, body) = send(&state, request(method.clone(), &path, &token, Body::empty())).await;
-        if OPEN_ROUTES.contains(&path.as_str()) {
-            assert_ne!(status, StatusCode::LOCKED, "{method} {path} is the login's own");
-        } else {
-            assert_eq!((status, body.as_str()), (StatusCode::LOCKED, LOCKED), "{method} {path} wants a session");
+    for (door, routes) in doors() {
+        for (method, path) in routes {
+            let (status, _, body) = send_at(door, &state, request(method.clone(), &path, &token, Body::empty())).await;
+            if OPEN_ROUTES.contains(&path.as_str()) {
+                assert_ne!(status, StatusCode::LOCKED, "{door:?}: {method} {path} is the login's own");
+            } else {
+                assert_eq!((status, body.as_str()), (StatusCode::LOCKED, LOCKED), "{door:?}: {method} {path} wants a session");
+            }
         }
-    }
-    // The page and an asset are served on the token alone: the page shows
-    // the login.
-    for path in ["/embraOS", "/embraOS?kiosk=1"] {
-        let (status, _, body) = send(&state, request(Method::GET, path, &token, Body::empty())).await;
-        assert_eq!(status, StatusCode::OK, "{path}");
-        assert!(body.contains("<html") || body.contains("<!DOCTYPE"), "{path} is the page");
+        // The page and an asset are served on the token alone: the page
+        // shows the login.
+        let page = door.page().path();
+        for path in [page.to_string(), format!("{page}?kiosk=1")] {
+            let (status, _, body) = send_at(door, &state, request(Method::GET, &path, &token, Body::empty())).await;
+            assert_eq!(status, StatusCode::OK, "{door:?}: {path}");
+            assert!(body.contains("<html") || body.contains("<!DOCTYPE"), "{door:?}: {path} is the page");
+        }
     }
     let (status, _, body) = send(&state, request(Method::GET, "/api/login", &token, Body::empty())).await;
     assert_eq!(status, StatusCode::OK);
@@ -148,9 +182,11 @@ async fn with_no_passphrase_set_every_request_passes_as_before() {
             console_login::write(state.login.dir(), &Standing::Off { at: 1 }).unwrap();
         }
         let token = format!("embra_token={T}");
-        for (method, path) in routes() {
-            let (status, _, body) = send(&state, request(method.clone(), &path, &token, Body::empty())).await;
-            assert_ne!(status, StatusCode::LOCKED, "{method} {path} (off: {off}): {body}");
+        for (door, routes) in doors() {
+            for (method, path) in routes {
+                let (status, _, body) = send_at(door, &state, request(method.clone(), &path, &token, Body::empty())).await;
+                assert_ne!(status, StatusCode::LOCKED, "{door:?}: {method} {path} (off: {off}): {body}");
+            }
         }
         let (_, _, body) = send(&state, request(Method::GET, "/api/login", &token, Body::empty())).await;
         let said: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -176,12 +212,14 @@ async fn a_record_that_cannot_be_read_keeps_the_console_locked() {
     std::fs::create_dir_all(state.login.dir()).unwrap();
     std::fs::write(state.login.dir().join(console_login::RECORD_NAME), "state=set\nhash=$argon2id$v=19$x\n").unwrap();
     let token = format!("embra_token={T}");
-    for (method, path) in routes() {
-        if OPEN_ROUTES.contains(&path.as_str()) {
-            continue;
+    for (door, routes) in doors() {
+        for (method, path) in routes {
+            if OPEN_ROUTES.contains(&path.as_str()) {
+                continue;
+            }
+            let (status, _, body) = send_at(door, &state, request(method.clone(), &path, &token, Body::empty())).await;
+            assert_eq!((status, body.as_str()), (StatusCode::LOCKED, UNREADABLE), "{door:?}: {method} {path}");
         }
-        let (status, _, body) = send(&state, request(method.clone(), &path, &token, Body::empty())).await;
-        assert_eq!((status, body.as_str()), (StatusCode::LOCKED, UNREADABLE), "{method} {path}");
     }
     let (_, _, body) = send(&state, request(Method::GET, "/api/login", &token, Body::empty())).await;
     let said: serde_json::Value = serde_json::from_str(&body).unwrap();

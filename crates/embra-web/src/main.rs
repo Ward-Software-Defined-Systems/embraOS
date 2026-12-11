@@ -72,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
     let cfg = WebConfig::from_args();
     tracing::info!(
         port = cfg.port,
+        swarm_port = cfg.swarm_port,
         apid = %cfg.apid_addr,
         trust = %cfg.trust_addr,
         console = %cfg.console_bin,
@@ -93,9 +94,9 @@ async fn main() -> anyhow::Result<()> {
         None => access::generate_token()?.into(),
     };
     if from_env {
-        tracing::info!("{}", access::startup_line(true, cfg.port, &token));
+        tracing::info!("{}", access::startup_line(true, cfg.port, cfg.swarm_port, &token));
     } else {
-        println!("{}", access::startup_line(false, cfg.port, &token));
+        println!("{}", access::startup_line(false, cfg.port, cfg.swarm_port, &token));
     }
 
     // One shared PTY + one embra-console child for the process lifetime;
@@ -128,6 +129,8 @@ async fn main() -> anyhow::Result<()> {
         // stamp on `/run`, read at each request; its keeper looks once a
         // second.
         login: login::Gate::new(embra_boot::console_login::DIR, embra_boot::console_login::LOCK_PATH),
+        doors: state::Doors::new(cfg.port, cfg.swarm_port),
+        swarm_status: Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH)),
     };
     tokio::spawn(login::keep(state.login.clone()));
 

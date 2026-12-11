@@ -10,6 +10,9 @@ use embra_common::args::Flags;
 pub struct WebConfig {
     /// HTTPS listen port.
     pub port: u16,
+    /// The swarm page's port (embraOS-Epoch-Swarm, experimental): a second
+    /// door of this one process.
+    pub swarm_port: u16,
     /// embra-apid gRPC address — passed through to the PTY-hosted
     /// `embra-console` so it reaches the brain via the existing proxy.
     pub apid_addr: String,
@@ -27,7 +30,8 @@ pub struct WebConfig {
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
-            port: 3345,
+            port: embra_boot::web::CONSOLE_PORT,
+            swarm_port: embra_boot::web::SWARM_PORT,
             apid_addr: "http://127.0.0.1:50000".to_string(),
             trust_addr: "http://127.0.0.1:50001".to_string(),
             console_bin: "/usr/bin/embra-console".to_string(),
@@ -48,11 +52,14 @@ impl WebConfig {
     /// name already skipped) and the token the environment gave. A flag
     /// without its value stops the service.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I, token: Option<String>) -> Self {
-        let flags = Flags::parse(args, &["--port", "--apid-addr", "--trust-addr", "--console-bin"])
+        let flags = Flags::parse(args, &["--port", "--swarm-port", "--apid-addr", "--trust-addr", "--console-bin"])
             .unwrap_or_else(|e| panic!("{e}"));
         let mut cfg = WebConfig { token, ..WebConfig::default() };
         if let Some(port) = flags.value("--port") {
             cfg.port = port.parse().expect("Invalid --port");
+        }
+        if let Some(port) = flags.value("--swarm-port") {
+            cfg.swarm_port = port.parse().expect("Invalid --swarm-port");
         }
         if let Some(addr) = flags.value("--apid-addr") {
             cfg.apid_addr = addr.to_string();
@@ -79,12 +86,13 @@ mod tests {
     fn the_defaults_are_the_contract_and_every_flag_overrides_its_own() {
         let cfg = parse(&[]);
         assert_eq!(cfg.port, 3345);
+        assert_eq!(cfg.swarm_port, 3346);
         assert_eq!(cfg.apid_addr, "http://127.0.0.1:50000");
         assert_eq!(cfg.trust_addr, "http://127.0.0.1:50001");
         assert_eq!(cfg.console_bin, "/usr/bin/embra-console");
         assert_eq!(cfg.token.as_deref(), Some("tok"), "the token comes from the environment, never a flag");
-        let cfg = parse(&["--console-bin", "/x/console", "--port", "4", "--trust-addr", "http://t:1", "--apid-addr", "http://a:2"]);
-        assert_eq!((cfg.port, cfg.apid_addr.as_str(), cfg.trust_addr.as_str(), cfg.console_bin.as_str()), (4, "http://a:2", "http://t:1", "/x/console"));
+        let cfg = parse(&["--console-bin", "/x/console", "--port", "4", "--swarm-port", "5", "--trust-addr", "http://t:1", "--apid-addr", "http://a:2"]);
+        assert_eq!((cfg.port, cfg.swarm_port, cfg.apid_addr.as_str(), cfg.trust_addr.as_str(), cfg.console_bin.as_str()), (4, 5, "http://a:2", "http://t:1", "/x/console"));
     }
 
     #[test]

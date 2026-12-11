@@ -521,7 +521,7 @@ impl Gate {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The keeper: [`Gate::tick`] once a second for the process's life.
 pub async fn keep(gate: Gate) {

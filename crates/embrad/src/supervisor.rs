@@ -451,6 +451,10 @@ impl Supervisor {
                 binary: "/usr/bin/embra-web".to_string(),
                 args: vec![
                     "--port".to_string(), "3345".to_string(),
+                    // The swarm page's own door (experimental), kept by the
+                    // same process; the console's is the one that is
+                    // waited for.
+                    "--swarm-port".to_string(), "3346".to_string(),
                     "--apid-addr".to_string(), "http://127.0.0.1:50000".to_string(),
                     "--trust-addr".to_string(), "http://127.0.0.1:50001".to_string(),
                     "--console-bin".to_string(), "/usr/bin/embra-console".to_string(),
@@ -668,6 +672,10 @@ impl Supervisor {
                     let leases = embra_boot::net_lease::read();
                     let urls = embra_boot::net_lease::console_urls(self.web_token.as_deref().unwrap_or(""), &leases);
                     for line in banner_url_lines(&urls, leases.is_empty()) {
+                        let _ = writeln!(b, "{line}");
+                    }
+                    // The swarm page, at the same addresses on its own port.
+                    for line in banner_swarm_lines(self.web_token.as_deref().unwrap_or(""), &leases) {
                         let _ = writeln!(b, "{line}");
                     }
                     // Printed here and nowhere else, except where the display
@@ -1380,15 +1388,25 @@ fn banner_url_lines(urls: &[embra_boot::net_lease::ConsoleUrl<'_>], no_address: 
     lines
 }
 
+/// The banner's lines for the swarm page (embraOS-Epoch-Swarm,
+/// experimental): a heading, then its URL at every address the console is
+/// reached at, on the page's own port and path.
+fn banner_swarm_lines(token: &str, leases: &[embra_boot::net_lease::Lease]) -> Vec<String> {
+    let mut lines = vec!["    \x1b[2mThe swarm page (embraOS-Epoch-Swarm, experimental):\x1b[0m".to_string()];
+    lines.extend(banner_url_lines(&embra_boot::web::swarm_urls(token, leases), false));
+    lines
+}
+
 /// What both consoles are told after the operator's request for a new
 /// access token: what happened, and the console's URLs as the banner prints
-/// them, each with where it works.
+/// them, each with where it works, and the swarm page's after them.
 fn new_token_lines(token: &str, leases: &[embra_boot::net_lease::Lease], kiosk: bool) -> Vec<String> {
     let urls = embra_boot::net_lease::console_urls(token, leases);
     let mut lines = vec![
         "[embrad] The web console has a new access token (/web-token rotate): every browser is signed out. The console is at:".to_string(),
     ];
     lines.extend(banner_url_lines(&urls, leases.is_empty()));
+    lines.extend(banner_swarm_lines(token, leases));
     if kiosk {
         lines.push("    \x1b[2mThe display console is on the new URL, and its menu shows it (the right mouse button).\x1b[0m".to_string());
     }
@@ -2391,7 +2409,7 @@ mod web_token_tests {
                 HealthCheck::ProcessAlive => {}
             }
             for pair in svc.def.args.windows(2) {
-                if matches!(pair[0].as_str(), "--port" | "--grpc-port" | "--rest-port") {
+                if matches!(pair[0].as_str(), "--port" | "--grpc-port" | "--rest-port" | "--swarm-port") {
                     ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("{}: {} {}", svc.def.name, pair[0], pair[1])));
                 }
             }
@@ -2561,6 +2579,7 @@ mod web_token_tests {
         let lines = new_token_lines(token, &[], true);
         assert!(lines[0].contains("a new access token") && lines[0].contains("every browser is signed out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("https://localhost:3345/embraOS?token=0123456789abcdef0123456789abcdef")));
+        assert!(lines.iter().any(|l| l.contains("https://localhost:3346/embraOS_Epoch_Swarm?token=0123456789abcdef0123456789abcdef")), "the swarm page's URL has the new token too: {lines:?}");
         assert!(lines.last().unwrap().contains("The display console is on the new URL"), "{lines:?}");
         assert!(!new_token_lines(token, &[], false).iter().any(|l| l.contains("display console")));
     }
@@ -2592,6 +2611,30 @@ mod web_token_tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[1].contains("https://10.20.0.5:3345/embraOS?token=") && lines[1].contains("the address set for eth0, 10.20.0.5/24"));
         assert!(lines[2].contains("https://192.168.1.42:3345/embraOS?token=") && lines[2].contains("the address DHCP leased to this machine, 192.168.1.42/24 on eth1"));
+
+        // The swarm page is listed with the console: under its heading, at
+        // every address the console is reached at, on its own port and path.
+        let swarm = super::banner_swarm_lines(token, &leases);
+        assert_eq!(swarm.len(), 4);
+        assert!(swarm[0].contains("The swarm page (embraOS-Epoch-Swarm, experimental):"), "{}", swarm[0]);
+        assert!(swarm[1].contains("https://localhost:3346/embraOS_Epoch_Swarm?token=0123456789abcdef0123456789abcdef") && swarm[1].contains("QEMU hostfwd"));
+        assert!(swarm[2].contains("https://10.20.0.5:3346/embraOS_Epoch_Swarm?token=") && swarm[2].contains("the address set for eth0"));
+        assert!(swarm[3].contains("https://192.168.1.42:3346/embraOS_Epoch_Swarm?token=") && swarm[3].contains("192.168.1.42/24 on eth1"));
+        // A machine without an address says so once, under the console's line.
+        assert_eq!(super::banner_swarm_lines(token, &[]).len(), 2);
+    }
+
+    /// The web console is told both of its ports: the console's, which
+    /// the health check waits for, and the swarm page's.
+    #[test]
+    fn the_web_console_is_told_the_consoles_port_and_the_swarm_pages() {
+        let mut supervisor = web_mode("two-ports");
+        supervisor.register_services_with(true, false, Path::new("/nonexistent/embrad-test/drm"));
+        let args = supervisor.service_args("embra-web").expect("the web console is registered");
+        let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+        assert_eq!(value("--port"), Some(embra_boot::web::CONSOLE_PORT.to_string()));
+        assert_eq!(value("--swarm-port"), Some(embra_boot::web::SWARM_PORT.to_string()));
+        let _ = std::fs::remove_dir_all(&supervisor.web_token_dir);
     }
 }
 

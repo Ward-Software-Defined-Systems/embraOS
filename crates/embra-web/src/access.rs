@@ -56,11 +56,15 @@ fn hex_of(bytes: &[u8]) -> String {
 /// itself (the host-side stack, whose stdout is the developer's terminal).
 /// A token from the environment is embrad's to show, in the boot banner,
 /// and never enters a log.
-pub fn startup_line(from_env: bool, port: u16, token: &str) -> String {
+pub fn startup_line(from_env: bool, port: u16, swarm_port: u16, token: &str) -> String {
     if from_env {
         "access token: from the environment; the URL is on the serial console".to_string()
     } else {
-        format!("web console: https://localhost:{port}/embraOS?token={token}")
+        format!(
+            "web console: https://localhost:{port}{}?token={token}\nswarm page (experimental): https://localhost:{swarm_port}{}?token={token}",
+            embra_boot::web::CONSOLE_PATH,
+            embra_boot::web::SWARM_PATH
+        )
     }
 }
 
@@ -359,6 +363,11 @@ mod tests {
         assert!(!origin_allowed(Some("http://localhost:3345"), Some("localhost:3345")), "another scheme");
         assert!(!origin_allowed(Some("null"), Some("localhost:3345")), "an opaque origin");
         assert!(!origin_allowed(Some("https://localhost:3345"), None), "no host to compare with");
+        // The two doors are two origins: the console's page is no page of
+        // the swarm door's, and the swarm page is one of its own door alone.
+        assert!(!origin_allowed(Some("https://localhost:3345"), Some("localhost:3346")), "the console's page at the swarm page's door");
+        assert!(!origin_allowed(Some("https://localhost:3346"), Some("localhost:3345")), "the swarm page at the console's door");
+        assert!(origin_allowed(Some("https://localhost:3346"), Some("localhost:3346")));
     }
 
     /// The rule applies to a WebSocket handshake and to anything but a read;
@@ -460,11 +469,14 @@ mod tests {
 
     #[test]
     fn the_token_from_the_environment_is_never_written_to_the_log() {
-        let from_env = startup_line(true, 3345, T);
+        let from_env = startup_line(true, 3345, 3346, T);
         assert!(!from_env.contains(T), "{from_env}");
         assert!(from_env.contains("serial console"));
-        let minted = startup_line(false, 13345, T);
-        assert_eq!(minted, format!("web console: https://localhost:13345/embraOS?token={T}"));
+        let minted = startup_line(false, 13345, 13346, T);
+        assert_eq!(
+            minted,
+            format!("web console: https://localhost:13345/embraOS?token={T}\nswarm page (experimental): https://localhost:13346/embraOS_Epoch_Swarm?token={T}")
+        );
     }
 
     #[test]

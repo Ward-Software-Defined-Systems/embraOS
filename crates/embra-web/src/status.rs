@@ -109,6 +109,35 @@ fn parse_gateway_pill(resp: &str) -> Option<Value> {
     Some(svc_state("local-ai-gateway", state, detail))
 }
 
+/// The swarm service's pill (embraOS-Epoch-Swarm, experimental), from
+/// embrad's record of it: `up` while it answers, `off` while its operator
+/// has it switched off or the kernel line does, `down` while it is
+/// started and does not answer yet, or cannot be kept. `None` on a machine
+/// without embrad's record. It is no probe: the service is not kept while
+/// the swarm is off, and a refused connection would read as a failure.
+fn swarm_pill(status: Option<&embra_boot::swarm::Status>) -> Option<Value> {
+    use embra_boot::swarm::ServiceState;
+    let status = status?;
+    let state = match status.state {
+        ServiceState::Running => "up",
+        ServiceState::Off | ServiceState::Disabled => "off",
+        ServiceState::Starting | ServiceState::Halted | ServiceState::Unavailable => "down",
+    };
+    let what = match status.state {
+        ServiceState::Running => format!("gRPC :{} on loopback, links :{}, bus :{}/udp", embra_boot::swarm::LOOPBACK_PORT, embra_boot::swarm::LINK_PORT, embra_boot::swarm::BUS_PORT),
+        ServiceState::Off => "switched off (/swarm on)".to_string(),
+        ServiceState::Disabled => "off for this boot (embra.swarm=0)".to_string(),
+        ServiceState::Starting => "starting".to_string(),
+        ServiceState::Halted => "halted".to_string(),
+        ServiceState::Unavailable => "unavailable".to_string(),
+    };
+    let detail = match status.reason.as_deref() {
+        Some(reason) if !reason.is_empty() => format!("the swarm service (experimental): {what}: {reason}"),
+        _ => format!("the swarm service (experimental): {what}"),
+    };
+    Some(svc_state(embra_boot::swarm::SERVICE_NAME, state, &detail))
+}
+
 /// Pull `data.embraos_version` out of apid's `/version` HTTP response.
 fn parse_version(resp: &str) -> Option<String> {
     let body = resp.split("\r\n\r\n").nth(1)?;
@@ -146,6 +175,9 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     if let Some(gateway) = brain_status_resp.as_deref().and_then(parse_gateway_pill) {
         services.push(gateway);
     }
+    if let Some(swarm) = swarm_pill(embra_boot::swarm::read_status(&state.swarm_status).ok().flatten().as_ref()) {
+        services.push(swarm);
+    }
 
     let version = version_resp
         .as_deref()
@@ -171,6 +203,9 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         // The machine's font and size, followed the same way.
         "font": look.font.name,
         "font_size": look.size,
+        // The swarm page's own door (experimental): its port, and whether
+        // it is open. A page of the console's links to it by this.
+        "swarm_page": { "port": state.doors.swarm, "open": state.doors.swarm_open() },
     }))
 }
 
@@ -249,6 +284,30 @@ mod tests {
         assert!(!is_http_200("HTTP/1.0 2000 Odd\r\n\r\n"));
         assert!(!is_http_200("200 OK"), "a line without the protocol is not a status line");
         assert!(!is_http_200(""));
+    }
+
+    /// The swarm service's pill follows embrad's record: up while it
+    /// answers, grey while it is off on purpose (the operator's switch,
+    /// the kernel line), red while it is started and does not answer or
+    /// could not be kept, with embrad's reason; and no pill at all on a
+    /// machine without the record.
+    #[test]
+    fn the_swarm_services_pill_is_embrads_word_and_off_is_not_down() {
+        use embra_boot::swarm::{ServiceState, Status};
+        let pill = |status: Status| swarm_pill(Some(&status)).unwrap();
+        assert_eq!(swarm_pill(None), None);
+        assert_eq!(
+            pill(Status::of(ServiceState::Running)),
+            json!({"name": "embra-swarmd", "state": "up", "detail": "the swarm service (experimental): gRPC :50003 on loopback, links :3347, bus :3346/udp"})
+        );
+        assert_eq!(pill(Status::of(ServiceState::Off)), json!({"name": "embra-swarmd", "state": "off", "detail": "the swarm service (experimental): switched off (/swarm on)"}));
+        assert_eq!(pill(Status::of(ServiceState::Disabled))["state"], "off");
+        assert_eq!(pill(Status::of(ServiceState::Starting))["state"], "down");
+        assert_eq!(
+            pill(Status::because(ServiceState::Halted, "it ended three times before it answered")),
+            json!({"name": "embra-swarmd", "state": "down", "detail": "the swarm service (experimental): halted: it ended three times before it answered"})
+        );
+        assert_eq!(pill(Status::because(ServiceState::Unavailable, "no program"))["state"], "down");
     }
 
     #[test]

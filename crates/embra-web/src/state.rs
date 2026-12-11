@@ -8,6 +8,32 @@ use crate::metrics::CpuSnapshot;
 use crate::pty_bridge::PtyBridge;
 use crate::tool_feed::ToolFeed;
 
+/// The web console's two doors, each a listener of its own on every
+/// interface: the console, and the swarm page (embraOS-Epoch-Swarm,
+/// experimental). The console's door is why embra-web runs; the swarm
+/// page's is kept as well as it can be, and says here whether it is open.
+#[derive(Clone)]
+pub struct Doors {
+    pub console: u16,
+    pub swarm: u16,
+    swarm_open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Doors {
+    pub fn new(console: u16, swarm: u16) -> Self {
+        Doors { console, swarm, swarm_open: Arc::default() }
+    }
+
+    pub(crate) fn set_swarm_open(&self, open: bool) {
+        self.swarm_open.store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the swarm page's door is bound and serving.
+    pub fn swarm_open(&self) -> bool {
+        self.swarm_open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub bridge: PtyBridge,
@@ -68,6 +94,11 @@ pub struct AppState {
     /// The console login (`login.rs`): the record and the lock stamp it
     /// reads, its sessions and the wrong answers it counts.
     pub login: crate::login::Gate,
+    /// The two doors' ports, and whether the swarm page's is open.
+    pub doors: Doors,
+    /// embrad's record of the swarm service (`embra_boot::swarm`), read at
+    /// each status poll for the service's pill. No file in a test.
+    pub swarm_status: Arc<std::path::Path>,
 }
 
 impl AppState {
@@ -111,6 +142,8 @@ impl AppState {
             // passes. A test of the login writes one there.
             login: crate::login::Gate::new(theme_file.with_file_name("console-login"), theme_file.with_file_name("console-lock")),
             theme_file: Arc::from(theme_file.as_path()),
+            doors: Doors::new(embra_boot::web::CONSOLE_PORT, embra_boot::web::SWARM_PORT),
+            swarm_status: Arc::from(theme_file.with_file_name("swarm-status").as_path()),
         };
         (state, input_rx)
     }
