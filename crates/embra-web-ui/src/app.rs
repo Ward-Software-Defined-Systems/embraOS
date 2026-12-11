@@ -802,6 +802,13 @@ pub fn App() -> impl IntoView {
                         on:click=move |_| palette_open.update(|b| *b = !*b)>
                         "⌘ Commands"
                     </button>
+                    // The swarm page (embraOS-Epoch-Swarm, experimental), on
+                    // its own port of this machine. The display console
+                    // follows no link to another port: the stylesheet takes
+                    // this one away there.
+                    {move || status.with(crate::swarm::url_from_console).map(|url| view! {
+                        <a class="btn ghost to-swarm" href=url title="The Epoch Swarm page (experimental), on its own port of this machine">"Epoch Swarm"</a>
+                    })}
                     // The console login's Lock: every console locks, this
                     // one included, at a question too and with the brain
                     // away (it is embra-web's `POST /api/lock`).

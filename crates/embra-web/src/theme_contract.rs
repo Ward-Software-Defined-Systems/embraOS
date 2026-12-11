@@ -29,7 +29,7 @@ pub(crate) const TERMINAL_PAGE: &str = include_str!("../../embra-web-ui/assets/e
 const PTY_BRIDGE: &str = include_str!("pty_bridge.rs");
 
 /// The grounds a text is read on, and the tokens that are read as text.
-const GROUNDS: [&str; 5] = ["bg", "bg-2", "panel", "panel-2", "bg-glow"];
+pub(crate) const GROUNDS: [&str; 5] = ["bg", "bg-2", "panel", "panel-2", "bg-glow"];
 const TEXT: [&str; 9] = ["txt", "txt-dim", "accent", "accent-2", "good", "warn", "bad", "json-key", "json-str"];
 /// What is read as a shape and not as text: a field's edge, the focus
 /// ring, the wordmark's last colour. WCAG 1.4.11 asks 3:1 of these.
@@ -38,10 +38,10 @@ const SHAPES: [&str; 3] = ["control-line", "focus", "accent-red"];
 const ON_FILL: [(&str, &str); 4] =
     [("on-accent", "accent"), ("on-accent", "accent-2"), ("on-good", "good"), ("on-danger", "danger")];
 
-type Tokens = BTreeMap<String, String>;
+pub(crate) type Tokens = BTreeMap<String, String>;
 
 /// The theme blocks of the stylesheet, in its order: a name and its tokens.
-fn blocks() -> Vec<(String, Tokens)> {
+pub(crate) fn blocks() -> Vec<(String, Tokens)> {
     let mut out = Vec::new();
     let mut rest = CSS;
     while let Some(at) = rest.find("[data-theme=\"") {
@@ -83,7 +83,7 @@ fn luminance(rgb: [f64; 4]) -> f64 {
 }
 
 /// WCAG 2.1's contrast ratio of two opaque colours.
-fn contrast(a: [f64; 4], b: [f64; 4]) -> f64 {
+pub(crate) fn contrast(a: [f64; 4], b: [f64; 4]) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -94,7 +94,7 @@ fn over(top: [f64; 4], under: [f64; 4]) -> [f64; 4] {
     [mix(0), mix(1), mix(2), 1.0]
 }
 
-fn colour(tokens: &Tokens, token: &str) -> [f64; 4] {
+pub(crate) fn colour(tokens: &Tokens, token: &str) -> [f64; 4] {
     channels(tokens.get(token).unwrap_or_else(|| panic!("--{token} is defined")))
 }
 

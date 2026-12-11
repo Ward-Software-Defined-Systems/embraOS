@@ -134,8 +134,8 @@ fn no_attribute_in_a_view_is_cut_short_at_a_greater_than_sign() {
         }
     }
     // The walk reaches the views it is for: the pickers', the desktop
-    // page's and the phone's.
-    for file in ["font.rs", "theme.rs", "app.rs", "chat.rs"] {
+    // page's, the phone's and the swarm page's.
+    for file in ["font.rs", "theme.rs", "app.rs", "chat.rs", "swarm/mod.rs", "swarm/open.rs", "swarm/forming.rs", "swarm/epoch.rs"] {
         assert!(read.iter().any(|r| r == file), "no view read in {file}: {read:?}");
     }
     assert!(

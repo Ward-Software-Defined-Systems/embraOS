@@ -1096,6 +1096,14 @@ pub fn ChatApp() -> impl IntoView {
                                 on:click=move |_| slashes_open.set(false)>"×"</button>
                         </div>
                         <div class="sheet-body">
+                            // The swarm page (embraOS-Epoch-Swarm, experimental),
+                            // on its own port of this machine.
+                            {move || status.with(crate::swarm::url_from_console).map(|url| view! {
+                                <a class="sheet-row to-swarm" href=url>
+                                    <span class="row-cmd">"Epoch Swarm"</span>
+                                    <span class="row-hint">"The swarm page (experimental), on its own port"</span>
+                                </a>
+                            })}
                             {SLASH_GROUPS.iter().map(|(title, cmds)| view! {
                                 <>
                                     <div class="sheet-section">{*title}</div>

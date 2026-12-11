@@ -167,6 +167,7 @@
   --fs-18: calc(18px * var(--font-scale));
   --fs-20: calc(20px * var(--font-scale));
   --fs-22: calc(22px * var(--font-scale));
+  --fs-34: calc(34px * var(--font-scale));     /* the swarm page's pairing code: six digits read across a room */
   --term-fs: 15px;        /* xterm.js terminal (read at init and at each change) */
 }
 /* The fonts (`/font`). A font is a pair: `--font-ui` for the page and the
@@ -1266,6 +1267,180 @@ body.kiosk .emoji { display: none; }
 .kiosk-sheet .ks-close { align-self: flex-end; padding: 8px 18px; font: inherit;
   font-size: var(--text-sm); color: var(--on-accent); background: var(--accent); border: 0;
   border-radius: 6px; cursor: default; }
+
+/* ── The swarm page (embraOS-Epoch-Swarm, experimental) ──── */
+/* Its own page on its own port (`src/swarm/`). Every colour is a token and
+   every size a token of the page's scale, as everywhere else; a state is
+   said in a word, and its colour only repeats the word. Text that other
+   machines wrote is wrapped wherever it would otherwise widen its box, and
+   every column says `min-width: 0`, so nothing a peer sends makes the page
+   scroll sideways. */
+.swarm { height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+  min-height: 0; min-width: 0; }
+.sw-top { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; padding: 8px 18px;
+  background: linear-gradient(180deg, var(--bg-2), transparent); border-bottom: 1px solid var(--line); }
+.sw-title { margin: 0; flex: 1; display: flex; align-items: center; gap: 10px;
+  font-size: var(--text-md); font-weight: 700; }
+.sw-chip { font-size: var(--text-xs); font-weight: 600; color: var(--warn);
+  border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; }
+.sw-top-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+/* A link to this machine's other page is drawn as the buttons beside it. */
+a.btn { font: inherit; font-size: var(--text-xs); font-weight: 600; text-decoration: none;
+  display: inline-block; padding: 6px 12px; border-radius: 6px;
+  color: var(--txt); background: transparent; border: 1px solid var(--line); }
+a.btn:hover { border-color: var(--accent); color: var(--accent); }
+a.sheet-row { text-decoration: none; color: inherit; }
+button.btn:disabled { opacity: .45; cursor: default; }
+button.btn.danger { background: var(--danger); color: var(--on-danger); }
+button.btn[aria-pressed="true"] { background: var(--good); color: var(--on-good); }
+
+.sw-said { padding: 0 18px; }
+.sw-said-line { display: flex; gap: 12px; align-items: flex-start; margin-top: 10px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.sw-said-line.done { border-color: var(--accent-line); }
+.sw-said-line.refused, .sw-said-line.failed { border-color: var(--bad-line); color: var(--bad); }
+.sw-said-line.asking { color: var(--txt-dim); }
+.sw-said-text { flex: 1; min-width: 0; }
+
+.sw-main { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; padding: 14px 18px 24px; }
+.sw-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.sw-epoch .sw-cols { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+.swarm.narrow .sw-cols { grid-template-columns: minmax(0, 1fr); }
+.sw-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; }
+.sw-epoch { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.sw-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; min-width: 0; overflow-wrap: anywhere; }
+.sw-card h2 { margin: 0 0 10px; font-size: var(--text-md); }
+.sw-card h3 { margin: 14px 0 6px; font-size: var(--text-sm); }
+.sw-card p { margin: 8px 0; line-height: 1.45; }
+.sw-center { max-width: calc(720px * var(--font-scale)); margin: 24px auto; }
+.sw-lead { font-size: var(--text-md); }
+.sw-note, .sw-dim { color: var(--txt-dim); }
+.sw-hint { color: var(--txt-dim); font-size: var(--text-xs); }
+.sw-good { color: var(--good); }
+.sw-bad { color: var(--bad); }
+.sw-mono { font-family: var(--font-code); }
+.sw-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.sw-act { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.sw-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
+.sw-facts dt { color: var(--txt-dim); }
+.sw-facts dd { margin: 0; overflow-wrap: anywhere; }
+.sw-goal { white-space: pre-wrap; overflow-wrap: anywhere; }
+.sw-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.sw-peer, .sw-invitee { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+  background: var(--panel-2); min-width: 0; }
+.sw-invitee.bad { border-color: var(--bad-line); }
+.sw-peer-main { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+.sw-peer-state { display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; margin-top: 6px; }
+/* A state's word stays whole beside a name of any length. */
+.sw-state { font-size: var(--text-xs); font-weight: 600; color: var(--accent-2);
+  white-space: nowrap; flex: none; overflow-wrap: normal; }
+.sw-state.good { color: var(--good); }
+.sw-state.warn { color: var(--warn); }
+
+/* The form of an epoch, and this instance's settings. Buttons and plain
+   fields only: the display console draws no list a control opens. */
+.sw-form, .sw-settings { display: flex; flex-direction: column; gap: 12px; }
+.sw-form > h2, .sw-settings > h2, .sw-form > p, .sw-field > p { margin: 0; }
+.sw-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sw-field > span { font-weight: 600; font-size: var(--text-xs); color: var(--txt-dim); }
+.sw-field input, .sw-field textarea { font: inherit; font-size: var(--text-sm); color: var(--txt);
+  background: var(--bg); border: 1px solid var(--control-line); border-radius: 6px;
+  padding: 8px 10px; min-width: 0; }
+.sw-field textarea { resize: vertical; }
+.sw-stepper { display: flex; gap: 8px; align-items: center; }
+.sw-stepper input { width: 6em; text-align: center; font-variant-numeric: tabular-nums; }
+.sw-inline { display: flex; gap: 8px; align-items: center; }
+.sw-inline input { flex: 1; }
+.sw-order { margin: 0; padding-left: 1.6em; display: flex; flex-direction: column; gap: 6px; }
+.sw-order li > * { vertical-align: middle; margin-right: 6px; }
+.sw-order-name { display: inline-block; min-width: 10em; overflow-wrap: anywhere; }
+
+/* The pairing code: large, in the code font, spaced so that six digits
+   are compared at a glance from the other machine's screen. */
+.sw-code-box { margin: 10px 0; padding: 12px; display: flex; flex-direction: column; gap: 6px;
+  align-items: flex-start; border: 1px solid var(--accent-line); border-radius: 8px; background: var(--bg); }
+.sw-code-label { font-size: var(--text-xs); font-weight: 600; color: var(--txt-dim); }
+.sw-code { font-family: var(--font-code); font-size: var(--fs-34); font-weight: 700;
+  letter-spacing: .18em; line-height: 1.1; color: var(--accent); }
+
+/* A soul's judgment: the word first, its edge in the word's colour. */
+.sw-verdict { margin: 10px 0; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  border: 1px solid var(--line); border-left-width: 4px; border-radius: 8px; background: var(--panel-2); }
+.sw-verdict.allow { border-left-color: var(--good); }
+.sw-verdict.unsure { border-left-color: var(--warn); }
+.sw-verdict.refuse { border-left-color: var(--bad); }
+.sw-verdict.allow .sw-verdict-word { color: var(--good); }
+.sw-verdict.unsure .sw-verdict-word { color: var(--warn); }
+.sw-verdict.refuse .sw-verdict-word { color: var(--bad); }
+.sw-verdict-reason { margin: 0; white-space: pre-wrap; }
+.sw-verdict-lines ul { margin: 4px 0 0; padding-left: 1.2em; }
+.sw-charter { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px 16px; min-width: 0; }
+.sw-charter summary { cursor: pointer; font-weight: 600; }
+.sw-pre { margin: 10px 0 0; font-family: var(--font-code); font-size: var(--text-xs);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* An epoch: its members, and what passes between them. A member that is
+   out, or not heard, is said so in words; its card's edge repeats it. */
+.sw-standing { color: var(--txt-dim); }
+.sw-members { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(calc(220px * var(--font-scale)), 1fr)); }
+.sw-member.leads { border-color: var(--accent-line); }
+.sw-member.bad { border-color: var(--bad-line); }
+.sw-member.out { border-style: dashed; }
+.sw-member-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline;
+  margin-bottom: 8px; }
+.sw-peer-name { overflow-wrap: anywhere; min-width: 0; }
+.sw-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.sw-tab { font: inherit; font-size: var(--text-xs); font-weight: 600; cursor: pointer;
+  padding: 6px 12px; border: 1px solid var(--line); border-bottom: 0; border-radius: 8px 8px 0 0;
+  background: var(--bg-2); color: var(--txt-dim); }
+.sw-tab[aria-selected="true"] { background: var(--panel); color: var(--accent); border-color: var(--accent-line); }
+.sw-tab .count { margin-left: 6px; font-variant-numeric: tabular-nums; color: var(--txt); }
+.sw-tab-body { border-top-left-radius: 0; }
+.sw-wire-row { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  background: var(--panel-2); min-width: 0; }
+.sw-wire-row.refused { border-color: var(--bad-line); }
+.sw-wire-row.own { border-style: dashed; }
+.sw-wire-head { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.sw-wire-text { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sw-task { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; padding: 6px 0;
+  border-bottom: 1px solid var(--line); }
+.sw-task-title { flex: 1; min-width: 12em; overflow-wrap: anywhere; }
+.sw-frame-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+.sw-kinds { display: flex; gap: 6px; flex-wrap: wrap; }
+.sw-terms { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
+.sw-terms dt { font-family: var(--font-code); font-weight: 600; }
+.sw-terms dd { margin: 0; }
+
+/* A kind of message: its word, with a mark in the kind's colour beside it.
+   Five colours and six marks make thirty looks, the same on every page of
+   every instance (`embra_tools_core::swarm::kind_classes`). None of the
+   five is the red that says a bad state. A kind no frame declares has the
+   dim colour and a hollow mark. */
+.sw-kind { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px;
+  border: 1px solid var(--line); border-radius: 999px;
+  font-family: var(--font-code); font-size: var(--text-xs); color: var(--txt); }
+.sw-kind .sw-mark { width: 10px; height: 10px; flex: none; background: currentColor; }
+.sw-kind.k0 .sw-mark { color: var(--ansi-12); }
+.sw-kind.k1 .sw-mark { color: var(--ansi-13); }
+.sw-kind.k2 .sw-mark { color: var(--ansi-14); }
+.sw-kind.k3 .sw-mark { color: var(--ansi-10); }
+.sw-kind.k4 .sw-mark { color: var(--ansi-11); }
+.sw-kind.kx .sw-mark { color: var(--txt-dim); }
+.sw-mark.m-dot { border-radius: 50%; }
+.sw-mark.m-ring { border-radius: 50%; background: transparent; border: 2px solid currentColor; }
+.sw-mark.m-diamond { transform: rotate(45deg) scale(.8); }
+.sw-mark.m-triangle { clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.sw-mark.m-bar { height: 4px; width: 12px; }
+.sw-mark.m-hollow { background: transparent; border: 1px dashed currentColor; }
+
+/* The display console follows no link to another port of the machine: its
+   own way from one page to the other is its menu's. */
+body.kiosk .to-swarm, body.kiosk .to-console { display: none; }
 
 /* ── What a keyboard and a reader of low vision need ──────── */
 /* The keyboard's place is always shown (WCAG 2.4.7): one ring, in the

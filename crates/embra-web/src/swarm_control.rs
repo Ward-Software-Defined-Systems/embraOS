@@ -29,9 +29,8 @@ use axum::response::{IntoResponse, Response};
 use embra_common::proto::apid;
 use embra_common::proto::apid::embra_api_client::EmbraApiClient;
 use embra_common::proto::brain;
+use embra_tools_core::swarm_page::{Answer, Ask};
 use prost::Message as _;
-use serde::Deserialize;
-use serde_json::json;
 use tonic::transport::Channel;
 
 use crate::state::AppState;
@@ -46,34 +45,21 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const BUSY: &str = "Another request of the swarm page's is being carried out. Ask again in a moment.";
 
-/// One form of `/swarm`, in fields: `embra.brain.SwarmCommandRequest`,
-/// field for field. A field that is left out is empty; one the brain's
-/// request does not have is refused.
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Ask {
-    pub verb: String,
-    pub names: Vec<String>,
-    pub name: String,
-    pub text: String,
-    pub number: u32,
-    pub confirmed: bool,
+/// The page's request (`embra_tools_core::swarm_page::Ask`, the type the
+/// page writes it with) as the brain's, field for field.
+fn into_proto(ask: Ask) -> brain::SwarmCommandRequest {
+    brain::SwarmCommandRequest { verb: ask.verb, names: ask.names, name: ask.name, text: ask.text, number: ask.number, confirmed: ask.confirmed }
 }
 
-impl Ask {
-    fn into_proto(self) -> brain::SwarmCommandRequest {
-        brain::SwarmCommandRequest { verb: self.verb, names: self.names, name: self.name, text: self.text, number: self.number, confirmed: self.confirmed }
-    }
-
-    /// The form's word as the log names it: letters only, and few.
-    fn form(&self) -> String {
-        let word: String = self.verb.trim().chars().filter(char::is_ascii_lowercase).take(16).collect();
-        if word.is_empty() { "show".to_string() } else { word }
-    }
+/// The form's word as the log names it: letters only, and few.
+fn form_of(ask: &Ask) -> String {
+    let word: String = ask.verb.trim().chars().filter(char::is_ascii_lowercase).take(16).collect();
+    if word.is_empty() { "show".to_string() } else { word }
 }
 
+/// The answer's body is the type the page reads it with.
 fn answer(status: StatusCode, ok: bool, message: &str, started: bool) -> Response {
-    (status, Json(json!({ "ok": ok, "message": message, "started": started }))).into_response()
+    (status, Json(Answer { ok, message: message.to_string(), started })).into_response()
 }
 
 /// What the page is answered, of what the brain said or of why it could
@@ -88,14 +74,14 @@ fn answer_of(asked: &Result<brain::SwarmCommandResponse, String>) -> Response {
 }
 
 pub async fn api_swarm(State(st): State<AppState>, Json(ask): Json<Ask>) -> Response {
-    let form = ask.form();
+    let form = form_of(&ask);
     // One at a time: two forms of one moment would each be planned on
     // what the other is about to change.
     let Ok(_one) = st.swarm_control.try_lock() else {
         tracing::info!(form = %form, "swarm request refused: another is being carried out");
         return answer(StatusCode::TOO_MANY_REQUESTS, false, BUSY, false);
     };
-    let asked = ask_brain(&st.apid_addr, ask.into_proto(), CONTROL_TIMEOUT).await;
+    let asked = ask_brain(&st.apid_addr, into_proto(ask), CONTROL_TIMEOUT).await;
     match &asked {
         Ok(reply) => tracing::info!(form = %form, refused = reply.refused, started = reply.started, "swarm request answered"),
         Err(why) => tracing::warn!(form = %form, error = %why, "swarm request not answered"),
@@ -122,6 +108,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request, header};
+    use serde_json::json;
     use tower::ServiceExt;
 
     const T: &str = "0123456789abcdef0123456789abcdef";
@@ -147,23 +134,23 @@ mod tests {
     fn the_request_is_the_brains_field_for_field() {
         let ask: Ask = serde_json::from_str(r#"{"verb":"form","names":["aspen","10.0.2.15:3447"],"name":"atlas","text":"Map the three archives.","number":12,"confirmed":true}"#).unwrap();
         assert_eq!(
-            ask.into_proto(),
+            into_proto(ask),
             brain::SwarmCommandRequest { verb: "form".into(), names: vec!["aspen".into(), "10.0.2.15:3447".into()], name: "atlas".into(), text: "Map the three archives.".into(), number: 12, confirmed: true }
         );
         // A field that is left out is empty: the bare request shows where the swarm stands.
-        assert_eq!(serde_json::from_str::<Ask>("{}").unwrap(), Ask::default());
-        assert_eq!(serde_json::from_str::<Ask>(r#"{"verb":"pause"}"#).unwrap().into_proto(), brain::SwarmCommandRequest { verb: "pause".into(), ..Default::default() });
-        // One the request does not have is refused, and so is a field of another type.
+        assert_eq!(into_proto(serde_json::from_str::<Ask>("{}").unwrap()), brain::SwarmCommandRequest::default());
+        assert_eq!(into_proto(serde_json::from_str::<Ask>(r#"{"verb":"pause"}"#).unwrap()), brain::SwarmCommandRequest { verb: "pause".into(), ..Default::default() });
+        // What the page writes is what is read here: the one type, which refuses a field the request does not have.
+        let written = serde_json::to_string(&Ask::confirmed("void")).unwrap();
+        assert_eq!(into_proto(serde_json::from_str::<Ask>(&written).unwrap()), brain::SwarmCommandRequest { verb: "void".into(), confirmed: true, ..Default::default() });
         assert!(serde_json::from_str::<Ask>(r#"{"verb":"pause","session":"x"}"#).is_err());
-        assert!(serde_json::from_str::<Ask>(r#"{"verb":"bound","number":"12"}"#).is_err());
-        assert!(serde_json::from_str::<Ask>(r#"{"verb":"bound","number":-1}"#).is_err());
     }
 
     /// The log names the form by its word, made of letters, and never
     /// anything else a request carries.
     #[test]
     fn the_log_names_the_form_and_never_its_text() {
-        let form = |verb: &str| Ask { verb: verb.into(), text: "a goal nobody logs".into(), ..Ask::default() }.form();
+        let form = |verb: &str| form_of(&Ask { verb: verb.into(), text: "a goal nobody logs".into(), ..Ask::default() });
         assert_eq!(form("pause"), "pause");
         assert_eq!(form("  void "), "void");
         assert_eq!(form(""), "show");

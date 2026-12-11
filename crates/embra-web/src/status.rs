@@ -205,6 +205,8 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "font_size": look.size,
         // The swarm page's own door (experimental): its port, and whether
         // it is open. A page of the console's links to it by this.
+        // The two doors: each page links to the other by its port.
+        "console_page": { "port": state.doors.console, "open": true },
         "swarm_page": { "port": state.doors.swarm, "open": state.doors.swarm_open() },
     }))
 }

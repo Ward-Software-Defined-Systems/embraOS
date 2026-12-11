@@ -872,6 +872,30 @@ pub fn look(n: Option<u32>) -> Look {
     }
 }
 
+/// The two classes a kind's chip carries on the page: `k0` to `k4` for
+/// its colour (its place among [`KIND_SLOTS`]) and its mark's name; `kx`
+/// and `m-hollow` for a kind the frame does not declare. The stylesheet
+/// gives each class its token and its shape, and embra-web's
+/// `the_kind_classes_are_the_slots_tokens_in_their_order` holds the two
+/// together.
+pub fn kind_classes(n: Option<u32>) -> (String, &'static str) {
+    let look = look(n);
+    let colour = match KIND_SLOTS.iter().position(|token| *token == look.token) {
+        Some(slot) => format!("k{slot}"),
+        None => "kx".to_string(),
+    };
+    let mark = match look.mark {
+        Mark::Dot => "m-dot",
+        Mark::Ring => "m-ring",
+        Mark::Diamond => "m-diamond",
+        Mark::Square => "m-square",
+        Mark::Triangle => "m-triangle",
+        Mark::Bar => "m-bar",
+        Mark::Hollow => "m-hollow",
+    };
+    (colour, mark)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1408,5 +1432,14 @@ mod tests {
         assert!(looks.iter().all(|look| look.mark != Mark::Hollow && look.token != KIND_UNDECLARED));
         // Red and its bright twin say a bad state, on the terminal and on the page.
         assert!(KIND_SLOTS.iter().all(|token| !matches!(*token, "--ansi-1" | "--ansi-9" | "--bad" | "--warn" | "--good")));
+
+        // On the page a look is two classes, and thirty pairs come before one repeats.
+        assert_eq!(kind_classes(Some(0)), ("k0".to_string(), "m-dot"));
+        assert_eq!(kind_classes(Some(4)), ("k4".to_string(), "m-dot"));
+        assert_eq!(kind_classes(Some(8)), ("k3".to_string(), "m-ring"));
+        assert_eq!(kind_classes(Some(29)), ("k4".to_string(), "m-bar"));
+        assert_eq!(kind_classes(None), ("kx".to_string(), "m-hollow"));
+        let classes: std::collections::BTreeSet<_> = (0..30).map(|n| kind_classes(Some(n))).collect();
+        assert_eq!(classes.len(), 30);
     }
 }

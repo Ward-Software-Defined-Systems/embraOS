@@ -84,6 +84,16 @@ pub struct GpuMetric {
     pub gtt_total_bytes: Option<u64>,
 }
 
+/// One of the web console's two doors, as `/api/status` names it: its
+/// port, and for the swarm page's whether it is open.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Door {
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub open: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct StatusData {
     #[serde(default)]
@@ -101,6 +111,13 @@ pub struct StatusData {
     pub font: Option<String>,
     #[serde(default)]
     pub font_size: Option<u16>,
+    /// The console's door and the swarm page's (embraOS-Epoch-Swarm,
+    /// experimental): each page links to the other by its port. A web
+    /// console from before the swarm page names neither.
+    #[serde(default)]
+    pub console_page: Option<Door>,
+    #[serde(default)]
+    pub swarm_page: Option<Door>,
 }
 
 /// Create the status signal and start the 5 s poll loop.

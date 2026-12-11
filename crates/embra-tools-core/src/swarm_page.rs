@@ -1,0 +1,649 @@
+//! What the swarm page says and asks (embraOS-Epoch-Swarm, experimental):
+//! the rules of the page that are no drawing. They are here, beside the
+//! feed they read ([`crate::swarm`]), because this crate's tests are run
+//! wherever the tree's are, and the page's own are not.
+//!
+//! The page holds no rule of the swarm. Which form may be asked when is
+//! the brain's, and its sentence is shown; what an operator may do in an
+//! epoch is the service's list (`can`). What is here is how those are
+//! put on a page: which button a word of the list is, what it says for a
+//! leader and for a member, which ones ask twice, what a judgment lets an
+//! invited operator do, and the request each sends.
+
+use serde::{Deserialize, Serialize};
+
+use crate::swarm::{Doing, End, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, TaskState, This, VerdictView, VerdictWord, GOAL_MAX};
+
+/// One form of `/swarm`, in fields: the body of the page's request
+/// (`POST /api/swarm`), which the web console reads and hands the brain
+/// field for field (`embra.brain.SwarmCommandRequest`). A field that is
+/// left out is empty; one the request does not have is refused.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ask {
+    pub verb: String,
+    pub names: Vec<String>,
+    pub name: String,
+    pub text: String,
+    pub number: u32,
+    pub confirmed: bool,
+}
+
+impl Ask {
+    /// A form of one word.
+    pub fn of(verb: &str) -> Self {
+        Ask { verb: verb.to_string(), ..Ask::default() }
+    }
+
+    /// A form with the word that follows it (`accept confirm`, `tools
+    /// read-only`, a reason).
+    pub fn with_text(verb: &str, text: &str) -> Self {
+        Ask { text: text.to_string(), ..Ask::of(verb) }
+    }
+
+    /// A form that takes a second word to be carried out, with it.
+    pub fn confirmed(verb: &str) -> Self {
+        Ask { confirmed: true, ..Ask::of(verb) }
+    }
+}
+
+/// The web console's answer to a request (`POST /api/swarm`): the
+/// brain's sentence, or the sentence that says why it could not be asked.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Answer {
+    pub ok: bool,
+    pub message: String,
+    /// A turn of the intelligence was started for the form: what follows
+    /// is shown as it happens.
+    pub started: bool,
+}
+
+/// How a request ended, for the line the page shows of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Carried out.
+    Done,
+    /// The brain refused it, and says why.
+    Refused,
+    /// It did not reach the brain, or its answer did not read.
+    Failed,
+}
+
+/// What the page says of a request's end, of the answer's status and its
+/// body when one read. Only a 200 whose body says so is a success: a
+/// status the page does not know, and a body that does not read, are
+/// failures and are said as such, never passed over.
+pub fn said_of(status: u16, answer: Option<&Answer>) -> (Outcome, String) {
+    let message = answer.map(|answer| answer.message.trim()).filter(|message| !message.is_empty());
+    match (status, answer.map(|answer| answer.ok), message) {
+        (200, Some(true), Some(message)) => (Outcome::Done, message.to_string()),
+        (200, Some(true), None) => (Outcome::Done, "Done.".to_string()),
+        (409, _, Some(message)) => (Outcome::Refused, message.to_string()),
+        (413, _, _) => (Outcome::Failed, "Not sent: the request is larger than the web console takes.".to_string()),
+        (423, _, _) => (Outcome::Failed, "Not sent: the console is locked.".to_string()),
+        (_, _, Some(message)) => (Outcome::Failed, message.to_string()),
+        (status, _, None) => (Outcome::Failed, format!("The web console answered {status}, and nothing was said with it.")),
+    }
+}
+
+/// A button of the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Control {
+    /// The word of the service's list it is for, which names it on the
+    /// page (a key, a class).
+    pub word: &'static str,
+    pub label: &'static str,
+    /// What its second click says, for a control that asks twice: one
+    /// that ends something, or cannot be taken back.
+    pub sure: Option<&'static str>,
+    /// It ends something for this instance or for every member: drawn in
+    /// the colour that says so. Joining and taking the lead ask twice and
+    /// end nothing.
+    pub grave: bool,
+    pub ask: Ask,
+}
+
+fn has(can: &[String], word: &str) -> bool {
+    can.iter().any(|have| have == word)
+}
+
+/// The controls of the page as a whole, in the order they are drawn, of
+/// what the service says this instance's operator may do now. Not among
+/// them, because each is drawn where it belongs: the form of an epoch
+/// (`form`), the answer to a charter ([`accept_control`]), the answer to
+/// a code (an invitation's row) and the removal of a member (its card).
+pub fn controls(can: &[String], phase: Phase, role: Role) -> Vec<Control> {
+    let leads = role == Role::Leader;
+    let in_epoch = matches!(phase, Phase::Running | Phase::Paused | Phase::Suspended);
+    let mut out = Vec::new();
+    let mut add = |word: &'static str, label: &'static str, sure: Option<&'static str>, ask: Ask| {
+        if has(can, word) {
+            out.push(Control { word, label, sure, grave: matches!(word, "void" | "leave"), ask });
+        }
+    };
+    add("open", "Take an invitation for five minutes", None, Ask::of("open"));
+    add("start", "Start the epoch", None, Ask::of("start"));
+    if leads {
+        add("pause", "Pause the epoch's work", None, Ask::of("pause"));
+        add("resume", "Resume the epoch's work", None, Ask::of("resume"));
+    } else {
+        add("pause", "Hold this instance's swarm turns", None, Ask::of("pause"));
+        add("resume", "Take swarm turns again", None, Ask::of("resume"));
+    }
+    add("promote", "Lead the epoch from here", Some("Lead from here: the leader is gone"), Ask::confirmed("promote"));
+    add("decline", "Decline the invitation", None, Ask::of("decline"));
+    add("leave", "Leave the epoch", Some("Leave: this instance does not come back to it"), Ask::of("leave"));
+    if in_epoch {
+        add("void", "Void the epoch", Some("Void the epoch for every member"), Ask::confirmed("void"));
+    } else {
+        add("void", "Void what is formed", Some("Void it: every invitation ends"), Ask::confirmed("void"));
+    }
+    add("dismiss", "Put the epoch away", None, Ask::of("dismiss"));
+    out
+}
+
+/// What an invited operator may answer a charter with, by what this
+/// instance's soul made of it. A soul that allows is joined with one
+/// click. One that was unsure, and one nobody could ask, are joined on
+/// the operator's word, which is asked twice and recorded as that. A
+/// refusal is not the operator's to waive, and while the soul is being
+/// asked there is nothing to answer with.
+pub fn accept_control(can: &[String], verdict: Option<&VerdictView>) -> Option<Control> {
+    if !has(can, "accept") {
+        return None;
+    }
+    match verdict?.word {
+        VerdictWord::Allow => Some(Control { word: "accept", label: "Join the epoch", sure: None, grave: false, ask: Ask::of("accept") }),
+        VerdictWord::Escalate => Some(Control { word: "accept", label: "Join on my word", sure: Some("The soul was unsure. Join on my word"), grave: false, ask: Ask::with_text("accept", "confirm") }),
+        VerdictWord::Unjudged => Some(Control { word: "accept", label: "Join unjudged", sure: Some("No model judged the charter. Join unjudged"), grave: false, ask: Ask::with_text("accept", "unjudged") }),
+        VerdictWord::Refuse => None,
+    }
+}
+
+/// What the page says of a charter that waits for this instance's
+/// answer, by what its soul made of it.
+pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
+    match verdict.map(|verdict| verdict.word) {
+        None => "The charter is before this instance's soul. Its judgment is shown here when it is in.",
+        Some(VerdictWord::Allow) => "This instance's soul allows the charter. Joining is yours to decide.",
+        Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is joined only on your word, and the record says so.",
+        Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's provider does not judge, and none is named with /swarm judge. It is joined only on your word, given here, and the record says that it was not judged.",
+        Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: the charter is not joined.",
+    }
+}
+
+/// The answer to a pairing code: the machine by its whole id, which no
+/// name stands in for, or by the address it was called at while it has
+/// no id.
+pub fn code_ask(row: &Invitation, same: bool) -> Ask {
+    let machine = if row.peer.is_empty() { row.address.clone() } else { row.peer.clone() };
+    Ask { verb: "code".to_string(), names: vec![machine], confirmed: same, ..Ask::default() }
+}
+
+/// Whether a member's card offers its removal: the leader's page, for a
+/// member that is in the epoch and is not the leader's own instance.
+pub fn may_expel(can: &[String], this: &This, member: &Member) -> bool {
+    has(can, "expel") && this.role == Role::Leader && member.n != this.n && member.link != Link::Out
+}
+
+/// The removal of a member, by its name in the charter.
+pub fn expel_ask(member: &Member) -> Ask {
+    Ask { verb: "expel".to_string(), names: vec![member.name.clone()], confirmed: true, ..Ask::default() }
+}
+
+/// What the form of an epoch holds before it is sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Form {
+    pub name: String,
+    pub goal: String,
+    /// Swarm turns an hour for each instance, as typed. Nothing is filled
+    /// in: the bound is its operator's number.
+    pub bound: String,
+    /// The machines, in the order the lead passes in after this
+    /// instance: a machine heard by its whole id, one that is not heard
+    /// by its address.
+    pub machines: Vec<String>,
+}
+
+/// The members an epoch has at most, this instance among them
+/// (`embra_boot::swarm::MAX_MEMBERS`; the brain refuses more).
+pub const FORM_MEMBERS_MAX: usize = 16;
+
+/// The request a form makes, or the sentence that says what it lacks.
+/// The page says it beside the form before anything is sent; the brain
+/// holds the same rules and more, and what it refuses it says itself.
+pub fn form_ask(form: &Form) -> Result<Ask, &'static str> {
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Err("The epoch has no name yet.");
+    }
+    if name.contains(char::is_whitespace) {
+        return Err("An epoch's name is one word.");
+    }
+    let goal = form.goal.trim();
+    if goal.is_empty() {
+        return Err("The epoch has no goal yet.");
+    }
+    if goal.chars().count() > GOAL_MAX {
+        return Err("The goal is longer than 2,000 characters.");
+    }
+    let bound = form.bound.trim();
+    if bound.is_empty() {
+        return Err("The bound is not set: how many swarm turns an hour each instance may take. It is yours to choose.");
+    }
+    let Some(bound) = bound.parse::<u32>().ok().filter(|bound| *bound > 0) else {
+        return Err("The bound is a whole number of swarm turns an hour, 1 or more.");
+    };
+    if form.machines.is_empty() {
+        return Err("No machine is named for the epoch.");
+    }
+    if form.machines.len() >= FORM_MEMBERS_MAX {
+        return Err("An epoch has 16 members at most, this instance among them.");
+    }
+    Ok(Ask { verb: "form".to_string(), names: form.machines.clone(), name: name.to_string(), text: goal.to_string(), number: bound, confirmed: false })
+}
+
+/// The page's two layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Columns side by side.
+    Wide,
+    /// One column under a bar of tabs.
+    Narrow,
+}
+
+/// The layout for a window's width, in pixels, and the page's scale of
+/// its text (`--font-scale`): narrow when the width holds 768 pixels of
+/// text at the default size or fewer. A stylesheet's own width rule
+/// cannot read the scale.
+pub fn layout_for(width: f64, scale: f64) -> Layout {
+    let scale = if scale.is_finite() && scale >= 1.0 { scale } else { 1.0 };
+    if width / scale <= 768.0 { Layout::Narrow } else { Layout::Wide }
+}
+
+/// Where the swarm stands on this instance, in a word or two. A state is
+/// said in words everywhere on the page; its colour only repeats it.
+pub fn phase_word(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Off => "switched off",
+        Phase::Starting => "starting",
+        Phase::Idle => "in no epoch",
+        Phase::Forming => "forming an epoch",
+        Phase::Invited => "invited",
+        Phase::Running => "running",
+        Phase::Paused => "paused by the leader",
+        Phase::Suspended => "held here",
+        Phase::Ended => "ended",
+    }
+}
+
+pub fn role_word(role: Role) -> &'static str {
+    match role {
+        Role::None => "in no epoch",
+        Role::Leader => "leader",
+        Role::Member => "member",
+    }
+}
+
+pub fn link_word(link: Link) -> &'static str {
+    match link {
+        Link::Own => "this instance",
+        Link::Up => "linked",
+        Link::Lost => "not heard",
+        Link::Out => "out of the epoch",
+    }
+}
+
+pub fn doing_word(doing: Doing) -> &'static str {
+    match doing {
+        Doing::Away => "no intelligence attached",
+        Doing::Idle => "idle",
+        Doing::Turn => "in a turn",
+        Doing::Tool => "runs a tool",
+    }
+}
+
+pub fn peer_word(standing: PeerStanding) -> &'static str {
+    match standing {
+        PeerStanding::Found => "heard; not open to an invitation",
+        PeerStanding::Open => "takes an invitation now",
+        PeerStanding::Known => "paired before: no code is asked",
+        PeerStanding::Busy => "in an epoch",
+    }
+}
+
+/// Whether a machine that is heard can be named for an epoch now: one in
+/// an epoch takes no invitation. One that is neither open nor known is
+/// named all the same: its operator may open it before the epoch is
+/// formed, and the service says so when not.
+pub fn invitable(standing: PeerStanding) -> bool {
+    standing != PeerStanding::Busy
+}
+
+pub fn standing_word(standing: InviteStanding) -> &'static str {
+    match standing {
+        InviteStanding::Calling => "being called",
+        InviteStanding::Pairing => "pairing",
+        InviteStanding::Paired => "paired",
+        InviteStanding::Proposed => "has the charter",
+        InviteStanding::Accepted => "accepted",
+        InviteStanding::Declined => "declined",
+        InviteStanding::Failed => "failed",
+    }
+}
+
+pub fn verdict_word(word: VerdictWord) -> &'static str {
+    match word {
+        VerdictWord::Allow => "its soul allows it",
+        VerdictWord::Escalate => "its soul was unsure; joined on its operator's word",
+        VerdictWord::Refuse => "its soul refuses it",
+        VerdictWord::Unjudged => "not judged; joined on its operator's word",
+    }
+}
+
+/// A soul's judgment of a charter that is not answered yet, on the page
+/// of the instance whose soul it is. [`verdict_word`] says how a member
+/// joined; this says what the soul made of the charter.
+pub fn judgment_word(word: VerdictWord) -> &'static str {
+    match word {
+        VerdictWord::Allow => "The soul allows the charter",
+        VerdictWord::Escalate => "The soul is unsure of the charter",
+        VerdictWord::Refuse => "The soul refuses the charter",
+        VerdictWord::Unjudged => "No model judged the charter",
+    }
+}
+
+pub fn task_word(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Open => "open",
+        TaskState::Reported => "reported",
+        TaskState::Declined => "declined",
+    }
+}
+
+pub fn end_word(end: End) -> &'static str {
+    match end {
+        End::None => "not ended",
+        End::Satisfied => "satisfied: the leader declared the goal met",
+        End::Broken => "broken: the leader declared that the goal cannot be met",
+        End::Voided => "voided by an operator",
+    }
+}
+
+/// A member's name by its number, for an entry's author and whom it is
+/// for: the charter's name, or the number where no row is held of it.
+pub fn name_of(members: &[Member], n: u32) -> String {
+    members.iter().find(|member| member.n == n).map_or_else(|| format!("member {n}"), |member| member.name.clone())
+}
+
+/// Whom an entry is for, as it is read: the members' names, or every
+/// member.
+pub fn to_whom(members: &[Member], to: &[u32]) -> String {
+    if to.is_empty() {
+        return "every member".to_string();
+    }
+    to.iter().map(|n| name_of(members, *n)).collect::<Vec<_>>().join(", ")
+}
+
+/// A length of time as it is read on a page: seconds under two minutes,
+/// minutes under two hours, then hours, then days. `None` for a moment
+/// that lies ahead of `now_ms`, which two machines' clocks can make of a
+/// moment that has passed.
+pub fn span(now_ms: u64, then_ms: u64) -> Option<String> {
+    let ms = now_ms.checked_sub(then_ms)?;
+    let s = ms / 1_000;
+    Some(match s {
+        0..=119 => format!("{s} s"),
+        120..=7_199 => format!("{} min", s / 60),
+        7_200..=172_799 => format!("{} h", s / 3_600),
+        _ => format!("{} days", s / 86_400),
+    })
+}
+
+/// An id as a page shows it: its first eight digits. The whole of it is
+/// what a request names a machine by.
+pub fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// A pairing code spelled for a reader of the screen: its digits apart,
+/// so that six digits are not read as one number.
+pub fn spelled(code: &str) -> String {
+    code.chars().map(String::from).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm::Text;
+
+    fn can(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    fn verdict(word: VerdictWord) -> VerdictView {
+        VerdictView { word, reason: Text::default(), lines: Vec::new(), judge: String::new() }
+    }
+
+    /// The request's JSON, as the page writes it and the web console
+    /// reads it: the brain's six fields under their own names, a field
+    /// left out read as empty, and one the request does not have refused.
+    #[test]
+    fn the_pages_request_is_the_brains_six_fields_in_json() {
+        let ask = Ask { verb: "form".into(), names: vec!["a0".repeat(32), "10.0.2.15:3447".into()], name: "atlas".into(), text: "Map the three archives.".into(), number: 12, confirmed: false };
+        let json = serde_json::to_string(&ask).unwrap();
+        assert_eq!(json, format!(r#"{{"verb":"form","names":["{}","10.0.2.15:3447"],"name":"atlas","text":"Map the three archives.","number":12,"confirmed":false}}"#, "a0".repeat(32)));
+        assert_eq!(serde_json::from_str::<Ask>(&json).unwrap(), ask);
+        assert_eq!(serde_json::from_str::<Ask>("{}").unwrap(), Ask::default());
+        assert_eq!(serde_json::from_str::<Ask>(r#"{"verb":"pause"}"#).unwrap(), Ask::of("pause"));
+        assert!(serde_json::from_str::<Ask>(r#"{"verb":"pause","session":"x"}"#).is_err());
+        assert!(serde_json::from_str::<Ask>(r#"{"verb":"bound","number":"12"}"#).is_err());
+        assert!(serde_json::from_str::<Ask>(r#"{"verb":"bound","number":-1}"#).is_err());
+        assert_eq!(Ask::with_text("accept", "unjudged"), Ask { verb: "accept".into(), text: "unjudged".into(), ..Ask::default() });
+        assert_eq!(Ask::confirmed("void"), Ask { verb: "void".into(), confirmed: true, ..Ask::default() });
+    }
+
+    /// The line the page shows of a request is the brain's sentence, and
+    /// only a 200 that says so is a success: a refusal reads as a
+    /// refusal, and what was not answered as that.
+    #[test]
+    fn only_an_answer_that_says_so_is_a_success() {
+        let body = |ok: bool, message: &str| Answer { ok, message: message.into(), started: false };
+        assert_eq!(said_of(200, Some(&body(true, "The epoch's work is paused."))), (Outcome::Done, "The epoch's work is paused.".to_string()));
+        assert_eq!(said_of(200, Some(&body(true, "  "))), (Outcome::Done, "Done.".to_string()));
+        assert_eq!(said_of(409, Some(&body(false, "This instance's soul refused the charter."))), (Outcome::Refused, "This instance's soul refused the charter.".to_string()));
+        assert_eq!(said_of(429, Some(&body(false, "Another request is being carried out."))), (Outcome::Failed, "Another request is being carried out.".to_string()));
+        assert_eq!(said_of(503, Some(&body(false, "The intelligence could not be asked."))).0, Outcome::Failed);
+        // A 200 that does not say ok, or whose body does not read, is no success.
+        assert_eq!(said_of(200, Some(&body(false, "Not run."))), (Outcome::Failed, "Not run.".to_string()));
+        assert_eq!(said_of(200, None), (Outcome::Failed, "The web console answered 200, and nothing was said with it.".to_string()));
+        assert_eq!(said_of(409, None).0, Outcome::Failed);
+        assert_eq!(said_of(403, None), (Outcome::Failed, "The web console answered 403, and nothing was said with it.".to_string()));
+        assert_eq!(said_of(413, None).1, "Not sent: the request is larger than the web console takes.");
+        assert_eq!(said_of(423, None).1, "Not sent: the console is locked.");
+        // The answer's JSON is the web console's.
+        let read: Answer = serde_json::from_str(r#"{"ok":true,"message":"Done.","started":true}"#).unwrap();
+        assert_eq!(read, Answer { ok: true, message: "Done.".into(), started: true });
+        assert_eq!(serde_json::from_str::<Answer>("{}").unwrap(), Answer::default());
+    }
+
+    /// The page's controls are the service's words, each a button that
+    /// says what it does for the instance it is on, and the ones that end
+    /// something or cannot be taken back ask twice.
+    #[test]
+    fn a_control_is_drawn_for_each_word_the_service_lists_and_for_no_other() {
+        let of = |words: &[&str], phase: Phase, role: Role| controls(&can(words), phase, role).into_iter().map(|control| (control.word, control.label, control.sure.is_some(), control.ask)).collect::<Vec<_>>();
+        assert_eq!(of(&[], Phase::Idle, Role::None), []);
+        assert_eq!(of(&["form", "open"], Phase::Idle, Role::None), [("open", "Take an invitation for five minutes", false, Ask::of("open"))]);
+        assert_eq!(
+            of(&["void", "start"], Phase::Forming, Role::None),
+            [("start", "Start the epoch", false, Ask::of("start")), ("void", "Void what is formed", true, Ask::confirmed("void"))]
+        );
+        assert_eq!(of(&["decline", "accept", "code"], Phase::Invited, Role::None), [("decline", "Decline the invitation", false, Ask::of("decline"))]);
+        // The leader's page, and a member's: one word, and what it does for each.
+        assert_eq!(
+            of(&["void", "pause", "expel"], Phase::Running, Role::Leader),
+            [("pause", "Pause the epoch's work", false, Ask::of("pause")), ("void", "Void the epoch", true, Ask::confirmed("void"))]
+        );
+        assert_eq!(of(&["void", "resume", "expel"], Phase::Paused, Role::Leader)[0], ("resume", "Resume the epoch's work", false, Ask::of("resume")));
+        assert_eq!(
+            of(&["leave", "promote", "void", "pause"], Phase::Running, Role::Member),
+            [
+                ("pause", "Hold this instance's swarm turns", false, Ask::of("pause")),
+                ("promote", "Lead the epoch from here", true, Ask::confirmed("promote")),
+                ("leave", "Leave the epoch", true, Ask::of("leave")),
+                ("void", "Void the epoch", true, Ask::confirmed("void")),
+            ]
+        );
+        assert_eq!(of(&["leave", "promote", "void", "resume"], Phase::Suspended, Role::Member)[0], ("resume", "Take swarm turns again", false, Ask::of("resume")));
+        // A leader that hears no majority may void, and nothing else.
+        assert_eq!(of(&["void"], Phase::Running, Role::Leader).len(), 1);
+        assert_eq!(of(&["dismiss"], Phase::Ended, Role::Member), [("dismiss", "Put the epoch away", false, Ask::of("dismiss"))]);
+        // What ends something is drawn as that: a void and a leave. Taking the lead asks twice and ends nothing.
+        let grave = |words: &[&str], phase: Phase, role: Role| controls(&can(words), phase, role).into_iter().filter(|control| control.grave).map(|control| control.word).collect::<Vec<_>>();
+        assert_eq!(grave(&["leave", "promote", "void", "pause"], Phase::Running, Role::Member), ["leave", "void"]);
+        assert_eq!(grave(&["void", "start"], Phase::Forming, Role::None), ["void"]);
+        assert!(controls(&can(&["leave", "promote", "void"]), Phase::Running, Role::Member).iter().all(|control| !control.grave || control.sure.is_some()), "what ends something asks twice");
+        // A word of a later release is drawn as nothing, and a word the service does not list as nothing either.
+        assert_eq!(of(&["teleport"], Phase::Running, Role::Leader), []);
+        assert!(of(&["pause"], Phase::Running, Role::Leader).iter().all(|control| control.0 == "pause"));
+    }
+
+    /// What an invited operator may answer with follows the soul's
+    /// judgment: a refusal offers nothing, a judgment that is not in yet
+    /// offers nothing, and joining without the soul's plain allowance is
+    /// asked twice and said to the brain as what it is.
+    #[test]
+    fn a_charter_is_answered_by_what_the_soul_made_of_it() {
+        let may = can(&["decline", "accept"]);
+        assert_eq!(accept_control(&may, None), None, "the soul is being asked");
+        assert_eq!(accept_control(&may, Some(&verdict(VerdictWord::Refuse))), None, "a refusal is not waived");
+        let allow = accept_control(&may, Some(&verdict(VerdictWord::Allow))).unwrap();
+        assert_eq!((allow.label, allow.sure, allow.grave, allow.ask), ("Join the epoch", None, false, Ask::of("accept")));
+        let unsure = accept_control(&may, Some(&verdict(VerdictWord::Escalate))).unwrap();
+        assert_eq!((unsure.label, unsure.sure.is_some(), unsure.ask), ("Join on my word", true, Ask::with_text("accept", "confirm")));
+        let unjudged = accept_control(&may, Some(&verdict(VerdictWord::Unjudged))).unwrap();
+        assert_eq!((unjudged.label, unjudged.sure.is_some(), unjudged.ask), ("Join unjudged", true, Ask::with_text("accept", "unjudged")));
+        // Answered already, or no charter: no button, whatever the judgment.
+        assert_eq!(accept_control(&can(&["decline"]), Some(&verdict(VerdictWord::Allow))), None);
+        // And the line beside it says each case in words.
+        let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::Refuse)]
+            .into_iter()
+            .map(|word| judgment_line(word.map(verdict).as_ref()))
+            .collect();
+        assert!(lines[0].contains("before this instance's soul") && lines[1].contains("allows") && lines[2].contains("unsure") && lines[3].contains("not judged") && lines[4].contains("not the operator's to waive"));
+        assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 5);
+    }
+
+    /// A code is answered for the machine it is shared with, named by its
+    /// whole id; a member is removed by its name in the charter, from the
+    /// leader's page alone, and never the leader's own instance.
+    #[test]
+    fn a_row_names_its_machine_and_a_card_its_member() {
+        let row = Invitation { peer: "a1".repeat(32), name: "Aspen".into(), address: "192.0.2.111".into(), code: "042917".into(), asks_code: true, ..Invitation::default() };
+        assert_eq!(code_ask(&row, true), Ask { verb: "code".into(), names: vec!["a1".repeat(32)], confirmed: true, ..Ask::default() });
+        assert!(!code_ask(&row, false).confirmed);
+        let by_address = Invitation { peer: String::new(), address: "10.0.2.15:3447".into(), ..row.clone() };
+        assert_eq!(code_ask(&by_address, true).names, ["10.0.2.15:3447"]);
+
+        let this = This { role: Role::Leader, n: 0, ..This::default() };
+        let member = |n: u32, link: Link| Member { n, name: format!("m{n}"), link, ..Member::default() };
+        let may = can(&["void", "pause", "expel"]);
+        assert!(may_expel(&may, &this, &member(1, Link::Up)));
+        assert!(may_expel(&may, &this, &member(2, Link::Lost)), "a member that is not heard is the one to remove");
+        assert!(!may_expel(&may, &this, &member(0, Link::Own)), "the leader does not remove itself");
+        assert!(!may_expel(&may, &this, &member(3, Link::Out)), "it is out already");
+        assert!(!may_expel(&can(&["void"]), &this, &member(1, Link::Up)), "a leader that hears no majority removes nobody");
+        assert!(!may_expel(&may, &This { role: Role::Member, n: 2, ..This::default() }, &member(1, Link::Up)));
+        assert_eq!(expel_ask(&member(1, Link::Up)), Ask { verb: "expel".into(), names: vec!["m1".into()], confirmed: true, ..Ask::default() });
+    }
+
+    /// The form says what it lacks before anything is sent, and the bound
+    /// is never filled in for its operator.
+    #[test]
+    fn the_form_of_an_epoch_asks_for_every_part_and_fills_in_none() {
+        let whole = Form { name: " atlas ".into(), goal: "  Map the three archives.\nSay where they disagree. ".into(), bound: " 12 ".into(), machines: vec!["a1".repeat(32), "10.0.2.15".into()] };
+        assert_eq!(
+            form_ask(&whole),
+            Ok(Ask { verb: "form".into(), names: vec!["a1".repeat(32), "10.0.2.15".into()], name: "atlas".into(), text: "Map the three archives.\nSay where they disagree.".into(), number: 12, confirmed: false })
+        );
+        let lacking = |change: &dyn Fn(&mut Form)| {
+            let mut form = whole.clone();
+            change(&mut form);
+            form_ask(&form).unwrap_err()
+        };
+        assert_eq!(form_ask(&Form::default()).unwrap_err(), "The epoch has no name yet.");
+        assert_eq!(lacking(&|form| form.name = "two words".into()), "An epoch's name is one word.");
+        assert_eq!(lacking(&|form| form.goal = " \n ".into()), "The epoch has no goal yet.");
+        assert_eq!(lacking(&|form| form.goal = "語".repeat(GOAL_MAX + 1)), "The goal is longer than 2,000 characters.");
+        assert!(form_ask(&Form { goal: "語".repeat(GOAL_MAX), ..whole.clone() }).is_ok());
+        assert!(lacking(&|form| form.bound = String::new()).starts_with("The bound is not set"));
+        for no_number in ["0", "-3", "twelve", "1.5", "99999999999"] {
+            assert_eq!(lacking(&|form| form.bound = no_number.into()), "The bound is a whole number of swarm turns an hour, 1 or more.", "{no_number}");
+        }
+        assert_eq!(lacking(&|form| form.machines.clear()), "No machine is named for the epoch.");
+        assert_eq!(lacking(&|form| form.machines = (0..16).map(|n| format!("10.0.0.{n}")).collect()), "An epoch has 16 members at most, this instance among them.");
+        assert!(form_ask(&Form { machines: (0..15).map(|n| format!("10.0.0.{n}")).collect(), ..whole }).is_ok());
+        assert_eq!(Form::default().bound, "", "nothing is filled in");
+    }
+
+    /// The layout follows the room there is for text: the width over the
+    /// page's scale.
+    #[test]
+    fn the_layout_is_narrow_where_the_width_holds_768_pixels_of_text_or_fewer() {
+        assert_eq!(layout_for(1920.0, 1.0), Layout::Wide);
+        assert_eq!(layout_for(769.0, 1.0), Layout::Wide);
+        assert_eq!(layout_for(768.0, 1.0), Layout::Narrow);
+        assert_eq!(layout_for(390.0, 1.0), Layout::Narrow);
+        // Larger text needs more room: a window of 1100 pixels at a scale of 1.6 is 687 of text.
+        assert_eq!(layout_for(1100.0, 1.6), Layout::Narrow);
+        assert_eq!(layout_for(1300.0, 1.6), Layout::Wide);
+        // The scale is never under 1, and one that does not read is 1.
+        for scale in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(layout_for(800.0, scale), Layout::Wide, "{scale}");
+        }
+    }
+
+    /// Every state has a word of its own on the page: a reader who sees
+    /// no colour is told the same.
+    #[test]
+    fn every_state_is_said_in_a_word_of_its_own() {
+        fn distinct<const N: usize>(words: [&str; N]) {
+            assert!(words.iter().all(|word| !word.is_empty()));
+            assert_eq!(words.iter().collect::<std::collections::BTreeSet<_>>().len(), N, "{words:?}");
+        }
+        distinct([Phase::Off, Phase::Starting, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Running, Phase::Paused, Phase::Suspended, Phase::Ended].map(phase_word));
+        distinct([Role::None, Role::Leader, Role::Member].map(role_word));
+        distinct([Link::Own, Link::Up, Link::Lost, Link::Out].map(link_word));
+        distinct([Doing::Away, Doing::Idle, Doing::Turn, Doing::Tool].map(doing_word));
+        distinct([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known, PeerStanding::Busy].map(peer_word));
+        distinct(
+            [InviteStanding::Calling, InviteStanding::Pairing, InviteStanding::Paired, InviteStanding::Proposed, InviteStanding::Accepted, InviteStanding::Declined, InviteStanding::Failed].map(standing_word),
+        );
+        distinct([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(verdict_word));
+        distinct([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(judgment_word));
+        // A judgment that is not answered yet says nothing of joining.
+        assert!([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].into_iter().all(|word| !judgment_word(word).contains("joined")));
+        distinct([TaskState::Open, TaskState::Reported, TaskState::Declined].map(task_word));
+        distinct([End::None, End::Satisfied, End::Broken, End::Voided].map(end_word));
+        assert!([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known].into_iter().all(invitable) && !invitable(PeerStanding::Busy));
+    }
+
+    #[test]
+    fn names_spans_and_ids_read_as_an_operator_reads_them() {
+        let members = vec![Member { n: 0, name: "Embra".into(), ..Member::default() }, Member { n: 2, name: "Cerulean".into(), ..Member::default() }];
+        assert_eq!((name_of(&members, 2), name_of(&members, 1)), ("Cerulean".to_string(), "member 1".to_string()));
+        assert_eq!(to_whom(&members, &[]), "every member");
+        assert_eq!(to_whom(&members, &[2, 0, 5]), "Cerulean, Embra, member 5");
+
+        let at = |seconds: u64| span(1_000_000_000, 1_000_000_000 - seconds * 1_000).unwrap();
+        assert_eq!([at(0), at(59), at(119), at(120), at(7_199), at(7_200), at(172_799), at(172_800)], ["0 s", "59 s", "119 s", "2 min", "119 min", "2 h", "47 h", "2 days"]);
+        assert_eq!(span(1_000, 2_000), None, "a moment another machine's clock puts ahead of this one's");
+
+        assert_eq!(short_id(&"a1b2c3d4e5".repeat(6)), "a1b2c3d4");
+        assert_eq!(short_id("a1"), "a1");
+        assert_eq!(spelled("042917"), "0 4 2 9 1 7");
+        assert_eq!(spelled(""), "");
+    }
+}
