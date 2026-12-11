@@ -95,3 +95,47 @@ The display is a boot console: GRUB's menu, the boot log, the banner with the co
 - The fourteen patches on cog are carried, not upstream.
 - On a card without a GPU driver in the image, the display console's renderer uses Skia's GPU backend on a software GL. WebKit paints a page's layers with CPU threads and with GPU threads beside them, and draws a 2D canvas through Skia's GPU backend; without a GPU driver that backend runs on Mesa's software GL, and a display console's renderer was lost in its resource cache, on the renderer's main thread (WPE WebKit 2.50.5: the bounds check of the purgeable queue under `GrResourceCache::refAndMakeResourceMRU`, a resource without references that the queue did not hold). The display console leaves WebKit its default, and `embra.kioskpaint=cpu` asks WebKit for CPU painting alone (`WEBKIT_SKIA_ENABLE_CPU_RENDERING`) for one boot. That switch leaves a canvas where it was: WebKit accelerates a 2D canvas whatever it says (its setting `enable-2d-canvas-acceleration`, on by default, for a canvas of 128 by 129 pixels or more), and the terminal and the activity strip are canvases, drawn on the main thread. So the cache the renderer was lost in is in use on the display console with the switch or without it. The launcher takes that setting on its command line (`--enable-2d-canvas-acceleration=false`), and the display console does not pass it. On a card with a GPU driver in the image (AMD's and Intel's through Mesa; NVIDIA's through its own; a virtual machine's GPU that offers OpenGL, through Mesa) the console is drawn on the card's GPU, and Skia's GPU backend runs on the card's GL there; whether the fault occurs on that GL is not known.
 - QEMU's emulated Radeon (`-device ati-vga,model=rv100`) is not a display to start the image on: the kernel's `radeon` driver takes the card, and the kernel stops in the driver's mode setting before the OS starts. `nomodeset` on the kernel line starts that VM on the firmware's framebuffer. No hypervisor's default display is that card.
+
+## The licence's question and work that arrives by itself
+
+The licence's question holds what a console sends (`console_request`, `license::Gate::hold`). A swarm turn is started by the brain for work another instance sent and does not pass that gate. Should an instance whose question is open run it?
+
+**What exists.** No console forms or joins an epoch while the question is open: `/swarm` is not among the commands answered meanwhile (`license::ANSWERED_WHILE_OPEN`). An epoch that runs across an update whose text differs goes on: the runner starts swarm turns as before (`Runner::step`), and a reminder's or a scheduled job's turn is started the same way (`trigger_refusal` reads no licence). `/stop` is answered at the question.
+
+**Still open.** Whether such work waits, is declined in the OS's own words, or runs; and whether `/swarm pause` and `/swarm leave` are answered meanwhile.
+
+## An entry is judged under the state its author names
+
+The verdict on an entry is a function of the entry and of the state its author says it wrote under (`EpochState::verdict`). Nothing compares an author's stamps with its own earlier ones.
+
+**What exists.** A machine keeps what it knew to be settled across a start (`settled`, `Member::keep_settled`). One that took its epoch back after its swarm directory was lost takes the state each of its own entries names as they come back (`Member::note_stamp`), and writes under no earlier state than its last entry's.
+
+**Still open.** A machine whose store holds no mark is back at its charter until a member tells it more. What it writes meanwhile is in effect by that view: a machine the leader removed since is a member there, and its operator's void ends the epoch for every member that reads it. A rule that refuses an author whose stamps go back is not specified, and the operator's void has to stay writable on a machine that is behind.
+
+## The swarm service runs without a sandbox
+
+**What exists.** embrad starts `embra-swarmd` as a user and group of its own (3346), with no environment and `no_new_privs`; its directory is its own.
+
+**Still open.** It reads what any user of the machine may, and reaches every loopback port. A mount namespace or Landlock for it is not designed.
+
+## What the services trust on one machine
+
+**What exists.** The services' ports are bound to loopback and answer any process of the machine. `embra-trustd` mints the swarm service's certificate for any caller that names it, so a member's identity in an epoch is as strong as loopback. The swarm service takes any caller of `Attach` for the brain, whose greeting names the epoch an instance takes back, and any caller of `Control` for the operator.
+
+**Still open.** Mutual TLS between the services, each with a certificate for its one role, and the database's place in it.
+
+## A machine's key in two places
+
+An embraOS instance is its CA key, on STATE. A copy of STATE on another disk (a clone, a backup brought back on a second machine) is the same machine to every member of an epoch.
+
+**What exists.** A copy is handed no charter while the machine itself is heard at the member that would hand it or at any member it hears (`HANDED_BACK_AFTER_MS`, five minutes unheard, and `Member::named_able`), nor while it asks for the charter in the machine's name (the pull is refused for a member linked or heard). When both write, their members find two histories of that machine and it writes nothing more in the epoch.
+
+**Still open.** Nothing tells the two apart while the original is away for longer than the absence time: the copy that is handed the charter is the machine from then on. Whether a machine should bind its identity to something a copy does not carry (a TPM, the disk's own id) is not decided.
+
+## Two histories of a machine: what the members fold
+
+The members find a machine with two histories, every member is shown both, and that machine writes nothing more (`Member::take_entry`, `two_histories`). The fold of the epoch's state reads each member's own copy of every log, and does not look at whether an author was found with two.
+
+**What exists.** A machine writes a second history when a backup of its log is brought back, when its disk is copied and both run, or in the one case a machine that took its epoch back cannot tell: its newest entry reached a member it does not reach, and no member it reaches knows of it. Each member stops taking that machine's entries at the place the histories part; the other members' work goes on.
+
+**Still open.** The members that hold one history and those that hold the other fold different entries of that machine up to where they stopped. Where those entries carry what the state is made of (a claim, a promise, a removal), two members can hold two states of the epoch. They are not reconciled, and no rule picks one history.
