@@ -190,7 +190,7 @@ pub fn Open() -> impl IntoView {
                         view! {
                             <p class="sw-note">
                                 "None yet. An instance is heard when its swarm is switched on and it is on this network segment. \
-                                One that is not heard can be named by its address below."
+                                One that is not heard can be named by its address, or by its name under .local, below."
                             </p>
                         }.into_any()
                     } else {
@@ -229,7 +229,7 @@ pub fn Open() -> impl IntoView {
                     <div class="sw-field">
                         <span>"Machines, in the order the lead passes in after this instance"</span>
                         {move || if machines.with(Vec::is_empty) {
-                            view! { <p class="sw-hint">"None named yet: name one from the list, or by its address."</p> }.into_any()
+                            view! { <p class="sw-hint">"None named yet: name one from the list, by its address or by its name under .local."</p> }.into_any()
                         } else {
                             let count = machines.with(Vec::len);
                             view! {
@@ -250,8 +250,8 @@ pub fn Open() -> impl IntoView {
                             }.into_any()
                         }}
                         <div class="sw-inline">
-                            <input type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="192.0.2.17, 192.0.2.17:3400, 2001:db8::17 or fe80::…%eth1"
-                                aria-label="The address of a machine that is not heard"
+                            <input type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="192.0.2.17, 192.0.2.17:3400, 2001:db8::17, fe80::…%eth1 or orrery.local"
+                                aria-label="The address, or the name under .local, of a machine that is not heard"
                                 prop:value=move || address.get() on:input=move |e| address.set(event_target_value(&e))
                                 on:keydown=move |e: leptos::ev::KeyboardEvent| {
                                     if e.key() == "Enter" {

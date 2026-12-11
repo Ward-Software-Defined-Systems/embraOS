@@ -4,9 +4,16 @@
 //! responder (`responder.rs`) decides what is sent; this is its I/O. QEMU's
 //! user-network card is not answered on: the name would be announced where
 //! no other machine can reach it.
+//!
+//! The resolver's I/O is here too ([`ask`]): a question for another
+//! machine's name on every one of those cards, each from a socket of its
+//! own on any port but mDNS's, which joins no group and hears its answers
+//! alone.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +24,10 @@ use embra_swarm::time::Time;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
+use super::resolver;
 use super::responder::{Card, Console, Responder, Send, State, To};
 use super::wire::{self, Name};
+use socket2::{Domain, Protocol, Socket, Type};
 use crate::bus::{self, Family, Groups, Plan};
 use crate::config::{BusCards, Mdns};
 
@@ -198,6 +207,108 @@ pub async fn run(mdns: Mdns, which: BusCards, says: watch::Sender<Option<Says>>,
     }
 }
 
+/// What one question for a name came to: each address heard for it with
+/// the card it was heard on, in the order heard, and the cards it was asked
+/// on, as `eth1 over IPv4`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    pub addresses: Vec<(IpAddr, u32)>,
+    pub asked: Vec<String>,
+}
+
+/// Where a name's question goes from each card the bus is on: mDNS's group
+/// of the card's family on `port`, an IPv6 group with the card's scope.
+pub(crate) fn destinations(planned: &[bus::Card], port: u16) -> Vec<(bus::Card, SocketAddr)> {
+    let groups = Groups { v4: embra_boot::mdns::GROUP_V4, v6: embra_boot::mdns::GROUP_V6, port, hops: 255 };
+    planned.iter().map(|card| (card.clone(), bus::group_of(card.index, card.family, groups))).collect()
+}
+
+/// A socket for one question on one card: bound to the card, on a port the
+/// kernel gives, so that a responder answers it by unicast (RFC 6762 5.1);
+/// it joins no group.
+fn one_shot(card: &bus::Card) -> io::Result<UdpSocket> {
+    let socket = match card.family {
+        Family::V4 => {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.bind_device_by_index_v4(NonZeroU32::new(card.index))?;
+            socket.set_multicast_ttl_v4(255)?;
+            socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
+            socket
+        }
+        Family::V6 => {
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.set_only_v6(true)?;
+            socket.bind_device_by_index_v6(NonZeroU32::new(card.index))?;
+            socket.set_multicast_hops_v6(255)?;
+            socket.set_multicast_if_v6(card.index)?;
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+            socket
+        }
+    };
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Asks for `name` once on every card the bus would be on (QEMU's
+/// user-network card left out) and gathers the answers for `within`: the
+/// first IPv4 address heard ends the wait, since nothing heard later is
+/// taken before it. This machine's own mDNS may be off.
+pub async fn ask(name: &Name, which: &BusCards, port: u16, within: Duration, id: u16) -> Heard {
+    let planned = {
+        let which = which.clone();
+        tokio::task::spawn_blocking(move || look(&which)).await.unwrap_or_default().0
+    };
+    let question = wire::write(&resolver::question(name, id));
+    let (heard_tx, mut heard_rx) = mpsc::channel::<(u32, Vec<u8>)>(64);
+    let mut asked = Vec::new();
+    let mut listening = Vec::new();
+    for (card, to) in destinations(&planned, port) {
+        let socket = match one_shot(&card) {
+            Ok(socket) => socket,
+            Err(e) => {
+                tracing::warn!(card = %card.name, family = card.family.as_str(), error = %e, "no socket to ask for a name on this card");
+                continue;
+            }
+        };
+        if let Err(e) = socket.send_to(&question, to).await {
+            tracing::warn!(card = %card.name, family = card.family.as_str(), error = %e, "a name could not be asked for on this card");
+            continue;
+        }
+        asked.push(format!("{} over {}", card.name, card.family.as_str()));
+        let heard = heard_tx.clone();
+        listening.push(tokio::spawn(async move {
+            let mut buffer = vec![0u8; wire::MESSAGE_MAX + 1];
+            while let Ok((len, _)) = socket.recv_from(&mut buffer).await {
+                if len <= wire::MESSAGE_MAX && heard.send((card.index, buffer[..len].to_vec())).await.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    drop(heard_tx);
+    let mut addresses: Vec<(IpAddr, u32)> = Vec::new();
+    let deadline = tokio::time::sleep(within);
+    tokio::pin!(deadline);
+    while !addresses.iter().any(|(address, _)| address.is_ipv4()) {
+        tokio::select! {
+            () = &mut deadline => break,
+            got = heard_rx.recv() => {
+                let Some((card, bytes)) = got else { break };
+                let Ok(message) = wire::read(&bytes) else { continue };
+                for address in resolver::answers(&message, name, id) {
+                    if !addresses.contains(&(address, card)) {
+                        addresses.push((address, card));
+                    }
+                }
+            }
+        }
+    }
+    for task in listening {
+        task.abort();
+    }
+    Heard { addresses, asked }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +338,34 @@ mod tests {
         ]);
     }
 
+    /// A name's question goes once to each card and family the bus is on:
+    /// mDNS's IPv4 group, and its IPv6 group with the card's scope.
+    #[test]
+    fn a_names_question_goes_once_to_each_card_and_family() {
+        let planned = vec![
+            bus::Card { name: "eth1".into(), index: 3, family: Family::V4 },
+            bus::Card { name: "eth1".into(), index: 3, family: Family::V6 },
+            bus::Card { name: "eth2".into(), index: 4, family: Family::V6 },
+        ];
+        let to: Vec<(String, SocketAddr)> = destinations(&planned, 5353).into_iter().map(|(card, to)| (card.name, to)).collect();
+        assert_eq!(
+            to,
+            [
+                ("eth1".to_string(), "224.0.0.251:5353".parse().unwrap()),
+                ("eth1".to_string(), "[ff02::fb%3]:5353".parse().unwrap()),
+                ("eth2".to_string(), "[ff02::fb%4]:5353".parse().unwrap()),
+            ]
+        );
+    }
+
+    /// A question for a name on a machine that is not on a network is
+    /// asked nowhere and hears nothing.
+    #[tokio::test]
+    async fn a_name_is_asked_on_no_card_when_the_bus_is_on_none() {
+        let heard = ask(&Name::dotted("orrery.local").unwrap(), &BusCards::Off, 5353, Duration::from_secs(5), 7).await;
+        assert_eq!(heard, Heard::default());
+    }
+
     /// Two responders on one card hear each other's probe. Run by hand on a
     /// machine with a card that carries multicast: `EMBRA_BUS_CARD` names
     /// it.
@@ -244,5 +383,23 @@ mod tests {
         let mut buffer = [0u8; 1500];
         let (len, _) = tokio::time::timeout(Duration::from_secs(5), second.recv_from(&mut buffer)).await.expect("heard within five seconds").unwrap();
         assert_eq!(wire::read(&buffer[..len]).unwrap().questions[0].name, Name::dotted("orrery.local").unwrap());
+    }
+
+    /// A responder on a card answers a name's question asked on the same
+    /// card. Run by hand on a machine with a card that carries multicast:
+    /// `EMBRA_BUS_CARD` names it.
+    #[tokio::test]
+    #[ignore = "needs a card that carries multicast; EMBRA_BUS_CARD names it"]
+    async fn a_responder_answers_a_names_question_on_its_card() {
+        let name = std::env::var("EMBRA_BUS_CARD").expect("EMBRA_BUS_CARD names a card");
+        let which = BusCards::Named(vec![name]);
+        let card = bus::cards(&which).into_iter().find(|card| card.family == Family::V4).expect("the card is there");
+        let (says, _) = watch::channel(None);
+        let (_stop, stopped) = watch::channel(false);
+        let mdns = Mdns { name: "orrery.local".into(), port: 15_353, consoles: Vec::new() };
+        tokio::spawn(run(mdns, which.clone(), says, stopped, 1));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let heard = ask(&Name::dotted("orrery.local").unwrap(), &which, 15_353, Duration::from_secs(2), 0x4242).await;
+        assert!(heard.addresses.iter().any(|(address, at)| address.is_ipv4() && *at == card.index), "{heard:?}");
     }
 }

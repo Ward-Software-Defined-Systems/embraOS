@@ -129,9 +129,18 @@ fn place_of(text: &str, cards: &[Card]) -> Result<wire::Endpoint, String> {
 
 /// Whether a word is written as an address: no name an instance gives
 /// itself, and no id, has a dot, a colon, a percent sign or a bracket. Such
-/// a word is read as an address alone, and why it is none is said.
+/// a word is read as an address alone, and why it is none is said; a name
+/// under `.local` ([`local_name`]) is taken before it is.
 fn written_as_address(word: &str) -> bool {
     word.contains(['.', ':', '%', '['])
+}
+
+/// A word that is a name under `.local` (mDNS, experimental), in lower
+/// case: the service asks for the machine that answers to it on every card
+/// when the epoch is formed, and invites the address that answered.
+fn local_name(word: &str) -> Option<String> {
+    let name = word.to_ascii_lowercase();
+    embra_boot::names::local_name_ok(&name).then_some(name)
 }
 
 /// A machine's whole id as a word: its sixty-four hex digits. No instance's
@@ -146,15 +155,22 @@ fn whole_id(word: &str) -> Option<Vec<u8>> {
     hex::decode(word).ok()
 }
 
-/// A machine as the operator names one for an invitation: an address, the
-/// name an instance heard on the network gives itself, the first digits of
-/// its id, or its whole id. Refused with the fragment that says why.
+/// A machine as the operator names one for an invitation: an address, its
+/// name under `.local`, the name an instance heard on the network gives
+/// itself, the first digits of its id, or its whole id. Refused with the
+/// fragment that says why.
 fn invite_word(text: &str, cards: &[Card]) -> Result<(), String> {
+    if local_name(text).is_some() {
+        return Ok(());
+    }
     match place_of(text, cards) {
         Ok(_) => Ok(()),
         Err(why) if written_as_address(text) => Err(why),
         Err(_) if whole_id(text).is_some() || embra_swarm::charter::instance_name_ok(text) => Ok(()),
-        Err(_) => Err(format!("a machine is named as /swarm peers shows it, or by its address, like 192.0.2.17, 192.0.2.17:3400 or fe80::1%eth1: {} is neither", shown(text, 64))),
+        Err(_) => Err(format!(
+            "a machine is named as /swarm peers shows it, by its address, like 192.0.2.17, 192.0.2.17:3400 or fe80::1%eth1, or by its name under .local, like orrery.local: {} is none of them",
+            shown(text, 64)
+        )),
     }
 }
 
@@ -380,7 +396,7 @@ fn peers_text(deps: &Deps) -> String {
     if found.is_empty() {
         text.push_str(match deps.hub.standing() {
             Standing::Off(_) => "No instance is heard: the swarm is off on this one.",
-            _ => "No other embraOS instance is heard on the network. An instance is heard while its swarm is switched on, on a network that carries multicast between the two; one that is not heard is invited by its address.",
+            _ => "No other embraOS instance is heard on the network. An instance is heard while its swarm is switched on, on a network that carries multicast between the two; one that is not heard is invited by its address, or by its name under .local.",
         });
     } else {
         text.push_str("Heard on the network (what an instance says of itself is its claim until it is paired):");
@@ -518,6 +534,11 @@ fn invited(hub: &Hub, cards: &[Card]) -> Result<Vec<wire::InviteWhom>, String> {
     let found = hub.with_view(|view| view.peers.clone()).unwrap_or_default();
     let mut whom = Vec::new();
     for name in hub.invites() {
+        // A name under `.local` is the service's to ask for, on every card.
+        if let Some(local) = local_name(&name) {
+            whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Local(local)) });
+            continue;
+        }
         match place_of(&name, cards) {
             Ok(reach) => {
                 whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Address(reach)) });
@@ -540,7 +561,7 @@ fn invited(hub: &Hub, cards: &[Card]) -> Result<Vec<wire::InviteWhom>, String> {
         let machine = match (by_name.as_slice(), by_id.as_slice()) {
             ([one], _) => one,
             ([], [one]) => one,
-            ([], []) => return Err(format!("no instance heard on the network is called {name}. /swarm peers lists the ones that are; a machine that is not heard is named by its address")),
+            ([], []) => return Err(format!("no instance heard on the network is called {name}. /swarm peers lists the ones that are; a machine that is not heard is named by its address, or by its name under .local")),
             _ => return Err(format!("several instances heard are called {name}. Name the one meant by the first digits of its id, which /swarm peers shows")),
         };
         whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Machine(machine.id.clone())) });
@@ -627,7 +648,7 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
         Step::Show(Show::Invites) | Step::Invites(Invites::List) => {
             let invites = hub.invites();
             said(if invites.is_empty() {
-                "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by its address.".to_string()
+                "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows, by its address or by its name under .local.".to_string()
             } else {
                 format!("Named for the epoch formed next, in the order the lead passes in after this instance: {}. /swarm invite clear forgets them.", invites.join(", "))
             })
@@ -878,6 +899,30 @@ mod tests {
         wire::FoundPeer { id: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![192, 0, 2, last], scope: 0, port: 3347 }), open: true, ..Default::default() }
     }
 
+    /// A name under `.local` is a machine named for an invitation: kept as
+    /// it is typed, and handed to the service in lower case as that name,
+    /// which the service asks for on every card when the epoch is formed. A
+    /// word with a dot that is no such name is read as an address.
+    #[tokio::test]
+    async fn a_local_name_is_a_machine_named_for_an_invitation() {
+        let rig = Rig::new("local").await;
+        let (hub, link) = idle_hub();
+        let named = rig.run(&hub, "invite Orrery.local 192.0.2.20").await;
+        assert_eq!(named.text, "Named for the epoch formed next, in the order the lead passes in after this instance: Orrery.local, 192.0.2.20. /swarm form <name> <goal> forms it.");
+        let Done::Form { name, goal, bound } = rig.run_with(&hub, "form survey Map the three archives.", &SwarmSettings { bound: Some(20), ..Default::default() }).await else { panic!("the plan hands the forming back") };
+        let deps = Deps { hub: &hub, db: &rig.db, paths: &rig.paths };
+        let formed = form(&deps, &name, &goal, bound, None).await;
+        assert!(!formed.refused, "{}", formed.text);
+        let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
+        assert_eq!(
+            sent.invite.iter().map(|whom| whom.whom.clone().unwrap()).collect::<Vec<_>>(),
+            [wire::invite_whom::Whom::Local("orrery.local".into()), wire::invite_whom::Whom::Address(wire::Endpoint { ip: vec![192, 0, 2, 20], scope: 0, port: 3347 })]
+        );
+        let refused = rig.run(&hub, "invite orrery.lan").await;
+        assert!(refused.refused && refused.text.starts_with("Not run: /swarm invite."), "{}", refused.text);
+        assert!(hub.invites().is_empty());
+    }
+
     /// The switch is the operator's record on STATE, which embrad follows:
     /// on and off write it, say what follows, and say so when nothing
     /// changed.
@@ -928,11 +973,14 @@ mod tests {
         let peers = rig.run(&hub, "peers").await.text;
         assert!(peers.contains("\n- boreas  07070707  192.0.2.11  (takes an invitation now)") && peers.contains("\n- Embra  09090909  192.0.2.13"), "{peers}");
 
-        assert_eq!(rig.run(&hub, "invite").await.text, "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by its address.");
+        assert_eq!(rig.run(&hub, "invite").await.text, "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows, by its address or by its name under .local.");
         let named = rig.run(&hub, "invite boreas 192.0.2.20:3447").await;
         assert_eq!(named.text, "Named for the epoch formed next, in the order the lead passes in after this instance: boreas, 192.0.2.20:3447. /swarm form <name> <goal> forms it.");
         assert_eq!(rig.run(&hub, "invite BOREAS").await.text, "Not run: /swarm invite. A machine is named once, and BOREAS is named already.");
-        assert_eq!(rig.run(&hub, "invite two^words").await.text, "Not run: /swarm invite. A machine is named as /swarm peers shows it, or by its address, like 192.0.2.17, 192.0.2.17:3400 or fe80::1%eth1: two^words is neither.");
+        assert_eq!(
+            rig.run(&hub, "invite two^words").await.text,
+            "Not run: /swarm invite. A machine is named as /swarm peers shows it, by its address, like 192.0.2.17, 192.0.2.17:3400 or fe80::1%eth1, or by its name under .local, like orrery.local: two^words is none of them."
+        );
         rig.run(&hub, "invite 090909").await;
 
         let Done::Form { name, goal, bound } = rig.run_with(&hub, "form survey Map the three archives.", &SwarmSettings { bound: Some(20), ..Default::default() }).await else { panic!("the plan hands the forming back") };
@@ -978,7 +1026,7 @@ mod tests {
 
         // A name nobody heard has, and one that two have.
         rig.run(&hub, "invite zephyr").await;
-        assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. No instance heard on the network is called zephyr. /swarm peers lists the ones that are; a machine that is not heard is named by its address.");
+        assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. No instance heard on the network is called zephyr. /swarm peers lists the ones that are; a machine that is not heard is named by its address, or by its name under .local.");
         rig.run(&hub, "invite clear").await;
         rig.run(&hub, "invite embra").await;
         assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. Several instances heard are called embra. Name the one meant by the first digits of its id, which /swarm peers shows.");

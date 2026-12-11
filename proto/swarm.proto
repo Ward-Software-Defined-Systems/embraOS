@@ -687,6 +687,11 @@ message InviteWhom {
   oneof whom {
     bytes machine = 1;          // a machine that was found, by its id
     Endpoint address = 2;
+    // A machine by the name it answers to under .local (mDNS,
+    // experimental). The service asks for it on every card when the epoch
+    // is formed and invites the address that answered; the protocol core
+    // takes a machine by its id or its address alone.
+    string local = 3;
   }
 }
 

@@ -631,6 +631,20 @@ mod tests {
         assert_eq!(bound_or_on_ipv4(Ipv6Addr::UNSPECIFIED.into(), 3347, Ok).unwrap(), "[::]:3347".parse().unwrap());
     }
 
+    /// A form that names a machine under `.local` asks for it on every card
+    /// first, from the service itself: where no card is on a network there
+    /// is nowhere to ask, the operator is told so, and nothing is formed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_form_naming_a_machine_under_local_where_no_card_can_ask_forms_nothing() {
+        let ca = Ca::new("Aspen");
+        let mut machine = Machine::start("local", "Aspen", &ca).await;
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Local("orrery.local".to_string())) }];
+        let form = FormEpoch { name: "atlas".to_string(), goal: "Map the archives.".to_string(), bound: 12, frame: None, invite };
+        assert_eq!(machine.control(Control::Form(form)).await.unwrap_err(), "no card of this machine is on a network to ask for orrery.local on");
+        let after = machine.snapshot().await;
+        assert_eq!((after.phase, after.invitations.len()), (Phase::Idle as i32, 0), "nothing is formed");
+    }
+
     /// With the swarm off the service answers for mDNS alone: it takes no
     /// link (the links' port stays free), stores nothing (no directory is
     /// made), joins no bus and asks for no certificate (the swarm's loop,

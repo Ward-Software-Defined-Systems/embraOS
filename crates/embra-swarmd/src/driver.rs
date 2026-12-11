@@ -25,7 +25,7 @@ use embra_swarm::member::BrainReport;
 use embra_swarm::node::{DialTo, Do, Node, Parts, Stored};
 use embra_swarm::proto::{
     BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Endpoint, EntryRef, Envelope, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest,
-    SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down, brain_up,
+    SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down, brain_up, control_request::Control, invite_whom,
 };
 use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
 use prost::Message as _;
@@ -606,6 +606,7 @@ impl Driver {
                     Err(refused) => SendReply { at: None, refused },
                 });
             }
+            Ask::Control { request, reply } if names_a_machine_under_local(&request) => self.ask_for_names(request, reply),
             Ask::Control { request, reply } => {
                 let done = self.with_node(|node, now, wall, outs| node.control(now, wall, request, outs)).unwrap_or_else(|| Err("the swarm service is starting".to_string()));
                 let _ = reply.send(match done {
@@ -625,6 +626,33 @@ impl Driver {
                 let _ = reply.send((self.snapshot(), self.watch.subscribe()));
             }
         }
+    }
+
+    /// A form that names machines under `.local`: each name is asked for on
+    /// every card the bus would be on, away from the loop, and the form
+    /// comes back to it by address. A name nobody answers to refuses the
+    /// form, and nothing is formed.
+    fn ask_for_names(&mut self, request: ControlRequest, reply: oneshot::Sender<ControlReply>) {
+        let inputs = self.inputs.clone();
+        let which = self.config.bus.clone();
+        let port = self.config.mdns.as_ref().map_or(embra_boot::mdns::PORT, |mdns| mdns.port);
+        let mut id = [0u8; 2];
+        let _ = self.random.fill(&mut id);
+        let id = u16::from_le_bytes(id);
+        tokio::spawn(async move {
+            let asked = by_address(request, |name| {
+                let which = which.clone();
+                async move { crate::mdns::sockets::ask(&name, &which, port, NAME_ASKED_WITHIN, id).await }
+            });
+            match asked.await {
+                Ok(request) => {
+                    let _ = inputs.send(Input::Ask(Ask::Control { request, reply })).await;
+                }
+                Err(message) => {
+                    let _ = reply.send(ControlReply { ok: false, message, at: None });
+                }
+            }
+        });
     }
 
     fn handle(&mut self, input: Input) {
@@ -761,8 +789,108 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
     }
 }
 
+/// How long a name's question waits for its answers.
+const NAME_ASKED_WITHIN: Duration = Duration::from_millis(1500);
+
+/// Whether a form names a machine under `.local`, which is asked for
+/// before the form goes on.
+fn names_a_machine_under_local(request: &ControlRequest) -> bool {
+    matches!(&request.control, Some(Control::Form(form)) if form.invite.iter().any(|whom| matches!(whom.whom, Some(invite_whom::Whom::Local(_)))))
+}
+
+/// A form whose machines named under `.local` were asked for: each name
+/// in its place becomes the place that answered for it
+/// (`mdns::resolver::place_of`), at the links' port. The error is the
+/// sentence the form is refused with.
+async fn by_address<F, Fut>(mut request: ControlRequest, mut ask: F) -> Result<ControlRequest, String>
+where
+    F: FnMut(crate::mdns::wire::Name) -> Fut,
+    Fut: std::future::Future<Output = crate::mdns::sockets::Heard>,
+{
+    let Some(Control::Form(form)) = &mut request.control else { return Ok(request) };
+    for whom in &mut form.invite {
+        let Some(invite_whom::Whom::Local(name)) = &whom.whom else { continue };
+        let name = name.to_ascii_lowercase();
+        let Some(asked_for) = Some(&name).filter(|name| embra_boot::names::local_name_ok(name)).and_then(|name| crate::mdns::wire::Name::dotted(name)) else {
+            return Err(format!("{} is no name under .local", name.chars().take(64).collect::<String>()));
+        };
+        let heard = ask(asked_for).await;
+        let Some(place) = crate::mdns::resolver::place_of(&heard.addresses, embra_boot::swarm::LINK_PORT) else {
+            return Err(match heard.asked.as_slice() {
+                [] => format!("no card of this machine is on a network to ask for {name} on"),
+                [one] => format!("no machine answered to {name}, asked for on {one}; a machine answers to its name while its mDNS is on (/network mdns on there)"),
+                [rest @ .., last] => format!("no machine answered to {name}, asked for on {} and {last}; a machine answers to its name while its mDNS is on (/network mdns on there)", rest.join(", ")),
+            });
+        };
+        whom.whom = Some(invite_whom::Whom::Address(place));
+    }
+    Ok(request)
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::mdns::sockets::Heard;
+    use embra_swarm::proto::{FormEpoch, InviteWhom};
+    use invite_whom::Whom;
+
+    fn form_of(invite: Vec<Whom>) -> ControlRequest {
+        let invite = invite.into_iter().map(|whom| InviteWhom { whom: Some(whom) }).collect();
+        ControlRequest { control: Some(Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 6, frame: None, invite })) }
+    }
+
+    fn invited(request: ControlRequest) -> Vec<Whom> {
+        let Some(Control::Form(form)) = request.control else { panic!("a form") };
+        form.invite.into_iter().map(|whom| whom.whom.unwrap()).collect()
+    }
+
+    /// A form that names a machine under `.local` asks for the name once,
+    /// on every card (`mdns::sockets::destinations`), and goes on with the
+    /// place that answered in the name's place; the machines named
+    /// otherwise are as they were, and a form without a name asks nothing.
+    #[tokio::test]
+    async fn a_name_is_asked_once_on_every_card_and_becomes_an_invitation_by_address() {
+        let elsewhere = Endpoint { ip: vec![192, 0, 2, 20], scope: 0, port: 3447 };
+        let request = form_of(vec![Whom::Machine(vec![7; 32]), Whom::Local("Orrery.local".into()), Whom::Address(elsewhere.clone())]);
+        assert!(names_a_machine_under_local(&request));
+        let mut asked = Vec::new();
+        let heard = Heard { addresses: vec![(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5307)), 3), (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 17)), 3)], asked: vec!["eth1 over IPv4".into()] };
+        let done = by_address(request, |name| {
+            asked.push(name.text());
+            let heard = heard.clone();
+            async move { heard }
+        })
+        .await
+        .unwrap();
+        assert_eq!(asked, ["orrery.local"], "asked once, by the name in one case");
+        assert_eq!(invited(done), [Whom::Machine(vec![7; 32]), Whom::Address(Endpoint { ip: vec![192, 0, 2, 17], scope: 0, port: 3347 }), Whom::Address(elsewhere.clone())]);
+
+        let plain = form_of(vec![Whom::Address(elsewhere.clone())]);
+        assert!(!names_a_machine_under_local(&plain));
+        let done = by_address(plain, |_| async { panic!("nothing is asked") }).await.unwrap();
+        assert_eq!(invited(done), [Whom::Address(elsewhere)]);
+    }
+
+    /// A name nobody answers to refuses the form with the cards it was
+    /// asked on, and one that is no name under `.local` is asked nowhere.
+    #[tokio::test]
+    async fn a_name_nobody_answers_to_forms_nothing_and_names_the_cards_asked() {
+        let asked_on = |cards: &[&str]| Heard { addresses: Vec::new(), asked: cards.iter().map(|card| card.to_string()).collect() };
+        let refused = |heard: Heard| by_address(form_of(vec![Whom::Local("orrery.local".into())]), move |_| {
+            let heard = heard.clone();
+            async move { heard }
+        });
+        assert_eq!(
+            refused(asked_on(&["eth1 over IPv4", "eth1 over IPv6", "eth2 over IPv6"])).await.unwrap_err(),
+            "no machine answered to orrery.local, asked for on eth1 over IPv4, eth1 over IPv6 and eth2 over IPv6; a machine answers to its name while its mDNS is on (/network mdns on there)"
+        );
+        assert_eq!(
+            refused(asked_on(&["eth1 over IPv6"])).await.unwrap_err(),
+            "no machine answered to orrery.local, asked for on eth1 over IPv6; a machine answers to its name while its mDNS is on (/network mdns on there)"
+        );
+        assert_eq!(refused(asked_on(&[])).await.unwrap_err(), "no card of this machine is on a network to ask for orrery.local on");
+        let not_a_name = by_address(form_of(vec![Whom::Local("two words.local".into())]), |_| async { panic!("nothing is asked") }).await;
+        assert_eq!(not_a_name.unwrap_err(), "two words.local is no name under .local");
+    }
     use super::*;
 
     fn link_local(last: u16, card: u32) -> Endpoint {

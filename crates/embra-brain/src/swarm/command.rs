@@ -22,7 +22,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm peers               The embraOS instances heard on the network, and the machines this one was paired with.\n\
   /swarm open                Take an invitation for the next five minutes.\n\
   /swarm bound [<n>]         The swarm turns an hour each instance runs in an epoch formed here. Nothing is formed without it.\n\
-  /swarm invite <machine>…   Name the machines for the epoch formed next, by the name /swarm peers shows or by its address; blank lists them, clear forgets them. The lead passes in this order.\n\
+  /swarm invite <machine>…   Name the machines for the epoch formed next, by the name /swarm peers shows, by its address or by its name under .local; blank lists them, clear forgets them. The lead passes in this order.\n\
   /swarm order [<machine>…]  Put the machines named into another order, the one the lead passes in after this instance; blank shows the order.\n\
   /swarm form <name> <goal>  Form an epoch with this instance as its leader: the intelligence drafts the frame, then the machines are called.\n\
   /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not.\n\

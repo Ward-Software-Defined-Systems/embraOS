@@ -52,7 +52,8 @@ pub struct FormFields {
     pub goal: RwSignal<String>,
     pub bound: RwSignal<String>,
     /// The machines named, in their order: a machine heard by its whole
-    /// id, one that is not heard by its address.
+    /// id, one that is not heard by its address or by its name under
+    /// `.local`.
     pub machines: RwSignal<Vec<String>>,
     pub address: RwSignal<String>,
     pub judge: RwSignal<String>,

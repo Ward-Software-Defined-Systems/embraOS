@@ -1100,6 +1100,8 @@ impl Node {
                     invite.push(match &whom.whom {
                         Some(invite_whom::Whom::Machine(id)) => Invite::Machine(KeyFp::from_slice(id).ok_or("a machine's id is 32 bytes")?),
                         Some(invite_whom::Whom::Address(reach)) if reach_ok(reach) => Invite::Address(reach.clone()),
+                        // The service asks for a name before the form reaches the core.
+                        Some(invite_whom::Whom::Local(name)) => return Err(format!("{name} is a name under .local: the service asks for it before an epoch is formed")),
                         _ => return Err("a machine is invited by its id or by an address and a port".to_string()),
                     });
                 }
@@ -2098,6 +2100,21 @@ mod tests {
         assert_eq!(town.phase(2), Phase::Invited);
         town.hand(0, 2, Some(sealed));
         assert!(town.node(2).member().is_none(), "it holds an invitation");
+    }
+
+    /// A machine named under `.local` is the service's to ask for: a form
+    /// that reaches the core with one is refused, and nothing is formed.
+    #[test]
+    fn a_name_under_local_that_reaches_the_core_is_refused() {
+        let mut town = Town::new(2);
+        town.run(5_000);
+        let invite = vec![
+            InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) },
+            InviteWhom { whom: Some(invite_whom::Whom::Local("orrery.local".into())) },
+        ];
+        let refused = town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap_err();
+        assert_eq!(refused, "orrery.local is a name under .local: the service asks for it before an epoch is formed");
+        assert_eq!(town.phase(0), Phase::Idle);
     }
 
     /// A machine that took its epoch back and reaches nobody reads nothing

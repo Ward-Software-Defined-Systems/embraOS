@@ -290,7 +290,7 @@ pub struct Form {
     pub bound: String,
     /// The machines, in the order the lead passes in after this
     /// instance: a machine heard by its whole id, one that is not heard
-    /// by its address.
+    /// by its address or by its name under `.local`.
     pub machines: Vec<String>,
 }
 
