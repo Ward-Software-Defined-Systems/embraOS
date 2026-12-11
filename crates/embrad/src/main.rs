@@ -45,6 +45,7 @@ mod reconcile;
 mod net;
 mod wifi;
 mod supervisor;
+mod swarm;
 
 use anyhow::Result;
 use embra_boot::{BootMode, Cmdline, Release};
@@ -336,6 +337,9 @@ async fn run(cmdline: &Cmdline, mode: BootMode, built: Option<i64>) -> Result<St
     // of the brain's then finds a server that is coming, and waits for it,
     // where without a record it took this machine for one without embrad.
     supervisor.announce_model_server();
+    // The swarm service's too: the brain reads it for `/swarm` and the web
+    // console for the page.
+    supervisor.announce_swarm();
 
     // Start all services — this calls embra-trustd for soul verification
     // and HALTs the system if it fails. Any other startup failure comes

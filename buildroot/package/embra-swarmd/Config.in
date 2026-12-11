@@ -1,0 +1,6 @@
+config BR2_PACKAGE_EMBRA_SWARMD
+	bool "embra-swarmd"
+	help
+	  embraOS-Epoch-Swarm's service (experimental): the one program
+	  that talks to other embraOS instances. embrad starts it while
+	  the operator switched the swarm on, under an id of its own.

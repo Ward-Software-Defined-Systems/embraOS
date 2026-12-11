@@ -231,9 +231,11 @@ pub fn record_fatal_signals() {
 }
 
 /// The ports embraOS's own services listen on, each on this machine: the
-/// web console (3345), the database (8090), the native model's server
-/// (`embra_boot::native_model::PORT`), apid's REST port (8443), and apid,
-/// trustd and the brain (50000, 50001, 50002). Those three lie in the
+/// web console (3345), the swarm's page and bus (3346) and its links (3347),
+/// the database (8090), the native model's server
+/// (`embra_boot::native_model::PORT`), apid's REST port (8443), apid,
+/// trustd and the brain (50000, 50001, 50002), and the swarm service's
+/// loopback port (50003). The last four lie in the
 /// kernel's range of the ports it gives a client's connection (32768 to
 /// 60999 unless the machine says otherwise). A client that dials one of
 /// them while its service is not listening can be given that very port as
@@ -242,7 +244,18 @@ pub fn record_fatal_signals() {
 /// restarted brain was refused 50002 that way, `Address already in use`
 /// for a minute, while embrad's health check dialled it. The kernel gives a
 /// reserved port to no client.
-pub const LISTENED_PORTS: [u16; 7] = [3345, 8090, embra_boot::native_model::PORT, 8443, 50000, 50001, 50002];
+pub const LISTENED_PORTS: [u16; 10] = [
+    embra_boot::web::CONSOLE_PORT,
+    embra_boot::web::SWARM_PORT,
+    embra_boot::swarm::LINK_PORT,
+    8090,
+    embra_boot::native_model::PORT,
+    8443,
+    50000,
+    50001,
+    50002,
+    embra_boot::swarm::LOOPBACK_PORT,
+];
 
 /// The kernel's list of the ports it gives no client, under `/proc/sys`.
 pub const RESERVED_PORTS: &str = "net/ipv4/ip_local_reserved_ports";
@@ -391,7 +404,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("net/ipv4")).unwrap();
         std::fs::write(dir.join(RESERVED_PORTS), "\n").unwrap();
         reserve_listened_ports_in(&dir).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(RESERVED_PORTS)).unwrap(), "3345,8090,8091,8443,50000,50001,50002\n");
+        assert_eq!(std::fs::read_to_string(dir.join(RESERVED_PORTS)).unwrap(), "3345,3346,3347,8090,8091,8443,50000,50001,50002,50003\n");
         std::fs::remove_dir_all(&dir).unwrap();
         // A kernel without the file: an error, which the boot logs and goes on.
         assert!(reserve_listened_ports_in(&dir).is_err());

@@ -308,7 +308,7 @@ glibc-cross:
       file "$d/embra-init" | grep -q -E 'static-pie linked|statically linked' || {
         echo "ERROR: embra-init is not static: $(file "$d/embra-init")" >&2; exit 1; }
       file "$d/embra-init"
-      for bin in embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
+      for bin in embrad embra-apid embra-trustd embra-brain embra-console embra-web embra-swarmd wardsondb embra-update; do
         p="$d/$bin"
         test -x "$p" || { echo "ERROR: missing binary: $bin" >&2; exit 1; }
         file "$p" | grep -q 'interpreter /lib64/ld-linux-x86-64.so.2' || {
@@ -388,7 +388,7 @@ glibc-cross-aarch64:
     - |
       set -eu
       d=target/aarch64-unknown-linux-gnu/release
-      for bin in embra-init embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
+      for bin in embra-init embrad embra-apid embra-trustd embra-brain embra-console embra-web embra-swarmd wardsondb embra-update; do
         p="$d/$bin"
         test -x "$p" || { echo "ERROR: missing binary: $bin" >&2; exit 1; }
         file "$p" | grep -q 'ARM aarch64' || { echo "ERROR: $bin is not an aarch64 binary: $(file "$p")" >&2; exit 1; }
@@ -396,7 +396,7 @@ glibc-cross-aarch64:
       file "$d/embra-init" | grep -q -E 'static-pie linked|statically linked' || {
         echo "ERROR: embra-init is not static: $(file "$d/embra-init")" >&2; exit 1; }
       file "$d/embra-init"
-      for bin in embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update; do
+      for bin in embrad embra-apid embra-trustd embra-brain embra-console embra-web embra-swarmd wardsondb embra-update; do
         p="$d/$bin"
         file "$p" | grep -q 'interpreter /lib/ld-linux-aarch64.so.1' || {
           echo "ERROR: $bin does not name glibc's loader: $(file "$p")" >&2; exit 1; }

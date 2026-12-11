@@ -299,7 +299,7 @@ clean_output_of_another_libc "$BUILDROOT_DIR" "buildroot/configs/$BUILDROOT_DEFC
 # stand-in, and builds again (clean_packages_that_name_the_builder).
 clean_packages_that_name_the_builder "$BUILDROOT_DIR"
 (cd "$BUILDROOT_DIR" && \
-    for pkg in embrad embra-apid embra-trustd embra-brain embra-console embra-web wardsondb embra-update \
+    for pkg in embrad embra-apid embra-trustd embra-brain embra-console embra-web embra-swarmd wardsondb embra-update \
                embra-rust-toolchain embra-embedding-model git openssl libcurl openssh; do
         make "${pkg}-dirclean" 2>/dev/null || true
     done && \
@@ -315,7 +315,7 @@ clean_packages_that_name_the_builder "$BUILDROOT_DIR"
 # is not reached by the dirclean (remove_stale_package_dirs,
 # scripts/lib/image-common.sh).
 remove_stale_package_dirs "$BUILDROOT_DIR" embrad embra-apid embra-trustd embra-brain embra-console embra-web \
-    wardsondb embra-update embra-rust-toolchain embra-embedding-model
+    embra-swarmd wardsondb embra-update embra-rust-toolchain embra-embedding-model
 
 # A package whose patches under buildroot/patches/ changed builds again from
 # its tarball: Buildroot applies patches once, at extraction

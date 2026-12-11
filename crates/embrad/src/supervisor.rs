@@ -167,6 +167,10 @@ pub struct Supervisor {
     /// list above, kept by the reconcile loop's tick as the settings on
     /// STATE say (`native_model.rs`).
     model_server: crate::native_model::Keeper,
+    /// The swarm service (embraOS-Epoch-Swarm, experimental): no service
+    /// of the list above either, kept by the reconcile loop's tick while
+    /// the operator's setting on STATE says on (`swarm.rs`).
+    swarm: crate::swarm::Keeper,
 }
 
 impl Supervisor {
@@ -186,6 +190,7 @@ impl Supervisor {
             boot_stdio: None,
             services: Vec::new(),
             model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()).drafting(cmdline.native_draft()),
+            swarm: crate::swarm::Keeper::new(cmdline.swarm()),
             cmdline,
             kiosk: false,
             kiosk_card: None,
@@ -211,6 +216,19 @@ impl Supervisor {
     /// it from there.
     pub fn announce_model_server(&mut self) {
         self.model_server.announce();
+    }
+
+    /// One tick of the swarm service's keeper: the reconcile loop calls it
+    /// after the model server's.
+    pub async fn keep_swarm(&mut self) {
+        self.swarm.tick().await;
+    }
+
+    /// The swarm service's first record of the boot, before any service
+    /// starts: what the setting asks, nothing started yet
+    /// (`swarm::Keeper::announce`).
+    pub fn announce_swarm(&mut self) {
+        self.swarm.announce();
     }
 
     /// Register all embraOS services in dependency order: `start_all`
@@ -955,6 +973,9 @@ impl Supervisor {
         }
         // The model server after the brain, its one client.
         self.model_server.stop().await;
+        // The swarm service after the brain and the web console, its two
+        // clients.
+        self.swarm.stop().await;
     }
 
     /// The pids of the supervised children that are running: what the
@@ -965,6 +986,7 @@ impl Supervisor {
             .iter()
             .filter_map(|s| s.child.as_ref().and_then(|c| c.id()))
             .chain(self.model_server.pids())
+            .chain(self.swarm.pids())
             .collect()
     }
 
@@ -1250,7 +1272,7 @@ impl Supervisor {
 
 /// Whether a connection reached itself: its two ends are one address and
 /// one port, which a dial to a port nothing listens on can come to.
-fn reached_itself(local: Option<std::net::SocketAddr>, peer: Option<std::net::SocketAddr>) -> bool {
+pub(crate) fn reached_itself(local: Option<std::net::SocketAddr>, peer: Option<std::net::SocketAddr>) -> bool {
     local.is_some() && local == peer
 }
 
@@ -1756,7 +1778,7 @@ fn log_head(path: &Path) -> Option<String> {
 /// otherwise begin by erasing the one account of why. One run back and no
 /// further; the ephemeral tmpfs is small. A log that cannot be kept is no
 /// reason not to start: the rename is best effort, the create decides.
-fn service_log(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn service_log(path: &Path) -> std::io::Result<std::fs::File> {
     let mut kept = path.as_os_str().to_owned();
     kept.push(".prev");
     match std::fs::rename(path, &kept) {
@@ -2349,7 +2371,8 @@ mod web_token_tests {
     /// A supervisor in web mode over a token directory of the test's own.
     /// Every port a service is started on or a health check dials is one
     /// the kernel gives no client (`boot::LISTENED_PORTS`), the native
-    /// model's server's too, and the list names no other.
+    /// model's server's too and those the swarm service is started with
+    /// (its page's port is its bus's), and the list names no other.
     #[test]
     fn every_port_a_service_listens_on_is_given_to_no_clients_connection() {
         let mut sup = web_mode("ports");
@@ -2373,6 +2396,15 @@ mod web_token_tests {
                 }
             }
         }
+        let swarm = crate::swarm::swarm_args(&crate::swarm::Paths::os());
+        for pair in swarm.windows(2) {
+            match pair[0].as_str() {
+                "--link-port" | "--bus-port" => ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("embra-swarmd: {} {}", pair[0], pair[1]))),
+                "--grpc" => ports.insert(pair[1].parse::<std::net::SocketAddr>().unwrap_or_else(|_| panic!("embra-swarmd: --grpc {}", pair[1])).port()),
+                _ => false,
+            };
+        }
+        assert_eq!(embra_boot::web::SWARM_PORT, embra_boot::swarm::BUS_PORT, "the swarm page's port is the bus's number");
         assert_eq!(ports, crate::boot::LISTENED_PORTS.into_iter().collect(), "the ports the services listen on");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -666,6 +666,83 @@ mod tests {
         assert!(common.contains("\n    if [ -n \"$triple\" ] && [ ! -d \"$RUST_IN_TARGET/lib/rustlib/$triple\" ]; then\n"), "the rootfs's checks want the compiler of the image's triple");
     }
 
+    /// A program of the OS is named in nine places beside its crate, and a
+    /// place that lacks it says nothing: Buildroot drops a
+    /// `BR2_PACKAGE_*=y` line whose symbol it does not know and the build
+    /// succeeds, and a list of CI's that leaves a program out checks the
+    /// others. The programs are the recipes that install a file of the
+    /// workspace's release directory. Each is a member of the workspace,
+    /// sourced from `buildroot/Config.in`, selected by both defconfigs, in
+    /// the image script's two lists (the dirclean loop and
+    /// `remove_stale_package_dirs`) and in the three lists of CI's cross
+    /// jobs. The two that no boot starts by itself, the updater and the
+    /// swarm service, are what the image check refuses a root filesystem
+    /// without: a boot without one of the others says so itself.
+    #[test]
+    fn every_program_of_the_os_is_in_every_list_a_program_is_in() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut programs: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(repo.join("buildroot/package")).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            let Ok(recipe) = std::fs::read_to_string(entry.path().join(format!("{name}.mk"))) else { continue };
+            if !recipe.contains("_SITE = $(BR2_EXTERNAL_EMBRAOS_PATH)/../target/$(EMBRAOS_RUST_TARGET)/release\n") {
+                continue;
+            }
+            let place = if name == "embrad" { "sbin" } else { "usr/bin" };
+            assert!(recipe.contains(&format!("\t$(INSTALL) -D -m 0755 $(@D)/{name} $(TARGET_DIR)/{place}/{name}\n")), "{name}: its recipe installs /{place}/{name}");
+            programs.push(name);
+        }
+        programs.sort();
+        assert_eq!(programs, ["embra-apid", "embra-brain", "embra-console", "embra-swarmd", "embra-trustd", "embra-update", "embra-web", "embrad", "wardsondb"], "the programs the image carries");
+        assert_eq!(crate::swarm::PROGRAM, format!("/usr/bin/{}", crate::swarm::SERVICE_NAME), "the contract names the file the recipe installs");
+        assert!(programs.iter().any(|program| program == crate::swarm::SERVICE_NAME));
+
+        // The words of a shell statement from `start` to the end of its
+        // last continued line.
+        let words_after = |text: &str, path: &str, start: &str| -> Vec<String> {
+            let rest = text.split(start).nth(1).unwrap_or_else(|| panic!("{path}: no `{start}`"));
+            let mut words = Vec::new();
+            for line in rest.lines() {
+                let continued = line.trim_end().ends_with('\\');
+                let line = line.split("; do").next().unwrap_or(line);
+                words.extend(line.split_whitespace().filter(|word| *word != "\\").map(str::to_string));
+                if !continued {
+                    break;
+                }
+            }
+            words
+        };
+        let (manifest, sourced, script, ci) = (read("Cargo.toml"), read("buildroot/Config.in"), read("scripts/build-image.sh"), read(".gitlab-ci.yml"));
+        let cleaned = words_after(&script, "build-image.sh", "\n    for pkg in ");
+        let stale = words_after(&script, "build-image.sh", "\nremove_stale_package_dirs \"$BUILDROOT_DIR\" ");
+        let ci_lists: Vec<Vec<String>> = ci.split("      for bin in ").skip(1).map(|rest| rest.split("; do").next().unwrap().split_whitespace().map(str::to_string).collect()).collect();
+        assert_eq!(ci_lists.len(), 3, "CI's cross jobs read three lists of programs");
+        for program in &programs {
+            let symbol = format!("BR2_PACKAGE_{}", program.to_uppercase().replace('-', "_"));
+            assert!(manifest.contains(&format!("\n    \"crates/{program}\",\n")), "{program}: a member of the workspace");
+            assert!(read(&format!("buildroot/package/{program}/Config.in")).starts_with(&format!("config {symbol}\n")), "{program}: its Config.in declares {symbol}");
+            assert!(sourced.contains(&format!("\nsource \"$BR2_EXTERNAL_EMBRAOS_PATH/package/{program}/Config.in\"\n")), "{program}: sourced from buildroot/Config.in");
+            for defconfig in ["buildroot/configs/embraos_x86_64_defconfig", "buildroot/configs/embraos_aarch64_defconfig"] {
+                assert!(read(defconfig).contains(&format!("\n{symbol}=y\n")), "{program}: selected by {defconfig}");
+            }
+            assert!(cleaned.contains(program), "{program}: in the image script's dirclean loop");
+            assert!(stale.contains(program), "{program}: in the image script's remove_stale_package_dirs");
+            for (n, list) in ci_lists.iter().enumerate() {
+                assert!(list.contains(program), "{program}: in CI's list {} of programs", n + 1);
+            }
+        }
+        // CI names nothing else but the initramfs's init, which no recipe installs.
+        for list in &ci_lists {
+            let others: Vec<&String> = list.iter().filter(|name| !programs.contains(name)).collect();
+            assert!(others.is_empty() || others == ["embra-init"], "CI checks a program the image does not carry: {others:?}");
+        }
+        let checks = read("scripts/lib/image-common.sh");
+        for program in ["embra-update", crate::swarm::SERVICE_NAME] {
+            assert!(checks.contains(&format!("\n    [ -x \"$tgt/usr/bin/{program}\" ] ")), "the image check refuses a root filesystem without {program}");
+        }
+    }
+
     /// `clean_output_of_another_libc` (scripts/lib/image-common.sh), run on
     /// stand-in Buildroot trees: an output whose compiler was built for
     /// another C library than the defconfig names is removed whole and its

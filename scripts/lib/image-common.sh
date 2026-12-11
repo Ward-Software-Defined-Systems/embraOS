@@ -1301,6 +1301,10 @@ assert_rootfs_invariants() {
     [ -x "$tgt/usr/share/embra/udhcpc.script" ] \
         || reject_image "/usr/share/embra/udhcpc.script is missing or not executable in the rootfs (the overlay)"
     echo "network: /etc/resolv.conf -> /embra/ephemeral/resolv.conf, the udhcpc lease script present"
+    # The swarm service (embraOS-Epoch-Swarm, experimental): embrad starts it
+    # while the operator's setting says on. A dropped package symbol is silent.
+    [ -x "$tgt/usr/bin/embra-swarmd" ] \
+        || reject_image "/usr/bin/embra-swarmd is missing from the rootfs (BR2_PACKAGE_EMBRA_SWARMD)"
     # The updater: embrad runs it in a maintenance boot, the brain for the
     # operator's commands. A dropped package symbol is silent.
     [ -x "$tgt/usr/bin/embra-update" ] || {

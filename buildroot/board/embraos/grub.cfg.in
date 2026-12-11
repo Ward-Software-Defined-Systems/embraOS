@@ -262,6 +262,7 @@ submenu "Diagnostics" --id diagnostics {
         echo "  embra.native=0              no model server is started in this boot (native models, experimental)"
         echo "  embra.nativegpu=off         the model server runs a native model on the processor in this boot, never on a GPU"
         echo "  embra.nativedraft=on        the model server drafts tokens from a native model's own block in this boot (slower on a processor)"
+        echo "  embra.swarm=0               no swarm service is started in this boot (embraOS-Epoch-Swarm, experimental)"
         echo "  embra.loginreset=1          the console passphrase is forgotten at this boot: the next console is asked to set one"
         echo "  embra.mode=update|backup|restore|encrypt|passphrase   a maintenance boot instead of the services"
         echo "  embra.esp=<identifier>      the partition whose disk the slot, STATE and DATA are taken from (this menu names its own: Boot state shows it)"

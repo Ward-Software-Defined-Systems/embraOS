@@ -456,6 +456,23 @@ impl Cmdline {
         native
     }
 
+    /// `embra.swarm=0`: no swarm service is started in this boot
+    /// (embraOS-Epoch-Swarm, experimental), whatever the operator's setting
+    /// on STATE says: the service listens to other machines, and this is the
+    /// way to a boot that does not. The last `1` or `0` wins, any other
+    /// value is ignored, and without one the setting decides.
+    pub fn swarm(&self) -> bool {
+        let mut swarm = true;
+        for t in &self.tokens {
+            match t.as_str() {
+                "embra.swarm=1" => swarm = true,
+                "embra.swarm=0" => swarm = false,
+                _ => {}
+            }
+        }
+        swarm
+    }
+
     /// `embra.nativegpu=off`: the model server runs a model on the processor
     /// in this boot, never on a GPU, the way out when a GPU's driver or its
     /// memory fails a native model. `on`, or no word, lets embrad take the
@@ -633,6 +650,18 @@ mod tests {
         assert!(!Cmdline::parse("embra.gpu=0").gpu_modules());
         assert!(Cmdline::parse("embra.gpu=0 embra.gpu=1").gpu_modules(), "the last word wins");
         assert!(Cmdline::parse("embra.gpu=off").gpu_modules(), "a value that is neither is ignored");
+    }
+
+    #[test]
+    fn embra_swarm_0_starts_no_swarm_service_and_the_last_word_wins() {
+        assert!(Cmdline::parse("console=ttyS0 quiet").swarm(), "without the knob the setting decides");
+        assert!(!Cmdline::parse("embra.swarm=0").swarm());
+        assert!(Cmdline::parse("embra.swarm=0 embra.swarm=1").swarm());
+        assert!(!Cmdline::parse("embra.swarm=1 quiet embra.swarm=0").swarm());
+        assert!(Cmdline::parse("embra.swarm=off embra.swarm=").swarm(), "any other value is ignored");
+        // The boot menu's list of knobs names it.
+        let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
+        assert!(menu.contains("echo \"  embra.swarm=0 "), "the boot menu's list of knobs");
     }
 
     #[test]

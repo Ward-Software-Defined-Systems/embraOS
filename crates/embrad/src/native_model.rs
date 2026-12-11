@@ -540,7 +540,7 @@ fn last_log_line(log: &Path) -> Option<String> {
 
 /// Cut the log back to its end when it passed [`LOG_MAX`]. The server
 /// appends, so what it writes next follows what is kept.
-fn trim_log(log: &Path) {
+pub(crate) fn trim_log(log: &Path) {
     use std::io::{Read, Seek, SeekFrom, Write};
     let Ok(len) = std::fs::metadata(log).map(|m| m.len()) else { return };
     if len <= LOG_MAX {
