@@ -277,8 +277,22 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// The epoch's first session.
     pub(crate) fn session(&self) -> String {
         session_name(&self.epoch)
+    }
+
+    /// The epoch's `n`th session. It has one until that one no longer
+    /// fits the model's context window, and goes on in the next: the
+    /// second is `epoch-<id>-2`.
+    pub(crate) fn session_no(&self, n: u32) -> String {
+        if n <= 1 { self.session() } else { format!("{}-{n}", self.session()) }
+    }
+
+    /// Whether `name` is a session of this epoch's.
+    pub(crate) fn is_session(&self, name: &str) -> bool {
+        let first = self.session();
+        name == first || name.strip_prefix(&first).and_then(|rest| rest.strip_prefix('-')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 

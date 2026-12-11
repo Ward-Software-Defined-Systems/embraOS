@@ -24,6 +24,9 @@ pub(crate) struct CharterView {
     pub goal: String,
     /// The members' names, by their number.
     pub members: Vec<String>,
+    /// Each member's soul seal as it joined, in hex: what its clearance of
+    /// this charter was given by.
+    pub souls: Vec<String>,
     /// Who leads which term, as numbers of `members`.
     pub order: Vec<u32>,
     /// Swarm turns an hour, for each instance.
@@ -37,6 +40,7 @@ impl CharterView {
     pub(crate) fn read(bytes: &[u8]) -> Result<Self, String> {
         let charter = Charter::decode(bytes).map_err(|e| format!("the charter cannot be read ({e})"))?;
         let members: Vec<String> = charter.members.iter().map(|member| member.instance.clone()).collect();
+        let souls: Vec<String> = charter.members.iter().map(|member| hex::encode(&member.soul_sha256)).collect();
         if members.is_empty() {
             return Err("the charter names no member".to_string());
         }
@@ -49,6 +53,7 @@ impl CharterView {
             name: charter.name,
             goal: charter.goal,
             members,
+            souls,
             order: charter.order,
             bound: charter.turn_bound,
             frame: charter.frame.unwrap_or_default(),

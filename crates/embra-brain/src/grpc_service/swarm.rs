@@ -28,11 +28,16 @@ use super::{check_session_provider, PendingSessionDelete, ServiceCtx};
 use crate::brain::Message;
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
-use crate::sessions::{EpochTag, SessionManager, SessionState};
+use crate::sessions::{EpochTag, SessionManager, SessionState, SessionStore};
 use crate::swarm::act::{self, Deps, Done, Paths};
+use crate::provider::ir::{EarlyStopReason, TurnOutcome};
+use crate::provider::ProviderKind;
 use crate::swarm::command::{self, Action, Facts, Invites, NotAForm};
-use crate::swarm::hub::{Hub, Seat};
-use crate::swarm::{texts, Off, Pause, Place, Role, Standing, SESSION_PREFIX};
+use crate::swarm::hub::{Arrival, Hub, Seat, Sent};
+use crate::swarm::view::View;
+use crate::swarm::{kinds, texts, MsgId, Off, Pause, Place, Role, Standing, SwarmTurn, ToolPolicy, SESSION_PREFIX};
+use embra_common::proto::swarm as wire;
+use embra_swarm::frame as rules;
 
 /// What `/swarm` works on, from a console's stream or from the swarm
 /// page's call: the brain's hub and the service's own state.
@@ -262,7 +267,7 @@ pub(super) fn held(hub: &Hub, command: &str, args: &str) -> Option<String> {
             let mut words = args.split_whitespace();
             match (words.next(), words.next()) {
                 (Some("delete"), Some(_)) if running => Some(texts::held("/sessions delete", &place.epoch, &session)),
-                (Some("delete"), Some(name)) if name == session => Some(texts::held_own_session(&place.epoch, &session)),
+                (Some("delete"), Some(name)) if place.is_session(name) => Some(texts::held_own_session(&place.epoch, name)),
                 _ => None,
             }
         }
@@ -271,6 +276,29 @@ pub(super) fn held(hub: &Hub, command: &str, args: &str) -> Option<String> {
 }
 
 // ----- the session an instance works in
+
+/// The session of `place`'s epoch that its turns are saved in now, and
+/// whether it is there: the first, `epoch-<id>`, until that one no longer
+/// fit the model's context window and the epoch went on in the next
+/// ([`Runner::roll_over`]).
+async fn newest_session(store: &SessionStore, place: &Place) -> Result<(String, bool), String> {
+    let there = |name: String| async move {
+        let exists = store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))?;
+        Ok::<_, String>((name, exists))
+    };
+    let (mut newest, exists) = there(place.session()).await?;
+    if !exists {
+        return Ok((newest, false));
+    }
+    for n in 2.. {
+        let (next, exists) = there(place.session_no(n)).await?;
+        if !exists {
+            break;
+        }
+        newest = next;
+    }
+    Ok((newest, true))
+}
 
 /// The pause before a move that could not be made is tried again.
 pub(super) const MOVE_RETRY: Duration = Duration::from_secs(5);
@@ -371,12 +399,11 @@ impl Mover {
         if self.hub.standing() != Standing::Running(place.clone()) {
             return Ok(());
         }
-        let session = place.session();
         let (store, active) = {
             let mgr = self.sessions.read().await;
             (mgr.store(), mgr.active_session.clone())
         };
-        let exists = store.session_exists(&session).await.map_err(|why| format!("session '{session}' could not be checked ({why})"))?;
+        let (session, exists) = newest_session(&store, place).await?;
         let tag = if exists { store.get_meta(&session).await.map_err(|why| format!("session '{session}' could not be read ({why})"))?.and_then(|meta| meta.epoch) } else { None };
         // Its operator paused this instance, and a brain before this one
         // was told: the pause holds. The standing follows, and that is
@@ -423,7 +450,7 @@ impl Mover {
                 .map_err(|why| format!("session '{session}' could not be written ({why})"))?;
             store.reattach(&session).await.map_err(|why| format!("session '{session}' could not be attached ({why})"))?
         } else {
-            let tag = EpochTag { id: place.epoch.clone(), role: place.role, came_from, ended: None, paused: false };
+            let tag = EpochTag { id: place.epoch.clone(), role: place.role, came_from, ended: None, paused: false, led: None };
             store.create_for_epoch(tag).await.map_err(|why| format!("session '{session}' could not be made ({why})"))?;
             Vec::new()
         };
@@ -447,16 +474,13 @@ impl Mover {
         if self.hub.standing() != Standing::Paused(place.clone(), Pause::Here) {
             return Ok(());
         }
-        let session = place.session();
         let (store, active) = {
             let mgr = self.sessions.read().await;
             (mgr.store(), mgr.active_session.clone())
         };
         // The consoles are elsewhere already: a pause that was set while
         // the service was away, or before the brain was seated.
-        if active.as_deref() != Some(session.as_str()) {
-            return Ok(());
-        }
+        let Some(session) = active.filter(|name| place.is_session(name)) else { return Ok(()) };
         let came_from = store.get_meta(&session).await.ok().flatten().and_then(|meta| meta.epoch).and_then(|tag| tag.came_from);
         let _ = store.detach(&session).await;
         self.back(&session, came_from, texts::stepped_out(&place.epoch)).await;
@@ -492,6 +516,690 @@ impl Mover {
                 self.bus.moved(Moved { why: format!("{why} No session is attached now: /switch <name> or /new <name>."), session: None, history: Vec::new(), status });
             }
         }
+    }
+}
+
+// ----- swarm turns
+
+/// A swarm turn, as the turn handler is handed it (`turn::Handed::Swarm`):
+/// a turn of the intelligence's that nobody typed.
+pub(super) struct Job {
+    /// What the model reads in place of the row the turn is saved under:
+    /// the block of the work.
+    pub(super) model_text: String,
+    /// What the tool dispatcher is told of the turn.
+    pub(super) policy: SwarmTurn,
+    /// A turn that a failed model call cuts is run once more.
+    again: bool,
+    /// How the turn ended, said by the turn after its save.
+    report: std::sync::Mutex<Option<Report>>,
+}
+
+impl Job {
+    fn new(model_text: String, policy: SwarmTurn, again: bool) -> Self {
+        Job { model_text, policy, again, report: std::sync::Mutex::new(None) }
+    }
+
+    /// The turn's own word on how it ended.
+    pub(super) fn ended(&self, report: Report) {
+        *self.report.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report);
+    }
+
+    fn report(&self) -> Option<Report> {
+        self.report.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+}
+
+/// How a swarm turn ended. A turn that did not get as far as its save
+/// leaves none: it could not be run.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Report {
+    pub(super) outcome: TurnOutcome,
+    /// The provider's word for why it refused, or blocked the prompt.
+    pub(super) category: Option<String>,
+    /// The turn's final answer: the text of its last model call, and where
+    /// that had none, all the turn's text.
+    pub(super) answer: String,
+    /// The tools the turn ran, by name.
+    pub(super) tools: Vec<String>,
+    pub(super) saved: bool,
+    /// What the intelligence sent itself in the turn.
+    pub(super) sent: Vec<Sent>,
+}
+
+/// The swarm's hub hears of a turn for as long as this lives: every turn
+/// on this instance, whoever started it.
+pub(super) struct TurnOnTheHub<'a> {
+    hub: &'a Hub,
+    saved: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> TurnOnTheHub<'a> {
+    pub(super) fn begin(hub: &'a Hub) -> Self {
+        hub.set_in_turn(true);
+        TurnOnTheHub { hub, saved: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// The turn is in the session's history.
+    pub(super) fn saved(&self) {
+        self.saved.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn was_saved(&self) -> bool {
+        self.saved.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for TurnOnTheHub<'_> {
+    fn drop(&mut self) {
+        self.hub.set_in_turn(false);
+        self.hub.turn_over(self.was_saved());
+    }
+}
+
+/// Whether a turn that ended this way ended at the end of the model's
+/// context window: the provider's own word for it, and on a native model
+/// an answer that stopped at its length (a turn sends that server no
+/// limit of its own, and the server stops an answer that fills the
+/// window).
+fn at_the_window(outcome: TurnOutcome, provider: ProviderKind) -> bool {
+    use crate::provider::openai_compat::OpenAiCompatPreset;
+    match outcome {
+        TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => true,
+        TurnOutcome::MaxTokens => matches!(provider.wire(), crate::provider::Wire::OpenAiCompat(OpenAiCompatPreset::Native)),
+        _ => false,
+    }
+}
+
+/// What a swarm turn's end is said with on the consoles, where the
+/// operator's words for it would name what no console does for a swarm
+/// turn (`/continue`, a new session). `None`: the words of every turn.
+pub(super) fn end_notice(job: &Job, outcome: TurnOutcome, provider: ProviderKind) -> Option<String> {
+    let once_more = if job.again { "the swarm runs it once more" } else { "it is not run again, and whoever sent the work is told" };
+    if at_the_window(outcome, provider) {
+        return Some(if job.again {
+            "This swarm turn stopped at the end of the model's context window: the epoch's session no longer fits it. The epoch goes on in a new session of its own, where this turn is run once more.".to_string()
+        } else {
+            "This swarm turn stopped at the end of the model's context window, in a session of the epoch's that had just begun: what it wrote is sent on as it is, cut.".to_string()
+        });
+    }
+    match outcome {
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed) => Some(format!("This swarm turn was cut by a failed model call (the error is above). Its row and the reply so far are saved; {once_more}.")),
+        TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded) => {
+            Some(format!("This swarm turn was cut: the model server closed the stream before the reply was finished. Its row and the reply so far are saved; {once_more}."))
+        }
+        _ => None,
+    }
+}
+
+/// What a swarm turn's end comes to for the work it was started for.
+#[derive(Debug, Clone, PartialEq)]
+enum Verdict {
+    /// The turn's answer is sent as the work's answer.
+    Answer(String),
+    /// The intelligence answered the work itself in the turn, with
+    /// `swarm_send`: nothing more is sent.
+    Answered,
+    /// A failed model call cut it: it is run once more.
+    Again,
+    /// It ended at the end of the context window: it is run once more, in
+    /// a new session of the epoch's.
+    RollOver,
+    /// The work is declined in the brain's own words, with why. `stalls`:
+    /// no turn could be run at all, and the next one is not tried at once.
+    Decline { why: String, stalls: bool },
+}
+
+/// The verdict on a turn that was started for work `id`, in its `attempt`.
+/// `said` is the last error the turn sent its sink: why it could not be
+/// run, when it left no report.
+fn verdict(id: MsgId, report: Option<&Report>, said: Option<&str>, attempt: u32, provider: ProviderKind) -> Verdict {
+    let Some(report) = report else {
+        return Verdict::Decline { why: format!("a turn could not be run for it here: {}", act::sentence(said.unwrap_or("no reason was given"))), stalls: true };
+    };
+    // An answer the intelligence sent is its own word, however the turn ended after it.
+    let answers = [rules::ANSWER, rules::REPORT, rules::DECLINE];
+    if report.sent.iter().any(|sent| sent.re == Some(id) && answers.contains(&sent.kind.as_str())) {
+        return Verdict::Answered;
+    }
+    let answer = || if report.answer.trim().is_empty() { texts::no_answer(&report.tools) } else { report.answer.trim().to_string() };
+    let first = attempt <= 1;
+    match report.outcome {
+        _ if at_the_window(report.outcome, provider) && first => Verdict::RollOver,
+        TurnOutcome::EndTurn => Verdict::Answer(answer()),
+        TurnOutcome::MaxTokens | TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => Verdict::Answer(format!("{}\n\n{}", answer(), texts::CUT_AT_LENGTH)),
+        TurnOutcome::EarlyStop(EarlyStopReason::Refusal | EarlyStopReason::PromptBlocked) => {
+            let category = report.category.as_deref().map(|category| format!(" (category: {})", texts::shown(category, 80))).unwrap_or_default();
+            Verdict::Decline { why: format!("the provider of this instance's model refused the request{category}. No other model was asked."), stalls: false }
+        }
+        TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => Verdict::Decline { why: "this instance's operator stopped the turn.".to_string(), stalls: false },
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) | TurnOutcome::ToolUse | TurnOutcome::Pause if first => Verdict::Again,
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) | TurnOutcome::ToolUse | TurnOutcome::Pause => {
+            Verdict::Decline { why: "the model call of its turn failed, twice.".to_string(), stalls: false }
+        }
+        TurnOutcome::EarlyStop(reason) => Verdict::Decline { why: format!("the provider of this instance's model stopped the reply early ({reason:?})."), stalls: false },
+    }
+}
+
+/// `text` as a message of at most `max` bytes: cut at a character, with a
+/// line that says so, when it is longer.
+fn within(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let note = format!("\n[cut here: the answer was {} bytes, and a message of this kind holds {max}]", text.len());
+    let mut end = max.saturating_sub(note.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{note}", &text[..end])
+}
+
+/// One message of the epoch with its texts owned, for a block's list.
+struct Listed {
+    id: MsgId,
+    kind: String,
+    from: String,
+    to: String,
+    re: Option<MsgId>,
+    body: String,
+}
+
+impl Listed {
+    fn of_entry(view: &View, entry: &wire::WireEntry) -> Option<Listed> {
+        let at = entry.at.as_ref()?;
+        Some(Listed { id: MsgId::of(at), kind: entry.kind.clone(), from: view.name_of(at.author), to: view.to_of(&entry.to), re: entry.re.as_ref().map(MsgId::of), body: String::from_utf8_lossy(&entry.preview).into_owned() })
+    }
+
+    fn of_arrival(view: &View, arrival: &Arrival) -> Listed {
+        Listed { id: arrival.id, kind: arrival.kind.clone(), from: arrival.from_name.clone(), to: view.to_of(&arrival.to), re: arrival.re, body: arrival.body.clone() }
+    }
+
+    fn msg(&self) -> texts::Msg<'_> {
+        texts::Msg { id: self.id, kind: &self.kind, from: &self.from, to: &self.to, re: self.re, body: &self.body }
+    }
+}
+
+/// The newest messages of the work before `before`, newest first.
+fn recent(view: &View, before: Option<MsgId>) -> Vec<Listed> {
+    view.work().rev().filter(|entry| entry.at.as_ref().map(MsgId::of) != before).take(texts::RECENT_MAX + 1).filter_map(|entry| Listed::of_entry(view, entry)).collect()
+}
+
+/// The tasks nobody answered, each with what became of its member.
+fn open_tasks(view: &View) -> Vec<(MsgId, String, String)> {
+    crate::swarm::hub::tasks_of(view)
+        .into_iter()
+        .filter(|task| task.state == "waiting")
+        .map(|task| {
+            let gone: Vec<String> = task
+                .to
+                .iter()
+                .filter_map(|member| view.members.iter().find(|row| row.member == *member))
+                .filter_map(|row| match row.link() {
+                    wire::MemberLink::Out => Some(format!("{} is no member any more", row.name)),
+                    wire::MemberLink::Lost => Some(format!("{} is not heard", row.name)),
+                    wire::MemberLink::Own | wire::MemberLink::Up => None,
+                })
+                .collect();
+            let state = if gone.is_empty() { "waiting".to_string() } else { format!("waiting; {}", gone.join(", ")) };
+            (task.id, view.to_of(&task.to), state)
+        })
+        .collect()
+}
+
+/// What a swarm turn is run for.
+#[derive(Debug, Clone, PartialEq)]
+enum Work {
+    /// The leader's turn when it comes to lead in `term`.
+    Lead { term: u64 },
+    /// What arrived at the leader since its last turn; `waiting` more came
+    /// with it than one turn takes.
+    Reports { batch: Vec<Arrival>, waiting: usize },
+    /// One piece of work at a member, and what else arrived for it that
+    /// starts no turn of its own.
+    Task { arrival: Arrival, beside: Vec<MsgId> },
+}
+
+impl Work {
+    /// What the attempts of this work are counted under.
+    fn key(&self) -> MsgId {
+        match self {
+            Work::Lead { term } => MsgId { author: u32::MAX, seq: *term },
+            Work::Reports { batch, .. } => batch.first().map_or(MsgId { author: u32::MAX, seq: 0 }, |arrival| arrival.id),
+            Work::Task { arrival, .. } => arrival.id,
+        }
+    }
+}
+
+/// What the runner does after a look.
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// Looks again at once: something was done.
+    Again,
+    /// Waits for the hub to stir or the gate to be given back.
+    Wait,
+    /// Waits as for [`Next::Wait`], and looks again at this time at the latest.
+    At(tokio::time::Instant),
+}
+
+/// How long the runner waits before it looks again while something that
+/// stirs nothing holds it: a question a console was asked.
+pub(super) const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// And before it tries again after a turn that could not be run at all.
+pub(super) const STALL_RETRY: Duration = Duration::from_secs(60);
+
+/// Runs the swarm's turns: the turns of this instance's intelligence that
+/// nobody typed. One runs for the life of the brain.
+///
+/// A swarm turn runs when the epoch's work goes on here, the brain is
+/// seated in the epoch's session, there is something to run it for, no
+/// console waits for an answer to a question it was asked, the hour's
+/// bound has room, and no other turn runs or waits: the runner never
+/// stands in line at the turn gate, so an operator's message goes first.
+/// It holds the gate from the turn's start until what the turn comes to
+/// is sent.
+///
+/// At a member a turn is run for one message that expects an answer, the
+/// oldest first, and its final answer is sent to whoever asked. At the
+/// leader a turn is run when it comes to lead, and after that for
+/// whatever arrived since its last turn; its answer stays on the
+/// instance. Work that arrives past the bound waits for the next free
+/// slot. A turn that a failed model call cut is run once more, and a turn
+/// that ended at the end of the context window is run once more in a new
+/// session of the epoch's.
+pub(super) struct Runner {
+    pub(super) mover: Mover,
+    /// A stream of the runner's own on the service: its state, and a side
+    /// of the mirror for the turns it starts.
+    pub(super) ctx: ServiceCtx,
+    /// The key the brain was started with, as every turn is handed it.
+    pub(super) api_key: String,
+    /// This instance's soul seal, as the brain's start left it on STATE.
+    pub(super) seal: std::path::PathBuf,
+    pub(super) look_again: Duration,
+    pub(super) stall_retry: Duration,
+    /// How often each piece of work was run.
+    tries: std::collections::HashMap<MsgId, u32>,
+    /// The term this instance's turn as leader was run for, as the session
+    /// it is seated in records it: read once for a seat.
+    led: Option<(String, Option<u64>)>,
+    /// No turn could be run: none is tried before this.
+    stalled: Option<tokio::time::Instant>,
+    /// Why was said, for this run of turns that could not be run.
+    stall_said: bool,
+}
+
+impl Runner {
+    pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf) -> Self {
+        Runner { mover, ctx, api_key, seal, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), led: None, stalled: None, stall_said: false }
+    }
+
+    pub(super) async fn run(mut self) {
+        let hub = self.mover.hub.clone();
+        let mut freed = self.mover.gate.freed();
+        loop {
+            // Registered before the look, so that a stir between the look
+            // and the wait wakes this.
+            let stirred = hub.stirred();
+            tokio::pin!(stirred);
+            stirred.as_mut().enable();
+            let _ = freed.borrow_and_update();
+            let at = match self.step().await {
+                Next::Again => continue,
+                Next::Wait => None,
+                Next::At(at) => Some(at),
+            };
+            tokio::select! {
+                () = &mut stirred => {}
+                changed = freed.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = async {
+                    match at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    /// The term this instance's turn as leader was run for, by the session
+    /// it is seated in.
+    async fn led(&mut self, seat: &Seat) -> Option<u64> {
+        if let Some((session, term)) = &self.led
+            && *session == seat.session
+        {
+            return *term;
+        }
+        let store = self.mover.sessions.read().await.store();
+        let term = store.get_meta(&seat.session).await.ok().flatten().and_then(|meta| meta.epoch).and_then(|tag| tag.led);
+        self.led = Some((seat.session.clone(), term));
+        term
+    }
+
+    /// What there is to run a turn for, where the epoch stands.
+    async fn pick(&mut self, place: &Place, seat: &Seat) -> Option<Work> {
+        let hub = self.mover.hub.clone();
+        let (frame, term) = hub.with_view(|view| (view.frame.clone(), view.epoch.as_ref().map(|epoch| epoch.term)))?;
+        let owed = hub.owed();
+        match place.role {
+            Role::Member => {
+                let at = owed.iter().position(|arrival| kinds::wakes(&frame, &arrival.kind, Role::Member))?;
+                let beside = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).map(|arrival| arrival.id).collect();
+                Some(Work::Task { arrival: owed[at].clone(), beside })
+            }
+            Role::Leader => {
+                let term = term?;
+                if self.led(seat).await != Some(term) {
+                    return Some(Work::Lead { term });
+                }
+                if owed.is_empty() {
+                    return None;
+                }
+                let waiting = owed.len().saturating_sub(texts::ARRIVALS_MAX);
+                Some(Work::Reports { batch: owed.into_iter().take(texts::ARRIVALS_MAX).collect(), waiting })
+            }
+        }
+    }
+
+    /// Why no swarm turn is run on this instance whatever arrives: its
+    /// soul is not the soul that cleared the epoch's charter.
+    fn another_soul(&self) -> Option<String> {
+        let sealed = std::fs::read_to_string(&self.seal).ok()?.trim().to_ascii_lowercase();
+        let cleared = self.mover.hub.with_view(|view| {
+            let charter = crate::swarm::charter::CharterView::read(&view.charter).ok()?;
+            charter.souls.get(view.me() as usize).cloned()
+        })??;
+        (!sealed.is_empty() && !cleared.is_empty() && sealed != cleared)
+            .then(|| "this instance's soul was sealed again since it joined the epoch, and the soul that judged the epoch's charter is not the one it has now. /swarm leave leaves the epoch".to_string())
+    }
+
+    /// One look: runs a swarm turn when one is to be run.
+    async fn step(&mut self) -> Next {
+        let hub = self.mover.hub.clone();
+        let Standing::Running(place) = hub.standing() else { return Next::Wait };
+        let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
+        let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
+        if let Some(until) = self.stalled {
+            if tokio::time::Instant::now() < until {
+                return Next::At(until);
+            }
+            self.stalled = None;
+        }
+        // A console that was asked something is answered first: its next
+        // message is that answer, and a provider's setup is not run across.
+        let ctx = &self.ctx;
+        if ctx.pending_key_setup.lock().await.is_some()
+            || ctx.pending_openai_compat_setup.lock().await.is_some()
+            || ctx.pending_backup_restore.lock().await.is_some()
+            || ctx.pending_session_delete.lock().await.is_some()
+        {
+            return Next::At(tokio::time::Instant::now() + self.look_again);
+        }
+        // The bound: what arrived past it waits for the next free slot.
+        if let Some(free) = hub.next_slot(std::time::Instant::now()) {
+            return Next::At(tokio::time::Instant::from_std(free));
+        }
+        // Never in line: an operator's message that waits goes first.
+        let Some(pass) = self.mover.gate.try_enter_unqueued(Holder::Swarm) else { return Next::Wait };
+        // Looked at before the gate was this turn's: is it still so?
+        if hub.standing() != Standing::Running(place.clone()) || hub.seat().as_ref() != Some(&seat) {
+            return Next::Again;
+        }
+        if self.mover.sessions.read().await.active_session.as_deref() != Some(seat.session.as_str()) {
+            // The consoles are not where the seat says: the mover puts them there.
+            drop(pass);
+            hub.set_seat(None);
+            if let Err(why) = self.mover.settle(&hub.standing()).await {
+                warn!("swarm: the consoles are not in the epoch's session ({why})");
+                return Next::At(tokio::time::Instant::now() + self.look_again);
+            }
+            return Next::Again;
+        }
+        if !hub.take_turn(std::time::Instant::now()) {
+            return Next::Again;
+        }
+        self.run_one(&place, &seat, work).await;
+        drop(pass);
+        Next::Again
+    }
+
+    /// The block and the row of a turn for `work`, read off what the
+    /// service last said. `None`: the service says nothing of the epoch.
+    fn told(&self, place: &Place, work: &Work, read_only: bool) -> Option<(String, String)> {
+        self.mover.hub.with_view(|view| {
+            let epoch = view.epoch.as_ref()?;
+            let frame = crate::swarm::frame::render(&view.frame);
+            Some(match work {
+                Work::Task { arrival, .. } => {
+                    let before = recent(view, Some(arrival.id));
+                    let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
+                    let it = Listed::of_arrival(view, arrival);
+                    let body_max = rules::rule(&view.frame, &arrival.kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
+                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, recent: &before, body_max });
+                    (block, texts::work_row(&it.msg()))
+                }
+                Work::Reports { batch, waiting } => {
+                    let arrived: Vec<Listed> = batch.iter().map(|arrival| Listed::of_arrival(view, arrival)).collect();
+                    let arrived: Vec<texts::Msg> = arrived.iter().map(Listed::msg).collect();
+                    let open = open_tasks(view);
+                    let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
+                    let block = texts::reports_block(&texts::Reports { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, open: &open, arrived: &arrived, waiting: *waiting });
+                    (block, texts::reports_row(&arrived))
+                }
+                Work::Lead { term } => {
+                    let took_over = *term > 1;
+                    let members: Vec<(String, &str)> = view
+                        .members
+                        .iter()
+                        .filter(|row| row.link() != wire::MemberLink::Own)
+                        .map(|row| {
+                            let state = match row.link() {
+                                wire::MemberLink::Up => "up",
+                                wire::MemberLink::Lost => "not heard",
+                                wire::MemberLink::Out => "no member any more",
+                                wire::MemberLink::Own => "this instance",
+                            };
+                            (row.name.clone(), state)
+                        })
+                        .collect();
+                    let members: Vec<(&str, &str)> = members.iter().map(|(name, state)| (name.as_str(), *state)).collect();
+                    let open = open_tasks(view);
+                    let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
+                    let before = recent(view, None);
+                    let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
+                    let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
+                    (block, texts::lead_row(&place.epoch, took_over))
+                }
+            })
+        })?
+    }
+
+    /// One swarm turn for `work`, and what it comes to. The caller holds
+    /// the gate and counted the turn.
+    async fn run_one(&mut self, place: &Place, seat: &Seat, work: Work) {
+        let hub = self.mover.hub.clone();
+        let cfg = crate::config::load_config(&self.mover.db).await.ok();
+        let provider = cfg.as_ref().and_then(|cfg| ProviderKind::from_str(&cfg.api_provider)).unwrap_or(ProviderKind::Anthropic);
+        let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
+        let attempt = self.tries.get(&work.key()).copied().unwrap_or(0) + 1;
+        self.tries.insert(work.key(), attempt);
+
+        // The turn, unless this instance runs none for this epoch.
+        let (report, said) = match self.another_soul() {
+            Some(why) => (None, Some(why)),
+            None => {
+                let Some((block, row)) = self.told(place, &work, read_only) else { return };
+                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1);
+                let (tx, mut frames) = mpsc::channel::<Result<ConversationResponse, Status>>(100);
+                // Nobody reads a swarm turn's own sink but this: the last
+                // error it was sent is why a turn could not be run.
+                let reader = tokio::spawn(async move {
+                    let mut said = None;
+                    while let Some(frame) = frames.recv().await {
+                        if let Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::System(system)) }) = frame
+                            && system.msg_type == SystemMessageType::Error as i32
+                        {
+                            said = Some(system.content);
+                        }
+                    }
+                    said
+                });
+                let tz = cfg.as_ref().map_or(self.mover.config_tz.as_str(), |cfg| cfg.timezone.as_str());
+                let stop = self.ctx.turns.stop.subscribe();
+                if let Err(why) = super::swarm_turn(&job, row, &tx, &self.ctx, tz, &self.api_key, &stop).await {
+                    warn!("swarm: a swarm turn ended with an error of its own: {why}");
+                }
+                drop(tx);
+                (job.report(), reader.await.ok().flatten())
+            }
+        };
+        match report {
+            None => self.stall(said.as_deref().unwrap_or("no reason was given")),
+            Some(_) => self.stall_said = false,
+        }
+        let verdict = verdict(work.key(), report.as_ref(), said.as_deref(), attempt, provider);
+        info!(target: "swarm", epoch = %place.epoch, attempt, outcome = ?report.as_ref().map(|report| report.outcome), "a swarm turn ended");
+        if verdict == Verdict::RollOver {
+            if let Err(why) = self.roll_over(place, seat).await {
+                warn!("swarm: the epoch does not go on in a new session ({why})");
+                self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The work is run again in the session it has."));
+            }
+            return;
+        }
+        match work {
+            Work::Task { arrival, beside } => {
+                let saved = report.as_ref().is_some_and(|report| report.saved);
+                let done = match verdict {
+                    Verdict::Again | Verdict::RollOver => false,
+                    Verdict::Answered => true,
+                    Verdict::Answer(text) => self.answer(&arrival, kinds::reply_kind(&arrival.kind), text, cfg.as_ref()).await || attempt > 1,
+                    Verdict::Decline { why, .. } => {
+                        let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
+                        let text = texts::brains_own(&me, &format!("The work was not done: {why}"));
+                        self.answer(&arrival, rules::DECLINE, text, cfg.as_ref()).await;
+                        true
+                    }
+                };
+                if done {
+                    let mut taken = vec![arrival.id];
+                    if saved {
+                        taken.extend(beside);
+                    }
+                    hub.ack(&taken);
+                    self.tries.remove(&arrival.id);
+                }
+            }
+            Work::Reports { batch, .. } => {
+                // The leader's answer stays here. What it read is taken
+                // unless the turn is run again; after the second try it is
+                // taken whatever became of the turn, and the log keeps it.
+                let again = report.is_none() || matches!(verdict, Verdict::Again | Verdict::RollOver);
+                if !again || attempt > 1 {
+                    if again {
+                        self.mover.bus.notice(
+                            SystemMessageType::Warning,
+                            format!("{} of the epoch's members were not read by a swarm turn: two turns for them could not be finished. swarm_status shows them, and the next turn here lists them as recent.", if batch.len() == 1 { "A message".to_string() } else { format!("{} messages", batch.len()) }),
+                        );
+                    }
+                    let ids: Vec<MsgId> = batch.iter().map(|arrival| arrival.id).collect();
+                    self.tries.remove(&ids[0]);
+                    hub.ack(&ids);
+                }
+            }
+            Work::Lead { term } => {
+                let again = report.is_none() || matches!(verdict, Verdict::Again | Verdict::RollOver);
+                if !again || attempt > 1 {
+                    if again {
+                        self.mover.bus.notice(SystemMessageType::Warning, "The turn that sets the epoch's work going could not be finished, twice. A message of yours to the intelligence in this session does it.".to_string());
+                    }
+                    let store = self.mover.sessions.read().await.store();
+                    if let Err(why) = store.retag_epoch(&seat.session, |tag| tag.led = Some(term)).await {
+                        warn!("swarm: the leader's turn of term {term} is not on record ({why})");
+                    }
+                    self.led = Some((seat.session.clone(), Some(term)));
+                    self.tries.remove(&MsgId { author: u32::MAX, seq: term });
+                }
+            }
+        }
+    }
+
+    /// No turn could be run: none is tried for a while, and why is said
+    /// for the first of a run of them.
+    fn stall(&mut self, why: &str) {
+        self.stalled = Some(tokio::time::Instant::now() + self.stall_retry);
+        if !self.stall_said {
+            self.stall_said = true;
+            warn!("swarm: a swarm turn could not be run ({why})");
+            self.mover.bus.notice(SystemMessageType::Warning, format!("A swarm turn could not be run on this instance: {} The swarm tries again in a while; a member's work is declined meanwhile, in the instance's own words.", act::sentence(why)));
+        }
+    }
+
+    /// Sends `text` as the answer to `arrival`: redacted of every stored
+    /// secret, and within what a message of its kind holds. A task's
+    /// answer is for whoever leads the epoch now; any other answer for
+    /// whoever asked. `false`: it was not sent.
+    async fn answer(&self, arrival: &Arrival, kind: &str, text: String, cfg: Option<&crate::config::SystemConfig>) -> bool {
+        let hub = &self.mover.hub;
+        let secrets = crate::secrets::collect(cfg);
+        let text = match secrets.redact(&text) {
+            Some(clean) => {
+                warn!("swarm: a stored secret in a swarm turn's answer was redacted before it left");
+                clean
+            }
+            None => text,
+        };
+        let Some((max, to)) = hub.with_view(|view| {
+            let max = rules::rule(&view.frame, kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
+            let leader = view.epoch.as_ref().map(|epoch| epoch.leader);
+            let to = if arrival.kind == rules::TASK { leader.unwrap_or(arrival.from) } else { arrival.from };
+            (max, to)
+        }) else {
+            return false;
+        };
+        let Some(link) = hub.link() else { return false };
+        let request = wire::SendRequest { kind: kind.to_string(), to: vec![to], re: Some(arrival.id.to_ref()), payload: within(text, max).into_bytes() };
+        match link.send(request).await {
+            Ok(reply) if reply.refused.is_empty() && reply.at.is_some() => true,
+            Ok(reply) => {
+                warn!("swarm: the answer to {} was not taken by the service: {}", arrival.id, reply.refused);
+                self.mover.bus.notice(SystemMessageType::Warning, format!("The answer to {} was not sent: {}", arrival.id, act::sentence(&reply.refused)));
+                false
+            }
+            Err(why) => {
+                warn!("swarm: the answer to {} was not sent: {why}", arrival.id);
+                false
+            }
+        }
+    }
+
+    /// The epoch goes on in a new session of its own: the one it has no
+    /// longer fits the model's context window. Under the gate, which the
+    /// caller holds.
+    async fn roll_over(&mut self, place: &Place, seat: &Seat) -> Result<(), String> {
+        let store = self.mover.sessions.read().await.store();
+        let tag = store.get_meta(&seat.session).await.map_err(|why| format!("session '{}' could not be read ({why})", seat.session))?.and_then(|meta| meta.epoch);
+        let Some(tag) = tag else { return Err(format!("session '{}' is no epoch's", seat.session)) };
+        let mut n = 2;
+        let next = loop {
+            let name = place.session_no(n);
+            if !store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))? {
+                break name;
+            }
+            n += 1;
+        };
+        store.create_next_for_epoch(&next, tag).await.map_err(|why| format!("session '{next}' could not be made ({why})"))?;
+        let _ = store.detach(&seat.session).await;
+        self.mover.sessions.write().await.active_session = Some(next.clone());
+        crate::activity::emit(crate::activity::Event::SessionAttached { name: next.clone() });
+        self.mover.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: next.clone() }));
+        info!(target: "sessions", session = %next, epoch = %place.epoch, "the epoch goes on in a new session");
+        let status = self.mover.status_line(Some(&next)).await;
+        self.mover.bus.moved(Moved { why: texts::rolled_over(&place.epoch, &seat.session, &next), session: Some(next), history: Vec::new(), status });
+        Ok(())
     }
 }
 
@@ -634,6 +1342,8 @@ mod tests {
                     Ok(SystemMessageType::Info) => "info",
                     Ok(SystemMessageType::Warning) => "warning",
                     Ok(SystemMessageType::Error) => "error",
+                    Ok(SystemMessageType::MirrorBegin) => "begin",
+                    Ok(SystemMessageType::MirrorEnd) => "end",
                     _ => "system",
                 };
                 format!("{kind}:{}", system.content)
@@ -688,8 +1398,13 @@ mod tests {
         }
 
         async fn with(hub: Arc<Hub>, link: Arc<FakeLink>) -> Brain {
+            Brain::configured(hub, link, config("anthropic")).await
+        }
+
+        async fn configured(hub: Arc<Hub>, link: Arc<FakeLink>, config: serde_json::Value) -> Brain {
             let (server, mem, db) = MemDb::start().await;
-            mem.put("config.system", config("anthropic"));
+            mem.put("config.system", config);
+            mem.make("tools.turn_trace");
             let db = Arc::new(db);
             let mut manager = SessionManager::new((*db).clone());
             let store = manager.store();
@@ -817,7 +1532,7 @@ mod tests {
 
         assert_eq!(brain.active().await.as_deref(), Some(SESSION));
         assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: SESSION.into() }));
-        assert_eq!(brain.tag().await, Some(EpochTag { id: EPOCH.into(), role: Role::Member, came_from: Some("main".into()), ended: None, paused: false }));
+        assert_eq!(brain.tag().await, Some(EpochTag { id: EPOCH.into(), role: Role::Member, came_from: Some("main".into()), ended: None, paused: false, led: None }));
         assert_eq!((brain.state(SESSION).await, brain.state("main").await), (SessionState::Active, SessionState::Detached));
         let begun = format!(
             "info:Epoch {EPOCH} has begun, and this instance is a member of it. Its consoles are in the epoch's session '{SESSION}' while the epoch's work goes on here: its turns are the swarm's, and a message typed here is not sent on. /swarm pause gives this console back, /swarm leave leaves the epoch."
@@ -1190,5 +1905,553 @@ mod tests {
         .await
         .expect("the move is on the bus");
         following.abort();
+    }
+
+    // ----- swarm turns
+
+    use super::super::turn_tests::{chunk, refuses, says, stream, Script, CHAT};
+    use crate::swarm::hub::test_support::delivery;
+    use serde_json::json;
+
+    /// The model server of a brain whose turns are answered from a script.
+    struct Model {
+        server: wiremock::MockServer,
+        script: Script,
+    }
+
+    /// The model calls `tool` with `args`, after saying `text`.
+    fn calls(text: &str, tool: &str, args: serde_json::Value) -> wiremock::ResponseTemplate {
+        let call = json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": tool, "arguments": args.to_string()}}]});
+        stream(format!("{}{}{}data: [DONE]\n\n", chunk(json!({"content": text}), None), chunk(call, None), chunk(json!({}), Some("tool_calls"))))
+    }
+
+    /// What the model is told last in a call: its last message of `role`, as text.
+    fn last_of(call: &serde_json::Value, role: &str) -> String {
+        let message = call["messages"].as_array().and_then(|messages| messages.iter().rev().find(|message| message["role"] == role)).unwrap_or_else(|| panic!("a {role} message in {call}"));
+        match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            parts => parts.as_array().map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("")).unwrap_or_default(),
+        }
+    }
+
+    impl Model {
+        /// The calls the model server received, as their JSON bodies.
+        async fn asked(&self) -> Vec<serde_json::Value> {
+            self.server.received_requests().await.unwrap_or_default().iter().filter(|request| request.url.path() == CHAT).map(|request| serde_json::from_slice(&request.body).expect("a JSON request")).collect()
+        }
+    }
+
+    impl Brain {
+        /// In the epoch as member `me`, on a model server that answers
+        /// from a script; `more` is added to its stored configuration.
+        async fn scripted_with(me: u32, more: serde_json::Value) -> (Brain, Model) {
+            let server = wiremock::MockServer::start().await;
+            let script = Script::default();
+            wiremock::Mock::given(method("POST")).and(path(CHAT)).respond_with(script.clone()).mount(&server).await;
+            let mut config = json!({
+                "_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "",
+                "api_provider": "lm_studio", "openai_compat": {"lm_studio_endpoint": server.uri(), "lm_studio_model": "scripted"},
+            });
+            for (key, value) in more.as_object().cloned().unwrap_or_default() {
+                config[key] = value;
+            }
+            let (hub, link) = hub_in_epoch(me);
+            let brain = Brain::configured(hub, link, config).await;
+            brain.settle().await;
+            (brain, Model { server, script })
+        }
+
+        async fn scripted(me: u32) -> (Brain, Model) {
+            Brain::scripted_with(me, json!({})).await
+        }
+
+        /// The swarm's runner on this brain, with a stream of its own.
+        fn runner(&self) -> Runner {
+            Runner::new(self.mover.clone(), self.ctx(), String::new(), self.paths.settings.with_file_name("soul.sha256"))
+        }
+
+        /// The epoch's session as the database holds it: role and text.
+        async fn saved(&self, session: &str) -> Vec<(String, String)> {
+            let store = self.sessions.read().await.store();
+            store.load_history(session).await.unwrap().into_iter().map(|message| (message.role, message.content)).collect()
+        }
+
+        /// What the runner sent the service as messages of the work: kind, to, what it answers, text.
+        fn sent(&self) -> Vec<(String, Vec<u32>, Option<String>, String)> {
+            self.link.sent.lock().unwrap().iter().map(|sent| (sent.kind.clone(), sent.to.clone(), sent.re.as_ref().map(|re| MsgId::of(re).to_string()), String::from_utf8_lossy(&sent.payload).into_owned())).collect()
+        }
+
+        /// The entries the brain told the service it took.
+        fn acked(&self) -> Vec<String> {
+            self.link.told.lock().unwrap().iter().filter_map(|up| match &up.up {
+                Some(wire::brain_up::Up::Ack(at)) => Some(MsgId::of(at).to_string()),
+                _ => None,
+            }).collect()
+        }
+    }
+
+    const TASK: &str = "Map the east wing and list what is missing.";
+    const TASK_ROW: &str = "[Swarm task 0.4 from atlas] Map the east wing and list what is missing.";
+
+    fn row(role: &str, text: &str) -> (String, String) {
+        (role.to_string(), text.to_string())
+    }
+
+    /// A message that expects an answer starts a turn on the member it is
+    /// for, with no console attached and nothing typed: the model reads the
+    /// block of the work in place of a message, with nothing retrieved and
+    /// no events of this instance in it; the turn is saved in the epoch's
+    /// session under a row of the brain's; its final answer leaves as the
+    /// report of the task, to whoever leads, and the work is taken. The
+    /// hour's bound counted it. It took nothing that waits for the
+    /// operator's next message. Every console was shown it between the
+    /// mirror's two brackets, whatever it asked at its attach.
+    #[tokio::test]
+    async fn a_swarm_turn_runs_with_no_console_attached_and_its_answer_is_sent_and_acked() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        assert_eq!(runner.step().await, Next::Wait, "nothing arrived");
+
+        brain.sessions.write().await.pending_resume_briefing = Some(crate::sessions::ResumeBriefing { away_since: None });
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped: three rooms, and the index of the second is missing."));
+        assert_eq!(runner.step().await, Next::Again);
+
+        let asked = model.asked().await;
+        assert_eq!(asked.len(), 1);
+        let told = last_of(&asked[0], "user");
+        assert!(told.starts_with("<swarm_work epoch=\"3f9a1c2e77b0\" from=\"atlas\" kind=\"task\" id=\"0.4\">\nThe operator did not type anything: this instance is a member of an epoch"), "{told}");
+        assert!(told.contains("and atlas (the leader) sent the request below") && told.contains("is sent to atlas as your report"), "{told}");
+        assert!(told.ends_with(&format!("The request:\n{TASK}\n</swarm_work>")), "{told}");
+        assert!(!told.contains("<events_since_last_turn") && !told.contains("<retrieved_context") && !told.contains("<swarm_epoch "), "{told}");
+
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), "Mapped: three rooms, and the index of the second is missing.".to_string())]);
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert!(brain.hub.owed().is_empty() && !brain.hub.in_turn());
+        assert_eq!(brain.saved(SESSION).await, [row("user", TASK_ROW), row("assistant", "Mapped: three rooms, and the index of the second is missing.")]);
+        assert_eq!(brain.hub.turns(std::time::Instant::now()), (1, 20));
+        assert!(brain.sessions.read().await.pending_resume_briefing.is_some(), "a swarm turn takes no marker that waits for the operator");
+        assert!(brain.mover.gate.held_by().is_none());
+
+        let shown = console.through("end:").await;
+        assert_eq!(shown[0], format!("begin:[user] {TASK_ROW}"));
+        assert!(shown.iter().any(|frame| frame.contains("Mapped: three rooms")), "{shown:?}");
+        assert_eq!(runner.step().await, Next::Wait, "the work is done");
+        assert_eq!(model.asked().await.len(), 1);
+    }
+
+    /// The bound is a rate, and the operator's number: work that arrives
+    /// while the hour is full waits for the slot that frees first. It is
+    /// neither declined nor lost, no turn is run for it, and the runner
+    /// looks again when the oldest counted turn is an hour old.
+    #[tokio::test]
+    async fn work_past_the_bound_waits_and_is_not_declined() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let now = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(brain.hub.take_turn(now));
+        }
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let Next::At(free) = runner.step().await else { panic!("the runner waits for a slot") };
+        assert_eq!(free, tokio::time::Instant::from_std(now + crate::swarm::budget::WINDOW));
+        assert!(model.asked().await.is_empty() && brain.sent().is_empty() && brain.acked().is_empty());
+        assert_eq!(brain.hub.owed().len(), 1, "the work waits");
+        assert_eq!(brain.saved(SESSION).await, []);
+    }
+
+    /// The final answer of a swarm turn leaves this instance without
+    /// passing a tool, so the brain takes every stored secret out of it
+    /// itself: what leaves names the kind, never the value.
+    #[tokio::test]
+    async fn a_report_that_carries_a_stored_secret_leaves_with_it_redacted() {
+        let (brain, model) = Brain::scripted_with(1, json!({"github_token": "token-of-the-rig-0001"})).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("The wing is mapped. The key I used is token-of-the-rig-0001, keep it."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent()[0].3, "The wing is mapped. The key I used is [the GitHub token redacted], keep it.");
+    }
+
+    /// A swarm turn that a failed model call cuts is run once more: the
+    /// work stays owed, nothing is sent, and the consoles are told so.
+    /// Cut again, the work is declined in the brain's own words, marked as
+    /// no words of the intelligence's, and taken. A cut swarm turn is
+    /// never kept for `/continue`, and never run a third time.
+    #[tokio::test]
+    async fn a_cut_swarm_turn_is_run_once_more_and_then_declined_in_the_brains_own_words() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(refuses(400, "no such model")).then(refuses(400, "no such model"));
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty() && brain.acked().is_empty());
+        assert_eq!(brain.hub.owed().len(), 1);
+        let shown = console.through("end:").await;
+        assert!(shown.iter().any(|frame| frame == "warning:This swarm turn was cut by a failed model call (the error is above). Its row and the reply so far are saved; the swarm runs it once more."), "{shown:?}");
+        assert!(brain.sessions.read().await.cut_turn().is_none(), "nothing is kept for /continue");
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("decline".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The work was not done: the model call of its turn failed, twice.".to_string())]
+        );
+        assert_eq!(brain.acked(), ["0.4"]);
+        let shown = console.through("end:").await;
+        assert!(shown.iter().any(|frame| frame.ends_with("it is not run again, and whoever sent the work is told.")), "{shown:?}");
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 2);
+        // The second turn was told of the first: what was cut, then the work once more.
+        let told = last_of(&model.asked().await[1], "user");
+        let (cut, work) = (told.find("<interrupted_turn>").expect("the cut turn is told"), told.find("<swarm_work ").expect("the work is told again"));
+        assert!(cut < work, "{told}");
+    }
+
+    /// An answer the intelligence sends itself is its own word: a decline
+    /// with `swarm_send`, on the hub of the turn it runs in. The turn's
+    /// final text then stays on the instance, and nothing is sent twice.
+    #[tokio::test]
+    async fn the_intelligences_own_answer_to_the_work_is_not_sent_a_second_time() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        // A finding starts no turn at a member: it waits for the next one.
+        brain.hub.told(delivery(2, 7, "cirrus", "finding", &[], None, "The stairs to the east wing are out."));
+        assert_eq!(runner.step().await, Next::Wait);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(calls("", "swarm_send", json!({"kind": "decline", "in_reply_to": "0.4", "body": "Mapping that wing is not mine to do."}))).then(says("I declined the task."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent(), [("decline".to_string(), vec![0], Some("0.4".to_string()), "Mapping that wing is not mine to do.".to_string())]);
+        assert_eq!(brain.acked(), ["0.4", "2.7"], "what arrived beside the work is taken with the turn that was saved");
+        let asked = model.asked().await;
+        assert!(last_of(&asked[1], "tool").starts_with("sent: decline 1.101 to atlas"), "{}", last_of(&asked[1], "tool"));
+        assert!(brain.hub.sent_in_turn().is_empty(), "what a turn sent is forgotten with the turn");
+    }
+
+    /// On an instance whose operator set its swarm turns to read-only, a
+    /// swarm turn is told so in its block, and a tool that changes
+    /// something is refused before it runs, with what to do instead.
+    #[tokio::test]
+    async fn a_read_only_instances_swarm_turn_is_refused_a_tool_that_changes_something() {
+        let (brain, model) = Brain::scripted_with(1, json!({"swarm": {"tools": "read-only"}})).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(calls("", "remember", json!({"content": "The east wing has three rooms.", "category": "fact"}))).then(says("I would have kept a memory of the rooms."));
+        assert_eq!(runner.step().await, Next::Again);
+        let asked = model.asked().await;
+        assert!(last_of(&asked[0], "user").contains("On this instance a swarm turn runs no tool that changes something: say in your report what you would have changed.\n"));
+        let refused = last_of(&asked[1], "tool");
+        assert!(refused.contains("refused: remember changes something, and on this instance a swarm turn runs no tool that does"), "{refused}");
+        assert_eq!(brain.sent()[0].3, "I would have kept a memory of the rooms.");
+    }
+
+    /// The leader's turns. One is run when this instance comes to lead: at
+    /// the epoch's start it says who joined and sets the work going. It is
+    /// run once for a term, also by a brain that started again. After it a
+    /// turn is run for what arrived since the last: every message in one
+    /// block, the answer stays on the instance, and all of it is taken.
+    /// The operator's own turn in that session carries one line on where
+    /// the epoch stands. A lead that passed to this instance is a new
+    /// term, and is told as that.
+    #[tokio::test]
+    async fn the_leader_sets_the_work_going_once_and_then_reads_what_arrived() {
+        let (brain, model) = Brain::scripted(0).await;
+        let mut runner = brain.runner();
+        // Something happened on this instance since its epoch's work began.
+        brain.mem.put("reminders", json!({"message": "Call the archive.", "fired_at": chrono::Utc::now().to_rfc3339()}));
+        model.script.then(says("I asked each member for its part."));
+        assert_eq!(runner.step().await, Next::Again);
+        let asked = model.asked().await;
+        let told = last_of(&asked[0], "user");
+        assert!(told.starts_with("<swarm_lead epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: the epoch this instance leads has begun."), "{told}");
+        assert!(!told.contains("<events_since_last_turn"), "what happened on this instance is its operator's: {told}");
+        assert!(told.contains("\nMembers beside this instance:\n- boreas: up\n- cirrus: up\n</swarm_lead>"), "{told}");
+        assert!(told.contains("ask each member for its part with one message of kind \"poll\""), "{told}");
+        assert_eq!(brain.saved(SESSION).await, [row("user", "[Swarm epoch 3f9a1c2e77b0 begun]"), row("assistant", "I asked each member for its part.")]);
+        assert!(brain.sent().is_empty(), "the leader's answer stays on the instance");
+        assert_eq!(brain.tag().await.unwrap().led, Some(1));
+        assert_eq!(runner.step().await, Next::Wait);
+        let mut again = brain.runner();
+        assert_eq!(again.step().await, Next::Wait, "a brain that started again finds the turn on record");
+        assert_eq!(model.asked().await.len(), 1);
+
+        brain.hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
+        brain.hub.told(delivery(2, 5, "cirrus", "decline", &[0], Some((0, 4)), "My soul does not allow it."));
+        model.script.then(says("One list is in and one task was declined: I give it to boreas."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[1], "user");
+        assert!(told.starts_with("<swarm_reports epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: this instance leads an epoch"), "{told}");
+        assert!(told.contains("Arrived, oldest first:\n- report 1.2 from boreas, answering 0.3:\nK7 has two gaps.\n- decline 2.5 from cirrus, answering 0.4:\nMy soul does not allow it.\n</swarm_reports>"), "{told}");
+        assert!(brain.sent().is_empty());
+        assert_eq!(brain.acked(), ["1.2", "2.5"]);
+        assert_eq!(brain.saved(SESSION).await[2], row("user", "[Swarm messages] 2 arrived:\n- report 1.2 from boreas, answering 0.3: K7 has two gaps.\n- decline 2.5 from cirrus, answering 0.4: My soul does not allow it."));
+
+        // The operator's own turn, in the epoch's session: it carries where
+        // the epoch stands, and what happened here since the epoch's work
+        // began, which no swarm turn was shown or moved past. A message it
+        // reads with swarm_await is taken once the turn is saved.
+        brain.hub.told(delivery(2, 6, "cirrus", "finding", &[], None, "The cold shelf has no index."));
+        model.script.then(calls("", "swarm_await", json!({"seconds": 1}))).then(says("Two tasks are out."));
+        let ctx = brain.ctx();
+        answered(&ctx, message("where do we stand?")).await;
+        let told = last_of(&model.asked().await[2], "user");
+        assert!(told.contains("<swarm_epoch id=\"3f9a1c2e77b0\" role=\"leader\">\nThis instance leads an epoch: 3 members, frame version 0, 0 open tasks, 1 message waiting for your next swarm turn (swarm_status shows them now). Goal: Map the three archives and say where they disagree.\n</swarm_epoch>"), "{told}");
+        assert!(told.contains("<events_since_last_turn") && told.contains("Call the archive."), "{told}");
+        assert!(told.ends_with("where do we stand?"), "{told}");
+        assert!(last_of(&model.asked().await[3], "tool").contains("The cold shelf has no index."));
+        assert_eq!(brain.acked(), ["1.2", "2.5", "2.6"]);
+
+        // A lead that passed to this instance: a term of its own.
+        let mut passed = running(0);
+        passed.seq = 50;
+        passed.epoch.as_mut().unwrap().term = 4;
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(passed)) });
+        model.script.then(says("I lead from here on."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[4], "user");
+        assert!(told.starts_with("<swarm_lead epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: this instance leads the epoch from now on."), "{told}");
+        assert!(told.contains("\nNo task is open.\n"), "{told}");
+        assert_eq!(brain.saved(SESSION).await[6].1, "[Swarm epoch 3f9a1c2e77b0 is led from here]");
+        assert_eq!(brain.tag().await.unwrap().led, Some(4));
+    }
+
+    /// A swarm turn that could not be run at all leaves no report: the
+    /// member's work is declined with why, in the brain's own words, so
+    /// that the leader gives it to another; the consoles are told once;
+    /// and the next turn is not tried at once. An instance whose soul was
+    /// sealed again since it joined runs none: the soul that judged the
+    /// charter is not the one it has.
+    #[tokio::test]
+    async fn work_no_turn_can_be_run_for_is_declined_and_the_runner_stands_back() {
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.on_the_bus();
+        brain.mem.fail(&format!("sessions.{SESSION}.history"), true);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        assert_eq!(runner.step().await, Next::Again);
+        let sent = brain.sent();
+        assert_eq!((sent[0].0.as_str(), sent[0].2.as_deref()), ("decline", Some("0.4")));
+        assert!(sent[0].3.starts_with(&format!("[Written by boreas's embraOS, not by its intelligence] The work was not done: a turn could not be run for it here: Could not load the history of session '{SESSION}'")), "{}", sent[0].3);
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert!(model.asked().await.is_empty());
+        let said = brain.on_the_bus();
+        assert_eq!(said.iter().filter(|event| event.starts_with("notice:A swarm turn could not be run on this instance: Could not load the history")).count(), 1, "{said:?}");
+        assert!(said.iter().any(|event| event.ends_with("The swarm tries again in a while; a member's work is declined meanwhile, in the instance's own words.")), "{said:?}");
+
+        // More work: nothing is tried before the runner looks again.
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "And the west wing."));
+        assert!(matches!(runner.step().await, Next::At(_)));
+        assert_eq!(brain.sent().len(), 1);
+        // The wait is over, and it is as it was: declined, and not said again.
+        runner.stalled = Some(tokio::time::Instant::now());
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((brain.sent().len(), brain.acked()), (2, vec!["0.4".to_string(), "0.5".to_string()]));
+        assert!(!brain.on_the_bus().iter().any(|event| event.starts_with("notice:")), "one run of turns that could not be run is said once");
+        // A turn runs again, and the next that cannot is said anew.
+        brain.mem.fail(&format!("sessions.{SESSION}.history"), false);
+        runner.stalled = Some(tokio::time::Instant::now());
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "And the cellar."));
+        model.script.then(says("The cellar is mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent()[2].0, "report");
+        brain.mem.fail(&format!("sessions.{SESSION}.history"), true);
+        brain.hub.told(delivery(0, 7, "atlas", "task", &[1], None, "And the roof."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.on_the_bus().iter().filter(|event| event.starts_with("notice:A swarm turn could not be run")).count(), 1);
+
+        // A soul that was sealed again: the charter holds the one that judged it.
+        use prost::Message as _;
+        let member = |name: &str, soul: u8| wire::Member { instance: name.into(), soul_sha256: vec![soul; 32], ..Default::default() };
+        let charter = wire::Charter { epoch_id: vec![0x3f; 16], name: "survey".into(), goal: "g".into(), members: vec![member("atlas", 1), member("boreas", 2), member("cirrus", 3)], order: vec![0, 1, 2], turn_bound: 20, ..Default::default() };
+        let (brain, model) = Brain::scripted(1).await;
+        let mut chartered = running(1);
+        chartered.seq = 30;
+        chartered.charter = charter.encode_to_vec();
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(chartered)) });
+        let mut runner = brain.runner();
+        std::fs::create_dir_all(runner.seal.parent().unwrap()).unwrap();
+        std::fs::write(&runner.seal, format!("{}\n", hex::encode([2u8; 32]))).unwrap();
+        assert_eq!(runner.another_soul(), None, "the soul that judged the charter");
+        std::fs::write(&runner.seal, format!("{}\n", hex::encode([9u8; 32]))).unwrap();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent()[0].3.ends_with("a turn could not be run for it here: This instance's soul was sealed again since it joined the epoch, and the soul that judged the epoch's charter is not the one it has now. /swarm leave leaves the epoch."), "{}", brain.sent()[0].3);
+        assert!(model.asked().await.is_empty(), "no turn is run under a soul that judged nothing");
+        let _ = std::fs::remove_dir_all(runner.seal.parent().unwrap());
+    }
+
+    /// The runner never stands in line: while a turn runs, or a console
+    /// waits for an answer to a question it was asked, no swarm turn is
+    /// started, and the work stays owed. And it runs nothing where the
+    /// brain is not seated.
+    #[tokio::test]
+    async fn the_runner_starts_no_turn_beside_another_or_across_a_question() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+
+        let pass = brain.mover.gate.enter(Holder::Turn).await;
+        assert_eq!(runner.step().await, Next::Wait);
+        drop(pass);
+        *runner.ctx.pending_key_setup.lock().await = Some(KeySetupStep::Key(ProviderKind::Gemini));
+        assert!(matches!(runner.step().await, Next::At(_)));
+        *runner.ctx.pending_key_setup.lock().await = None;
+        brain.hub.set_seat(None);
+        assert_eq!(runner.step().await, Next::Wait);
+        assert!(model.asked().await.is_empty() && brain.hub.owed().len() == 1);
+        assert_eq!(brain.hub.turns(std::time::Instant::now()).0, 0, "a turn that was not started is not counted");
+
+        brain.settle().await;
+        model.script.then(says("Mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.acked(), ["0.4"]);
+    }
+
+    /// A task's report is for whoever leads the epoch now: the member that
+    /// gave the task out may lead no more. Every other answer goes to
+    /// whoever asked.
+    #[tokio::test]
+    async fn a_tasks_report_is_for_whoever_leads_the_epoch_now() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut led_by_cirrus = running(1);
+        led_by_cirrus.seq = 40;
+        let epoch = led_by_cirrus.epoch.as_mut().unwrap();
+        (epoch.leader, epoch.term) = (2, 3);
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(led_by_cirrus)) });
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        brain.hub.told(delivery(0, 5, "atlas", "ask", &[1], None, "Which wing do you hold?"));
+        model.script.then(says("Mapped.")).then(says("The east one."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("report".to_string(), vec![2], Some("0.4".to_string()), "Mapped.".to_string()), ("answer".to_string(), vec![0], Some("0.5".to_string()), "The east one.".to_string())]
+        );
+        assert!(last_of(&model.asked().await[0], "user").contains("and atlas (a member) sent the request below"));
+    }
+
+    /// The row of a swarm turn is the brain's own: it answers no question
+    /// a console was asked. With a restore's confirmation and a session
+    /// delete's reason waited for, the turn runs on its block, and both
+    /// still wait for the operator's next message.
+    #[tokio::test]
+    async fn a_swarm_turns_row_answers_no_question_a_console_was_asked() {
+        let (brain, model) = Brain::scripted(1).await;
+        let ctx = brain.ctx();
+        *ctx.pending_backup_restore.lock().await = Some(super::super::update::PendingBackupRestore { name: "nightly".to_string() });
+        *ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
+        model.script.then(says("Done."));
+        let job = Job::new("<swarm_work>the block</swarm_work>".to_string(), SwarmTurn { read_only: false, closing: false }, true);
+        let (tx, _frames) = mpsc::channel(256);
+        let stop = ctx.turns.stop.subscribe();
+        super::super::swarm_turn(&job, TASK_ROW.to_string(), &tx, &ctx, "UTC", "", &stop).await.unwrap();
+
+        let report = job.report().expect("the turn ran to its save");
+        assert_eq!((report.outcome, report.answer.as_str(), report.saved), (TurnOutcome::EndTurn, "Done.", true));
+        assert_eq!(last_of(&model.asked().await[0], "user"), "<swarm_work>the block</swarm_work>");
+        assert!(ctx.pending_backup_restore.lock().await.is_some() && ctx.pending_session_delete.lock().await.is_some());
+        assert_eq!(brain.saved(SESSION).await, [row("user", TASK_ROW), row("assistant", "Done.")]);
+    }
+
+    /// What a swarm turn's end comes to for the work it was started for,
+    /// by how the turn ended and which attempt it was.
+    #[test]
+    fn a_turns_end_becomes_the_works_answer_a_second_try_or_a_decline() {
+        let id = MsgId { author: 0, seq: 4 };
+        let lm = ProviderKind::from_str("lm_studio").unwrap();
+        let native = ProviderKind::from_str("native").unwrap();
+        let report = |outcome: TurnOutcome, answer: &str| Report { outcome, category: None, answer: answer.to_string(), tools: Vec::new(), saved: true, sent: Vec::new() };
+        let early = |reason| TurnOutcome::EarlyStop(reason);
+        let declined = |why: &str| Verdict::Decline { why: why.to_string(), stalls: false };
+
+        assert_eq!(verdict(id, Some(&report(TurnOutcome::EndTurn, "  Done.  ")), None, 1, lm), Verdict::Answer("Done.".into()));
+        let silent = Report { tools: vec!["file_read".into(), "calculate".into()], ..report(TurnOutcome::EndTurn, " ") };
+        assert_eq!(verdict(id, Some(&silent), None, 1, lm), Verdict::Answer("The turn ended without an answer. It ran these tools: file_read, calculate.".into()));
+        assert_eq!(verdict(id, Some(&report(TurnOutcome::EndTurn, "")), None, 1, lm), Verdict::Answer("The turn ended without an answer.".into()));
+
+        // At its length: cut and said so; at the window: once more in a new session, then cut and said so.
+        let cut = Verdict::Answer("Half.\n\n[The reply above was cut at the model's length: it is incomplete.]".into());
+        assert_eq!(verdict(id, Some(&report(TurnOutcome::MaxTokens, "Half.")), None, 1, lm), cut);
+        assert_eq!(verdict(id, Some(&report(TurnOutcome::MaxTokens, "Half.")), None, 1, native), Verdict::RollOver);
+        assert_eq!(verdict(id, Some(&report(TurnOutcome::MaxTokens, "Half.")), None, 2, native), cut);
+        assert_eq!(verdict(id, Some(&report(early(EarlyStopReason::ContextWindow), "Half.")), None, 1, lm), Verdict::RollOver);
+        assert_eq!(verdict(id, Some(&report(early(EarlyStopReason::ContextWindow), "Half.")), None, 2, lm), cut);
+
+        for reason in [EarlyStopReason::CallFailed, EarlyStopReason::StreamEnded] {
+            assert_eq!(verdict(id, Some(&report(early(reason), "So far")), None, 1, lm), Verdict::Again);
+            assert_eq!(verdict(id, Some(&report(early(reason), "So far")), None, 2, lm), declined("the model call of its turn failed, twice."));
+        }
+        let refused = Report { category: Some("cyber".into()), ..report(early(EarlyStopReason::Refusal), "") };
+        assert_eq!(verdict(id, Some(&refused), None, 1, lm), declined("the provider of this instance's model refused the request (category: cyber). No other model was asked."));
+        assert_eq!(verdict(id, Some(&report(early(EarlyStopReason::PromptBlocked), "")), None, 1, lm), declined("the provider of this instance's model refused the request. No other model was asked."));
+        assert_eq!(verdict(id, Some(&report(early(EarlyStopReason::OperatorStop), "So far")), None, 1, lm), declined("this instance's operator stopped the turn."));
+        assert_eq!(verdict(id, Some(&report(early(EarlyStopReason::Safety), "")), None, 1, lm), declined("the provider of this instance's model stopped the reply early (Safety)."));
+
+        // No report: the turn was not run.
+        assert_eq!(verdict(id, None, Some("no key is stored"), 1, lm), Verdict::Decline { why: "a turn could not be run for it here: No key is stored.".into(), stalls: true });
+        assert_eq!(verdict(id, None, None, 1, lm), Verdict::Decline { why: "a turn could not be run for it here: No reason was given.".into(), stalls: true });
+
+        // The intelligence's own answer to this work, whatever became of the turn after it; a message to another is none.
+        let sent = |re: Option<MsgId>, kind: &str| Sent { id: MsgId { author: 1, seq: 9 }, re, kind: kind.to_string() };
+        for kind in ["answer", "report", "decline"] {
+            let own = Report { sent: vec![sent(Some(id), kind)], ..report(early(EarlyStopReason::CallFailed), "") };
+            assert_eq!(verdict(id, Some(&own), None, 1, lm), Verdict::Answered, "{kind}");
+        }
+        let other = Report { sent: vec![sent(Some(id), "ask"), sent(Some(MsgId { author: 0, seq: 3 }), "answer"), sent(None, "finding")], ..report(TurnOutcome::EndTurn, "Done.") };
+        assert_eq!(verdict(id, Some(&other), None, 1, lm), Verdict::Answer("Done.".into()));
+
+        // An answer longer than its kind holds is cut at a character, and says so.
+        assert_eq!(within("short".to_string(), 64), "short");
+        let long = "é".repeat(200);
+        let cut = within(long.clone(), 120);
+        assert!(cut.len() <= 120 && cut.ends_with("\n[cut here: the answer was 400 bytes, and a message of this kind holds 120]") && cut.starts_with("éé"), "{cut}");
+    }
+
+    /// An epoch goes on in a new session of its own when the one it has no
+    /// longer fits the model's context window: the next of the epoch's,
+    /// with what the one before said of the epoch. The consoles are moved
+    /// there and told; the brain is seated in it, a brain that starts
+    /// again finds it as the newest, and it is the epoch's own session to
+    /// every rule that names one.
+    #[tokio::test]
+    async fn an_epoch_goes_on_in_a_new_session_when_its_session_no_longer_fits_the_window() {
+        let (mut brain, _model) = Brain::scripted(1).await;
+        let place = Place { epoch: EPOCH.into(), role: Role::Member };
+        assert_eq!((place.session_no(1), place.session_no(2)), (SESSION.to_string(), format!("{SESSION}-2")));
+        for (name, is) in [(SESSION.to_string(), true), (format!("{SESSION}-2"), true), (format!("{SESSION}-17"), true), (format!("{SESSION}-"), false), (format!("{SESSION}-x"), false), (format!("{SESSION}2"), false), ("main".to_string(), false)] {
+            assert_eq!(place.is_session(&name), is, "{name}");
+        }
+        brain.on_the_bus();
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        let seat = brain.hub.seat().unwrap();
+        runner.roll_over(&place, &seat).await.unwrap();
+
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        let store = brain.sessions.read().await.store();
+        let tag = store.get_meta(&second).await.unwrap().unwrap().epoch;
+        assert_eq!(tag, brain.tag().await, "the new session says of the epoch what the one before said");
+        assert_eq!(brain.state(SESSION).await, SessionState::Detached);
+        let told = console.through("info:").await;
+        assert_eq!(told[0], format!("reset:{second}"));
+        assert_eq!(told[2], format!("info:The session of epoch {EPOCH} no longer fits the model's context window: the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
+        assert_eq!(newest_session(&store, &place).await.unwrap(), (second.clone(), true));
+        assert_eq!(held(&brain.hub, "/switch", "main"), Some(format!("Not run: /switch. This instance works in epoch {EPOCH}, in its session '{second}'; /swarm pause first.")));
+        brain.hub.set_paused_here(true);
+        assert!(held(&brain.hub, "/sessions", &format!("delete {second}")).is_some_and(|why| why.contains(&format!("Session '{second}' is the session of epoch {EPOCH}"))));
+        brain.hub.set_paused_here(false);
+
+        // A third, and a pause from it: the consoles go back to where they came from.
+        let seat = brain.hub.seat().unwrap();
+        runner.roll_over(&place, &seat).await.unwrap();
+        assert_eq!(brain.active().await, Some(format!("{SESSION}-3")));
+        brain.hub.set_paused_here(true);
+        brain.settle().await;
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
     }
 }

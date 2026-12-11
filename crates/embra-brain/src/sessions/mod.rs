@@ -124,6 +124,12 @@ pub struct EpochTag {
     /// brain that starts again does not take up work its operator held.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// The term this instance's turn as the epoch's leader was run for:
+    /// the one that sets the work going at the epoch's start, and after a
+    /// lead that passed to it. Kept here so that a brain that starts again
+    /// does not run it a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub led: Option<u64>,
 }
 
 /// The provider of a session that records none: every session before
@@ -471,6 +477,17 @@ impl SessionStore {
         self.create_tagged(&name, Some(tag)).await
     }
 
+    /// One more session of an epoch that has one: `name` is the next of
+    /// the epoch `tag` names (`swarm::Place::session_no`).
+    pub(crate) async fn create_next_for_epoch(&self, name: &str, tag: EpochTag) -> Result<SessionMeta> {
+        valid_session_name(name).map_err(|e| anyhow::anyhow!(e))?;
+        let first = crate::swarm::session_name(&tag.id);
+        if name.strip_prefix(&first).and_then(|rest| rest.strip_prefix('-')).is_none() {
+            anyhow::bail!("'{name}' is no session of epoch {}", tag.id);
+        }
+        self.create_tagged(name, Some(tag)).await
+    }
+
     /// Changes what an epoch's session says of its epoch, in the session's
     /// one meta document and under its write lock. `false`: the session is
     /// no epoch's, or has no meta document; nothing was written. A session
@@ -540,7 +557,12 @@ impl SessionStore {
             turn_count: Some(0),
             deleted_at: None,
             deleted_reason: None,
-            events_seen_at: None,
+            // An epoch's session has its events watermark from the start. A
+            // swarm turn is shown no events and moves none, and without a
+            // watermark the next turn's block would begin at the session's
+            // last save, which every swarm turn moves: the operator's next
+            // turn there carries what happened since the epoch's work began.
+            events_seen_at: epoch.as_ref().map(|_| now),
             open_turns: Vec::new(),
             epoch,
         };
@@ -1167,7 +1189,7 @@ mod append_turn_tests {
             store.create(name).await.unwrap_or_else(|e| panic!("{name}: {e}"));
         }
 
-        let tag = EpochTag { id: "3f9a1c2e77b0".into(), role: crate::swarm::Role::Member, came_from: Some("main".into()), ended: None, paused: false };
+        let tag = EpochTag { id: "3f9a1c2e77b0".into(), role: crate::swarm::Role::Member, came_from: Some("main".into()), ended: None, paused: false, led: None };
         let meta = store.create_for_epoch(tag.clone()).await.expect("the brain makes an epoch's session");
         assert_eq!((meta.name.as_str(), meta.epoch.as_ref()), ("epoch-3f9a1c2e77b0", Some(&tag)));
 
@@ -1186,7 +1208,7 @@ mod append_turn_tests {
         // The tag reads back, and a document from before it reads as an ordinary session.
         let read: SessionMeta = serde_json::from_value(of("epoch-3f9a1c2e77b0")).unwrap();
         assert_eq!(read.epoch, Some(tag));
-        let paused = EpochTag { id: "a".into(), role: crate::swarm::Role::Leader, came_from: None, ended: Some("voided".into()), paused: true };
+        let paused = EpochTag { id: "a".into(), role: crate::swarm::Role::Leader, came_from: None, ended: Some("voided".into()), paused: true, led: None };
         assert_eq!(serde_json::to_value(&paused).unwrap(), json!({"id": "a", "role": "leader", "ended": "voided", "paused": true}));
         assert_eq!(serde_json::from_value::<EpochTag>(json!({"id": "a", "role": "leader", "ended": "voided", "paused": true})).unwrap(), paused);
         let before: SessionMeta = serde_json::from_value(json!({"id": "m1", "name": "s", "state": "Active", "created_at": "2026-10-01T00:00:00Z", "last_active": "2026-10-01T00:00:00Z"})).unwrap();
@@ -1202,7 +1224,7 @@ mod append_turn_tests {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
         let store = SessionManager::new(db).store();
         store.create("main").await.unwrap();
-        let tag = EpochTag { id: "3f9a1c2e77b0".into(), role: crate::swarm::Role::Member, came_from: Some("main".into()), ended: None, paused: false };
+        let tag = EpochTag { id: "3f9a1c2e77b0".into(), role: crate::swarm::Role::Member, came_from: Some("main".into()), ended: None, paused: false, led: None };
         let made = store.create_for_epoch(tag.clone()).await.unwrap();
 
         assert!(store.retag_epoch("epoch-3f9a1c2e77b0", |tag| tag.paused = true).await.unwrap());

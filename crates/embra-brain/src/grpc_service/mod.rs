@@ -206,8 +206,10 @@ impl BrainGrpcService {
         }
     }
 
-    /// Starts the task that keeps the brain's consoles in the session its
-    /// epoch has them in (`swarm::Mover`), for the life of the brain.
+    /// Starts the swarm's two tasks, for the life of the brain: the one
+    /// that keeps the brain's consoles in the session its epoch has them in
+    /// (`swarm::Mover`), and the one that runs the turns nobody typed
+    /// (`swarm::Runner`).
     pub fn follow_the_swarm(&self) {
         let mover = swarm::Mover {
             hub: self.swarm.clone(),
@@ -219,7 +221,34 @@ impl BrainGrpcService {
             config_tz: self.config_tz.clone(),
             retry: swarm::MOVE_RETRY,
         };
-        crate::proactive::supervise("swarm-sessions", move || mover.clone().follow());
+        crate::proactive::supervise("swarm-sessions", {
+            let mover = mover.clone();
+            move || mover.clone().follow()
+        });
+        // The runner has a stream of its own on the service, with no
+        // console behind it: the service's state, the gate, the stop every
+        // console raises, and its own side of the mirror.
+        let (in_turn, stop, bus, api_key) = (self.in_turn.clone(), self.stop_generation.clone(), self.mirror.clone(), self.api_key.clone());
+        let (pending_provider, pending_key_setup, pending_openai_compat_setup, pending_backup_restore) =
+            (self.pending_provider.clone(), self.pending_key_setup.clone(), self.pending_openai_compat_setup.clone(), self.pending_backup_restore.clone());
+        crate::proactive::supervise("swarm-turns", move || {
+            let ctx = ServiceCtx {
+                db: mover.db.clone(),
+                session_mgr: mover.sessions.clone(),
+                in_turn: in_turn.clone(),
+                pending_provider: pending_provider.clone(),
+                pending_key_setup: pending_key_setup.clone(),
+                pending_openai_compat_setup: pending_openai_compat_setup.clone(),
+                pending_session_delete: mover.pending_session_delete.clone(),
+                pending_backup_restore: pending_backup_restore.clone(),
+                license: license::Gate::machine(),
+                login: Arc::new(login::Flow::machine()),
+                turns: Turns { gate: mover.gate.clone(), stop: stop.clone() },
+                mirror: Arc::new(bus.outlet()),
+                swarm: mover.hub.clone(),
+            };
+            swarm::Runner::new(mover.clone(), ctx, api_key.clone(), std::path::PathBuf::from(learning::SOUL_HASH_PATH)).run()
+        });
     }
 }
 

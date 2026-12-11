@@ -81,6 +81,15 @@ pub(crate) struct Seat {
     pub session: String,
 }
 
+/// One message this instance's intelligence sent in the running turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub id: MsgId,
+    /// The message it answers.
+    pub re: Option<MsgId>,
+    pub kind: String,
+}
+
 /// How many acknowledged arrivals are kept for an answer that is waited
 /// for after it came.
 const KEPT_MAX: usize = 64;
@@ -121,9 +130,8 @@ struct Inner {
     /// The frame the intelligence drafted for the epoch that is being
     /// formed here; `Some` only while a draft is taken.
     drafted: Option<Option<wire::Frame>>,
-    /// What this instance's intelligence sent in the running turn, with
-    /// what each answers.
-    sent: Vec<(MsgId, Option<MsgId>)>,
+    /// What this instance's intelligence sent in the running turn.
+    sent: Vec<Sent>,
 }
 
 pub(crate) struct Hub {
@@ -398,14 +406,26 @@ impl Hub {
         }
     }
 
-    /// What this instance's intelligence sent in the running turn, with
-    /// what each answers.
-    pub(crate) fn sent_in_turn(&self) -> Vec<(MsgId, Option<MsgId>)> {
+    /// What this instance's intelligence sent in the running turn.
+    pub(crate) fn sent_in_turn(&self) -> Vec<Sent> {
         self.lock().sent.clone()
     }
 
-    pub(crate) fn note_sent(&self, id: MsgId, re: Option<MsgId>) {
-        self.lock().sent.push((id, re));
+    pub(crate) fn note_sent(&self, id: MsgId, re: Option<MsgId>, kind: &str) {
+        self.lock().sent.push(Sent { id, re, kind: kind.to_string() });
+    }
+
+    /// The line the leader's intelligence reads at the head of its
+    /// operator's own turn in the epoch's session: where the epoch stands.
+    /// `None` on a member, and where no epoch's work goes on.
+    pub(crate) fn leader_header(&self) -> Option<String> {
+        let standing = self.standing();
+        let place = standing.running().filter(|place| place.role == Role::Leader)?;
+        let inner = self.lock();
+        let view = inner.view.as_ref()?;
+        let epoch = view.epoch.as_ref()?;
+        let open = tasks_of(view).iter().filter(|task| task.state == "waiting").count();
+        Some(super::texts::epoch_header(&place.epoch, view.names().len(), view.frame.version, open, inner.owed.len(), &epoch.goal))
     }
 
     // ----- forming

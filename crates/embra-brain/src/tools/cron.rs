@@ -569,6 +569,7 @@ pub async fn check_crons(db: &WardsonDbClient, config_tz: &str) -> Vec<CronFired
         // DispatchContext signature satisfied without polluting user
         // turn traces.
         let cron_trace = embra_tools_core::new_turn_trace_handle();
+        let hub = crate::swarm::hub::hub();
         let ctx = super::registry::DispatchContext {
             db,
             config: &cfg,
@@ -578,6 +579,7 @@ pub async fn check_crons(db: &WardsonDbClient, config_tz: &str) -> Vec<CronFired
             turn_index: 0,
             deleting_session: None,
             swarm_turn: None,
+            swarm: hub.as_deref(),
         };
         let seq = crate::tool_calls::next_seq();
         let started = std::time::Instant::now();

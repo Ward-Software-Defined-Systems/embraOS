@@ -21,14 +21,14 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 /// The session every turn here runs in.
 const SESSION: &str = "main";
 /// Where the LM Studio preset sends a model call.
-const CHAT: &str = "/v1/chat/completions";
+pub(super) const CHAT: &str = "/v1/chat/completions";
 
 fn data(v: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": v}))
 }
 
 /// One frame of the OpenAI-compatible stream.
-fn chunk(delta: Value, finish: Option<&str>) -> String {
+pub(super) fn chunk(delta: Value, finish: Option<&str>) -> String {
     let frame = json!({
         "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "scripted",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
@@ -36,12 +36,12 @@ fn chunk(delta: Value, finish: Option<&str>) -> String {
     format!("data: {frame}\n\n")
 }
 
-fn stream(body: String) -> ResponseTemplate {
+pub(super) fn stream(body: String) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
 }
 
 /// The model answers `text` and ends its turn.
-fn says(text: &str) -> ResponseTemplate {
+pub(super) fn says(text: &str) -> ResponseTemplate {
     stream(format!(
         "{}{}data: [DONE]\n\n",
         chunk(json!({"content": text}), None),
@@ -51,7 +51,7 @@ fn says(text: &str) -> ResponseTemplate {
 
 /// The model says `text` and calls `calculate`, a tool that reads and
 /// writes nothing, on `expression`.
-fn calculates(text: &str, expression: &str) -> ResponseTemplate {
+pub(super) fn calculates(text: &str, expression: &str) -> ResponseTemplate {
     let call = json!({"tool_calls": [{
         "index": 0, "id": "call_1", "type": "function",
         "function": {"name": "calculate", "arguments": json!({"expression": expression}).to_string()},
@@ -66,13 +66,13 @@ fn calculates(text: &str, expression: &str) -> ResponseTemplate {
 
 /// The server refuses the call before any stream. A 4xx: a 5xx is tried
 /// again after a second.
-fn refuses(status: u16, body: &str) -> ResponseTemplate {
+pub(super) fn refuses(status: u16, body: &str) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_string(body)
 }
 
 /// The model says `text`, then the server answers with an error inside the
 /// stream and closes, as LM Studio does for a prompt over its context.
-fn breaks_after(text: &str, error: &str) -> ResponseTemplate {
+pub(super) fn breaks_after(text: &str, error: &str) -> ResponseTemplate {
     stream(format!(
         "{}data: {}\n\n",
         chunk(json!({"content": text}), None),
@@ -97,9 +97,17 @@ impl Respond for Held {
 /// answer that is held is one the server has not begun an hour later; the
 /// script says when such a call arrived.
 #[derive(Clone, Default)]
-struct Script {
+pub(super) struct Script {
     answers: Arc<StdMutex<VecDeque<Option<ResponseTemplate>>>>,
     held: Arc<tokio::sync::Notify>,
+}
+
+impl Script {
+    /// What the model answers to its next call that has no answer yet.
+    pub(super) fn then(&self, answer: ResponseTemplate) -> &Self {
+        self.answers.lock().unwrap().push_back(Some(answer));
+        self
+    }
 }
 
 impl Respond for Script {

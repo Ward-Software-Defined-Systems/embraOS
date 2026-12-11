@@ -44,6 +44,11 @@ pub struct DispatchContext<'a> {
     /// refused every tool that changes something before its handler runs
     /// (`swarm::refused_in_a_swarm_turn`).
     pub swarm_turn: Option<crate::swarm::SwarmTurn>,
+    /// The brain's hub, which holds what the swarm service says: what the
+    /// three tools of the swarm read and send through. `None` where no
+    /// swarm is (a test of another tool), and those tools then say that
+    /// this instance is in no epoch.
+    pub swarm: Option<&'a crate::swarm::hub::Hub>,
 }
 
 /// Inventory-collected tool descriptor.
@@ -335,6 +340,7 @@ mod activity_tests {
             turn_index: 0,
             deleting_session: None,
             swarm_turn: None,
+            swarm: None,
         };
         let out = dispatch("time", serde_json::json!({}), ctx).await;
         assert!(out.is_ok(), "{out:?}");
@@ -599,6 +605,7 @@ mod outbound_tests {
                 turn_index: 0,
                 deleting_session: None,
                 swarm_turn: None,
+                swarm: None,
             };
             let out = dispatch(
                 "gh_issue_comment",
@@ -634,6 +641,7 @@ mod outbound_tests {
             turn_index: 0,
             deleting_session: None,
             swarm_turn: None,
+            swarm: None,
         };
         let (out, recorded) = dispatch_recorded(
             "gh_issue_comment",
@@ -669,6 +677,7 @@ mod outbound_tests {
             turn_index: 0,
             deleting_session: None,
             swarm_turn: None,
+            swarm: None,
         };
         let out = dispatch(
             "gl_issue_comment",
@@ -714,6 +723,7 @@ mod outbound_tests {
             turn_index: 0,
             deleting_session: None,
             swarm_turn: None,
+            swarm: None,
         };
         let out = dispatch("file_read", serde_json::json!({"path": file.to_str().unwrap()}), ctx).await.unwrap();
         let _ = std::fs::remove_file(&file);
@@ -739,6 +749,7 @@ mod outbound_tests {
             turn_index: 0,
             deleting_session: None,
             swarm_turn: None,
+            swarm: None,
         };
         // file_write is not an outbound tool: the handler runs (and on a
         // developer host answers for the missing workspace root).
@@ -766,7 +777,7 @@ mod outbound_tests {
         let config = config_with_token();
         let db = WardsonDbClient::from_url("http://127.0.0.1:1");
         let trace = embra_tools_core::new_turn_trace_handle();
-        let ctx = |swarm_turn| DispatchContext { db: &db, config: &config, session_name: "epoch-3f9a1c2e77b0", config_tz: "UTC", trace: &trace, turn_index: 0, deleting_session: None, swarm_turn };
+        let ctx = |swarm_turn| DispatchContext { db: &db, config: &config, session_name: "epoch-3f9a1c2e77b0", config_tz: "UTC", trace: &trace, turn_index: 0, deleting_session: None, swarm_turn, swarm: None };
         let read_only = Some(crate::swarm::SwarmTurn { read_only: true, closing: false });
         let every_tool = Some(crate::swarm::SwarmTurn { read_only: false, closing: false });
 

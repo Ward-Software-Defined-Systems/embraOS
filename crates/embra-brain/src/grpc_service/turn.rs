@@ -16,24 +16,63 @@ pub(super) async fn handle_request(
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
-    handle_turn(req, None, tx, ctx, config_tz, api_key, stop_rx).await
+    handle_turn(req, Handed::Nothing, tx, ctx, config_tz, api_key, stop_rx).await
 }
 
-/// `handle_request`, with the cut turn a `/continue` hands over. With one,
-/// the user message is the row the turn is saved under and the model is
-/// sent the cut call's messages as they were: nothing is built from the
-/// history, and nothing that waits for the operator's next message (a
-/// setup step, a briefing, a trigger) is taken.
-async fn handle_turn(
-    req: ConversationRequest,
-    resumed: Option<crate::sessions::CutTurn>,
+/// What a turn is handed with its request, when it is more than a message
+/// a console sent. It reaches the turn in-band, never by a marker a
+/// console's next message would take.
+pub(super) enum Handed<'a> {
+    Nothing,
+    /// `/continue`: the turn a failed model call cut, to send its last
+    /// call again.
+    Cut(crate::sessions::CutTurn),
+    /// A swarm turn (embraOS-Epoch-Swarm, experimental): nobody typed it.
+    /// The runner started it under the turn gate, which it holds.
+    Swarm(&'a super::swarm::Job),
+}
+
+impl From<Option<crate::sessions::CutTurn>> for Handed<'_> {
+    fn from(cut: Option<crate::sessions::CutTurn>) -> Self {
+        cut.map_or(Handed::Nothing, Handed::Cut)
+    }
+}
+
+/// A swarm turn, saved under `row`: the brain's own, like the turn
+/// `/continue` hands over. `ctx` is the runner's, with a sink nobody
+/// reads; every console is shown the turn through the mirror. The turn
+/// says how it ended in the job's report once it is saved.
+pub(super) async fn swarm_turn(
+    job: &super::swarm::Job,
+    row: String,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     ctx: &ServiceCtx,
     config_tz: &str,
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
-    let result = run_request(req, resumed, tx, ctx, config_tz, api_key, stop_rx).await;
+    let request = ConversationRequest {
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content: row, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })),
+    };
+    handle_turn(request, Handed::Swarm(job), tx, ctx, config_tz, api_key, stop_rx).await
+}
+
+/// `handle_request`, with what the turn is handed. With a cut turn the
+/// user message is the row the turn is saved under and the model is sent
+/// the cut call's messages as they were: nothing is built from the
+/// history. With a swarm turn the message is the row, and the model reads
+/// the job's block. Neither takes what waits for the operator's next
+/// message (a setup step, a briefing, a trigger).
+async fn handle_turn(
+    req: ConversationRequest,
+    handed: Handed<'_>,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) -> anyhow::Result<()> {
+    let result = run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx).await;
     // A turn that other consoles were shown went through a tee (`mirror`),
     // which ended with the turn's arm: its last frame is in this stream's
     // sink before the caller sends the next one, on every way out.
@@ -44,7 +83,7 @@ async fn handle_turn(
 /// The request itself: [`handle_turn`] is its one caller.
 async fn run_request(
     req: ConversationRequest,
-    resumed: Option<crate::sessions::CutTurn>,
+    handed: Handed<'_>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     ctx: &ServiceCtx,
     config_tz: &str,
@@ -69,10 +108,19 @@ async fn run_request(
     let self_in_turn = in_turn.clone();
     match req.request_type {
         Some(conversation_request::RequestType::UserMessage(msg)) => {
+            let (resumed, job) = match handed {
+                Handed::Nothing => (None, None),
+                Handed::Cut(cut) => (Some(cut), None),
+                Handed::Swarm(job) => (None, Some(job)),
+            };
             // A turn `/continue` hands over: its message is the brain's own
             // row, never an answer to a setup step, a restore's
             // confirmation or a delete flow's reason.
             let continuing = resumed.is_some();
+            // And so is a swarm turn's row: a row the brain wrote is no
+            // answer to anything a console was asked, and takes no marker
+            // that waits for the operator's next message.
+            let own = continuing || job.is_some();
             let (resumed_messages, resumed_iter, resumed_started) = match resumed {
                 Some(cut) => (Some(cut.messages), cut.tool_iter, Some(cut.turn_started)),
                 None => (None, 0, None),
@@ -88,7 +136,7 @@ async fn run_request(
             // the state is cleared.
             {
                 let mut state_opt =
-                    if continuing { None } else { pending_openai_compat_setup.lock().await.take() };
+                    if own { None } else { pending_openai_compat_setup.lock().await.take() };
                 if let Some(mut state) = state_opt.take() {
                     let outcome = handle_pending_openai_compat_step(
                         &mut state,
@@ -116,12 +164,12 @@ async fn run_request(
 
             // A pending `/backup restore`: this message is the answer, the
             // exact confirmation or anything else; it never reaches the model.
-            if !continuing && let Some(pending) = pending_backup_restore.lock().await.take() {
+            if !own && let Some(pending) = pending_backup_restore.lock().await.take() {
                 super::update::handle_restore_answer(&pending, &msg.content, tx).await;
                 return Ok(());
             }
 
-            let pending_step = if continuing { None } else { *pending_key_setup.lock().await };
+            let pending_step = if own { None } else { *pending_key_setup.lock().await };
             match pending_step {
                 Some(KeySetupStep::Key(target)) => {
                     let candidate = msg.content.trim().to_string();
@@ -142,23 +190,31 @@ async fn run_request(
             // none. The stop observer is taken after the wait
             // (`begin_turn`, below), so a stop that ended the turn before
             // this one does not end this one.
-            if let Some(holder) = turns.gate.held_by() {
-                send_system(tx, holder.told_to_one_who_waits().to_string(), SystemMessageType::Info).await;
-                // Shown as busy while it waits: a console sends its stop
-                // (Esc, the phone's button) only while it is told that
-                // something runs, and the stop is for the turn that does.
-                // The name is left out; a console keeps the one it has.
-                let _ = tx
-                    .send(Ok(ConversationResponse {
-                        response_type: Some(conversation_response::ResponseType::Thinking(ThinkingState {
-                            is_thinking: true,
-                            name: String::new(),
-                            current_tool: String::new(),
-                        })),
-                    }))
-                    .await;
-            }
-            let _pass = turns.gate.enter(Holder::Turn).await;
+            //
+            // A swarm turn's runner entered the gate before it started the
+            // turn, and holds it until the turn's answer is sent.
+            let _pass = match job {
+                Some(_) => None,
+                None => {
+                    if let Some(holder) = turns.gate.held_by() {
+                        send_system(tx, holder.told_to_one_who_waits().to_string(), SystemMessageType::Info).await;
+                        // Shown as busy while it waits: a console sends its stop
+                        // (Esc, the phone's button) only while it is told that
+                        // something runs, and the stop is for the turn that does.
+                        // The name is left out; a console keeps the one it has.
+                        let _ = tx
+                            .send(Ok(ConversationResponse {
+                                response_type: Some(conversation_response::ResponseType::Thinking(ThinkingState {
+                                    is_thinking: true,
+                                    name: String::new(),
+                                    current_tool: String::new(),
+                                })),
+                            }))
+                            .await;
+                    }
+                    Some(turns.gate.enter(Holder::Turn).await)
+                }
+            };
 
             // Guided /sessions delete flow. AwaitingKickoff: this message
             // IS the kickoff synthetic the slash arm just dispatched —
@@ -169,7 +225,7 @@ async fn run_request(
             // prompt and the post-persistence step executes the deletion
             // on the model's READY marker. Not an early-return intercept:
             // the reason must reach the model.
-            let delete_exec: Option<PendingSessionDelete> = if continuing {
+            let delete_exec: Option<PendingSessionDelete> = if own {
                 None
             } else {
                 let mut guard = pending_session_delete.lock().await;
@@ -214,7 +270,12 @@ async fn run_request(
             // while another console asked to be shown every turn
             // (`mirror`). The tee ends with this arm, on every way out, and
             // `handle_turn` waits for its last frame.
-            let tee = mirror.open(tx, &msg.content);
+            //
+            // Nobody started a swarm turn, and every console is shown it.
+            let tee = match job {
+                Some(_) => mirror.open_for_all(tx, &msg.content),
+                None => mirror.open(tx, &msg.content),
+            };
             let tx = tee.sender();
 
             // Load config — api_key comes from --api-key flag or env, not WardSONDB
@@ -399,6 +460,10 @@ async fn run_request(
             // Per-turn operator-stop observer: snapshots the generation
             // now, so only a StopTurn fired DURING this turn trips it.
             let (in_turn_guard, mut stop_check) = begin_turn(&self_in_turn, stop_rx, &session_name);
+            // The swarm's hub hears of every turn on this instance: its
+            // peers are told what its intelligence does, and what a turn
+            // read of the epoch's messages is taken once the turn is saved.
+            let on_the_hub = super::swarm::TurnOnTheHub::begin(swarm);
 
             // Load session history. A history that cannot be read is not an
             // empty one: the turn would run without its context and its
@@ -431,12 +496,12 @@ async fn run_request(
             // persistence step at the end of this handler writes to
             // history, mirroring the auto-enrichment pattern below.
             let pending_briefing =
-                if continuing { None } else { session_mgr.write().await.pending_resume_briefing.take() };
+                if own { None } else { session_mgr.write().await.pending_resume_briefing.take() };
             // A trigger turn (a reminder or job with act=true fired) carries
             // the same kind of marker: synthetic for the attachments, an
             // operator turn for the events block.
             let pending_trigger =
-                if continuing { None } else { session_mgr.write().await.pending_trigger.take() };
+                if own { None } else { session_mgr.write().await.pending_trigger.take() };
             // A briefing or a trigger's turn is decided on before the gate,
             // and the brain may have taken its seat in an epoch while this
             // one waited: the consoles are in the epoch's session now, and
@@ -454,9 +519,10 @@ async fn run_request(
             }
             // A message of the operator's own goes on from where the session
             // is: a turn that was cut before it is no longer the one to
-            // continue (this turn is told what was cut). A briefing and a
-            // trigger are turns of the brain's own making and leave it kept.
-            if !continuing && pending_briefing.is_none() && pending_trigger.is_none() {
+            // continue (this turn is told what was cut). A briefing, a
+            // trigger and a swarm turn are turns of the brain's own making
+            // and leave it kept.
+            if !own && pending_briefing.is_none() && pending_trigger.is_none() {
                 session_mgr.write().await.drop_cut_turn(&session_name);
             }
             // Where the next events block starts: this turn's start, stamped
@@ -477,14 +543,16 @@ async fn run_request(
             // and persists nothing; the staging is drained only on success.
             let media_store = media::MediaStore::default_store();
             let synthetic_turn =
-                pending_briefing.is_some() || delete_exec.is_some() || pending_trigger.is_some() || continuing;
+                pending_briefing.is_some() || delete_exec.is_some() || pending_trigger.is_some() || own;
             // A briefing is a turn of the brain's own making: cut by a
             // failed call it saves nothing (the attach's cooldown counts on
             // a failed briefing leaving the session as it was).
             let is_briefing = pending_briefing.is_some();
-            // The briefing carries <while_away> and the delete flow nothing;
-            // every other turn, a trigger turn included, carries the events.
-            let carries_events = pending_briefing.is_none() && delete_exec.is_none() && !continuing;
+            // The briefing carries <while_away>, and the delete flow and a
+            // swarm turn nothing: every other turn, a trigger turn
+            // included, carries the events. What happened on this instance
+            // is its operator's, and a swarm turn's answer leaves it.
+            let carries_events = pending_briefing.is_none() && delete_exec.is_none() && !own;
             let mut turn_media: Vec<media::MediaMeta> = Vec::new();
             // Text files on this turn, each with its text: the paths the
             // client named (jailed to the workspace) ∪ those `/attach
@@ -634,6 +702,12 @@ async fn run_request(
             let enriched = if continuing {
                 // Never sent: the model gets the cut call's messages.
                 msg.content.clone()
+            } else if let Some(job) = job {
+                // A swarm turn: the block of the work, which carries what
+                // the turn needs. Nothing is retrieved for it: no memory of
+                // this instance is put into a turn whose answer leaves it,
+                // and the intelligence looks up what it wants itself.
+                job.model_text.clone()
             } else if let Some(ref del) = delete_exec {
                 // Delete-flow reason turn: the brain-facing message is the
                 // memorize prompt; the raw persisted content stays the
@@ -766,6 +840,14 @@ async fn run_request(
             }
             if !files_block.is_empty() {
                 parts.push(files_block);
+            }
+            // The operator's own turn on the leader, in the session of the
+            // epoch it leads: where the epoch stands, in one line.
+            if job.is_none()
+                && swarm.seat().is_some_and(|seat| seat.session == session_name)
+                && let Some(header) = swarm.leader_header()
+            {
+                parts.push(header);
             }
             parts.push(enriched);
             let model_text = parts.join("\n");
@@ -1152,7 +1234,8 @@ async fn run_request(
                                 // The memorize turn of a guided delete: what
                                 // it saves comes from the session it deletes.
                                 deleting_session: delete_exec.as_ref().map(|d| d.name.as_str()),
-                                swarm_turn: None,
+                                swarm_turn: job.map(|job| job.policy),
+                                swarm: Some(swarm.as_ref()),
                             };
                             // Operator-facing tool-execution indicator — rides
                             // on the existing Thinking signal via `current_tool`.
@@ -1498,9 +1581,10 @@ async fn run_request(
             // it was sent, with the tool results and the model's earlier
             // steps that no history keeps. After the stop's override above,
             // so a stop wins. Not a briefing (it saves nothing, and the next
-            // attach makes another) and not a turn of the delete flow, whose
-            // state is spent.
-            let kept_for_continue = cut && !is_briefing && delete_exec.is_none();
+            // attach makes another), not a turn of the delete flow, whose
+            // state is spent, and not a swarm turn, which its runner runs
+            // once more.
+            let kept_for_continue = cut && !is_briefing && delete_exec.is_none() && job.is_none();
             if kept_for_continue {
                 session_mgr.write().await.keep_cut_turn(crate::sessions::CutTurn {
                     session: session_name.clone(),
@@ -1522,6 +1606,10 @@ async fn run_request(
                 ))
             } else if kept_for_continue {
                 Some((SystemMessageType::Warning, format!("{} {CONTINUE_HINT}", cut_notice(current_turn.outcome))))
+            } else if let Some(said) = job.and_then(|job| super::swarm::end_notice(job, current_turn.outcome, provider_kind)) {
+                // A swarm turn's own words where the operator's would name
+                // what a console cannot do for it.
+                Some((SystemMessageType::Warning, said))
             } else {
                 terminal_outcome_notice(current_turn.outcome, current_turn.stop_details.as_ref(), provider_kind)
             };
@@ -1623,11 +1711,13 @@ async fn run_request(
                     Message::assistant_with_attachments(&final_text, turn_assistant_refs.clone())
                         .with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),
                 ];
-                let events_seen_at = first_call_completed.then_some(turn_started);
+                // A swarm turn was shown no events, and moves no watermark:
+                // the operator's next turn in this session carries them.
+                let events_seen_at = if job.is_some() { None } else { first_call_completed.then_some(turn_started) };
                 // The meta write that follows the history write removes the
                 // turn's record: open, or saved, never both.
                 match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref()).await {
-                    Ok(()) => {}
+                    Ok(()) => on_the_hub.saved(),
                     Err(crate::sessions::SessionError::LegacyReadOnly(sess)) => {
                         if let Some(id) = open_turn.as_deref() {
                             store.close_open_turn(&session_name, id).await;
@@ -1672,6 +1762,19 @@ async fn run_request(
                         .await;
                     }
                 }
+            }
+
+            // A swarm turn says how it ended to the runner that started it:
+            // what its answer is, and what the intelligence sent itself.
+            if let Some(job) = job {
+                job.ended(super::swarm::Report {
+                    outcome: current_turn.outcome,
+                    category: current_turn.stop_details.as_ref().and_then(|details| details.category.clone()),
+                    answer: if last_response_text.trim().is_empty() { persisted_segments.joined() } else { last_response_text.clone() },
+                    tools: tool_names_in_turn.clone(),
+                    saved: on_the_hub.was_saved(),
+                    sent: swarm.sent_in_turn(),
+                });
             }
 
             // Guided-delete execution — AFTER persistence, deliberately:
@@ -1853,7 +1956,7 @@ async fn run_request(
                         UserMessage { content: turn.content, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() }
                     )),
                 };
-                Box::pin(handle_turn(synthetic, turn.resumed, tx, ctx, config_tz, api_key, stop_rx)).await?;
+                Box::pin(handle_turn(synthetic, turn.resumed.into(), tx, ctx, config_tz, api_key, stop_rx)).await?;
             }
             Ok(())
         }

@@ -33,6 +33,8 @@ pub(super) enum Holder {
     /// The brain moves its consoles to another session: an epoch began,
     /// was paused or was taken up again here (`swarm.rs`).
     Move,
+    /// A swarm turn, which the brain started itself (`swarm.rs`).
+    Swarm,
 }
 
 impl Holder {
@@ -41,6 +43,7 @@ impl Holder {
             Holder::Turn => 1,
             Holder::Check => 2,
             Holder::Move => 3,
+            Holder::Swarm => 4,
         }
     }
 
@@ -49,6 +52,7 @@ impl Holder {
             1 => Some(Holder::Turn),
             2 => Some(Holder::Check),
             3 => Some(Holder::Move),
+            4 => Some(Holder::Swarm),
             _ => None,
         }
     }
@@ -59,6 +63,7 @@ impl Holder {
             Holder::Turn => "A turn is running on this instance. Yours starts after it.",
             Holder::Check => "A replicant check is running on this instance. Your turn starts after it.",
             Holder::Move => "This instance is moving to another session for its epoch. Your turn starts after it.",
+            Holder::Swarm => crate::swarm::texts::TURN_RUNS,
         }
     }
 }
@@ -128,7 +133,6 @@ impl TurnGate {
 
     /// The gate for a turn that never stands in line: `None` while a turn
     /// runs or a console's waits for one to end.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the swarm's runner is its caller, and comes with the swarm's turns"))]
     pub(super) fn try_enter_unqueued(self: &Arc<Self>, holder: Holder) -> Option<TurnPass> {
         if self.waiting.load(Ordering::SeqCst) > 0 {
             return None;
@@ -140,7 +144,6 @@ impl TurnGate {
 
     /// Moves each time the gate is given back: what a turn that never stands
     /// in line waits on before it asks again.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the swarm's runner is its caller, and comes with the swarm's turns"))]
     pub(super) fn freed(&self) -> watch::Receiver<u64> {
         self.freed.subscribe()
     }
@@ -264,7 +267,7 @@ mod tests {
 
     #[test]
     fn each_holder_has_its_sentence_for_one_who_waits() {
-        for holder in [Holder::Turn, Holder::Check, Holder::Move] {
+        for holder in [Holder::Turn, Holder::Check, Holder::Move, Holder::Swarm] {
             assert_eq!(Holder::of(holder.code()), Some(holder));
             assert!(holder.told_to_one_who_waits().ends_with("starts after it."), "{holder:?}");
         }

@@ -769,7 +769,7 @@ mod tests {
         let call = |cfg: crate::config::SystemConfig, input: JsonValue| {
             let (db, trace) = (&db, &trace);
             async move {
-                let ctx = DispatchContext { db, config: &cfg, session_name: "main", config_tz: "UTC", trace, turn_index: 0, deleting_session: None, swarm_turn: None };
+                let ctx = DispatchContext { db, config: &cfg, session_name: "main", config_tz: "UTC", trace, turn_index: 0, deleting_session: None, swarm_turn: None, swarm: None };
                 dispatch("native_ask", input, ctx).await.map(|out| out.text).map_err(|e| e.to_string())
             }
         };

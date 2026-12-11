@@ -50,6 +50,8 @@ pub(super) enum Origin {
     /// starts, a briefing, a reminder's or a job's turn on the stream that
     /// holds the notifications.
     Console(StreamId),
+    /// Nobody's: a swarm turn, which the brain started itself (`swarm.rs`).
+    Swarm,
 }
 
 /// What the bus carries. Of one turn, in this order: its start, each of
@@ -203,7 +205,7 @@ impl Outlet {
     /// stream gets the turn's end as the turn sends it, and needs no word
     /// of it afterwards.
     pub(super) fn is_shown_the_running_turn(&self) -> bool {
-        self.wants_all() && self.bus.live().is_some_and(|origin| forwards(origin, self.stream, true))
+        self.bus.live().is_some_and(|origin| forwards(origin, self.stream, self.wants_all()))
     }
 
     /// The sink of a turn this stream starts in `session`'s place of `row`,
@@ -215,7 +217,17 @@ impl Outlet {
         if !others_ask {
             return Tee::Direct(sink.clone());
         }
-        let origin = Origin::Console(self.stream);
+        self.tee(Origin::Console(self.stream), sink, row)
+    }
+
+    /// The sink of a swarm turn, which no console started: every console is
+    /// shown it, whatever it asked at its attach, so it is always a tee.
+    /// `sink` is the runner's own, which reads what it needs of the turn.
+    pub(super) fn open_for_all(&self, sink: &Sink, row: &str) -> Tee {
+        self.tee(Origin::Swarm, sink, row)
+    }
+
+    fn tee(&self, origin: Origin, sink: &Sink, row: &str) -> Tee {
         let (tee, mut frames) = mpsc::channel::<Result<ConversationResponse, Status>>(TEE_FRAMES);
         let bus = self.bus.clone();
         let sink = sink.clone();
@@ -274,10 +286,13 @@ impl Drop for Outlet {
 
 /// Whether the stream `to` is sent an event of `origin`'s turn: another
 /// console's when it asked to be shown every turn, never its own (its own
-/// turn reaches it through its own sink).
+/// turn reaches it through its own sink), and a swarm turn always: no
+/// console started it, and it is how the operator sees what the swarm has
+/// the intelligence do.
 pub(super) fn forwards(origin: Origin, to: StreamId, wants_all: bool) -> bool {
     match origin {
         Origin::Console(from) => wants_all && from != to,
+        Origin::Swarm => true,
     }
 }
 

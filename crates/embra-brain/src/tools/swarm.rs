@@ -60,8 +60,8 @@ pub struct SwarmStatusArgs {
 }
 
 impl SwarmStatusArgs {
-    pub async fn run(self, _ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        status(hub::hub().as_deref(), self).await
+    pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
+        status(ctx.swarm, self).await
     }
 }
 
@@ -115,7 +115,7 @@ pub struct SwarmSendArgs {
 
 impl SwarmSendArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        send(hub::hub().as_deref(), matches!(crate::activity::ToolOrigin::from_session(ctx.session_name), crate::activity::ToolOrigin::Cron), self).await
+        send(ctx.swarm, matches!(crate::activity::ToolOrigin::from_session(ctx.session_name), crate::activity::ToolOrigin::Cron), self).await
     }
 }
 
@@ -199,7 +199,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
                 return Err(refused(format!("refused: {}", if reply.refused.is_empty() { "the swarm service took no message" } else { reply.refused.as_str() })));
             };
             let id = MsgId::of(&at);
-            hub.note_sent(id, re);
+            hub.note_sent(id, re, kind);
             Ok(format!("sent: {kind} {id} to {to_words}"))
         }
         Route::Ratify => {
@@ -213,7 +213,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
                 return Err(refused(format!("refused: {}", reply.message)));
             }
             if let Some(at) = &reply.at {
-                hub.note_sent(MsgId::of(at), re);
+                hub.note_sent(MsgId::of(at), re, kinds::FRAME);
             }
             Ok(format!("the frame's next version is written{}. {}", reply.at.as_ref().map(|at| format!(" ({})", MsgId::of(at))).unwrap_or_default(), reply.message))
         }
@@ -246,8 +246,8 @@ pub struct SwarmAwaitArgs {
 }
 
 impl SwarmAwaitArgs {
-    pub async fn run(self, _ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        wait(hub::hub().as_deref(), self).await
+    pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
+        wait(ctx.swarm, self).await
     }
 }
 
@@ -351,7 +351,9 @@ mod tests {
         assert_eq!((sent[0].kind.as_str(), sent[0].to.as_slice(), sent[0].re, sent[0].payload.as_slice()), ("task", &[1u32][..], None, &b"Read K7 and list its gaps."[..]));
         assert_eq!((sent[1].to.len(), sent[2].to.as_slice(), sent[2].re), (0, &[2u32][..], Some(wire::EntryRef { author: 2, seq: 4 })));
         assert_eq!((sent[3].kind.as_str(), sent[3].to.len(), sent[4].to.len()), ("finding", 0, 0));
-        assert_eq!(hub.sent_in_turn(), [(MsgId { author: 0, seq: 101 }, None), (MsgId { author: 0, seq: 102 }, None), (MsgId { author: 0, seq: 103 }, Some(MsgId { author: 2, seq: 4 })), (MsgId { author: 0, seq: 104 }, None), (MsgId { author: 0, seq: 105 }, None)]);
+        let noted: Vec<(String, Option<String>, String)> = hub.sent_in_turn().into_iter().map(|sent| (sent.id.to_string(), sent.re.map(|re| re.to_string()), sent.kind)).collect();
+        let noted: Vec<(&str, Option<&str>, &str)> = noted.iter().map(|(id, re, kind)| (id.as_str(), re.as_deref(), kind.as_str())).collect();
+        assert_eq!(noted, [("0.101", None, "task"), ("0.102", None, "task"), ("0.103", Some("2.4"), "answer"), ("0.104", None, "finding"), ("0.105", None, "poll")]);
     }
 
     /// What `swarm_send` refuses before the service is asked, each in a

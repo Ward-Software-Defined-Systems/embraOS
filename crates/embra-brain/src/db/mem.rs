@@ -4,10 +4,11 @@
 //! It answers what a test of sessions and settings needs: whether a
 //! collection is there, making one, writing (a document whose `_id` is
 //! taken is a conflict, as it is to the database), reading, replacing and
-//! patching a document by its id, and a query, whose filter is equality on
-//! top-level fields and whose answer is in the order of writing. It sorts
-//! nothing and pages nothing: a test that needs either is a test of the
-//! query, and has a server of its own.
+//! patching a document by its id, and a query, whose filter is on
+//! top-level fields (equal, or `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, with
+//! two timestamps compared as the times they are) and whose answer is in
+//! the order of writing. It sorts nothing and pages nothing: a test that
+//! needs either is a test of the query, and has a server of its own.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,31 @@ pub(crate) struct MemDb {
 
 fn data(value: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": value}))
+}
+
+/// Whether `held`, a document's field, is what a filter wants of it.
+fn wanted(held: Option<&Value>, want: &Value) -> bool {
+    let operators = want.as_object().filter(|object| !object.is_empty() && object.keys().all(|key| key.starts_with('$')));
+    let Some(operators) = operators else { return held == Some(want) };
+    let Some(held) = held else { return false };
+    let order = |other: &Value| -> Option<std::cmp::Ordering> {
+        match (held, other) {
+            (Value::String(a), Value::String(b)) => match (chrono::DateTime::parse_from_rfc3339(a), chrono::DateTime::parse_from_rfc3339(b)) {
+                (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+                _ => Some(a.cmp(b)),
+            },
+            (Value::Number(a), Value::Number(b)) => a.as_f64().partial_cmp(&b.as_f64()),
+            _ => None,
+        }
+    };
+    operators.iter().all(|(operator, other)| match (operator.as_str(), order(other)) {
+        ("$ne", _) => held != other,
+        ("$gt", Some(order)) => order.is_gt(),
+        ("$gte", Some(order)) => order.is_ge(),
+        ("$lt", Some(order)) => order.is_lt(),
+        ("$lte", Some(order)) => order.is_le(),
+        _ => false,
+    })
 }
 
 fn absent() -> ResponseTemplate {
@@ -65,6 +91,11 @@ impl MemDb {
             doc["_id"] = json!(format!("d{written}"));
         }
         doc
+    }
+
+    /// Makes `collection` when it is not there, with nothing in it.
+    pub(crate) fn make(&self, collection: &str) {
+        self.collections.lock().unwrap().entry(collection.to_string()).or_default();
     }
 
     /// The documents of `collection`, in the order they were written; none
@@ -153,8 +184,8 @@ impl Respond for MemDb {
             },
             ("POST", [collection, "query"]) => match collections.get(*collection) {
                 Some(docs) => {
-                    let wanted = body["filter"].as_object().cloned().unwrap_or_default();
-                    data(Value::Array(docs.iter().filter(|doc| wanted.iter().all(|(key, value)| doc.get(key) == Some(value))).cloned().collect()))
+                    let filter = body["filter"].as_object().cloned().unwrap_or_default();
+                    data(Value::Array(docs.iter().filter(|doc| filter.iter().all(|(key, want)| wanted(doc.get(key), want))).cloned().collect()))
                 }
                 None => absent(),
             },
@@ -191,10 +222,21 @@ mod tests {
 
         mem.put("config.system", json!({"_id": "config", "name": "Embra"}));
         assert!(mem.has("config.system"));
+        mem.make("tools.turn_trace");
+        mem.make("config.system");
+        assert!(db.query("tools.turn_trace", &json!({"limit": 10})).await.unwrap().is_empty() && mem.docs("config.system").len() == 1);
         assert_eq!(db.read("config.system", "config").await.unwrap()["name"], "Embra");
         assert!(db.read("config.system", "other").await.is_err());
         let taken = db.write("config.system", &json!({"_id": "config", "name": "Other"})).await.unwrap_err();
         assert!(taken.downcast_ref::<crate::db::WardsonDbError>().is_some_and(|error| error.is_conflict()), "{taken}");
+
+        // A filter on a time compares the times, whatever digits each was written with.
+        mem.put("reminders", json!({"message": "tea", "fired_at": "2026-12-10T20:00:00.5+00:00"}));
+        mem.put("reminders", json!({"message": "walk", "fired_at": "2026-12-10T20:00:00.123456+00:00"}));
+        for (since, fired) in [("2026-12-10T20:00:00.2+00:00", 1), ("2026-12-10T20:00:00+00:00", 2), ("2026-12-10T21:00:00+00:00", 0)] {
+            assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"fired_at": {"$gt": since}}})).await.unwrap().len(), fired, "{since}");
+        }
+        assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"message": {"$ne": "tea"}}})).await.unwrap().len(), 1);
 
         mem.fail("sessions.main.meta", true);
         assert!(db.collection_exists("sessions.main.meta").await.is_err(), "a failing server is no absence");
