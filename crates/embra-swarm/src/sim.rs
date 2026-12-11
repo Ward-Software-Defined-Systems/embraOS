@@ -69,6 +69,8 @@ enum What {
     Tick { node: usize, life: u64 },
     Datagram { to: usize, bytes: Vec<u8> },
     Frame { to: usize, link: LinkId, frame: LinkFrame },
+    /// A link an end closed is gone, once what that end sent before is out.
+    Closed { link: LinkId },
     Synced { node: usize, life: u64, author: usize, seq: u64, envelope: Envelope },
 }
 
@@ -390,7 +392,19 @@ impl World {
                     let at = *clock;
                     self.schedule(at, What::Frame { to, link, frame });
                 }
-                Out::LinkClose { link, .. } => self.drop_link(link),
+                Out::LinkClose { link, .. } => {
+                    // The service closes a link once what was sent on it
+                    // before is out (`embra-swarmd`'s `LinkCmd::Close`):
+                    // what this end sent arrives, and then the link is
+                    // gone. A cut and a machine that stops drop it at once
+                    // (`drop_link`).
+                    let Some((a, b)) = self.links.get(&link).copied() else { continue };
+                    let to = if a == node { b } else { a };
+                    match self.link_clock.get(&(link, to)).copied().filter(|last| *last > self.now) {
+                        Some(last) => self.schedule(last, What::Closed { link }),
+                        None => self.drop_link(link),
+                    }
+                }
                 Out::Persist { author, seq, envelope } => {
                     self.nodes[node].unsynced.push((author, envelope.clone()));
                     let at = (self.now + self.rng.between((1, 3))).max(self.sync_clock[node]);
@@ -467,6 +481,10 @@ impl World {
                 let Some(member) = self.nodes[to].member.as_mut() else { return };
                 member.link_frame(now, link, frame, &mut outs);
                 to
+            }
+            What::Closed { link } => {
+                self.drop_link(link);
+                return;
             }
             What::Synced { node, life, author, seq, envelope } => {
                 if self.nodes[node].life != life {
@@ -1105,6 +1123,55 @@ mod tests {
         assert!(world.run_until(10_000, |world| [0, 1, 2].iter().all(|node| world.member(*node).sealing() == Some(next))), "one key generation after both");
         assert!(!world.member(3).holds_key(next) && !world.member(4).holds_key(next), "which neither of them was handed");
         assert_eq!(world.member(0).heads()[0], 5, "its key, the first generation, two removals, the next generation");
+        // Each machine that was removed knows it: it is told that its removal is settled before the links to it
+        // close, and is no member of an epoch whose leader it hears no more.
+        for removed in [3, 4] {
+            assert!(world.run_until(5_000, |world| !world.member(removed).state().current().is_member(removed)), "member {removed} was told of its removal");
+        }
+    }
+
+    /// A machine that is removed is told so, also when nobody is left to
+    /// tell it afterwards. In an epoch of two the member's removal is
+    /// settled the moment the member itself holds the entry: the leader
+    /// then closes its link and gives the bus another key, and its next
+    /// pulse is one the removed machine cannot read. The last thing it is
+    /// sent over the link is that its removal is settled. Without it the
+    /// machine held the entry that removed it, did not know that it was in
+    /// effect, and stayed a member of an epoch whose leader it heard no
+    /// more (found on three machines, where the two others were out).
+    #[test]
+    fn a_machine_that_is_removed_is_told_so_when_nobody_is_left_to_tell_it() {
+        // Over several orders of arrival.
+        for seed in 1..=24 {
+            let mut world = settled_world(seed, 2);
+            world.with(0, |member, _, _| member.expel(1, "it idles")).unwrap();
+            assert!(world.run_until(10_000, |world| !world.member(0).state().current().is_member(1)), "seed {seed}: the removal is settled at the leader");
+            assert!(world.run_until(5_000, |world| !world.member(1).state().current().is_member(1)), "seed {seed}: the machine that was removed knows it");
+            assert!(world.member(1).state().ended().is_none(), "seed {seed}: the epoch itself goes on");
+        }
+    }
+
+    /// How far the leader's log is settled only rises, and a member takes
+    /// it from every pulse whose signature holds, a pulse that is not
+    /// newer than the last one too. The word a machine is sent as it is
+    /// removed can be written in the same moment as the pulse before it: a
+    /// member that read it from a newer pulse alone would let it pass.
+    #[test]
+    fn what_is_settled_is_read_from_a_pulse_of_the_same_moment() {
+        let mut world = settled_world(31, 2);
+        let at = Time(world.now + 50);
+        let (plain, saying) = {
+            let leader = world.member(0);
+            (leader.pulse_saying(at, 0), leader.pulse_saying(at, 40))
+        };
+        let before = world.with(1, |member, _, _| member.hears_over_its_link(at, &plain, 0));
+        assert!(before < 40, "the leader's log is not settled that far: {before}");
+        let after = world.with(1, |member, _, _| member.hears_over_its_link(at, &saying, 0));
+        assert_eq!(after, 40, "a pulse of the same moment says how far the log is settled");
+        // And never from a pulse whose signature does not hold.
+        let mut forged = world.member(0).pulse_saying(Time(at.0 + 1), 90);
+        forged.signature[0] ^= 1;
+        assert_eq!(world.with(1, |member, _, _| member.hears_over_its_link(Time(at.0 + 1), &forged, 0)), 40);
     }
 
     /// Nobody holds a key after every member was restarted: a key is never

@@ -178,7 +178,7 @@ pub fn Open() -> impl IntoView {
             <div class="sw-col">
                 <ThisCard this=this />
                 {move || (!note.get().is_empty()).then(|| view! {
-                    <section class="sw-card"><p class="sw-note">"What was last formed here ended: "{note.get()}</p></section>
+                    <section class="sw-card"><p class="sw-note">{embra_tools_core::swarm_page::NOTE_LEAD}" "{note.get()}</p></section>
                 })}
                 <section class="sw-card">
                     <h2>"Instances heard on this network"</h2>

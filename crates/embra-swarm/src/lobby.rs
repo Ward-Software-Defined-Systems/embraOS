@@ -37,6 +37,10 @@ use crate::wire::{self, CTX_BEACON};
 /// A link, as the shell names it.
 pub type LinkId = u64;
 
+/// The note a forming ends with when no machine it called could be paired;
+/// what the machines answered follows it.
+pub const NONE_PAIRED: &str = "no machine that was invited could be paired";
+
 /// A machine that is not heard for this long is no longer listed.
 pub const FOUND_FOR_MS: u64 = 4 * BEACON_EVERY_MS;
 /// The most machines that are listed.
@@ -997,7 +1001,7 @@ impl Lobby {
             Some(link_frame::Frame::Acceptance(acceptance)) => self.answered_by(link, &acceptance, wall_ms, out),
             Some(link_frame::Frame::SealedCharter(sealed)) => self.sealed(link, &fp, sealed, wall_ms, out),
             Some(link_frame::Frame::Bye(said)) => {
-                let why = format!("the other machine ended it: {}", said.reason.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+                let why = format!("the other machine ended it, saying: {}", said.reason.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
                 self.links.remove(&link);
                 out.push(LobbyOut::LinkClose { link, reason: "the other machine said goodbye".to_string() });
                 self.fail(&fp, &why, out);
@@ -1125,7 +1129,13 @@ impl Lobby {
         }
         let paired: Vec<usize> = (0..draft.invited.len()).filter(|place| draft.invited[*place].standing == Standing::Paired).collect();
         if paired.is_empty() {
-            self.drop_draft("no machine that was invited could be paired", out);
+            // The rows end with what was being formed, and the note is what
+            // the operator is left with: what the machines answered goes
+            // into it, each answer once.
+            let mut answers: Vec<&str> = draft.invited.iter().map(|relation| relation.why.as_str()).filter(|why| !why.is_empty()).collect();
+            answers.dedup();
+            let note = if answers.is_empty() { NONE_PAIRED.to_string() } else { format!("{NONE_PAIRED} ({})", answers.join("; ")) };
+            self.drop_draft_noting(NONE_PAIRED, note, out);
             return;
         }
         let mut members = vec![Machine_ {
@@ -1324,6 +1334,12 @@ impl Lobby {
     }
 
     fn drop_draft(&mut self, why: &str, out: &mut Vec<LobbyOut>) {
+        self.drop_draft_noting(why, why.to_string(), out);
+    }
+
+    /// Ends what is being formed: the machines that are still linked are
+    /// told `why`, and the operator is left with `note`.
+    fn drop_draft_noting(&mut self, why: &str, note: String, out: &mut Vec<LobbyOut>) {
         let Some(mut draft) = self.draft.take() else { return };
         for relation in &mut draft.invited {
             if let Some(link) = relation.link.take() {
@@ -1332,7 +1348,7 @@ impl Lobby {
             }
         }
         out.push(LobbyOut::Keep(None));
-        out.push(LobbyOut::Event(LobbyEvent::Dropped(why.to_string())));
+        out.push(LobbyOut::Event(LobbyEvent::Dropped(note)));
     }
 
     // ----- across a restart
@@ -1805,7 +1821,7 @@ mod tests {
         room.form(&[1, 2]).unwrap();
         let refused = room.row(0, 1);
         assert_eq!(refused.standing, Standing::Failed);
-        assert_eq!(refused.why, "the other machine ended it: this instance is not open to an invitation: its operator opens it on its swarm page");
+        assert_eq!(refused.why, "the other machine ended it, saying: this instance is not open to an invitation: its operator opens it on its swarm page");
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
         assert_eq!(room.row(0, 2).standing, Standing::Pairing);
         // The epoch is formed with the machine that is left.
@@ -1822,7 +1838,8 @@ mod tests {
         room.hear_each_other();
         room.form(&[1]).unwrap();
         assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why.contains("is not open to an invitation"))));
-        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why == "no machine that was invited could be paired")));
+        let note = "no machine that was invited could be paired (the other machine ended it, saying: this instance is not open to an invitation: its operator opens it on its swarm page)";
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why == note)), "the note says what the machine answered");
         assert_eq!(room.lobbies[0].phase(), LobbyPhase::Idle);
     }
 
@@ -2036,8 +2053,8 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [
-            "the other machine ended it: this instance forms an epoch of its own",
-            "the other machine ended it: this instance has another invitation before it"
+            "the other machine ended it, saying: this instance forms an epoch of its own",
+            "the other machine ended it, saying: this instance has another invitation before it"
         ]);
     }
 

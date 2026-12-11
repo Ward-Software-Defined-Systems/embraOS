@@ -134,6 +134,9 @@ struct Inner {
     read: BTreeSet<MsgId>,
     /// The newest arrivals that were acknowledged.
     kept: VecDeque<Arrival>,
+    /// The epoch whose arrivals are held, by its id; empty while none is
+    /// named.
+    arrivals_of: Vec<u8>,
     budget: HourlyBudget,
     /// The machines named for the epoch that is formed next.
     invites: Vec<String>,
@@ -193,6 +196,7 @@ impl Hub {
                 owed: Vec::new(),
                 read: BTreeSet::new(),
                 kept: VecDeque::new(),
+                arrivals_of: Vec::new(),
                 budget: HourlyBudget::new(0),
                 invites: Vec::new(),
                 drafted: None,
@@ -220,6 +224,38 @@ impl Hub {
         if inner.view.as_ref().is_some_and(|view| matches!(view.phase, wire::Phase::Idle | wire::Phase::Forming | wire::Phase::Invited | wire::Phase::Ended)) {
             inner.last_place = None;
             inner.paused_here = false;
+        }
+        // What was handed over is its epoch's work. Once the service says
+        // that the epoch is over, what arrived and never ran is nobody's
+        // work any more; once it says that this instance is in no epoch,
+        // or names another one, nothing of the epoch before is at hand.
+        // Left here, a task that waited at the bound of an epoch that was
+        // voided was read in the first swarm turn of the next epoch, as
+        // that epoch's (found on three machines).
+        let named = inner.view.as_ref().and_then(|view| view.epoch.as_ref()).map(|epoch| epoch.id.clone()).filter(|id| !id.is_empty());
+        let another = named.as_ref().is_some_and(|id| !inner.arrivals_of.is_empty() && *id != inner.arrivals_of);
+        match inner.view.as_ref().map(|view| view.phase) {
+            Some(wire::Phase::Idle | wire::Phase::Forming | wire::Phase::Invited) => {
+                inner.owed.clear();
+                inner.read.clear();
+                inner.kept.clear();
+                inner.sent.clear();
+                inner.arrivals_of.clear();
+            }
+            Some(_) if another => {
+                inner.owed.clear();
+                inner.read.clear();
+                inner.kept.clear();
+                inner.sent.clear();
+            }
+            Some(wire::Phase::Ended) => {
+                inner.owed.clear();
+                inner.read.clear();
+            }
+            _ => {}
+        }
+        if let Some(id) = named {
+            inner.arrivals_of = id;
         }
         // A judgment is of the charter that is before this instance: once
         // the service says none is, there is nothing to judge or to answer.
@@ -961,6 +997,68 @@ mod tests {
         assert_eq!(hub.seat(), Some(seat));
         hub.set_seat(None);
         assert_eq!(hub.seat(), None);
+    }
+
+    /// What was handed over is its epoch's work, and ends with the epoch.
+    /// A task that waited at an epoch's bound when the epoch was voided is
+    /// not read in the next epoch's first swarm turn as that epoch's
+    /// (found on three machines). While the epoch is over and still
+    /// there, what was read stays at hand for its closing turn; put away,
+    /// nothing of it does. A stream that names another epoch at once,
+    /// with no word between, ends the one before the same.
+    #[test]
+    fn work_that_never_ran_ends_with_its_epoch() {
+        let said = |phase: wire::Phase, id: u8, seq: u64| {
+            let mut snapshot = running(1);
+            snapshot.seq = seq;
+            snapshot.phase = phase as i32;
+            if let Some(epoch) = &mut snapshot.epoch {
+                epoch.id[15] = id;
+            }
+            wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) }
+        };
+        let held = |hub: &Hub| (hub.owed().iter().map(|arrival| arrival.id.to_string()).collect::<Vec<_>>(), hub.lock().kept.iter().map(|arrival| arrival.id.to_string()).collect::<Vec<_>>());
+        let (hub, _link) = hub_in_epoch(1);
+        hub.told(delivery(0, 5, "atlas", "finding", &[], None, "Read and kept."));
+        hub.told(delivery(0, 6, "atlas", "task", &[1], None, "A third task, past the bound."));
+        hub.ack(&[MsgId { author: 0, seq: 5 }]);
+        assert_eq!(held(&hub), (vec!["0.6".to_string()], vec!["0.5".to_string()]));
+        // While the work goes on, or is paused, both stay.
+        hub.told(said(wire::Phase::Paused, 10, 20));
+        assert_eq!(held(&hub), (vec!["0.6".to_string()], vec!["0.5".to_string()]));
+
+        // Over: the task will not run. What was read is there for the closing turn.
+        hub.told(said(wire::Phase::Ended, 10, 30));
+        assert_eq!(held(&hub), (vec![], vec!["0.5".to_string()]));
+        // Put away: nothing of it is at hand.
+        hub.told(said(wire::Phase::Idle, 10, 40));
+        assert_eq!(held(&hub), (vec![], vec![]));
+
+        // The next epoch begins with what arrives in it, and with nothing else.
+        hub.told(said(wire::Phase::Running, 11, 50));
+        hub.told(delivery(0, 3, "atlas", "poll", &[], None, "What part do you take?"));
+        assert_eq!(held(&hub), (vec!["0.3".to_string()], vec![]));
+
+        // Said to be in no epoch with no word of an end between (a forming
+        // here, an invitation): what was owed is owed no more.
+        for phase in [wire::Phase::Idle, wire::Phase::Forming, wire::Phase::Invited] {
+            let (hub, _link) = hub_in_epoch(1);
+            hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Never ran."));
+            hub.told(said(phase, 10, 45));
+            assert_eq!(held(&hub), (vec![], vec![]), "{phase:?}");
+        }
+
+        // Another epoch named with no word between: the one before ends the same.
+        let (hub, _link) = hub_in_epoch(1);
+        hub.told(delivery(0, 5, "atlas", "finding", &[], None, "Read and kept."));
+        hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Never ran."));
+        hub.ack(&[MsgId { author: 0, seq: 5 }]);
+        hub.told(said(wire::Phase::Running, 11, 60));
+        assert_eq!(held(&hub), (vec![], vec![]));
+        // The same epoch said again moves nothing.
+        hub.told(delivery(0, 3, "atlas", "task", &[1], None, "Of the epoch that runs."));
+        hub.told(said(wire::Phase::Running, 11, 70));
+        assert_eq!(held(&hub).0, ["0.3"]);
     }
 
     /// A judgment is of one charter, and stands while that charter is

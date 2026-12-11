@@ -128,21 +128,38 @@ fn invite_ok(text: &str) -> bool {
     endpoint_of(text).is_some() || whole_id(text).is_some() || embra_swarm::charter::instance_name_ok(text)
 }
 
-fn verdict_words(clearance: Option<&wire::Clearance>) -> Option<String> {
+/// Whose soul judged: a machine that was called, or this instance, when
+/// the row is the machine that invites it.
+fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool) -> Option<String> {
     let clearance = clearance?;
-    let word = match clearance.verdict() {
-        wire::Verdict::Unspecified => return None,
-        wire::Verdict::Allow => "its soul allows it",
-        wire::Verdict::Escalate => "its soul was unsure, and its operator decides",
-        wire::Verdict::Refuse => "its soul refuses it",
-        wire::Verdict::Unjudged => "no model judged it: its operator decides",
+    let word = match (clearance.verdict(), of_this_instance) {
+        (wire::Verdict::Unspecified, _) => return None,
+        (wire::Verdict::Allow, false) => "its soul allows it",
+        (wire::Verdict::Escalate, false) => "its soul was unsure, and its operator decides",
+        (wire::Verdict::Refuse, false) => "its soul refuses it",
+        (wire::Verdict::Unjudged, false) => "no model judged it: its operator decides",
+        (wire::Verdict::Allow, true) => "this instance's soul allows it",
+        (wire::Verdict::Escalate, true) => "this instance's soul was unsure, and you decide",
+        (wire::Verdict::Refuse, true) => "this instance's soul refuses it",
+        (wire::Verdict::Unjudged, true) => "no model judged it: you decide",
     };
     Some(if clearance.rationale.trim().is_empty() { word.to_string() } else { format!("{word} ({})", shown(&clearance.rationale, 300)) })
 }
 
-fn invitation_line(row: &wire::InvitationRow) -> String {
+/// One machine of what is being formed. Where this instance forms, the
+/// row is a machine it called, and says where that machine stands. Where
+/// this instance was invited, the row is the machine that invites it, and
+/// the standing and the judgment the service keeps with it are this
+/// instance's own: the row says what that machine did and what this
+/// instance made of it (on three machines the first wording read as if
+/// the inviter had its own charter before it, and its soul had judged).
+fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool) -> String {
     let who = if row.name.is_empty() { address(row.reach.as_ref()) } else { format!("{} at {}", shown(&row.name, 64), address(row.reach.as_ref())) };
     let standing = match row.standing() {
+        wire::InviteStanding::Proposed if invites_this_one => "sent its charter".to_string(),
+        wire::InviteStanding::Accepted if invites_this_one => "sent its charter, and this instance accepted it".to_string(),
+        wire::InviteStanding::Declined if invites_this_one => "sent its charter, and this instance declined it".to_string(),
+        wire::InviteStanding::Calling if invites_this_one => "is calling".to_string(),
         wire::InviteStanding::Calling => "is being called".to_string(),
         wire::InviteStanding::Pairing if row.asks_code => format!(
             "shows the code {}: when its page shows the same six digits, /swarm code confirm{}; when it shows others, /swarm code reject",
@@ -156,11 +173,16 @@ fn invitation_line(row: &wire::InvitationRow) -> String {
         wire::InviteStanding::Declined => "declined".to_string(),
         wire::InviteStanding::Failed => format!("is out ({})", shown(&row.why, 200)),
     };
-    match verdict_words(row.clearance.as_ref()) {
+    match verdict_words(row.clearance.as_ref(), invites_this_one) {
         Some(verdict) => format!("- {who} {standing}; {verdict}"),
         None => format!("- {who} {standing}"),
     }
 }
+
+/// What is said before the service's sentence on how a forming or an
+/// invitation here ended. The swarm page says it with the same words
+/// (`embra_tools_core::swarm_page::NOTE_LEAD`).
+const NOTE_LEAD: &str = embra_tools_core::swarm_page::NOTE_LEAD;
 
 /// Where the swarm stands on this instance, for its operator.
 pub(crate) fn standing_text(hub: &Hub) -> String {
@@ -187,7 +209,7 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                     text.push_str(" /swarm open takes an invitation for five minutes; /swarm invite and /swarm form form an epoch here.");
                 }
                 if !view.note.is_empty() {
-                    text.push_str(&format!(" What was last formed here ended: {}", sentence(&view.note)));
+                    text.push_str(&format!(" {NOTE_LEAD} {}", sentence(&view.note)));
                 }
                 text
             })
@@ -197,7 +219,7 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                 let mut text = "This instance forms an epoch:".to_string();
                 for row in &view.invitations {
                     text.push('\n');
-                    text.push_str(&invitation_line(row));
+                    text.push_str(&invitation_line(row, false));
                 }
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter is written once every machine is paired or out.");
@@ -217,7 +239,7 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                 let mut text = "Another instance invites this one to an epoch:".to_string();
                 for row in &view.invitations {
                     text.push('\n');
-                    text.push_str(&invitation_line(row));
+                    text.push_str(&invitation_line(row, true));
                 }
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter comes once every machine it invited is paired. /swarm decline ends the invitation here.");
@@ -231,6 +253,9 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
             .unwrap_or_default(),
         Standing::Running(place) | Standing::Paused(place, _) | Standing::Ended(place) => {
             let (used, bound) = hub.turns(now);
+            // When the bound is reached the epoch looks idle, and nothing
+            // else says why: the standing does, with when a turn runs next.
+            let full = hub.next_slot(now).map(|free| free.saturating_duration_since(now).as_secs().div_ceil(60).max(1));
             hub.with_view(|view| {
                 let Some(epoch) = &view.epoch else { return String::new() };
                 let members: Vec<String> = view
@@ -253,9 +278,11 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                         if words.is_empty() { shown(&row.name, 64) } else { format!("{} ({})", shown(&row.name, 64), words.join(", ")) }
                     })
                     .collect();
-                let role = match place.role {
-                    Role::Leader => "leads",
-                    Role::Member => "is a member of",
+                let role = match (&standing, place.role) {
+                    (Standing::Ended(_), Role::Leader) => "led",
+                    (Standing::Ended(_), Role::Member) => "was a member of",
+                    (_, Role::Leader) => "leads",
+                    (_, Role::Member) => "is a member of",
                 };
                 let mut text = format!(
                     "This instance {role} epoch {} \"{}\". Goal: {}\nMembers: {}.\nSwarm turns here in the last hour: {used} of {bound}. The frame is at version {}.",
@@ -265,6 +292,12 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                     members.join(", "),
                     view.frame.version
                 );
+                if let (Some(minutes), false) = (full, matches!(standing, Standing::Ended(_))) {
+                    text.push_str(&format!(
+                        "\nThe bound is reached: work that arrives waits, and the next swarm turn here runs in about {minutes} {}.",
+                        if minutes == 1 { "minute" } else { "minutes" }
+                    ));
+                }
                 match &standing {
                     Standing::Paused(_, Pause::Epoch) => text.push_str("\nThe leader paused the epoch's work."),
                     Standing::Paused(_, Pause::Here) => text.push_str("\nThis instance's swarm turns are paused by its operator: /swarm resume takes them up again."),
@@ -972,10 +1005,72 @@ mod tests {
         over.epoch.as_mut().unwrap().end = wire::Outcome::Satisfied as i32;
         over.epoch.as_mut().unwrap().reason = "the map is whole".into();
         member.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(over)) });
-        assert!(rig.run(&member, "").await.text.ends_with("\nThe epoch is over: its leader declared the goal satisfied. The map is whole. /swarm dismiss puts it away."));
+        let said = rig.run(&member, "").await.text;
+        assert!(said.ends_with("\nThe epoch is over: its leader declared the goal satisfied. The map is whole. /swarm dismiss puts it away."));
+        assert!(said.starts_with("This instance was a member of epoch 3f9a1c2e77b0 \"survey\"."), "an epoch that is over is spoken of as over: {said}");
         assert_eq!(rig.run(&member, "open").await.text, "Done.");
         let sent: Vec<Control> = member_link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();
         assert_eq!(sent, [Control::Dismiss(true), Control::Open(true)], "the epoch that is over is put away first");
+    }
+
+    /// On an invited instance the row is the machine that invites it, and
+    /// the standing and the judgment kept with it are this instance's own:
+    /// the row says what that machine did and what this instance made of
+    /// it. On the instance that forms, the same standing is the machine's
+    /// that was called.
+    #[test]
+    fn an_invited_instances_row_speaks_of_the_inviter_and_of_its_own_soul() {
+        let row = |standing: wire::InviteStanding, verdict: wire::Verdict| wire::InvitationRow {
+            name: "atlas".into(),
+            reach: Some(wire::Endpoint { ip: vec![10, 33, 46, 11], scope: 0, port: 3347 }),
+            standing: standing as i32,
+            clearance: (verdict != wire::Verdict::Unspecified).then(|| wire::Clearance { verdict: verdict as i32, rationale: "The goal is the operator's own.".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        use wire::{InviteStanding as S, Verdict as V};
+        let cases = [
+            (S::Proposed, V::Unspecified, "- atlas at 10.33.46.11:3347 sent its charter", "- atlas at 10.33.46.11:3347 has the charter before it"),
+            (S::Proposed, V::Allow, "- atlas at 10.33.46.11:3347 sent its charter; this instance's soul allows it (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 has the charter before it; its soul allows it (The goal is the operator's own.)"),
+            (S::Proposed, V::Escalate, "- atlas at 10.33.46.11:3347 sent its charter; this instance's soul was unsure, and you decide (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 has the charter before it; its soul was unsure, and its operator decides (The goal is the operator's own.)"),
+            (S::Accepted, V::Unjudged, "- atlas at 10.33.46.11:3347 sent its charter, and this instance accepted it; no model judged it: you decide (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 accepted; no model judged it: its operator decides (The goal is the operator's own.)"),
+            (S::Declined, V::Refuse, "- atlas at 10.33.46.11:3347 sent its charter, and this instance declined it; this instance's soul refuses it (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 declined; its soul refuses it (The goal is the operator's own.)"),
+            (S::Paired, V::Unspecified, "- atlas at 10.33.46.11:3347 is paired", "- atlas at 10.33.46.11:3347 is paired"),
+        ];
+        for (standing, verdict, invited, forming) in cases {
+            assert_eq!(invitation_line(&row(standing, verdict), true), invited);
+            assert_eq!(invitation_line(&row(standing, verdict), false), forming);
+        }
+        // The standing of each side words its rows its own way.
+        let said = |phase: wire::Phase| {
+            let (hub, _link) = idle_hub();
+            hub.told(event(2, Change::Epoch(wire::EpochChange { phase: phase as i32, this: Some(wire::ThisMachine { name: "boreas".into(), ..Default::default() }), ..Default::default() })));
+            hub.told(event(3, Change::Invitation(row(S::Proposed, V::Allow))));
+            standing_text(&hub)
+        };
+        assert!(said(wire::Phase::Invited).starts_with("Another instance invites this one to an epoch:\n- atlas at 10.33.46.11:3347 sent its charter; this instance's soul allows it"), "{}", said(wire::Phase::Invited));
+        assert!(said(wire::Phase::Forming).starts_with("This instance forms an epoch:\n- atlas at 10.33.46.11:3347 has the charter before it; its soul allows it"), "{}", said(wire::Phase::Forming));
+    }
+
+    /// When the bound is reached an epoch looks idle. The standing says
+    /// so, with when the next swarm turn runs, and says nothing of it
+    /// while there is room or once the epoch is over.
+    #[tokio::test]
+    async fn the_standing_says_when_the_bound_is_reached() {
+        let rig = Rig::new("bound").await;
+        let (hub, _link) = hub_in_epoch(1);
+        let now = std::time::Instant::now();
+        assert!(!rig.run(&hub, "").await.text.contains("The bound is reached"));
+        for _ in 0..20 {
+            assert!(hub.take_turn(now));
+        }
+        let said = rig.run(&hub, "").await.text;
+        assert!(said.contains("\nSwarm turns here in the last hour: 20 of 20."), "{said}");
+        assert!(said.ends_with("\nThe bound is reached: work that arrives waits, and the next swarm turn here runs in about 60 minutes."), "{said}");
+        let mut over = running(1);
+        over.seq = 50;
+        over.phase = wire::Phase::Ended as i32;
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(over)) });
+        assert!(!rig.run(&hub, "").await.text.contains("The bound is reached"));
     }
 
     /// A fragment of the service's is said as a sentence.

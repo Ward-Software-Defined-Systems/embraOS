@@ -575,6 +575,13 @@ impl Member {
     // ----- pulses
 
     fn signed_pulse(&self, now: Time) -> Signed {
+        self.signed_pulse_settled(now, 0)
+    }
+
+    /// This member's pulse, saying that the leader's log is settled as far
+    /// as `at_least` where it knows so and its count does not say it yet:
+    /// while it applies the entry that is settled.
+    fn signed_pulse_settled(&self, now: Time, at_least: u64) -> Signed {
         let generation = self.sealing.unwrap_or_default();
         let pulse = Pulse {
             epoch_id: self.epoch.0.to_vec(),
@@ -585,7 +592,7 @@ impl Member {
             brain: self.brain_state() as i32,
             able: self.able(now),
             heads: self.durable.clone(),
-            settled: if self.state.leader() == self.me { self.settled } else { self.settled_seen },
+            settled: (if self.state.leader() == self.me { self.settled } else { self.settled_seen }).max(at_least),
             key_term: generation.term,
             key_generation: generation.n,
             paused: self.brain.is_some_and(|report| report.paused),
@@ -692,17 +699,23 @@ impl Member {
             return Pulsed::NotTheirs;
         }
         let known = self.heard[member].as_ref().is_some_and(|last| last.pulse.start_id == pulse.start_id && pulse.session_ms <= last.pulse.session_ms);
-        if known && over_its_link {
-            // The bus brought it first; nothing rests on this copy.
-            return Pulsed::Known;
-        }
         let Some(key) = self.vouched[member].get(&pulse.start_id).or_else(|| self.greeted_keys[member].get(&pulse.start_id)) else {
             return Pulsed::NotTheirs;
         };
         if !crypto::verify(key, CTX_PULSE, &signed.body, &signed.signature) {
             return Pulsed::NotTheirs;
         }
+        // How far the term's leader settled its log: its own word, or what
+        // a member heard of it. A member that the leader does not reach
+        // learns it from one the leader does. It only rises, so a pulse
+        // that is not newer than the last one says it too: the word a
+        // machine is sent as it is removed comes in the same moment as a
+        // pulse before it.
+        if pulse.term == self.state.term() {
+            self.settled_seen = self.settled_seen.max(pulse.settled);
+        }
         if known {
+            // The bus or the link brought it first; nothing else rests on this copy.
             return Pulsed::Known;
         }
         if over_its_link {
@@ -710,12 +723,6 @@ impl Member {
         }
         for (log, head) in pulse.heads.iter().enumerate().take(self.n()) {
             self.want[log] = self.want[log].max(*head);
-        }
-        // How far the term's leader settled its log: its own word, or what
-        // a member heard of it. A member that the leader does not reach
-        // learns it from one the leader does.
-        if pulse.term == self.state.term() {
-            self.settled_seen = self.settled_seen.max(pulse.settled);
         }
         let counts = self.met[member].contains(&pulse.start_id);
         self.heard[member] = Some(Heard { at: now, counts, pulse });
@@ -1461,7 +1468,7 @@ impl Member {
         // what the claims make of the epoch.
         let voided = self.state.is_voided();
         if continues {
-            self.apply_leader_upto(fence, out);
+            self.apply_leader_upto(now, fence, out);
             let taken = self.state.adopt(term, seq);
             debug_assert!(taken && self.state.fold() == start, "a claim's fold is the same wherever it is made");
             self.judged[former] = self.judged[former].min(fence);
@@ -1599,7 +1606,7 @@ impl Member {
         loop {
             let mut moved = self.read_logs(out);
             moved |= self.follow(now, out);
-            moved |= if self.leads() { self.settle(now, out) } else { self.apply_leader_upto(self.settled_seen, out) };
+            moved |= if self.leads() { self.settle(now, out) } else { self.apply_leader_upto(now, self.settled_seen, out) };
             moved |= self.judge(out);
             if !moved {
                 break;
@@ -1618,7 +1625,7 @@ impl Member {
             if self.state.applied() >= mark {
                 break;
             }
-            if !self.apply_leader_upto(self.state.applied() + 1, out) {
+            if !self.apply_leader_upto(now, self.state.applied() + 1, out) {
                 break;
             }
             self.settled = self.settled.max(self.state.applied());
@@ -1629,7 +1636,7 @@ impl Member {
 
     /// Applies the current leader's log up to `limit`, as far as it is on
     /// disk here.
-    fn apply_leader_upto(&mut self, limit: u64, out: &mut Vec<Out>) -> bool {
+    fn apply_leader_upto(&mut self, now: Time, limit: u64, out: &mut Vec<Out>) -> bool {
         let leader = self.state.leader();
         let limit = limit.min(self.durable[leader]);
         let mut moved = false;
@@ -1652,7 +1659,20 @@ impl Member {
                 Applied::Removed(member) => {
                     self.leaving[member] = false;
                     self.removing[member] = None;
+                    // The machine that is removed is told that its removal
+                    // is settled, before the link to it closes. A member
+                    // learns how far its leader's log is settled from the
+                    // pulses it is sent, and after this it is sent none: the
+                    // links close, and the bus has another key. Told
+                    // nothing, it held the entry that removed it without
+                    // knowing that it was in effect, and stayed a member of
+                    // an epoch whose leader it heard no more (found on
+                    // three machines).
+                    let farewell = (member != self.me).then(|| self.signed_pulse_settled(now, seq));
                     for id in self.links.iter().filter(|(_, state)| state.member == member).map(|(id, _)| *id).collect::<Vec<_>>() {
+                        if let Some(signed) = &farewell {
+                            out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Pulse(signed.clone())) });
+                        }
                         self.links.remove(&id);
                         out.push(Out::LinkClose { link: id, reason: "it is no member any more".to_string() });
                     }
@@ -1730,6 +1750,19 @@ impl Member {
     /// service of a member that misbehaves would write.
     pub(crate) fn write_unchecked(&mut self, kind: &str, to: &[usize], payload: Vec<u8>, wall_ms: u64, out: &mut Vec<Out>) -> Option<EntryRef> {
         self.write(kind, to, None, payload, wall_ms, out)
+    }
+
+    /// This member's pulse at `now`, saying that the leader's log is
+    /// settled as far as `settled` at the least.
+    pub(crate) fn pulse_saying(&self, now: Time, settled: u64) -> Signed {
+        self.signed_pulse_settled(now, settled)
+    }
+
+    /// A pulse of `author` that arrived over its link; how far this member
+    /// then holds the leader's log to be settled.
+    pub(crate) fn hears_over_its_link(&mut self, now: Time, signed: &Signed, author: usize) -> u64 {
+        self.take_pulse(now, signed, author, true);
+        self.settled_seen
     }
 
     pub(crate) fn holds_key(&self, generation: Generation) -> bool {

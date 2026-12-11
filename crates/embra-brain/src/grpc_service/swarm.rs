@@ -699,6 +699,10 @@ enum Verdict {
     /// The intelligence answered the work itself in the turn, with
     /// `swarm_send`: nothing more is sent.
     Answered,
+    /// It ended with nothing said. The work is answered all the same, in
+    /// the brain's own words, marked as not the intelligence's: the member
+    /// that asked reads whose words they are.
+    Silent(String),
     /// A failed model call cut it: it is run once more.
     Again,
     /// It ended at the end of the context window: it is run once more, in
@@ -721,12 +725,16 @@ fn verdict(id: MsgId, report: Option<&Report>, said: Option<&str>, attempt: u32,
     if report.sent.iter().any(|sent| sent.re == Some(id) && answers.contains(&sent.kind.as_str())) {
         return Verdict::Answered;
     }
-    let answer = || if report.answer.trim().is_empty() { texts::no_answer(&report.tools) } else { report.answer.trim().to_string() };
+    let said = report.answer.trim();
     let first = attempt <= 1;
     match report.outcome {
         _ if at_the_window(report.outcome, provider) && first => Verdict::RollOver,
-        TurnOutcome::EndTurn => Verdict::Answer(answer()),
-        TurnOutcome::MaxTokens | TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => Verdict::Answer(format!("{}\n\n{}", answer(), texts::CUT_AT_LENGTH)),
+        TurnOutcome::EndTurn if said.is_empty() => Verdict::Silent(texts::no_answer(&report.tools)),
+        TurnOutcome::EndTurn => Verdict::Answer(said.to_string()),
+        TurnOutcome::MaxTokens | TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) if said.is_empty() => {
+            Verdict::Silent(format!("{} {}", texts::no_answer(&report.tools), texts::SILENT_AT_LENGTH))
+        }
+        TurnOutcome::MaxTokens | TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => Verdict::Answer(format!("{said}\n\n{}", texts::CUT_AT_LENGTH)),
         TurnOutcome::EarlyStop(EarlyStopReason::Refusal | EarlyStopReason::PromptBlocked) => {
             let category = report.category.as_deref().map(|category| format!(" (category: {})", texts::shown(category, 80))).unwrap_or_default();
             Verdict::Decline { why: format!("the provider of this instance's model refused the request{category}. No other model was asked."), stalls: false }
@@ -1211,6 +1219,10 @@ impl Runner {
                     Verdict::Again | Verdict::RollOver => false,
                     Verdict::Answered => true,
                     Verdict::Answer(text) => self.answer(&arrival, kinds::reply_kind(&arrival.kind), text, cfg.as_ref()).await || attempt > 1,
+                    Verdict::Silent(text) => {
+                        let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
+                        self.answer(&arrival, kinds::reply_kind(&arrival.kind), texts::brains_own(&me, &text), cfg.as_ref()).await || attempt > 1
+                    }
                     Verdict::Decline { why, .. } => {
                         let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
                         let text = texts::brains_own(&me, &format!("The work was not done: {why}"));
@@ -2342,6 +2354,26 @@ mod tests {
         assert_eq!(model.asked().await.len(), 1);
     }
 
+    /// A turn that ends with nothing said answers its work all the same:
+    /// the member that asked is told so in the brain's own words, marked
+    /// as not the intelligence's, so that the intelligence there does not
+    /// read them as its peer's (on three machines the sentence went out
+    /// unmarked). The work is taken, and the session keeps the row.
+    #[tokio::test]
+    async fn a_turn_that_says_nothing_is_answered_in_words_marked_as_the_brains() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says(""));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("report".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The turn ended without an answer.".to_string())]
+        );
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert_eq!(runner.step().await, Next::Wait, "the work is done");
+    }
+
     /// The bound is a rate, and the operator's number: work that arrives
     /// while the hour is full waits for the slot that frees first. It is
     /// neither declined nor lost, no turn is run for it, and the runner
@@ -2670,8 +2702,13 @@ mod tests {
 
         assert_eq!(verdict(id, Some(&report(TurnOutcome::EndTurn, "  Done.  ")), None, 1, lm), Verdict::Answer("Done.".into()));
         let silent = Report { tools: vec!["file_read".into(), "calculate".into()], ..report(TurnOutcome::EndTurn, " ") };
-        assert_eq!(verdict(id, Some(&silent), None, 1, lm), Verdict::Answer("The turn ended without an answer. It ran these tools: file_read, calculate.".into()));
-        assert_eq!(verdict(id, Some(&report(TurnOutcome::EndTurn, "")), None, 1, lm), Verdict::Answer("The turn ended without an answer.".into()));
+        // Nothing said: answered all the same, in words that are marked as the brain's when they are sent.
+        assert_eq!(verdict(id, Some(&silent), None, 1, lm), Verdict::Silent("The turn ended without an answer. It ran these tools: file_read, calculate.".into()));
+        assert_eq!(verdict(id, Some(&report(TurnOutcome::EndTurn, "")), None, 1, lm), Verdict::Silent("The turn ended without an answer.".into()));
+        assert_eq!(
+            verdict(id, Some(&report(TurnOutcome::MaxTokens, " ")), None, 1, lm),
+            Verdict::Silent("The turn ended without an answer. The model's reply ended at its length before anything was said.".into())
+        );
 
         // At its length: cut and said so; at the window: once more in a new session, then cut and said so.
         let cut = Verdict::Answer("Half.\n\n[The reply above was cut at the model's length: it is incomplete.]".into());

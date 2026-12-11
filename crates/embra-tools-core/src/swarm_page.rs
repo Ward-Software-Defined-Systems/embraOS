@@ -171,6 +171,10 @@ pub fn display_extra(by_itself: bool, epoch: &str) -> String {
     }
 }
 
+/// What is said before the service's sentence on how the last forming or
+/// invitation on an instance ended: on the page, and in `/swarm`.
+pub const NOTE_LEAD: &str = "The last forming or invitation here ended without an epoch:";
+
 /// A button of the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control {

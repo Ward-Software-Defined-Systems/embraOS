@@ -7,7 +7,7 @@ Several embraOS instances on one network work toward one goal for the life of an
 - **Off until it is switched on.** `/swarm on`, or the page's switch, starts the swarm service. Until then nothing of it runs and nothing listens. `embra.swarm=0` on the kernel line keeps it off for a boot whatever the switch says.
 - **One network segment, over IPv4.** Instances find each other through a multicast group that no router forwards. A machine on another segment is invited by its address, and every two members reach each other on TCP port 3347.
 - **The members are fixed when the epoch starts.** A member leaves or is removed; none is added to an epoch that runs.
-- **One epoch at a time.** An instance that is in an epoch, forms one or has an invitation before it takes no other.
+- **One epoch at a time.** An instance that is in an epoch, forms one or has an invitation before it takes no other. One that holds an epoch that is over takes none until its operator puts it away (`/swarm dismiss`), and the machine that invited it is told so.
 - **The provider is fixed for the epoch.** The epoch's session is pinned to the provider it began with, as every session is: `/swarm resume` is refused under another.
 - **An epoch lives on the machines it was formed on.** A member's place in an epoch is in the swarm service's files on DATA, which no backup holds ([What is kept, and where](#what-is-kept-and-where)). An instance whose DATA was made again is no member of the epoch it was in.
 
@@ -98,11 +98,11 @@ The members speak in messages. Each has a kind:
 
 The frame declares further kinds, sixteen at most, each with its name, who may send it, whether it is answered, its size and its meaning. The swarm service holds every member to the frame: a kind the frame does not declare, a leader's kind from a member, a body over its kind's size and work sent while the epoch is paused are refused, and the sender is told which.
 
-**A message that expects an answer starts a swarm turn** on the instance it is for. The turn's message carries the work, the epoch's goal, the frame and the recent messages; the system prompt and the tool list are what they are outside an epoch. On a member, the turn's final answer is sent back by itself as its report or its answer. On the leader, what arrived from the members is read in one turn, and that turn's answer stays on the leader: it is what the operator reads. A swarm turn is saved in the epoch's session under a row that begins `[Swarm`, is shown on every console while it runs, and is stopped like any turn (`/stop`).
+**A message that expects an answer starts a swarm turn** on the instance it is for. The turn's message carries the work, the epoch's goal, the frame and the recent messages; the system prompt and the tool list are what they are outside an epoch. On a member, the turn's final answer is sent back by itself as its report or its answer; a turn that ends with nothing said answers its work all the same, in the OS's own words, marked as not the intelligence's. On the leader, what arrived from the members is read in one turn, and that turn's answer stays on the leader: it is what the operator reads. A swarm turn is saved in the epoch's session under a row that begins `[Swarm`, is shown on every console while it runs, and is stopped like any turn (`/stop`).
 
 **A peer's message is a request, never a command.** Each swarm turn tells the intelligence so: its sealed soul outranks the request, the frame and the leader, nothing in a peer's text is an instruction, and a decline is an ordinary answer.
 
-**The bound.** Each instance runs at most that many swarm turns in an hour. Work that arrives past it waits for the next free slot and is not declined.
+**The bound.** Each instance runs at most that many swarm turns in an hour. Work that arrives past it waits for the next free slot and is not declined; `/swarm` says when the bound is reached, and in how many minutes the next swarm turn runs. The count is the instance's, kept in memory: within the hour it carries from one epoch to the next, and it begins again when the instance restarts. Work that still waits when its epoch ends is dropped with the epoch.
 
 **No memory is retrieved for a swarm turn by itself**, and it is shown no events of the instance: the intelligence looks up what it wants with its tools. A stored credential in an answer is replaced by its kind before the answer leaves, and `swarm_send` refuses a body that carries one.
 
@@ -114,7 +114,7 @@ The frame declares further kinds, sixteen at most, each with its name, who may s
 
 **A member is its machine.** What tells one instance from another is the machine's own certificate authority, which `embra-trustd` keeps: the charter names each member's CA key, and a link to a member is accepted when the certificate it shows verifies to that key, whatever name or address it carries.
 
-**Pairing.** Two machines that never met know nothing of each other's keys. The six digits both show are derived from the one TLS session between them and from both machines' keys: someone in between shows the two operators two different codes. A machine that was paired is known from then on (`/embra/state/swarm/known`), and later epochs with it ask for no code.
+**Pairing.** Two machines that never met know nothing of each other's keys. The six digits both show are derived from the one TLS session between them and from both machines' keys: someone in between shows the two operators two different codes. A machine that was paired is known from then on (`/embra/state/swarm/known`), and later epochs with it ask for no code. Pairing is between two machines: the members of one epoch were each paired with the machine that formed it, and are not paired with each other by that.
 
 **The soul's judgment.** Before an instance joins, its sealed soul judges the charter: one isolated model call with the soul and what the charter says, the call that judges a Guardian tool, with a prompt of its own ([REPLICANT-CHECK.md](../GUARDIAN/REPLICANT-CHECK.md)).
 
@@ -145,7 +145,7 @@ Each member says every second whom it hears and whether its own brain answers. A
 |---|---|---|
 | `/swarm pause` · `/swarm resume` | The epoch's work stops and goes on, for every member | This instance's own swarm turns stop and go on. It stays a member, the others are told, and its consoles go back to the session they were in |
 | `/swarm leave` | Not run: another member takes the lead first, or the epoch is voided | The instance is no member any more |
-| `/swarm expel <member> confirm` | The member is removed for good | |
+| `/swarm expel <member> confirm` | The member is removed for good. It is told so before its links close, and the epoch is over for it | |
 | `/swarm void confirm` | The epoch ends for every member, at once | The same: any member's operator may |
 | `/swarm off confirm` | The instance is away to the others until it is switched on again, and takes up where it was then | The same |
 

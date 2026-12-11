@@ -417,6 +417,9 @@ pub(crate) fn brains_own(instance: &str, what: &str) -> String {
 /// A reply that stopped at the model's length, as it is sent on.
 pub(crate) const CUT_AT_LENGTH: &str = "[The reply above was cut at the model's length: it is incomplete.]";
 
+/// What is added when a turn that said nothing ended at the model's length.
+pub(crate) const SILENT_AT_LENGTH: &str = "The model's reply ended at its length before anything was said.";
+
 /// A turn that ended with nothing said, as its answer.
 pub(crate) fn no_answer(tools: &[String]) -> String {
     if tools.is_empty() {

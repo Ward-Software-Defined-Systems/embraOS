@@ -30,6 +30,10 @@ use crate::wire::{self, Datagram};
 /// How many entries the watchers' backlog holds, and how much of a
 /// message's text an entry shows.
 pub const WIRE_BACKLOG: usize = 200;
+/// What a machine that calls is told by an instance that is in an epoch,
+/// and by one whose epoch is over and still there.
+pub const IN_AN_EPOCH: &str = "this instance is in an epoch";
+pub const OVER_AND_NOT_PUT_AWAY: &str = "this instance holds an epoch that is over: its operator puts it away first (/swarm dismiss)";
 pub const PREVIEW_BYTES: usize = 2 << 10;
 /// How much one answer to `Read` carries, whatever is asked.
 pub const READ_BYTES: usize = 1 << 20;
@@ -520,15 +524,23 @@ impl Node {
             }
             Some(Linked::Handing(fp)) => {
                 let fp = *fp;
-                let Some(link_frame::Frame::PairHello(_)) = &frame.frame else { return };
+                let Some(link_frame::Frame::PairHello(hello)) = &frame.frame else { return };
                 let Some(run) = &self.run else { return };
                 let sealed = run.member.sealed();
-                let accepted = sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member));
+                // The sealed charter is for a member of this epoch that
+                // accepted it and was not reached when it began. A machine
+                // that says it leads calls for an epoch of its own, a
+                // member of this one too: it is told where this instance
+                // stands, as any machine that is no member is. Handed this
+                // epoch's charter it would call again and again, and its
+                // operator would be told nothing.
+                let accepted = !hello.leads && sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member));
                 if accepted {
                     out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
                     out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
                 } else {
-                    let reason = "this instance is in an epoch".to_string();
+                    let over = run.member.state().ended().is_some() || !run.member.state().current().is_member(run.member.me());
+                    let reason = if over { OVER_AND_NOT_PUT_AWAY } else { IN_AN_EPOCH }.to_string();
                     out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::Bye(Bye { reason: reason.clone() })) });
                     out.push(Do::LinkClose { link, reason });
                 }
@@ -764,7 +776,7 @@ impl Node {
     /// and the entry that was written when one was.
     pub fn control(&mut self, now: Time, wall_ms: u64, request: ControlRequest, out: &mut Vec<Do>) -> Result<(String, Option<EntryRef>), String> {
         let Some(control) = request.control else { return Err("nothing was asked".to_string()) };
-        let in_epoch = "this instance is in an epoch".to_string();
+        let in_epoch = IN_AN_EPOCH.to_string();
         let no_epoch = "this instance is in no epoch".to_string();
         let mut member_outs = Vec::new();
         let mut lobby_outs = Vec::new();
@@ -1582,10 +1594,51 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(told, ["the other machine ended it: this instance is in an epoch"]);
+        assert_eq!(told, ["the other machine ended it, saying: this instance is in an epoch"]);
         assert_eq!(town.phase(2), Phase::Idle);
-        assert_eq!(town.snapshot(2).note, "no machine that was invited could be paired");
+        assert_eq!(town.snapshot(2).note, "no machine that was invited could be paired (the other machine ended it, saying: this instance is in an epoch)");
         assert!(town.disks[2].sealed.is_none() && town.snapshot(2).charter.is_empty());
+    }
+
+    /// A member of an epoch that is over forms another and calls a machine
+    /// that still holds the old one: it is told so, in a sentence its
+    /// operator reads, and the machine that was called keeps what it
+    /// holds. Handed the old epoch's sealed charter, as a member that asks
+    /// for it is, it called again for as long as its operator waited, and
+    /// neither operator was told why (found on three machines).
+    #[test]
+    fn a_member_that_forms_another_epoch_is_told_that_the_old_one_is_still_held() {
+        let mut town = Town::formed(2);
+        town.run(4_000);
+        town.control(1, Control::Void("enough".into())).unwrap();
+        town.run(1_000);
+        town.control(0, Control::Dismiss(true)).unwrap();
+        town.run(BEACON_EVERY_MS);
+        assert_eq!((town.phase(0), town.phase(1)), (Phase::Idle, Phase::Ended));
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
+        town.run(4_000);
+        let told: Vec<String> = town.watched[0]
+            .iter()
+            .filter_map(|event| match &event.change {
+                Some(Change::Invitation(row)) if row.standing == InviteStanding::Failed as i32 => Some(row.why.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [format!("the other machine ended it, saying: {OVER_AND_NOT_PUT_AWAY}")]);
+        assert_eq!(town.phase(0), Phase::Idle, "nothing is left being formed");
+        assert_eq!(town.snapshot(0).note, format!("no machine that was invited could be paired (the other machine ended it, saying: {OVER_AND_NOT_PUT_AWAY})"), "and the note says why");
+        let held = town.snapshot(1);
+        assert_eq!(Phase::try_from(held.phase), Ok(Phase::Ended), "the old epoch stays until its operator puts it away");
+        assert_eq!(held.epoch.unwrap().name, "atlas");
+
+        // Put away, the machine takes the next invitation, with no code and no open window.
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.run(BEACON_EVERY_MS);
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
+        town.run(4_000);
+        assert_eq!((town.phase(0), town.phase(1)), (Phase::Forming, Phase::Invited));
     }
 
     /// A machine that accepted and was not reached when the epoch began is
