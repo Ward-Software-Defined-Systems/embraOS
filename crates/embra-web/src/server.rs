@@ -13,7 +13,7 @@
 //! one certificate, and both ask the token and the login in the same order.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,12 +70,15 @@ struct RustlsListener {
     acceptor: TlsAcceptor,
     ready_tx: mpsc::Sender<Accepted>,
     ready_rx: mpsc::Receiver<Accepted>,
+    /// Whether a connection that arrived at this local address is taken
+    /// ([`door_takes_now`]; a test's own).
+    takes: fn(SocketAddr) -> bool,
 }
 
 impl RustlsListener {
-    fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
+    fn new(tcp: TcpListener, acceptor: TlsAcceptor, takes: fn(SocketAddr) -> bool) -> Self {
         let (ready_tx, ready_rx) = mpsc::channel(READY_QUEUE);
-        Self { tcp, acceptor, ready_tx, ready_rx }
+        Self { tcp, acceptor, ready_tx, ready_rx, takes }
     }
 
     /// Start one accepted connection's handshake in its own task.
@@ -107,7 +110,13 @@ impl axum::serve::Listener for RustlsListener {
                     }
                 }
                 accepted = self.tcp.accept() => match accepted {
-                    Ok((stream, addr)) => self.handshake(stream, addr),
+                    Ok((stream, addr)) => {
+                        if stream.local_addr().is_ok_and(|local| (self.takes)(local)) {
+                            self.handshake(stream, canonical(addr));
+                        } else {
+                            tracing::debug!(%addr, "a caller on an IPv6 address the doors do not answer on is closed");
+                        }
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "tcp accept failed");
                         tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
@@ -122,9 +131,12 @@ impl axum::serve::Listener for RustlsListener {
     }
 }
 
-/// The address a connection came from, for the one route that asks where
-/// its caller sits (`console_url.rs`: the machine's own display, or
-/// elsewhere). It is the TCP peer the listener accepted, never a header.
+/// The address a connection came from, for the routes that ask where its
+/// caller sits (`console_url.rs`: the machine's own display, or elsewhere;
+/// the login's waits, a caller's own). It is the TCP peer the listener
+/// accepted, never a header, and an IPv4 caller is its IPv4 address
+/// whichever door's socket it reached: the listener hands it on
+/// [`canonical`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Peer(pub SocketAddr);
 
@@ -140,6 +152,55 @@ impl Connected<axum::serve::IncomingStream<'_, TcpListener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
         Peer(*stream.remote_addr())
     }
+}
+
+/// An address as a caller is counted: the doors' sockets take both
+/// families, and an IPv4 caller arrives there as `::ffff:a.b.c.d`, which is
+/// the IPv4 address.
+pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// Whether a door takes a connection that arrived at the local address
+/// `local`: any IPv4 address; over IPv6 the loopback (the display console
+/// opens `localhost`), and a link-local address while the operator has
+/// mDNS on (`mdns`), whose name a browser on the cable resolves to it.
+/// Another IPv6 address of the machine is one a network that hands such
+/// addresses out reaches from beyond the link: closed at once.
+fn door_takes(local: SocketAddr, mdns: impl FnOnce() -> bool) -> bool {
+    match local.ip().to_canonical() {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) if v6.is_loopback() => true,
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => mdns(),
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// [`door_takes`] with the operator's switch as it is now: read from the
+/// network's settings, for a connection to a link-local address alone.
+fn door_takes_now(local: SocketAddr) -> bool {
+    door_takes(local, || embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)).0.mdns)
+}
+
+/// A door's socket on `addr`: on `::` both families on one port; where the
+/// kernel has no IPv6, the same port on `0.0.0.0` ([`on_ipv4_instead`]).
+async fn bind_at(addr: SocketAddr) -> io::Result<TcpListener> {
+    match TcpListener::bind(addr).await {
+        Err(e) => match on_ipv4_instead(addr, &e) {
+            Some(instead) => {
+                tracing::warn!(%addr, "this kernel has no IPv6: the door is on IPv4 alone");
+                TcpListener::bind(instead).await
+            }
+            None => Err(e),
+        },
+        bound => bound,
+    }
+}
+
+/// Where a door is bound when binding `addr` failed so: the same port on
+/// `0.0.0.0` for `::` on a kernel without IPv6, and nowhere else.
+fn on_ipv4_instead(addr: SocketAddr, failed: &io::Error) -> Option<SocketAddr> {
+    (addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) && failed.raw_os_error() == Some(libc::EAFNOSUPPORT)).then(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, addr.port())))
 }
 
 /// The routes. While a console passphrase is set, every socket and every
@@ -292,7 +353,7 @@ async fn keep_swarm_door(first: io::Result<TcpListener>, addr: SocketAddr, accep
                 (failing, wait) = (false, retry);
                 doors.set_swarm_open(true);
                 tracing::info!(%addr, "the swarm page's HTTPS listening");
-                if let Err(e) = axum::serve(RustlsListener::new(tcp, acceptor.clone()), app.clone().into_make_service_with_connect_info::<Peer>()).await {
+                if let Err(e) = axum::serve(RustlsListener::new(tcp, acceptor.clone(), door_takes_now), app.clone().into_make_service_with_connect_info::<Peer>()).await {
                     tracing::warn!(%addr, error = %e, "the swarm page's door closed; it is opened again");
                 }
                 doors.set_swarm_open(false);
@@ -306,7 +367,7 @@ async fn keep_swarm_door(first: io::Result<TcpListener>, addr: SocketAddr, accep
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(DOOR_RETRY_MAX);
-        bound = TcpListener::bind(addr).await;
+        bound = bind_at(addr).await;
     }
 }
 
@@ -319,10 +380,10 @@ pub async fn serve(
     // The swarm page's port is tried first, so that it was tried by the
     // time the console's answers; and it is never why the console does
     // not come up. The console is the one way into the machine.
-    let swarm_addr = SocketAddr::from(([0, 0, 0, 0], cfg.swarm_port));
-    let swarm = TcpListener::bind(swarm_addr).await;
-    let addr = format!("0.0.0.0:{}", cfg.port);
-    let console = TcpListener::bind(&addr).await?;
+    let swarm_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, cfg.swarm_port));
+    let swarm = bind_at(swarm_addr).await;
+    let addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, cfg.port));
+    let console = bind_at(addr).await?;
     tracing::info!(%addr, "embra-web HTTPS listening");
     serve_on(console, swarm, swarm_addr, acceptor, state, DOOR_RETRY_BASE).await
 }
@@ -331,7 +392,7 @@ pub async fn serve(
 /// for as long as the process runs, and the swarm page's kept beside it.
 async fn serve_on(console: TcpListener, swarm: io::Result<TcpListener>, swarm_addr: SocketAddr, acceptor: TlsAcceptor, state: AppState, retry: Duration) -> anyhow::Result<()> {
     tokio::spawn(keep_swarm_door(swarm, swarm_addr, acceptor.clone(), swarm_router(state.clone()), state.doors.clone(), retry));
-    axum::serve(RustlsListener::new(console, acceptor), router(state).into_make_service_with_connect_info::<Peer>()).await?;
+    axum::serve(RustlsListener::new(console, acceptor, door_takes_now), router(state).into_make_service_with_connect_info::<Peer>()).await?;
     Ok(())
 }
 
@@ -372,7 +433,7 @@ mod tests {
         let server_config = crate::tls::build_server_config(leaf.as_bytes(), key.as_bytes()).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let mut listener = RustlsListener::new(tcp, TlsAcceptor::from(Arc::new(server_config)));
+        let mut listener = RustlsListener::new(tcp, TlsAcceptor::from(Arc::new(server_config)), door_takes_now);
 
         // Connected at the TCP level, never a ClientHello.
         let stalled = TcpStream::connect(addr).await.unwrap();
@@ -393,6 +454,78 @@ mod tests {
         let (_server, peer) = server_side.expect("accepted while another client stalled").expect("accept task");
         assert_eq!(peer, speaking_addr, "the accepted connection is the one that spoke");
         drop(stalled);
+    }
+
+    /// Both doors' sockets take both families on one port: an IPv4 caller
+    /// is handed on as its IPv4 address, so the login's waits and the
+    /// question of where a caller sits count it as before; the IPv6
+    /// loopback (where this host has one) is taken as itself.
+    #[tokio::test]
+    async fn both_doors_take_ipv4_and_ipv6_and_an_ipv4_caller_is_counted_by_its_ipv4_address() {
+        let (leaf, ca, key) = crate::tls::mint_for_tests();
+        let server_config = crate::tls::build_server_config(leaf.as_bytes(), key.as_bytes()).unwrap();
+        let tcp = bind_at(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await.unwrap();
+        let at = tcp.local_addr().unwrap();
+        assert!(at.is_ipv6(), "{at}");
+        let listener = RustlsListener::new(tcp, TlsAcceptor::from(Arc::new(server_config)), door_takes_now);
+        let accepting = tokio::spawn(async move {
+            let mut listener = listener;
+            let first = listener.accept().await.1;
+            (first, listener)
+        });
+        let v4 = TcpStream::connect((Ipv4Addr::LOCALHOST, at.port())).await.unwrap();
+        let _tls = tokio::time::timeout(Duration::from_secs(30), connector(&ca).connect(ServerName::try_from("localhost").unwrap(), v4)).await.expect("in time").expect("the handshake");
+        let (peer, mut listener) = tokio::time::timeout(Duration::from_secs(30), accepting).await.expect("accepted").unwrap();
+        assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST), "an IPv4 caller is its IPv4 address, not ::ffff:127.0.0.1");
+        match TcpStream::connect((Ipv6Addr::LOCALHOST, at.port())).await {
+            Ok(v6) => {
+                let accepting = tokio::spawn(async move { listener.accept().await.1 });
+                let _tls = tokio::time::timeout(Duration::from_secs(30), connector(&ca).connect(ServerName::try_from("localhost").unwrap(), v6)).await.expect("in time").expect("the handshake");
+                let peer = tokio::time::timeout(Duration::from_secs(30), accepting).await.expect("accepted").unwrap();
+                assert_eq!(peer.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+            }
+            Err(e) => eprintln!("this host has no IPv6 loopback ({e}): the IPv6 caller is not tried"),
+        }
+    }
+
+    /// A kernel without IPv6 has the doors on `0.0.0.0`, on the same port;
+    /// any other failure, or an address of its own, is the failure.
+    #[test]
+    fn a_kernel_without_ipv6_has_the_doors_on_ipv4() {
+        let no_family = io::Error::from_raw_os_error(libc::EAFNOSUPPORT);
+        assert_eq!(on_ipv4_instead("[::]:3345".parse().unwrap(), &no_family), Some("0.0.0.0:3345".parse().unwrap()));
+        assert_eq!(on_ipv4_instead("[::1]:3345".parse().unwrap(), &no_family), None);
+        assert_eq!(on_ipv4_instead("[::]:3345".parse().unwrap(), &io::Error::from_raw_os_error(libc::EADDRINUSE)), None);
+    }
+
+    /// Over IPv6 a door answers on the loopback, and on a link-local address
+    /// only while the operator has mDNS on; any other IPv6 address of the
+    /// machine is one a network reaches from beyond the link, and a caller
+    /// there is closed before a word of TLS. Over IPv4 every address.
+    #[tokio::test]
+    async fn over_ipv6_a_door_answers_only_while_mdns_is_on_and_on_the_links_own_address_alone() {
+        for (local, off, on) in [
+            ("192.0.2.5:3345", true, true),
+            ("[::ffff:192.0.2.5]:3345", true, true),
+            ("[::1]:3345", true, true),
+            ("[fe80::200:5eff:fe00:5305%3]:3345", false, true),
+            ("[2001:db8::5]:3345", false, false),
+            ("[fd00::5]:3345", false, false),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            assert_eq!((door_takes(local, || false), door_takes(local, || true)), (off, on), "{local}");
+        }
+        // A caller the policy refuses is closed: its handshake comes to nothing.
+        let (leaf, ca, key) = crate::tls::mint_for_tests();
+        let server_config = crate::tls::build_server_config(leaf.as_bytes(), key.as_bytes()).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut listener = RustlsListener::new(tcp, TlsAcceptor::from(Arc::new(server_config)), |_| false);
+        let accepting = tokio::spawn(async move { listener.accept().await });
+        let refused = TcpStream::connect(addr).await.unwrap();
+        let handshake = tokio::time::timeout(Duration::from_secs(30), connector(&ca).connect(ServerName::try_from("localhost").unwrap(), refused)).await.expect("closed within the deadline");
+        assert!(handshake.is_err(), "closed before TLS");
+        accepting.abort();
     }
 
     /// Which route answers on which door. Each door's routes are read from

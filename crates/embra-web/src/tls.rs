@@ -90,11 +90,20 @@ fn wall_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// The machine's names as embra-web watches them: its name and the private
-/// addresses its cards hold. What the certificate carries of them is
-/// trustd's to say; a change here is a reason to ask.
+/// The machine's names as embra-web watches them: its name, its name under
+/// `.local` while the operator has mDNS on, and the private addresses its
+/// cards hold. What the certificate carries of them is trustd's to say; a
+/// change here is a reason to ask.
 fn this_machine() -> LeafNames {
-    names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), None, &names::addresses())
+    this_machine_with(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH), std::path::Path::new(names::PKI_DIR))
+}
+
+/// [`this_machine`], with the network's settings and the authority's
+/// directory (its key's fingerprint) where a test keeps them.
+fn this_machine_with(settings: &std::path::Path, pki: &std::path::Path) -> LeafNames {
+    let (settings, _) = embra_boot::net_settings::read(settings);
+    let local = settings.mdns.then(|| names::local_name(settings.hostname.as_deref(), names::ca_id(pki).as_deref())).flatten();
+    names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), local.as_deref(), &names::addresses())
 }
 
 /// [`this_machine`], asked on the blocking pool: the list of addresses
@@ -437,6 +446,27 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(shown_to_a_client(&config, &ca), CertificateDer::from_pem_slice(pem.as_bytes()).unwrap());
         assert!(ca_certificate("http://127.0.0.1:1").await.is_err());
+    }
+
+    /// The operator switching mDNS on, or off, changes the names the
+    /// machine answers to: a new certificate is asked for at the next look.
+    #[test]
+    fn a_certificate_is_asked_for_again_when_mdns_is_switched() {
+        let dir = std::env::temp_dir().join(format!("embra-web-mdns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pki")).unwrap();
+        std::fs::write(dir.join("pki").join(names::CA_ID_FILE), "3fa9c2000000000000000000000000000000000000000000000000000000000b\n").unwrap();
+        let settings = dir.join("settings");
+        let off = this_machine_with(&settings, &dir.join("pki"));
+        std::fs::write(&settings, "mdns=on\n").unwrap();
+        let on = this_machine_with(&settings, &dir.join("pki"));
+        assert!(on.dns.iter().any(|name| name == "embraos-3fa9.local") && !off.dns.iter().any(|name| name.ends_with(".local")), "{on:?} {off:?}");
+        let wall = 1_800_000_000;
+        let last = Asked { view: off.clone(), expires_at: None, steady: Instant::now(), wall };
+        assert_eq!(due(&on, wall, Duration::ZERO, &last), Some("the machine's name or addresses changed"));
+        let last = Asked { view: on, expires_at: None, steady: Instant::now(), wall };
+        assert_eq!(due(&off, wall, Duration::ZERO, &last), Some("the machine's name or addresses changed"), "and switched off again");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
