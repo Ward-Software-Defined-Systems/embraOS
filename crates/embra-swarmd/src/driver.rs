@@ -12,7 +12,7 @@
 //! dates.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,7 @@ use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
 use prost::Message as _;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::config::Config;
 use crate::link::{self, LinkCmd, LinkEvent};
@@ -129,10 +129,51 @@ fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
 }
 
-fn endpoint_of(from: SocketAddr) -> Endpoint {
+/// The place a connection came from. The links' socket takes both
+/// families, and an IPv4 caller arrives there as `::ffff:a.b.c.d`: it is
+/// the IPv4 place, so that one machine is one place whichever way it
+/// called.
+pub(crate) fn endpoint_of(from: SocketAddr) -> Endpoint {
     match from {
         SocketAddr::V4(v4) => Endpoint { ip: v4.ip().octets().to_vec(), scope: 0, port: u32::from(v4.port()) },
-        SocketAddr::V6(v6) => Endpoint { ip: v6.ip().octets().to_vec(), scope: v6.scope_id(), port: u32::from(v6.port()) },
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => Endpoint { ip: v4.octets().to_vec(), scope: 0, port: u32::from(v6.port()) },
+            None => Endpoint { ip: v6.ip().octets().to_vec(), scope: v6.scope_id(), port: u32::from(v6.port()) },
+        },
+    }
+}
+
+/// The addresses a place is called at, in their order, each with the place
+/// as it is reached there. A link-local place holds only with a card of
+/// this machine: it is called on the card it was reached through last (its
+/// scope) first, then on every other card the bus is on over IPv6, and is
+/// said with the card it was reached through. Any other place is called as
+/// it is.
+fn candidates(place: &Endpoint, cards: &[u32]) -> Vec<(SocketAddr, Endpoint)> {
+    match address_of(place) {
+        Some(SocketAddr::V6(v6)) if v6.ip().is_unicast_link_local() => {
+            let first = (place.scope != 0).then_some(place.scope);
+            first
+                .into_iter()
+                .chain(cards.iter().copied().filter(|card| *card != place.scope))
+                .map(|card| (SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, card)), Endpoint { scope: card, ..place.clone() }))
+                .collect()
+        }
+        Some(address) => vec![(address, place.clone())],
+        None => Vec::new(),
+    }
+}
+
+/// Whether a link is taken on the address a connection arrived at: on any
+/// IPv4 address, and over IPv6 on the link's own address alone, its
+/// link-local one. Another IPv6 address of this machine is one a network
+/// that hands such addresses out reaches from beyond the link: a
+/// connection there is closed at once. A socket bound to one address by
+/// its flag takes what arrives there.
+fn taken_at(local: SocketAddr, bind: IpAddr) -> bool {
+    match local {
+        SocketAddr::V4(_) => true,
+        SocketAddr::V6(v6) => !bind.is_unspecified() || v6.ip().to_ipv4_mapped().is_some() || v6.ip().is_unicast_link_local(),
     }
 }
 
@@ -199,6 +240,8 @@ struct Driver {
     next_link: LinkId,
     calling: HashSet<(bool, u64)>,
     bus: mpsc::Sender<Vec<u8>>,
+    /// The cards the bus is on over IPv6, by index.
+    bus_v6: watch::Receiver<Vec<u32>>,
     watch: broadcast::Sender<WatchEvent>,
     brain: Option<Brain>,
     brain_report: BrainReport,
@@ -379,37 +422,44 @@ impl Driver {
         }
     }
 
-    /// Calls a machine, at each place it was reached until one answers.
+    /// Calls a machine, at each place it was reached until one answers:
+    /// a link-local place on each card it may be on, until a connection is
+    /// made there. The place a link came of, and the one that answered and
+    /// refused, are said with the card they were reached through.
     fn call(&mut self, to: DialTo, reach: Vec<Endpoint>) {
         let Some(tls) = self.tls.clone() else { return };
         if !self.calling.insert(call_key(to)) {
             return;
         }
         let inputs = self.inputs.clone();
+        let cards = self.bus_v6.borrow().clone();
         tokio::spawn(async move {
             let (mut answered, mut dates) = (None, false);
-            for place in reach {
-                let Some(address) = address_of(&place) else { continue };
-                let Ok(Ok(tcp)) = tokio::time::timeout(CALL_WITHIN, TcpStream::connect(address)).await else { continue };
-                let _ = tcp.set_nodelay(true);
-                let now_secs = wall_ms() / 1000;
-                let made = tokio::time::timeout(HANDSHAKE_WITHIN, async {
-                    match to {
-                        DialTo::Member(member) => tls.connect_member(tcp, member, address.ip(), now_secs).await.map(|(stream, peer)| (Stream::from(stream), peer)),
-                        DialTo::Candidate(_) => tls.connect_candidate(tcp, address.ip(), now_secs).await.map(|(stream, peer)| (Stream::from(stream), peer)),
+            'places: for place in reach {
+                for (address, through) in candidates(&place, &cards) {
+                    let Ok(Ok(tcp)) = tokio::time::timeout(CALL_WITHIN, TcpStream::connect(address)).await else { continue };
+                    let _ = tcp.set_nodelay(true);
+                    let now_secs = wall_ms() / 1000;
+                    let made = tokio::time::timeout(HANDSHAKE_WITHIN, async {
+                        match to {
+                            DialTo::Member(member) => tls.connect_member(tcp, member, address.ip(), now_secs).await.map(|(stream, peer)| (Stream::from(stream), peer)),
+                            DialTo::Candidate(_) => tls.connect_candidate(tcp, address.ip(), now_secs).await.map(|(stream, peer)| (Stream::from(stream), peer)),
+                        }
+                    });
+                    match made.await {
+                        Ok(Ok((stream, peer))) => {
+                            let _ = inputs.send(Input::LinkUp { stream: Box::new(stream), peer, from: through, dialled: Some(to) }).await;
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(%address, error = %format!("{e:#}"), "a call was answered and no link came of it");
+                            dates |= crate::tls::refused_for_dates(&e);
+                            answered.get_or_insert(through);
+                        }
+                        Err(_) => tracing::debug!(%address, "a call's handshake took too long"),
                     }
-                });
-                match made.await {
-                    Ok(Ok((stream, peer))) => {
-                        let _ = inputs.send(Input::LinkUp { stream: Box::new(stream), peer, from: place, dialled: Some(to) }).await;
-                        return;
-                    }
-                    Ok(Err(e)) => {
-                        tracing::debug!(%address, error = %format!("{e:#}"), "a call was answered and no link came of it");
-                        dates |= crate::tls::refused_for_dates(&e);
-                        answered.get_or_insert(place);
-                    }
-                    Err(_) => tracing::debug!(%address, "a call's handshake took too long"),
+                    // The place answered: another card reaches the same machine.
+                    continue 'places;
                 }
             }
             let _ = inputs.send(Input::DialFailed(to, answered, dates)).await;
@@ -420,6 +470,7 @@ impl Driver {
     fn take_calls(&mut self) {
         let (Some(listener), Some(tls)) = (self.listener.take(), self.tls.clone()) else { return };
         let inputs = self.inputs.clone();
+        let bind = self.config.link_bind;
         tokio::spawn(async move {
             let handshakes = Arc::new(tokio::sync::Semaphore::new(HANDSHAKES));
             loop {
@@ -427,6 +478,10 @@ impl Driver {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
+                if tcp.local_addr().is_ok_and(|local| !taken_at(local, bind)) {
+                    tracing::debug!(%from, "a caller on an IPv6 address that is not the link's own is closed");
+                    continue;
+                }
                 // More callers than this at once are not waited for.
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
                 let (tls, inputs) = (tls.clone(), inputs.clone());
@@ -648,7 +703,8 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
     let (bus_send, bus_rx) = mpsc::channel(256);
     let (heard, mut hearing) = mpsc::channel::<(Endpoint, Vec<u8>)>(1024);
     let groups = bus::Groups { v4: config.bus_group, v6: config.bus_group_v6, port: config.bus_port };
-    tokio::spawn(bus::run(config.bus.clone(), groups, bus_rx, heard));
+    let (on_v6, bus_v6) = watch::channel(Vec::new());
+    tokio::spawn(bus::run(config.bus.clone(), groups, bus_rx, heard, on_v6));
     let (link_events, mut link_arriving) = mpsc::channel(1024);
     let (watch, _) = broadcast::channel(1024);
 
@@ -682,6 +738,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         next_link: 1,
         calling: HashSet::new(),
         bus: bus_send,
+        bus_v6,
         watch,
         brain: None,
         brain_report: IDLE,
@@ -701,5 +758,75 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
             Some(event) = link_arriving.recv() => driver.link_event(event),
             Some((from, bytes)) = hearing.recv() => driver.handle(Input::Datagram(from, bytes)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_local(last: u16, card: u32) -> Endpoint {
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5300 + last);
+        Endpoint { ip: ip.octets().to_vec(), scope: card, port: 3347 }
+    }
+
+    /// The links' socket takes both families, and an IPv4 caller arrives
+    /// on it as an IPv4 address mapped into IPv6: it is the IPv4 place,
+    /// the one an IPv4 socket would have said.
+    #[test]
+    fn a_caller_over_ipv4_on_the_listener_is_an_ipv4_place() {
+        let mapped: SocketAddr = "[::ffff:192.0.2.7]:40000".parse().unwrap();
+        let plain: SocketAddr = "192.0.2.7:40000".parse().unwrap();
+        assert_eq!(endpoint_of(mapped), Endpoint { ip: vec![192, 0, 2, 7], scope: 0, port: 40_000 });
+        assert_eq!(endpoint_of(mapped), endpoint_of(plain));
+        let v6 = SocketAddr::V6(SocketAddrV6::new("fe80::200:5eff:fe00:5301".parse().unwrap(), 40_000, 0, 3));
+        assert_eq!(endpoint_of(v6), Endpoint { scope: 3, port: 40_000, ..link_local(1, 0) }, "an IPv6 caller keeps its address and the card it came through");
+    }
+
+    /// A link-local place is called on the card it was reached through
+    /// last, then on each other card the bus is on over IPv6, and is said
+    /// with the card it is reached through; without a card of its own, on
+    /// every card the bus is on.
+    #[test]
+    fn a_link_local_place_is_called_on_the_card_it_was_reached_on_first_and_then_on_every_card_the_bus_is_on() {
+        let at = |card: u32| (SocketAddr::V6(SocketAddrV6::new("fe80::200:5eff:fe00:5301".parse().unwrap(), 3347, 0, card)), link_local(1, card));
+        assert_eq!(candidates(&link_local(1, 4), &[2, 4, 7]), [at(4), at(2), at(7)]);
+        assert_eq!(candidates(&link_local(1, 9), &[2, 4]), [at(9), at(2), at(4)], "a card that is gone is tried first all the same");
+        assert_eq!(candidates(&link_local(1, 0), &[2, 4]), [at(2), at(4)], "a place a member told has no card");
+        assert_eq!(candidates(&link_local(1, 0), &[]), [], "with the bus on no card over IPv6, nowhere");
+    }
+
+    /// Any other place is called as it is, once: an IPv4 address, an IPv6
+    /// one that is not link-local. A place that is no address is not
+    /// called.
+    #[test]
+    fn a_place_that_is_not_link_local_is_called_as_it_is() {
+        let v4 = Endpoint { ip: vec![192, 0, 2, 7], scope: 0, port: 3347 };
+        assert_eq!(candidates(&v4, &[2, 4]), [("192.0.2.7:3347".parse().unwrap(), v4.clone())]);
+        let v6 = Endpoint { ip: "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec(), scope: 0, port: 3347 };
+        assert_eq!(candidates(&v6, &[2, 4]), [("[2001:db8::7]:3347".parse().unwrap(), v6.clone())]);
+        assert_eq!(candidates(&Endpoint { ip: vec![192, 0, 2], scope: 0, port: 3347 }, &[2]), []);
+        assert_eq!(candidates(&Endpoint { port: 0, ..v4 }, &[2]), []);
+    }
+
+    /// Over IPv6 a link is taken on the link's own address alone: a caller
+    /// that reached another IPv6 address of this machine (one a network
+    /// that hands such addresses out reaches from beyond the link, or its
+    /// loopback) is closed. Over IPv4 any address takes it, and a socket
+    /// bound to one address by its flag takes what arrives there.
+    #[test]
+    fn over_ipv6_a_link_is_taken_on_the_links_own_address_alone() {
+        let any: IpAddr = Ipv6Addr::UNSPECIFIED.into();
+        for (local, taken) in [
+            ("192.0.2.5:3347", true),
+            ("[::ffff:192.0.2.5]:3347", true),
+            ("[fe80::200:5eff:fe00:5305%3]:3347", true),
+            ("[2001:db8::5]:3347", false),
+            ("[fd00::5]:3347", false),
+            ("[::1]:3347", false),
+        ] {
+            assert_eq!(taken_at(local.parse().unwrap(), any), taken, "{local}");
+        }
+        assert!(taken_at("[2001:db8::5]:3347".parse().unwrap(), "2001:db8::5".parse().unwrap()), "bound there by the flag");
     }
 }

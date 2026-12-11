@@ -5,7 +5,7 @@ Several embraOS instances on one network work toward one goal for the life of an
 **Experimental.** Every surface that names the swarm says so. This is what it means:
 
 - **Off until it is switched on.** `/swarm on`, or the page's switch, starts the swarm service. Until then nothing of it runs and nothing listens. `embra.swarm=0` on the kernel line keeps it off for a boot whatever the switch says.
-- **One network segment, over IPv4.** Instances find each other through a multicast group that no router forwards. A machine on another segment is invited by its address, and every two members reach each other on TCP port 3347.
+- **One network segment, over IPv4 or IPv6.** Instances find each other through a multicast group that no router forwards, one a family. Over IPv6 an instance speaks from the link-local address the kernel gives every card with a link, so two machines on one cable need no address. A machine on another segment is invited by its IPv4 address, and every two members reach each other on TCP port 3347: over IPv6 on link-local addresses alone.
 - **The members are fixed when the epoch starts.** A member leaves or is removed; none is added to an epoch that runs.
 - **One epoch at a time.** An instance that is in an epoch, forms one or has an invitation before it takes no other. One that holds an epoch that is over takes none until its operator puts it away (`/swarm dismiss`), and the machine that invited it is told so.
 - **The provider is fixed for the epoch.** The epoch's session is pinned to the provider it began with, as every session is: `/swarm resume` is refused under another.
@@ -32,7 +32,7 @@ An epoch has two to sixteen members, the leader among them (`embra_swarm::MAX_ME
 - **Two or more embraOS instances, each with a sealed soul.** An instance in Learning Mode forms and joins nothing.
 - **The swarm switched on at each** (`/swarm on`). The switch is a record on STATE, `/embra/state/swarm/settings`, and embrad follows it within a few seconds.
 - **A network the instances share.** Each instance says that it is there every three seconds on UDP port 3346 with a hop limit of 1: to the multicast group `239.255.33.46` on every card that has an IPv4 address and a link, and to `ff12::8000:3346` on every card that has a link, from the link-local address the kernel gives such a card. `/swarm peers` and the page list the instances heard, each at one address: an IPv4 address before an IPv6 one, and an IPv6 one before a link-local one. An instance that is not heard is named by its address: `/swarm invite 192.0.2.17`, or `192.0.2.17:3347`.
-- **TCP port 3347 between every two members.** The links carry everything an epoch exchanges; the bus is the faster path beside them and never the only one.
+- **TCP port 3347 between every two members.** The links carry everything an epoch exchanges; the bus is the faster path beside them and never the only one. The service takes a link on any IPv4 address of the machine and, over IPv6, on a link-local address alone: a connection to another IPv6 address of the machine is closed at once.
 - **At the instance that leads:** a bound, the machines named, and a session attached.
 
 Under QEMU's user-mode network a virtual machine hears no multicast. `EMBRA_SWARM_NET=1` gives each instance of one host a second card on a segment they share, and `EMBRA_INSTANCE=<n>` runs an instance beside the first on a disk of its own ([BUILD/QUICK-START.md](../BUILD/QUICK-START.md)).

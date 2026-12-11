@@ -15,7 +15,10 @@ mod store;
 mod tls;
 mod trust;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use embra_swarm::proto::swarm_service_server::SwarmServiceServer;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tonic::transport::Server;
@@ -29,6 +32,36 @@ use crate::driver::{LeafFrom, Sources};
 /// subscriber would then write errors alone.
 fn log_filter() -> tracing_subscriber::EnvFilter {
     std::env::var("RUST_LOG").ok().and_then(|spec| tracing_subscriber::EnvFilter::try_new(spec).ok()).unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"))
+}
+
+/// The socket links are taken on. Bound to `::`, one socket takes both
+/// families on one port, an IPv4 caller as `::ffff:a.b.c.d`, whatever the
+/// kernel's default for such a socket is; where the kernel has no IPv6,
+/// the same port on `0.0.0.0`.
+fn links_listener(bind: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    bound_or_on_ipv4(bind, port, |address| {
+        let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
+        if address.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+        socket.set_reuse_address(true)?;
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        socket.set_nonblocking(true)?;
+        TcpListener::from_std(socket.into())
+    })
+}
+
+/// `listen` on `bind`, or, when `bind` is `::` and the kernel has no IPv6,
+/// on `0.0.0.0`.
+fn bound_or_on_ipv4<T>(bind: IpAddr, port: u16, listen: impl Fn(SocketAddr) -> std::io::Result<T>) -> std::io::Result<T> {
+    match listen(SocketAddr::new(bind, port)) {
+        Err(e) if bind.is_ipv6() && bind.is_unspecified() && e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            tracing::warn!("this kernel has no IPv6: links are taken on IPv4 alone");
+            listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+        }
+        taken => taken,
+    }
 }
 
 /// Runs the service on these two sockets: links on the first, the
@@ -52,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(log_filter()).with_ansi(false).log_internal_errors(false).init();
     let config = Config::from_args();
     info!(links = %format!("{}:{}", config.link_bind, config.link_port), grpc = %config.grpc, "embra-swarmd starting");
-    let links = TcpListener::bind((config.link_bind, config.link_port)).await?;
+    let links = links_listener(config.link_bind, config.link_port)?;
     let grpc = TcpListener::bind(config.grpc).await?;
     let leaf = LeafFrom::Trustd(config.trustd_url.clone());
     serve(config, links, grpc, leaf).await
@@ -72,7 +105,7 @@ mod tests {
         AnswerCharter, BrainDown, BrainHello, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Outcome, Phase,
         SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom, watch_event, watch_frame,
     };
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::Ipv6Addr;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -119,24 +152,25 @@ mod tests {
         /// 0), and whose brain says its open session goes on in the epoch
         /// `epoch_open` names (none when empty).
         async fn start_with(dir: PathBuf, name: &str, ca: &Ca, link_port: u16, epoch_open: Vec<u8>) -> Self {
-            Self::start_leaf(dir, name, ca.peer(), link_port, epoch_open).await
+            Self::start_leaf(dir, name, ca.peer(), link_port, epoch_open, Ipv4Addr::LOCALHOST.into()).await
         }
 
-        /// The same, with the certificate this start shows.
-        async fn start_leaf(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>) -> Self {
+        /// The same, with the certificate this start shows, its links taken
+        /// on `bind`.
+        async fn start_leaf(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>, bind: IpAddr) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let leaf = Arc::new(leaf);
             let data_dir = dir.clone();
             // The sockets are the service's runtime's: bound on it.
             let bound = runtime.spawn(async move {
                 // A port that was the service's a moment ago is free again soon.
-                let mut links = TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await;
+                let mut links = links_listener(bind, link_port);
                 for _ in 0..100 {
                     if links.is_ok() {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    links = TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await;
+                    links = links_listener(bind, link_port);
                 }
                 let links = links.unwrap();
                 let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -144,7 +178,7 @@ mod tests {
                 let config = Config {
                     data_dir,
                     trustd_url: String::new(),
-                    link_bind: Ipv4Addr::LOCALHOST.into(),
+                    link_bind: bind,
                     link_port,
                     grpc: grpc_at,
                     bus: BusCards::Off,
@@ -437,7 +471,7 @@ mod tests {
         let port = machines[1].link_port;
         let dir = machines.pop().unwrap().stop();
         machines[0].until("the leader hears it no longer", |s| s.members[1].link == MemberLink::Lost as i32).await;
-        let _again = Machine::start_leaf(dir, "Aspen", cas[1].peer_dated((2099, 1, 1), (2100, 1, 1)), port, Vec::new()).await;
+        let _again = Machine::start_leaf(dir, "Aspen", cas[1].peer_dated((2099, 1, 1), (2100, 1, 1)), port, Vec::new(), Ipv4Addr::LOCALHOST.into()).await;
         machines[0].until("its row says its certificate is not good by this machine's clock", |s| s.members[1].dates_refused).await;
     }
 
@@ -483,5 +517,68 @@ mod tests {
         assert_eq!(first.can, ["dismiss"]);
         assert_eq!(again.control(Control::Dismiss(true)).await.unwrap(), "The epoch is put away.");
         again.until("it is in no epoch", |s| s.phase == Phase::Idle as i32).await;
+    }
+
+    /// The links' socket, bound to `::`, takes both families on one port:
+    /// an IPv4 caller arrives as an IPv4 address mapped into IPv6, which is
+    /// the IPv4 place; an IPv6 caller (over this host's loopback, where it
+    /// has one) as itself.
+    #[tokio::test]
+    async fn the_links_listener_takes_ipv4_and_ipv6_on_one_port() {
+        let listener = links_listener(Ipv6Addr::UNSPECIFIED.into(), 0).unwrap();
+        let at = listener.local_addr().unwrap();
+        assert!(at.is_ipv6() && at.ip().is_unspecified(), "{at}");
+        let _v4 = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, at.port())).await.unwrap();
+        let (_, from) = listener.accept().await.unwrap();
+        assert_eq!(from.ip(), "::ffff:127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(crate::driver::endpoint_of(from).ip, [127, 0, 0, 1], "an IPv4 place");
+        match tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, at.port())).await {
+            Ok(_v6) => assert_eq!(listener.accept().await.unwrap().1.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            Err(e) => eprintln!("this host has no IPv6 loopback ({e}): the IPv6 caller is not tried"),
+        }
+    }
+
+    /// Two services whose links are taken on `::` form an epoch over IPv4
+    /// (each invited at 127.0.0.1), and a caller that reaches one of them on
+    /// an IPv6 address that is not a link-local one, here the host's
+    /// loopback, is closed before a word of TLS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn services_on_both_families_form_an_epoch_over_ipv4_and_close_a_caller_on_another_ipv6_address() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            let dir = std::env::temp_dir().join(format!("embra-swarmd-families-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            machines.push(Machine::start_leaf(dir, name, ca.peer(), 0, Vec::new(), Ipv6Addr::UNSPECIFIED.into()).await);
+        }
+        form(&mut machines).await;
+        let Ok(mut caller) = tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, machines[1].link_port)).await else {
+            eprintln!("this host has no IPv6 loopback: the refusal is checked by its rule alone (over_ipv6_a_link_is_taken_on_the_links_own_address_alone)");
+            return;
+        };
+        // A hello that is no TLS: a socket that takes the call answers it
+        // with TLS's alert; one that closed it says nothing.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut caller, &[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]).await;
+        let mut said = [0u8; 64];
+        let read = tokio::time::timeout(WITHIN, tokio::io::AsyncReadExt::read(&mut caller, &mut said)).await.expect("closed within the deadline");
+        assert!(matches!(read, Ok(0) | Err(_)), "closed with nothing said: {read:?}");
+        // Over IPv4 the same socket takes such a call, and answers it.
+        let mut over_v4 = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, machines[1].link_port)).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut over_v4, &[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]).await.unwrap();
+        let read = tokio::time::timeout(WITHIN, tokio::io::AsyncReadExt::read(&mut over_v4, &mut said)).await.expect("answered within the deadline");
+        assert!(matches!(read, Ok(n) if n > 0 && said[0] == 0x15), "TLS's alert: {read:?}");
+    }
+
+    /// Where the kernel has no IPv6, links bound to `::` are taken on
+    /// `0.0.0.0`, on the same port; an address named by the flag is bound
+    /// as it is or not at all, and any other failure is the failure.
+    #[test]
+    fn a_kernel_without_ipv6_takes_links_on_ipv4_alone() {
+        let no_ipv6 = |address: SocketAddr| if address.is_ipv6() { Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)) } else { Ok(address) };
+        assert_eq!(bound_or_on_ipv4(Ipv6Addr::UNSPECIFIED.into(), 3347, no_ipv6).unwrap(), "0.0.0.0:3347".parse().unwrap());
+        assert!(bound_or_on_ipv4("fe80::1".parse().unwrap(), 3347, no_ipv6).is_err(), "an address the flag names");
+        let in_use = |address: SocketAddr| if address.is_ipv6() { Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE)) } else { Ok(address) };
+        assert!(bound_or_on_ipv4(Ipv6Addr::UNSPECIFIED.into(), 3347, in_use).is_err(), "the port is taken: no other socket is made");
+        assert_eq!(bound_or_on_ipv4(Ipv6Addr::UNSPECIFIED.into(), 3347, Ok).unwrap(), "[::]:3347".parse().unwrap());
     }
 }

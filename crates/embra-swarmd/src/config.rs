@@ -24,7 +24,8 @@ pub struct Config {
     /// Where the service keeps an epoch's charter and logs.
     pub data_dir: PathBuf,
     pub trustd_url: String,
-    /// Where links are taken, and the port other machines are told.
+    /// Where links are taken (`::`: both families, over IPv6 on a
+    /// link-local address alone), and the port other machines are told.
     pub link_bind: IpAddr,
     pub link_port: u16,
     /// The loopback address the brain and the web console ask on.
@@ -60,7 +61,7 @@ impl Config {
         Self {
             data_dir: flags.value("--data-dir").map_or_else(|| PathBuf::from(swarm::DATA_DIR), PathBuf::from),
             trustd_url: flags.value("--trustd-url").unwrap_or("http://127.0.0.1:50001").to_string(),
-            link_bind: flags.value("--link-bind").map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |v| v.parse().expect("--link-bind is an address")),
+            link_bind: flags.value("--link-bind").map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |v| v.parse().expect("--link-bind is an address")),
             link_port: flags.value("--link-port").map_or(swarm::LINK_PORT, |v| v.parse().expect("--link-port is a port")),
             grpc: flags.value("--grpc").map_or(SocketAddr::from((Ipv4Addr::LOCALHOST, swarm::LOOPBACK_PORT)), |v| v.parse().expect("--grpc is an address and a port")),
             bus,
@@ -88,7 +89,7 @@ mod tests {
         let config = parse(&[]);
         assert_eq!(config.data_dir, PathBuf::from("/embra/data/swarm"));
         assert_eq!(config.trustd_url, "http://127.0.0.1:50001");
-        assert_eq!((config.link_bind.to_string().as_str(), config.link_port), ("0.0.0.0", 3347));
+        assert_eq!((config.link_bind.to_string().as_str(), config.link_port), ("::", 3347));
         assert_eq!(config.grpc.to_string(), "127.0.0.1:50003");
         assert!(config.grpc.ip().is_loopback());
         assert_eq!((config.bus, config.bus_group.to_string().as_str(), config.bus_port), (BusCards::Leased, "239.255.33.46", 3346));

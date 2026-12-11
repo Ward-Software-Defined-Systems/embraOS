@@ -37,7 +37,7 @@ use embra_swarm::proto::Endpoint;
 use embra_swarm::wire::DATAGRAM_MAX;
 use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::config::BusCards;
 
@@ -269,8 +269,9 @@ async fn receive(socket: Arc<UdpSocket>, heard: mpsc::Sender<(Endpoint, Vec<u8>)
 }
 
 /// Runs the bus: follows the cards, sends what it is handed on every card
-/// and family and hands on what arrives.
-pub async fn run(which: BusCards, groups: Groups, mut send: mpsc::Receiver<Vec<u8>>, heard: mpsc::Sender<(Endpoint, Vec<u8>)>) {
+/// and family and hands on what arrives. `on_v6` is told the cards it is
+/// on over IPv6, by index: the links call a link-local place on them.
+pub async fn run(which: BusCards, groups: Groups, mut send: mpsc::Receiver<Vec<u8>>, heard: mpsc::Sender<(Endpoint, Vec<u8>)>, on_v6: watch::Sender<Vec<u32>>) {
     let mut plan = Plan::default();
     let mut sockets: BTreeMap<(u32, Family), (Arc<UdpSocket>, tokio::task::JoinHandle<()>)> = BTreeMap::new();
     let started = tokio::time::Instant::now();
@@ -309,6 +310,14 @@ pub async fn run(which: BusCards, groups: Groups, mut send: mpsc::Receiver<Vec<u
                         }
                     }
                 }
+                let v6: Vec<u32> = sockets.keys().filter(|(_, family)| *family == Family::V6).map(|(index, _)| *index).collect();
+                on_v6.send_if_modified(|held| {
+                    let changed = *held != v6;
+                    if changed {
+                        held.clone_from(&v6);
+                    }
+                    changed
+                });
             }
             datagram = send.recv() => {
                 let Some(datagram) = datagram else { break };
