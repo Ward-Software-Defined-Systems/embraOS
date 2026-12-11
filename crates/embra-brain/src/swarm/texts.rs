@@ -426,6 +426,12 @@ pub(crate) fn no_answer(tools: &[String]) -> String {
     }
 }
 
+/// What every console is told when an epoch is over for this instance;
+/// where its consoles are now follows it.
+pub(crate) fn over(epoch: &str, how: End) -> String {
+    format!("Epoch {} is over for this instance: {}. The record of it is in the knowledge graph, and /swarm dismiss puts it away.", shown(epoch, 40), how.in_words())
+}
+
 /// What every console is told when the epoch goes on in a new session of
 /// its own: the one before no longer fits the model's context window.
 pub(crate) fn rolled_over(epoch: &str, from: &str, to: &str) -> String {

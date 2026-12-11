@@ -435,7 +435,7 @@ fn is_tag_token(word: &str) -> bool {
 /// Split the `#tags` from the text: "content text #tag1 #tag2". GitHub-style
 /// issue references like `#5` stay in the text (`is_tag_token` requires a
 /// letter start).
-fn split_tags(content: &str) -> (String, Vec<String>) {
+pub(crate) fn split_tags(content: &str) -> (String, Vec<String>) {
     let mut tags: Vec<String> = Vec::new();
     let mut text_parts = Vec::new();
     for word in content.split_whitespace() {

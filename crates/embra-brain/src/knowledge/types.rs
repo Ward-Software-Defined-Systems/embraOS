@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 /// never pairs two of them and never calls one an orphan (`audit.rs`).
 pub(crate) const SESSION_DELETED_TAG: &str = "session-deleted";
 
+/// The tag of the record an epoch leaves when it is over for this instance
+/// (embraOS-Epoch-Swarm, experimental; `swarm/record.rs`).
+pub(crate) const SWARM_EPOCH_TAG: &str = "swarm-epoch";
+
 /// The key a declared supersession carries in its edge's `metadata`.
 /// `write_link` sets it on `supersedes` edges and on nothing else, so an
 /// identity or seed relation spelled `supersedes` declares nothing. It has

@@ -15,15 +15,11 @@
 //! - `texts`: every block a swarm turn carries, every row it leaves in the
 //!   session, and the operator's sentences;
 //! - `budget`: the bound, in swarm turns an hour;
+//! - `record`: the record an epoch leaves in the knowledge graph;
 //! - `command`: `/swarm`, read into one type;
 //! - `view`: what the service last said, folded;
 //! - `hub`: the one place that holds the swarm's state, which the tools,
 //!   the runner and the command read and ask the service through.
-
-// The turns, the tools and the command that use this module arrive in the
-// commits after it. The expectation goes when the last of them has: it is
-// unfulfilled then, and the lint says so.
-#![cfg_attr(not(test), expect(dead_code, reason = "the swarm's turns, tools and command arrive in the commits after this one; until then the tests alone call most of this"))]
 
 pub(crate) mod act;
 pub(crate) mod budget;
@@ -35,6 +31,7 @@ pub(crate) mod hub;
 pub(crate) mod kinds;
 pub(crate) mod known;
 pub(crate) mod link;
+pub(crate) mod record;
 pub(crate) mod texts;
 pub(crate) mod view;
 
@@ -59,13 +56,7 @@ pub enum ToolPolicy {
 pub(crate) const DEFAULT_TOOL_POLICY: ToolPolicy = ToolPolicy::All;
 
 impl ToolPolicy {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            ToolPolicy::ReadOnly => "read-only",
-            ToolPolicy::All => "all",
-        }
-    }
-
+    /// The policy as the operator types it, which is how it is stored.
     pub(crate) fn parse(word: &str) -> Option<Self> {
         match word {
             "read-only" | "readonly" => Some(ToolPolicy::ReadOnly),
@@ -498,10 +489,12 @@ mod tests {
         let text = serde_json::to_string(&set).unwrap();
         assert_eq!(text, r#"{"tools":"read-only","judge":"anthropic","bound":20}"#);
         assert_eq!(serde_json::from_str::<SwarmSettings>(&text).unwrap(), set);
+        // What the operator types is what is stored.
         for policy in [ToolPolicy::ReadOnly, ToolPolicy::All] {
-            assert_eq!(ToolPolicy::parse(policy.as_str()), Some(policy));
+            let stored = serde_json::to_value(policy).unwrap();
+            assert_eq!(ToolPolicy::parse(stored.as_str().unwrap()), Some(policy));
         }
-        assert_eq!(ToolPolicy::parse("some"), None);
+        assert_eq!((ToolPolicy::parse("readonly"), ToolPolicy::parse("some")), (Some(ToolPolicy::ReadOnly), None));
     }
 
     /// Every tool of the registry is classified for a swarm turn on an

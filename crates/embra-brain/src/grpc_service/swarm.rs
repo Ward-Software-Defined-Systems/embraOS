@@ -884,6 +884,8 @@ pub(super) struct Runner {
     /// The term this instance's turn as leader was run for, as the session
     /// it is seated in records it: read once for a seat.
     led: Option<(String, Option<u64>)>,
+    /// The epochs whose end this brain has seen to.
+    closed: std::collections::HashSet<String>,
     /// No turn could be run: none is tried before this.
     stalled: Option<tokio::time::Instant>,
     /// Why was said, for this run of turns that could not be run.
@@ -892,7 +894,7 @@ pub(super) struct Runner {
 
 impl Runner {
     pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf, paths: Paths) -> Self {
-        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), led: None, stalled: None, stall_said: false }
+        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), led: None, closed: Default::default(), stalled: None, stall_said: false }
     }
 
     pub(super) async fn run(mut self) {
@@ -1058,15 +1060,28 @@ impl Runner {
             self.kick_off(kickoff).await;
             return Next::Again;
         }
-        let Standing::Running(place) = hub.standing() else { return Next::Wait };
-        let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
-        let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
+        let standing = hub.standing();
+        let to_close = matches!(&standing, Standing::Ended(place) if !self.closed.contains(&place.epoch));
+        if !to_close && !matches!(standing, Standing::Running(_)) {
+            return Next::Wait;
+        }
+        // Something failed a moment ago: nothing is tried again before its time.
         if let Some(until) = self.stalled {
             if tokio::time::Instant::now() < until {
                 return Next::At(until);
             }
             self.stalled = None;
         }
+        let place = match standing {
+            Standing::Running(place) => place,
+            Standing::Ended(place) => {
+                self.close(&place).await;
+                return Next::Again;
+            }
+            _ => return Next::Wait,
+        };
+        let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
+        let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
         // A console that was asked something is answered first: its next
         // message is that answer, and a provider's setup is not run across.
         let ctx = &self.ctx;
@@ -1305,6 +1320,97 @@ impl Runner {
         };
         info!(target: "swarm", epoch = %name, formed = !reply.refused, "an epoch's frame was drafted");
         self.mover.bus.notice(if reply.refused { SystemMessageType::Warning } else { SystemMessageType::Info }, reply.text);
+    }
+
+    /// The epoch is over for this instance: declared by its leader, voided
+    /// by an operator, or left. Seen to once for an epoch, which its
+    /// session records, so a brain that starts again does nothing twice.
+    ///
+    /// While the consoles are still in the epoch's session the
+    /// intelligence gets one closing turn, to keep what is worth keeping:
+    /// outside any bound, shown on every console, stopped like any turn,
+    /// and its answer sent to nobody. A member its operator had paused is
+    /// elsewhere already and gets none. Then the brain writes the epoch's
+    /// record itself and links it to what that turn saved, every session
+    /// of the epoch is closed and says how the epoch ended, and the
+    /// consoles go back to the session they came from.
+    async fn close(&mut self, place: &Place) {
+        let hub = self.mover.hub.clone();
+        let _pass = self.mover.gate.enter(Holder::Swarm).await;
+        if hub.standing() != Standing::Ended(place.clone()) {
+            return;
+        }
+        self.closed.insert(place.epoch.clone());
+        let (store, active) = {
+            let mgr = self.mover.sessions.read().await;
+            (mgr.store(), mgr.active_session.clone())
+        };
+        let (session, exists) = match newest_session(&store, place).await {
+            Ok(found) => found,
+            Err(why) => {
+                warn!("swarm: the end of epoch {} is not seen to: {why}", place.epoch);
+                self.closed.remove(&place.epoch);
+                self.stalled = Some(tokio::time::Instant::now() + self.look_again);
+                return;
+            }
+        };
+        let tag = if exists { store.get_meta(&session).await.ok().flatten().and_then(|meta| meta.epoch) } else { None };
+        // No turn of the epoch ran here, or its end was seen to before.
+        let Some(tag) = tag.filter(|tag| tag.ended.is_none()) else { return };
+
+        let ended = hub.with_view(|view| {
+            let epoch = view.epoch.as_ref()?;
+            let how = match epoch.end() {
+                wire::Outcome::Satisfied => texts::End::Satisfied,
+                wire::Outcome::Broken => texts::End::Broken,
+                wire::Outcome::Voided => texts::End::Voided,
+                wire::Outcome::Unspecified => texts::End::Left,
+            };
+            let with: Vec<String> = view.members.iter().filter(|row| row.link() != wire::MemberLink::Own).map(|row| row.name.clone()).collect();
+            Some((how, epoch.name.clone(), epoch.goal.clone(), epoch.reason.clone(), with))
+        });
+        let Some((how, name, goal, reason, with)) = ended.flatten() else { return };
+        let cfg = crate::config::load_config(&self.mover.db).await.ok();
+
+        // The closing turn, where the consoles are still in the epoch's session.
+        let since = chrono::Utc::now();
+        let in_its_session = active.as_deref() == Some(session.as_str());
+        if in_its_session {
+            let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
+            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only, closing: true }, false);
+            if let Some(why) = self.turn(&job, texts::end_row(&place.epoch, how), cfg.as_ref()).await
+                && job.report().is_none()
+            {
+                warn!("swarm: the closing turn of epoch {} could not be run ({why}); the epoch's record is written without it", place.epoch);
+            }
+        }
+
+        // The record is the brain's, whatever became of the turn.
+        if let Some(cfg) = &cfg {
+            let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
+            let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, session: &session };
+            let record = crate::swarm::record::record_epoch(&self.mover.db, &epoch, since, &when, cfg).await;
+            info!(target: "swarm", epoch = %place.epoch, how = how.as_str(), links = record.links, recorded = ?record.recorded, "the epoch's record");
+        } else {
+            warn!("swarm: the record of epoch {} is not written: the stored configuration could not be read", place.epoch);
+        }
+
+        // Every session of the epoch says how it ended, and is closed.
+        for n in 1.. {
+            let name = place.session_no(n);
+            if !store.session_exists(&name).await.unwrap_or(false) {
+                break;
+            }
+            if let Err(why) = store.retag_epoch(&name, |tag| tag.ended = Some(how.as_str().to_string())).await {
+                warn!("swarm: session '{name}' does not say that its epoch is over ({why})");
+            }
+            let _ = store.close(&name).await;
+        }
+        if in_its_session {
+            self.mover.back(&session, tag.came_from, texts::over(&place.epoch, how)).await;
+        } else {
+            self.mover.bus.notice(SystemMessageType::Info, texts::over(&place.epoch, how));
+        }
     }
 
     /// No turn could be run: none is tried for a while, and why is said
@@ -1596,7 +1702,10 @@ mod tests {
         async fn configured(hub: Arc<Hub>, link: Arc<FakeLink>, config: serde_json::Value) -> Brain {
             let (server, mem, db) = MemDb::start().await;
             mem.put("config.system", config);
-            mem.make("tools.turn_trace");
+            // The collections every boot's migrations make.
+            for collection in ["tools.turn_trace", "memory.entries", "memory.semantic", "memory.procedural", "memory.edges"] {
+                mem.make(collection);
+            }
             let db = Arc::new(db);
             let mut manager = SessionManager::new((*db).clone());
             let store = manager.store();
@@ -3022,5 +3131,117 @@ mod tests {
         let again = brain.swarm("accept").await;
         assert!(again.refused && again.text.ends_with("It is asked again now."), "{}", again.text);
         assert!(brain.hub.take_to_judge().is_some());
+    }
+
+    // ----- the end of an epoch
+
+    /// The epoch of the test support, over: as its leader declared it.
+    fn over(me: u32, end: wire::Outcome, reason: &str) -> wire::BrainDown {
+        let mut over = running(me);
+        over.seq = 60;
+        over.phase = wire::Phase::Ended as i32;
+        let epoch = over.epoch.as_mut().unwrap();
+        epoch.end = end as i32;
+        epoch.reason = reason.to_string();
+        wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(over)) }
+    }
+
+    /// The nodes of the knowledge graph the stand-in holds: tags and text.
+    fn nodes(brain: &Brain) -> Vec<(Vec<String>, String)> {
+        brain
+            .mem
+            .docs("memory.semantic")
+            .iter()
+            .map(|doc| (doc["tags"].as_array().map(|tags| tags.iter().filter_map(|tag| tag.as_str().map(str::to_string)).collect()).unwrap_or_default(), doc["content"].as_str().unwrap_or_default().to_string()))
+            .collect()
+    }
+
+    /// When an epoch is over the intelligence gets one closing turn in the
+    /// epoch's session: it is told how the epoch ended and to keep what is
+    /// worth keeping, `remember` runs in it also on an instance whose
+    /// swarm turns are read-only, and its answer is sent to nobody. The
+    /// brain then writes the epoch's record itself and links it to what
+    /// the turn saved; the epoch's session says how the epoch ended and is
+    /// closed; and every console is back in the session it came from. It
+    /// is seen to once, also by a brain that starts again.
+    #[tokio::test]
+    async fn the_end_closes_the_epochs_session_and_returns_to_the_earlier_one() {
+        let (brain, model) = Brain::scripted_with(1, json!({"swarm": {"tools": "read-only"}})).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        brain.hub.told(over(1, wire::Outcome::Satisfied, "the map is whole"));
+        brain.settle().await;
+        assert_eq!(brain.hub.seat(), None);
+
+        model.script.then(calls("", "remember", json!({"content": "The east wing has three rooms.", "category": "fact"}))).then(says("I kept one memory of the rooms."));
+        assert_eq!(runner.step().await, Next::Again);
+        let asked = model.asked().await;
+        let told = last_of(&asked[0], "user");
+        assert!(told.starts_with("<swarm_epoch_end epoch=\"3f9a1c2e77b0\" how=\"satisfied\">\nThe operator did not type anything: the epoch has ended (its leader declared the goal satisfied). What was said of it: the map is whole Nothing more is sent to its members"), "{told}");
+        let kept = last_of(&asked[1], "tool");
+        assert!(!kept.contains("refused"), "remember runs in the closing turn of a read-only instance: {kept}");
+        assert!(brain.sent().is_empty(), "the closing turn's answer is sent to nobody");
+        assert_eq!(brain.saved(SESSION).await, [row("user", "[Swarm epoch 3f9a1c2e77b0 ended: satisfied]"), row("assistant", "I kept one memory of the rooms.")]);
+
+        // The record, and its link to what the turn saved.
+        let nodes_now = nodes(&brain);
+        let record = nodes_now.iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).unwrap_or_else(|| panic!("{nodes_now:?}"));
+        assert!(record.1.starts_with("Epoch \"survey\" (3f9a1c2e77b0) ended for this instance on "), "{}", record.1);
+        assert!(record.1.ends_with(": its leader declared the goal satisfied. What was said of its end: the map is whole This instance took part as a member, with atlas, cirrus. Goal: Map the three archives and say where they disagree. Its turns here are in session 'epoch-3f9a1c2e77b0'."), "{}", record.1);
+        assert!(nodes_now.iter().any(|(_, text)| text == "The east wing has three rooms."), "{nodes_now:?}");
+        let edges = brain.mem.docs("memory.edges");
+        assert!(edges.iter().any(|edge| edge.to_string().contains("related_to")), "the record is linked to what the turn saved: {edges:?}");
+
+        // The session, and the consoles.
+        assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+        assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("satisfied"));
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        let shown = console.through("info:Epoch").await;
+        assert_eq!(
+            shown.last().unwrap(),
+            "info:Epoch 3f9a1c2e77b0 is over for this instance: its leader declared the goal satisfied. The record of it is in the knowledge graph, and /swarm dismiss puts it away. Its consoles are back in session 'main'."
+        );
+        assert!(shown.iter().any(|frame| frame == "begin:[user] [Swarm epoch 3f9a1c2e77b0 ended: satisfied]"), "{shown:?}");
+
+        // Once: by this runner, and by one of a brain that started again.
+        assert_eq!(runner.step().await, Next::Wait);
+        let mut again = brain.runner();
+        assert_eq!(again.step().await, Next::Again);
+        assert_eq!(again.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 2);
+        assert_eq!(nodes(&brain).iter().filter(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).count(), 1);
+    }
+
+    /// A member its operator had paused is in another session when the
+    /// epoch ends: no closing turn is run for it, since nobody is shown
+    /// one there. The record is written all the same, every session of
+    /// the epoch says how it ended and is closed, and the consoles stay
+    /// where they are, told that the epoch is over.
+    #[tokio::test]
+    async fn a_paused_members_epoch_ends_with_its_record_and_without_a_closing_turn() {
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let place = Place { epoch: EPOCH.into(), role: Role::Member };
+        let seat = brain.hub.seat().unwrap();
+        runner.roll_over(&place, &seat).await.unwrap();
+        assert!(!brain.swarm("pause").await.refused);
+        brain.settle().await;
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        brain.on_the_bus();
+
+        brain.hub.told(over(1, wire::Outcome::Voided, ""));
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(model.asked().await.is_empty(), "no closing turn");
+        let record = nodes(&brain).into_iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).expect("the record");
+        assert!(record.1.contains(": an operator voided it. This instance took part as a member") && record.1.ends_with("Its turns here are in session 'epoch-3f9a1c2e77b0-2'."), "{}", record.1);
+        let store = brain.sessions.read().await.store();
+        for session in [SESSION.to_string(), format!("{SESSION}-2")] {
+            let meta = store.get_meta(&session).await.unwrap().unwrap();
+            assert_eq!((meta.state, meta.epoch.and_then(|tag| tag.ended)), (SessionState::Closed, Some("voided".to_string())), "{session}");
+        }
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        assert_eq!(brain.on_the_bus(), ["notice:Epoch 3f9a1c2e77b0 is over for this instance: an operator voided it. The record of it is in the knowledge graph, and /swarm dismiss puts it away."]);
+        assert!(!brain.hub.paused_here(), "a pause is of one epoch");
     }
 }

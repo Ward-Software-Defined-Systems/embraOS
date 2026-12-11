@@ -39,7 +39,7 @@ use crate::db::WardsonDbClient;
 use crate::tools::registry::DispatchContext;
 
 use super::tools::{next_scan_page, scan_page_query_body, ScanPage};
-use super::types::{content_preview, EdgeType, SESSION_DELETED_TAG, SUPERSESSION_FIELD, SUPERSESSION_KEY};
+use super::types::{content_preview, EdgeType, SESSION_DELETED_TAG, SUPERSESSION_FIELD, SUPERSESSION_KEY, SWARM_EPOCH_TAG};
 
 /// Page size for the exhaustive edge scan — same bound rationale as
 /// `ORPHAN_SCAN_PAGE` (well under the server's 100k `--max-query-limit`,
@@ -593,9 +593,9 @@ fn pairwise_findings(
         for i in 0..group.len() {
             for j in (i + 1)..group.len() {
                 let (a, b) = (group[i], group[j]);
-                // Two deletion records are two events: never a duplicate or
-                // a supersession.
-                if is_deletion_record(a) && is_deletion_record(b) {
+                // Two records of events are two events: never a duplicate
+                // or a supersession.
+                if is_event_record(a) && is_event_record(b) {
                     continue;
                 }
                 // A refines link is intentional and means "more specific
@@ -653,12 +653,14 @@ fn pairwise_findings(
     out
 }
 
-/// The record a guided delete leaves (`sessions/delete_record.rs`): a node
-/// that records an event, not a claim. Two records say nearly the same words
-/// about two sessions and are neither duplicates nor a supersession, and a
-/// record links only to what its delete preserved, which may be nothing.
-fn is_deletion_record(n: &NodeMeta) -> bool {
-    n.tags_lower.contains(SESSION_DELETED_TAG)
+/// A record the brain writes of an event: the one a guided delete leaves
+/// (`sessions/delete_record.rs`) and the one an epoch leaves when it is
+/// over (`swarm/record.rs`). Such a node records an event, not a claim.
+/// Two of them say nearly the same words about two sessions, or two
+/// epochs, and are neither duplicates nor a supersession, and a record
+/// links only to what its event preserved, which may be nothing.
+fn is_event_record(n: &NodeMeta) -> bool {
+    n.tags_lower.contains(SESSION_DELETED_TAG) || n.tags_lower.contains(SWARM_EPOCH_TAG)
 }
 
 /// Orphans: zero meaningful edges, at least a day old. Unparseable
@@ -670,7 +672,7 @@ fn orphan_findings(
 ) -> Vec<serde_json::Value> {
     let mut found: Vec<(u8, i64, serde_json::Value)> = Vec::new();
     for n in nodes {
-        if is_deletion_record(n) {
+        if is_event_record(n) {
             continue;
         }
         let key = n.key();
@@ -1537,6 +1539,37 @@ mod tests {
         assert!(orphan_findings(&records, &no_edges, now()).is_empty());
 
         let plain = [record("a", "scratch", &["other"]), record("b", "test", &["other"])];
+        let found = pairwise_findings(&plain, &no_edges, &HashSet::new(), 0.75, true, true);
+        assert_eq!(found.dedup_total, 1);
+        assert_eq!(orphan_findings(&plain, &no_edges, now()).len(), 2);
+    }
+
+    /// The records two epochs leave, built as the brain builds them: they
+    /// say nearly the same words of two epochs and are two events, so the
+    /// audit pairs neither with the other nor with a deleted session's
+    /// record, and calls none an orphan. Without the tag the same pair is
+    /// a duplicate and both are orphans.
+    #[test]
+    fn epoch_records_are_never_paired_or_orphaned() {
+        use crate::swarm::record::{epoch_record, Epoch};
+        use crate::swarm::texts::End;
+        let record = |id: &str, epoch: &str, tags: &[&str]| {
+            let session = format!("epoch-{epoch}");
+            let with = vec!["atlas".to_string(), "cirrus".to_string()];
+            let text = epoch_record(&Epoch { id: epoch, name: "survey", goal: "Map the three archives.", how: End::Satisfied, reason: "", role: crate::swarm::Role::Member, with: &with, session: &session }, "2026-06-01 09:00 UTC");
+            // As `remember` stores it: the tag is split off the text.
+            let body = text.trim_end_matches(" #swarm-epoch").to_string();
+            meta("memory.semantic", id, "observation", &body, &body, tags)
+        };
+        let no_edges = EdgeAggregates::default();
+
+        let records = [record("a", "3f9a1c2e77b0", &["swarm-epoch"]), record("b", "3f9a1c2e77b1", &["swarm-epoch"])];
+        let found = pairwise_findings(&records, &no_edges, &HashSet::new(), 0.75, true, true);
+        assert_eq!(found.dedup_total, 0);
+        assert!(found.supersessions.is_empty());
+        assert!(orphan_findings(&records, &no_edges, now()).is_empty());
+
+        let plain = [record("a", "3f9a1c2e77b0", &["other"]), record("b", "3f9a1c2e77b1", &["other"])];
         let found = pairwise_findings(&plain, &no_edges, &HashSet::new(), 0.75, true, true);
         assert_eq!(found.dedup_total, 1);
         assert_eq!(orphan_findings(&plain, &no_edges, now()).len(), 2);

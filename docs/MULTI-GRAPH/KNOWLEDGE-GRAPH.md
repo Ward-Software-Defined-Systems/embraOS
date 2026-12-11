@@ -224,7 +224,7 @@ Promotion gives an entry its node. `remember` does it in the call that writes th
 
 When the node cannot be written, the entry stays, unpromoted, and the reply says so. There is no argument that saves an entry only: a memory is promoted, or its promotion failed.
 
-The entry's `session`, and with it the node's `source_session` and its `same_session` edges, is the session the memory comes from: the active session, or, in the memorize turn of a guided `/sessions delete`, the session being deleted (`DispatchContext.deleting_session`). After that delete the brain writes one memory of its own through the same path (`remember_record`, `sessions/delete_record.rs`): an observation tagged `session-deleted` with the operator's reason, attributed to the deleted session and linked with `related_to` to each node the memorize turn preserved.
+The entry's `session`, and with it the node's `source_session` and its `same_session` edges, is the session the memory comes from: the active session, or, in the memorize turn of a guided `/sessions delete`, the session being deleted (`DispatchContext.deleting_session`). After that delete the brain writes one memory of its own through the same path (`remember_record`, `sessions/delete_record.rs`): an observation tagged `session-deleted` with the operator's reason, attributed to the deleted session and linked with `related_to` to each node the memorize turn preserved. The end of an epoch leaves one in the same way (`swarm/record.rs`): an observation tagged `swarm-epoch` that names the epoch, how it ended, what this instance was in it and with whom, its goal and its session, attributed to the epoch's session and linked to each node the closing turn saved.
 
 **Afterwards (`knowledge_promote`).** For an entry without a node: one saved by a release that did not promote at creation, one whose promotion failed, one whose node was removed. `recall` with `unpromoted_only=true` lists them. `promote_to_semantic` and `promote_to_procedural` write the node as above and derive its automatic edges inline.
 
@@ -496,7 +496,7 @@ Both existed once, set against one production run. Measured on a production back
 
 `checks: ["contradictions"]` answers with that reason. A `contradicts` edge stays the intelligence's own record of a disagreement.
 
-**Deletion records are left out** (`audit.rs::is_deletion_record`). A node tagged `session-deleted` is the record a guided delete leaves, and it records an event, not a claim. The pairwise pass never pairs two of them, so no dedup or rot finding names a pair of records; two records score 0.754 as duplicates when both reasons are short. The orphan pass skips them: a record links only to what its delete preserved, which may be nothing. Guard `deletion_records_are_never_paired_or_orphaned`.
+**Records of events are left out** (`audit.rs::is_event_record`). A node tagged `session-deleted` is the record a guided delete leaves, and a node tagged `swarm-epoch` the record an epoch leaves when it is over (embraOS-Epoch-Swarm, experimental): each records an event, not a claim. The pairwise pass never pairs two of them, so no dedup or rot finding names a pair of records; two deletion records score 0.754 as duplicates when both reasons are short. The orphan pass skips them: a record links only to what its event preserved, which may be nothing. Guards `deletion_records_are_never_paired_or_orphaned`, `epoch_records_are_never_paired_or_orphaned`.
 
 ### Mutation tools
 
