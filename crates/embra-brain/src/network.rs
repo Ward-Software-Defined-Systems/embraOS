@@ -210,7 +210,7 @@ fn certificate_lines(env: &NetEnv, leases: &[Lease]) -> String {
     let mut out = String::new();
     match CaSet::read(&env.pki) {
         Some(set) => {
-            let carried = names::leaf_names(&set, hostname.as_deref(), &addresses);
+            let carried = names::leaf_names(&set, hostname.as_deref(), None, &addresses);
             out.push_str(&format!("  Certificate: the web console's names are {}\n", carried.listed().join(", ")));
             if let Some(name) = hostname.as_deref().filter(|n| cards::hostname_ok(n) && !set.admits_name(n)) {
                 out.push_str(&format!(
@@ -646,22 +646,24 @@ mod tests {
     #[test]
     fn the_cards_are_shown_with_their_links_addresses_and_how_they_came() {
         let (root, env) = machine("show");
+        // A card stored and not on the machine.
+        let absent = format!("52:54:00:aa:00:{:02x}", 9);
         std::fs::write(env.net_dir.join("status"), format!("card=eth0\nkind=wired\nmac={MAC0}\nlink=up\nmode=static\nnote=\n\ncard=eth1\nkind=wired\nmac={MAC1}\nlink=down\nmode=dhcp\nnote=\n\n")).unwrap();
-        std::fs::write(net_lease::lease_path(&env.net_dir, "eth0"), "interface=eth0\nip=192.168.1.50\nmask=24\nrouter=192.168.1.1\ndns=192.168.1.1\nmetric=102\nsource=static\n").unwrap();
-        std::fs::write(&env.resolv, "nameserver 192.168.1.1\n").unwrap();
-        std::fs::write(&env.hostname, "axiom\n").unwrap();
-        net_settings::write(&env.settings, &Settings { hostname: Some("axiom".into()), time: Default::default(), statics: vec![StaticCard::new(MAC0, "192.168.1.50/24", Some("192.168.1.1"), &["192.168.1.1"]).unwrap(), StaticCard::new("02:00:00:00:09:09", "10.9.9.9/8", None, &[]).unwrap()] }).unwrap();
+        std::fs::write(net_lease::lease_path(&env.net_dir, "eth0"), "interface=eth0\nip=192.0.2.50\nmask=24\nrouter=192.0.2.1\ndns=192.0.2.1\nmetric=102\nsource=static\n").unwrap();
+        std::fs::write(&env.resolv, "nameserver 192.0.2.1\n").unwrap();
+        std::fs::write(&env.hostname, "orrery\n").unwrap();
+        net_settings::write(&env.settings, &Settings { hostname: Some("orrery".into()), time: Default::default(), statics: vec![StaticCard::new(MAC0, "192.0.2.50/24", Some("192.0.2.1"), &["192.0.2.1"]).unwrap(), StaticCard::new(&absent, "198.51.100.9/24", None, &[]).unwrap()], mdns: false }).unwrap();
         let text = answer("", &env).text;
-        assert!(text.contains("  Name: axiom (set by you)\n"), "{text}");
-        assert!(text.contains(&format!("    eth0     wired {MAC0}  link up      192.168.1.50/24 (set by you), gateway 192.168.1.1\n")), "{text}");
+        assert!(text.contains("  Name: orrery (set by you)\n"), "{text}");
+        assert!(text.contains(&format!("    eth0     wired {MAC0}  link up      192.0.2.50/24 (set by you), gateway 192.0.2.1\n")), "{text}");
         assert!(text.contains(&format!("    eth1     wired {MAC1}  no link      no address yet (DHCP is being asked)\n")), "{text}");
-        assert!(text.contains("  Stored for a card that is not here: 02:00:00:00:09:09 keeps 10.9.9.9/8\n"), "{text}");
-        assert!(text.contains("  Default route: 192.168.1.1 through eth0\n") && text.contains("  Resolvers: 192.168.1.1\n"), "{text}");
+        assert!(text.contains(&format!("  Stored for a card that is not here: {absent} keeps 198.51.100.9/24\n")), "{text}");
+        assert!(text.contains("  Default route: 192.0.2.1 through eth0\n") && text.contains("  Resolvers: 192.0.2.1\n"), "{text}");
         // The intelligence's view of the same: no more than the operator's.
         let report = report(&env).unwrap();
-        assert_eq!(report.hostname.as_deref(), Some("axiom"));
-        assert_eq!(report.cards.iter().map(|c| (c.name.as_str(), c.mode, c.address.as_deref(), c.link)).collect::<Vec<_>>(), [("eth0", "static", Some("192.168.1.50/24"), Some(true)), ("eth1", "dhcp", None, Some(false))]);
-        assert_eq!(report.resolvers, ["192.168.1.1"]);
+        assert_eq!(report.hostname.as_deref(), Some("orrery"));
+        assert_eq!(report.cards.iter().map(|c| (c.name.as_str(), c.mode, c.address.as_deref(), c.link)).collect::<Vec<_>>(), [("eth0", "static", Some("192.0.2.50/24"), Some(true)), ("eth1", "dhcp", None, Some(false))]);
+        assert_eq!(report.resolvers, ["192.0.2.1"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

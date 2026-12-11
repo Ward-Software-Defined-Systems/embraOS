@@ -90,7 +90,7 @@ impl TrustService for TrustServiceImpl {
         // here on: its certificate is issued again when it does not admit it.
         pki.admit(seen.operator.as_deref())
             .map_err(|e| Status::internal(format!("The CA certificate could not be issued again: {e}")))?;
-        let own = names::leaf_names(pki.set(), seen.hostname.as_deref(), &seen.addresses);
+        let own = names::leaf_names(pki.set(), seen.hostname.as_deref(), None, &seen.addresses);
         let (dns, ips) = requested(&req, &own).map_err(Status::invalid_argument)?;
 
         let (is_server, is_client) = usages_for(req.role());
@@ -365,7 +365,7 @@ mod minting_gate_tests {
     /// role, on the gate and through the RPC.
     #[tokio::test]
     async fn the_swarm_service_is_minted_a_peer_certificate_and_no_other() {
-        let own = names::leaf_names(&CaSet::Private { hostname: None }, Some("embraos"), &["10.0.2.15".parse().unwrap()]);
+        let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &["10.0.2.15".parse().unwrap()]);
         assert_eq!(requested(&request_as("embra-swarmd", CertRole::Peer), &own), Ok((own.dns.clone(), own.ips.clone())));
         for (role, asked) in [(CertRole::Server, "server"), (CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
             assert_eq!(
@@ -390,7 +390,7 @@ mod minting_gate_tests {
     /// wire, got a certificate good for a client before this gate.
     #[tokio::test]
     async fn the_web_console_is_minted_a_server_certificate_and_no_other() {
-        let own = names::leaf_names(&CaSet::Private { hostname: None }, Some("embraos"), &[]);
+        let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &[]);
         for (role, asked) in [(CertRole::Peer, "peer"), (CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
             assert_eq!(
                 requested(&request_as("embra-web", role), &own),
@@ -444,18 +444,18 @@ mod minting_gate_tests {
     /// machine holds is on no certificate.
     #[tokio::test]
     async fn this_machines_names_are_filled_in_by_trustd() {
-        let (service, dir) = service_on("filled", seen(Some("axiom"), Some("axiom"), &["127.0.0.1", "192.168.1.42", "203.0.113.7", "fe80::5054:ff:fe12:3456"]));
+        let (service, dir) = service_on("filled", seen(Some("orrery"), Some("orrery"), &["127.0.0.1", "169.254.10.42", "203.0.113.7", "fe80::5054:ff:fe12:3456"]));
         let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.expect("the web console's request is minted").into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
-        for held in ["localhost", "axiom", "127.0.0.1", "::1", "192.168.1.42"] {
+        for held in ["localhost", "orrery", "127.0.0.1", "::1", "169.254.10.42"] {
             assert!(verifies(&ca, &minted.cert_pem, held), "{held}");
         }
-        for not_named in ["203.0.113.7", "fe80::5054:ff:fe12:3456", "embraos", "buildroot", "10.0.2.15"] {
+        for not_named in ["203.0.113.7", "fe80::5054:ff:fe12:3456", "embraos", "buildroot", "169.254.10.15"] {
             assert!(!verifies(&ca, &minted.cert_pem, not_named), "{not_named}");
         }
         // The CA admits the operator's name from this request on, and says so in its record.
-        assert_eq!(CaSet::read(&dir), Some(CaSet::Private { hostname: Some("axiom".into()) }));
+        assert_eq!(CaSet::read(&dir), Some(CaSet::Private { hostname: Some("orrery".into()), local: None }));
         // When it ends and which one it is.
         let ends: i64 = minted.expires_at.parse().expect("seconds after the epoch");
         assert!((ends - before - 365 * 86_400).abs() < 60, "{ends}");
@@ -465,11 +465,11 @@ mod minting_gate_tests {
         // A name a DHCP server assigned is the machine's name and is not on
         // the certificate: the CA was not made with it and is not issued
         // again for a name that changes with the network.
-        let (service, dir) = service_on("assigned", seen(Some("node-7"), None, &["10.0.2.15"]));
+        let (service, dir) = service_on("assigned", seen(Some("node-7"), None, &["169.254.10.15"]));
         let first_ca = service.pki.read().await.ca_cert_pem().unwrap();
         let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.unwrap().into_inner();
         assert_eq!(service.pki.read().await.ca_cert_pem().unwrap(), first_ca, "the CA stays as it is");
-        assert!(verifies(&first_ca, &minted.cert_pem, "localhost") && verifies(&first_ca, &minted.cert_pem, "10.0.2.15"));
+        assert!(verifies(&first_ca, &minted.cert_pem, "localhost") && verifies(&first_ca, &minted.cert_pem, "169.254.10.15"));
         assert!(!verifies(&first_ca, &minted.cert_pem, "node-7"));
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -487,7 +487,7 @@ mod minting_gate_tests {
     /// through the RPC (#10).
     #[tokio::test]
     async fn a_listed_name_the_machine_does_not_hold_is_refused() {
-        let own = names::leaf_names(&CaSet::Private { hostname: None }, Some("embraos"), &["10.0.2.15".parse().unwrap()]);
+        let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &["10.0.2.15".parse().unwrap()]);
         let listed = requested(&request("embra-web", &["localhost", "EmbraOS"], &["127.0.0.1", "10.0.2.15"]), &own).expect("names the machine holds");
         assert_eq!(listed.0, ["localhost", "EmbraOS"]);
         assert_eq!(listed.1, ["127.0.0.1".parse::<IpAddr>().unwrap(), "10.0.2.15".parse().unwrap()]);

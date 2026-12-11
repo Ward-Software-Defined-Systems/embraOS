@@ -94,7 +94,7 @@ fn wall_now() -> i64 {
 /// addresses its cards hold. What the certificate carries of them is
 /// trustd's to say; a change here is a reason to ask.
 fn this_machine() -> LeafNames {
-    names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), &names::addresses())
+    names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), None, &names::addresses())
 }
 
 /// [`this_machine`], asked on the blocking pool: the list of addresses
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn a_certificate_is_asked_for_again_when_the_names_change_the_clock_is_set_or_its_end_is_near() {
         let view = |name: &str, addresses: &[&str]| {
-            names::leaf_names(&CaSet::Unconstrained, Some(name), &addresses.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
+            names::leaf_names(&CaSet::Unconstrained, Some(name), None, &addresses.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
         };
         let wall = 1_800_000_000;
         let year = 365 * 86_400;

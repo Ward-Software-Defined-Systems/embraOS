@@ -36,6 +36,7 @@ pub mod layout;
 pub mod license;
 pub mod loopdev;
 pub mod luks;
+pub mod mdns;
 pub mod media;
 pub mod names;
 pub mod native_model;

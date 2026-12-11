@@ -380,7 +380,7 @@ pub fn write_status(path: &Path, status: &Status) -> std::io::Result<()> {
 
 /// A record written whole: a temporary file beside it, synced and renamed
 /// over, so a reader finds the old record or the new one.
-fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -396,7 +396,7 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// A record's text, or `None` when there is no file.
-fn read_record(path: &Path, what: &str) -> Result<Option<String>, String> {
+pub(crate) fn read_record(path: &Path, what: &str) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

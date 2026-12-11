@@ -149,7 +149,7 @@ pub struct PKIManager {
 
 impl PKIManager {
     pub fn new(pki_dir: PathBuf) -> Self {
-        Self { pki_dir, ca_cert: None, ca_key: None, ca_cert_pem_bytes: None, set: CaSet::Private { hostname: None } }
+        Self { pki_dir, ca_cert: None, ca_key: None, ca_cert_pem_bytes: None, set: CaSet::Private { hostname: None, local: None } }
     }
 
     /// What the authority's certificate permits.
@@ -178,7 +178,7 @@ impl PKIManager {
     }
 
     fn generate_ca(&mut self) -> Result<()> {
-        let set = CaSet::Private { hostname: None };
+        let set = CaSet::Private { hostname: None, local: None };
         let key_pair = KeyPair::generate()?;
         let now = time::OffsetDateTime::now_utc();
         let mut params = ca_params(&set);
@@ -222,11 +222,11 @@ impl PKIManager {
                 }
                 Some(_) => {
                     info!("The CA is limited to the names of QEMU's own network: its certificate is issued again, with its key, for localhost, the machine's name and the private address ranges");
-                    self.reissue(CaSet::Private { hostname: None })?;
+                    self.reissue(CaSet::Private { hostname: None, local: None })?;
                 }
                 None => {
                     warn!("{} holds no certificate that can be read: issued again from its key", cert_path.display());
-                    self.reissue(CaSet::Private { hostname: None })?;
+                    self.reissue(CaSet::Private { hostname: None, local: None })?;
                 }
             },
         }
@@ -299,7 +299,7 @@ impl PKIManager {
             return Ok(false);
         }
         info!("The machine's name is now {name}: the CA certificate is issued again, with its key, to admit it");
-        self.reissue(CaSet::Private { hostname: Some(name.to_string()) })?;
+        self.reissue(CaSet::Private { hostname: Some(name.to_string()), local: None })?;
         Ok(true)
     }
 
@@ -730,7 +730,7 @@ mod tests {
         let mut renamed = PKIManager::new(dir.clone());
         renamed.init(Some("meridian")).unwrap();
         assert_ne!(renamed.ca_cert_pem().unwrap(), second);
-        assert_eq!(renamed.set(), &CaSet::Private { hostname: Some("meridian".into()) });
+        assert_eq!(renamed.set(), &CaSet::Private { hostname: Some("meridian".into()), local: None });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

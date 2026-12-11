@@ -9,6 +9,7 @@
 //! hostname=axiom
 //! time=192.168.1.1 time.example.org
 //! static=52:54:00:aa:00:01 192.168.1.50/24 gateway 192.168.1.1 dns 192.168.1.1 9.9.9.9
+//! mdns=on
 //! ```
 //!
 //! A card is stored by its hardware address: a USB card's name can change
@@ -190,6 +191,11 @@ pub struct Settings {
     pub time: TimeSetting,
     /// The cards the operator gave an address, one entry a card.
     pub statics: Vec<StaticCard>,
+    /// mDNS (experimental): the machine answers to its name under `.local`
+    /// and announces its consoles. Off unless the operator switched it on;
+    /// the line is written only then, so a release from before it reads a
+    /// file without it, and one that rewrites the file leaves it off.
+    pub mdns: bool,
 }
 
 impl Settings {
@@ -227,6 +233,9 @@ impl Settings {
         for card in &self.statics {
             text.push_str(&format!("static={}\n", card.to_value()));
         }
+        if self.mdns {
+            text.push_str("mdns=on\n");
+        }
         text
     }
 }
@@ -258,6 +267,8 @@ pub fn parse(text: &str) -> (Settings, Vec<String>) {
                 Ok(card) => settings.set_static(card),
                 Err(reason) => refused.push(format!("{shown}: {reason}")),
             },
+            "mdns" if matches!(value, "on" | "off") => settings.mdns = value == "on",
+            "mdns" => refused.push(format!("{shown}: neither on nor off")),
             _ => refused.push(format!("{shown}: not a setting this release knows")),
         }
     }
@@ -328,7 +339,7 @@ mod tests {
 
     #[test]
     fn the_settings_read_back_and_a_second_setting_for_a_card_replaces_the_first() {
-        let mut settings = Settings { hostname: Some("axiom".into()), time: TimeSetting::Servers(vec!["192.168.1.1".into(), "time.example.org".into()]), statics: Vec::new() };
+        let mut settings = Settings { hostname: Some("orrery".into()), time: TimeSetting::Servers(vec!["192.0.2.1".into(), "time.example.org".into()]), statics: Vec::new(), mdns: true };
         settings.set_static(StaticCard::new(MAC, "192.168.1.50/24", Some("192.168.1.1"), &["192.168.1.1"]).unwrap());
         settings.set_static(StaticCard::new("02:00:00:00:01:00", "10.0.0.9/8", None, &[]).unwrap());
         let (back, refused) = parse(&settings.to_text());
@@ -389,6 +400,24 @@ mod tests {
         assert!(!settings.to_text().contains("time="));
         settings.time = TimeSetting::Off;
         assert!(settings.to_text().contains("time=off\n"));
+    }
+
+    /// mDNS is off until the operator's line says on, and the line is in
+    /// the file only while it is on: off is no line, so a release from before
+    /// the switch reads the file it always read, and a rewrite by it (which
+    /// drops the line it does not know) leaves mDNS off.
+    #[test]
+    fn mdns_is_off_until_its_line_says_on_and_the_line_is_written_only_then() {
+        assert!(!parse("").0.mdns);
+        assert!(!Settings::default().mdns);
+        let on = Settings { mdns: true, ..Settings::default() };
+        assert!(on.to_text().ends_with("mdns=on\n"));
+        assert!(parse(&on.to_text()).0.mdns);
+        assert!(!Settings::default().to_text().contains("mdns"), "off is no line");
+        assert!(!parse("mdns=off\n").0.mdns);
+        let (settings, refused) = parse("mdns=yes\nhostname=orrery\n");
+        assert!(!settings.mdns && settings.hostname.as_deref() == Some("orrery"));
+        assert_eq!(refused, ["mdns=yes: neither on nor off"]);
     }
 
     #[test]
