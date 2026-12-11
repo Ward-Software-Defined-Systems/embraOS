@@ -87,36 +87,67 @@ impl ClientMsg {
             ClientMsg::Attach { .. } => false,
         }
     }
+
+    /// The message as its seat sends it on. A reading seat is shown every
+    /// turn of the conversation, whatever its attach asked for: it starts
+    /// none of its own, so without the mirror it would be shown none.
+    pub fn for_seat(self, seat: Seat) -> Self {
+        match (self, seat) {
+            (ClientMsg::Attach { session, .. }, Seat::Reading) => ClientMsg::Attach { session, mirror: true },
+            (msg, _) => msg,
+        }
+    }
 }
 
-/// What a chat frame does, by the sender's role (`chat_action`).
+/// A chat socket's place among the consoles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    /// A console under the arbiter (`arbiter.rs`): it writes, or it
+    /// observes and may take control.
+    Console { writer: bool },
+    /// The reading seat, `/ws/chat?read=1`: the conversation shown beside
+    /// something else, as the swarm page's pane shows it on an instance
+    /// whose turns are the swarm's (embraOS-Epoch-Swarm, experimental). It
+    /// is no console of the arbiter's: it attaches, sends nothing, and
+    /// never becomes the writer, so a pane that happens to open first
+    /// does not hold the place of the console that writes.
+    Reading,
+}
+
+/// What a chat frame does, by the sender's seat (`chat_action`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChatAction {
     /// To the brain.
     Forward,
     /// The sender becomes the writer.
     Takeover,
-    /// Not sent: the sender observes, and is told so ([`OBSERVER_REFUSAL`]).
-    Refuse,
+    /// Not sent, and the sender is told why in this line
+    /// ([`OBSERVER_REFUSAL`], [`READING_REFUSAL`]).
+    Refuse(&'static str),
 }
 
 /// The one-writer rule on the chat page, pure: a message and a command reach
 /// the brain from the writer alone; an attach (it only reads) passes from
-/// anyone; a takeover is honoured from anyone, as the terminal's is
-/// (`ws::terminal_action`). The handler asks `Arbiter::is_writer` and
-/// performs the action.
-pub fn chat_action(msg: &ClientMsg, writer: bool) -> ChatAction {
-    match msg {
-        ClientMsg::Takeover => ChatAction::Takeover,
-        ClientMsg::Attach { .. } => ChatAction::Forward,
-        ClientMsg::Msg { .. } | ClientMsg::Slash { .. } if writer => ChatAction::Forward,
-        ClientMsg::Msg { .. } | ClientMsg::Slash { .. } => ChatAction::Refuse,
+/// anyone; a takeover is honoured from any console, as the terminal's is
+/// (`ws::terminal_action`). A reading seat attaches and nothing else. The
+/// handler asks `Arbiter::is_writer` and performs the action.
+pub fn chat_action(msg: &ClientMsg, seat: Seat) -> ChatAction {
+    match (msg, seat) {
+        (ClientMsg::Attach { .. }, _) => ChatAction::Forward,
+        (_, Seat::Reading) => ChatAction::Refuse(READING_REFUSAL),
+        (ClientMsg::Takeover, Seat::Console { .. }) => ChatAction::Takeover,
+        (ClientMsg::Msg { .. } | ClientMsg::Slash { .. }, Seat::Console { writer: true }) => ChatAction::Forward,
+        (ClientMsg::Msg { .. } | ClientMsg::Slash { .. }, Seat::Console { writer: false }) => ChatAction::Refuse(OBSERVER_REFUSAL),
     }
 }
 
 /// What an observer's message or command is answered with, as a warning
 /// line on its page; nothing of it reaches the brain.
 pub const OBSERVER_REFUSAL: &str = "Not sent: another console writes and this one observes. Take control to send from here.";
+
+/// What a reading seat is answered with when it sends anything but its
+/// attach.
+pub const READING_REFUSAL: &str = "Not sent: this pane shows the conversation and sends nothing.";
 
 /// A role frame of the arbiter (`{"t":"role","role":…,"owner":…}`) as the
 /// chat page's own frame, [`ServerMsg::Role`]; none for anything else.
@@ -533,17 +564,66 @@ mod frame_tests {
         let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
         let slash = || ClientMsg::Slash { command: "status".into(), args: String::new() };
         let attach = || ClientMsg::Attach { session: String::new(), mirror: false };
-        for (writer, expected) in [(true, ChatAction::Forward), (false, ChatAction::Refuse)] {
-            assert_eq!(chat_action(&msg(), writer), expected, "a message (writer: {writer})");
-            assert_eq!(chat_action(&slash(), writer), expected, "a command (writer: {writer})");
-            assert_eq!(chat_action(&attach(), writer), ChatAction::Forward, "an attach (writer: {writer})");
-            assert_eq!(chat_action(&ClientMsg::Takeover, writer), ChatAction::Takeover, "a takeover (writer: {writer})");
+        for (writer, expected) in [(true, ChatAction::Forward), (false, ChatAction::Refuse(OBSERVER_REFUSAL))] {
+            let seat = Seat::Console { writer };
+            assert_eq!(chat_action(&msg(), seat), expected, "a message (writer: {writer})");
+            assert_eq!(chat_action(&slash(), seat), expected, "a command (writer: {writer})");
+            assert_eq!(chat_action(&attach(), seat), ChatAction::Forward, "an attach (writer: {writer})");
+            assert_eq!(chat_action(&ClientMsg::Takeover, seat), ChatAction::Takeover, "a takeover (writer: {writer})");
         }
         // The takeover is the page's own: it never reaches the brain.
         let m: ClientMsg = serde_json::from_str(r#"{"t":"takeover"}"#).unwrap();
         assert!(matches!(m, ClientMsg::Takeover));
         assert_eq!(m.kind(), "takeover");
         assert!(m.into_proto().is_none());
+    }
+
+    /// The reading seat (`/ws/chat?read=1`), which the swarm page's pane
+    /// takes on an instance whose turns are the swarm's: it attaches, and
+    /// its attach asks for every turn of the conversation whatever the
+    /// page sent; a message, a command and a takeover from it are refused
+    /// with its own line and reach neither the brain nor the arbiter. It
+    /// is no console: one that opens first leaves the writer's place to
+    /// the console that comes after.
+    #[test]
+    fn a_reading_pane_attaches_and_sends_nothing_and_never_becomes_the_writer() {
+        let msg = ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
+        let slash = ClientMsg::Slash { command: "swarm".into(), args: "leave".into() };
+        let attach = || ClientMsg::Attach { session: "epoch-3f9a1c2e77b0".into(), mirror: false };
+        assert_eq!(chat_action(&attach(), Seat::Reading), ChatAction::Forward);
+        for sent in [&msg, &slash, &ClientMsg::Takeover] {
+            assert_eq!(chat_action(sent, Seat::Reading), ChatAction::Refuse(READING_REFUSAL), "{}", sent.kind());
+        }
+        assert_ne!(READING_REFUSAL, OBSERVER_REFUSAL, "a pane is not told to take control");
+
+        // Its attach mirrors; a console's is sent as the page asked.
+        let sent = attach().for_seat(Seat::Reading).into_proto().unwrap();
+        let Some(conversation_request::RequestType::SessionAttach(sent)) = sent.request_type else { panic!("an attach") };
+        assert_eq!((sent.session_name.as_str(), sent.mirror), ("epoch-3f9a1c2e77b0", true));
+        for writer in [true, false] {
+            let sent = attach().for_seat(Seat::Console { writer }).into_proto().unwrap();
+            let Some(conversation_request::RequestType::SessionAttach(sent)) = sent.request_type else { panic!("an attach") };
+            assert!(!sent.mirror, "a console that did not ask is not mirrored to (writer: {writer})");
+        }
+
+        // The query's word, and what takes the seat among the consoles.
+        let reads = |uri: &str| crate::ws_chat::ChatQuery::of(&uri.parse().unwrap()).reads();
+        assert!(reads("/ws/chat?read=1") && reads("/ws/chat?token=0123456789abcdef&read=1"));
+        for other in ["/ws/chat", "/ws/chat?read=0", "/ws/chat?read=true", "/ws/chat?read=", "/ws/chat?reading=1", "/ws/chat?token=read%3D1"] {
+            assert!(!reads(other), "{other}");
+        }
+        let arbiter = crate::arbiter::Arbiter::new();
+        let pane = crate::ws_chat::take_seat(&arbiter, true);
+        assert!(pane.id.is_none(), "a reading seat is no console of the arbiter's");
+        assert_eq!(pane.seat(&arbiter), Seat::Reading);
+        let console = crate::ws_chat::take_seat(&arbiter, false);
+        assert_eq!(console.seat(&arbiter), Seat::Console { writer: true }, "the console that came after the pane writes");
+        let second = crate::ws_chat::take_seat(&arbiter, false);
+        assert_eq!(second.seat(&arbiter), Seat::Console { writer: false });
+        assert_eq!(pane.seat(&arbiter), Seat::Reading);
+        // The writer leaves: the place is free, and it is not the pane's.
+        arbiter.disconnect(console.id.unwrap());
+        assert_eq!((pane.seat(&arbiter), second.seat(&arbiter)), (Seat::Reading, Seat::Console { writer: false }));
     }
 
     /// The arbiter's role frame reaches the chat page as a frame of its own,

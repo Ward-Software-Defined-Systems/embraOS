@@ -106,6 +106,9 @@ pub enum Phase {
     /// The swarm is switched off here.
     #[default]
     Off,
+    /// The service runs and has no certificate of its own yet, or no
+    /// brain.
+    Starting,
     /// On, and in no epoch.
     Idle,
     /// This instance forms an epoch: it invited machines and waits for
@@ -113,8 +116,6 @@ pub enum Phase {
     Forming,
     /// Another instance invited this one.
     Invited,
-    /// The invitation's charter is before this instance's soul.
-    Judging,
     Running,
     /// The leader paused the epoch's work.
     Paused,
@@ -129,8 +130,19 @@ pub enum Phase {
 pub struct This {
     pub id: String,
     pub name: String,
+    /// Where another machine reaches it: its addresses, each with the
+    /// port of its links.
     pub address: String,
+    pub release: String,
     pub role: Role,
+    /// Its number in the epoch's charter, in an epoch.
+    pub n: u32,
+    /// Its operator opened it to an invitation, and the time has not run
+    /// out.
+    pub open: bool,
+    /// It leads and hears no majority: it sends nothing a leader alone
+    /// may send.
+    pub held: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,15 +181,17 @@ pub enum PeerStanding {
     Busy,
 }
 
-/// The epoch this instance is in, or is forming.
+/// The epoch this instance is in, or the one a charter that is before it
+/// proposes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Epoch {
     pub id: String,
     pub name: String,
     pub goal: Text,
-    /// The id of the member that leads, and the order the lead passes in.
-    pub leader: String,
-    pub order: Vec<String>,
+    /// The member that leads, and the order the lead passes in, by the
+    /// members' numbers.
+    pub leader: u32,
+    pub order: Vec<u32>,
     pub term: u64,
     /// Swarm turns an hour, per instance.
     pub bound: u32,
@@ -203,21 +217,25 @@ pub enum End {
 /// A member of the epoch.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Member {
+    /// Its number in the charter: a message names its author and whom it
+    /// is for by this.
+    pub n: u32,
     pub id: String,
     pub name: String,
     pub role: Role,
     pub link: Link,
     pub doing: Doing,
-    /// The tool that runs, while one does.
-    pub tool: String,
-    /// Swarm turns in the hour that runs, and in the epoch.
+    /// Swarm turns in the hour that runs.
     pub turns_hour: u32,
-    pub turns: u64,
     pub seen_ms: u64,
     /// Its operator paused it.
     pub paused: bool,
     /// It says the leader is gone.
     pub says_gone: bool,
+    /// Its log has two histories: nothing it writes is in effect.
+    pub forked: bool,
+    /// Its soul's judgment of the charter, as its acceptance carries it.
+    pub verdict: Option<VerdictView>,
 }
 
 /// This instance's link to a member.
@@ -250,28 +268,37 @@ pub enum Doing {
 /// one it received.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invitation {
-    /// The other machine's id.
+    /// The other machine's id; empty while nothing answered at an
+    /// address.
     pub peer: String,
     pub name: String,
-    /// The six digits both operators compare; empty for a machine that is
-    /// known.
+    /// Where the other machine is called.
+    pub address: String,
+    /// The six digits both operators compare, while they matter.
     pub code: String,
+    /// This side's operator has the code to compare.
+    pub asks_code: bool,
     pub standing: InviteStanding,
+    /// The soul's judgment: the invited machine's, with its answer; on an
+    /// invited machine its own, while its operator decides.
     pub verdict: Option<VerdictView>,
+    /// Why it failed, when it did.
+    pub why: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InviteStanding {
-    /// The two machines are connecting.
+    /// The other machine is being called.
     #[default]
     Calling,
     /// The code is shown and waits for both operators.
     Pairing,
-    /// The charter is before the invited instance's soul.
-    Judging,
-    /// The judgment asks for the operator's word.
-    Asking,
+    /// Paired; the charter is not before it yet.
+    Paired,
+    /// The charter is before the invited machine: its soul, then its
+    /// operator.
+    Proposed,
     Accepted,
     Declined,
     /// The other machine did not answer, or the codes differed.
@@ -285,6 +312,8 @@ pub struct VerdictView {
     pub reason: Text,
     /// The lines of the soul the judgment touched.
     pub lines: Vec<Text>,
+    /// The provider and the model that judged; empty when none did.
+    pub judge: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -294,17 +323,20 @@ pub enum VerdictWord {
     Escalate,
     #[default]
     Refuse,
-    /// No model judged: the operator accepted at that instance.
+    /// No model judged: the charter is joined on the word of the operator
+    /// at that instance, and the record says so.
     Unjudged,
 }
 
 /// A piece of work the leader handed out.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Task {
+    /// The id of the message that handed it out.
     pub id: String,
     pub title: String,
-    /// The id of the member it was given to; empty for every member.
-    pub owner: String,
+    /// The numbers of the members it was given to; empty for every
+    /// member.
+    pub to: Vec<u32>,
     pub state: TaskState,
     pub at_ms: u64,
 }
@@ -323,33 +355,54 @@ pub enum TaskState {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameView {
     pub version: u32,
-    pub terms: Vec<FrameWord>,
-    pub kinds: Vec<FrameWord>,
+    pub terms: Vec<FrameTerm>,
+    pub kinds: Vec<FrameKind>,
 }
 
-/// A term or a kind of the frame.
+/// A term of the frame.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct FrameWord {
-    /// A kind's number, which gives it its look; a term's place.
+pub struct FrameTerm {
+    pub name: String,
+    pub meaning: String,
+    /// The number of the member that proposed it.
+    pub by: u32,
+}
+
+/// A kind of message the frame adds to the built-in ones.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameKind {
+    /// Its number, which gives it its look ([`kind_number`]).
     pub n: u32,
     pub name: String,
     pub meaning: String,
-    /// The name of the member that proposed it.
-    pub by: String,
+    /// The number of the member that proposed it.
+    pub by: u32,
+    /// Only the leader may send it.
+    pub leader_only: bool,
+    /// It is answered: one that arrives starts a turn of its receiver.
+    pub answered: bool,
+    /// The most bytes a message of it may have.
+    pub max_bytes: u32,
 }
 
-/// One message on the wire.
+/// One entry of the epoch's logs: a message of the work, or a record of
+/// the epoch's own (a pause, a new frame, the end).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WireRow {
-    pub seq: u64,
+    /// Its name on every instance: its author's number and its place in
+    /// that member's log, `<member>.<place>`.
+    pub id: String,
+    /// The entry it answers, when it answers one.
+    pub re: String,
+    /// Its author's clock.
     pub at_ms: u64,
-    /// The ids of its author and of the member it names; `to` is empty for
-    /// every member.
-    pub from: String,
-    pub to: String,
+    /// Its author, and the members it names, by their numbers; `to` is
+    /// empty for every member.
+    pub from: u32,
+    pub to: Vec<u32>,
     pub kind: String,
     /// The kind's number ([`kind_number`]); `None` for a kind the frame
-    /// does not declare.
+    /// does not declare and for a record of the epoch's own.
     pub n: Option<u32>,
     /// The message's whole length.
     pub bytes: u64,
@@ -358,6 +411,8 @@ pub struct WireRow {
     pub cut: bool,
     /// Why it is not in effect, when it is not.
     pub refused: String,
+    /// A message of the work.
+    pub work: bool,
 }
 
 /// The whole state at one moment.
@@ -374,15 +429,19 @@ pub struct Snapshot {
     pub epoch: Option<Epoch>,
     pub members: Vec<Member>,
     pub invitations: Vec<Invitation>,
+    /// The charter that is before this instance, or its epoch's, as text.
     pub charter: Text,
+    /// Why what was last formed here ended.
+    pub note: Text,
+    /// The tasks the wire's entries tell of ([`tasks_of`]).
     pub tasks: Vec<Task>,
     /// Tasks that are no longer listed: the list holds the newest.
     pub tasks_dropped: u64,
     pub frame: FrameView,
     pub wire: Vec<WireRow>,
     pub wire_dropped: u64,
-    /// What this instance's operator may do now. The page draws its
-    /// controls from this and holds no rule of its own.
+    /// What this instance's operator may do now, in the words of
+    /// `/swarm`. The page draws the controls of an epoch from this.
     pub can: Vec<String>,
 }
 
@@ -390,8 +449,11 @@ pub struct Snapshot {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SwarmMsg {
-    /// The swarm service does not answer.
-    Offline,
+    /// The swarm service does not answer. `service` is what the machine
+    /// says of it (`off`, `disabled`, `starting`, `running`, `halted`,
+    /// `unavailable`; empty where nothing says), `reason` what it says
+    /// with that.
+    Offline { service: String, reason: String },
     Snapshot(Box<Snapshot>),
     Peer { seq: u64, at_ms: u64, peer: Peer },
     /// A machine that is heard no longer.
@@ -399,12 +461,9 @@ pub enum SwarmMsg {
     Invitation { seq: u64, at_ms: u64, invitation: Invitation },
     Member { seq: u64, at_ms: u64, member: Member },
     /// The phase changed, or what is known of the epoch.
-    Epoch { seq: u64, at_ms: u64, phase: Phase, this: This, epoch: Option<Epoch>, charter: Text },
-    /// What a member's intelligence does: the change that comes most
-    /// often, without the rest of its row.
-    Turn { seq: u64, at_ms: u64, member: String, doing: Doing, tool: String },
+    Epoch { seq: u64, at_ms: u64, phase: Phase, this: This, epoch: Option<Epoch>, charter: Text, note: Text },
+    /// An entry of the logs: a new one, or one that was judged again.
     Message { seq: u64, at_ms: u64, row: WireRow },
-    Task { seq: u64, at_ms: u64, task: Task },
     Frame { seq: u64, at_ms: u64, frame: FrameView },
     Can { seq: u64, at_ms: u64, can: Vec<String> },
 }
@@ -413,16 +472,14 @@ impl SwarmMsg {
     /// The number of the change, for one that has a number.
     pub fn seq(&self) -> Option<u64> {
         match self {
-            Self::Offline => None,
+            Self::Offline { .. } => None,
             Self::Snapshot(snapshot) => Some(snapshot.seq),
             Self::Peer { seq, .. }
             | Self::PeerGone { seq, .. }
             | Self::Invitation { seq, .. }
             | Self::Member { seq, .. }
             | Self::Epoch { seq, .. }
-            | Self::Turn { seq, .. }
             | Self::Message { seq, .. }
-            | Self::Task { seq, .. }
             | Self::Frame { seq, .. }
             | Self::Can { seq, .. } => Some(*seq),
         }
@@ -435,6 +492,10 @@ pub struct Feed {
     /// Whether the service answers: a snapshot was taken since the last
     /// `offline`.
     pub live: bool,
+    /// What the machine says of the service while it does not answer,
+    /// and what it says with that.
+    pub service: String,
+    pub reason: String,
     pub state: Snapshot,
 }
 
@@ -451,11 +512,75 @@ fn hold_text(text: &mut Text, max: usize) {
     }
 }
 
+fn hold_verdict(verdict: &mut Option<VerdictView>) {
+    if let Some(verdict) = verdict {
+        hold_text(&mut verdict.reason, REASON_MAX);
+        verdict.lines.truncate(SOUL_LINES_MAX);
+        for line in &mut verdict.lines {
+            hold_text(line, SOUL_LINE_MAX);
+        }
+        hold(&mut verdict.judge, NAME_MAX);
+    }
+}
+
 fn upsert<T>(list: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
     match list.iter_mut().find(|held| same(held, &item)) {
         Some(held) => *held = item,
         None => list.push(item),
     }
+}
+
+/// Whether two rows are one invitation: the same machine, or the same
+/// address while nothing has answered there yet. A machine that is
+/// invited by its address has no id until it answers.
+fn same_invitation(held: &Invitation, new: &Invitation) -> bool {
+    if !held.peer.is_empty() && held.peer == new.peer {
+        return true;
+    }
+    held.peer.is_empty() && !held.address.is_empty() && held.address == new.address
+}
+
+/// What a task's answer makes of it: the state a report or a decline
+/// that is in effect gives the task it answers.
+fn answer_of(row: &WireRow) -> Option<TaskState> {
+    if !row.work || !row.refused.is_empty() || row.re.is_empty() {
+        return None;
+    }
+    match row.kind.as_str() {
+        "report" => Some(TaskState::Reported),
+        "decline" => Some(TaskState::Declined),
+        _ => None,
+    }
+}
+
+/// What an entry means for the list of tasks. A `task` that is in effect
+/// is listed, with the state its newest answer among `wire` gives it; one
+/// that is not in effect is no task. A report or a decline is the state
+/// of the task it answers. The members' logs arrive in any order, so an
+/// answer may be held before its task.
+pub fn note_task(tasks: &mut Vec<Task>, wire: &[WireRow], row: &WireRow) {
+    if row.work && row.kind == "task" {
+        if !row.refused.is_empty() {
+            tasks.retain(|task| task.id != row.id);
+            return;
+        }
+        let state = wire.iter().rev().filter(|held| held.re == row.id).find_map(answer_of).unwrap_or_default();
+        let title: String = row.text.lines().next().unwrap_or_default().chars().take(TASK_TITLE_MAX).collect();
+        upsert(tasks, Task { id: row.id.clone(), title, to: row.to.clone(), state, at_ms: row.at_ms }, |held, new| held.id == new.id);
+    } else if let Some(state) = answer_of(row)
+        && let Some(task) = tasks.iter_mut().find(|task| task.id == row.re)
+    {
+        task.state = state;
+    }
+}
+
+/// The tasks a list of entries tells of, in the entries' order.
+pub fn tasks_of(wire: &[WireRow]) -> Vec<Task> {
+    let mut tasks = Vec::new();
+    for row in wire {
+        note_task(&mut tasks, wire, row);
+    }
+    tasks
 }
 
 impl Feed {
@@ -464,9 +589,13 @@ impl Feed {
     /// was sent after it holds it already.
     pub fn apply(&mut self, msg: SwarmMsg) -> bool {
         let at = match &msg {
-            SwarmMsg::Offline => {
-                let changed = self.live;
+            SwarmMsg::Offline { service, reason } => {
+                let changed = self.live || self.service != *service || self.reason != *reason;
                 self.live = false;
+                self.service.clone_from(service);
+                self.reason.clone_from(reason);
+                hold(&mut self.service, NAME_MAX);
+                hold(&mut self.reason, REASON_MAX);
                 return changed;
             }
             SwarmMsg::Snapshot(_) => None,
@@ -475,9 +604,7 @@ impl Feed {
             | SwarmMsg::Invitation { at_ms, .. }
             | SwarmMsg::Member { at_ms, .. }
             | SwarmMsg::Epoch { at_ms, .. }
-            | SwarmMsg::Turn { at_ms, .. }
             | SwarmMsg::Message { at_ms, .. }
-            | SwarmMsg::Task { at_ms, .. }
             | SwarmMsg::Frame { at_ms, .. }
             | SwarmMsg::Can { at_ms, .. } => Some(*at_ms),
         };
@@ -488,9 +615,11 @@ impl Feed {
         }
         let state = &mut self.state;
         match msg {
-            SwarmMsg::Offline => {}
+            SwarmMsg::Offline { .. } => {}
             SwarmMsg::Snapshot(snapshot) => {
                 self.live = true;
+                self.service.clear();
+                self.reason.clear();
                 *state = *snapshot;
             }
             SwarmMsg::Peer { seq, peer, .. } => {
@@ -503,13 +632,13 @@ impl Feed {
             }
             SwarmMsg::Invitation { seq, invitation, .. } => {
                 state.seq = seq;
-                upsert(&mut state.invitations, invitation, |held, new| held.peer == new.peer);
+                upsert(&mut state.invitations, invitation, same_invitation);
             }
             SwarmMsg::Member { seq, member, .. } => {
                 state.seq = seq;
-                upsert(&mut state.members, member, |held, new| held.id == new.id);
+                upsert(&mut state.members, member, |held, new| held.n == new.n);
             }
-            SwarmMsg::Epoch { seq, phase, this, epoch, charter, .. } => {
+            SwarmMsg::Epoch { seq, phase, this, epoch, charter, note, .. } => {
                 state.seq = seq;
                 // Another epoch, or none: what was of the one before goes.
                 let other = state.epoch.as_ref().map(|held| &held.id) != epoch.as_ref().map(|new| &new.id);
@@ -520,29 +649,21 @@ impl Feed {
                     state.wire.clear();
                     state.wire_dropped = 0;
                     state.frame = FrameView::default();
-                    if epoch.is_some() {
-                        state.invitations.clear();
-                    }
+                }
+                // Invitations are of the time an epoch is formed in.
+                if !matches!(phase, Phase::Forming | Phase::Invited) {
+                    state.invitations.clear();
                 }
                 state.phase = phase;
                 state.this = this;
                 state.epoch = epoch;
                 state.charter = charter;
-            }
-            SwarmMsg::Turn { seq, member, doing, tool, .. } => {
-                state.seq = seq;
-                if let Some(held) = state.members.iter_mut().find(|held| held.id == member) {
-                    held.doing = doing;
-                    held.tool = tool;
-                }
+                state.note = note;
             }
             SwarmMsg::Message { seq, row, .. } => {
                 state.seq = seq;
-                state.wire.push(row);
-            }
-            SwarmMsg::Task { seq, task, .. } => {
-                state.seq = seq;
-                upsert(&mut state.tasks, task, |held, new| held.id == new.id);
+                note_task(&mut state.tasks, &state.wire, &row);
+                upsert(&mut state.wire, row, |held, new| held.id == new.id);
             }
             SwarmMsg::Frame { seq, frame, .. } => {
                 state.seq = seq;
@@ -566,7 +687,7 @@ impl Feed {
     /// bytes.
     pub fn bound(&mut self) {
         let state = &mut self.state;
-        for name in [&mut state.this.id, &mut state.this.name, &mut state.this.address] {
+        for name in [&mut state.this.id, &mut state.this.name, &mut state.this.address, &mut state.this.release] {
             hold(name, NAME_MAX);
         }
         if state.peers.len() > PEERS_MAX {
@@ -580,58 +701,55 @@ impl Feed {
             }
         }
         if let Some(epoch) = &mut state.epoch {
-            for name in [&mut epoch.id, &mut epoch.name, &mut epoch.leader] {
+            for name in [&mut epoch.id, &mut epoch.name] {
                 hold(name, NAME_MAX);
             }
             epoch.order.truncate(MEMBERS_MAX);
-            for id in &mut epoch.order {
-                hold(id, NAME_MAX);
-            }
             hold_text(&mut epoch.goal, GOAL_MAX);
             hold_text(&mut epoch.reason, REASON_MAX);
         }
         state.members.truncate(MEMBERS_MAX);
         for member in &mut state.members {
-            for name in [&mut member.id, &mut member.name, &mut member.tool] {
+            for name in [&mut member.id, &mut member.name] {
                 hold(name, NAME_MAX);
             }
+            hold_verdict(&mut member.verdict);
         }
         state.invitations.truncate(MEMBERS_MAX);
         for invitation in &mut state.invitations {
-            for name in [&mut invitation.peer, &mut invitation.name, &mut invitation.code] {
+            for name in [&mut invitation.peer, &mut invitation.name, &mut invitation.address, &mut invitation.code] {
                 hold(name, NAME_MAX);
             }
-            if let Some(verdict) = &mut invitation.verdict {
-                hold_text(&mut verdict.reason, REASON_MAX);
-                verdict.lines.truncate(SOUL_LINES_MAX);
-                for line in &mut verdict.lines {
-                    hold_text(line, SOUL_LINE_MAX);
-                }
-            }
+            hold(&mut invitation.why, REASON_MAX);
+            hold_verdict(&mut invitation.verdict);
         }
         hold_text(&mut state.charter, CHARTER_MAX);
+        hold_text(&mut state.note, REASON_MAX);
         if state.tasks.len() > TASKS_MAX {
             let over = state.tasks.len() - TASKS_MAX;
             state.tasks.drain(..over);
             state.tasks_dropped += over as u64;
         }
         for task in &mut state.tasks {
-            for name in [&mut task.id, &mut task.owner] {
-                hold(name, NAME_MAX);
-            }
+            hold(&mut task.id, NAME_MAX);
             hold(&mut task.title, TASK_TITLE_MAX);
+            task.to.truncate(MEMBERS_MAX);
         }
         state.frame.terms.truncate(TERMS_MAX);
         state.frame.kinds.truncate(KINDS_MAX);
-        for word in state.frame.terms.iter_mut().chain(&mut state.frame.kinds) {
-            hold(&mut word.name, TERM_MAX);
-            hold(&mut word.meaning, MEANING_MAX);
-            hold(&mut word.by, NAME_MAX);
+        for term in &mut state.frame.terms {
+            hold(&mut term.name, TERM_MAX);
+            hold(&mut term.meaning, MEANING_MAX);
+        }
+        for kind in &mut state.frame.kinds {
+            hold(&mut kind.name, TERM_MAX);
+            hold(&mut kind.meaning, MEANING_MAX);
         }
         for row in &mut state.wire {
-            for name in [&mut row.from, &mut row.to, &mut row.kind] {
+            for name in [&mut row.id, &mut row.re, &mut row.kind] {
                 hold(name, NAME_MAX);
             }
+            row.to.truncate(MEMBERS_MAX);
             if row.text.chars().count() > PREVIEW_MAX {
                 row.text = row.text.chars().take(PREVIEW_MAX).collect();
                 row.cut = true;
@@ -658,10 +776,12 @@ impl Feed {
 /// What the swarm page shows as a whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    /// No word of the service yet, or it does not answer.
+    /// No word of the service yet, or it is coming up.
     Connecting,
     /// The swarm is switched off: the page offers to switch it on.
     Off,
+    /// The service was started and cannot be kept: the page says why.
+    Down,
     /// On, and in no epoch: the machines found, and the form.
     Open,
     /// This instance forms an epoch and waits for its invitees.
@@ -673,23 +793,27 @@ pub enum View {
     Ended,
 }
 
-/// The page's view: of the status answer's word for the service (`off`,
-/// `starting`, `running`, and so on; empty while no status came) and of
-/// the feed, when one came.
-pub fn view_of(service: &str, feed: Option<&Feed>) -> View {
-    let switched_off = matches!(service, "off" | "disabled");
+/// The page's view, of the feed when one came: what the service says
+/// while it answers, and what the machine says of the service while it
+/// does not.
+pub fn view_of(feed: Option<&Feed>) -> View {
     match feed {
+        None => View::Connecting,
         Some(feed) if feed.live => match feed.state.phase {
             Phase::Off => View::Off,
+            Phase::Starting => View::Connecting,
             Phase::Idle => View::Open,
             Phase::Forming => View::Forming,
-            Phase::Invited | Phase::Judging => View::Invited,
+            Phase::Invited => View::Invited,
             Phase::Running | Phase::Paused | Phase::Suspended => View::Epoch,
             Phase::Ended => View::Ended,
         },
-        // No service to ask while the swarm is off: the status says so.
-        _ if switched_off => View::Off,
-        _ => View::Connecting,
+        // No service to ask while the swarm is off: the machine says so.
+        Some(feed) => match feed.service.as_str() {
+            "off" | "disabled" => View::Off,
+            "halted" | "unavailable" => View::Down,
+            _ => View::Connecting,
+        },
     }
 }
 
@@ -757,18 +881,19 @@ mod tests {
     }
 
     fn snapshot() -> Snapshot {
+        let wire = vec![row("0.3", "", "task", "Compare the two archives")];
         Snapshot {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: Phase::Running,
-            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110".into(), role: Role::Leader },
+            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false },
             peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000 }],
             epoch: Some(Epoch {
                 id: "0303".into(),
                 name: "atlas".into(),
                 goal: text("Map the three archives and say where they disagree."),
-                leader: "e3".into(),
-                order: vec!["e3".into(), "a1".into()],
+                leader: 0,
+                order: vec![0, 1],
                 term: 1,
                 bound: 12,
                 started_ms: 1_784_505_000_000,
@@ -777,52 +902,69 @@ mod tests {
                 reason: Text::default(),
             }),
             members: vec![Member {
+                n: 1,
                 id: "a1".into(),
                 name: "Aspen".into(),
                 role: Role::Member,
                 link: Link::Up,
                 doing: Doing::Tool,
-                tool: "file_read".into(),
                 turns_hour: 3,
-                turns: 9,
                 seen_ms: 1_784_505_599_500,
                 paused: false,
                 says_gone: false,
+                forked: false,
+                verdict: Some(verdict()),
             }],
             invitations: vec![Invitation {
                 peer: "a1".into(),
                 name: "Aspen".into(),
+                address: "192.0.2.111".into(),
                 code: "042917".into(),
+                asks_code: false,
                 standing: InviteStanding::Accepted,
-                verdict: Some(VerdictView { word: VerdictWord::Allow, reason: text("Within what this soul allows."), lines: vec![text("I keep my operator's data.")] }),
+                verdict: Some(verdict()),
+                why: String::new(),
             }],
             charter: text("atlas: three members"),
-            tasks: vec![Task { id: "0:3".into(), title: "Compare the two archives".into(), owner: "a1".into(), state: TaskState::Open, at_ms: 1_784_505_100_000 }],
+            note: Text::default(),
+            tasks: tasks_of(&wire),
             tasks_dropped: 0,
             frame: FrameView {
                 version: 1,
-                terms: vec![FrameWord { n: 0, name: "K7".into(), meaning: "the cache hypothesis".into(), by: "Aspen".into() }],
-                kinds: vec![FrameWord { n: 8, name: "challenge".into(), meaning: "a finding is disputed".into(), by: "Aspen".into() }],
+                terms: vec![FrameTerm { name: "K7".into(), meaning: "the cache hypothesis".into(), by: 1 }],
+                kinds: vec![FrameKind { n: 8, name: "challenge".into(), meaning: "a finding is disputed".into(), by: 1, leader_only: false, answered: true, max_bytes: 4096 }],
             },
-            wire: vec![row(40, "task", "Compare the two archives")],
+            wire,
             wire_dropped: 0,
-            can: vec!["pause".into(), "void".into()],
+            can: vec!["void".into(), "pause".into(), "expel".into()],
         }
     }
 
-    fn row(seq: u64, kind: &str, of: &str) -> WireRow {
+    fn verdict() -> VerdictView {
+        VerdictView { word: VerdictWord::Allow, reason: text("Within what this soul allows."), lines: vec![text("I keep my operator's data.")], judge: "anthropic claude".into() }
+    }
+
+    /// An entry of the leader's (member 0) for member 1: `id` is its
+    /// name, `re` the entry it answers.
+    fn row(id: &str, re: &str, kind: &str, of: &str) -> WireRow {
         WireRow {
-            seq,
-            at_ms: 1_784_505_100_000 + seq,
-            from: "e3".into(),
-            to: "a1".into(),
+            id: id.into(),
+            re: re.into(),
+            at_ms: 1_784_505_100_000,
+            from: id.split('.').next().unwrap().parse().unwrap(),
+            to: vec![1],
             kind: kind.into(),
             n: kind_number(kind, None),
             bytes: of.len() as u64,
             text: of.into(),
             cut: false,
             refused: String::new(),
+            work: kind_number(kind, None).is_some(),
         }
+    }
+
+    fn offline(service: &str) -> SwarmMsg {
+        SwarmMsg::Offline { service: service.into(), reason: String::new() }
     }
 
     fn live() -> Feed {
@@ -835,49 +977,48 @@ mod tests {
     /// it: a field that is renamed here is a page that shows nothing.
     #[test]
     fn swarm_json_shape_is_pinned() {
-        assert_eq!(serde_json::to_string(&SwarmMsg::Offline).unwrap(), r#"{"t":"offline"}"#);
+        assert_eq!(serde_json::to_string(&SwarmMsg::Offline { service: "halted".into(), reason: "it ended three times".into() }).unwrap(), r#"{"t":"offline","service":"halted","reason":"it ended three times"}"#);
         let json = serde_json::to_string(&SwarmMsg::Snapshot(Box::new(snapshot()))).unwrap();
-        let expected = concat!(
+        let verdict = r#"{"word":"allow","reason":{"text":"Within what this soul allows.","bytes":29,"cut":false},"lines":[{"text":"I keep my operator's data.","bytes":26,"cut":false}],"judge":"anthropic claude"}"#;
+        let expected = [
             r#"{"t":"snapshot","seq":41,"now_ms":1784505600000,"phase":"running","#,
-            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110","role":"leader"},"#,
+            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false},"#,
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
-            r#""leader":"e3","order":["e3","a1"],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false}},"#,
-            r#""members":[{"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","tool":"file_read","turns_hour":3,"turns":9,"seen_ms":1784505599500,"paused":false,"says_gone":false}],"#,
-            r#""invitations":[{"peer":"a1","name":"Aspen","code":"042917","standing":"accepted","#,
-            r#""verdict":{"word":"allow","reason":{"text":"Within what this soul allows.","bytes":29,"cut":false},"lines":[{"text":"I keep my operator's data.","bytes":26,"cut":false}]}}],"#,
-            r#""charter":{"text":"atlas: three members","bytes":20,"cut":false},"#,
-            r#""tasks":[{"id":"0:3","title":"Compare the two archives","owner":"a1","state":"open","at_ms":1784505100000}],"tasks_dropped":0,"#,
-            r#""frame":{"version":1,"terms":[{"n":0,"name":"K7","meaning":"the cache hypothesis","by":"Aspen"}],"kinds":[{"n":8,"name":"challenge","meaning":"a finding is disputed","by":"Aspen"}]},"#,
-            r#""wire":[{"seq":40,"at_ms":1784505100040,"from":"e3","to":"a1","kind":"task","n":0,"bytes":24,"text":"Compare the two archives","cut":false,"refused":""}],"wire_dropped":0,"#,
-            r#""can":["pause","void"]}"#,
-        );
+            r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false}},"#,
+            r#""members":[{"n":1,"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","turns_hour":3,"seen_ms":1784505599500,"paused":false,"says_gone":false,"forked":false,"verdict":"#,
+            verdict,
+            r#"}],"#,
+            r#""invitations":[{"peer":"a1","name":"Aspen","address":"192.0.2.111","code":"042917","asks_code":false,"standing":"accepted","verdict":"#,
+            verdict,
+            r#","why":""}],"#,
+            r#""charter":{"text":"atlas: three members","bytes":20,"cut":false},"note":{"text":"","bytes":0,"cut":false},"#,
+            r#""tasks":[{"id":"0.3","title":"Compare the two archives","to":[1],"state":"open","at_ms":1784505100000}],"tasks_dropped":0,"#,
+            r#""frame":{"version":1,"terms":[{"name":"K7","meaning":"the cache hypothesis","by":1}],"#,
+            r#""kinds":[{"n":8,"name":"challenge","meaning":"a finding is disputed","by":1,"leader_only":false,"answered":true,"max_bytes":4096}]},"#,
+            r#""wire":[{"id":"0.3","re":"","at_ms":1784505100000,"from":0,"to":[1],"kind":"task","n":0,"bytes":24,"text":"Compare the two archives","cut":false,"refused":"","work":true}],"wire_dropped":0,"#,
+            r#""can":["void","pause","expel"]}"#,
+        ]
+        .concat();
         assert_eq!(json, expected);
-        assert_eq!(serde_json::from_str::<SwarmMsg>(expected).unwrap(), SwarmMsg::Snapshot(Box::new(snapshot())));
+        assert_eq!(serde_json::from_str::<SwarmMsg>(&expected).unwrap(), SwarmMsg::Snapshot(Box::new(snapshot())));
 
         let events = [
-            (SwarmMsg::PeerGone { seq: 42, at_ms: 7, id: "c7".into() }, r#"{"t":"peer_gone","seq":42,"at_ms":7,"id":"c7"}"#),
+            (SwarmMsg::PeerGone { seq: 42, at_ms: 7, id: "c7".into() }, r#"{"t":"peer_gone","seq":42,"at_ms":7,"id":"c7"}"#.to_string()),
+            (SwarmMsg::Can { seq: 44, at_ms: 7, can: vec!["resume".into()] }, r#"{"t":"can","seq":44,"at_ms":7,"can":["resume"]}"#.to_string()),
+            (SwarmMsg::Frame { seq: 46, at_ms: 7, frame: FrameView::default() }, r#"{"t":"frame","seq":46,"at_ms":7,"frame":{"version":0,"terms":[],"kinds":[]}}"#.to_string()),
             (
-                SwarmMsg::Turn { seq: 43, at_ms: 7, member: "a1".into(), doing: Doing::Idle, tool: String::new() },
-                r#"{"t":"turn","seq":43,"at_ms":7,"member":"a1","doing":"idle","tool":""}"#,
-            ),
-            (SwarmMsg::Can { seq: 44, at_ms: 7, can: vec!["resume".into()] }, r#"{"t":"can","seq":44,"at_ms":7,"can":["resume"]}"#),
-            (
-                SwarmMsg::Task { seq: 45, at_ms: 7, task: Task { id: "0:3".into(), title: "t".into(), owner: String::new(), state: TaskState::Reported, at_ms: 6 } },
-                r#"{"t":"task","seq":45,"at_ms":7,"task":{"id":"0:3","title":"t","owner":"","state":"reported","at_ms":6}}"#,
-            ),
-            (
-                SwarmMsg::Frame { seq: 46, at_ms: 7, frame: FrameView::default() },
-                r#"{"t":"frame","seq":46,"at_ms":7,"frame":{"version":0,"terms":[],"kinds":[]}}"#,
-            ),
-            (
-                SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default() },
-                r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","role":"none"},"epoch":null,"charter":{"text":"","bytes":0,"cut":false}}"#,
+                SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default(), note: text("voided") },
+                [
+                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false},"#,
+                    r#""epoch":null,"charter":{"text":"","bytes":0,"cut":false},"note":{"text":"voided","bytes":6,"cut":false}}"#,
+                ]
+                .concat(),
             ),
         ];
         for (msg, json) in events {
             assert_eq!(serde_json::to_string(&msg).unwrap(), json);
-            assert_eq!(serde_json::from_str::<SwarmMsg>(json).unwrap(), msg);
+            assert_eq!(serde_json::from_str::<SwarmMsg>(&json).unwrap(), msg);
         }
         for (msg, tag) in [
             (SwarmMsg::Peer { seq: 1, at_ms: 1, peer: Peer::default() }, "peer"),
@@ -891,19 +1032,41 @@ mod tests {
         }
         // Every word of every state, as the page's stylesheet and its tests name them.
         let words = |value: serde_json::Value| value.as_str().unwrap().to_string();
-        let phases = [Phase::Off, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Judging, Phase::Running, Phase::Paused, Phase::Suspended, Phase::Ended];
+        let phases = [Phase::Off, Phase::Starting, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Running, Phase::Paused, Phase::Suspended, Phase::Ended];
         assert_eq!(
             phases.map(|phase| words(serde_json::to_value(phase).unwrap())),
-            ["off", "idle", "forming", "invited", "judging", "running", "paused", "suspended", "ended"]
+            ["off", "starting", "idle", "forming", "invited", "running", "paused", "suspended", "ended"]
         );
+        assert_eq!([Role::None, Role::Leader, Role::Member].map(|role| words(serde_json::to_value(role).unwrap())), ["none", "leader", "member"]);
         assert_eq!([Link::Own, Link::Up, Link::Lost, Link::Out].map(|link| words(serde_json::to_value(link).unwrap())), ["own", "up", "lost", "out"]);
         assert_eq!(
             [Doing::Away, Doing::Idle, Doing::Turn, Doing::Tool].map(|doing| words(serde_json::to_value(doing).unwrap())),
             ["away", "idle", "turn", "tool"]
         );
         assert_eq!(
+            [PeerStanding::Found, PeerStanding::Open, PeerStanding::Known, PeerStanding::Busy].map(|standing| words(serde_json::to_value(standing).unwrap())),
+            ["found", "open", "known", "busy"]
+        );
+        let standings = [
+            InviteStanding::Calling,
+            InviteStanding::Pairing,
+            InviteStanding::Paired,
+            InviteStanding::Proposed,
+            InviteStanding::Accepted,
+            InviteStanding::Declined,
+            InviteStanding::Failed,
+        ];
+        assert_eq!(
+            standings.map(|standing| words(serde_json::to_value(standing).unwrap())),
+            ["calling", "pairing", "paired", "proposed", "accepted", "declined", "failed"]
+        );
+        assert_eq!(
             [VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(|word| words(serde_json::to_value(word).unwrap())),
             ["allow", "escalate", "refuse", "unjudged"]
+        );
+        assert_eq!(
+            [TaskState::Open, TaskState::Reported, TaskState::Declined].map(|state| words(serde_json::to_value(state).unwrap())),
+            ["open", "reported", "declined"]
         );
         assert_eq!(
             [End::None, End::Satisfied, End::Broken, End::Voided].map(|end| words(serde_json::to_value(end).unwrap())),
@@ -952,7 +1115,7 @@ mod tests {
 
         assert!(!feed.apply(SwarmMsg::Can { seq: 41, at_ms: 1, can: vec!["void".into()] }), "the snapshot is of change 41");
         assert!(!feed.apply(SwarmMsg::Can { seq: 12, at_ms: 1, can: Vec::new() }));
-        assert_eq!(feed.state.can, ["pause", "void"]);
+        assert_eq!(feed.state.can, ["void", "pause", "expel"]);
         assert!(feed.apply(SwarmMsg::Can { seq: 42, at_ms: 1_784_505_600_500, can: vec!["resume".into()] }));
         assert_eq!((feed.state.seq, feed.state.can.as_slice(), feed.state.now_ms), (42, &["resume".to_string()][..], 1_784_505_600_500));
 
@@ -961,14 +1124,21 @@ mod tests {
         earlier.seq = 3;
         assert!(feed.apply(SwarmMsg::Snapshot(Box::new(earlier))));
         assert_eq!(feed.state.seq, 3);
-        assert!(feed.apply(SwarmMsg::Offline));
+        assert!(feed.apply(offline("starting")));
         assert!(!feed.live);
-        assert!(!feed.apply(SwarmMsg::Offline), "it was offline already");
+        assert!(!feed.apply(offline("starting")), "it was offline already, and the machine says the same of it");
+        assert!(feed.apply(offline("halted")), "what the machine says of the service changed");
+        assert_eq!(feed.service, "halted");
+        assert!(feed.apply(SwarmMsg::Offline { service: "halted".into(), reason: "it ended three times before it answered".into() }));
+        assert_eq!(feed.reason, "it ended three times before it answered");
         assert!(!feed.apply(SwarmMsg::Can { seq: 50, at_ms: 1, can: Vec::new() }), "no change is folded while the service is away");
+        // It answers again: what was said of its absence is said no longer.
+        assert!(feed.apply(SwarmMsg::Snapshot(Box::new(snapshot()))));
+        assert_eq!((feed.live, feed.service.as_str(), feed.reason.as_str()), (true, "", ""));
     }
 
-    /// Each change lands in its place: a row by its id, a member's doing
-    /// in its row, a message at the wire's end.
+    /// Each change lands in its place: a member by its number, a machine
+    /// and an invitation by their id, an entry by its name.
     #[test]
     fn each_change_is_folded_into_its_place() {
         let mut feed = live();
@@ -977,45 +1147,132 @@ mod tests {
             seq += 1;
             seq
         };
-        assert!(feed.apply(SwarmMsg::Turn { seq: next(), at_ms: 1, member: "a1".into(), doing: Doing::Idle, tool: String::new() }));
-        assert_eq!((feed.state.members[0].doing, feed.state.members[0].tool.as_str(), feed.state.members[0].turns), (Doing::Idle, "", 9));
-        assert!(feed.apply(SwarmMsg::Turn { seq: next(), at_ms: 1, member: "nobody".into(), doing: Doing::Turn, tool: String::new() }));
-        assert_eq!(feed.state.members.len(), 1, "a turn of nobody that is listed adds nobody");
-
         let mut aspen = feed.state.members[0].clone();
         aspen.link = Link::Lost;
+        aspen.doing = Doing::Away;
         assert!(feed.apply(SwarmMsg::Member { seq: next(), at_ms: 1, member: aspen }));
-        assert_eq!((feed.state.members.len(), feed.state.members[0].link), (1, Link::Lost));
-        assert!(feed.apply(SwarmMsg::Member { seq: next(), at_ms: 1, member: Member { id: "c7".into(), name: "Cerulean".into(), ..Member::default() } }));
-        assert_eq!(feed.state.members.iter().map(|member| member.id.as_str()).collect::<Vec<_>>(), ["a1", "c7"]);
+        assert_eq!((feed.state.members.len(), feed.state.members[0].link, feed.state.members[0].doing), (1, Link::Lost, Doing::Away));
+        assert!(feed.apply(SwarmMsg::Member { seq: next(), at_ms: 1, member: Member { n: 2, id: "c7".into(), name: "Cerulean".into(), ..Member::default() } }));
+        assert_eq!(feed.state.members.iter().map(|member| member.n).collect::<Vec<_>>(), [1, 2]);
 
-        assert!(feed.apply(SwarmMsg::Message { seq: next(), at_ms: 1, row: row(45, "report", "They differ in three places.") }));
-        assert_eq!(feed.state.wire.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>(), ["task", "report"]);
-
-        let done = Task { state: TaskState::Reported, ..feed.state.tasks[0].clone() };
-        assert!(feed.apply(SwarmMsg::Task { seq: next(), at_ms: 1, task: done }));
-        assert_eq!((feed.state.tasks.len(), feed.state.tasks[0].state), (1, TaskState::Reported));
+        // An entry is added at the wire's end; one that is judged again takes its row's place.
+        assert!(feed.apply(SwarmMsg::Message { seq: next(), at_ms: 1, row: row("1.2", "", "finding", "The third archive is a copy.") }));
+        assert_eq!(feed.state.wire.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["0.3", "1.2"]);
+        let refused = WireRow { refused: "its author is no member".into(), ..row("1.2", "", "finding", "The third archive is a copy.") };
+        assert!(feed.apply(SwarmMsg::Message { seq: next(), at_ms: 1, row: refused }));
+        assert_eq!((feed.state.wire.len(), feed.state.wire[1].refused.as_str()), (2, "its author is no member"));
 
         assert!(feed.apply(SwarmMsg::PeerGone { seq: next(), at_ms: 1, id: "c7".into() }));
         assert!(feed.state.peers.is_empty());
         assert!(feed.apply(SwarmMsg::Peer { seq: next(), at_ms: 1, peer: Peer { id: "d4".into(), ..Peer::default() } }));
         assert_eq!(feed.state.peers.len(), 1);
 
-        let mut invitation = feed.state.invitations[0].clone();
-        invitation.standing = InviteStanding::Declined;
-        assert!(feed.apply(SwarmMsg::Invitation { seq: next(), at_ms: 1, invitation }));
-        assert_eq!((feed.state.invitations.len(), feed.state.invitations[0].standing), (1, InviteStanding::Declined));
-
         // The epoch pauses: the same epoch, and what is of it stays.
         let epoch = feed.state.epoch.clone();
-        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Paused, this: feed.state.this.clone(), epoch, charter: feed.state.charter.clone() }));
+        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Paused, this: feed.state.this.clone(), epoch, charter: feed.state.charter.clone(), note: Text::default() }));
         assert_eq!((feed.state.phase, feed.state.wire.len(), feed.state.members.len()), (Phase::Paused, 2, 2));
+        assert!(feed.state.invitations.is_empty(), "an invitation is of the time an epoch is formed in");
         // It is over and dismissed: nothing of it is left on the page.
-        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default() }));
+        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default(), note: Text::default() }));
         assert_eq!(feed.state.phase, Phase::Idle);
         assert!(feed.state.wire.is_empty() && feed.state.members.is_empty() && feed.state.tasks.is_empty());
         assert_eq!(feed.state.frame, FrameView::default());
-        assert_eq!(feed.state.seq, 52, "eleven changes after the snapshot's 41");
+        assert_eq!(feed.state.seq, 49, "eight changes after the snapshot's 41");
+    }
+
+    /// While an epoch is formed, each machine that is invited has one
+    /// row: a machine by its id, and one that was invited by its address
+    /// by that address until it answers and has an id. The rows go when
+    /// the forming is over, whichever way.
+    #[test]
+    fn an_invitation_keeps_its_row_from_the_call_to_the_answer() {
+        let mut feed = live();
+        let forming = |seq: u64, phase: Phase, id: Option<&str>| SwarmMsg::Epoch {
+            seq,
+            at_ms: 1,
+            phase,
+            this: This::default(),
+            epoch: id.map(|id| Epoch { id: id.into(), ..Epoch::default() }),
+            charter: Text::default(),
+            note: Text::default(),
+        };
+        // In no epoch: nothing is left of the one before, its invitations least of all.
+        assert!(feed.apply(forming(49, Phase::Idle, None)));
+        assert!(feed.state.invitations.is_empty());
+        assert!(feed.apply(forming(50, Phase::Forming, None)));
+        let by_address = Invitation { address: "10.0.2.15:3447".into(), standing: InviteStanding::Calling, ..Invitation::default() };
+        let found = Invitation { peer: "a1".into(), name: "Aspen".into(), address: "192.0.2.111".into(), standing: InviteStanding::Calling, ..Invitation::default() };
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 51, at_ms: 1, invitation: by_address.clone() }));
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 52, at_ms: 1, invitation: found.clone() }));
+        assert_eq!(feed.state.invitations.len(), 2);
+        // The machine at the address answers: it has an id now, and its row is the one it had.
+        let answered = Invitation { peer: "c7".into(), name: "Cerulean".into(), code: "118204".into(), asks_code: true, standing: InviteStanding::Pairing, ..by_address.clone() };
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 53, at_ms: 1, invitation: answered.clone() }));
+        assert_eq!(feed.state.invitations, [answered.clone(), found.clone()]);
+        let accepted = Invitation { standing: InviteStanding::Accepted, code: String::new(), asks_code: false, verdict: Some(verdict()), ..answered };
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 54, at_ms: 1, invitation: accepted.clone() }));
+        assert_eq!(feed.state.invitations, [accepted, found.clone()]);
+        // Another machine at another address is another row, and so is a second machine with an id.
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 55, at_ms: 1, invitation: Invitation { address: "10.0.2.16:3447".into(), ..Invitation::default() } }));
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 56, at_ms: 1, invitation: Invitation { peer: "d4".into(), address: "192.0.2.111".into(), ..Invitation::default() } }));
+        assert_eq!(feed.state.invitations.len(), 4);
+
+        // The charter is made, and the epoch it proposes has an id: the rows stay while it is formed.
+        assert!(feed.apply(forming(57, Phase::Forming, Some("0404"))));
+        assert_eq!(feed.state.invitations.len(), 4);
+        // It starts: the members' rows say the rest.
+        assert!(feed.apply(forming(58, Phase::Running, Some("0404"))));
+        assert!(feed.state.invitations.is_empty());
+        // And one that is voided while it is formed leaves none either.
+        for (seq, phase) in [(59, Phase::Idle), (60, Phase::Invited)] {
+            assert!(feed.apply(forming(seq, phase, None)));
+        }
+        assert!(feed.apply(SwarmMsg::Invitation { seq: 61, at_ms: 1, invitation: found }));
+        assert!(feed.apply(forming(62, Phase::Idle, None)));
+        assert!(feed.state.invitations.is_empty());
+    }
+
+    /// The tasks are what the entries tell of: a task that is in effect
+    /// is listed, and a report or a decline that answers it is its state,
+    /// in whichever order the members' logs arrive. A task that is not in
+    /// effect is none, and an answer that is not in effect answers
+    /// nothing.
+    #[test]
+    fn the_tasks_are_what_the_entries_tell_of() {
+        let mut feed = live();
+        assert_eq!(feed.state.tasks, [Task { id: "0.3".into(), title: "Compare the two archives".into(), to: vec![1], state: TaskState::Open, at_ms: 1_784_505_100_000 }]);
+        let message = |seq: u64, row: WireRow| SwarmMsg::Message { seq, at_ms: 1, row };
+
+        // A report that is refused changes nothing; one in effect is the task's state.
+        let refused = WireRow { refused: "the epoch is paused".into(), ..row("1.4", "0.3", "report", "They differ in three places.") };
+        assert!(feed.apply(message(50, refused)));
+        assert_eq!(feed.state.tasks[0].state, TaskState::Open);
+        assert!(feed.apply(message(51, row("1.4", "0.3", "report", "They differ in three places."))));
+        assert_eq!(feed.state.tasks[0].state, TaskState::Reported);
+        // An answer to an ask is no task's business, and a finding answers nothing.
+        assert!(feed.apply(message(52, row("1.5", "0.3", "answer", "Yes."))));
+        assert!(feed.apply(message(53, row("1.6", "0.3", "finding", "The third archive is a copy."))));
+        assert_eq!((feed.state.tasks.len(), feed.state.tasks[0].state), (1, TaskState::Reported));
+
+        // The decline is held before its task: the task is listed as declined.
+        assert!(feed.apply(message(54, row("1.7", "0.9", "decline", "My soul keeps that archive closed."))));
+        assert_eq!(feed.state.tasks.len(), 1);
+        assert!(feed.apply(message(55, row("0.9", "", "task", "Open the sealed archive\nand list what is in it."))));
+        assert_eq!(feed.state.tasks[1], Task { id: "0.9".into(), title: "Open the sealed archive".into(), to: vec![1], state: TaskState::Declined, at_ms: 1_784_505_100_000 });
+
+        // A task that is judged not in effect is no task; judged in effect again, it is one, with its answer.
+        let void = WireRow { refused: "a leader's kind from a member".into(), ..row("0.9", "", "task", "Open the sealed archive") };
+        assert!(feed.apply(message(56, void)));
+        assert_eq!(feed.state.tasks.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), ["0.3"]);
+        assert!(feed.apply(message(57, row("0.9", "", "task", "Open the sealed archive"))));
+        assert_eq!(feed.state.tasks[1].state, TaskState::Declined);
+        // An entry of the epoch's own that is called "task" by nobody's frame is none.
+        let own = WireRow { work: false, ..row("0.10", "", "task", "") };
+        assert!(feed.apply(message(58, own)));
+        assert_eq!(feed.state.tasks.len(), 2);
+
+        // A snapshot's tasks are the same reading of its entries.
+        assert_eq!(tasks_of(&feed.state.wire), feed.state.tasks);
     }
 
     /// The state stays within its bounds whatever it is handed: a list
@@ -1025,16 +1282,16 @@ mod tests {
     fn the_folded_state_is_bounded_by_entries_and_bytes() {
         let mut feed = live();
         for n in 0..(WIRE_ROWS_MAX as u64 + 50) {
-            feed.apply(SwarmMsg::Message { seq: 100 + n, at_ms: 1, row: row(100 + n, "finding", "a short one") });
+            feed.apply(SwarmMsg::Message { seq: 100 + n, at_ms: 1, row: row(&format!("1.{}", 100 + n), "", "finding", "a short one") });
         }
         assert_eq!((feed.state.wire.len(), feed.state.wire_dropped), (WIRE_ROWS_MAX, 51), "the newest stay");
-        assert_eq!(feed.state.wire.last().unwrap().seq, 100 + WIRE_ROWS_MAX as u64 + 49);
+        assert_eq!(feed.state.wire.last().unwrap().id, format!("1.{}", 100 + WIRE_ROWS_MAX + 49));
 
         // Rows of the most text a row may have: the bytes bound comes first.
         let mut feed = live();
         let wide = "語".repeat(PREVIEW_MAX + 100);
         for n in 0..WIRE_ROWS_MAX as u64 {
-            feed.apply(SwarmMsg::Message { seq: 100 + n, at_ms: 1, row: row(100 + n, "report", &wide) });
+            feed.apply(SwarmMsg::Message { seq: 100 + n, at_ms: 1, row: row(&format!("1.{}", 100 + n), "", "report", &wide) });
         }
         let held: usize = feed.state.wire.iter().map(|row| row.text.len()).sum();
         assert!(held <= WIRE_BYTES_MAX && held > WIRE_BYTES_MAX - 3 * PREVIEW_MAX, "{held}");
@@ -1044,53 +1301,76 @@ mod tests {
         assert_eq!((last.text.chars().count(), last.cut, last.bytes), (PREVIEW_MAX, true, wide.len() as u64));
 
         for n in 0..(TASKS_MAX as u64 + 7) {
-            let task = Task { id: format!("0:{}", n + 10), title: "t".repeat(TASK_TITLE_MAX + 9), ..Task::default() };
-            feed.apply(SwarmMsg::Task { seq: 1_000 + n, at_ms: 1, task });
+            let task = WireRow { to: (0..100).collect(), ..row(&format!("0.{}", n + 10), "", "task", &"t".repeat(TASK_TITLE_MAX + 9)) };
+            feed.apply(SwarmMsg::Message { seq: 1_000 + n, at_ms: 1, row: task });
         }
         assert_eq!((feed.state.tasks.len(), feed.state.tasks_dropped), (TASKS_MAX, 8));
-        assert!(feed.state.tasks.iter().all(|task| task.title.chars().count() == TASK_TITLE_MAX));
+        assert!(feed.state.tasks.iter().skip(1).all(|task| task.title.chars().count() == TASK_TITLE_MAX && task.to.len() == MEMBERS_MAX));
 
         // A snapshot from a service that holds no bound is held to them here.
         let mut large = snapshot();
         large.peers = (0..200).map(|n| Peer { id: format!("p{n}"), name: "n".repeat(300), seen_ms: n, ..Peer::default() }).collect();
-        large.members = (0..100).map(|n| Member { id: format!("m{n}"), ..Member::default() }).collect();
+        large.members = (0..100).map(|n| Member { n, id: format!("m{n}"), verdict: Some(VerdictView { judge: "j".repeat(300), ..verdict() }), ..Member::default() }).collect();
         large.charter = Text { text: "c".repeat(CHARTER_MAX + 1), bytes: CHARTER_MAX as u64 + 1, cut: false };
+        large.note = Text { text: "n".repeat(REASON_MAX + 1), bytes: REASON_MAX as u64 + 1, cut: false };
         large.epoch.as_mut().unwrap().goal = Text { text: "g".repeat(GOAL_MAX * 2), bytes: GOAL_MAX as u64 * 2, cut: false };
-        large.frame.kinds = (0..500).map(|n| FrameWord { n, name: "k".repeat(100), meaning: "m".repeat(1_000), by: String::new() }).collect();
-        large.frame.terms = (0..500).map(|n| FrameWord { n, ..FrameWord::default() }).collect();
+        large.epoch.as_mut().unwrap().order = (0..100).collect();
+        large.frame.kinds = (0..500).map(|n| FrameKind { n, name: "k".repeat(100), meaning: "m".repeat(1_000), ..FrameKind::default() }).collect();
+        large.frame.terms = (0..500).map(|_| FrameTerm { name: "t".repeat(100), ..FrameTerm::default() }).collect();
         large.invitations[0].verdict.as_mut().unwrap().lines = (0..40).map(|_| Text { text: "l".repeat(900), bytes: 900, cut: false }).collect();
+        large.invitations[0].why = "w".repeat(REASON_MAX * 2);
+        large.invitations[0].address = "a".repeat(300);
         large.can = (0..40).map(|n| format!("act{n}")).collect();
         let mut feed = Feed::default();
         feed.apply(SwarmMsg::Snapshot(Box::new(large)));
         let state = &feed.state;
         assert_eq!((state.peers.len(), state.members.len(), state.frame.kinds.len(), state.frame.terms.len(), state.can.len()), (PEERS_MAX, MEMBERS_MAX, KINDS_MAX, TERMS_MAX, CAN_MAX));
         assert!(state.peers.iter().all(|peer| peer.name.chars().count() == NAME_MAX && peer.seen_ms >= 200 - PEERS_MAX as u64), "the machines heard last stay");
+        assert!(state.members.iter().all(|member| member.verdict.as_ref().unwrap().judge.len() == NAME_MAX));
         assert_eq!((state.charter.text.len(), state.charter.cut, state.charter.bytes), (CHARTER_MAX, true, CHARTER_MAX as u64 + 1));
-        assert_eq!(state.epoch.as_ref().unwrap().goal.text.len(), GOAL_MAX);
+        assert_eq!((state.note.text.len(), state.note.cut), (REASON_MAX, true));
+        let epoch = state.epoch.as_ref().unwrap();
+        assert_eq!((epoch.goal.text.len(), epoch.order.len()), (GOAL_MAX, MEMBERS_MAX));
         assert!(state.frame.kinds.iter().all(|kind| kind.name.len() == TERM_MAX && kind.meaning.len() == MEANING_MAX));
-        let verdict = state.invitations[0].verdict.as_ref().unwrap();
+        assert!(state.frame.terms.iter().all(|term| term.name.len() == TERM_MAX));
+        let invitation = &state.invitations[0];
+        assert_eq!((invitation.why.len(), invitation.address.len()), (REASON_MAX, NAME_MAX));
+        let verdict = invitation.verdict.as_ref().unwrap();
         assert_eq!(verdict.lines.len(), SOUL_LINES_MAX);
         assert!(verdict.lines.iter().all(|line| line.text.len() == SOUL_LINE_MAX && line.cut));
     }
 
-    /// What the page shows as a whole, for every word of the service and
-    /// every phase of the feed.
+    /// What the page shows as a whole: for every phase of a feed that
+    /// answers, and for every word the machine has for a service that
+    /// does not.
     #[test]
-    fn the_pages_view_is_of_the_services_word_and_the_feeds_phase() {
-        assert_eq!(view_of("", None), View::Connecting);
-        assert_eq!(view_of("running", None), View::Connecting);
-        assert_eq!(view_of("off", None), View::Off, "no service is asked while the swarm is off");
-        assert_eq!(view_of("disabled", None), View::Off);
-        let offline = Feed::default();
-        for (service, view) in [("off", View::Off), ("starting", View::Connecting), ("running", View::Connecting), ("halted", View::Connecting), ("", View::Connecting)] {
-            assert_eq!(view_of(service, Some(&offline)), view, "{service}");
+    fn the_pages_view_is_of_the_feeds_phase_and_of_the_machines_word_while_nothing_answers() {
+        assert_eq!(view_of(None), View::Connecting, "no word of the feed yet");
+        let words = [
+            ("", View::Connecting),
+            ("starting", View::Connecting),
+            ("running", View::Connecting),
+            ("off", View::Off),
+            ("disabled", View::Off),
+            ("halted", View::Down),
+            ("unavailable", View::Down),
+            ("a word of a later release", View::Connecting),
+        ];
+        for (service, view) in words {
+            let mut feed = Feed::default();
+            feed.apply(offline(service));
+            assert_eq!(view_of(Some(&feed)), view, "{service:?}");
+            // Also after it had answered: what it said then is not believed now.
+            let mut feed = live();
+            feed.apply(offline(service));
+            assert_eq!(view_of(Some(&feed)), view, "{service:?} after it answered");
         }
         let table = [
             (Phase::Off, View::Off),
+            (Phase::Starting, View::Connecting),
             (Phase::Idle, View::Open),
             (Phase::Forming, View::Forming),
             (Phase::Invited, View::Invited),
-            (Phase::Judging, View::Invited),
             (Phase::Running, View::Epoch),
             (Phase::Paused, View::Epoch),
             (Phase::Suspended, View::Epoch),
@@ -1099,9 +1379,7 @@ mod tests {
         for (phase, view) in table {
             let mut feed = live();
             feed.state.phase = phase;
-            for service in ["running", "", "off"] {
-                assert_eq!(view_of(service, Some(&feed)), view, "{phase:?} with the service {service:?}: a feed that answers is believed");
-            }
+            assert_eq!(view_of(Some(&feed)), view, "{phase:?}: a feed that answers is believed");
         }
     }
 

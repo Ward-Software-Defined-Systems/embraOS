@@ -23,6 +23,11 @@
 //! answered with a line on its page, an attach passes from anyone, and a
 //! takeover from anyone makes the page the writer. Its role reaches the page
 //! as a frame of its own (`ServerMsg::Role`).
+//!
+//! `/ws/chat?read=1` is the reading seat (`chat_bridge::Seat::Reading`):
+//! the swarm page's pane on an instance whose turns are the swarm's. It is
+//! no console of the arbiter's and gets no role frame: it attaches, is
+//! shown every turn, and whatever else it sends is answered with a line.
 
 use axum::Extension;
 use axum::extract::State;
@@ -37,15 +42,69 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 
-use crate::chat_bridge::{ChatAction, ClientMsg, OBSERVER_REFUSAL, ServerMsg, brain_to_server_msg, chat_action, role_msg};
+use crate::arbiter::{Arbiter, ClientId};
+use crate::chat_bridge::{ChatAction, ClientMsg, Seat, ServerMsg, brain_to_server_msg, chat_action, role_msg};
 use crate::login::Admission;
 use crate::state::AppState;
 
-pub async fn ws_chat(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(admission): Extension<Admission>) -> Response {
-    crate::ws::bounded(ws).on_upgrade(move |socket| handle_chat_socket(socket, st, admission))
+/// What a chat socket's query says of it.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ChatQuery {
+    #[serde(default)]
+    read: Option<String>,
 }
 
-async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admission) {
+impl ChatQuery {
+    /// The query of a request's URI; one that does not read asks nothing.
+    pub fn of(uri: &axum::http::Uri) -> Self {
+        axum::extract::Query::<ChatQuery>::try_from_uri(uri).map(|query| query.0).unwrap_or_default()
+    }
+
+    /// `read=1`: the socket takes the reading seat.
+    pub fn reads(&self) -> bool {
+        self.read.as_deref() == Some("1")
+    }
+}
+
+/// A chat socket's seat, taken: a console's place under the arbiter with
+/// the role frames that come with it, or the reading seat, which is none
+/// of the arbiter's and is told of no role.
+pub struct Seated {
+    pub id: Option<ClientId>,
+    roles: mpsc::UnboundedReceiver<String>,
+    /// Keeps a reading seat's role channel open and silent.
+    _silent: Option<mpsc::UnboundedSender<String>>,
+}
+
+#[cfg(test)]
+impl Seated {
+    pub fn seat(&self, arbiter: &Arbiter) -> Seat {
+        seat_of(arbiter, self.id)
+    }
+}
+
+fn seat_of(arbiter: &Arbiter, id: Option<ClientId>) -> Seat {
+    match id {
+        Some(id) => Seat::Console { writer: arbiter.is_writer(id) },
+        None => Seat::Reading,
+    }
+}
+
+pub fn take_seat(arbiter: &Arbiter, reading: bool) -> Seated {
+    if reading {
+        let (silent, roles) = mpsc::unbounded_channel();
+        return Seated { id: None, roles, _silent: Some(silent) };
+    }
+    let (id, roles) = arbiter.connect();
+    Seated { id: Some(id), roles, _silent: None }
+}
+
+pub async fn ws_chat(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(admission): Extension<Admission>, uri: axum::http::Uri) -> Response {
+    let reading = ChatQuery::of(&uri).reads();
+    crate::ws::bounded(ws).on_upgrade(move |socket| handle_chat_socket(socket, st, admission, reading))
+}
+
+async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admission, reading: bool) {
     let (mut sender, mut receiver) = socket.split();
     let mut ended = admission.clone();
 
@@ -90,11 +149,12 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
         }
     };
     // One more console under the arbiter: the first is the writer, the rest
-    // observe. The receipt lines (Embra #21): the chat attached with its id
-    // and role, each message by its kind and size, a refusal, a takeover,
-    // the chat detached — never the text.
-    let (id, mut roles) = st.arbiter.connect();
-    tracing::info!(client = id, writer = st.arbiter.is_writer(id), "chat attached");
+    // observe. A reading seat is none of them. The receipt lines (Embra
+    // #21): the chat attached with its id and role, each message by its
+    // kind and size, a refusal, a takeover, the chat detached — never the
+    // text.
+    let Seated { id, mut roles, _silent } = take_seat(&st.arbiter, reading);
+    tracing::info!(client = ?id, seat = ?seat_of(&st.arbiter, id), "chat attached");
     // The lines the browser's side asks to show (an observer's refusal).
     let (notice_tx, mut notices) = mpsc::channel::<String>(8);
 
@@ -165,26 +225,28 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
                         tracing::warn!(bytes = t.len(), "chat frame dropped: not a client message");
                         continue;
                     };
-                    let writer = arbiter.is_writer(id);
-                    tracing::info!(client = id, writer, kind = %client_msg.kind(), bytes = t.len(), "chat message received");
-                    match chat_action(&client_msg, writer) {
+                    let seat = seat_of(&arbiter, id);
+                    tracing::info!(client = ?id, seat = ?seat, kind = %client_msg.kind(), bytes = t.len(), "chat message received");
+                    match chat_action(&client_msg, seat) {
                         ChatAction::Forward => {
                             if client_msg.is_input() {
                                 admission.touch();
                             }
-                            let Some(req) = client_msg.into_proto() else { continue };
+                            let Some(req) = client_msg.for_seat(seat).into_proto() else { continue };
                             if req_tx.send(req).await.is_err() {
                                 break; // request stream closed
                             }
                         }
                         ChatAction::Takeover => {
+                            // Only a console is answered with a takeover.
+                            let Some(id) = id else { continue };
                             admission.touch();
                             tracing::info!(client = id, "chat takeover");
                             arbiter.takeover(id);
                         }
-                        ChatAction::Refuse => {
-                            tracing::info!(client = id, kind = %client_msg.kind(), "chat message refused: the page observes");
-                            let line = ServerMsg::System { content: OBSERVER_REFUSAL.to_string(), kind: "warning".to_string() };
+                        ChatAction::Refuse(why) => {
+                            tracing::info!(client = ?id, seat = ?seat, kind = %client_msg.kind(), "chat message refused");
+                            let line = ServerMsg::System { content: why.to_string(), kind: "warning".to_string() };
                             if let Ok(json) = serde_json::to_string(&line) {
                                 let _ = notice_tx.try_send(json);
                             }
@@ -209,8 +271,10 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
             "the browser's side ended"
         }
     };
-    st.arbiter.disconnect(id);
-    tracing::info!(client = id, reason = side, "chat detached");
+    if let Some(id) = id {
+        st.arbiter.disconnect(id);
+    }
+    tracing::info!(client = ?id, reason = side, "chat detached");
 }
 
 /// One apid frame as the browser's text frame: the opaque payload decoded

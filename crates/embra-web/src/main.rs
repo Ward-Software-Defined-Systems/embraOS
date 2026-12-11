@@ -30,6 +30,9 @@ mod pty_bridge;
 mod server;
 mod sessions;
 mod stop;
+mod swarm_bridge;
+mod swarm_control;
+mod swarm_feed;
 mod theme;
 mod font;
 #[cfg(test)]
@@ -46,6 +49,7 @@ mod tool_feed;
 mod ws;
 mod ws_activity;
 mod ws_chat;
+mod ws_swarm;
 mod ws_tools;
 
 use std::sync::{Arc, Mutex};
@@ -131,6 +135,11 @@ async fn main() -> anyhow::Result<()> {
         login: login::Gate::new(embra_boot::console_login::DIR, embra_boot::console_login::LOCK_PATH),
         doors: state::Doors::new(cfg.port, cfg.swarm_port),
         swarm_status: Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH)),
+        // One subscription to the swarm service's watch stream per
+        // process, folded and fanned out to every `/ws/swarm` socket. It
+        // dials nothing while embrad's record says the swarm is off.
+        swarm: swarm_feed::SwarmFeed::spawn(cfg.swarmd_addr.clone(), Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH))),
+        swarm_control: Arc::new(tokio::sync::Mutex::new(())),
     };
     tokio::spawn(login::keep(state.login.clone()));
 

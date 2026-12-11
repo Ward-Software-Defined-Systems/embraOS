@@ -1,0 +1,802 @@
+//! The swarm service's watch stream as the swarm page's feed
+//! (embraOS-Epoch-Swarm, experimental): one step, with no I/O, from what
+//! the service says (`embra.swarm`'s `Snapshot` and `WatchEvent`) to what
+//! a page is sent (`embra_tools_core::swarm`).
+//!
+//! Almost every text here was written on another machine, some of it by a
+//! machine that is no member of anything yet: a name in a beacon, a goal
+//! in a charter, the first lines of a message. Each passes
+//! [`embra_tools_core::swarm::shown`] or its kin on the way in, cut to the
+//! feed's bounds, and an id is hex this module wrote. What the brain alone
+//! is told on the same stream (a machine to keep as known, a charter for
+//! its soul) is no page's business and becomes no message.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use embra_common::proto::swarm as wire;
+use embra_tools_core::swarm::{
+    Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot,
+    SwarmMsg, TERM_MAX, Text, This, VerdictView, VerdictWord, WireRow, kind_number, shown, shown_block, shown_name, tasks_of,
+};
+use prost::Message as _;
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// An epoch's id as the consoles show it and as its session is named:
+/// its first twelve hex digits (the brain's `swarm::epoch_id`).
+fn epoch_id(id: &[u8]) -> String {
+    hex(id).chars().take(12).collect()
+}
+
+/// An entry's name on every instance: its author's number and its place
+/// in that member's log (the brain's `swarm::MsgId`).
+fn entry_id(at: &wire::EntryRef) -> String {
+    format!("{}.{}", at.author, at.seq)
+}
+
+/// Where a machine is reached, as an operator reads it and types it after
+/// `/swarm invite`: the address, with the port when it is not the links'
+/// own. Empty for what is no address.
+pub fn address(reach: Option<&wire::Endpoint>) -> String {
+    let Some(reach) = reach else { return String::new() };
+    let ip = match reach.ip.as_slice() {
+        [a, b, c, d] => IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)),
+        bytes => match <[u8; 16]>::try_from(bytes) {
+            Ok(bytes) => IpAddr::V6(Ipv6Addr::from(bytes)),
+            Err(_) => return String::new(),
+        },
+    };
+    let own_port = reach.port == u32::from(embra_boot::swarm::LINK_PORT);
+    match (ip, own_port) {
+        (IpAddr::V4(ip), true) => ip.to_string(),
+        (IpAddr::V4(ip), false) => format!("{ip}:{}", reach.port),
+        (IpAddr::V6(ip), _) => {
+            let scoped = if reach.scope == 0 { ip.to_string() } else { format!("{ip}%{}", reach.scope) };
+            if own_port { scoped } else { format!("[{scoped}]:{}", reach.port) }
+        }
+    }
+}
+
+/// Where another machine reaches this one: each address of its leases,
+/// best route first, with the port its links listen on when that is not
+/// the links' own. Whole addresses only, within a name's room.
+pub fn this_address(leases: &[embra_boot::net_lease::Lease], link_port: u32) -> String {
+    let mut out = String::new();
+    for lease in leases {
+        let one = if link_port == u32::from(embra_boot::swarm::LINK_PORT) || link_port == 0 { lease.ip.clone() } else { format!("{}:{link_port}", lease.ip) };
+        let more = if out.is_empty() { one } else { format!("{out}, {one}") };
+        if more.chars().count() > NAME_MAX {
+            break;
+        }
+        out = more;
+    }
+    out
+}
+
+fn phase(of: i32) -> Phase {
+    match wire::Phase::try_from(of) {
+        Ok(wire::Phase::Idle) => Phase::Idle,
+        Ok(wire::Phase::Forming) => Phase::Forming,
+        Ok(wire::Phase::Invited) => Phase::Invited,
+        Ok(wire::Phase::Running) => Phase::Running,
+        Ok(wire::Phase::Paused) => Phase::Paused,
+        Ok(wire::Phase::Suspended) => Phase::Suspended,
+        Ok(wire::Phase::Ended) => Phase::Ended,
+        // And a phase of a later release: the page waits.
+        Ok(wire::Phase::Starting) | Err(_) => Phase::Starting,
+    }
+}
+
+fn this(this: Option<wire::ThisMachine>, address: &dyn Fn(u32) -> String) -> This {
+    let this = this.unwrap_or_default();
+    This {
+        id: hex(&this.id),
+        name: shown_name(&this.name),
+        address: shown_name(&address(this.link_port)),
+        release: shown_name(&this.release),
+        role: match wire::Role::try_from(this.role) {
+            Ok(wire::Role::Leader) => Role::Leader,
+            Ok(wire::Role::Member) => Role::Member,
+            Ok(wire::Role::None) | Err(_) => Role::None,
+        },
+        n: this.member,
+        open: this.open,
+        held: this.held,
+    }
+}
+
+fn peer(found: wire::FoundPeer) -> Peer {
+    Peer {
+        id: hex(&found.id),
+        name: shown_name(&found.name),
+        address: address(found.reach.as_ref()),
+        release: shown_name(&found.release),
+        // One word, the one that decides what an invitation needs: a
+        // machine in an epoch takes none, a known one needs no code, an
+        // open one takes one with a code.
+        standing: if found.busy {
+            PeerStanding::Busy
+        } else if found.known {
+            PeerStanding::Known
+        } else if found.open {
+            PeerStanding::Open
+        } else {
+            PeerStanding::Found
+        },
+        seen_ms: found.seen_ms,
+    }
+}
+
+/// A soul's judgment as a page shows it. None where none was recorded.
+fn verdict(clearance: Option<wire::Clearance>) -> Option<VerdictView> {
+    let clearance = clearance?;
+    let word = match wire::Verdict::try_from(clearance.verdict) {
+        Ok(wire::Verdict::Allow) => VerdictWord::Allow,
+        Ok(wire::Verdict::Escalate) => VerdictWord::Escalate,
+        Ok(wire::Verdict::Refuse) => VerdictWord::Refuse,
+        Ok(wire::Verdict::Unjudged) => VerdictWord::Unjudged,
+        Ok(wire::Verdict::Unspecified) | Err(_) => return None,
+    };
+    Some(VerdictView {
+        word,
+        reason: shown(&clearance.rationale, REASON_MAX),
+        lines: clearance.soul_lines.iter().take(embra_tools_core::swarm::SOUL_LINES_MAX).map(|line| shown(line, SOUL_LINE_MAX)).collect(),
+        judge: shown_name(&clearance.judge),
+    })
+}
+
+fn member(row: wire::MemberRow) -> Member {
+    Member {
+        n: row.member,
+        id: hex(&row.id),
+        name: shown_name(&row.name),
+        role: if row.leads { Role::Leader } else { Role::Member },
+        link: match wire::MemberLink::try_from(row.link) {
+            Ok(wire::MemberLink::Own) => Link::Own,
+            Ok(wire::MemberLink::Up) => Link::Up,
+            Ok(wire::MemberLink::Out) => Link::Out,
+            Ok(wire::MemberLink::Lost) | Err(_) => Link::Lost,
+        },
+        doing: match wire::BrainState::try_from(row.brain) {
+            Ok(wire::BrainState::Idle) => Doing::Idle,
+            Ok(wire::BrainState::Turn) => Doing::Turn,
+            Ok(wire::BrainState::Tool) => Doing::Tool,
+            Ok(wire::BrainState::Away) | Err(_) => Doing::Away,
+        },
+        turns_hour: row.turns_hour,
+        seen_ms: row.seen_ms,
+        paused: row.paused,
+        says_gone: row.says_gone,
+        forked: row.forked,
+        verdict: verdict(row.clearance),
+    }
+}
+
+fn invitation(row: wire::InvitationRow) -> Invitation {
+    Invitation {
+        peer: hex(&row.peer),
+        name: shown_name(&row.name),
+        address: address(row.reach.as_ref()),
+        code: shown_name(&row.code),
+        asks_code: row.asks_code,
+        standing: match wire::InviteStanding::try_from(row.standing) {
+            Ok(wire::InviteStanding::Pairing) => InviteStanding::Pairing,
+            Ok(wire::InviteStanding::Paired) => InviteStanding::Paired,
+            Ok(wire::InviteStanding::Proposed) => InviteStanding::Proposed,
+            Ok(wire::InviteStanding::Accepted) => InviteStanding::Accepted,
+            Ok(wire::InviteStanding::Declined) => InviteStanding::Declined,
+            Ok(wire::InviteStanding::Failed) => InviteStanding::Failed,
+            Ok(wire::InviteStanding::Calling) | Err(_) => InviteStanding::Calling,
+        },
+        verdict: verdict(row.clearance),
+        why: shown(&row.why, REASON_MAX).text,
+    }
+}
+
+fn frame(frame: wire::Frame) -> FrameView {
+    FrameView {
+        version: frame.version,
+        terms: frame.terms.iter().map(|term| FrameTerm { name: shown(&term.term, TERM_MAX).text, meaning: shown(&term.meaning, MEANING_MAX).text, by: term.by }).collect(),
+        // A kind's number is its look on every page; the service gives
+        // every kind of a frame one, from 1.
+        kinds: frame
+            .kinds
+            .iter()
+            .filter_map(|kind| {
+                Some(FrameKind {
+                    n: kind_number(&kind.name, Some(kind.ordinal))?,
+                    name: shown(&kind.name, TERM_MAX).text,
+                    meaning: shown(&kind.meaning, MEANING_MAX).text,
+                    by: kind.by,
+                    leader_only: kind.may_send == wire::Sender::Leader as i32,
+                    answered: kind.expects_answer,
+                    max_bytes: kind.max_bytes,
+                })
+            })
+            .collect(),
+    }
+}
+
+/// One entry of the logs as a row of the page. None for one without a
+/// place, which the service does not send.
+fn row(entry: wire::WireEntry) -> Option<WireRow> {
+    let at = entry.at?;
+    // The service sends the first bytes of a message: where they end
+    // inside a character, what is left of it is no text.
+    let partial = entry.bytes > entry.preview.len() as u64;
+    let lossy = String::from_utf8_lossy(&entry.preview);
+    let text = shown_block(if partial { lossy.trim_end_matches('\u{FFFD}') } else { &lossy }, PREVIEW_MAX);
+    Some(WireRow {
+        id: entry_id(&at),
+        re: entry.re.as_ref().map(entry_id).unwrap_or_default(),
+        at_ms: entry.at_ms,
+        from: at.author,
+        to: entry.to,
+        n: if entry.work { kind_number(&entry.kind, (entry.ordinal > 0).then_some(entry.ordinal)) } else { None },
+        kind: shown(&entry.kind, TERM_MAX).text,
+        bytes: entry.bytes,
+        text: text.text,
+        // A record of the epoch's own has no text to show, and none is cut.
+        cut: entry.work && (text.cut || partial),
+        refused: shown(&entry.refused, REASON_MAX).text,
+        work: entry.work,
+    })
+}
+
+fn end(outcome: i32) -> End {
+    match wire::Outcome::try_from(outcome) {
+        Ok(wire::Outcome::Satisfied) => End::Satisfied,
+        Ok(wire::Outcome::Broken) => End::Broken,
+        Ok(wire::Outcome::Voided) => End::Voided,
+        Ok(wire::Outcome::Unspecified) | Err(_) => End::None,
+    }
+}
+
+/// The epoch of a page: the one this instance is in as the service tells
+/// of it, or, while one is formed, the one the charter before this
+/// instance proposes.
+fn epoch(info: Option<wire::EpochInfo>, charter: Option<&wire::Charter>) -> Option<Epoch> {
+    if let Some(info) = info {
+        return Some(Epoch {
+            id: epoch_id(&info.id),
+            name: shown_name(&info.name),
+            goal: shown_block(&info.goal, GOAL_MAX),
+            leader: info.leader,
+            order: info.order,
+            term: info.term,
+            bound: info.bound,
+            started_ms: info.started_ms,
+            ended_ms: info.ended_ms,
+            end: end(info.end),
+            reason: shown(&info.reason, REASON_MAX),
+        });
+    }
+    let charter = charter?;
+    Some(Epoch {
+        id: epoch_id(&charter.epoch_id),
+        name: shown_name(&charter.name),
+        goal: shown_block(&charter.goal, GOAL_MAX),
+        leader: charter.order.first().copied().unwrap_or_default(),
+        order: charter.order.clone(),
+        bound: charter.turn_bound,
+        started_ms: charter.formed_wall_ms,
+        ..Epoch::default()
+    })
+}
+
+/// A charter as an operator reads it before joining: the epoch, its goal,
+/// the bound, each member with the machine and the soul it joins as, the
+/// order the lead passes in, and the leader's first frame. The record
+/// itself is the bytes the members sign; this is a reading of them.
+fn charter_lines(charter: &wire::Charter) -> String {
+    let name_of = |member: u32| charter.members.get(member as usize).map_or_else(|| "?".to_string(), |member| shown_name(&member.instance));
+    let mut text = format!(
+        "Epoch \"{}\" ({})\nGoal: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nMembers:",
+        shown_name(&charter.name),
+        epoch_id(&charter.epoch_id),
+        shown(&charter.goal, GOAL_MAX).text,
+        charter.turn_bound
+    );
+    for (number, member) in charter.members.iter().enumerate() {
+        let short = |bytes: &[u8]| hex(bytes).chars().take(16).collect::<String>();
+        text.push_str(&format!("\n  {number}  {}  machine {}  soul {}", shown_name(&member.instance), short(&member.ca_key_sha256), short(&member.soul_sha256)));
+    }
+    text.push_str(&format!("\nThe lead passes in this order: {}", charter.order.iter().map(|member| name_of(*member)).collect::<Vec<_>>().join(", ")));
+    let frame = charter.frame.clone().unwrap_or_default();
+    text.push_str(&format!("\nFrame, version {}:", frame.version));
+    if frame.terms.is_empty() && frame.kinds.is_empty() {
+        text.push_str(" no shared term and no kind of message beyond the built-in ones.");
+    }
+    for term in &frame.terms {
+        text.push_str(&format!("\n- term {}: {}", shown(&term.term, TERM_MAX).text, shown(&term.meaning, MEANING_MAX).text));
+    }
+    for kind in &frame.kinds {
+        text.push_str(&format!(
+            "\n- kind {} (from {}; {}; at most {} bytes): {}",
+            shown(&kind.name, TERM_MAX).text,
+            if kind.may_send == wire::Sender::Leader as i32 { "the leader" } else { "anyone" },
+            if kind.expects_answer { "answered" } else { "not answered" },
+            kind.max_bytes,
+            shown(&kind.meaning, MEANING_MAX).text
+        ));
+    }
+    text
+}
+
+/// The charter the service holds for this instance, read: the record for
+/// the epoch's facts, and its text for the page. Bytes that are no
+/// charter are said to be none.
+fn charter(bytes: &[u8]) -> (Option<wire::Charter>, Text) {
+    if bytes.is_empty() {
+        return (None, Text::default());
+    }
+    match wire::Charter::decode(bytes) {
+        Ok(charter) => {
+            let text = shown_block(&charter_lines(&charter), CHARTER_MAX);
+            (Some(charter), text)
+        }
+        Err(_) => (None, shown("The charter before this instance does not read.", CHARTER_MAX)),
+    }
+}
+
+fn can(words: &[String]) -> Vec<String> {
+    words.iter().map(|word| shown_name(word)).collect()
+}
+
+/// A snapshot of the service's as the page's. `address` says where this
+/// machine is reached, given the port its links listen on.
+pub fn snapshot_msg(snapshot: wire::Snapshot, address: &dyn Fn(u32) -> String) -> SwarmMsg {
+    let (record, text) = charter(&snapshot.charter);
+    let rows: Vec<WireRow> = snapshot.wire.into_iter().filter_map(row).collect();
+    SwarmMsg::Snapshot(Box::new(Snapshot {
+        seq: snapshot.seq,
+        now_ms: snapshot.now_ms,
+        phase: phase(snapshot.phase),
+        this: this(snapshot.this, address),
+        peers: snapshot.peers.into_iter().map(peer).collect(),
+        epoch: epoch(snapshot.epoch, record.as_ref()),
+        members: snapshot.members.into_iter().map(member).collect(),
+        invitations: snapshot.invitations.into_iter().map(invitation).collect(),
+        charter: text,
+        note: shown(&snapshot.note, REASON_MAX),
+        tasks: tasks_of(&rows),
+        tasks_dropped: 0,
+        frame: frame(snapshot.frame.unwrap_or_default()),
+        wire: rows,
+        wire_dropped: snapshot.wire_dropped,
+        can: can(&snapshot.can),
+    }))
+}
+
+/// One change as the page's message. None for a change with nothing in
+/// it, and for the two the service tells the brain alone.
+pub fn event_msg(event: wire::WatchEvent, address: &dyn Fn(u32) -> String) -> Option<SwarmMsg> {
+    use wire::watch_event::Change;
+    let (seq, at_ms) = (event.seq, event.at_ms);
+    Some(match event.change? {
+        Change::Peer(found) => SwarmMsg::Peer { seq, at_ms, peer: peer(found) },
+        Change::PeerGone(id) => SwarmMsg::PeerGone { seq, at_ms, id: hex(&id) },
+        Change::Invitation(row) => SwarmMsg::Invitation { seq, at_ms, invitation: invitation(row) },
+        Change::Member(row) => SwarmMsg::Member { seq, at_ms, member: member(row) },
+        Change::Epoch(change) => {
+            let (record, text) = charter(&change.charter);
+            SwarmMsg::Epoch { seq, at_ms, phase: phase(change.phase), this: this(change.this, address), epoch: epoch(change.epoch, record.as_ref()), charter: text, note: shown(&change.note, REASON_MAX) }
+        }
+        Change::Entry(entry) => SwarmMsg::Message { seq, at_ms, row: row(entry)? },
+        Change::Frame(new) => SwarmMsg::Frame { seq, at_ms, frame: frame(new) },
+        Change::Can(list) => SwarmMsg::Can { seq, at_ms, can: can(&list.can) },
+        // The brain's: a machine it keeps as known, and a charter its
+        // soul is asked about.
+        Change::Paired(_) | Change::Charter(_) => return None,
+    })
+}
+
+/// One frame of the watch stream as the page's message.
+pub fn frame_to_msg(frame: wire::WatchFrame, address: &dyn Fn(u32) -> String) -> Option<SwarmMsg> {
+    match frame.frame? {
+        wire::watch_frame::Frame::Snapshot(snapshot) => Some(snapshot_msg(snapshot, address)),
+        wire::watch_frame::Frame::Event(event) => event_msg(event, address),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use embra_tools_core::swarm::{Feed, Task, TaskState};
+
+    fn at(author: u32, seq: u64) -> Option<wire::EntryRef> {
+        Some(wire::EntryRef { author, seq })
+    }
+
+    fn v4(ip: [u8; 4], port: u32) -> Option<wire::Endpoint> {
+        Some(wire::Endpoint { ip: ip.to_vec(), scope: 0, port })
+    }
+
+    fn nowhere(_port: u32) -> String {
+        String::new()
+    }
+
+    pub(crate) fn charter_of(members: &[&str]) -> wire::Charter {
+        wire::Charter {
+            epoch_id: vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            name: "atlas".into(),
+            goal: "Map the three archives\nand say where they disagree.".into(),
+            members: members
+                .iter()
+                .enumerate()
+                .map(|(n, name)| wire::Member { instance: (*name).into(), ca_key_sha256: vec![0xa0 + n as u8; 32], ca_certificate: vec![1, 2, 3], soul_sha256: vec![0x50 + n as u8; 32] })
+                .collect(),
+            order: (0..members.len() as u32).collect(),
+            turn_bound: 12,
+            frame: Some(wire::Frame {
+                version: 0,
+                terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "the cache hypothesis".into(), by: 0 }],
+                kinds: vec![wire::KindDecl { name: "challenge".into(), may_send: wire::Sender::Any as i32, expects_answer: true, max_bytes: 4096, meaning: "a finding is disputed".into(), ordinal: 1, by: 0 }],
+            }),
+            formed_wall_ms: 1_784_505_000_000,
+        }
+    }
+
+    fn clearance(verdict: wire::Verdict) -> Option<wire::Clearance> {
+        Some(wire::Clearance { verdict: verdict as i32, rationale: "Within what this soul allows.".into(), soul_lines: vec!["I keep my operator's data.".into()], judge: "anthropic claude".into(), judged_wall_ms: 5 })
+    }
+
+    /// A running epoch of three, as the service of member 0 tells of it.
+    pub(crate) fn running() -> wire::Snapshot {
+        let charter = charter_of(&["Embra", "Aspen", "Cerulean"]);
+        let member = |n: u32, name: &str, link: wire::MemberLink, brain: wire::BrainState| wire::MemberRow {
+            member: n,
+            id: vec![0xa0 + n as u8; 32],
+            name: name.into(),
+            leads: n == 0,
+            link: link as i32,
+            brain: brain as i32,
+            paused: false,
+            turns_hour: n,
+            seen_ms: 1_784_505_599_000,
+            says_gone: false,
+            forked: false,
+            clearance: clearance(if n == 2 { wire::Verdict::Unjudged } else { wire::Verdict::Allow }),
+        };
+        wire::Snapshot {
+            seq: 41,
+            now_ms: 1_784_505_600_000,
+            phase: wire::Phase::Running as i32,
+            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347 }),
+            peers: vec![wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500 }],
+            epoch: Some(wire::EpochInfo {
+                id: charter.epoch_id.clone(),
+                name: "atlas".into(),
+                goal: charter.goal.clone(),
+                leader: 0,
+                order: vec![0, 1, 2],
+                term: 1,
+                bound: 12,
+                started_ms: 1_784_505_000_000,
+                ended_ms: 0,
+                end: wire::Outcome::Unspecified as i32,
+                reason: String::new(),
+                paused: false,
+                frame_version: 1,
+                left: false,
+            }),
+            members: vec![
+                member(0, "Embra", wire::MemberLink::Own, wire::BrainState::Turn),
+                member(1, "Aspen", wire::MemberLink::Up, wire::BrainState::Tool),
+                member(2, "Cerulean", wire::MemberLink::Lost, wire::BrainState::Away),
+            ],
+            invitations: Vec::new(),
+            charter: charter.encode_to_vec(),
+            frame: Some(wire::Frame { version: 1, ..charter.frame.clone().unwrap() }),
+            wire: vec![
+                wire::WireEntry { at: at(0, 1), at_ms: 1, to: Vec::new(), kind: "key".into(), ordinal: 0, re: None, bytes: 311, preview: Vec::new(), refused: String::new(), work: false, term: 1 },
+                wire::WireEntry {
+                    at: at(0, 3),
+                    at_ms: 1_784_505_100_000,
+                    to: vec![1],
+                    kind: "task".into(),
+                    ordinal: 0,
+                    re: None,
+                    bytes: 24,
+                    preview: b"Compare the two archives".to_vec(),
+                    refused: String::new(),
+                    work: true,
+                    term: 1,
+                },
+                wire::WireEntry {
+                    at: at(1, 4),
+                    at_ms: 1_784_505_200_000,
+                    to: vec![0],
+                    kind: "report".into(),
+                    ordinal: 0,
+                    re: at(0, 3),
+                    bytes: 28,
+                    preview: b"They differ in three places.".to_vec(),
+                    refused: String::new(),
+                    work: true,
+                    term: 1,
+                },
+            ],
+            wire_dropped: 7,
+            can: vec!["void".into(), "pause".into(), "expel".into()],
+            note: String::new(),
+        }
+    }
+
+    fn snapshot_of(snapshot: wire::Snapshot) -> Snapshot {
+        match snapshot_msg(snapshot, &|port| format!("192.0.2.110:{port}")) {
+            SwarmMsg::Snapshot(snapshot) => *snapshot,
+            other => panic!("a snapshot: {other:?}"),
+        }
+    }
+
+    /// What the service says of a running epoch is what the page is sent:
+    /// members by their numbers, ids in hex, the entries by their names,
+    /// and the tasks the entries tell of.
+    #[test]
+    fn a_snapshot_of_the_service_is_the_pages_snapshot() {
+        let page = snapshot_of(running());
+        assert_eq!((page.seq, page.now_ms, page.phase), (41, 1_784_505_600_000, Phase::Running));
+        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false });
+        assert_eq!(page.peers, [Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500 }]);
+        let epoch = page.epoch.as_ref().unwrap();
+        assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.term, epoch.bound), ("3f9a1c2e77b0", "atlas", 0, &[0, 1, 2][..], 1, 12));
+        assert_eq!(epoch.goal.text, "Map the three archives\nand say where they disagree.", "a goal keeps its lines");
+        assert_eq!((epoch.started_ms, epoch.ended_ms, epoch.end), (1_784_505_000_000, 0, End::None));
+
+        let rows: Vec<_> = page.members.iter().map(|member| (member.n, member.name.as_str(), member.role, member.link, member.doing, member.turns_hour)).collect();
+        assert_eq!(rows, [(0, "Embra", Role::Leader, Link::Own, Doing::Turn, 0), (1, "Aspen", Role::Member, Link::Up, Doing::Tool, 1), (2, "Cerulean", Role::Member, Link::Lost, Doing::Away, 2)]);
+        assert_eq!(page.members[1].id, "a1".repeat(32));
+        let verdict = page.members[1].verdict.as_ref().unwrap();
+        assert_eq!((verdict.word, verdict.reason.text.as_str(), verdict.lines[0].text.as_str(), verdict.judge.as_str()), (VerdictWord::Allow, "Within what this soul allows.", "I keep my operator's data.", "anthropic claude"));
+        assert_eq!(page.members[2].verdict.as_ref().unwrap().word, VerdictWord::Unjudged, "a member nobody judged for is shown as that");
+        // A record with no judgment in it is shown as none, never as a refusal.
+        let mut unsaid = running();
+        unsaid.members[1].clearance = Some(wire::Clearance::default());
+        unsaid.members[2].clearance = None;
+        let unsaid = snapshot_of(unsaid);
+        assert_eq!((unsaid.members[1].verdict.clone(), unsaid.members[2].verdict.clone()), (None, None));
+
+        let entries: Vec<_> = page.wire.iter().map(|row| (row.id.as_str(), row.re.as_str(), row.from, row.to.as_slice(), row.kind.as_str(), row.n, row.work, row.text.as_str(), row.cut)).collect();
+        assert_eq!(
+            entries,
+            [
+                ("0.1", "", 0, &[][..], "key", None, false, "", false),
+                ("0.3", "", 0, &[1][..], "task", Some(0), true, "Compare the two archives", false),
+                ("1.4", "0.3", 1, &[0][..], "report", Some(4), true, "They differ in three places.", false),
+            ]
+        );
+        assert_eq!(page.wire_dropped, 7);
+        assert_eq!(page.tasks, [Task { id: "0.3".into(), title: "Compare the two archives".into(), to: vec![1], state: TaskState::Reported, at_ms: 1_784_505_100_000 }]);
+        assert_eq!((page.frame.version, page.frame.terms.len(), page.frame.kinds.len()), (1, 1, 1));
+        assert_eq!(page.frame.kinds[0], FrameKind { n: 8, name: "challenge".into(), meaning: "a finding is disputed".into(), by: 0, leader_only: false, answered: true, max_bytes: 4096 });
+        assert_eq!(page.can, ["void", "pause", "expel"]);
+        assert!(page.invitations.is_empty());
+
+        let charter = &page.charter.text;
+        for line in [
+            "Epoch \"atlas\" (3f9a1c2e77b0)",
+            "Goal: Map the three archives and say where they disagree.",
+            "Bound: 12 swarm turns an hour for each instance; work past it waits",
+            "  1  Aspen  machine a1a1a1a1a1a1a1a1  soul 5151515151515151",
+            "The lead passes in this order: Embra, Aspen, Cerulean",
+            "- term K7: the cache hypothesis",
+            "- kind challenge (from anyone; answered; at most 4096 bytes): a finding is disputed",
+        ] {
+            assert!(charter.lines().any(|have| have == line), "{line:?} in:\n{charter}");
+        }
+    }
+
+    /// While an epoch is formed the service tells of no epoch yet: the
+    /// page's is the one the charter proposes, so that an invited
+    /// operator sees what is asked of the instance.
+    #[test]
+    fn while_an_epoch_is_formed_the_pages_epoch_is_the_charters() {
+        let charter = charter_of(&["Embra", "Aspen"]);
+        let mut invited = wire::Snapshot {
+            seq: 9,
+            phase: wire::Phase::Invited as i32,
+            this: Some(wire::ThisMachine { id: vec![0xa1; 32], name: "Aspen".into(), link_port: 3447, open: true, ..Default::default() }),
+            invitations: vec![wire::InvitationRow {
+                peer: vec![0xa0; 32],
+                name: "Embra".into(),
+                reach: v4([192, 0, 2, 110], 3347),
+                code: "042917".into(),
+                asks_code: true,
+                standing: wire::InviteStanding::Proposed as i32,
+                clearance: clearance(wire::Verdict::Escalate),
+                why: String::new(),
+            }],
+            charter: charter.encode_to_vec(),
+            can: vec!["decline".into(), "accept".into(), "code".into()],
+            ..Default::default()
+        };
+        let page = snapshot_of(invited.clone());
+        assert_eq!(page.phase, Phase::Invited);
+        assert_eq!((page.this.role, page.this.open, page.this.address.as_str()), (Role::None, true, "192.0.2.110:3447"));
+        let epoch = page.epoch.as_ref().expect("the charter's epoch");
+        assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.bound, epoch.started_ms, epoch.term), ("3f9a1c2e77b0", "atlas", 0, &[0, 1][..], 12, 1_784_505_000_000, 0));
+        assert!(page.members.is_empty(), "nobody is a member before the epoch starts");
+        let row = &page.invitations[0];
+        assert_eq!((row.peer.as_str(), row.name.as_str(), row.address.as_str(), row.code.as_str(), row.asks_code, row.standing), ("a0".repeat(32).as_str(), "Embra", "192.0.2.110", "042917", true, InviteStanding::Proposed));
+        assert_eq!(row.verdict.as_ref().unwrap().word, VerdictWord::Escalate);
+        assert!(page.charter.text.starts_with("Epoch \"atlas\""));
+
+        // No charter yet: no epoch. Bytes that are none: said, and no epoch.
+        invited.charter = Vec::new();
+        let page = snapshot_of(invited.clone());
+        assert_eq!((page.epoch, page.charter), (None, Text::default()));
+        invited.charter = vec![0xff, 0xff, 0xff];
+        let page = snapshot_of(invited);
+        assert_eq!((page.epoch, page.charter.text.as_str()), (None, "The charter before this instance does not read."));
+    }
+
+    /// Each change of the service's is one message of the page's with the
+    /// change's number, and folds into the state a snapshot would give.
+    #[test]
+    fn each_change_of_the_service_is_one_message_and_the_brains_two_are_none() {
+        use wire::watch_event::Change;
+        let event = |seq: u64, change: Change| wire::WatchEvent { seq, at_ms: 1_784_505_600_000 + seq, change: Some(change) };
+        let mut feed = Feed::default();
+        assert!(feed.apply(snapshot_msg(running(), &nowhere)));
+
+        let mut aspen = running().members[1].clone();
+        aspen.brain = wire::BrainState::Idle as i32;
+        aspen.paused = true;
+        let changes = vec![
+            event(42, Change::Member(aspen)),
+            event(43, Change::Peer(wire::FoundPeer { id: vec![0xe5; 32], name: "Echo".into(), reach: v4([10, 0, 2, 15], 3447), known: true, open: true, ..Default::default() })),
+            event(44, Change::PeerGone(vec![0xd4; 32])),
+            event(45, Change::Can(wire::CanList { can: vec!["void".into(), "resume".into(), "expel".into()] })),
+            event(
+                46,
+                Change::Entry(wire::WireEntry { at: at(2, 2), at_ms: 9, to: Vec::new(), kind: "challenge".into(), ordinal: 1, re: at(1, 4), bytes: 5, preview: b"Which".to_vec(), refused: String::new(), work: true, term: 1 }),
+            ),
+            event(47, Change::Frame(wire::Frame { version: 2, terms: Vec::new(), kinds: Vec::new() })),
+        ];
+        let tags: Vec<String> = changes
+            .into_iter()
+            .map(|change| {
+                let msg = event_msg(change, &nowhere).expect("a message");
+                let tag = serde_json::to_value(&msg).unwrap()["t"].as_str().unwrap().to_string();
+                assert!(feed.apply(msg), "{tag}");
+                tag
+            })
+            .collect();
+        assert_eq!(tags, ["member", "peer", "peer_gone", "can", "message", "frame"]);
+        let state = &feed.state;
+        assert_eq!((state.seq, state.now_ms), (47, 1_784_505_600_047));
+        assert_eq!((state.members[1].doing, state.members[1].paused), (Doing::Idle, true));
+        assert_eq!(state.peers.iter().map(|peer| (peer.name.as_str(), peer.address.as_str(), peer.standing)).collect::<Vec<_>>(), [("Echo", "10.0.2.15:3447", PeerStanding::Known)]);
+        // A machine's one word is what an invitation to it needs: none is taken in an epoch, a known one needs no code.
+        let standing = |busy: bool, known: bool, open: bool| peer(wire::FoundPeer { busy, known, open, ..Default::default() }).standing;
+        assert_eq!(
+            [standing(true, true, true), standing(true, false, false), standing(false, true, true), standing(false, true, false), standing(false, false, true), standing(false, false, false)],
+            [PeerStanding::Busy, PeerStanding::Busy, PeerStanding::Known, PeerStanding::Known, PeerStanding::Open, PeerStanding::Found]
+        );
+        assert_eq!(state.can, ["void", "resume", "expel"]);
+        let last = state.wire.last().unwrap();
+        assert_eq!((last.id.as_str(), last.re.as_str(), last.kind.as_str(), last.n, last.to.as_slice()), ("2.2", "1.4", "challenge", Some(8), &[][..]), "a declared kind has the number its frame gave it");
+        assert_eq!(state.frame.version, 2);
+
+        // The epoch pauses, then ends and is dismissed.
+        let mut paused = running().epoch.unwrap();
+        paused.paused = true;
+        let change = wire::EpochChange { phase: wire::Phase::Paused as i32, this: running().this, epoch: Some(paused), charter: running().charter, note: String::new() };
+        assert!(feed.apply(event_msg(event(48, Change::Epoch(change)), &nowhere).unwrap()));
+        assert_eq!((feed.state.phase, feed.state.members.len(), feed.state.wire.len()), (Phase::Paused, 3, 4));
+        let gone = wire::EpochChange { phase: wire::Phase::Idle as i32, this: None, epoch: None, charter: Vec::new(), note: "Its operator voided it.".into() };
+        assert!(feed.apply(event_msg(event(49, Change::Epoch(gone)), &nowhere).unwrap()));
+        assert_eq!((feed.state.phase, feed.state.epoch.clone(), feed.state.note.text.as_str()), (Phase::Idle, None, "Its operator voided it."));
+        assert!(feed.state.members.is_empty() && feed.state.wire.is_empty());
+
+        // What the brain alone is told is no page's message, and neither is a change with nothing in it.
+        let paired = Change::Paired(wire::PairedMachine { id: vec![1; 32], name: "Echo".into(), ca_certificate: vec![9; 400] });
+        let before = Change::Charter(wire::CharterBefore { charter: running().charter, member: 1, leads: false });
+        assert_eq!(event_msg(event(50, paired), &nowhere), None);
+        assert_eq!(event_msg(event(51, before), &nowhere), None);
+        assert_eq!(event_msg(wire::WatchEvent { seq: 52, at_ms: 1, change: None }, &nowhere), None);
+        assert_eq!(frame_to_msg(wire::WatchFrame { frame: None }, &nowhere), None);
+        let framed = wire::WatchFrame { frame: Some(wire::watch_frame::Frame::Snapshot(running())) };
+        assert!(matches!(frame_to_msg(framed, &nowhere), Some(SwarmMsg::Snapshot(_))));
+    }
+
+    /// Whatever another machine put in a name, a goal, a reason or a
+    /// message reaches the page as plain text within the feed's bounds:
+    /// no control character, nothing that turns the direction of what
+    /// follows, and a preview that ends inside a character ends before
+    /// it.
+    #[test]
+    fn text_from_another_machine_reaches_the_page_plain_and_within_its_bounds() {
+        let hostile = "As\u{202E}pen\u{1b}[2J\u{0}\u{200B}";
+        let mut snapshot = running();
+        snapshot.members[1].name = hostile.to_string();
+        snapshot.members[1].clearance = Some(wire::Clearance {
+            verdict: wire::Verdict::Escalate as i32,
+            rationale: format!("{hostile}{}", "r".repeat(2_000)),
+            soul_lines: (0..40).map(|_| format!("{hostile}{}", "l".repeat(900))).collect(),
+            judge: "j".repeat(300),
+            judged_wall_ms: 1,
+        });
+        snapshot.peers[0].name = "n".repeat(500);
+        snapshot.epoch.as_mut().unwrap().goal = format!("{hostile}\n{}", "g".repeat(5_000));
+        snapshot.epoch.as_mut().unwrap().reason = "\u{2066}because\u{2069}".to_string();
+        snapshot.note = "\r\nnote\u{FEFF}".to_string();
+        snapshot.can = vec!["pa\u{1b}use".into()];
+        // A message cut by the service inside its last character.
+        let wide = "語".repeat(700);
+        let preview = wide.as_bytes()[..2_048].to_vec();
+        assert!(std::str::from_utf8(&preview).is_err(), "the cut is inside a character");
+        snapshot.wire[1].preview = preview;
+        snapshot.wire[1].bytes = wide.len() as u64;
+        // And one of wider characters, which the service cut inside a
+        // character before the page's own bound: an entry of the epoch's
+        // own is given a text for it.
+        let faces = format!("a{}", "😀".repeat(600));
+        snapshot.wire[0] = wire::WireEntry { at: at(2, 9), kind: "finding".into(), bytes: faces.len() as u64, preview: faces.as_bytes()[..2_048].to_vec(), work: true, ..Default::default() };
+        snapshot.wire[2].kind = format!("re\u{202E}port{}", "k".repeat(200));
+        snapshot.wire[2].refused = format!("{hostile}{}", "w".repeat(2_000));
+        snapshot.wire[2].preview = b"line one\r\nline\ttwo\x1b[2J".to_vec();
+
+        let page = snapshot_of(snapshot);
+        let member = &page.members[1];
+        assert_eq!(member.name, "Aspen[2J");
+        let verdict = member.verdict.as_ref().unwrap();
+        assert!(verdict.reason.text.starts_with("Aspen[2Jrrr") && verdict.reason.text.chars().count() == REASON_MAX && verdict.reason.cut);
+        assert_eq!(verdict.lines.len(), embra_tools_core::swarm::SOUL_LINES_MAX);
+        assert!(verdict.lines.iter().all(|line| line.text.chars().count() == SOUL_LINE_MAX && line.cut));
+        assert_eq!(verdict.judge.chars().count(), NAME_MAX);
+        assert_eq!(page.peers[0].name.chars().count(), NAME_MAX);
+        let epoch = page.epoch.as_ref().unwrap();
+        assert!(epoch.goal.text.starts_with("Aspen[2J\nggg") && epoch.goal.text.chars().count() == GOAL_MAX && epoch.goal.cut);
+        assert_eq!((epoch.reason.text.as_str(), page.note.text.as_str(), page.can[0].as_str()), ("because", " note", "pause"));
+
+        let cut = &page.wire[1];
+        assert_eq!((cut.text.chars().count(), cut.cut, cut.bytes), (PREVIEW_MAX, true, wide.len() as u64));
+        assert!(cut.text.chars().all(|c| c == '語'), "no replacement mark where the service's cut fell");
+        let short = &page.wire[0];
+        assert_eq!((short.text.chars().count(), short.cut, short.bytes), (512, true, faces.len() as u64), "the whole characters of the service's 2048 bytes");
+        assert!(short.text.starts_with("a😀") && short.text.ends_with('😀') && !short.text.contains('\u{FFFD}'), "what is left of a character is no text");
+        let odd = &page.wire[2];
+        assert_eq!(odd.text, "line one\nline two[2J");
+        assert_eq!((odd.kind.chars().count(), odd.kind.starts_with("reportkkk")), (TERM_MAX, true));
+        assert!(odd.refused.starts_with("Aspen[2Jwww") && odd.refused.chars().count() == REASON_MAX);
+        assert_eq!(odd.n, None, "a kind that no frame declares has no number");
+        for text in [&page.charter.text, &epoch.goal.text, &verdict.reason.text, &odd.text, &odd.refused, &member.name] {
+            assert!(!text.chars().any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{FEFF}')), "{text:?}");
+        }
+    }
+
+    /// An address reads as an operator types it after `/swarm invite`:
+    /// the port only where it is not the links' own; this machine's are
+    /// its leases', whole and within a name's room.
+    #[test]
+    fn an_address_is_shown_as_it_is_typed_for_an_invitation() {
+        assert_eq!(address(v4([192, 0, 2, 112], 3347).as_ref()), "192.0.2.112");
+        assert_eq!(address(v4([10, 0, 2, 15], 3447).as_ref()), "10.0.2.15:3447");
+        let mut v6 = vec![0u8; 16];
+        v6[0] = 0xfe;
+        v6[1] = 0x80;
+        v6[15] = 1;
+        assert_eq!(address(Some(&wire::Endpoint { ip: v6.clone(), scope: 3, port: 3347 })), "fe80::1%3");
+        assert_eq!(address(Some(&wire::Endpoint { ip: v6, scope: 0, port: 3447 })), "[fe80::1]:3447");
+        assert_eq!(address(Some(&wire::Endpoint { ip: vec![1, 2, 3], scope: 0, port: 3347 })), "");
+        assert_eq!(address(None), "");
+
+        use embra_boot::net_lease::parse;
+        let lease = |card: &str, ip: &str| parse(&format!("interface={card}\nip={ip}\nmask=24\nmetric=102\nsource=static\n")).unwrap();
+        let leases = [lease("eth0", "10.20.0.5"), lease("eth1", "192.168.1.42")];
+        assert_eq!(this_address(&leases, 3347), "10.20.0.5, 192.168.1.42");
+        assert_eq!(this_address(&leases, 3447), "10.20.0.5:3447, 192.168.1.42:3447");
+        assert_eq!(this_address(&[], 3347), "");
+        let many: Vec<_> = (0..9).map(|n| lease(&format!("eth{n}"), &format!("192.168.100.10{n}"))).collect();
+        let shown = this_address(&many, 3347);
+        assert!(shown.chars().count() <= NAME_MAX && shown.ends_with("192.168.100.102"), "whole addresses only: {shown}");
+    }
+}

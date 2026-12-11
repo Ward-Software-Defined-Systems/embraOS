@@ -312,20 +312,21 @@ mod gate_tests {
     /// role back the same way.
     #[test]
     fn a_chat_client_that_takes_over_makes_the_terminals_writer_an_observer() {
-        use crate::chat_bridge::{ChatAction, ClientMsg, chat_action};
+        use crate::chat_bridge::{ChatAction, ClientMsg, OBSERVER_REFUSAL, Seat, chat_action};
         let arb = Arbiter::new();
         let (terminal, _terminal_rx) = arb.connect();
         let (chat, _chat_rx) = arb.connect();
         let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
         assert_eq!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), arb.is_writer(terminal)), TerminalAction::Write(b"x".to_vec()));
-        assert_eq!(chat_action(&msg(), arb.is_writer(chat)), ChatAction::Refuse, "the chat page observes");
-        assert_eq!(chat_action(&ClientMsg::Takeover, arb.is_writer(chat)), ChatAction::Takeover);
+        let seat = |arb: &Arbiter| Seat::Console { writer: arb.is_writer(chat) };
+        assert_eq!(chat_action(&msg(), seat(&arb)), ChatAction::Refuse(OBSERVER_REFUSAL), "the chat page observes");
+        assert_eq!(chat_action(&ClientMsg::Takeover, seat(&arb)), ChatAction::Takeover);
         arb.takeover(chat);
-        assert_eq!(chat_action(&msg(), arb.is_writer(chat)), ChatAction::Forward);
+        assert_eq!(chat_action(&msg(), seat(&arb)), ChatAction::Forward);
         assert_eq!(terminal_action(TerminalFrame::Binary(b"x".to_vec()), arb.is_writer(terminal)), TerminalAction::Nothing);
         assert_eq!(terminal_action(TerminalFrame::Control(ClientControl::Takeover), arb.is_writer(terminal)), TerminalAction::Takeover);
         arb.takeover(terminal);
-        assert_eq!(chat_action(&msg(), arb.is_writer(chat)), ChatAction::Refuse);
+        assert_eq!(chat_action(&msg(), seat(&arb)), ChatAction::Refuse(OBSERVER_REFUSAL));
         // A chat page that leaves while it writes frees the role, as a terminal does.
         arb.takeover(chat);
         arb.disconnect(chat);

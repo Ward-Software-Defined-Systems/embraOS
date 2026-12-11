@@ -994,6 +994,12 @@ impl Node {
                     }
                 } else {
                     can.extend(["leave", "promote", "void"]);
+                    // A member's operator holds its own instance's swarm
+                    // turns, and gives them back: the brain says which
+                    // it is, and without a brain neither is offered.
+                    if let Some(report) = &self.brain {
+                        can.push(if report.paused { "resume" } else { "pause" });
+                    }
                 }
             }
         }
@@ -1433,8 +1439,30 @@ mod tests {
             assert_eq!(links[machine], MemberLink::Own);
             assert!(snapshot.members.iter().all(|row| row.clearance.as_ref().is_some_and(|clearance| clearance.verdict == SoulVerdict::Allow as i32)));
             assert!(town.node(machine).member().unwrap().sealing().is_some(), "the bus has its key at {machine}");
-            assert_eq!(snapshot.can, if machine == 0 { vec!["void", "pause", "expel"] } else { vec!["leave", "promote", "void"] });
+            assert_eq!(snapshot.can, if machine == 0 { vec!["void", "pause", "expel"] } else { vec!["leave", "promote", "void", "pause"] });
         }
+        // A member's operator holds its own instance's swarm turns: its
+        // page offers to give them back, and the leader's is not asked.
+        // With no brain there is nobody to hold or to free.
+        for (report, phase, can) in [
+            (Some(BrainReport { state: BrainState::Idle, paused: true, turns_this_hour: 0 }), Phase::Suspended, vec!["leave", "promote", "void", "resume"]),
+            (None, Phase::Suspended, vec!["leave", "promote", "void"]),
+            (Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }), Phase::Running, vec!["leave", "promote", "void", "pause"]),
+        ] {
+            let (now, wall) = (Time(town.now), town.wall());
+            let mut outs = Vec::new();
+            town.nodes[2].as_mut().unwrap().brain(report, now, wall, &mut outs);
+            town.act(2, outs);
+            town.run(100);
+            let snapshot = town.snapshot(2);
+            assert_eq!((Phase::try_from(snapshot.phase), &snapshot.can), (Ok(phase), &can.into_iter().map(str::to_string).collect::<Vec<_>>()));
+            let told = town.watched[2].iter().rev().find_map(|event| match &event.change {
+                Some(Change::Can(list)) => Some(list.can.clone()),
+                _ => None,
+            });
+            assert_eq!(told, Some(snapshot.can), "a watcher is told when what may be done changes");
+        }
+        assert_eq!(town.snapshot(0).can, ["void", "pause", "expel"]);
 
         let task = town.send(0, frame::TASK, &[1], b"Compare the two archives.").unwrap();
         town.run(500);

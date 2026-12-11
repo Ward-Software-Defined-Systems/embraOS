@@ -81,7 +81,7 @@ fn routes() -> Vec<(Method, String)> {
 
 /// The two doors, each with the routes of its router.
 fn doors() -> [(Door, Vec<(Method, String)>); 2] {
-    [(Door::Console, routes()), (Door::Swarm, routes_of("swarm_router", 12))]
+    [(Door::Console, routes()), (Door::Swarm, routes_of("swarm_router", 14))]
 }
 
 /// Every route of one of `server.rs`'s two routers with its first method,
@@ -470,12 +470,21 @@ async fn a_feed_socket_ends_when_its_session_does() {
 
     let (state, hash) = state_with(Some(Idle::After(30)));
     let gate = state.login.clone();
-    let app = crate::server::router(state);
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = tcp.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(tcp, app.into_make_service_with_connect_info::<Peer>()).await });
     let hash = hash.unwrap();
-    for route in ["/ws/activity", "/ws/tools", "/ws/terminal"] {
+    // Each door's sockets, over a listener of its own.
+    let mut servers = Vec::new();
+    let mut sockets = Vec::new();
+    for (door, routes) in [(Door::Console, vec!["/ws/activity", "/ws/tools", "/ws/terminal"]), (Door::Swarm, vec!["/ws/swarm", "/ws/activity"])] {
+        let app = match door {
+            Door::Console => crate::server::router(state.clone()),
+            Door::Swarm => crate::server::swarm_router(state.clone()),
+        };
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        servers.push(tokio::spawn(async move { axum::serve(tcp, app.into_make_service_with_connect_info::<Peer>()).await }));
+        sockets.extend(routes.into_iter().map(|route| (addr, route)));
+    }
+    for (addr, route) in sockets {
         let id = gate.open_session(&hash, console_login::lock_stamp(gate.lock_path())).unwrap();
         let handshake = |id: &str| {
             let mut req = format!("ws://{addr}{route}?token={T}").into_client_request().unwrap();
@@ -508,7 +517,9 @@ async fn a_feed_socket_ends_when_its_session_does() {
             other => panic!("{route}: the ended session opens no socket: {:?}", other.map(|_| ())),
         }
     }
-    server.abort();
+    for server in servers {
+        server.abort();
+    }
 }
 
 #[test]

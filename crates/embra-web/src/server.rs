@@ -237,8 +237,13 @@ pub(crate) fn swarm_router(state: AppState) -> Router {
     let guarded = Router::new()
         .route("/ws/chat", get(ws_chat))
         .route("/ws/activity", get(ws_activity))
+        .route("/ws/swarm", get(crate::ws_swarm::ws_swarm))
         .route("/api/status", get(api_status))
         .route("/api/stop", post(api_stop))
+        .route(
+            "/api/swarm",
+            post(crate::swarm_control::api_swarm).layer(DefaultBodyLimit::max(crate::swarm_control::SWARM_BODY_LIMIT)),
+        )
         .route("/api/theme", post(crate::theme::api_theme_set))
         .route("/api/font", post(crate::font::api_font_set))
         .route(
@@ -405,10 +410,12 @@ mod tests {
             ("GET /ws/chat", true, true),
             ("GET /ws/activity", true, true),
             ("GET /ws/tools", true, false),
+            ("GET /ws/swarm", false, true),
             ("GET /api/status", true, true),
             ("GET /api/tools", true, false),
             ("GET /api/sessions", true, false),
             ("POST /api/stop", true, true),
+            ("POST /api/swarm", false, true),
             ("POST /api/theme", true, true),
             ("POST /api/font", true, true),
             ("PUT /api/media", true, true),
@@ -512,6 +519,13 @@ mod tests {
         }
         let (status, _) = cookie_get(swarm_addr, "/api/status").await;
         assert!(status.contains(" 200 "), "{status}");
+        // And the swarm page's own are not on the console's.
+        for path in ["/ws/swarm", "/api/swarm"] {
+            let (status, body) = cookie_get(console_addr, path).await;
+            assert!(status.contains(" 404 ") && body == "not found", "{path} is the swarm page's own: {status}: {body}");
+        }
+        let (status, _) = cookie_get(swarm_addr, "/api/swarm").await;
+        assert!(status.contains(" 405 "), "the swarm page's request is a POST: {status}");
         serving.abort();
     }
 }

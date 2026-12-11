@@ -99,6 +99,14 @@ pub struct AppState {
     /// embrad's record of the swarm service (`embra_boot::swarm`), read at
     /// each status poll for the service's pill. No file in a test.
     pub swarm_status: Arc<std::path::Path>,
+    /// The swarm service's watch stream, subscribed once on loopback,
+    /// folded and fanned out to every `/ws/swarm` socket
+    /// (`swarm_feed.rs`). The one feed that does not come through apid:
+    /// the service is no part of the brain, and what the operator asks of
+    /// the swarm still goes to the brain (`swarm_control.rs`).
+    pub swarm: crate::swarm_feed::SwarmFeed,
+    /// Held by the one request of the swarm page's that is carried out.
+    pub swarm_control: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -144,6 +152,8 @@ impl AppState {
             theme_file: Arc::from(theme_file.as_path()),
             doors: Doors::new(embra_boot::web::CONSOLE_PORT, embra_boot::web::SWARM_PORT),
             swarm_status: Arc::from(theme_file.with_file_name("swarm-status").as_path()),
+            swarm: crate::swarm_feed::SwarmFeed::new(Vec::new),
+            swarm_control: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, input_rx)
     }
