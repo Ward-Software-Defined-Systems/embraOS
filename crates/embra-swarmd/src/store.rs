@@ -188,6 +188,11 @@ impl Store {
         if let Ok(bytes) = fs::read(dir.join("peers")) {
             stored.reach = Peers::decode(bytes.as_slice()).map(|peers| peers.peers).unwrap_or_default();
         }
+        // A file that does not read says nothing: the machine then learns
+        // what is settled from its peers, as one does that never kept it.
+        if let Ok(text) = fs::read_to_string(dir.join("settled")) {
+            stored.settled = read_settled(&text);
+        }
         stored.sealed = Some(sealed);
         store.epoch = Some(dir);
         store.logs = (0..members).map(|_| None).collect();
@@ -261,6 +266,15 @@ impl Store {
         Ok(write_whole(&dir.join("peers"), &Peers { peers: peers.to_vec() }.encode_to_vec())?)
     }
 
+    /// How far the term's leader's log is settled as this machine knows
+    /// it: one line, the term and the mark. The next start takes the
+    /// epoch up from there, so an epoch that was over is over and a
+    /// machine that was removed is no member, whoever is left to say so.
+    pub fn settled(&mut self, term: u64, mark: u64) -> Result<(), StoreError> {
+        let Some(dir) = &self.epoch else { return Ok(()) };
+        Ok(write_whole(&dir.join("settled"), format!("{term} {mark}\n").as_bytes())?)
+    }
+
     /// Keeps what is to outlast a restart of an epoch that is being
     /// formed, or forgets it.
     pub fn keep(&mut self, pending: Option<&Pending>) -> Result<(), StoreError> {
@@ -280,6 +294,14 @@ impl Store {
         remove_if_there(&self.root.join("current"))?;
         Ok(File::open(&self.root)?.sync_all()?)
     }
+}
+
+/// The term and the mark of the `settled` file: two numbers and nothing
+/// else.
+fn read_settled(text: &str) -> Option<(u64, u64)> {
+    let mut words = text.split_ascii_whitespace();
+    let pair = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+    words.next().is_none().then_some(pair)
 }
 
 /// The bytes free for this process on the filesystem of `path`.
@@ -343,6 +365,8 @@ mod tests {
         store.acked(EntryRef { author: 2, seq: 1 }).unwrap();
         let reach = vec![PeerEndpoints { member: 1, endpoints: vec![Endpoint { ip: vec![192, 0, 2, 111], scope: 0, port: 3347 }] }];
         store.reach(&reach).unwrap();
+        store.settled(1, 7).unwrap();
+        store.settled(2, 3).unwrap();
         assert!(store.append(3, &entry(1, 10)).is_err(), "a machine the charter does not name has no log");
         drop(store);
 
@@ -354,14 +378,37 @@ mod tests {
         assert_eq!(stored.logs[2], [entry(9, 70_000)]);
         assert_eq!(stored.acked, [EntryRef { author: 0, seq: 2 }, EntryRef { author: 2, seq: 1 }]);
         assert_eq!(stored.reach, reach);
+        assert_eq!(stored.settled, Some((2, 3)), "the term, then how far its leader's log is settled: the last word");
         let epoch = root.join("ab".repeat(16));
-        for file in ["charter", "inbox", "peers", "log/0.log"] {
+        for file in ["charter", "inbox", "peers", "settled", "log/0.log"] {
             assert_eq!(fs::metadata(epoch.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
         }
         let _ = fs::remove_dir_all(&root);
     }
 
     use std::os::unix::fs::PermissionsExt;
+
+    /// What is settled is kept as two numbers. A store that holds none (an
+    /// epoch from before the file, or one in which nothing is settled yet)
+    /// and a file that does not read both say nothing, and the epoch is
+    /// taken up all the same.
+    #[test]
+    fn a_settled_file_that_does_not_read_says_nothing() {
+        let root = scratch("settled");
+        let (mut store, _) = Store::open(&root).unwrap();
+        store.seal(&sealed_of(0xcd, 2)).unwrap();
+        drop(store);
+        let (_, stored) = Store::open(&root).unwrap();
+        assert!(stored.sealed.is_some() && stored.settled.is_none(), "no file");
+        let file = root.join("cd".repeat(16)).join("settled");
+        for (text, read) in [("1 9\n", Some((1, 9))), ("3 12", Some((3, 12))), ("", None), ("7\n", None), ("1 9 4\n", None), ("one nine\n", None), ("1 -9\n", None)] {
+            fs::write(&file, text).unwrap();
+            let (_, stored) = Store::open(&root).unwrap();
+            assert_eq!(stored.settled, read, "{text:?}");
+            assert!(stored.sealed.is_some(), "{text:?}: the epoch is taken up");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// A machine that stopped while a record was being written holds a
     /// last record that is cut off: it is dropped at the next start, the

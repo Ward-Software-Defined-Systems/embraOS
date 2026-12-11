@@ -83,6 +83,9 @@ pub(crate) struct Node {
     unsynced: Vec<(usize, Envelope)>,
     /// What the brain acknowledged: kept by the store.
     pub(crate) acked: Vec<EntryRef>,
+    /// How far the leader's log was settled as this machine knew it, with
+    /// the term: kept by the store, as the node hands it over.
+    pub(crate) kept: Option<(u64, u64)>,
     /// How often the service was started.
     pub(crate) life: u64,
     /// Whether the brain is attached while the service runs.
@@ -146,6 +149,7 @@ impl World {
                     disk: vec![Vec::new(); machines],
                     unsynced: Vec::new(),
                     acked: Vec::new(),
+                    kept: None,
                     life: 0,
                     brain: true,
                     acks: true,
@@ -231,7 +235,13 @@ impl World {
         if self.nodes[node].brain {
             member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }));
         }
+        // A start takes up what its store kept of what is settled.
+        let mut outs = Vec::new();
+        if let Some((term, mark)) = self.nodes[node].kept {
+            member.keep_settled(term, mark, self.time(), &mut outs);
+        }
         self.nodes[node].member = Some(member);
+        self.act(node, outs);
         self.schedule(self.now, What::Tick { node, life });
     }
 
@@ -421,6 +431,15 @@ impl World {
                 }
                 Out::Withdrawn(at) => self.nodes[node].withdrawn.push(at),
                 Out::Event(event) => self.nodes[node].events.push(event),
+            }
+        }
+        // The store keeps what is settled when it rose, as the node hands
+        // it over (`Do::Settled`).
+        for node in &mut self.nodes {
+            if let Some(known) = node.member.as_ref().map(Member::settled_known).filter(|known| known.1 > 0)
+                && Some(known) > node.kept
+            {
+                node.kept = Some(known);
             }
         }
     }
@@ -715,6 +734,45 @@ mod tests {
         world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
         assert!(world.run_until(3_000, |world| (0..3).all(|node| !world.member(node).state().current().paused)));
         world.send(1, frame::FINDING, &[], b"text").unwrap();
+    }
+
+    /// What a start takes up of what was settled counts in the term it
+    /// was kept in, and in no other: the mark is a place in that term's
+    /// leader's log. A machine whose store holds the first leader's mark
+    /// starts again under the second. It holds an entry of the second
+    /// leader at a place before that mark, and nobody told it that the
+    /// entry is settled: it is not in effect there.
+    #[test]
+    fn what_was_settled_counts_in_the_term_it_was_kept_in() {
+        let mut world = settled_world(9, 3);
+        for n in 0..12 {
+            world.send(0, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(3_000);
+        let first = world.nodes[2].kept.expect("the store was handed what the first leader settled");
+        assert_eq!((first.0, first.1), (1, world.member(0).settled()));
+
+        // The lead passes to the next member.
+        world.crash(0, true);
+        assert!(world.run_until(60_000, |world| world.leader() == Some(1) && world.member(2).state().term() == 2), "the next member leads the second term");
+        world.run(3_000);
+        // The second leader pauses the epoch. The third machine has the
+        // entry on its disk and stops before anybody says it is settled.
+        let pause = world.with(1, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(pause.seq < first.1, "at a place before the first leader's mark ({} and {})", pause.seq, first.1);
+        assert!(world.run_until(1_000, |world| world.nodes[2].disk[1].len() as u64 >= pause.seq), "the entry is on the third machine's disk");
+        assert!(!world.member(2).state().current().paused, "and is not in effect there yet");
+        world.crash(2, true);
+        world.nodes[2].kept = Some(first);
+        world.isolate(2);
+        world.start(2);
+        world.run(3_000);
+        assert_eq!(world.member(2).state().term(), 2, "it is in the second term by the claim it holds");
+        assert!(!world.member(2).state().current().paused, "the first term's mark says nothing of the second leader's log");
+
+        // Told by the second leader, it takes effect.
+        world.heal_all();
+        assert!(world.run_until(5_000, |world| world.member(2).state().current().paused));
     }
 
     /// When the leader is gone the members that remain say so, each in its

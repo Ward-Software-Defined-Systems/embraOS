@@ -208,6 +208,11 @@ pub struct Member {
     /// A follower's: how far the leader said a majority holds its log, in
     /// this term.
     settled_seen: u64,
+    /// How far a term's leader's log was settled as this machine knew it
+    /// before it started again, with that term: what the store kept
+    /// ([`Self::keep_settled`]). It counts like a pulse heard before the
+    /// restart, in its own term and in no other.
+    kept: Option<(u64, u64)>,
     majority_heard: Time,
     leader_held: bool,
     /// Members that said they leave, and members the operator has the
@@ -285,6 +290,7 @@ impl Member {
             claiming: 0,
             settled: 0,
             settled_seen: 0,
+            kept: None,
             majority_heard: Time(0),
             leader_held: false,
             leaving: vec![false; n],
@@ -406,6 +412,27 @@ impl Member {
     /// The leader's: how far a majority holds its log.
     pub fn settled(&self) -> u64 {
         self.settled
+    }
+
+    /// How far the term's leader's log is settled as this machine knows
+    /// it, with the term: its own word where it leads, else what it was
+    /// told. The store keeps the pair for the next start.
+    pub fn settled_known(&self) -> (u64, u64) {
+        (self.state.term(), if self.state.leader() == self.me { self.settled } else { self.settled_seen })
+    }
+
+    /// A start takes up what the store kept of [`Self::settled_known`],
+    /// and what it says takes effect at once. What is settled stays
+    /// settled, and a machine learns it from pulses alone: without this a
+    /// machine that starts again is back at its charter until it hears
+    /// its leader, and one that was told its epoch is over, or that it is
+    /// no member any more, takes the epoch for running, for good when
+    /// nobody is left to tell it. The members a leader removed would be
+    /// let in again by every machine that started again, until the
+    /// removal is settled a second time.
+    pub fn keep_settled(&mut self, term: u64, mark: u64, now: Time, out: &mut Vec<Out>) {
+        self.kept = Some((term, mark));
+        self.progress(now, out);
     }
 
     /// What the brain was handed and did not acknowledge, oldest first.
@@ -1606,7 +1633,14 @@ impl Member {
         loop {
             let mut moved = self.read_logs(out);
             moved |= self.follow(now, out);
-            moved |= if self.leads() { self.settle(now, out) } else { self.apply_leader_upto(now, self.settled_seen, out) };
+            // What was settled before this start, in the term it was kept in.
+            let kept = self.kept.filter(|(term, _)| *term == self.state.term()).map_or(0, |(_, mark)| mark);
+            moved |= if self.leads() {
+                self.settle(now, kept, out)
+            } else {
+                self.settled_seen = self.settled_seen.max(kept);
+                self.apply_leader_upto(now, self.settled_seen, out)
+            };
             moved |= self.judge(out);
             if !moved {
                 break;
@@ -1616,11 +1650,12 @@ impl Member {
     }
 
     /// The leader applies its own entries as far as a majority holds them,
-    /// one at a time: a removal changes who the majority is of.
-    fn settle(&mut self, now: Time, out: &mut Vec<Out>) -> bool {
+    /// one at a time: a removal changes who the majority is of. `kept` is
+    /// how far a majority held them before this start.
+    fn settle(&mut self, now: Time, kept: u64, out: &mut Vec<Out>) -> bool {
         let mut moved = false;
         loop {
-            let mark = self.majority_mark(now).min(self.durable[self.me]);
+            let mark = self.majority_mark(now).max(kept).min(self.durable[self.me]);
             self.settled = self.settled.max(mark.min(self.state.applied()));
             if self.state.applied() >= mark {
                 break;
@@ -1702,7 +1737,27 @@ impl Member {
                 let refused = match self.state.verdict(entry) {
                     Verdict::InEffect => None,
                     Verdict::Refused(why) => Some(why),
-                    Verdict::NeedsClaim(_) | Verdict::NeedsLeader { .. } => break,
+                    Verdict::NeedsClaim(_) | Verdict::NeedsLeader { .. } => {
+                        // This machine's own operator ended the epoch: that
+                        // word does not wait behind an entry of this
+                        // machine's that was written under more of the
+                        // leader's log than it holds as settled now. A
+                        // start that kept nothing of what was settled is
+                        // there, and with nobody left to tell it no later
+                        // entry of its own would ever be read: no word of
+                        // its operator would end the epoch on it. To the
+                        // other members the entry is what their own state
+                        // makes of it.
+                        if author == self.me
+                            && !self.state.is_voided()
+                            && self.logs[author].range(seq + 1, self.durable[author]).iter().any(|later| later.body.kind == frame::VOID && self.state.verdict(later) == Verdict::InEffect)
+                        {
+                            self.state.void();
+                            out.push(Out::Event(Event::Ended(Outcome::Voided)));
+                            moved = true;
+                        }
+                        break;
+                    }
                 };
                 let kind = kind.to_string();
                 // Its kind is what the frame it was written under says.

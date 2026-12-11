@@ -69,8 +69,8 @@ mod tests {
     use crate::tls::test_support::Ca;
     use embra_swarm::proto::swarm_service_client::SwarmServiceClient;
     use embra_swarm::proto::{
-        AnswerCharter, BrainDown, BrainHello, BrainUp, Clearance, ConfirmCode, ControlRequest, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Phase, SendRequest,
-        Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom, watch_event, watch_frame,
+        AnswerCharter, BrainDown, BrainHello, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Outcome, Phase,
+        SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom, watch_event, watch_frame,
     };
     use std::net::{Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
@@ -312,5 +312,49 @@ mod tests {
         assert_eq!(delivery, task, "what the brain did not acknowledge is handed over again");
         again.until("it is in its epoch and linked", |s| s.phase == Phase::Running as i32 && s.members.iter().any(|row| row.link == MemberLink::Up as i32)).await;
         machines[0].until("the leader hears it again", |s| s.members[1].link == MemberLink::Up as i32).await;
+    }
+
+    /// An epoch that was over is over when the service starts again, with
+    /// nobody left to say so. The store keeps how far the leader's log was
+    /// settled (`settled`, in the epoch's directory), and a start takes
+    /// the epoch up from there. A service that kept nothing was back at
+    /// its charter: the epoch ran again there, its brain was told so, and
+    /// a member's console was held for an epoch the others had put away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_that_is_started_again_holds_an_epoch_that_was_over_as_over() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("over", name, ca).await);
+        }
+        form(&mut machines).await;
+        machines[0].control(Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".to_string() })).await.unwrap();
+        for machine in machines.iter_mut() {
+            machine.until("the epoch is over", |s| s.phase == Phase::Ended as i32).await;
+        }
+        // The store's thread writes behind the loop: the file is there in a moment.
+        let epoch = std::fs::read_to_string(machines[1].dir.join("current")).expect("the store names its epoch");
+        let kept = machines[1].dir.join(epoch.trim()).join("settled");
+        tokio::time::timeout(WITHIN, async {
+            while !kept.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the store was handed what is settled");
+        let words: Vec<u64> = std::fs::read_to_string(&kept).unwrap().split_ascii_whitespace().map(|word| word.parse().expect("a number")).collect();
+        assert!(matches!(words[..], [1, mark] if mark > 0), "the term and the mark: {words:?}");
+
+        // Both services stop, the leader's for good. The member's starts again, alone.
+        let dir = machines.pop().unwrap().stop();
+        drop(machines);
+        let mut again = Machine::start_in(dir, "Aspen", &cas[1]).await;
+        let first = again.snapshot().await;
+        assert_eq!(Phase::try_from(first.phase), Ok(Phase::Ended), "over from its first word");
+        let epoch = first.epoch.expect("the epoch it holds");
+        assert_eq!((Outcome::try_from(epoch.end), epoch.reason.as_str()), (Ok(Outcome::Satisfied), "Every archive is mapped."));
+        assert_eq!(first.can, ["dismiss"]);
+        assert_eq!(again.control(Control::Dismiss(true)).await.unwrap(), "The epoch is put away.");
+        again.until("it is in no epoch", |s| s.phase == Phase::Idle as i32).await;
     }
 }

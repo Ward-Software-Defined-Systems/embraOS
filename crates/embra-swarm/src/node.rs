@@ -60,6 +60,9 @@ pub struct Stored {
     pub logs: Vec<Vec<Envelope>>,
     pub acked: Vec<EntryRef>,
     pub reach: Vec<PeerEndpoints>,
+    /// How far that epoch's leader's log was settled as this machine knew
+    /// it, with the term ([`Do::Settled`]).
+    pub settled: Option<(u64, u64)>,
     /// An epoch that was being formed.
     pub pending: Option<Pending>,
 }
@@ -95,6 +98,11 @@ pub enum Do {
     Acked(EntryRef),
     /// Where the epoch's members are reached, for the next start.
     Reach(Vec<PeerEndpoints>),
+    /// How far the term's leader's log is settled as this machine knows
+    /// it: kept for the next start, which is handed the last one in
+    /// [`Stored::settled`]. A machine learns it from pulses alone, and
+    /// what it was told once it is not asked to learn again.
+    Settled { term: u64, mark: u64 },
     /// The epoch was put away: this machine is in none.
     Closed,
     /// For the brain.
@@ -131,6 +139,8 @@ struct Run {
     wire_dropped: u64,
     ended_ms: u64,
     reason: String,
+    /// What the store was last handed of what is settled (term, mark).
+    kept: (u64, u64),
 }
 
 /// What the watchers were last told.
@@ -203,6 +213,16 @@ fn reach_ok(reach: &Endpoint) -> bool {
     matches!(reach.ip.len(), 4 | 16) && (1..=65_535).contains(&reach.port)
 }
 
+/// Whether the store is handed `known` in place of `kept`, each a term
+/// and how far its leader's log is settled: what is settled only rises
+/// within a term, and a later term's word stands over an earlier one's. A
+/// machine that is behind for a moment after it started again (the claim
+/// of its term was not on its disk yet, and it hears a mark of the term
+/// before) does not put the earlier word in the later one's place.
+fn rose(kept: (u64, u64), known: (u64, u64)) -> bool {
+    known.1 > 0 && known > kept
+}
+
 impl Node {
     /// A node for this start of the service, with what the store held.
     /// `bus_seed` is the seed of the start's bus key: random bytes that
@@ -235,6 +255,17 @@ impl Node {
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
             node.begin(sealed, Vec::new(), stored.logs, &stored.acked, wall_ms)?;
+            // What was settled before this start is in effect before the
+            // node says anything of its epoch: an epoch that was over is
+            // over, and a machine that was removed is no member.
+            if let Some((term, mark)) = stored.settled {
+                let mut outs = Vec::new();
+                if let Some(run) = &mut node.run {
+                    run.kept = (term, mark);
+                    run.member.keep_settled(term, mark, now, &mut outs);
+                }
+                node.member_did(outs, now, wall_ms, &mut out);
+            }
             let fps = node.run.as_ref().map(|run| run.fps.clone()).unwrap_or_default();
             for kept in &stored.reach {
                 if let Some(fp) = fps.get(kept.member as usize) {
@@ -316,7 +347,7 @@ impl Node {
                 self.reached(&fp, reach);
             }
         }
-        self.run = Some(Box::new(Run { member, sealed, fps, hands, wire: VecDeque::new(), wire_dropped: 0, ended_ms: 0, reason: String::new() }));
+        self.run = Some(Box::new(Run { member, sealed, fps, hands, wire: VecDeque::new(), wire_dropped: 0, ended_ms: 0, reason: String::new(), kept: (0, 0) }));
         Ok(())
     }
 
@@ -654,6 +685,13 @@ impl Node {
         if trust_changed {
             out.push(Do::Trust);
         }
+        if let Some(run) = &mut self.run {
+            let known = run.member.settled_known();
+            if rose(run.kept, known) {
+                run.kept = known;
+                out.push(Do::Settled { term: known.0, mark: known.1 });
+            }
+        }
         let _ = now;
     }
 
@@ -671,6 +709,11 @@ impl Node {
                     && let Ok(said) = Declare::decode(entry.body.payload.as_slice())
                 {
                     run.reason = said.note.chars().filter(|c| !c.is_control()).take(400).collect();
+                    // The epoch ended when the entry that ended it was
+                    // written, by its author's clock, as it began by its
+                    // leader's: a later start of the service reads the
+                    // same time, and not the time it started at.
+                    run.ended_ms = entry.body.wall_ms;
                 }
                 let row = WireEntry {
                     at: Some(EntryRef { author: author as u32, seq }),
@@ -1145,7 +1188,7 @@ impl Node {
 mod tests {
     use super::*;
     use crate::chain::fake::{self, FakeLeaf, FakeTrust};
-    use crate::proto::{AnswerCharter, Clearance, FormEpoch, InviteWhom, Verdict as SoulVerdict};
+    use crate::proto::{AnswerCharter, Clearance, ExpelMember, FormEpoch, InviteWhom, Verdict as SoulVerdict};
     use crate::sim::Rng;
 
     const NAMES: [&str; 3] = ["Embra", "Aspen", "Cerulean"];
@@ -1162,6 +1205,7 @@ mod tests {
         logs: Vec<Vec<Envelope>>,
         acked: Vec<EntryRef>,
         reach: Vec<PeerEndpoints>,
+        settled: Option<(u64, u64)>,
         pending: Option<Pending>,
     }
 
@@ -1194,7 +1238,7 @@ mod tests {
             let mut seed = [0u8; 32];
             seed[0] = machine as u8 + 1;
             seed[1] = start as u8;
-            let stored = Stored { sealed: disk.sealed.clone(), logs: disk.logs.clone(), acked: disk.acked.clone(), reach: disk.reach.clone(), pending: disk.pending.clone() };
+            let stored = Stored { sealed: disk.sealed.clone(), logs: disk.logs.clone(), acked: disk.acked.clone(), reach: disk.reach.clone(), settled: disk.settled, pending: disk.pending.clone() };
             Node::new(me, StartId(machine as u64 * 1_000 + start), seed, parts, stored, Time(0), WALL0).unwrap()
         }
 
@@ -1339,6 +1383,7 @@ mod tests {
                     Do::Keep(pending) => self.disks[machine].pending = pending,
                     Do::Acked(at) => self.disks[machine].acked.push(at),
                     Do::Reach(reach) => self.disks[machine].reach = reach,
+                    Do::Settled { term, mark } => self.disks[machine].settled = Some((term, mark)),
                     Do::Closed => self.disks[machine] = Disk::default(),
                     Do::Deliver(delivery) => self.delivered[machine].push(delivery),
                     Do::Withdrawn(_) => {}
@@ -1639,6 +1684,200 @@ mod tests {
         town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
         town.run(4_000);
         assert_eq!((town.phase(0), town.phase(1)), (Phase::Forming, Phase::Invited));
+    }
+
+    /// An epoch that was over is over after the service starts again,
+    /// whoever is left to say so. A machine learns how far its leader's
+    /// log is settled from pulses, and the leader from who holds it: the
+    /// store keeps that mark, and a start takes it up. Without it a
+    /// machine that started again was back at its charter, and an epoch
+    /// its leader had declared over ran again there: for good once the
+    /// others had put it away, with a member's console held for it (found
+    /// on three machines).
+    #[test]
+    fn an_epoch_that_was_over_is_over_after_a_restart_with_nobody_left_to_say_so() {
+        // The machine that starts again: a member, then the leader that declared the end.
+        for holder in [2, 0] {
+            let mut town = Town::formed(3);
+            town.run(4_000);
+            town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into() })).unwrap();
+            let declared_ms = town.wall();
+            town.run(2_000);
+            for machine in 0..3 {
+                assert_eq!(town.phase(machine), Phase::Ended, "machine {machine}");
+                assert!(town.disks[machine].settled.is_some_and(|(term, mark)| term == 1 && mark > 0), "machine {machine}: its store was handed what is settled");
+                assert_eq!(town.snapshot(machine).epoch.unwrap().ended_ms, declared_ms, "machine {machine}: it ended when its end was written");
+            }
+            for machine in (0..3).filter(|machine| *machine != holder) {
+                town.control(machine, Control::Dismiss(true)).unwrap();
+            }
+            town.stop(holder);
+            town.start(holder);
+            assert_eq!(town.phase(holder), Phase::Ended, "machine {holder}: over from its first moment");
+            town.run(30_000);
+            let snapshot = town.snapshot(holder);
+            assert_eq!(Phase::try_from(snapshot.phase), Ok(Phase::Ended), "machine {holder}: and nobody had to say so");
+            let epoch = snapshot.epoch.unwrap();
+            assert_eq!((Outcome::try_from(epoch.end), epoch.reason.as_str()), (Ok(Outcome::Satisfied), "Every archive is mapped."));
+            assert_eq!(epoch.ended_ms, declared_ms, "machine {holder}: and it ended when it did, not when the service started again");
+            assert_eq!(snapshot.can, ["dismiss"]);
+            assert_eq!(town.control(holder, Control::Dismiss(true)).unwrap().0, "The epoch is put away.");
+            assert_eq!(town.phase(holder), Phase::Idle);
+        }
+    }
+
+    /// A machine its leader removed is no member after every machine
+    /// started again: it knows so itself, and the machines that remain do
+    /// not verify a link to its key for a moment. Back at the charter,
+    /// each of them took it for a member until the removal was settled a
+    /// second time: its links were taken, and it was handed the bus's next
+    /// key and whatever of the logs it asked for.
+    #[test]
+    fn a_machine_that_was_removed_is_no_member_after_every_machine_started_again() {
+        let mut town = Town::formed(3);
+        town.run(4_000);
+        town.control(0, Control::Expel(ExpelMember { member: 2, reason: "enough".into() })).unwrap();
+        town.run(4_000);
+        assert_eq!((town.phase(0), town.phase(1), town.phase(2)), (Phase::Running, Phase::Running, Phase::Ended));
+        let pinned = |town: &Town, machine: usize| town.node(machine).pins().into_iter().map(|(member, _)| member).collect::<Vec<_>>();
+        assert_eq!((pinned(&town, 0), pinned(&town, 1)), (vec![1], vec![0]));
+
+        for machine in 0..3 {
+            town.stop(machine);
+        }
+        for machine in 0..3 {
+            town.start(machine);
+            assert_eq!(town.phase(machine), if machine == 2 { Phase::Ended } else { Phase::Running }, "machine {machine}: where it stood, from its first moment");
+        }
+        assert_eq!((pinned(&town, 0), pinned(&town, 1)), (vec![1], vec![0]), "no link is verified to the removed machine's key");
+        town.run(8_000);
+        assert_eq!((town.phase(0), town.phase(1), town.phase(2)), (Phase::Running, Phase::Running, Phase::Ended));
+        assert_eq!((pinned(&town, 0), pinned(&town, 1)), (vec![1], vec![0]));
+        for machine in 0..2 {
+            let snapshot = town.snapshot(machine);
+            assert_eq!(snapshot.members.iter().filter(|row| row.link == MemberLink::Up as i32).count(), 1, "machine {machine}: the two that remain found each other");
+            assert!(town.node(machine).member().unwrap().sealing().is_some(), "machine {machine}: and the bus has a key again");
+        }
+        assert!(town.node(2).member().unwrap().sealing().is_none(), "the removed machine holds no key of the bus");
+
+        // Alone, with nobody left to tell it: it is no member all the same.
+        town.stop(0);
+        town.stop(1);
+        town.stop(2);
+        town.start(2);
+        assert_eq!(town.phase(2), Phase::Ended);
+        town.run(30_000);
+        assert_eq!((town.phase(2), town.snapshot(2).can), (Phase::Ended, vec!["dismiss".to_string()]));
+    }
+
+    /// The operator's word ends an epoch on its own machine, whatever
+    /// that machine has yet to learn. A machine that starts again with a
+    /// store that kept nothing of what was settled (one from before it
+    /// kept that, or the moment before a power cut) is back at its
+    /// charter, and with nobody left to tell it, it stays there. What it
+    /// wrote itself before is of a later state than it holds now, and its
+    /// log is read in its order: the void its operator types stood behind
+    /// those entries for good, the epoch ran on, and nothing put it away
+    /// (found on three machines).
+    #[test]
+    fn an_operators_void_ends_the_epoch_on_a_machine_that_is_behind_with_nobody_left() {
+        let mut town = Town::formed(3);
+        town.run(4_000);
+        town.send(2, frame::FINDING, &[], b"What the third archive holds.").unwrap();
+        town.run(1_000);
+        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into() })).unwrap();
+        town.run(2_000);
+        assert_eq!(town.phase(2), Phase::Ended);
+        town.control(0, Control::Dismiss(true)).unwrap();
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.stop(2);
+        town.disks[2].settled = None;
+        town.start(2);
+        town.run(crate::time::REJOIN_WAIT_MS + 2_000);
+        assert_eq!((town.phase(2), town.snapshot(2).can), (Phase::Running, vec!["leave".to_string(), "promote".to_string(), "void".to_string(), "pause".to_string()]), "back at its charter, it takes the epoch for running");
+        assert_eq!(town.control(2, Control::Dismiss(true)).unwrap_err(), "the epoch has not ended: leave it, or void it");
+
+        town.control(2, Control::Void("enough".into())).unwrap();
+        town.run(1_000);
+        let snapshot = town.snapshot(2);
+        assert_eq!(Phase::try_from(snapshot.phase), Ok(Phase::Ended), "its operator's word ended it here");
+        assert_eq!(Outcome::try_from(snapshot.epoch.unwrap().end), Ok(Outcome::Voided));
+        assert_eq!(snapshot.can, ["dismiss"]);
+        assert_eq!(town.control(2, Control::Dismiss(true)).unwrap().0, "The epoch is put away.");
+        assert_eq!(town.phase(2), Phase::Idle);
+    }
+
+    /// What is read ahead of its place is a void this machine's state
+    /// takes for in effect, as one read in its place is. A void its
+    /// operator typed earlier, under more of the leader's log than a
+    /// start that kept nothing holds now, waits like the entries before
+    /// it; the one the operator types then is of the state the machine
+    /// is in, and ends the epoch on it.
+    #[test]
+    fn a_void_read_ahead_of_its_place_is_one_this_state_takes_for_in_effect() {
+        let mut town = Town::formed(3);
+        town.run(4_000);
+        town.send(2, frame::FINDING, &[], b"What the third archive holds.").unwrap();
+        town.run(1_000);
+        town.control(2, Control::Void("enough".into())).unwrap();
+        town.run(2_000);
+        assert_eq!((town.phase(0), town.phase(2)), (Phase::Ended, Phase::Ended));
+        town.control(0, Control::Dismiss(true)).unwrap();
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.stop(2);
+        town.disks[2].settled = None;
+        town.start(2);
+        town.run(crate::time::REJOIN_WAIT_MS + 2_000);
+        assert_eq!(town.phase(2), Phase::Running, "the void of before waits behind what was written before it");
+        town.control(2, Control::Void("enough, again".into())).unwrap();
+        town.run(1_000);
+        assert_eq!((town.phase(2), town.snapshot(2).can), (Phase::Ended, vec!["dismiss".to_string()]));
+    }
+
+    /// That word is its own machine's alone. Another member holds the
+    /// entry in its author's log and reads it where that log's order has
+    /// it, by the state it knows then: while an entry before it waits for
+    /// more of the leader's log, the void ends nothing there.
+    #[test]
+    fn a_void_ends_nothing_ahead_of_its_place_on_another_machine() {
+        let mut town = Town::formed(3);
+        town.run(4_000);
+        town.send(2, frame::FINDING, &[], b"What the third archive holds.").unwrap();
+        town.run(2_000);
+
+        // Two members start again with stores that kept nothing of what
+        // was settled, and the leader stays away: both are back at the
+        // charter, and what the third wrote before is of a later state.
+        for machine in 0..3 {
+            town.stop(machine);
+        }
+        for machine in [1, 2] {
+            town.disks[machine].settled = None;
+            town.start(machine);
+        }
+        town.run(crate::time::REJOIN_WAIT_MS + 4_000);
+        assert_eq!((town.phase(1), town.phase(2)), (Phase::Running, Phase::Running));
+        town.control(2, Control::Void("enough of it".into())).unwrap();
+        town.run(4_000);
+        assert_eq!(town.phase(2), Phase::Ended, "its own operator's word, on its own machine");
+        assert_eq!(town.node(1).member().unwrap().heads()[2], town.node(2).member().unwrap().heads()[2], "the other member holds the entry");
+        assert_eq!(town.phase(1), Phase::Running, "and reads it in its place: it has ended nothing there yet");
+
+        // The leader is back and says what is settled: the entries before
+        // the void are read, then the void, and the epoch is over for all.
+        town.start(0);
+        town.run(6_000);
+        assert_eq!((town.phase(0), town.phase(1)), (Phase::Ended, Phase::Ended));
+        assert_eq!(Outcome::try_from(town.snapshot(1).epoch.unwrap().end), Ok(Outcome::Voided));
+    }
+
+    #[test]
+    fn the_store_is_handed_what_is_settled_when_it_rose_and_never_an_earlier_terms_word() {
+        assert!(rose((0, 0), (1, 3)), "the first word");
+        assert!(rose((1, 3), (1, 4)) && !rose((1, 4), (1, 4)) && !rose((1, 4), (1, 3)), "within a term it only rises");
+        assert!(rose((1, 9), (2, 1)), "a later term's word stands over an earlier one's");
+        assert!(!rose((2, 1), (1, 12)), "and an earlier term's never over a later one's");
+        assert!(!rose((1, 9), (2, 0)), "a term in which nothing is settled yet says nothing");
     }
 
     /// A machine that accepted and was not reached when the epoch began is

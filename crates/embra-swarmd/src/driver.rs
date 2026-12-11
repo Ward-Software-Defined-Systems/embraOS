@@ -95,6 +95,7 @@ enum StoreCmd {
     Keep(Option<Pending>),
     Acked(EntryRef),
     Reach(Vec<PeerEndpoints>),
+    Settled { term: u64, mark: u64 },
     Close,
 }
 
@@ -165,6 +166,7 @@ fn store_thread(mut store: Store, cmds: std::sync::mpsc::Receiver<StoreCmd>, inp
             StoreCmd::Keep(pending) => store.keep(pending.as_ref()),
             StoreCmd::Acked(at) => store.acked(at),
             StoreCmd::Reach(reach) => store.reach(&reach),
+            StoreCmd::Settled { term, mark } => store.settled(term, mark),
             StoreCmd::Close => store.close(),
         };
         if let Err(e) = done {
@@ -340,6 +342,7 @@ impl Driver {
                 Do::Keep(pending) => self.store(StoreCmd::Keep(pending)),
                 Do::Acked(at) => self.store(StoreCmd::Acked(at)),
                 Do::Reach(reach) => self.store(StoreCmd::Reach(reach)),
+                Do::Settled { term, mark } => self.store(StoreCmd::Settled { term, mark }),
                 Do::Closed => self.store(StoreCmd::Close),
                 Do::Deliver(delivery) => self.hand_the_brain(brain_down::Down::Delivery(delivery)),
                 Do::Withdrawn(at) => self.hand_the_brain(brain_down::Down::Withdrawn(at)),
