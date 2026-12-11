@@ -193,6 +193,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     let system = collect_system_metrics(&state);
     let look = embra_tools_core::font::read(&state.font_file);
 
+    let pages = pages(&state);
     Json(json!({
         "services": services,
         "version": version,
@@ -203,12 +204,24 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         // The machine's font and size, followed the same way.
         "font": look.font.name,
         "font_size": look.size,
-        // The swarm page's own door (experimental): its port, and whether
-        // it is open. A page of the console's links to it by this.
-        // The two doors: each page links to the other by its port.
+        "console_page": pages["console_page"],
+        "swarm_page": pages["swarm_page"],
+        "swarm": pages["swarm"],
+    }))
+}
+
+/// What one page needs of the other and of the swarm (embraOS-Epoch-Swarm,
+/// experimental): the two doors, each page linking to the other by its
+/// port, with whether the swarm page's is open; and where the swarm stands
+/// on this instance, for the console's page, which has no swarm feed of
+/// its own (the display console of a member goes to the swarm page by it).
+/// `swarm` is null while the swarm service does not answer.
+fn pages(state: &AppState) -> Value {
+    json!({
         "console_page": { "port": state.doors.console, "open": true },
         "swarm_page": { "port": state.doors.swarm, "open": state.doors.swarm_open() },
-    }))
+        "swarm": state.swarm.standing(),
+    })
 }
 
 /// Snapshot CPU / memory / load / disk. Returns `Value::Null` when nothing
@@ -293,6 +306,36 @@ mod tests {
     /// the kernel line), red while it is started and does not answer or
     /// could not be kept, with embrad's reason; and no pill at all on a
     /// machine without the record.
+    /// The status names both doors and says where the swarm stands here:
+    /// nothing while the swarm service does not answer, and the phase,
+    /// this instance's role and the epoch once it does. The console's
+    /// page reads all three: its link to the swarm page, and the display
+    /// console's way there on a member.
+    #[tokio::test]
+    async fn the_status_names_both_doors_and_where_the_swarm_stands() {
+        let (state, _input) = crate::state::AppState::stub();
+        assert_eq!(
+            pages(&state),
+            json!({"console_page": {"port": 3345, "open": true}, "swarm_page": {"port": 3346, "open": false}, "swarm": null})
+        );
+        state.doors.set_swarm_open(true);
+        let snapshot = embra_tools_core::swarm::Snapshot {
+            phase: embra_tools_core::swarm::Phase::Suspended,
+            this: embra_tools_core::swarm::This { role: embra_tools_core::swarm::Role::Member, ..Default::default() },
+            epoch: Some(embra_tools_core::swarm::Epoch { id: "3f9a1c2e77b0".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        state.swarm.publish(embra_tools_core::swarm::SwarmMsg::Snapshot(Box::new(snapshot)));
+        let said = pages(&state);
+        assert_eq!(said["swarm_page"], json!({"port": 3346, "open": true}));
+        assert_eq!(said["swarm"], json!({"phase": "suspended", "role": "member", "epoch": "3f9a1c2e77b0"}));
+        // What the page reads it with is the type that wrote it.
+        let read: embra_tools_core::swarm_page::Standing = serde_json::from_value(said["swarm"].clone()).unwrap();
+        assert_eq!(embra_tools_core::swarm_page::console_display_goes(Some(&read), None), embra_tools_core::swarm_page::Go::ToSwarm);
+        state.swarm.publish(embra_tools_core::swarm::SwarmMsg::Offline { service: "off".into(), reason: String::new() });
+        assert_eq!(pages(&state)["swarm"], Value::Null);
+    }
+
     #[test]
     fn the_swarm_services_pill_is_embrads_word_and_off_is_not_down() {
         use embra_boot::swarm::{ServiceState, Status};

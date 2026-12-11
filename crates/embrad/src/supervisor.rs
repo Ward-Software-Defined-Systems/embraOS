@@ -1637,9 +1637,11 @@ const KIOSK_URL_ENV: &str = "COG_URL";
 const WEB_TOKEN_ENV: &str = "EMBRA_WEB_TOKEN";
 
 /// The display console's page: the web console on loopback, with the access
-/// token and the flag that tells the page it is on the display.
+/// token and the flag that tells the page it is on the display. The shared
+/// contract builds it, as it builds the URL the display goes to the swarm
+/// page by (`embra-web`'s `/api/console-url`).
 fn kiosk_url(token: &str) -> String {
-    format!("https://127.0.0.1:3345/embraOS?token={token}&kiosk=1")
+    embra_boot::web::display_url(embra_boot::web::Page::Console, token)
 }
 
 /// A service's variable, replaced or added.
@@ -2470,6 +2472,7 @@ mod web_token_tests {
         assert_eq!(second.web_token.as_deref(), Some(token.as_str()), "the same token at the next boot");
         assert_eq!(env_of(&second, "embra-web", WEB_TOKEN_ENV).as_deref(), Some(token.as_str()));
         assert_eq!(env_of(&second, "embra-kiosk", KIOSK_URL_ENV), Some(kiosk_url(&token)));
+        assert_eq!(kiosk_url("t"), "https://127.0.0.1:3345/embraOS?token=t&kiosk=1", "the display starts on the console's page, on loopback");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

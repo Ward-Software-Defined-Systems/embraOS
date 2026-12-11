@@ -329,6 +329,10 @@ pub fn Ended() -> impl IntoView {
                     <p class="sw-note">"Putting the epoch away frees this instance for the next one. Its logs stay on this machine."</p>
                     <div class="sw-acts">
                         {move || controls(&can.get(), Phase::Ended, this.with(|this| this.role)).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}
+                        // On the machine's own display: the way back to the console, which is a page of its own there.
+                        {crate::kiosk().then(|| view! {
+                            <button type="button" class="btn ghost" on:click=move |_| crate::login::kiosk_go("console", "")>"Back to the console"</button>
+                        })}
                     </div>
                 </section>
             </div>

@@ -144,7 +144,38 @@
   window.embraKioskInit = function () {
     if (kioskReady) return;
     kioskReady = true;
+    // A page without a terminal (the login's, the swarm page) is the
+    // display console's all the same.
+    window.embraKiosk = true;
     embraKioskSetup();
+  };
+
+  // The display console's two pages: the console, and the swarm page
+  // (embraOS-Epoch-Swarm, experimental) on its own port. Which one this is.
+  const KIOSK_SWARM_PATH = "/embraOS_Epoch_Swarm";
+  function embraKioskOnSwarm() {
+    const path = window.location.pathname;
+    return path === KIOSK_SWARM_PATH || path.indexOf(KIOSK_SWARM_PATH + "/") === 0;
+  }
+
+  // The display goes to its other page. The two are two origins, and the
+  // fence below lets no link leave this one: the page asks the web console
+  // for the other page's URL on this machine, which carries the access
+  // token and the display's flag (`/api/console-url`, answered to the
+  // machine's own browser alone), and replaces itself with it. `extra` is
+  // what the page adds for the other one to read (why the display came).
+  window.embraKioskGo = async function (page, extra) {
+    try {
+      const resp = await fetch("/api/console-url", { cache: "no-store" });
+      if (!resp.ok) throw new Error("the web console answered " + resp.status);
+      const data = await resp.json();
+      const url = data.display && data.display[page];
+      if (typeof url !== "string" || url.indexOf("https://127.0.0.1:") !== 0) throw new Error("the web console named no such page");
+      window.embraQuiet();
+      window.location.replace(url + (typeof extra === "string" ? extra : ""));
+    } catch (err) {
+      if (kioskSheet) kioskSheet.open({ title: "The other page could not be opened", text: [String(err && err.message ? err.message : err)] });
+    }
   };
 
   // The display console's pointer and fences (see embraTermInit).
@@ -173,6 +204,15 @@
       if (e.target && e.target.matches && e.target.matches("input[type=file]")) {
         e.preventDefault(); e.stopImmediatePropagation();
         embraKioskNeedsBrowser("attach");
+      }
+    }, true);
+    // A file's card in the conversation (the swarm page's pane) offers a
+    // download, and the display has nowhere to save one: the sheet says so.
+    document.addEventListener("click", (e) => {
+      const a = e.target && e.target.closest ? e.target.closest("a.file-link[download]") : null;
+      if (a) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        embraKioskNeedsBrowser("download", a.getAttribute("href") || "");
       }
     }, true);
     embraKioskMenu();
@@ -237,7 +277,8 @@
         if (resp.status === 423) throw new Error("log in first: the console's URL is shown once this console is unlocked");
         if (!resp.ok) throw new Error("the web console answered " + resp.status);
         const data = await resp.json();
-        for (const row of (data.urls || [])) {
+        // The page the display is on: the console's URLs, or the swarm page's.
+        for (const row of ((embraKioskOnSwarm() ? data.swarm_urls : data.urls) || [])) {
           rows.appendChild(el("code", "ks-url", row.url));
           rows.appendChild(el("div", "ks-where", row.where));
         }
@@ -449,14 +490,22 @@
     };
     const copy = item("copy", "Copy"), paste = item("paste", "Paste");
     menu.appendChild(document.createElement("hr"));
-    item("url", "This console\u2019s URL\u2026");
+    item("url", embraKioskOnSwarm() ? "This page\u2019s URL\u2026" : "This console\u2019s URL\u2026");
+    // The display's other page. The page says what going there means (the
+    // swarm page: back by hand, for this epoch); without its word the
+    // display simply goes.
+    item("other", embraKioskOnSwarm() ? "Back to the console" : "The Epoch Swarm page (experimental)");
     document.body.appendChild(menu);
 
     // This console's URL with the access token, for a browser on another
     // machine: the boot banner printed it once and the display console
     // covers that copy. The sheet shows it (`embraKioskSheet`).
     const sheetOpen = () => kioskSheet.isOpen();
-    const showUrl = () => kioskSheet.open({ title: "This console from another machine", urls: true });
+    const showUrl = () => kioskSheet.open({ title: embraKioskOnSwarm() ? "This page from another machine" : "This console from another machine", urls: true });
+    const goOther = () => {
+      if (typeof window.embraKioskOther === "function") window.embraKioskOther();
+      else window.embraKioskGo(embraKioskOnSwarm() ? "console" : "swarm", "");
+    };
 
     // What the menu was opened on: the text selected then, and the page's
     // text field under the pointer (xterm's own textarea is the terminal).
@@ -503,6 +552,8 @@
       close();
       if (b.dataset.act === "url") {
         showUrl();
+      } else if (b.dataset.act === "other") {
+        goOther();
       } else if (b.dataset.act === "copy") {
         kioskClip = text;
       } else if (b.dataset.act === "paste") {

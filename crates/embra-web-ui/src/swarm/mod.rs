@@ -236,6 +236,32 @@ fn SaidLine() -> impl IntoView {
     }
 }
 
+/// The swarm page on the machine's own display (`?kiosk=1`).
+fn display_console(page: Page) {
+    use embra_tools_core::swarm_page::{Go, came_by_itself, display_extra, swarm_display_goes};
+    let by_itself = came_by_itself(&crate::search());
+    let going = StoredValue::new(false);
+    Effect::new(move |_| {
+        let goes = page.feed.with(|feed| match feed {
+            Some(feed) => swarm_display_goes(by_itself, feed.live, feed.state.phase, feed.state.this.role),
+            None => Go::Stay,
+        });
+        if goes == Go::ToConsole && !going.get_value() {
+            going.set_value(true);
+            crate::login::kiosk_go("console", "");
+        }
+    });
+    // "Back to the console" in the display's menu: by hand, for this epoch.
+    let back = Closure::<dyn Fn()>::new(move || {
+        let epoch = page.feed.with_untracked(|feed| feed.as_ref().and_then(|feed| feed.state.epoch.as_ref().map(|epoch| epoch.id.clone()))).unwrap_or_default();
+        crate::login::kiosk_go("console", &display_extra(false, &epoch));
+    });
+    if let Some(win) = web_sys::window() {
+        let _ = js_sys::Reflect::set(&win, &JsValue::from_str("embraKioskOther"), back.as_ref());
+    }
+    back.forget();
+}
+
 /// The page.
 #[component]
 pub fn SwarmApp() -> impl IntoView {
@@ -282,6 +308,14 @@ pub fn SwarmApp() -> impl IntoView {
     let theme_open = RwSignal::new(false);
     let font_open = RwSignal::new(false);
     let view_now = Memo::new(move |_| page.feed.with(|feed| view_of(feed.as_ref())));
+
+    // The display console. A member's display came here by itself and goes
+    // back by itself when this instance is no member of an epoch any more;
+    // its operator's own way back, the display's menu, is kept for the
+    // epoch it leaves.
+    if crate::kiosk() {
+        display_console(page);
+    }
 
     view! {
         <div class="swarm" class:narrow=move || layout.get() == Layout::Narrow class:broad=move || layout.get() == Layout::Broad>

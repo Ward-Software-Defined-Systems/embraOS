@@ -17,6 +17,13 @@
 //! The URLs are the banner's (`embra_boot::net_lease::console_urls`), read
 //! from the cards' records as they stand at the request: a lease that came
 //! after the banner was printed is in the menu all the same.
+//!
+//! The swarm page (embraOS-Epoch-Swarm, experimental) has its rows too, and
+//! the display has two URLs of its own (`display`): the console and the
+//! swarm page on loopback, with the token and the display's flag
+//! (`embra_boot::web::display_url`, which embrad starts the display on).
+//! The two pages are two origins and the display follows no link to
+//! another: it asks here and replaces its page (`embraKioskGo`).
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
@@ -31,20 +38,30 @@ use crate::state::AppState;
 /// What a caller that is not on this machine is told. Never the token.
 pub const ELSEWHERE: &str = "embraOS web console: the console's URL is shown on the machine's own display only.\n";
 
-/// The banner's URLs, each with where it works, in the banner's order.
+/// The banner's URLs, each with where it works, in the banner's order: the
+/// console's, the swarm page's, and the display's own two.
 fn named_urls(token: &str, leases: &[Lease]) -> Value {
-    let rows: Vec<Value> = net_lease::console_urls(token, leases)
-        .iter()
-        .map(|u| {
-            let place = match u.lease {
-                None => "from the host of a QEMU VM, through its port forward".to_string(),
-                Some(l) if l.source == Source::Static => format!("on the network, at the address set for {} ({}/{})", l.interface, l.ip, l.prefix),
-                Some(l) => format!("on the network, at the address DHCP leased to this machine ({}/{})", l.ip, l.prefix),
-            };
-            json!({ "url": u.url, "where": place })
-        })
-        .collect();
-    json!({ "urls": rows })
+    let rows = |page: embra_boot::web::Page| -> Vec<Value> {
+        embra_boot::web::page_urls(page, token, leases)
+            .iter()
+            .map(|u| {
+                let place = match u.lease {
+                    None => "from the host of a QEMU VM, through its port forward".to_string(),
+                    Some(l) if l.source == Source::Static => format!("on the network, at the address set for {} ({}/{})", l.interface, l.ip, l.prefix),
+                    Some(l) => format!("on the network, at the address DHCP leased to this machine ({}/{})", l.ip, l.prefix),
+                };
+                json!({ "url": u.url, "where": place })
+            })
+            .collect()
+    };
+    json!({
+        "urls": rows(embra_boot::web::Page::Console),
+        "swarm_urls": rows(embra_boot::web::Page::Swarm),
+        "display": {
+            "console": embra_boot::web::display_url(embra_boot::web::Page::Console, token),
+            "swarm": embra_boot::web::display_url(embra_boot::web::Page::Swarm, token),
+        },
+    })
 }
 
 pub async fn api_console_url(State(st): State<AppState>, ConnectInfo(Peer(peer)): ConnectInfo<Peer>) -> Response {
@@ -124,5 +141,27 @@ mod tests {
         assert_eq!(urls.len(), 3, "a row for every address");
         assert_eq!(rows["urls"][1]["where"], "on the network, at the address set for eth0 (10.20.0.5/24)");
         assert_eq!(rows["urls"][2]["where"], "on the network, at the address DHCP leased to this machine (192.168.1.42/24)");
+        // The console's rows are the banner's own function's, as before the swarm page had rows.
+        assert_eq!(urls, embra_boot::web::page_urls(embra_boot::web::Page::Console, T, &leases).iter().map(|u| u.url.as_str()).collect::<Vec<_>>());
+    }
+
+    /// The swarm page's rows are the console's addresses on its own port
+    /// and path, and the display has its two pages on loopback, each with
+    /// the token and the display's flag: what embrad starts the display on.
+    #[test]
+    fn the_swarm_pages_urls_and_the_displays_two_are_shown_with_the_consoles() {
+        let leases = [net_lease::parse("interface=eth0\nip=10.20.0.5\nmask=24\nmetric=102\nsource=static\n").unwrap()];
+        let shown = named_urls(T, &leases);
+        let swarm: Vec<&str> = shown["swarm_urls"].as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
+        assert_eq!(swarm, [format!("https://localhost:3346/embraOS_Epoch_Swarm?token={T}"), format!("https://10.20.0.5:3346/embraOS_Epoch_Swarm?token={T}")]);
+        assert_eq!(shown["swarm_urls"][1]["where"], shown["urls"][1]["where"], "an address works for both pages");
+        assert_eq!(shown["display"]["console"], format!("https://127.0.0.1:3345/embraOS?token={T}&kiosk=1"));
+        assert_eq!(shown["display"]["swarm"], format!("https://127.0.0.1:3346/embraOS_Epoch_Swarm?token={T}&kiosk=1"));
+        assert_eq!(shown["display"]["console"], embra_boot::web::display_url(embra_boot::web::Page::Console, T));
+        // The page script goes only to a URL of this shape, and the page's own path is the script's.
+        let script = crate::theme_contract::TERMINAL_PAGE;
+        assert!(script.contains("url.indexOf(\"https://127.0.0.1:\") !== 0"));
+        assert!(script.contains(&format!("const KIOSK_SWARM_PATH = \"{}\";", embra_boot::web::SWARM_PATH)));
+        assert!(script.contains("data.display && data.display[page]") && script.contains("(embraKioskOnSwarm() ? data.swarm_urls : data.urls)"));
     }
 }

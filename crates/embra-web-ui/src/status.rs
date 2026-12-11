@@ -118,6 +118,11 @@ pub struct StatusData {
     pub console_page: Option<Door>,
     #[serde(default)]
     pub swarm_page: Option<Door>,
+    /// Where the swarm stands on this instance, for a page that has no
+    /// swarm feed of its own. None while the swarm service does not
+    /// answer, and from a web console that says nothing of it.
+    #[serde(default)]
+    pub swarm: Option<embra_tools_core::swarm_page::Standing>,
 }
 
 /// Create the status signal and start the 5 s poll loop.

@@ -87,6 +87,18 @@ impl SwarmFeed {
         (self.whole(), rx)
     }
 
+    /// Where the swarm stands on this instance, for the status answer: a
+    /// page of the console's has no swarm feed of its own. None while the
+    /// swarm service does not answer.
+    pub fn standing(&self) -> Option<embra_tools_core::swarm_page::Standing> {
+        let folded = self.folded.read().unwrap_or_else(PoisonError::into_inner);
+        folded.live.then(|| embra_tools_core::swarm_page::Standing {
+            phase: folded.state.phase,
+            role: folded.state.this.role,
+            epoch: folded.state.epoch.as_ref().map(|epoch| epoch.id.clone()).unwrap_or_default(),
+        })
+    }
+
     /// The whole state as one message: what a new socket is sent first,
     /// and a socket that fell behind again.
     pub fn whole(&self) -> String {
@@ -279,6 +291,12 @@ mod tests {
         assert_eq!((first["t"].as_str(), first["seq"].as_u64(), first["can"].clone()), (Some("snapshot"), Some(43), serde_json::json!(["void"])));
         assert_eq!(json(&feed.whole()), first);
         assert_eq!(first["members"].as_array().unwrap().len(), 3);
+        // And the status answer is told where the swarm stands here: the console's page has no feed of its own.
+        use embra_tools_core::swarm::{Phase, Role};
+        assert_eq!(feed.standing(), Some(embra_tools_core::swarm_page::Standing { phase: Phase::Running, role: Role::Leader, epoch: "3f9a1c2e77b0".into() }));
+        feed.publish(SwarmMsg::Offline { service: "starting".into(), reason: String::new() });
+        assert_eq!(feed.standing(), None, "nothing is said of a service that does not answer");
+        assert_eq!(SwarmFeed::new(one_lease).standing(), None);
     }
 
     /// A snapshot goes out as the folded state, which is held to the

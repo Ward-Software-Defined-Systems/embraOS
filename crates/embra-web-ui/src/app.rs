@@ -601,9 +601,30 @@ fn load_pill(load1: f64, load5: f64, load15: f64, cpu_count: Option<u32>) -> imp
     }
 }
 
+/// Whether a standing is a member's in an epoch that takes its turns.
+fn member_in_epoch(standing: &embra_tools_core::swarm_page::Standing) -> bool {
+    use embra_tools_core::swarm_page::{Go, console_display_goes};
+    console_display_goes(Some(standing), None) == Go::ToSwarm
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let status = use_status();
+    // The display console of a member goes to the swarm page by itself,
+    // once for an epoch: its operator's own way back (the display's menu
+    // there) is kept for that epoch.
+    if crate::kiosk() {
+        let held = embra_tools_core::swarm_page::held_epoch(&crate::search());
+        let going = StoredValue::new(false);
+        Effect::new(move |_| {
+            use embra_tools_core::swarm_page::{Go, console_display_goes, display_extra};
+            let goes = status.with(|status| console_display_goes(status.swarm.as_ref(), held.as_deref()));
+            if goes == Go::ToSwarm && !going.get_value() {
+                going.set_value(true);
+                crate::login::kiosk_go("swarm", &display_extra(true, ""));
+            }
+        });
+    }
     let role = RwSignal::new(("observer".to_string(), "none".to_string()));
     let palette_open = RwSignal::new(false);
     // Hidden file input behind the 📎 topbar button (media wave).
@@ -1031,6 +1052,16 @@ pub fn App() -> impl IntoView {
                         Some(view! { <>{cpu}{mem}{gpus}{data}{state_fs}{load}</> })
                     }}
                                 </div>
+                // This instance is a member of an epoch: its conversation is
+                // the swarm's, and the console takes no message until the
+                // epoch is over. Said here, where a message would be typed.
+                {move || status.with(|status| status.swarm.as_ref().is_some_and(member_in_epoch)).then(|| view! {
+                    <div class="banner">
+                        <span>
+                            "This instance is a member of an epoch (embraOS-Epoch-Swarm, experimental): its conversation is the epoch's and                              the swarm writes it. A message typed here is not taken until the epoch is over; commands still run.                              /swarm pause holds this instance's swarm turns, and the Epoch Swarm page shows the epoch."
+                        </span>
+                    </div>
+                })}
                 {move || guide.get().then(|| view! {
                     <div class="banner">
                         <span>

@@ -46,7 +46,14 @@ fn Root() -> impl IntoView {
                 login::install_activity();
             }
             match mode {
-                Mode::Swarm => view! { <swarm::SwarmApp /> }.into_any(),
+                Mode::Swarm => {
+                    // The swarm page has no terminal to set the display
+                    // console's pointer, fences and menu up: it asks.
+                    if kiosk {
+                        login::kiosk_init();
+                    }
+                    view! { <swarm::SwarmApp /> }.into_any()
+                }
                 Mode::Chat => view! { <chat::ChatApp /> }.into_any(),
                 Mode::Kiosk | Mode::Desktop => view! { <app::App /> }.into_any(),
             }
@@ -73,6 +80,16 @@ enum Mode {
 /// page. The stylesheet and the page script follow the flag, not the mode.
 fn is_kiosk(search: &str) -> bool {
     search.split(['?', '&']).any(|kv| kv == "kiosk=1")
+}
+
+/// Whether this page is the display console's.
+pub(crate) fn kiosk() -> bool {
+    web_sys::window().and_then(|win| win.location().search().ok()).is_some_and(|search| is_kiosk(&search))
+}
+
+/// The page's query, for what the display's other page told this one.
+pub(crate) fn search() -> String {
+    web_sys::window().and_then(|win| win.location().search().ok()).unwrap_or_default()
 }
 
 /// Whether a path is the swarm page's: the path itself, or something

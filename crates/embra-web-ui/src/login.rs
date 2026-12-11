@@ -90,6 +90,19 @@ pub(crate) fn kiosk_init() {
     call_global("embraKioskInit");
 }
 
+/// The display console goes to its other page (`console` or `swarm`):
+/// the page script asks the web console for that page's URL on this
+/// machine and replaces this page with it. `extra` is what the other
+/// page is told in the URL (`embra_tools_core::swarm_page::display_extra`).
+pub(crate) fn kiosk_go(page: &str, extra: &str) {
+    let Some(win) = web_sys::window() else { return };
+    if let Ok(f) = js_sys::Reflect::get(&win, &JsValue::from_str("embraKioskGo"))
+        && let Some(f) = f.dyn_ref::<js_sys::Function>()
+    {
+        let _ = f.call2(&win, &JsValue::from_str(page), &JsValue::from_str(extra));
+    }
+}
+
 pub(crate) fn reload() {
     quiet();
     if let Some(win) = web_sys::window() {
