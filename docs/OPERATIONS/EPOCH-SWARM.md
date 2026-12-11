@@ -106,6 +106,8 @@ The frame declares further kinds, sixteen at most, each with its name, who may s
 
 **No memory is retrieved for a swarm turn by itself**, and it is shown no events of the instance: the intelligence looks up what it wants with its tools. A stored credential in an answer is replaced by its kind before the answer leaves, and `swarm_send` refuses a body that carries one.
 
+**The epoch's session.** When a swarm turn ends at the end of the model's context window, the epoch goes on in a new session of its own (`epoch-<id>-2`, then `-3`), and the turn is run there once more; the turns before stay in the session before. `/swarm roll <turns>` on an instance sets a size as well: once the epoch's session there holds that many turns, as `/sessions` counts them (a message and its answer are two; on the leader the operator's own turns count), the epoch goes on in a new session before the next swarm turn. No size is set until the operator sets one, and `/swarm roll off` sets none.
+
 **The tools of a swarm turn.** `/swarm tools read-only` on an instance: its swarm turns run no tool that changes something, and each says in its answer what it would have changed. `/swarm tools all` is the setting until another is chosen: every tool, as in the operator's own turns. The tools that are refused are named in [TOOL-REFERENCE.md](TOOL-REFERENCE.md).
 
 **While an epoch's work goes on**, `/new`, `/switch`, `/close` and `/sessions delete` are not run on its instances (`/swarm pause` first), and a reminder or a scheduled job that asks for a turn gets none; its notice still shows.

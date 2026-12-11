@@ -838,6 +838,16 @@ impl Work {
     }
 }
 
+/// Why an epoch goes on in a new session of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rolled {
+    /// The model said the session no longer fits its context window.
+    Window,
+    /// The session holds the turns this instance's operator set
+    /// (`/swarm roll`).
+    Size(u32),
+}
+
 /// What the runner does after a look.
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -873,7 +883,8 @@ pub(super) const STALL_RETRY: Duration = Duration::from_secs(60);
 /// instance. Work that arrives past the bound waits for the next free
 /// slot. A turn that a failed model call cut is run once more, and a turn
 /// that ended at the end of the context window is run once more in a new
-/// session of the epoch's.
+/// session of the epoch's. A session that holds the turns its operator set
+/// (`/swarm roll`) goes on in a new one before the next swarm turn.
 pub(super) struct Runner {
     pub(super) mover: Mover,
     /// A stream of the runner's own on the service: its state, and a side
@@ -1120,12 +1131,40 @@ impl Runner {
             }
             return Next::Again;
         }
+        // The size the operator set for an epoch's session: once it holds
+        // that many turns, the epoch goes on in a new session before this
+        // turn, which then runs there. Under the gate, and before a slot of
+        // the bound is spent. A session that cannot be made is said, and
+        // the turn runs in the session it has.
+        if let Some(size) = self.size_reached(&seat).await {
+            match self.roll_over(&place, &seat, Rolled::Size(size)).await {
+                Ok(()) => {
+                    drop(pass);
+                    return Next::Again;
+                }
+                Err(why) => {
+                    warn!("swarm: the epoch does not go on in a new session at its size ({why})");
+                    self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The next swarm turn runs in the session it has."));
+                }
+            }
+        }
         if !hub.take_turn(std::time::Instant::now()) {
             return Next::Again;
         }
         self.run_one(&place, &seat, work).await;
         drop(pass);
         Next::Again
+    }
+
+    /// The size this instance's operator set for an epoch's session
+    /// (`/swarm roll`), when the session the brain is seated in holds that
+    /// many turns or more: its rows, as `/sessions` counts them, the
+    /// operator's own among them on the leader.
+    async fn size_reached(&self, seat: &Seat) -> Option<u32> {
+        let size = crate::config::load_config(&self.mover.db).await.ok()?.swarm?.roll?;
+        let store = self.mover.sessions.read().await.store();
+        let held = store.get_meta(&seat.session).await.ok().flatten()?.turn_count.unwrap_or(0);
+        (held >= size).then_some(size)
     }
 
     /// The block and the row of a turn for `work`, read off what the
@@ -1206,7 +1245,7 @@ impl Runner {
         let verdict = verdict(work.key(), report.as_ref(), said.as_deref(), attempt, provider);
         info!(target: "swarm", epoch = %place.epoch, attempt, outcome = ?report.as_ref().map(|report| report.outcome), "a swarm turn ended");
         if verdict == Verdict::RollOver {
-            if let Err(why) = self.roll_over(place, seat).await {
+            if let Err(why) = self.roll_over(place, seat, Rolled::Window).await {
                 warn!("swarm: the epoch does not go on in a new session ({why})");
                 self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The work is run again in the session it has."));
             }
@@ -1475,9 +1514,9 @@ impl Runner {
     }
 
     /// The epoch goes on in a new session of its own: the one it has no
-    /// longer fits the model's context window. Under the gate, which the
-    /// caller holds.
-    async fn roll_over(&mut self, place: &Place, seat: &Seat) -> Result<(), String> {
+    /// longer fits the model's context window, or holds the turns its
+    /// operator set. Under the gate, which the caller holds.
+    async fn roll_over(&mut self, place: &Place, seat: &Seat, why: Rolled) -> Result<(), String> {
         let store = self.mover.sessions.read().await.store();
         let tag = store.get_meta(&seat.session).await.map_err(|why| format!("session '{}' could not be read ({why})", seat.session))?.and_then(|meta| meta.epoch);
         let Some(tag) = tag else { return Err(format!("session '{}' is no epoch's", seat.session)) };
@@ -1496,7 +1535,11 @@ impl Runner {
         self.mover.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: next.clone() }));
         info!(target: "sessions", session = %next, epoch = %place.epoch, "the epoch goes on in a new session");
         let status = self.mover.status_line(Some(&next)).await;
-        self.mover.bus.moved(Moved { why: texts::rolled_over(&place.epoch, &seat.session, &next), session: Some(next), history: Vec::new(), status });
+        let said = match why {
+            Rolled::Window => texts::rolled_over(&place.epoch, &seat.session, &next),
+            Rolled::Size(size) => texts::rolled_over_at_size(&place.epoch, &seat.session, &next, size),
+        };
+        self.mover.bus.moved(Moved { why: said, session: Some(next), history: Vec::new(), status });
         Ok(())
     }
 }
@@ -2766,7 +2809,7 @@ mod tests {
         let mut console = brain.console();
         let mut runner = brain.runner();
         let seat = brain.hub.seat().unwrap();
-        runner.roll_over(&place, &seat).await.unwrap();
+        runner.roll_over(&place, &seat, Rolled::Window).await.unwrap();
 
         let second = format!("{SESSION}-2");
         assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
@@ -2786,11 +2829,91 @@ mod tests {
 
         // A third, and a pause from it: the consoles go back to where they came from.
         let seat = brain.hub.seat().unwrap();
-        runner.roll_over(&place, &seat).await.unwrap();
+        runner.roll_over(&place, &seat, Rolled::Window).await.unwrap();
         assert_eq!(brain.active().await, Some(format!("{SESSION}-3")));
         brain.hub.set_paused_here(true);
         brain.settle().await;
         assert_eq!(brain.active().await.as_deref(), Some("main"));
+    }
+
+    /// The size this instance's operator set for an epoch's session
+    /// (`/swarm roll`): once the session holds that many turns, the epoch
+    /// goes on in a new session before the next swarm turn, and the turn
+    /// runs there. The consoles are told why, the bound is spent once, and
+    /// the turn before is in the session before.
+    #[tokio::test]
+    async fn an_epochs_session_goes_on_in_a_new_one_at_the_size_its_operator_set() {
+        let (mut brain, model) = Brain::scripted_with(1, json!({"swarm": {"roll": 2}})).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("The east wing is mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(SESSION).await.len(), 2, "the first turn is in the epoch's first session");
+        brain.on_the_bus();
+        let mut console = brain.console();
+
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says("The west wing is mapped."));
+        assert_eq!(runner.step().await, Next::Again, "the session holds 2 turns: the epoch goes on in a new one first");
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        let told = console.through("info:").await;
+        assert_eq!(told[0], format!("reset:{second}"));
+        assert_eq!(told[2], format!("info:The session of epoch {EPOCH} holds 2 turns, the size set here (/swarm roll): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
+        assert_eq!(model.asked().await.len(), 1, "no turn was run for the move");
+        assert_eq!(brain.hub.turns(std::time::Instant::now()).0, 1, "the bound was not spent on the move");
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 2);
+        assert_eq!(brain.saved(&second).await, [row("user", "[Swarm task 0.5 from atlas] Map the west wing."), row("assistant", "The west wing is mapped.")]);
+        assert_eq!(brain.saved(SESSION).await.len(), 2, "the turns before stay in the session before");
+        assert_eq!(brain.sent().len(), 2);
+    }
+
+    /// Under its size, and on an instance whose operator set none, an
+    /// epoch's session goes on: the size is the operator's alone, and the
+    /// OS sets none of its own.
+    #[tokio::test]
+    async fn a_session_under_its_size_and_an_instance_with_no_size_set_roll_nothing() {
+        for (settings, turns) in [(json!({"swarm": {"roll": 6}}), 3u64), (json!({}), 5)] {
+            let (brain, model) = Brain::scripted_with(1, settings.clone()).await;
+            let mut runner = brain.runner();
+            for n in 0..turns {
+                brain.hub.told(delivery(0, 4 + n, "atlas", "task", &[1], None, TASK));
+                model.script.then(says("Mapped."));
+                assert_eq!(runner.step().await, Next::Again, "{settings}: turn {n}");
+            }
+            assert_eq!(brain.active().await.as_deref(), Some(SESSION), "{settings}");
+            assert_eq!(brain.saved(SESSION).await.len(), 2 * turns as usize, "{settings}");
+            assert_eq!(model.asked().await.len(), turns as usize, "{settings}");
+        }
+    }
+
+    /// The size counts every row of the epoch's session as `/sessions`
+    /// does: on the leader, the operator's own turns in it count with the
+    /// swarm's. They roll nothing over themselves: the next swarm turn is
+    /// what goes on in the new session.
+    #[tokio::test]
+    async fn the_size_counts_every_row_of_the_session_the_operators_own_among_them() {
+        let (brain, model) = Brain::scripted_with(0, json!({"swarm": {"roll": 4}})).await;
+        let mut runner = brain.runner();
+        let led = brain.hub.with_view(|view| view.epoch.as_ref().map(|epoch| epoch.term)).flatten();
+        let store = brain.sessions.read().await.store();
+        store.retag_epoch(SESSION, |tag| tag.led = led).await.unwrap();
+        for (asked, answered) in [("What stands open?", "Two tasks."), ("Who maps the west wing?", "boreas does.")] {
+            store.append_turn(SESSION, &[Message::user(asked), Message::assistant(answered)], None, None).await.unwrap();
+        }
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION), "the operator's turns moved nothing");
+        brain.hub.told(delivery(1, 3, "boreas", "report", &[0], Some((0, 4)), "The west wing is mapped."));
+        model.script.then(says("Read."));
+        assert_eq!(runner.step().await, Next::Again);
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()), "four rows, two of them the operator's: the epoch goes on in a new session");
+        assert!(model.asked().await.is_empty());
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 1);
+        assert_eq!(brain.saved(&second).await.len(), 2);
     }
 
     // ----- the soul's clearance of a charter
@@ -3260,7 +3383,7 @@ mod tests {
         let mut runner = brain.runner();
         let place = Place { epoch: EPOCH.into(), role: Role::Member };
         let seat = brain.hub.seat().unwrap();
-        runner.roll_over(&place, &seat).await.unwrap();
+        runner.roll_over(&place, &seat, Rolled::Window).await.unwrap();
         assert!(!brain.swarm("pause").await.refused);
         brain.settle().await;
         assert_eq!(brain.active().await.as_deref(), Some("main"));

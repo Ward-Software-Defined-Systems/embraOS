@@ -562,6 +562,16 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
             }),
             Err(done) => done,
         },
+        Step::Show(Show::Roll) => match settings_of(deps.db).await {
+            Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.roll) {
+                Some(size) => format!(
+                    "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them (a message and its answer are two): before the next swarm turn, the epoch goes on in a new session of its own. /swarm roll off ends that.",
+                    if size == 1 { "turn" } else { "turns" }
+                ),
+                None => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window. /swarm roll <turns> sets a size, as /sessions counts turns (a message and its answer are two).".to_string(),
+            }),
+            Err(done) => done,
+        },
         Step::Show(Show::Invites) | Step::Invites(Invites::List) => {
             let invites = hub.invites();
             said(if invites.is_empty() {
@@ -642,6 +652,24 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
                 Err(done) => done,
             }
         }
+        Step::SetRoll(size) => match settings_of(deps.db).await {
+            Ok(mut cfg) => {
+                cfg.swarm.get_or_insert_with(Default::default).roll = size;
+                store(
+                    deps.db,
+                    &cfg,
+                    match size {
+                        Some(size) => format!(
+                            "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them, before the next swarm turn.",
+                            if size == 1 { "turn" } else { "turns" }
+                        ),
+                        None => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                    },
+                )
+                .await
+            }
+            Err(done) => done,
+        },
         Step::Invites(Invites::Clear) => {
             hub.set_invites(Vec::new());
             said("No machine is named for the epoch formed next.")
@@ -985,11 +1013,11 @@ mod tests {
         assert_eq!(rig.run(&hub, "order").await.text, "The lead passes in this order after this instance: zephyr. /swarm order <machine>… puts them in another order.");
     }
 
-    /// The operator's three settings are stored in the configuration, each
-    /// shown as it stands and unset until it is set; a provider named to
-    /// judge is one that judges.
+    /// The operator's settings of the swarm are stored in the
+    /// configuration, each shown as it stands and unset until it is set; a
+    /// provider named to judge is one that judges.
     #[tokio::test]
-    async fn the_three_settings_are_stored_and_shown_as_they_stand() {
+    async fn the_settings_are_stored_and_shown_as_they_stand() {
         use wiremock::matchers::{method, path};
         let rig = Rig::new("settings").await;
         let stored = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({
@@ -1023,6 +1051,12 @@ mod tests {
         assert_eq!(rig.run(&hub, "judge anthropic").await.text, "When the active provider cannot judge a charter, anthropic does: this instance's soul is sent to it for that judgment, and for nothing else.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "judge": "anthropic", "bound": 1}));
         assert_eq!(rig.run(&hub, "judge none").await.text, "No provider is named to judge a charter when the active one cannot.");
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1}));
+        assert!(rig.run(&hub, "roll").await.text.starts_with("No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window."));
+        assert_eq!(rig.run(&hub, "roll 40").await.text, "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn.");
+        assert!(rig.run(&hub, "roll").await.text.starts_with("An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them (a message and its answer are two)"));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1, "roll": 40}));
+        assert_eq!(rig.run(&hub, "roll off").await.text, "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1}));
     }
 

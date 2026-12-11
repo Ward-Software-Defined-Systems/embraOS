@@ -36,7 +36,8 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm void confirm [<note>]   End the epoch for every member. Without an epoch: end what is being formed.\n\
   /swarm dismiss             Put an ended epoch away.\n\
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
-  /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.";
+  /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
+  /swarm roll [<turns>|off]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them.";
 
 /// How a charter is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,16 @@ pub(crate) enum Judge {
     Name(String),
 }
 
+/// The size at which an epoch's session goes on in a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Roll {
+    Show,
+    /// None is set any more: only the model's context window rolls it over.
+    Off,
+    /// At this many turns, as `/sessions` counts them.
+    At(u32),
+}
+
 /// What the operator asks of the swarm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -78,6 +89,7 @@ pub(crate) enum Action {
     Bound(Option<u32>),
     Tools(Option<ToolPolicy>),
     Judge(Judge),
+    Roll(Roll),
     Invite(Invites),
     /// The machines named for the epoch formed next, in another order;
     /// none shows the order.
@@ -159,6 +171,14 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
             name if !name.contains(char::is_whitespace) => Ok(Action::Judge(Judge::Name(name.to_string()))),
             _ => not("/swarm judge takes one provider's name, or none"),
         },
+        "roll" => match rest {
+            "" => Ok(Action::Roll(Roll::Show)),
+            "off" => Ok(Action::Roll(Roll::Off)),
+            number => match number.parse::<u32>() {
+                Ok(n) if n >= 1 && number.bytes().all(|b| b.is_ascii_digit()) => Ok(Action::Roll(Roll::At(n))),
+                _ => not("the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
+            },
+        },
         "invite" => match rest {
             "" => Ok(Action::Invite(Invites::List)),
             "clear" => Ok(Action::Invite(Invites::Clear)),
@@ -237,6 +257,11 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
             "none" => Judge::Clear,
             name => Judge::Name(name.to_string()),
         })),
+        "roll" => Ok(Action::Roll(match (request.number, text) {
+            (0, "off") => Roll::Off,
+            (0, _) => Roll::Show,
+            (n, _) => Roll::At(n),
+        })),
         verb @ ("invite" | "order") => {
             let names: Vec<String> = request.names.iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect();
             if names.iter().any(|name| name.contains(char::is_whitespace)) {
@@ -311,6 +336,7 @@ pub(crate) enum Show {
     Bound,
     Tools,
     Judge,
+    Roll,
     Invites,
     /// The order the lead passes in.
     Order,
@@ -329,6 +355,9 @@ pub(crate) enum Step {
     /// The provider that judges a charter when the active one cannot;
     /// `None` names none any more.
     SetJudge(Option<String>),
+    /// The size at which an epoch's session goes on in a new one; `None`
+    /// sets none any more.
+    SetRoll(Option<u32>),
     Invites(Invites),
     /// The machines named for the epoch formed next, put into this order.
     Order(Vec<String>),
@@ -421,6 +450,9 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         Action::Judge(Judge::Show) => now(Step::Show(Show::Judge)),
         Action::Judge(Judge::Clear) => now(Step::SetJudge(None)),
         Action::Judge(Judge::Name(name)) => now(Step::SetJudge(Some(name.clone()))),
+        Action::Roll(Roll::Show) => now(Step::Show(Show::Roll)),
+        Action::Roll(Roll::Off) => now(Step::SetRoll(None)),
+        Action::Roll(Roll::At(size)) => now(Step::SetRoll(Some(*size))),
         Action::Invite(Invites::List) => now(Step::Show(Show::Invites)),
         Action::Invite(edit) => now(Step::Invites(edit.clone())),
         Action::Order(names) if names.is_empty() => now(Step::Show(Show::Order)),
@@ -562,7 +594,7 @@ impl Action {
     /// what sets does not, and neither does the switch.
     fn asks_the_service(&self) -> bool {
         match self {
-            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Judge(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
+            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Judge(_) | Action::Roll(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
             Action::Open
             | Action::Form { .. }
             | Action::Code { .. }
@@ -591,6 +623,7 @@ impl Action {
             Action::Bound(_) => "bound",
             Action::Tools(_) => "tools",
             Action::Judge(_) => "judge",
+            Action::Roll(_) => "roll",
             Action::Invite(_) => "invite",
             Action::Order(_) => "order",
             Action::Form { .. } => "form",
@@ -636,6 +669,9 @@ mod tests {
             ("judge", Action::Judge(Judge::Show)),
             ("judge none", Action::Judge(Judge::Clear)),
             ("judge anthropic", Action::Judge(Judge::Name(s("anthropic")))),
+            ("roll", Action::Roll(Roll::Show)),
+            ("roll 40", Action::Roll(Roll::At(40))),
+            ("roll off", Action::Roll(Roll::Off)),
             ("invite", Action::Invite(Invites::List)),
             ("invite clear", Action::Invite(Invites::Clear)),
             ("invite boreas  10.33.46.12:3347 cirrus", Action::Invite(Invites::Add(vec![s("boreas"), s("10.33.46.12:3347"), s("cirrus")]))),
@@ -692,6 +728,9 @@ mod tests {
             ("bound 99999999999", "the bound is a number of swarm turns an hour, 1 or more: /swarm bound 20"),
             ("tools some", "/swarm tools takes read-only or all"),
             ("judge two words", "/swarm judge takes one provider's name, or none"),
+            ("roll 0", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
+            ("roll many", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
+            ("roll 40 turns", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
             ("form", "/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             ("form survey", "/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             ("code", "/swarm code takes confirm or reject: confirm when both machines' pages show the same six digits"),
@@ -764,6 +803,9 @@ mod tests {
                 ("judge", Step::Show(Show::Judge)),
                 ("judge none", Step::SetJudge(None)),
                 ("judge gemini", Step::SetJudge(Some("gemini".into()))),
+                ("roll", Step::Show(Show::Roll)),
+                ("roll 40", Step::SetRoll(Some(40))),
+                ("roll off", Step::SetRoll(None)),
                 ("invite", Step::Show(Show::Invites)),
                 ("invite boreas cirrus", Step::Invites(Invites::Add(vec!["boreas".into(), "cirrus".into()]))),
                 ("invite clear", Step::Invites(Invites::Clear)),
@@ -897,7 +939,7 @@ mod tests {
     /// set or switch.
     #[test]
     fn every_form_that_asks_the_service_is_refused_without_one() {
-        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "judge", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
+        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "judge", "roll", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
         let off = Standing::Off(Off::Switched);
         let mut asks = Vec::new();
         for line in lines {
@@ -971,6 +1013,9 @@ mod tests {
             (request("judge"), "judge"),
             (Request { text: "none".into(), ..request("judge") }, "judge none"),
             (Request { text: "gemini".into(), ..request("judge") }, "judge gemini"),
+            (request("roll"), "roll"),
+            (Request { number: 40, ..request("roll") }, "roll 40"),
+            (Request { text: "off".into(), ..request("roll") }, "roll off"),
             (request("invite"), "invite"),
             (Request { text: "clear".into(), ..request("invite") }, "invite clear"),
             (Request { names: names(&["boreas", " 10.33.46.12:3347 ", ""]), ..request("invite") }, "invite boreas 10.33.46.12:3347"),
@@ -1043,7 +1088,7 @@ mod tests {
     /// does not take.
     #[test]
     fn the_usage_names_every_form_and_no_other() {
-        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "judge"];
+        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "judge", "roll"];
         let mut named: Vec<String> = Vec::new();
         for line in USAGE.lines() {
             let line = line.trim_start();

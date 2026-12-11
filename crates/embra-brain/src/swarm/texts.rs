@@ -441,6 +441,12 @@ pub(crate) fn rolled_over(epoch: &str, from: &str, to: &str) -> String {
     format!("The session of epoch {epoch} no longer fits the model's context window: the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
 }
 
+/// The same, when the session reached the size this instance's operator
+/// set (`/swarm roll`).
+pub(crate) fn rolled_over_at_size(epoch: &str, from: &str, to: &str, size: u32) -> String {
+    format!("The session of epoch {epoch} holds {size} turns, the size set here (/swarm roll): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
+}
+
 /// Why an epoch's session is not taken up under another provider than it
 /// began with, and the way back.
 pub(crate) fn other_provider(session: &str, session_provider: &str, active_provider: &str) -> String {
