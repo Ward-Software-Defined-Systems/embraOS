@@ -15,7 +15,9 @@
 //! canvas, the ring of a card in the theme picker, and the lines the web
 //! console writes into the terminal itself.
 //!
-//! They live in this crate because CI runs its tests and not the page's.
+//! They live in this crate because the workspace's suite runs its tests:
+//! the page's crate is outside the workspace, and its own tests run in a
+//! job of their own (CI's `frontend`).
 
 use embra_tools_core::theme::{self, THEMES};
 use std::collections::BTreeMap;

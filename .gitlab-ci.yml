@@ -100,6 +100,11 @@ frontend:
     # Zero warnings, as in the workspace. A lint that is right to keep gets
     # #[expect(.., reason = "..")] at its site, never a relaxed command line.
     - cargo clippy --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
+    # The crate's own tests, for the build host's target: what the page
+    # decides without a browser (which view a path and a width give, the
+    # chat page's frames, the swarm page's rules). The workspace's `test`
+    # job cannot run them: the crate is excluded from the workspace.
+    - cargo test --locked
     - trunk build --release --locked
   artifacts:
     name: embra-web-ui-dist

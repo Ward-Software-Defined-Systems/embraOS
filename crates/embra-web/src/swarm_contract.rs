@@ -14,8 +14,9 @@
 //! The stylesheet's general rules (a colour is a token, no text under
 //! twelve pixels, none dimmed by opacity, every size of the page's scale)
 //! are `theme_contract`'s and `font_contract`'s, which run over every rule
-//! and so over the page's. These tests live in this crate because CI runs
-//! its tests and not the page's.
+//! and so over the page's. These tests live in this crate because the
+//! workspace's suite runs its tests: the page's crate is outside the
+//! workspace, and its own tests run in a job of their own (CI's `frontend`).
 
 use std::path::{Path, PathBuf};
 
