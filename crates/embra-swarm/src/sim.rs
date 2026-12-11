@@ -1393,6 +1393,170 @@ mod tests {
         assert!(world.was_handed(1, task));
     }
 
+    /// A machine whose disk went back by one entry, and that wrote its key
+    /// alone, holds a log as long as its peers' copies: a pulse's heads say
+    /// nothing of it. The first link it makes shows the member the entry at
+    /// the place the member holds, and every member finds the two
+    /// histories; without it its peers would take nothing more of it, and
+    /// say nothing.
+    #[test]
+    fn a_machine_whose_disk_went_back_one_entry_is_found_with_two_histories() {
+        let mut world = settled_world(46, 3);
+        for n in 0..3 {
+            world.send(2, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(1_000);
+        world.crash(2, true);
+        let held = world.nodes[2].disk[2].len();
+        world.nodes[2].disk[2].truncate(held - 1);
+        world.isolate(2);
+        world.start(2);
+        world.run(8_000);
+        assert_eq!(world.member(2).heads()[2], held as u64, "alone, it wrote its key where its peers hold a finding");
+        assert_eq!(world.member(0).heads()[2], held as u64, "and its log is as long as their copies");
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| world.member(node).is_forked(2))), "every member finds the two histories");
+        assert!(world.send(2, frame::FINDING, &[], b"no more").unwrap_err().contains("two histories"));
+        let task = world.send(0, frame::TASK, &[1], b"without the third").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, task), "the others go on");
+    }
+
+    /// A member that took a machine's other history finds the two as well:
+    /// the member that finds them shows every member both entries.
+    #[test]
+    fn a_member_that_took_the_other_history_of_a_machine_finds_the_two_as_well() {
+        let mut world = settled_world(47, 3);
+        // The second machine misses the third's last finding.
+        world.isolate(1);
+        world.send(2, frame::FINDING, &[], b"held by the leader and its author").unwrap();
+        world.run(1_000);
+        let held = world.member(0).heads()[2];
+        assert_eq!(world.member(1).heads()[2], held - 1);
+        // Its disk goes back by that finding, and it reaches the second machine alone.
+        world.crash(2, true);
+        world.nodes[2].disk[2].pop();
+        world.heal(1, 2);
+        world.cut(0, 2);
+        world.start(2);
+        assert!(world.run_until(15_000, |world| world.member(1).heads()[2] == held), "it wrote its key where the leader holds the finding, and the second machine took it");
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| world.member(node).is_forked(2))), "every member finds the two histories");
+    }
+
+    /// A machine that wrote as many entries as it lost, alone, holds a log
+    /// as long as its peers' copies, and its newest entry is of a start
+    /// they do not know: they cannot verify it. The first entry of that
+    /// start, shown with it, shows them the two histories.
+    #[test]
+    fn a_machine_that_wrote_as_many_entries_as_it_lost_is_found_with_two_histories() {
+        let mut world = settled_world(49, 3);
+        for n in 0..3 {
+            world.send(2, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(1_000);
+        world.crash(2, true);
+        let held = world.nodes[2].disk[2].len();
+        world.nodes[2].disk[2].truncate(held - 3);
+        world.isolate(2);
+        world.start(2);
+        world.run(8_000);
+        world.send(2, frame::FINDING, &[], b"written alone").unwrap();
+        world.send(2, frame::FINDING, &[], b"written alone again").unwrap();
+        world.run(1_000);
+        assert_eq!(world.member(2).heads()[2], held as u64, "its key and two findings where its peers hold three findings");
+        assert_eq!(world.member(0).heads()[2], held as u64);
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| world.member(node).is_forked(2))), "every member finds the two histories");
+    }
+
+    /// A member that found two histories of a machine shows both entries
+    /// to every member it greets later. A member that took the machine's
+    /// other history finds them then, and shows them on: the machine
+    /// itself finds them by the entry it does not hold.
+    #[test]
+    fn two_histories_found_are_shown_to_every_member_greeted_later() {
+        let mut world = settled_world(50, 3);
+        world.isolate(1);
+        world.send(2, frame::FINDING, &[], b"held by the leader and its author").unwrap();
+        world.run(1_000);
+        let held = world.member(0).heads()[2];
+        world.crash(2, true);
+        world.nodes[2].disk[2].pop();
+        world.heal(1, 2);
+        world.cut(0, 2);
+        world.start(2);
+        assert!(world.run_until(15_000, |world| world.member(1).heads()[2] == held), "it wrote its key where the leader holds the finding, and the second machine took it");
+        // The leader meets it and finds the two histories; the link is cut before what it shows arrives.
+        world.heal(0, 2);
+        assert!(world.run_until(10_000, |world| world.member(0).is_forked(2)));
+        world.cut(0, 2);
+        world.run(1_000);
+        assert!(!world.member(1).is_forked(2) && !world.member(2).is_forked(2), "nobody else was shown them");
+        world.heal(0, 1);
+        assert!(world.run_until(10_000, |world| world.member(1).is_forked(2)), "the second machine finds them once the leader greets it");
+        assert!(world.run_until(5_000, |world| world.member(2).is_forked(2)), "and the machine itself, by the entry the second machine was shown");
+    }
+
+    /// The member that finds two histories shows them at once to every
+    /// member it is linked with, not to their author alone: a member that
+    /// holds the author's other history and no link to the author finds
+    /// them then.
+    #[test]
+    fn two_histories_found_are_shown_at_once_to_every_member_linked() {
+        let mut world = settled_world(51, 3);
+        world.isolate(1);
+        world.send(2, frame::FINDING, &[], b"held by the leader and its author").unwrap();
+        world.run(1_000);
+        let held = world.member(0).heads()[2];
+        world.crash(2, true);
+        world.nodes[2].disk[2].pop();
+        world.heal(1, 2);
+        world.cut(0, 2);
+        world.start(2);
+        assert!(world.run_until(15_000, |world| world.member(1).heads()[2] == held), "the second machine took its key");
+        // The second machine is linked with the leader and no longer with the third.
+        world.cut(1, 2);
+        world.heal(0, 1);
+        world.run(2_000);
+        assert!((0..3).all(|node| !world.member(node).is_forked(2)), "two copies as long: nothing shows yet");
+        world.heal(0, 2);
+        assert!(world.run_until(10_000, |world| world.member(0).is_forked(2)), "the leader meets the third machine and finds them");
+        assert!(world.run_until(5_000, |world| world.member(1).is_forked(2)), "and shows them to the second machine at once");
+    }
+
+    /// A start's key goes on every link, not on the bus alone. A member
+    /// that came to hold another entry in its place after the start
+    /// greeted it, while the bus lost the key, finds the two histories by
+    /// it; and so does the machine itself, which reaches no other member.
+    #[test]
+    fn a_starts_key_goes_on_every_link_and_the_bus_losing_it_hides_no_second_history() {
+        let mut world = settled_world(48, 3);
+        world.isolate(1);
+        world.send(2, frame::FINDING, &[], b"held by the leader and its author").unwrap();
+        world.run(1_000);
+        let held = world.member(0).heads()[2];
+        let (finding, hash) = world.member(0).entry(2, held).map(|entry| (entry.envelope.clone(), entry.hash)).unwrap();
+        world.crash(2, true);
+        world.nodes[2].disk[2].pop();
+        // The third machine reaches the second alone, and the second holds one entry less of its log.
+        world.heal(1, 2);
+        world.cut(0, 2);
+        world.start(2);
+        assert!(world.run_until(15_000, |world| world.member(2).written(2) == held), "it writes its key after the wait");
+        // The key is not on disk yet. The second machine takes the leader's finding in its place (a member it
+        // reaches handed it on), and the bus loses what is sent while the key is published.
+        let link = world.links.iter().find(|(_, ends)| **ends == (1, 2) || **ends == (2, 1)).map(|(id, _)| *id).expect("the two are linked");
+        let now = world.time();
+        world.with(1, |member, _, outs| member.link_frame(now, link, LinkFrame { frame: Some(crate::proto::link_frame::Frame::Entry(finding)) }, outs));
+        world.loss = 1_000;
+        world.run(20);
+        world.loss = 0;
+        assert!(world.member(1).is_forked(2) || world.member(1).entry(2, held).map(|entry| entry.hash) == Some(hash), "it holds the finding in the key's place");
+        assert!(world.run_until(5_000, |world| world.member(1).is_forked(2)), "the second machine finds the two histories by the key");
+        assert!(world.run_until(5_000, |world| world.member(2).is_forked(2)), "and so does the machine itself");
+    }
+
     /// What the brain was handed is owed until it acknowledges it: a
     /// service that is restarted hands it over again, and what was
     /// acknowledged never again.

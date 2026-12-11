@@ -174,6 +174,10 @@ pub struct Member {
     /// The highest entry of each log that is known to exist.
     want: Vec<u64>,
     forked: Vec<bool>,
+    /// For an author found with two histories: an entry of each, shown to
+    /// every member linked when they were found and to every member
+    /// greeted since, so that each member and the author find them.
+    two_histories: Vec<Option<(Envelope, Envelope)>>,
     /// Each member's bus keys, by start: those its log vouches for, which
     /// its entries are verified with, and those it named on a link.
     vouched: Vec<HashMap<u64, Vec<u8>>>,
@@ -280,6 +284,7 @@ impl Member {
             ahead: vec![BTreeMap::new(); n],
             want: vec![0; n],
             forked: vec![false; n],
+            two_histories: vec![None; n],
             vouched: vec![HashMap::new(); n],
             greeted_keys: vec![HashMap::new(); n],
             met: vec![HashSet::new(); n],
@@ -894,10 +899,49 @@ impl Member {
         for (log, head) in hello.heads.iter().enumerate().take(self.n()) {
             self.want[log] = self.want[log].max(*head);
         }
+        self.show_own_log(id, hello.heads.get(self.me).copied().unwrap_or(0), out);
+        for author in 0..self.n() {
+            self.show_two_histories(id, author, out);
+        }
         self.grant(id, out);
         let wanted = self.state.generation();
         if wanted != Generation::default() && self.sealing != Some(wanted) {
             out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::KeyAsk(KeyAsk {})) });
+        }
+    }
+
+    /// Shows the member at the other end of a new link this machine's own
+    /// entry at the place it says it holds its log to, and the first entry
+    /// of that entry's start. Where its copy of this machine's log parts
+    /// from this machine's own at or before that place, one of the two
+    /// verifies there and differs from the entry it holds: it finds the two
+    /// histories, even when both logs are as long (the heads of a pulse
+    /// tell nothing then). Where the logs are one, both are entries it
+    /// holds. Only what is on disk here is shown.
+    fn show_own_log(&self, id: LinkId, held: u64, out: &mut Vec<Out>) {
+        let log = &self.logs[self.me];
+        let Some(entry) = log.get(held.min(self.durable[self.me])) else { return };
+        let start = entry.body.start_id;
+        let mut first = entry;
+        for seq in (1..entry.body.seq).rev() {
+            match log.get(seq) {
+                Some(earlier) if earlier.body.start_id == start => first = earlier,
+                _ => break,
+            }
+        }
+        if first.body.seq != entry.body.seq {
+            out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Entry(first.envelope.clone())) });
+        }
+        out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Entry(entry.envelope.clone())) });
+    }
+
+    /// Shows the member at the other end of a link the two histories of
+    /// `author` found here, when they were.
+    fn show_two_histories(&self, id: LinkId, author: usize, out: &mut Vec<Out>) {
+        if let Some((held, arrived)) = &self.two_histories[author] {
+            for envelope in [held, arrived] {
+                out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Entry(envelope.clone())) });
+            }
         }
     }
 
@@ -1063,14 +1107,17 @@ impl Member {
                     self.forked[author] = true;
                     self.ahead[author].clear();
                     out.push(Out::Event(Event::Forked(author)));
-                    // Its author is shown the entry held here, and finds
-                    // the fork in its own log: it writes nothing more, and
-                    // shows every member the entry it holds there itself.
+                    // Every member it is linked with, and every member it
+                    // greets from now on, is shown both entries: the one
+                    // held here and the one that arrived. Whichever differs
+                    // from its own copy shows it the fork. Its author finds
+                    // it in its own log and writes nothing more; a member
+                    // finds it wherever the two histories went.
                     let held = self.logs[author].get(entry.body.seq).or_else(|| self.logs[author].get(self.logs[author].head()));
-                    let told = if author == self.me { self.greeted_links() } else { self.link_to(author).into_iter().collect() };
                     if let Some(held) = held {
-                        for id in told {
-                            out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Entry(held.envelope.clone())) });
+                        self.two_histories[author] = Some((held.envelope.clone(), entry.envelope.clone()));
+                        for id in self.greeted_links() {
+                            self.show_two_histories(id, author, out);
                         }
                     }
                 }
@@ -1110,15 +1157,18 @@ impl Member {
 
     /// Sends one of this machine's own entries, now that it is on disk: a
     /// small one on the bus, and on the link of every member that was not
-    /// heard on the bus of late; a large one on every link.
+    /// heard on the bus of late; a large one on every link. A start's key
+    /// goes on every link as well: a member that holds another entry in its
+    /// place finds the two histories by it, and the bus may lose it.
     fn publish(&mut self, now: Time, seq: u64, out: &mut Vec<Out>) {
         let Some(entry) = self.logs[self.me].get(seq) else { return };
         let envelope = entry.envelope.clone();
         let small = entry.body.payload.len() <= BUS_PAYLOAD_MAX;
+        let key = entry.body.kind == frame::KEY;
         let on_the_bus = small && self.seal_onto_the_bus(BusMessage { message: Some(bus_message::Message::Entry(envelope.clone())) }, out);
         for (id, state) in &self.links {
             let quiet = self.heard_on_bus[state.member].is_none_or(|at| now.since(at) > BUS_QUIET_MS);
-            if state.greeted && (!on_the_bus || quiet) {
+            if state.greeted && (!on_the_bus || quiet || key) {
                 out.push(Out::LinkSend { link: *id, frame: link(link_frame::Frame::Entry(envelope.clone())) });
             }
         }
@@ -1882,6 +1932,11 @@ impl Member {
 
     pub(crate) fn holds_key(&self, generation: Generation) -> bool {
         self.keys.contains_key(&generation)
+    }
+
+    /// How far this member holds `author`'s log, on disk or not yet.
+    pub(crate) fn written(&self, author: usize) -> u64 {
+        self.logs[author].head()
     }
 
     pub(crate) fn heard_on_the_bus(&self, member: usize) -> Option<Time> {
