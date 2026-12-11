@@ -35,7 +35,7 @@ An epoch has two to sixteen members, the leader among them (`embra_swarm::MAX_ME
 - **TCP port 3347 between every two members.** The links carry everything an epoch exchanges; the bus is the faster path beside them and never the only one. The service takes a link on any IPv4 address of the machine and, over IPv6, on a link-local address alone: a connection to another IPv6 address of the machine is closed at once.
 - **At the instance that leads:** a bound, the machines named, and a session attached.
 
-Under QEMU's user-mode network a virtual machine hears no multicast. `EMBRA_SWARM_NET=1` gives each instance of one host a second card on a segment they share, and `EMBRA_INSTANCE=<n>` runs an instance beside the first on a disk of its own ([BUILD/QUICK-START.md](../BUILD/QUICK-START.md)).
+Under QEMU's user-mode network a virtual machine hears no multicast. `EMBRA_SWARM_NET=1` gives each instance of one host a second card on a segment they share, and `EMBRA_INSTANCE=<n>` runs an instance beside the first on a disk of its own ([BUILD/QUICK-START.md](../BUILD/QUICK-START.md)). That card needs no address: the instances find each other and link over its link-local address, and `/network static` gives it an IPv4 address as well.
 
 ## Forming an epoch
 

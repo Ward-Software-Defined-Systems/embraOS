@@ -2108,6 +2108,7 @@ mod tests {
             assert_eq!(values(&args, "-nic"), [forwards(0), "socket,mcast=230.0.33.46:13346,localaddr=127.0.0.1,mac=52:54:00:53:57:00".to_string()], "{launcher}");
             assert_eq!(drive_of(&args), format!("file={},format=raw", at("disk.img")), "{launcher}: the segment alone makes no instance");
             assert!(said.contains("hardware address 52:54:00:53:57:00") && said.contains("/network static <card> 10.33.46.10/24"), "{launcher}: {said}");
+            assert!(said.contains("the swarm runs over the card's link-local address"), "{launcher}: no address is needed on the segment: {said}");
             let (_, said, args, _) = run(launcher, "disk.img", &[("EMBRA_SWARM_NET", "239.1.2.3:4000"), ("EMBRA_INSTANCE", "3")]);
             let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
             assert_eq!(values(&args, "-nic"), [forwards(300), "socket,mcast=239.1.2.3:4000,localaddr=127.0.0.1,mac=52:54:00:53:57:03".to_string()], "{launcher}");

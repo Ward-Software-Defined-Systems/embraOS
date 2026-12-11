@@ -24,8 +24,9 @@
 # host's loopback, so that nothing of the segment is on the host's own
 # network. Without a model named the card is the machine's default, the same
 # as the first: one driver probes both in the order of their slots, and the
-# second card is the OS's second. No DHCP server is on the segment; the
-# launcher says the command that gives the card its address.
+# second card is the OS's second. No DHCP server is on the segment: the
+# instances find each other and link over the cards' link-local addresses,
+# and the launcher says the command that gives a card an IPv4 address as well.
 #
 # Written for bash 3.2 as well (macOS's /bin/bash runs the launchers): no
 # associative array, no ${var,,}, no mapfile, and no `case` inside $(...).

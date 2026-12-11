@@ -207,7 +207,8 @@ if [ -n "${EMBRA_INSTANCE:-}" ] || [ -n "${EMBRA_SWARM_NET:-}" ]; then
         SWARM_NIC="$(swarm_net_nic "${INSTANCE:-0}" "$EMBRA_SWARM_NET")" || exit 2
         SWARM_NIC_ARGS=(-nic "$SWARM_NIC")
         echo "  Swarm segment: a second card on the segment the instances of this host share (EMBRA_SWARM_NET), hardware address $(swarm_net_mac "${INSTANCE:-0}")"
-        echo "                 No DHCP server is on it. In the OS, once: /network static <card> $(swarm_net_address "${INSTANCE:-0}")"
+        echo "                 No DHCP server is on it: the swarm runs over the card's link-local address."
+        echo "                 For an IPv4 address as well, in the OS, once: /network static <card> $(swarm_net_address "${INSTANCE:-0}")"
         echo "                 (/network lists the card: the second one, eth1 on this launcher)"
     fi
 fi

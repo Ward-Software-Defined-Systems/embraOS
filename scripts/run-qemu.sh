@@ -63,7 +63,8 @@
 #       made when it is not there. Set, even to 0, the VM never writes the built image.
 #   EMBRA_SWARM_NET=1|<group>:<port>   a second card on a segment every instance of this host
 #       shares (QEMU's multicast socket on the host's loopback). No DHCP server is on it: the
-#       launcher says the command that gives the card its address.
+#       instances find each other and link over the card's link-local address, and the launcher
+#       says the command that gives it an IPv4 address as well.
 #
 # macOS runs this file with its own /bin/bash, 3.2: an array that may be empty
 # is expanded as ${A[@]+"${A[@]}"}, because that shell takes "${A[@]}" of an
@@ -214,7 +215,8 @@ if [ -n "${EMBRA_INSTANCE:-}" ] || [ -n "${EMBRA_SWARM_NET:-}" ]; then
         SWARM_NIC="$(swarm_net_nic "${INSTANCE:-0}" "$EMBRA_SWARM_NET")" || exit 2
         SWARM_NIC_ARGS=(-nic "$SWARM_NIC")
         echo "  Swarm segment: a second card on the segment the instances of this host share (EMBRA_SWARM_NET), hardware address $(swarm_net_mac "${INSTANCE:-0}")"
-        echo "                 No DHCP server is on it. In the OS, once: /network static <card> $(swarm_net_address "${INSTANCE:-0}")"
+        echo "                 No DHCP server is on it: the swarm runs over the card's link-local address."
+        echo "                 For an IPv4 address as well, in the OS, once: /network static <card> $(swarm_net_address "${INSTANCE:-0}")"
         echo "                 (/network lists the card: the second one, eth1 on this launcher)"
     fi
 fi
