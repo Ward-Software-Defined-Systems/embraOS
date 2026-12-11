@@ -18,6 +18,7 @@ pub mod frame;
 pub mod id;
 pub mod log;
 pub mod member;
+pub mod pairing;
 #[cfg(test)]
 mod sim;
 pub mod state;
