@@ -152,7 +152,7 @@ impl AppState {
             theme_file: Arc::from(theme_file.as_path()),
             doors: Doors::new(embra_boot::web::CONSOLE_PORT, embra_boot::web::SWARM_PORT),
             swarm_status: Arc::from(theme_file.with_file_name("swarm-status").as_path()),
-            swarm: crate::swarm_feed::SwarmFeed::new(Vec::new),
+            swarm: crate::swarm_feed::SwarmFeed::new(crate::swarm_bridge::Here::default),
             swarm_control: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, input_rx)

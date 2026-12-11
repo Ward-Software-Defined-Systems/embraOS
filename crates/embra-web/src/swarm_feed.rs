@@ -27,18 +27,18 @@ use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 
 use crate::activity_feed::{BACKOFF_BASE, FEED_CAPACITY, FIRST_SNAPSHOT_WINDOW, next_backoff};
-use crate::swarm_bridge::frame_to_msg;
+use crate::swarm_bridge::{Here, frame_to_msg};
 
-/// Where this machine's leases are read for the address the page shows
-/// as this instance's: `embra_boot::net_lease::read` in the OS.
-pub type Leases = fn() -> Vec<embra_boot::net_lease::Lease>;
+/// Where what the page is told of this machine is read: its addresses and
+/// its cards (`Here::machine` in the OS).
+pub type Reads = fn() -> Here;
 
 #[derive(Clone)]
 pub struct SwarmFeed {
     tx: broadcast::Sender<String>,
     /// The state as every page that kept up holds it.
     folded: Arc<RwLock<Feed>>,
-    leases: Leases,
+    here: Reads,
 }
 
 /// The folded state as one message: the snapshot while the service
@@ -67,15 +67,15 @@ impl SwarmFeed {
     /// Start the subscription task against the swarm service and hand
     /// out the fan-out.
     pub fn spawn(swarmd_addr: String, status: Arc<Path>) -> Self {
-        let feed = Self::new(embra_boot::net_lease::read);
+        let feed = Self::new(Here::machine);
         let runner = feed.clone();
         tokio::spawn(async move { runner.run_forever(swarmd_addr, status).await });
         feed
     }
 
-    pub fn new(leases: Leases) -> Self {
+    pub fn new(here: Reads) -> Self {
         let (tx, _idle) = broadcast::channel(FEED_CAPACITY);
-        Self { tx, folded: Arc::new(RwLock::new(Feed::default())), leases }
+        Self { tx, folded: Arc::new(RwLock::new(Feed::default())), here }
     }
 
     /// The first message for a new socket and the receiver for the rest.
@@ -119,11 +119,6 @@ impl SwarmFeed {
         if let Some(json) = if snapshot { Some(whole(&folded)) } else { own } {
             let _ = self.tx.send(json);
         }
-    }
-
-    /// Where this machine is reached, for the port its links listen on.
-    fn address(&self, link_port: u32) -> String {
-        crate::swarm_bridge::this_address(&(self.leases)(), link_port)
     }
 
     async fn run_forever(self, swarmd_addr: String, status: Arc<Path>) {
@@ -210,7 +205,7 @@ impl SwarmFeed {
                     break;
                 }
             };
-            if let Some(msg) = frame_to_msg(frame, &|link_port| self.address(link_port)) {
+            if let Some(msg) = frame_to_msg(frame, &self.here) {
                 if !delivered && matches!(msg, SwarmMsg::Snapshot(_)) {
                     delivered = true;
                     tracing::info!("swarm feed connected");
@@ -234,12 +229,12 @@ mod tests {
     use serde_json::Value;
     use tokio_stream::wrappers::ReceiverStream;
 
-    fn no_leases() -> Vec<embra_boot::net_lease::Lease> {
-        Vec::new()
+    fn no_leases() -> Here {
+        Here::default()
     }
 
-    fn one_lease() -> Vec<embra_boot::net_lease::Lease> {
-        vec![embra_boot::net_lease::parse("interface=eth0\nip=10.20.0.5\nmask=24\nmetric=102\nsource=static\n").unwrap()]
+    fn one_lease() -> Here {
+        Here { leases: vec![embra_boot::net_lease::parse("interface=eth0\nip=192.0.2.5\nmask=24\nmetric=102\nsource=static\n").unwrap()], ..Here::default() }
     }
 
     fn json(text: &str) -> Value {
@@ -283,7 +278,7 @@ mod tests {
         let sent: Vec<Value> = std::iter::from_fn(|| early.try_recv().ok()).map(|text| json(&text)).collect();
         assert_eq!(sent.iter().map(|msg| msg["t"].as_str().unwrap()).collect::<Vec<_>>(), ["snapshot", "can", "can"]);
         assert_eq!((sent[0]["seq"].as_u64(), sent[1]["can"][0].as_str(), sent[2]["can"][0].as_str()), (Some(41), Some("resume"), Some("void")));
-        assert_eq!(sent[0]["this"]["address"], "10.20.0.5", "this machine's address is its lease's");
+        assert_eq!(sent[0]["this"]["address"], "192.0.2.5", "this machine's address is its lease's");
 
         // A socket that opens now, and one that fell behind: the state with both changes in it.
         let (first, _late) = feed.subscribe();
@@ -465,7 +460,7 @@ mod tests {
         assert_eq!(asked(), 1);
         let got = sent();
         assert_eq!(got.iter().map(|msg| msg["t"].as_str().unwrap()).collect::<Vec<_>>(), ["snapshot", "can", "offline"]);
-        assert_eq!((got[0]["seq"].as_u64(), got[0]["this"]["address"].as_str(), got[1]["can"][0].as_str(), got[2]["service"].as_str()), (Some(41), Some("10.20.0.5"), Some("resume"), Some("running")));
+        assert_eq!((got[0]["seq"].as_u64(), got[0]["this"]["address"].as_str(), got[1]["can"][0].as_str(), got[2]["service"].as_str()), (Some(41), Some("192.0.2.5"), Some("resume"), Some("running")));
         // And a machine without the record (a run on a host) dials: nothing says the swarm is off.
         std::fs::remove_file(&status).unwrap();
         step(addr.clone(), Duration::from_secs(1)).await;

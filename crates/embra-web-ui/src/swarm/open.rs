@@ -250,7 +250,7 @@ pub fn Open() -> impl IntoView {
                             }.into_any()
                         }}
                         <div class="sw-inline">
-                            <input type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="address[:port] of a machine that is not heard"
+                            <input type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="192.0.2.17, 192.0.2.17:3400, 2001:db8::17 or fe80::…%eth1"
                                 aria-label="The address of a machine that is not heard"
                                 prop:value=move || address.get() on:input=move |e| address.set(event_target_value(&e))
                                 on:keydown=move |e: leptos::ev::KeyboardEvent| {

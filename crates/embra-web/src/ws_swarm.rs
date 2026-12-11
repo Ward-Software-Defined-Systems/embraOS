@@ -73,8 +73,8 @@ mod tests {
     use embra_tools_core::swarm::{Snapshot, SwarmMsg};
     use serde_json::Value;
 
-    fn no_leases() -> Vec<embra_boot::net_lease::Lease> {
-        Vec::new()
+    fn no_leases() -> crate::swarm_bridge::Here {
+        crate::swarm_bridge::Here::default()
     }
 
     fn json(text: &str) -> Value {

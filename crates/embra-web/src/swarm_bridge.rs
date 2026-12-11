@@ -11,8 +11,10 @@
 //! is told on the same stream (a machine to keep as known, a charter for
 //! its soul) is no page's business and becomes no message.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
+use embra_boot::net::{Card, LinkLocal};
+use embra_boot::net_lease::Lease;
 use embra_common::proto::swarm as wire;
 use embra_tools_core::swarm::{
     Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot,
@@ -40,36 +42,53 @@ fn entry_id(at: &wire::EntryRef) -> String {
     format!("{}.{}", at.author, at.seq)
 }
 
-/// Where a machine is reached, as an operator reads it and types it after
-/// `/swarm invite`: the address, with the port when it is not the links'
-/// own. Empty for what is no address.
-pub fn address(reach: Option<&wire::Endpoint>) -> String {
-    let Some(reach) = reach else { return String::new() };
-    let ip = match reach.ip.as_slice() {
-        [a, b, c, d] => IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)),
-        bytes => match <[u8; 16]>::try_from(bytes) {
-            Ok(bytes) => IpAddr::V6(Ipv6Addr::from(bytes)),
-            Err(_) => return String::new(),
-        },
-    };
-    let own_port = reach.port == u32::from(embra_boot::swarm::LINK_PORT);
-    match (ip, own_port) {
-        (IpAddr::V4(ip), true) => ip.to_string(),
-        (IpAddr::V4(ip), false) => format!("{ip}:{}", reach.port),
-        (IpAddr::V6(ip), _) => {
-            let scoped = if reach.scope == 0 { ip.to_string() } else { format!("{ip}%{}", reach.scope) };
-            if own_port { scoped } else { format!("[{scoped}]:{}", reach.port) }
+/// What the page is told of this machine itself: the addresses another
+/// machine reaches it at, and its cards, which a link-local address names.
+#[derive(Clone, Debug, Default)]
+pub struct Here {
+    pub leases: Vec<Lease>,
+    pub link_locals: Vec<LinkLocal>,
+    pub cards: Vec<Card>,
+}
+
+impl Here {
+    /// The machine's own: its leases, best route first, its ready
+    /// link-local addresses and its cards.
+    pub fn machine() -> Self {
+        Here {
+            leases: embra_boot::net_lease::read(),
+            link_locals: embra_boot::net::link_locals(Path::new(embra_boot::net::PROC_NET_IF_INET6)),
+            cards: embra_boot::net::cards(Path::new(embra_boot::net::SYS_CLASS_NET)),
         }
     }
 }
 
+/// Where a machine is reached, as an operator reads it and types it after
+/// `/swarm invite`, in the brain's spelling (`swarm::place_shown`): a
+/// link-local address with the card of this machine it holds on, by the
+/// card's name. Empty for what is no address.
+pub fn address(reach: Option<&wire::Endpoint>, cards: &[Card]) -> String {
+    match reach.and_then(|reach| Some((embra_boot::swarm::ip_of(&reach.ip)?, reach))) {
+        Some((ip, reach)) => embra_boot::swarm::place_shown(ip, reach.scope, reach.port, cards),
+        None => String::new(),
+    }
+}
+
 /// Where another machine reaches this one: each address of its leases,
-/// best route first, with the port its links listen on when that is not
-/// the links' own. Whole addresses only, within a name's room.
-pub fn this_address(leases: &[embra_boot::net_lease::Lease], link_port: u32) -> String {
+/// best route first, then its link-local addresses, each without a card (a
+/// card names one of the machine that types it), with the port its links
+/// listen on when that is not the links' own. Whole addresses only, within
+/// a name's room.
+pub fn this_address(leases: &[Lease], link_locals: &[LinkLocal], link_port: u32) -> String {
+    let port = if link_port == 0 { u32::from(embra_boot::swarm::LINK_PORT) } else { link_port };
+    let leased = leases.iter().filter_map(|lease| lease.ip.parse::<std::net::IpAddr>().ok());
+    let local = link_locals.iter().map(|address| std::net::IpAddr::V6(address.address));
     let mut out = String::new();
-    for lease in leases {
-        let one = if link_port == u32::from(embra_boot::swarm::LINK_PORT) || link_port == 0 { lease.ip.clone() } else { format!("{}:{link_port}", lease.ip) };
+    for ip in leased.chain(local) {
+        let one = embra_boot::swarm::place_shown(ip, 0, port, &[]);
+        if out.split(", ").any(|held| held == one) {
+            continue;
+        }
         let more = if out.is_empty() { one } else { format!("{out}, {one}") };
         if more.chars().count() > NAME_MAX {
             break;
@@ -93,12 +112,12 @@ fn phase(of: i32) -> Phase {
     }
 }
 
-fn this(this: Option<wire::ThisMachine>, address: &dyn Fn(u32) -> String) -> This {
+fn this(this: Option<wire::ThisMachine>, here: &Here) -> This {
     let this = this.unwrap_or_default();
     This {
         id: hex(&this.id),
         name: shown_name(&this.name),
-        address: shown_name(&address(this.link_port)),
+        address: shown_name(&this_address(&here.leases, &here.link_locals, this.link_port)),
         release: shown_name(&this.release),
         role: match wire::Role::try_from(this.role) {
             Ok(wire::Role::Leader) => Role::Leader,
@@ -112,11 +131,11 @@ fn this(this: Option<wire::ThisMachine>, address: &dyn Fn(u32) -> String) -> Thi
     }
 }
 
-fn peer(found: wire::FoundPeer) -> Peer {
+fn peer(found: wire::FoundPeer, cards: &[Card]) -> Peer {
     Peer {
         id: hex(&found.id),
         name: shown_name(&found.name),
-        address: address(found.reach.as_ref()),
+        address: address(found.reach.as_ref(), cards),
         release: shown_name(&found.release),
         // One word, the one that decides what an invitation needs: a
         // machine in an epoch takes none, a known one needs no code, an
@@ -181,11 +200,11 @@ fn member(row: wire::MemberRow) -> Member {
     }
 }
 
-fn invitation(row: wire::InvitationRow) -> Invitation {
+fn invitation(row: wire::InvitationRow, cards: &[Card]) -> Invitation {
     Invitation {
         peer: hex(&row.peer),
         name: shown_name(&row.name),
-        address: address(row.reach.as_ref()),
+        address: address(row.reach.as_ref(), cards),
         code: shown_name(&row.code),
         asks_code: row.asks_code,
         standing: match wire::InviteStanding::try_from(row.standing) {
@@ -354,20 +373,21 @@ fn can(words: &[String]) -> Vec<String> {
     words.iter().map(|word| shown_name(word)).collect()
 }
 
-/// A snapshot of the service's as the page's. `address` says where this
-/// machine is reached, given the port its links listen on.
-pub fn snapshot_msg(snapshot: wire::Snapshot, address: &dyn Fn(u32) -> String) -> SwarmMsg {
+/// A snapshot of the service's as the page's. `here` reads what this
+/// machine is: where it is reached, and its cards.
+pub fn snapshot_msg(snapshot: wire::Snapshot, here: &dyn Fn() -> Here) -> SwarmMsg {
     let (record, text) = charter(&snapshot.charter);
     let rows: Vec<WireRow> = snapshot.wire.into_iter().filter_map(row).collect();
+    let here = here();
     SwarmMsg::Snapshot(Box::new(Snapshot {
         seq: snapshot.seq,
         now_ms: snapshot.now_ms,
         phase: phase(snapshot.phase),
-        this: this(snapshot.this, address),
-        peers: snapshot.peers.into_iter().map(peer).collect(),
+        this: this(snapshot.this, &here),
+        peers: snapshot.peers.into_iter().map(|found| peer(found, &here.cards)).collect(),
         epoch: epoch(snapshot.epoch, record.as_ref()),
         members: snapshot.members.into_iter().map(member).collect(),
-        invitations: snapshot.invitations.into_iter().map(invitation).collect(),
+        invitations: snapshot.invitations.into_iter().map(|row| invitation(row, &here.cards)).collect(),
         charter: text,
         note: shown(&snapshot.note, REASON_MAX),
         tasks: tasks_of(&rows),
@@ -381,17 +401,17 @@ pub fn snapshot_msg(snapshot: wire::Snapshot, address: &dyn Fn(u32) -> String) -
 
 /// One change as the page's message. None for a change with nothing in
 /// it, and for the two the service tells the brain alone.
-pub fn event_msg(event: wire::WatchEvent, address: &dyn Fn(u32) -> String) -> Option<SwarmMsg> {
+pub fn event_msg(event: wire::WatchEvent, here: &dyn Fn() -> Here) -> Option<SwarmMsg> {
     use wire::watch_event::Change;
     let (seq, at_ms) = (event.seq, event.at_ms);
     Some(match event.change? {
-        Change::Peer(found) => SwarmMsg::Peer { seq, at_ms, peer: peer(found) },
+        Change::Peer(found) => SwarmMsg::Peer { seq, at_ms, peer: peer(found, &here().cards) },
         Change::PeerGone(id) => SwarmMsg::PeerGone { seq, at_ms, id: hex(&id) },
-        Change::Invitation(row) => SwarmMsg::Invitation { seq, at_ms, invitation: invitation(row) },
+        Change::Invitation(row) => SwarmMsg::Invitation { seq, at_ms, invitation: invitation(row, &here().cards) },
         Change::Member(row) => SwarmMsg::Member { seq, at_ms, member: member(row) },
         Change::Epoch(change) => {
             let (record, text) = charter(&change.charter);
-            SwarmMsg::Epoch { seq, at_ms, phase: phase(change.phase), this: this(change.this, address), epoch: epoch(change.epoch, record.as_ref()), charter: text, note: shown(&change.note, REASON_MAX) }
+            SwarmMsg::Epoch { seq, at_ms, phase: phase(change.phase), this: this(change.this, &here()), epoch: epoch(change.epoch, record.as_ref()), charter: text, note: shown(&change.note, REASON_MAX) }
         }
         Change::Entry(entry) => SwarmMsg::Message { seq, at_ms, row: row(entry)? },
         Change::Frame(new) => SwarmMsg::Frame { seq, at_ms, frame: frame(new) },
@@ -403,10 +423,10 @@ pub fn event_msg(event: wire::WatchEvent, address: &dyn Fn(u32) -> String) -> Op
 }
 
 /// One frame of the watch stream as the page's message.
-pub fn frame_to_msg(frame: wire::WatchFrame, address: &dyn Fn(u32) -> String) -> Option<SwarmMsg> {
+pub fn frame_to_msg(frame: wire::WatchFrame, here: &dyn Fn() -> Here) -> Option<SwarmMsg> {
     match frame.frame? {
-        wire::watch_frame::Frame::Snapshot(snapshot) => Some(snapshot_msg(snapshot, address)),
-        wire::watch_frame::Frame::Event(event) => event_msg(event, address),
+        wire::watch_frame::Frame::Snapshot(snapshot) => Some(snapshot_msg(snapshot, here)),
+        wire::watch_frame::Frame::Event(event) => event_msg(event, here),
     }
 }
 
@@ -423,8 +443,8 @@ pub(crate) mod tests {
         Some(wire::Endpoint { ip: ip.to_vec(), scope: 0, port })
     }
 
-    fn nowhere(_port: u32) -> String {
-        String::new()
+    fn nowhere() -> Here {
+        Here::default()
     }
 
     pub(crate) fn charter_of(members: &[&str]) -> wire::Charter {
@@ -538,7 +558,8 @@ pub(crate) mod tests {
     }
 
     fn snapshot_of(snapshot: wire::Snapshot) -> Snapshot {
-        match snapshot_msg(snapshot, &|port| format!("192.0.2.110:{port}")) {
+        let here = || Here { leases: vec![embra_boot::net_lease::parse("interface=eth0\nip=192.0.2.110\nmask=24\nmetric=100\nsource=dhcp\n").unwrap()], ..Here::default() };
+        match snapshot_msg(snapshot, &here) {
             SwarmMsg::Snapshot(snapshot) => *snapshot,
             other => panic!("a snapshot: {other:?}"),
         }
@@ -551,7 +572,7 @@ pub(crate) mod tests {
     fn a_snapshot_of_the_service_is_the_pages_snapshot() {
         let page = snapshot_of(running());
         assert_eq!((page.seq, page.now_ms, page.phase), (41, 1_784_505_600_000, Phase::Running));
-        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new() });
+        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new() });
         assert_eq!(page.peers, [Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500 }]);
         let epoch = page.epoch.as_ref().unwrap();
         assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.term, epoch.bound), ("3f9a1c2e77b0", "atlas", 0, &[0, 1, 2][..], 1, 12));
@@ -669,7 +690,7 @@ pub(crate) mod tests {
         aspen.paused = true;
         let changes = vec![
             event(42, Change::Member(aspen)),
-            event(43, Change::Peer(wire::FoundPeer { id: vec![0xe5; 32], name: "Echo".into(), reach: v4([10, 0, 2, 15], 3447), known: true, open: true, ..Default::default() })),
+            event(43, Change::Peer(wire::FoundPeer { id: vec![0xe5; 32], name: "Echo".into(), reach: v4([192, 0, 2, 15], 3447), known: true, open: true, ..Default::default() })),
             event(44, Change::PeerGone(vec![0xd4; 32])),
             event(45, Change::Can(wire::CanList { can: vec!["void".into(), "resume".into(), "expel".into()] })),
             event(
@@ -691,9 +712,9 @@ pub(crate) mod tests {
         let state = &feed.state;
         assert_eq!((state.seq, state.now_ms), (47, 1_784_505_600_047));
         assert_eq!((state.members[1].doing, state.members[1].paused), (Doing::Idle, true));
-        assert_eq!(state.peers.iter().map(|peer| (peer.name.as_str(), peer.address.as_str(), peer.standing)).collect::<Vec<_>>(), [("Echo", "10.0.2.15:3447", PeerStanding::Known)]);
+        assert_eq!(state.peers.iter().map(|peer| (peer.name.as_str(), peer.address.as_str(), peer.standing)).collect::<Vec<_>>(), [("Echo", "192.0.2.15:3447", PeerStanding::Known)]);
         // A machine's one word is what an invitation to it needs: none is taken in an epoch, a known one needs no code.
-        let standing = |busy: bool, known: bool, open: bool| peer(wire::FoundPeer { busy, known, open, ..Default::default() }).standing;
+        let standing = |busy: bool, known: bool, open: bool| peer(wire::FoundPeer { busy, known, open, ..Default::default() }, &[]).standing;
         assert_eq!(
             [standing(true, true, true), standing(true, false, false), standing(false, true, true), standing(false, true, false), standing(false, false, true), standing(false, false, false)],
             [PeerStanding::Busy, PeerStanding::Busy, PeerStanding::Known, PeerStanding::Known, PeerStanding::Open, PeerStanding::Found]
@@ -791,30 +812,63 @@ pub(crate) mod tests {
         }
     }
 
-    /// An address reads as an operator types it after `/swarm invite`:
-    /// the port only where it is not the links' own; this machine's are
-    /// its leases', whole and within a name's room.
+    /// An address reads as an operator types it after `/swarm invite`,
+    /// in the brain's spelling: the port only where it is not the links'
+    /// own, a link-local address with this machine's card by its name.
     #[test]
     fn an_address_is_shown_as_it_is_typed_for_an_invitation() {
-        assert_eq!(address(v4([192, 0, 2, 112], 3347).as_ref()), "192.0.2.112");
-        assert_eq!(address(v4([10, 0, 2, 15], 3447).as_ref()), "10.0.2.15:3447");
+        let cards = [Card { name: "eth1".into(), index: 3, mac: String::new(), kind: embra_boot::net::Kind::Wired }];
+        assert_eq!(address(v4([192, 0, 2, 112], 3347).as_ref(), &cards), "192.0.2.112");
+        assert_eq!(address(v4([192, 0, 2, 15], 3447).as_ref(), &cards), "192.0.2.15:3447");
         let mut v6 = vec![0u8; 16];
         v6[0] = 0xfe;
         v6[1] = 0x80;
         v6[15] = 1;
-        assert_eq!(address(Some(&wire::Endpoint { ip: v6.clone(), scope: 3, port: 3347 })), "fe80::1%3");
-        assert_eq!(address(Some(&wire::Endpoint { ip: v6, scope: 0, port: 3447 })), "[fe80::1]:3447");
-        assert_eq!(address(Some(&wire::Endpoint { ip: vec![1, 2, 3], scope: 0, port: 3347 })), "");
-        assert_eq!(address(None), "");
+        assert_eq!(address(Some(&wire::Endpoint { ip: v6.clone(), scope: 3, port: 3347 }), &cards), "fe80::1%eth1");
+        assert_eq!(address(Some(&wire::Endpoint { ip: v6.clone(), scope: 3, port: 3347 }), &[]), "fe80::1%3", "a card this machine does not list: its number");
+        assert_eq!(address(Some(&wire::Endpoint { ip: v6, scope: 0, port: 3447 }), &cards), "[fe80::1]:3447");
+        assert_eq!(address(Some(&wire::Endpoint { ip: vec![1, 2, 3], scope: 0, port: 3347 }), &cards), "");
+        assert_eq!(address(None, &cards), "");
+    }
 
+    /// A machine heard, and one invited, at a link-local address are shown
+    /// with the card of this machine they hold on, by its name.
+    #[test]
+    fn a_link_local_place_is_shown_with_this_machines_card_by_name() {
+        let ll = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5307).octets().to_vec();
+        let reach = Some(wire::Endpoint { ip: ll, scope: 3, port: 3347 });
+        let mut snapshot = wire::Snapshot { phase: wire::Phase::Forming as i32, ..Default::default() };
+        snapshot.peers.push(wire::FoundPeer { id: vec![7; 32], name: "boreas".into(), reach: reach.clone(), ..Default::default() });
+        snapshot.invitations.push(wire::InvitationRow { peer: vec![7; 32], name: "boreas".into(), reach, ..Default::default() });
+        let here = || Here { cards: vec![Card { name: "eth1".into(), index: 3, mac: String::new(), kind: embra_boot::net::Kind::Wired }], ..Here::default() };
+        let SwarmMsg::Snapshot(page) = snapshot_msg(snapshot.clone(), &here) else { panic!("a snapshot") };
+        assert_eq!((page.peers[0].address.as_str(), page.invitations[0].address.as_str()), ("fe80::200:5eff:fe00:5307%eth1", "fe80::200:5eff:fe00:5307%eth1"));
+        // And each as a change of its own.
+        use wire::watch_event::Change;
+        let changed = |change: Change| event_msg(wire::WatchEvent { seq: 2, at_ms: 1, change: Some(change) }, &here);
+        assert!(matches!(changed(Change::Peer(snapshot.peers[0].clone())), Some(SwarmMsg::Peer { peer, .. }) if peer.address == "fe80::200:5eff:fe00:5307%eth1"));
+        assert!(matches!(changed(Change::Invitation(snapshot.invitations[0].clone())), Some(SwarmMsg::Invitation { invitation, .. }) if invitation.address == "fe80::200:5eff:fe00:5307%eth1"));
+    }
+
+    /// Where another machine reaches this one: the leases' addresses, best
+    /// route first, then the link-local ones, which a machine with a cable
+    /// and no lease has alone, without a card; whole and within a name's
+    /// room.
+    #[test]
+    fn this_instances_own_addresses_include_its_link_local_ones_without_a_card() {
         use embra_boot::net_lease::parse;
         let lease = |card: &str, ip: &str| parse(&format!("interface={card}\nip={ip}\nmask=24\nmetric=102\nsource=static\n")).unwrap();
-        let leases = [lease("eth0", "10.20.0.5"), lease("eth1", "192.168.1.42")];
-        assert_eq!(this_address(&leases, 3347), "10.20.0.5, 192.168.1.42");
-        assert_eq!(this_address(&leases, 3447), "10.20.0.5:3447, 192.168.1.42:3447");
-        assert_eq!(this_address(&[], 3347), "");
-        let many: Vec<_> = (0..9).map(|n| lease(&format!("eth{n}"), &format!("192.168.100.10{n}"))).collect();
-        let shown = this_address(&many, 3347);
-        assert!(shown.chars().count() <= NAME_MAX && shown.ends_with("192.168.100.102"), "whole addresses only: {shown}");
+        let link_local = |card: &str, index: u32, last: u16| LinkLocal { card: card.into(), index, address: std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5300 + last) };
+        let leases = [lease("eth0", "192.0.2.5"), lease("eth1", "198.51.100.42")];
+        assert_eq!(this_address(&leases, &[], 3347), "192.0.2.5, 198.51.100.42");
+        assert_eq!(this_address(&leases, &[], 3447), "192.0.2.5:3447, 198.51.100.42:3447");
+        assert_eq!(this_address(&leases, &[], 0), "192.0.2.5, 198.51.100.42", "a port not told yet is the links' own");
+        assert_eq!(this_address(&[], &[], 3347), "");
+        assert_eq!(this_address(&[], &[link_local("eth0", 2, 1)], 3347), "fe80::200:5eff:fe00:5301", "a cable and no lease");
+        assert_eq!(this_address(&leases[..1], &[link_local("eth0", 2, 1)], 3447), "192.0.2.5:3447, [fe80::200:5eff:fe00:5301]:3447");
+        assert_eq!(this_address(&[], &[link_local("eth0", 2, 1), link_local("eth1", 3, 1)], 3347), "fe80::200:5eff:fe00:5301", "one address on two cards is said once");
+        let many: Vec<_> = (0..9).map(|n| lease(&format!("eth{n}"), &format!("203.0.113.10{n}"))).collect();
+        let shown = this_address(&many, &[link_local("eth0", 2, 1)], 3347);
+        assert!(shown.chars().count() <= NAME_MAX && shown.ends_with("203.0.113.103"), "whole addresses only: {shown}");
     }
 }

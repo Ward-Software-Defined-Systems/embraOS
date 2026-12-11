@@ -22,7 +22,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm peers               The embraOS instances heard on the network, and the machines this one was paired with.\n\
   /swarm open                Take an invitation for the next five minutes.\n\
   /swarm bound [<n>]         The swarm turns an hour each instance runs in an epoch formed here. Nothing is formed without it.\n\
-  /swarm invite <machine>…   Name the machines for the epoch formed next, by the name /swarm peers shows or by address[:port]; blank lists them, clear forgets them. The lead passes in this order.\n\
+  /swarm invite <machine>…   Name the machines for the epoch formed next, by the name /swarm peers shows or by its address; blank lists them, clear forgets them. The lead passes in this order.\n\
   /swarm order [<machine>…]  Put the machines named into another order, the one the lead passes in after this instance; blank shows the order.\n\
   /swarm form <name> <goal>  Form an epoch with this instance as its leader: the intelligence drafts the frame, then the machines are called.\n\
   /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not.\n\
@@ -265,7 +265,7 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
         verb @ ("invite" | "order") => {
             let names: Vec<String> = request.names.iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect();
             if names.iter().any(|name| name.contains(char::is_whitespace)) {
-                return not("a machine is named by one word: its name, the first digits of its id, or address[:port]");
+                return not("a machine is named by one word: its name, the first digits of its id, or its address");
             }
             if verb == "order" {
                 return Ok(Action::Order(names));
@@ -1061,8 +1061,8 @@ mod tests {
         for (request, why) in [
             (request("status"), "/swarm has no form \"status\""),
             (Request { text: "some".into(), ..request("tools") }, "/swarm tools takes read-only or all"),
-            (Request { names: names(&["two words"]), ..request("invite") }, "a machine is named by one word: its name, the first digits of its id, or address[:port]"),
-            (Request { names: names(&["two words"]), ..request("order") }, "a machine is named by one word: its name, the first digits of its id, or address[:port]"),
+            (Request { names: names(&["two words"]), ..request("invite") }, "a machine is named by one word: its name, the first digits of its id, or its address"),
+            (Request { names: names(&["two words"]), ..request("order") }, "a machine is named by one word: its name, the first digits of its id, or its address"),
             (Request { name: "survey".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
             (Request { name: "two words".into(), text: "g".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
             (Request { text: "anyway".into(), ..request("accept") }, "/swarm accept takes confirm or unjudged after it, or nothing"),

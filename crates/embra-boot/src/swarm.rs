@@ -10,8 +10,10 @@
 //! and what embrad made of the service, which the brain and the web console
 //! read.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+
+use crate::net::Card;
 
 /// The operator's setting, on STATE: the brain writes it (`/swarm on`,
 /// `/swarm off`, the page's switch), embrad reads its content at each look.
@@ -74,6 +76,89 @@ pub const MAX_MEMBERS: usize = 16;
 /// The service's loopback address as a client dials it.
 pub fn loopback_url() -> String {
     format!("http://127.0.0.1:{LOOPBACK_PORT}")
+}
+
+/// An address as the swarm's messages carry it: four bytes or sixteen.
+pub fn ip_of(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes {
+        [a, b, c, d] => Some(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d))),
+        _ => <[u8; 16]>::try_from(bytes).ok().map(|octets| IpAddr::V6(Ipv6Addr::from(octets))),
+    }
+}
+
+/// Where another machine is reached, in the one spelling the brain and the
+/// swarm page show, which `/swarm invite` reads back ([`place_typed`]): an
+/// IPv4 address, an IPv6 address, and a link-local one with the card of
+/// this machine it holds on (`fe80::1%eth1`), with the port after it when
+/// it is not the links' own (`192.0.2.17:3400`, `[2001:db8::1]:3400`,
+/// `[fe80::1%eth1]:3400`). `card` is the card's index (the address's
+/// scope; 0 for none): named by its name among `cards`, the cards of this
+/// machine, and by its number when none has it. An IPv4 address carried
+/// in IPv6 is the IPv4 address.
+pub fn place_shown(ip: IpAddr, card: u32, port: u32, cards: &[Card]) -> String {
+    let own_port = port == u32::from(LINK_PORT);
+    match ip.to_canonical() {
+        IpAddr::V4(v4) if own_port => v4.to_string(),
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => {
+            let zone = match card {
+                0 => String::new(),
+                _ if !v6.is_unicast_link_local() => String::new(),
+                index => format!("%{}", cards.iter().find(|held| held.index == index).map_or_else(|| index.to_string(), |held| held.name.clone())),
+            };
+            if own_port { format!("{v6}{zone}") } else { format!("[{v6}{zone}]:{port}") }
+        }
+    }
+}
+
+/// A place as an operator types it: what [`place_shown`] writes, a card by
+/// its name or its number, and a link-local address without a card, which
+/// is called on every card that can carry it. The address, the card's
+/// index (0 for none) and the port; refused with the sentence that says
+/// why.
+pub fn place_typed(text: &str, cards: &[Card]) -> Result<(IpAddr, u32, u16), String> {
+    let port_of = |port: &str| port.parse::<u16>().ok().filter(|port| *port != 0).ok_or_else(|| format!("{port} is no port: 1 to 65535"));
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or_else(|| format!("{text} opens a bracket it does not close"))?;
+        match after.strip_prefix(':') {
+            Some(port) => (host, port_of(port)?),
+            None if after.is_empty() => (host, LINK_PORT),
+            None => return Err(format!("{text} has more after its bracket than a port")),
+        }
+    } else if text.matches(':').count() > 1 {
+        // An IPv6 address without brackets: the links' own port.
+        (text, LINK_PORT)
+    } else {
+        match text.split_once(':') {
+            Some((host, port)) => (host, port_of(port)?),
+            None => (text, LINK_PORT),
+        }
+    };
+    let (address, zone) = match host.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (host, None),
+    };
+    let ip = address.parse::<IpAddr>().map_err(|_| format!("{address} is no address"))?.to_canonical();
+    if text.starts_with('[') && ip.is_ipv4() {
+        return Err(format!("{text}: brackets hold an IPv6 address, and an IPv4 one is written without them"));
+    }
+    let card = match (zone, ip) {
+        (None, _) => 0,
+        (Some(zone), IpAddr::V6(v6)) if v6.is_unicast_link_local() => {
+            let by_number = zone.parse::<u32>().ok().filter(|_| zone.bytes().all(|b| b.is_ascii_digit()));
+            let held = cards.iter().find(|held| held.name == zone).or_else(|| by_number.and_then(|number| cards.iter().find(|held| held.index == number)));
+            match held {
+                Some(held) => held.index,
+                None if cards.is_empty() => return Err(format!("this machine has no card {zone}, and no card at all")),
+                None => {
+                    let named: Vec<String> = cards.iter().map(|held| format!("{} ({})", held.name, held.index)).collect();
+                    return Err(format!("this machine has no card {zone}: its cards are {}", named.join(", ")));
+                }
+            }
+        }
+        (Some(_), _) => return Err(format!("{text}: a card is named after a link-local address alone (fe80::…%<card>)")),
+    };
+    Ok((ip, card, port))
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +511,70 @@ mod tests {
         assert_eq!(BUS_GROUP_V6.to_string(), "ff12::8000:3346");
         assert_eq!(loopback_url(), "http://127.0.0.1:50003");
         assert_eq!(SERVICE_ID, 3346);
+    }
+
+    fn cards() -> Vec<Card> {
+        [("eth0", 2), ("eth1", 3), ("wlan0", 7)].into_iter().map(|(name, index)| Card { name: name.into(), index, mac: String::new(), kind: crate::net::Kind::Wired }).collect()
+    }
+
+    /// Every place is shown in the one spelling `/swarm invite` reads back,
+    /// as the same place: an IPv4 address, an IPv6 one, a link-local one
+    /// with its card, each with its port when that is not the links' own.
+    #[test]
+    fn what_is_shown_for_a_place_is_what_is_typed_for_it() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for (place, shown) in [
+            ((ip("192.0.2.17"), 0, 3347), "192.0.2.17"),
+            ((ip("192.0.2.17"), 0, 3400), "192.0.2.17:3400"),
+            ((ip("2001:db8::17"), 0, 3347), "2001:db8::17"),
+            ((ip("2001:db8::17"), 0, 3400), "[2001:db8::17]:3400"),
+            ((ip("fe80::200:5eff:fe00:5317"), 3, 3347), "fe80::200:5eff:fe00:5317%eth1"),
+            ((ip("fe80::200:5eff:fe00:5317"), 3, 3400), "[fe80::200:5eff:fe00:5317%eth1]:3400"),
+            ((ip("fe80::200:5eff:fe00:5317"), 0, 3347), "fe80::200:5eff:fe00:5317"),
+            ((ip("fe80::200:5eff:fe00:5317"), 9, 3347), "fe80::200:5eff:fe00:5317%9"),
+        ] {
+            let (address, card, port) = place;
+            assert_eq!(place_shown(address, card, u32::from(port), &cards()), shown);
+            assert_eq!(place_typed(shown, &cards()).map_err(|_| ()), if card == 9 { Err(()) } else { Ok(place) }, "{shown}");
+        }
+        // A card on an address that is not link-local means nothing and is not shown.
+        assert_eq!(place_shown(ip("2001:db8::17"), 3, 3347, &cards()), "2001:db8::17");
+        // An IPv4 address carried in IPv6 is the IPv4 address, shown and typed.
+        assert_eq!(place_shown(ip("::ffff:192.0.2.17"), 0, 3347, &cards()), "192.0.2.17");
+        assert_eq!(place_typed("::ffff:192.0.2.17", &cards()), Ok((ip("192.0.2.17"), 0, 3347)));
+    }
+
+    /// A link-local address names a card of the machine that types it, by
+    /// its name or its number, or none: it is then called on every card.
+    #[test]
+    fn a_link_local_address_is_typed_with_its_card_by_name_or_by_number_or_with_none() {
+        let ll = "fe80::200:5eff:fe00:5317".parse::<IpAddr>().unwrap();
+        assert_eq!(place_typed("fe80::200:5eff:fe00:5317%eth1", &cards()), Ok((ll, 3, 3347)));
+        assert_eq!(place_typed("fe80::200:5eff:fe00:5317%3", &cards()), Ok((ll, 3, 3347)));
+        assert_eq!(place_typed("fe80::200:5eff:fe00:5317", &cards()), Ok((ll, 0, 3347)));
+        assert_eq!(place_typed("[fe80::200:5eff:fe00:5317%wlan0]:3400", &cards()), Ok((ll, 7, 3400)));
+        assert_eq!(place_typed("[fe80::200:5eff:fe00:5317]", &cards()), Ok((ll, 0, 3347)));
+        for (typed, why) in [
+            ("2001:db8::17%eth1", "2001:db8::17%eth1: a card is named after a link-local address alone (fe80::…%<card>)"),
+            ("[192.0.2.17]:3347", "[192.0.2.17]:3347: brackets hold an IPv6 address, and an IPv4 one is written without them"),
+            ("192.0.2.17:0", "0 is no port: 1 to 65535"),
+            ("192.0.2.17:65536", "65536 is no port: 1 to 65535"),
+            ("[2001:db8::17]:x", "x is no port: 1 to 65535"),
+            ("[2001:db8::17", "[2001:db8::17 opens a bracket it does not close"),
+            ("[2001:db8::17]3347", "[2001:db8::17]3347 has more after its bracket than a port"),
+            ("192.0.2", "192.0.2 is no address"),
+            ("atlas", "atlas is no address"),
+        ] {
+            assert_eq!(place_typed(typed, &cards()), Err(why.to_string()), "{typed}");
+        }
+    }
+
+    /// A card the machine does not have is said with the cards it has.
+    #[test]
+    fn a_card_that_is_not_there_is_said_with_the_cards_that_are() {
+        assert_eq!(place_typed("fe80::1%eth9", &cards()), Err("this machine has no card eth9: its cards are eth0 (2), eth1 (3), wlan0 (7)".to_string()));
+        assert_eq!(place_typed("fe80::1%4", &cards()), Err("this machine has no card 4: its cards are eth0 (2), eth1 (3), wlan0 (7)".to_string()));
+        assert_eq!(place_typed("fe80::1%eth0", &[]), Err("this machine has no card eth0, and no card at all".to_string()));
     }
 
     /// The IPv6 group is one that no authority assigns and that leaves no

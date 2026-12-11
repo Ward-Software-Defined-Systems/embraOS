@@ -119,7 +119,7 @@ impl Desk<'_> {
     /// Refused before any turn: a machine that cannot be called, and a
     /// brain with no session for the turn to be saved in.
     async fn form(&self, name: String, goal: String, bound: u32) -> Reply {
-        if let Err(why) = act::machines_named(self.hub) {
+        if let Err(why) = act::machines_named(self.hub, self.paths) {
             return Reply::refusal(format!("Not run: /swarm form. {}", act::sentence(&why)));
         }
         if self.sessions.read().await.active_session.is_none() {
@@ -1712,7 +1712,7 @@ mod tests {
         let db = Arc::new(db);
         let sessions = Arc::new(RwLock::new(SessionManager::new((*db).clone())));
         let dir = std::env::temp_dir().join(format!("embra-brain-swarm-rpc-{}", std::process::id()));
-        let paths = Paths { settings: dir.join("settings"), known: dir.join("known") };
+        let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net") };
         let (hub, link) = idle_hub();
         let desk = Desk { hub: &hub, db: &db, sessions: &sessions, paths: &paths };
         let form = |names: &[&str], number: u32| SwarmCommandRequest { verb: "form".into(), names: names.iter().map(|name| name.to_string()).collect(), name: "survey".into(), text: "Map the three archives.".into(), number, confirmed: false };
@@ -1734,6 +1734,14 @@ mod tests {
         assert_eq!((reply.refused, reply.started), (true, false));
         assert!(reply.text.starts_with("Not run: /swarm form. The intelligence drafts the epoch's frame in a turn first, and no session is attached to save it in"), "{}", reply.text);
         assert_eq!(hub.take_kickoff(), None);
+        // A machine named by a link-local address with a card of this
+        // machine passes the desk's own check: refused for the session alone.
+        let card = dir.join("net/eth1");
+        std::fs::create_dir_all(card.join("device")).unwrap();
+        std::fs::write(card.join("type"), "1\n").unwrap();
+        std::fs::write(card.join("ifindex"), "3\n").unwrap();
+        let reply = desk.answer(form(&["fe80::200:5eff:fe00:5307%eth1"], 20), true).await;
+        assert!(reply.text.starts_with("Not run: /swarm form. The intelligence drafts the epoch's frame in a turn first"), "{}", reply.text);
 
         sessions.write().await.active_session = Some("main".to_string());
         let reply = desk.answer(form(&["boreas", "10.33.46.20"], 20), true).await;
@@ -1887,7 +1895,7 @@ mod tests {
             let events = bus.subscribe();
             let mover = Mover { hub: hub.clone(), db: db.clone(), sessions: sessions.clone(), gate: TurnGate::new(), bus, pending_session_delete: Arc::new(tokio::sync::Mutex::new(None)), config_tz: "UTC".to_string(), retry: Duration::from_millis(20) };
             let dir = std::env::temp_dir().join(format!("embra-brain-swarm-mover-{}-{}", std::process::id(), server.address().port()));
-            let paths = Paths { settings: dir.join("settings"), known: dir.join("known") };
+            let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net") };
             Brain { _server: server, mem, db, sessions, hub, link, mover, paths, events }
         }
 

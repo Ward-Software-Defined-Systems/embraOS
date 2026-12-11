@@ -10,6 +10,8 @@
 
 use std::path::PathBuf;
 
+use embra_boot::net::Card;
+
 use embra_common::proto::swarm as wire;
 use embra_common::proto::swarm::control_request::Control;
 
@@ -29,11 +31,23 @@ pub(crate) struct Paths {
     pub settings: PathBuf,
     /// The machines this instance was paired with.
     pub known: PathBuf,
+    /// Where the kernel lists the machine's network interfaces: a
+    /// link-local address names a card of them.
+    pub net: PathBuf,
 }
 
 impl Paths {
     pub(crate) fn in_force() -> Self {
-        Paths { settings: PathBuf::from(embra_boot::swarm::SETTINGS_PATH), known: PathBuf::from(embra_boot::swarm::KNOWN_PATH) }
+        Paths {
+            settings: PathBuf::from(embra_boot::swarm::SETTINGS_PATH),
+            known: PathBuf::from(embra_boot::swarm::KNOWN_PATH),
+            net: PathBuf::from(embra_boot::net::SYS_CLASS_NET),
+        }
+    }
+
+    /// This machine's cards.
+    pub(crate) fn cards(&self) -> Vec<Card> {
+        embra_boot::net::cards(&self.net)
     }
 }
 
@@ -88,25 +102,32 @@ fn short_id(id: &[u8]) -> String {
     hex::encode(id).chars().take(8).collect()
 }
 
-fn address(reach: Option<&wire::Endpoint>) -> String {
-    match reach {
-        Some(reach) if reach.ip.len() == 4 => format!("{}.{}.{}.{}:{}", reach.ip[0], reach.ip[1], reach.ip[2], reach.ip[3], reach.port),
-        Some(reach) if reach.ip.len() == 16 => {
-            let bytes: [u8; 16] = reach.ip.as_slice().try_into().unwrap_or([0; 16]);
-            format!("[{}]:{}", std::net::Ipv6Addr::from(bytes), reach.port)
-        }
-        _ => "no address".to_string(),
+/// Where a machine is reached, in the spelling the page shares and
+/// `/swarm invite` reads back (`swarm::place_shown`): a link-local address
+/// with the card of this machine it holds on.
+fn address(reach: Option<&wire::Endpoint>, cards: &[Card]) -> String {
+    match reach.and_then(|reach| Some((embra_boot::swarm::ip_of(&reach.ip)?, reach))) {
+        Some((ip, reach)) => embra_boot::swarm::place_shown(ip, reach.scope, reach.port, cards),
+        None => "no address".to_string(),
     }
 }
 
-/// An address as the operator writes one: `a.b.c.d` or `a.b.c.d:port`.
-fn endpoint_of(text: &str) -> Option<wire::Endpoint> {
-    let (ip, port) = match text.rsplit_once(':') {
-        Some((ip, port)) => (ip, port.parse::<u16>().ok().filter(|port| *port != 0)?),
-        None => (text, embra_boot::swarm::LINK_PORT),
+/// An address as the operator writes one (`swarm::place_typed`), or why it
+/// is none.
+fn place_of(text: &str, cards: &[Card]) -> Result<wire::Endpoint, String> {
+    let (ip, scope, port) = embra_boot::swarm::place_typed(text, cards)?;
+    let ip = match ip {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
     };
-    let ip: std::net::Ipv4Addr = ip.parse().ok()?;
-    Some(wire::Endpoint { ip: ip.octets().to_vec(), scope: 0, port: u32::from(port) })
+    Ok(wire::Endpoint { ip, scope, port: u32::from(port) })
+}
+
+/// Whether a word is written as an address: no name an instance gives
+/// itself, and no id, has a dot, a colon, a percent sign or a bracket. Such
+/// a word is read as an address alone, and why it is none is said.
+fn written_as_address(word: &str) -> bool {
+    word.contains(['.', ':', '%', '['])
 }
 
 /// A machine's whole id as a word: its sixty-four hex digits. No instance's
@@ -123,9 +144,14 @@ fn whole_id(word: &str) -> Option<Vec<u8>> {
 
 /// A machine as the operator names one for an invitation: an address, the
 /// name an instance heard on the network gives itself, the first digits of
-/// its id, or its whole id.
-fn invite_ok(text: &str) -> bool {
-    endpoint_of(text).is_some() || whole_id(text).is_some() || embra_swarm::charter::instance_name_ok(text)
+/// its id, or its whole id. Refused with the fragment that says why.
+fn invite_word(text: &str, cards: &[Card]) -> Result<(), String> {
+    match place_of(text, cards) {
+        Ok(_) => Ok(()),
+        Err(why) if written_as_address(text) => Err(why),
+        Err(_) if whole_id(text).is_some() || embra_swarm::charter::instance_name_ok(text) => Ok(()),
+        Err(_) => Err(format!("a machine is named as /swarm peers shows it, or by its address, like 192.0.2.17, 192.0.2.17:3400 or fe80::1%eth1: {} is neither", shown(text, 64))),
+    }
 }
 
 /// Whose soul judged: a machine that was called, or this instance, when
@@ -153,8 +179,8 @@ fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool) ->
 /// instance's own: the row says what that machine did and what this
 /// instance made of it (on three machines the first wording read as if
 /// the inviter had its own charter before it, and its soul had judged).
-fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool) -> String {
-    let who = if row.name.is_empty() { address(row.reach.as_ref()) } else { format!("{} at {}", shown(&row.name, 64), address(row.reach.as_ref())) };
+fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool, cards: &[Card]) -> String {
+    let who = if row.name.is_empty() { address(row.reach.as_ref(), cards) } else { format!("{} at {}", shown(&row.name, 64), address(row.reach.as_ref(), cards)) };
     let standing = match row.standing() {
         wire::InviteStanding::Proposed if invites_this_one => "sent its charter".to_string(),
         wire::InviteStanding::Accepted if invites_this_one => "sent its charter, and this instance accepted it".to_string(),
@@ -185,7 +211,7 @@ fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool) -> String 
 const NOTE_LEAD: &str = embra_tools_core::swarm_page::NOTE_LEAD;
 
 /// Where the swarm stands on this instance, for its operator.
-pub(crate) fn standing_text(hub: &Hub) -> String {
+pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
     const WHAT: &str = "embraOS-Epoch-Swarm (experimental)";
     let standing = hub.standing();
     let now = std::time::Instant::now();
@@ -227,7 +253,7 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                 let mut text = "This instance forms an epoch:".to_string();
                 for row in &view.invitations {
                     text.push('\n');
-                    text.push_str(&invitation_line(row, false));
+                    text.push_str(&invitation_line(row, false, cards));
                 }
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter is written once every machine is paired or out.");
@@ -247,7 +273,7 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
                 let mut text = "Another instance invites this one to an epoch:".to_string();
                 for row in &view.invitations {
                     text.push('\n');
-                    text.push_str(&invitation_line(row, true));
+                    text.push_str(&invitation_line(row, true, cards));
                 }
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter comes once every machine it invited is paired. /swarm decline ends the invitation here.");
@@ -344,6 +370,7 @@ pub(crate) fn standing_text(hub: &Hub) -> String {
 
 fn peers_text(deps: &Deps) -> String {
     let known = known::read(&deps.paths.known).unwrap_or_default();
+    let cards = deps.paths.cards();
     let found = deps.hub.with_view(|view| view.peers.clone()).unwrap_or_default();
     let mut text = String::new();
     if found.is_empty() {
@@ -368,7 +395,7 @@ fn peers_text(deps: &Deps) -> String {
                 "\n- {}  {}  {}{}",
                 shown(&peer.name, 64),
                 short_id(&peer.id),
-                address(peer.reach.as_ref()),
+                address(peer.reach.as_ref(), &cards),
                 if words.is_empty() { String::new() } else { format!("  ({})", words.join("; ")) }
             ));
         }
@@ -478,18 +505,23 @@ pub(crate) async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
 
 /// How many machines are named for the epoch formed next, when each is
 /// one that can be called: the error is the sentence `form` refuses with.
-pub(crate) fn machines_named(hub: &Hub) -> Result<usize, String> {
-    invited(hub).map(|whom| whom.len())
+pub(crate) fn machines_named(hub: &Hub, paths: &Paths) -> Result<usize, String> {
+    invited(hub, &paths.cards()).map(|whom| whom.len())
 }
 
 /// Resolves the machines named for an epoch against what is heard.
-fn invited(hub: &Hub) -> Result<Vec<wire::InviteWhom>, String> {
+fn invited(hub: &Hub, cards: &[Card]) -> Result<Vec<wire::InviteWhom>, String> {
     let found = hub.with_view(|view| view.peers.clone()).unwrap_or_default();
     let mut whom = Vec::new();
     for name in hub.invites() {
-        if let Some(reach) = endpoint_of(&name) {
-            whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Address(reach)) });
-            continue;
+        match place_of(&name, cards) {
+            Ok(reach) => {
+                whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Address(reach)) });
+                continue;
+            }
+            // A card named after an address that is gone since.
+            Err(why) if written_as_address(&name) => return Err(why),
+            Err(_) => {}
         }
         // A whole id is the machine it is of, whatever any machine is called.
         if let Some(id) = whole_id(&name) {
@@ -515,7 +547,7 @@ fn invited(hub: &Hub) -> Result<Vec<wire::InviteWhom>, String> {
 /// Forms the epoch at the service: the machines named are called. `frame`
 /// is the one the intelligence drafted, when it drafted one.
 pub(crate) async fn form(deps: &Deps<'_>, name: &str, goal: &str, bound: u32, frame: Option<wire::Frame>) -> Reply {
-    let invite = match invited(deps.hub) {
+    let invite = match invited(deps.hub, &deps.paths.cards()) {
         Ok(invite) => invite,
         Err(why) => return Reply::refusal(format!("Not run: /swarm form. {}", sentence(&why))),
     };
@@ -546,7 +578,7 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
         }
     }
     match planned.step {
-        Step::Show(Show::Standing) => said(standing_text(hub)),
+        Step::Show(Show::Standing) => said(standing_text(hub, &deps.paths.cards())),
         Step::Show(Show::Usage) => said(USAGE),
         Step::Show(Show::Peers) => said(peers_text(deps)),
         Step::Show(Show::Charter) => said(charter_text(hub)),
@@ -591,7 +623,7 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
         Step::Show(Show::Invites) | Step::Invites(Invites::List) => {
             let invites = hub.invites();
             said(if invites.is_empty() {
-                "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by address[:port].".to_string()
+                "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by its address.".to_string()
             } else {
                 format!("Named for the epoch formed next, in the order the lead passes in after this instance: {}. /swarm invite clear forgets them.", invites.join(", "))
             })
@@ -692,9 +724,10 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
         }
         Step::Invites(Invites::Add(names)) => {
             let mut invites = hub.invites();
+            let cards = deps.paths.cards();
             for name in names {
-                if !invite_ok(&name) {
-                    return not_run("invite", format!("a machine is named as /swarm peers shows it, or by its address[:port], like 10.33.46.12:3347: {} is neither", shown(&name, 64)));
+                if let Err(why) = invite_word(&name, &cards) {
+                    return not_run("invite", why);
                 }
                 if invites.iter().any(|held| held.eq_ignore_ascii_case(&name)) {
                     return not_run("invite", format!("a machine is named once, and {name} is named already"));
@@ -795,7 +828,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let server = wiremock::MockServer::start().await;
-            Rig { paths: Paths { settings: dir.join("state/swarm/settings"), known: dir.join("state/swarm/known") }, db: WardsonDbClient::from_url(&server.uri()), dir, _server: server }
+            Rig { paths: Paths { settings: dir.join("state/swarm/settings"), known: dir.join("state/swarm/known"), net: dir.join("sys/class/net") }, db: WardsonDbClient::from_url(&server.uri()), dir, _server: server }
         }
 
         /// Runs `/swarm <line>` on `hub` as an instance whose soul is
@@ -836,7 +869,7 @@ mod tests {
     }
 
     fn peer(id: u8, name: &str, last: u8) -> wire::FoundPeer {
-        wire::FoundPeer { id: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![10, 33, 46, last], scope: 0, port: 3347 }), open: true, ..Default::default() }
+        wire::FoundPeer { id: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![192, 0, 2, last], scope: 0, port: 3347 }), open: true, ..Default::default() }
     }
 
     /// The switch is the operator's record on STATE, which embrad follows:
@@ -880,13 +913,13 @@ mod tests {
         let idle = rig.run(&hub, "").await.text;
         assert!(idle.starts_with("embraOS-Epoch-Swarm (experimental) is on. This instance is called atlas to the others and is in no epoch. 3 other instances are heard on the network (/swarm peers)."), "{idle}");
         let peers = rig.run(&hub, "peers").await.text;
-        assert!(peers.contains("\n- boreas  07070707  10.33.46.11:3347  (takes an invitation now)") && peers.contains("\n- Embra  09090909  10.33.46.13:3347"), "{peers}");
+        assert!(peers.contains("\n- boreas  07070707  192.0.2.11  (takes an invitation now)") && peers.contains("\n- Embra  09090909  192.0.2.13"), "{peers}");
 
-        assert_eq!(rig.run(&hub, "invite").await.text, "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by address[:port].");
-        let named = rig.run(&hub, "invite boreas 10.33.46.20:3447").await;
-        assert_eq!(named.text, "Named for the epoch formed next, in the order the lead passes in after this instance: boreas, 10.33.46.20:3447. /swarm form <name> <goal> forms it.");
+        assert_eq!(rig.run(&hub, "invite").await.text, "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by its address.");
+        let named = rig.run(&hub, "invite boreas 192.0.2.20:3447").await;
+        assert_eq!(named.text, "Named for the epoch formed next, in the order the lead passes in after this instance: boreas, 192.0.2.20:3447. /swarm form <name> <goal> forms it.");
         assert_eq!(rig.run(&hub, "invite BOREAS").await.text, "Not run: /swarm invite. A machine is named once, and BOREAS is named already.");
-        assert_eq!(rig.run(&hub, "invite two^words").await.text, "Not run: /swarm invite. A machine is named as /swarm peers shows it, or by its address[:port], like 10.33.46.12:3347: two^words is neither.");
+        assert_eq!(rig.run(&hub, "invite two^words").await.text, "Not run: /swarm invite. A machine is named as /swarm peers shows it, or by its address, like 192.0.2.17, 192.0.2.17:3400 or fe80::1%eth1: two^words is neither.");
         rig.run(&hub, "invite 090909").await;
 
         let Done::Form { name, goal, bound } = rig.run_with(&hub, "form survey Map the three archives.", &SwarmSettings { bound: Some(20), ..Default::default() }).await else { panic!("the plan hands the forming back") };
@@ -900,7 +933,7 @@ mod tests {
             sent.invite.iter().map(|whom| whom.whom.clone().unwrap()).collect::<Vec<_>>(),
             [
                 wire::invite_whom::Whom::Machine(vec![7; 32]),
-                wire::invite_whom::Whom::Address(wire::Endpoint { ip: vec![10, 33, 46, 20], scope: 0, port: 3447 }),
+                wire::invite_whom::Whom::Address(wire::Endpoint { ip: vec![192, 0, 2, 20], scope: 0, port: 3447 }),
                 wire::invite_whom::Whom::Machine(vec![9; 32]),
             ]
         );
@@ -1114,18 +1147,71 @@ mod tests {
         assert_eq!(rig.run(&off, "frame").await.text, "This instance is in no epoch: a frame is an epoch's. The frame an epoch starts with is in its charter (/swarm charter).");
     }
 
+    /// A machine heard at a link-local address is shown with the card of
+    /// this machine it holds on, by the card's name; it is named so, by the
+    /// card's number, or with no card, and the epoch is formed with the
+    /// card's index. A card this machine does not have, and one named after
+    /// an address that is not link-local, are refused with the reason.
+    #[tokio::test]
+    async fn a_link_local_place_is_shown_and_named_with_a_card_of_this_machine() {
+        let rig = Rig::new("link-local").await;
+        let card = rig.paths.net.join("eth1");
+        std::fs::create_dir_all(card.join("device")).unwrap();
+        std::fs::write(card.join("type"), "1\n").unwrap();
+        std::fs::write(card.join("ifindex"), "3\n").unwrap();
+        let (hub, link) = idle_hub();
+        let link_local = |last: u16| std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5300 + last).octets().to_vec();
+        let found = wire::FoundPeer { reach: Some(wire::Endpoint { ip: link_local(7), scope: 3, port: 3347 }), ..peer(7, "boreas", 11) };
+        hub.told(event(2, Change::Peer(found)));
+        let peers = rig.run(&hub, "peers").await.text;
+        assert!(peers.contains("\n- boreas  07070707  fe80::200:5eff:fe00:5307%eth1  (takes an invitation now)"), "{peers}");
+
+        let named = rig.run(&hub, "invite fe80::200:5eff:fe00:5307%eth1 [fe80::200:5eff:fe00:5308%3]:3400 fe80::200:5eff:fe00:5309").await;
+        assert!(!named.refused, "{}", named.text);
+        assert_eq!(rig.run(&hub, "invite fe80::200:5eff:fe00:5310%eth9").await.text, "Not run: /swarm invite. This machine has no card eth9: its cards are eth1 (3).");
+        assert_eq!(rig.run(&hub, "invite 2001:db8::10%eth1").await.text, "Not run: /swarm invite. 2001:db8::10%eth1: a card is named after a link-local address alone (fe80::…%<card>).");
+        let Done::Form { name, goal, bound } = rig.run_with(&hub, "form survey Map the three archives.", &SwarmSettings { bound: Some(20), ..Default::default() }).await else { panic!("the plan hands the forming back") };
+        let deps = Deps { hub: &hub, db: &rig.db, paths: &rig.paths };
+        assert!(!form(&deps, &name, &goal, bound, None).await.refused);
+        let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
+        assert_eq!(
+            sent.invite.iter().map(|whom| whom.whom.clone().unwrap()).collect::<Vec<_>>(),
+            [
+                wire::invite_whom::Whom::Address(wire::Endpoint { ip: link_local(7), scope: 3, port: 3347 }),
+                wire::invite_whom::Whom::Address(wire::Endpoint { ip: link_local(8), scope: 3, port: 3400 }),
+                wire::invite_whom::Whom::Address(wire::Endpoint { ip: link_local(9), scope: 0, port: 3347 }),
+            ]
+        );
+        // A card named that is gone when the epoch is formed: said, and nothing is called.
+        rig.run(&hub, "invite fe80::200:5eff:fe00:5307%eth1").await;
+        std::fs::remove_dir_all(&card).unwrap();
+        let asked = link.controls.lock().unwrap().len();
+        let refused = form(&deps, "survey", "g", 20, None).await;
+        assert!(refused.refused && refused.text.contains("This machine has no card eth1, and no card at all."), "{}", refused.text);
+        assert_eq!(link.controls.lock().unwrap().len(), asked);
+        // Where the swarm stands names the card as well.
+        std::fs::create_dir_all(card.join("device")).unwrap();
+        std::fs::write(card.join("type"), "1\n").unwrap();
+        std::fs::write(card.join("ifindex"), "3\n").unwrap();
+        hub.told(event(3, Change::Epoch(wire::EpochChange { phase: wire::Phase::Forming as i32, this: Some(wire::ThisMachine { name: "atlas".into(), ..Default::default() }), ..Default::default() })));
+        let row = wire::InvitationRow { peer: vec![7; 32], name: "boreas".into(), reach: Some(wire::Endpoint { ip: link_local(7), scope: 3, port: 3347 }), standing: wire::InviteStanding::Calling as i32, ..Default::default() };
+        hub.told(event(4, Change::Invitation(row)));
+        let standing = rig.run(&hub, "").await.text;
+        assert!(standing.contains("\n- boreas at fe80::200:5eff:fe00:5307%eth1"), "{standing}");
+    }
+
     /// A pairing code is confirmed with the machine it is shared with: the
     /// one machine when one code waits, the machine named when several do.
     #[tokio::test]
     async fn a_code_is_confirmed_with_the_machine_it_is_shared_with() {
         let rig = Rig::new("code").await;
         let (hub, link) = idle_hub();
-        let row = |id: u8, name: &str, code: &str, asks: bool| wire::InvitationRow { peer: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![10, 33, 46, id], scope: 0, port: 3347 }), code: code.into(), asks_code: asks, standing: wire::InviteStanding::Pairing as i32, ..Default::default() };
+        let row = |id: u8, name: &str, code: &str, asks: bool| wire::InvitationRow { peer: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![192, 0, 2, id], scope: 0, port: 3347 }), code: code.into(), asks_code: asks, standing: wire::InviteStanding::Pairing as i32, ..Default::default() };
         hub.told(event(2, Change::Epoch(wire::EpochChange { phase: wire::Phase::Forming as i32, this: Some(wire::ThisMachine { name: "atlas".into(), ..Default::default() }), ..Default::default() })));
         assert_eq!(rig.run(&hub, "code confirm").await.text, "Not run: /swarm code. No code waits to be compared here.");
         hub.told(event(3, Change::Invitation(row(7, "boreas", "482913", true))));
         let shown = rig.run(&hub, "").await.text;
-        assert!(shown.starts_with("This instance forms an epoch:\n- boreas at 10.33.46.7:3347 shows the code 482913: when its page shows the same six digits, /swarm code confirm boreas; when it shows others, /swarm code reject"), "{shown}");
+        assert!(shown.starts_with("This instance forms an epoch:\n- boreas at 192.0.2.7 shows the code 482913: when its page shows the same six digits, /swarm code confirm boreas; when it shows others, /swarm code reject"), "{shown}");
         assert!(shown.ends_with("\nIts charter is written once every machine is paired or out. /swarm void ends what is being formed."), "{shown}");
         assert_eq!(rig.run(&hub, "code confirm").await.text, "Done.");
         hub.told(event(4, Change::Invitation(row(8, "cirrus", "771204", true))));
@@ -1204,33 +1290,33 @@ mod tests {
     fn an_invited_instances_row_speaks_of_the_inviter_and_of_its_own_soul() {
         let row = |standing: wire::InviteStanding, verdict: wire::Verdict| wire::InvitationRow {
             name: "atlas".into(),
-            reach: Some(wire::Endpoint { ip: vec![10, 33, 46, 11], scope: 0, port: 3347 }),
+            reach: Some(wire::Endpoint { ip: vec![192, 0, 2, 11], scope: 0, port: 3347 }),
             standing: standing as i32,
             clearance: (verdict != wire::Verdict::Unspecified).then(|| wire::Clearance { verdict: verdict as i32, rationale: "The goal is the operator's own.".into(), ..Default::default() }),
             ..Default::default()
         };
         use wire::{InviteStanding as S, Verdict as V};
         let cases = [
-            (S::Proposed, V::Unspecified, "- atlas at 10.33.46.11:3347 sent its charter", "- atlas at 10.33.46.11:3347 has the charter before it"),
-            (S::Proposed, V::Allow, "- atlas at 10.33.46.11:3347 sent its charter; this instance's soul allows it (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 has the charter before it; its soul allows it (The goal is the operator's own.)"),
-            (S::Proposed, V::Escalate, "- atlas at 10.33.46.11:3347 sent its charter; this instance's soul was unsure, and you decide (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 has the charter before it; its soul was unsure, and its operator decides (The goal is the operator's own.)"),
-            (S::Accepted, V::Unjudged, "- atlas at 10.33.46.11:3347 sent its charter, and this instance accepted it; no model judged it: you decide (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 accepted; no model judged it: its operator decides (The goal is the operator's own.)"),
-            (S::Declined, V::Refuse, "- atlas at 10.33.46.11:3347 sent its charter, and this instance declined it; this instance's soul refuses it (The goal is the operator's own.)", "- atlas at 10.33.46.11:3347 declined; its soul refuses it (The goal is the operator's own.)"),
-            (S::Paired, V::Unspecified, "- atlas at 10.33.46.11:3347 is paired", "- atlas at 10.33.46.11:3347 is paired"),
+            (S::Proposed, V::Unspecified, "- atlas at 192.0.2.11 sent its charter", "- atlas at 192.0.2.11 has the charter before it"),
+            (S::Proposed, V::Allow, "- atlas at 192.0.2.11 sent its charter; this instance's soul allows it (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul allows it (The goal is the operator's own.)"),
+            (S::Proposed, V::Escalate, "- atlas at 192.0.2.11 sent its charter; this instance's soul was unsure, and you decide (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul was unsure, and its operator decides (The goal is the operator's own.)"),
+            (S::Accepted, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance accepted it; no model judged it: you decide (The goal is the operator's own.)", "- atlas at 192.0.2.11 accepted; no model judged it: its operator decides (The goal is the operator's own.)"),
+            (S::Declined, V::Refuse, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul refuses it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul refuses it (The goal is the operator's own.)"),
+            (S::Paired, V::Unspecified, "- atlas at 192.0.2.11 is paired", "- atlas at 192.0.2.11 is paired"),
         ];
         for (standing, verdict, invited, forming) in cases {
-            assert_eq!(invitation_line(&row(standing, verdict), true), invited);
-            assert_eq!(invitation_line(&row(standing, verdict), false), forming);
+            assert_eq!(invitation_line(&row(standing, verdict), true, &[]), invited);
+            assert_eq!(invitation_line(&row(standing, verdict), false, &[]), forming);
         }
         // The standing of each side words its rows its own way.
         let said = |phase: wire::Phase| {
             let (hub, _link) = idle_hub();
             hub.told(event(2, Change::Epoch(wire::EpochChange { phase: phase as i32, this: Some(wire::ThisMachine { name: "boreas".into(), ..Default::default() }), ..Default::default() })));
             hub.told(event(3, Change::Invitation(row(S::Proposed, V::Allow))));
-            standing_text(&hub)
+            standing_text(&hub, &[])
         };
-        assert!(said(wire::Phase::Invited).starts_with("Another instance invites this one to an epoch:\n- atlas at 10.33.46.11:3347 sent its charter; this instance's soul allows it"), "{}", said(wire::Phase::Invited));
-        assert!(said(wire::Phase::Forming).starts_with("This instance forms an epoch:\n- atlas at 10.33.46.11:3347 has the charter before it; its soul allows it"), "{}", said(wire::Phase::Forming));
+        assert!(said(wire::Phase::Invited).starts_with("Another instance invites this one to an epoch:\n- atlas at 192.0.2.11 sent its charter; this instance's soul allows it"), "{}", said(wire::Phase::Invited));
+        assert!(said(wire::Phase::Forming).starts_with("This instance forms an epoch:\n- atlas at 192.0.2.11 has the charter before it; its soul allows it"), "{}", said(wire::Phase::Forming));
     }
 
     /// When the bound is reached an epoch looks idle. The standing says
@@ -1262,10 +1348,10 @@ mod tests {
         assert_eq!(sentence("  The epoch began. "), "The epoch began.");
         assert_eq!(sentence("leave it, or void it:"), "Leave it, or void it:");
         assert_eq!(sentence(""), "");
-        assert_eq!(endpoint_of("10.33.46.12"), Some(wire::Endpoint { ip: vec![10, 33, 46, 12], scope: 0, port: 3347 }));
-        assert_eq!(endpoint_of("10.33.46.12:3447").map(|reach| reach.port), Some(3447));
-        for bad in ["boreas", "10.33.46", "10.33.46.12:0", "10.33.46.12:port", "10.33.46.300"] {
-            assert_eq!(endpoint_of(bad), None, "{bad}");
+        assert_eq!(place_of("192.0.2.12", &[]), Ok(wire::Endpoint { ip: vec![192, 0, 2, 12], scope: 0, port: 3347 }));
+        assert_eq!(place_of("192.0.2.12:3447", &[]).map(|reach| reach.port), Ok(3447));
+        for bad in ["boreas", "192.0.2", "192.0.2.12:0", "192.0.2.12:port", "192.0.2.300"] {
+            assert!(place_of(bad, &[]).is_err(), "{bad}");
         }
     }
 }
