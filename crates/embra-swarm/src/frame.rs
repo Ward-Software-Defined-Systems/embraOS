@@ -75,6 +75,14 @@ pub const ANSWER: &str = "answer";
 pub const REPORT: &str = "report";
 pub const DECLINE: &str = "decline";
 pub const FINDING: &str = "finding";
+
+/// Whether an entry of `kind` answers the work it names (`re`): an answer,
+/// a report or a decline, the kinds the brain sends when it is done with
+/// what it was handed. A finding that names what it speaks of answers
+/// nothing.
+pub fn answers(kind: &str) -> bool {
+    matches!(kind, ANSWER | REPORT | DECLINE)
+}
 pub const PROPOSE: &str = "propose";
 
 /// The kinds every epoch has. A frame can neither take one away nor say

@@ -1612,6 +1612,31 @@ mod tests {
         let _ = (now, wall);
     }
 
+    /// A service that starts again hands its brain what the brain read and
+    /// did not acknowledge, and not what this machine answered: the report
+    /// in its own log, which its store kept, says that work is done.
+    #[test]
+    fn a_service_started_again_hands_over_what_was_read_and_not_what_was_answered() {
+        let mut town = Town::formed(3);
+        town.run(4_000);
+        let answered = town.send(0, frame::TASK, &[1], b"first").unwrap();
+        let read = town.send(0, frame::TASK, &[1], b"second").unwrap();
+        town.run(500);
+        assert_eq!(town.node(1).owed().iter().map(|delivery| delivery.at).collect::<Vec<_>>(), [Some(answered), Some(read)]);
+        let (now, wall) = (Time(town.now), town.wall());
+        let mut outs = Vec::new();
+        let request = SendRequest { kind: frame::REPORT.to_string(), to: vec![0], re: Some(answered), payload: b"done".to_vec() };
+        town.nodes[1].as_mut().unwrap().send(now, wall, request, &mut outs).unwrap();
+        town.act(1, outs);
+        town.run(500);
+
+        town.stop(1);
+        town.delivered[1].clear();
+        town.start(1);
+        town.run(4_000);
+        assert_eq!(town.delivered[1].iter().map(|delivery| delivery.at).collect::<Vec<_>>(), [Some(read)], "owed again: what was read; not what was answered");
+    }
+
     /// An epoch that ended stays, as the record, until the operator puts
     /// it away: then the machine is in none and can form or be invited
     /// again.

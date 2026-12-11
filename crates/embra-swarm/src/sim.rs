@@ -659,6 +659,51 @@ mod tests {
         assert!(world.run_until(3_000, |world| world.agree()));
     }
 
+    /// Work this machine answered is not handed to its brain again, also
+    /// when the brain's acknowledgement was lost with a crash between the
+    /// answer and it: the answer in its own log says the work is done. Work
+    /// it read and did not answer is handed again.
+    #[test]
+    fn work_this_machine_answered_is_not_handed_to_its_brain_again() {
+        let mut world = settled_world(34, 3);
+        world.nodes[1].acks = false;
+        let answered = world.send(0, frame::TASK, &[1], b"compare the two archives").unwrap();
+        let read = world.send(0, frame::TASK, &[1], b"list the third archive").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, answered) && world.was_handed(1, read));
+        world.with(1, |member, wall, outs| member.send(wall, frame::REPORT, &[0], Some(answered), b"they differ in three places".to_vec(), outs)).unwrap();
+        world.run(500);
+        world.crash(1, true);
+        world.nodes[1].delivered.clear();
+        world.start(1);
+        world.run(8_000);
+        let handed: Vec<EntryRef> = world.nodes[1].delivered.iter().map(|entry| EntryRef { author: entry.body.author, seq: entry.body.seq }).collect();
+        assert_eq!(handed, [read], "the work it read and did not answer, and not the work it answered");
+        assert!(world.member(1).owed().all(|entry| (entry.body.author, entry.body.seq) != (answered.author, answered.seq)));
+        assert!(world.run_until(3_000, |world| world.agree()));
+    }
+
+    /// Work is answered by this machine's own answer alone: a finding of
+    /// its own that names the work answers nothing, and neither does
+    /// another member's answer to work that is addressed to both. After a
+    /// crash the work is handed again.
+    #[test]
+    fn work_answered_with_a_finding_or_by_another_member_is_still_owed() {
+        let mut world = settled_world(35, 3);
+        world.nodes[1].acks = false;
+        let poll = world.send(0, frame::POLL, &[], b"what part do you take?").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, poll) && world.was_handed(2, poll));
+        world.with(2, |member, wall, outs| member.send(wall, frame::ANSWER, &[0], Some(poll), b"the second archive".to_vec(), outs)).unwrap();
+        world.with(1, |member, wall, outs| member.send(wall, frame::FINDING, &[], Some(poll), b"the second archive is larger".to_vec(), outs)).unwrap();
+        world.run(500);
+        world.crash(1, true);
+        world.nodes[1].delivered.clear();
+        world.start(1);
+        world.run(8_000);
+        assert!(world.nodes[1].delivered.iter().any(|entry| (entry.body.author, entry.body.seq) == (poll.author, poll.seq)), "neither its own finding nor another member's answer answers it here");
+    }
+
     /// Only the term's leader sends a task: one from another member is
     /// refused where it is sent, and one that a misbehaving service wrote
     /// all the same is stored by every member, refused by each, and handed

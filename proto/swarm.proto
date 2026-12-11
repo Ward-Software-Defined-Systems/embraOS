@@ -642,7 +642,8 @@ message BrainUp {
 }
 
 // Work that is in effect and names this instance. It is owed until the
-// brain acknowledges it, and handed over again after a restart of either.
+// brain acknowledges it, and handed over again after a restart of either,
+// unless this instance's own log holds its answer, report or decline.
 message Delivery {
   EntryRef at = 1;
   EnvelopeBody body = 2;

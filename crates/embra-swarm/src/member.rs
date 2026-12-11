@@ -231,6 +231,13 @@ pub struct Member {
     /// it was ever handed.
     inbox: VecDeque<EntryRef>,
     handed: HashSet<(u32, u64)>,
+    /// The work this machine answered: what an answer, a report or a
+    /// decline in its own log names, as a start reads that log and as a
+    /// peer hands its entries back. It is not handed to the brain again,
+    /// whatever the brain acknowledged before a crash. (Within a start,
+    /// what was handed is never handed again: an answer written then needs
+    /// no note.)
+    answered: HashSet<(u32, u64)>,
 }
 
 fn link(frame: link_frame::Frame) -> LinkFrame {
@@ -306,6 +313,7 @@ impl Member {
             removing: vec![None; n],
             inbox: VecDeque::new(),
             handed: acked.iter().map(|at| (at.author, at.seq)).collect(),
+            answered: HashSet::new(),
             bus: identity.bus,
             sealed,
         };
@@ -316,6 +324,7 @@ impl Member {
                     break;
                 }
                 member.note_key(&entry);
+                member.note_answer(&entry);
                 member.logs[author].append(entry);
             }
             member.durable[author] = member.logs[author].head();
@@ -1073,6 +1082,7 @@ impl Member {
                         break;
                     }
                     self.note_key(&entry);
+                    self.note_answer(&entry);
                     out.push(Out::Persist { author, seq: entry.body.seq, envelope: entry.envelope.clone() });
                     self.logs[author].append(entry);
                     next = self.ahead[author].remove(&(self.logs[author].head() + 1));
@@ -1144,6 +1154,17 @@ impl Member {
         out.push(Out::Persist { author: self.me, seq: entry.body.seq, envelope: entry.envelope.clone() });
         self.logs[self.me].append(entry);
         at
+    }
+
+    /// Notes the work an entry of this machine's own answers, as its own
+    /// entries come from its disk or from a peer that hands them back.
+    fn note_answer(&mut self, entry: &Entry) {
+        if entry.body.author as usize == self.me
+            && frame::answers(&entry.body.kind)
+            && let Some(re) = entry.body.re
+        {
+            self.answered.insert((re.author, re.seq));
+        }
     }
 
     /// Writes an entry of the service's own: a start's key, who is gone, a
@@ -1816,7 +1837,7 @@ impl Member {
                     // A member's own word that it leaves: the leader makes
                     // it the epoch's.
                     self.leaving[author] = true;
-                } else if work && mine && author != self.me && self.handed.insert((entry_ref.author, seq)) {
+                } else if work && mine && author != self.me && !self.answered.contains(&(entry_ref.author, seq)) && self.handed.insert((entry_ref.author, seq)) {
                     self.inbox.push_back(entry_ref);
                     if let Some(entry) = self.logs[author].get(seq) {
                         out.push(Out::Deliver(entry.clone()));
