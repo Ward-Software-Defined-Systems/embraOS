@@ -4,7 +4,7 @@
 //! All PKI material is stored on the STATE partition.
 
 use anyhow::{Context, Result};
-use embra_boot::names::{CaSet, CA_NAMES_FILE, PRIVATE_V4, PRIVATE_V6};
+use embra_boot::names::{CaSet, CA_ID_FILE, CA_NAMES_FILE, PRIVATE_V4, PRIVATE_V6};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CidrSubnet, DistinguishedName, DnType, DnValue, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
     KeyPair, KeyUsagePurpose, NameConstraints, SanType, SerialNumber,
@@ -157,9 +157,11 @@ impl PKIManager {
         &self.set
     }
 
-    /// Initialize PKI — load the existing CA or generate a new one, then
-    /// make sure the operator's name for the machine is one it may sign.
-    pub fn init(&mut self, operator_hostname: Option<&str>) -> Result<()> {
+    /// Initialize PKI — load the existing CA or generate a new one, record
+    /// its key's fingerprint, then make sure the operator's name for the
+    /// machine, and its name under `.local` while mDNS is on, are names it
+    /// may sign.
+    pub fn init(&mut self, operator_hostname: Option<&str>, mdns: bool) -> Result<()> {
         std::fs::create_dir_all(&self.pki_dir)?;
 
         let ca_cert_path = self.pki_dir.join("ca.crt");
@@ -173,8 +175,25 @@ impl PKIManager {
             self.generate_ca()?;
             self.save_ca(&ca_cert_path, &ca_key_path)?;
         }
-        self.admit(operator_hostname)?;
+        self.record_id()?;
+        self.admit(operator_hostname, mdns)?;
         Ok(())
+    }
+
+    /// The fingerprint of the authority's key, as [`CA_ID_FILE`] holds it:
+    /// SHA-256 over its SubjectPublicKeyInfo, which is the swarm's id of the
+    /// machine (`embra_swarm::chain::key_fp`). `None` before `init`.
+    pub fn ca_id(&self) -> Option<String> {
+        let key = self.ca_key.as_ref()?;
+        Some(embra_boot::names::ca_id_text(&Sha256::digest(key.public_key_der()).into()))
+    }
+
+    /// Writes the fingerprint beside the authority, at every start: the
+    /// brain and embrad read it to name a machine nobody named under
+    /// `.local`, and neither hashes.
+    fn record_id(&self) -> Result<()> {
+        let id = self.ca_id().ok_or_else(|| anyhow::anyhow!("CA not initialized"))?;
+        write_atomic(&self.pki_dir.join(CA_ID_FILE), format!("{id}\n").as_bytes(), 0o644)
     }
 
     fn generate_ca(&mut self) -> Result<()> {
@@ -285,21 +304,33 @@ impl PKIManager {
         Ok(())
     }
 
-    /// The operator's name for the machine, made a name the authority may
-    /// sign: a certificate issued again when its constraints do not admit
-    /// it. `true` when it was. A browser that imported the certificate
-    /// imports it again; one that holds the former one keeps the former
-    /// limits. A name taken away later stays admitted: nothing is issued
-    /// for a name that is no longer used.
-    pub fn admit(&mut self, operator_hostname: Option<&str>) -> Result<bool> {
-        let Some(name) = operator_hostname.filter(|n| embra_boot::net::hostname_ok(n)) else {
-            return Ok(false);
+    /// The operator's name for the machine, and while mDNS is on its name
+    /// under `.local`, made names the authority may sign: the set they want
+    /// is worked out once, and the certificate issued again once when its
+    /// constraints do not admit them. `true` when it was. A browser that
+    /// imported the certificate imports it again; one that holds the former
+    /// one keeps the former limits. A name taken away later stays admitted,
+    /// and so does the `.local` name when mDNS is switched off: nothing is
+    /// issued for a name that is no longer used. An authority without limits
+    /// admits every name and is left as it is.
+    pub fn admit(&mut self, operator_hostname: Option<&str>, mdns: bool) -> Result<bool> {
+        let CaSet::Private { hostname, local } = &self.set else { return Ok(false) };
+        let operator = operator_hostname.filter(|n| embra_boot::net::hostname_ok(n));
+        let wanted_host = match operator {
+            Some(name) if !self.set.admits_name(name) => Some(name.to_string()),
+            _ => hostname.clone(),
         };
-        if self.set.admits_name(name) {
+        let wanted_local = match mdns.then(|| embra_boot::names::local_name(operator, self.ca_id().as_deref())).flatten() {
+            Some(name) if !self.set.admits_name(&name) => Some(name),
+            _ => local.clone(),
+        };
+        let wanted = CaSet::Private { hostname: wanted_host, local: wanted_local };
+        if wanted == self.set {
             return Ok(false);
         }
-        info!("The machine's name is now {name}: the CA certificate is issued again, with its key, to admit it");
-        self.reissue(CaSet::Private { hostname: Some(name.to_string()), local: None })?;
+        let named: Vec<String> = wanted.permitted_names().into_iter().filter(|name| !self.set.admits_name(name)).collect();
+        info!("The CA certificate is issued again, with its key, to admit {}", named.join(" and "));
+        self.reissue(wanted)?;
         Ok(true)
     }
 
@@ -461,7 +492,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_pki("mode");
         let mut first = PKIManager::new(dir.clone());
-        first.init(None).expect("a fresh CA");
+        first.init(None, false).expect("a fresh CA");
         let key = dir.join("ca.key");
         let cert = dir.join("ca.crt");
         assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
@@ -473,7 +504,7 @@ mod tests {
         let cert_bytes = std::fs::read(&cert).unwrap();
 
         let mut second = PKIManager::new(dir.clone());
-        second.init(None).expect("the CA loads");
+        second.init(None, false).expect("the CA loads");
         assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
         assert_eq!(std::fs::read(&cert).unwrap(), cert_bytes, "a CA with its record is never issued again by a reload");
         assert_eq!(second.ca_cert_pem().unwrap(), cert_bytes);
@@ -493,7 +524,7 @@ mod tests {
     fn a_minted_certificate_chains_to_the_ca_and_carries_its_names_and_usage() {
         let dir = temp_pki("verify");
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("a fresh CA");
+        pki.init(None, false).expect("a fresh CA");
         let ca = CertificateDer::from_pem_slice(&pki.ca_cert_pem().unwrap()).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca).unwrap();
@@ -521,13 +552,13 @@ mod tests {
         // Another CA's certificate with the same name does not chain.
         let other_dir = temp_pki("other-ca");
         let mut other = PKIManager::new(other_dir.clone());
-        other.init(None).unwrap();
+        other.init(None, false).unwrap();
         let foreign_pem = other.generate_service_cert("embra-web", &names(&["localhost"]), &[], true, false).unwrap().cert_pem;
         assert!(servers.verify_server_cert(&leaf(&foreign_pem), &[], &name("localhost"), &[], now()).is_err(), "another CA");
 
         // The CA loaded on a reboot signs certificates the same roots verify.
         let mut reloaded = PKIManager::new(dir.clone());
-        reloaded.init(None).expect("the CA loads");
+        reloaded.init(None, false).expect("the CA loads");
         let again_pem = reloaded.generate_service_cert("embra-web", &names(&["embraos"]), &[], true, true).unwrap().cert_pem;
         let again = leaf(&again_pem);
         let _ = servers.verify_server_cert(&again, &[], &name("embraos"), &[], now()).expect("the reloaded CA chains");
@@ -547,7 +578,7 @@ mod tests {
     fn a_new_ca_admits_private_addresses_and_no_public_one() {
         let dir = temp_pki("constrained");
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("a fresh CA");
+        pki.init(None, false).expect("a fresh CA");
         let browser = trusting(&pki.ca_cert_pem().unwrap());
         let now = UnixTime::now;
 
@@ -583,7 +614,7 @@ mod tests {
         assert!(has_name_constraints(&first_certificate(&old_cert).unwrap()));
 
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("the CA loads and is issued again");
+        pki.init(None, false).expect("the CA loads and is issued again");
         let new_cert = std::fs::read(dir.join("ca.crt")).unwrap();
         assert_ne!(new_cert, old_cert, "the certificate was issued again");
         assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key, "with the key it had");
@@ -601,13 +632,13 @@ mod tests {
 
         // Once: the next start finds the record and changes nothing.
         let mut again = PKIManager::new(dir.clone());
-        again.init(None).unwrap();
+        again.init(None, false).unwrap();
         assert_eq!(std::fs::read(dir.join("ca.crt")).unwrap(), new_cert);
 
         // A record that was lost is written again, with a certificate.
         std::fs::remove_file(dir.join(CA_NAMES_FILE)).unwrap();
         let mut third = PKIManager::new(dir.clone());
-        third.init(None).unwrap();
+        third.init(None, false).unwrap();
         assert_ne!(std::fs::read(dir.join("ca.crt")).unwrap(), new_cert);
         assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key);
         assert_eq!(std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap(), "set=private.v1\n");
@@ -621,12 +652,12 @@ mod tests {
         assert!(!has_name_constraints(&first_certificate(&old_cert).unwrap()));
 
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(Some("axiom")).expect("the CA loads");
+        pki.init(Some("orrery"), false).expect("the CA loads");
         assert_eq!(std::fs::read(dir.join("ca.crt")).unwrap(), old_cert, "byte for byte, an operator's name or not");
         assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key);
         assert_eq!(std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap(), "set=none\n");
         assert_eq!(pki.set(), &CaSet::Unconstrained);
-        assert!(!pki.admit(Some("another")).unwrap());
+        assert!(!pki.admit(Some("another"), false).unwrap());
 
         // It admits whatever the machine is called and holds.
         let leaf = pki.generate_service_cert("embra-web", &names(&["localhost", "node-7"]), &ips(&["192.168.1.42"]), true, false).unwrap().cert_pem;
@@ -637,7 +668,7 @@ mod tests {
         std::fs::write(dir.join("ca.crt"), b"not a certificate").unwrap();
         std::fs::remove_file(dir.join(CA_NAMES_FILE)).unwrap();
         let mut repaired = PKIManager::new(dir.clone());
-        repaired.init(None).expect("issued again from the key");
+        repaired.init(None, false).expect("issued again from the key");
         assert!(first_certificate(&std::fs::read(dir.join("ca.crt")).unwrap()).is_some());
         assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key);
         let _ = std::fs::remove_dir_all(&dir);
@@ -657,13 +688,13 @@ mod tests {
         use embra_swarm::chain::{Pin, key_fp, verify};
         let dir = temp_pki("pinned");
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("a fresh CA");
+        pki.init(None, false).expect("a fresh CA");
         let first = pki.ca_cert_pem().unwrap();
         let first_der = first_certificate(&first).unwrap();
         let pinned = Pin::of(&first_der).expect("the pin of the first certificate");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
-        assert!(pki.admit(Some("aspen")).unwrap(), "the operator names the machine: the certificate is issued again");
+        assert!(pki.admit(Some("aspen"), false).unwrap(), "the operator names the machine: the certificate is issued again");
         let second = pki.ca_cert_pem().unwrap();
         let second_der = first_certificate(&second).unwrap();
         assert_ne!(second_der, first_der);
@@ -686,7 +717,7 @@ mod tests {
         // Another machine's CA is another key.
         let other_dir = temp_pki("pinned-other");
         let mut other = PKIManager::new(other_dir.clone());
-        other.init(None).unwrap();
+        other.init(None, false).unwrap();
         let foreign = other.generate_service_cert("embra-swarmd", &names(&["localhost"]), &[], true, true).unwrap().cert_pem;
         assert!(verify(&first_certificate(&foreign).unwrap(), &[], std::slice::from_ref(&pinned), now).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -697,40 +728,121 @@ mod tests {
     fn an_operators_hostname_outside_the_set_issues_the_ca_again() {
         let dir = temp_pki("hostname");
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("a fresh CA");
+        pki.init(None, false).expect("a fresh CA");
         let first = pki.ca_cert_pem().unwrap();
         let key = std::fs::read(dir.join("ca.key")).unwrap();
         // The default name and no name need nothing.
-        assert!(!pki.admit(Some("embraos")).unwrap());
-        assert!(!pki.admit(None).unwrap());
-        assert!(!pki.admit(Some("not a name")).unwrap());
+        assert!(!pki.admit(Some("embraos"), false).unwrap());
+        assert!(!pki.admit(None, false).unwrap());
+        assert!(!pki.admit(Some("not a name"), false).unwrap());
         assert_eq!(pki.ca_cert_pem().unwrap(), first);
 
-        assert!(pki.admit(Some("axiom")).unwrap(), "a name the certificate does not permit");
+        assert!(pki.admit(Some("orrery"), false).unwrap(), "a name the certificate does not permit");
         let second = pki.ca_cert_pem().unwrap();
         assert_ne!(second, first);
         assert_eq!(std::fs::read(dir.join("ca.crt")).unwrap(), second);
         assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), key);
         assert_ne!(serial_of(&second), serial_of(&first));
-        assert_eq!(std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap(), "set=private.v1\nhostname=axiom\n");
+        assert_eq!(std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap(), "set=private.v1\nhostname=orrery\n");
 
-        let leaf = pki.generate_service_cert("embra-web", &names(&["localhost", "axiom"]), &ips(&["127.0.0.1"]), true, false).unwrap().cert_pem;
+        let leaf = pki.generate_service_cert("embra-web", &names(&["localhost", "orrery"]), &ips(&["127.0.0.1"]), true, false).unwrap().cert_pem;
         let now = UnixTime::now;
-        verifies(&trusting(&second), &leaf, "axiom", now()).expect("the certificate issued again admits the name");
-        assert!(verifies(&trusting(&first), &leaf, "axiom", now()).is_err(), "the former one does not");
+        verifies(&trusting(&second), &leaf, "orrery", now()).expect("the certificate issued again admits the name");
+        assert!(verifies(&trusting(&first), &leaf, "orrery", now()).is_err(), "the former one does not");
 
         // The same name again, the default and none: nothing more is issued.
-        assert!(!pki.admit(Some("axiom")).unwrap());
-        assert!(!pki.admit(Some("AXIOM")).unwrap());
-        assert!(!pki.admit(None).unwrap());
+        assert!(!pki.admit(Some("orrery"), false).unwrap());
+        assert!(!pki.admit(Some("ORRERY"), false).unwrap());
+        assert!(!pki.admit(None, false).unwrap());
         // A start with the name finds it admitted; one with another issues again.
         let mut reloaded = PKIManager::new(dir.clone());
-        reloaded.init(Some("axiom")).unwrap();
+        reloaded.init(Some("orrery"), false).unwrap();
         assert_eq!(reloaded.ca_cert_pem().unwrap(), second);
         let mut renamed = PKIManager::new(dir.clone());
-        renamed.init(Some("meridian")).unwrap();
+        renamed.init(Some("meridian"), false).unwrap();
         assert_ne!(renamed.ca_cert_pem().unwrap(), second);
         assert_eq!(renamed.set(), &CaSet::Private { hostname: Some("meridian".into()), local: None });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fingerprint of the authority's key is recorded beside it at
+    /// every start, and it is the swarm's id of the machine; a certificate
+    /// issued again keeps the key, and so the fingerprint.
+    #[test]
+    fn the_ca_keys_fingerprint_is_recorded_and_is_the_swarms_id_of_the_machine() {
+        use embra_swarm::chain::key_fp;
+        let dir = temp_pki("ca-id");
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(None, false).expect("a fresh CA");
+        let der = first_certificate(&pki.ca_cert_pem().unwrap()).unwrap();
+        let id = embra_boot::names::ca_id_text(&key_fp(&der).unwrap().0);
+        assert_eq!(std::fs::read_to_string(dir.join(CA_ID_FILE)).unwrap(), format!("{id}\n"));
+        assert_eq!(embra_boot::names::ca_id(&dir), Some(id.clone()));
+        assert_eq!(pki.ca_id(), Some(id.clone()));
+        // Written again at a start that finds none, the certificate issued again for a name.
+        std::fs::remove_file(dir.join(CA_ID_FILE)).unwrap();
+        let mut again = PKIManager::new(dir.clone());
+        again.init(Some("orrery"), false).unwrap();
+        assert_ne!(again.ca_cert_pem().unwrap(), pki.ca_cert_pem().unwrap());
+        assert_eq!(embra_boot::names::ca_id(&dir), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// mDNS switched on issues the certificate again, once, for the
+    /// machine's name under `.local`; switched off it issues nothing, and
+    /// the name stays admitted.
+    #[test]
+    fn switching_mdns_on_issues_the_ca_again_once_for_the_local_name_and_off_issues_nothing() {
+        let dir = temp_pki("mdns-on");
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(None, false).expect("a fresh CA");
+        let first = pki.ca_cert_pem().unwrap();
+        let local = format!("embraos-{}.local", &pki.ca_id().unwrap()[..4]);
+        assert!(pki.admit(None, true).unwrap(), "mDNS on: the local name is not admitted yet");
+        let second = pki.ca_cert_pem().unwrap();
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap(), format!("set=private.v1\nlocal={local}\n"));
+        assert!(!pki.admit(None, true).unwrap(), "once");
+        assert!(!pki.admit(None, false).unwrap(), "off issues nothing");
+        assert_eq!(pki.ca_cert_pem().unwrap(), second);
+        assert!(pki.set().admits_name(&local), "the name stays admitted");
+        let leaf = pki.generate_service_cert("embra-web", &names(&["localhost", &local]), &ips(&["127.0.0.1"]), true, false).unwrap().cert_pem;
+        verifies(&trusting(&second), &leaf, &local, UnixTime::now()).expect("under the certificate issued again");
+        assert!(verifies(&trusting(&first), &leaf, &local, UnixTime::now()).is_err(), "not under the former one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The operator names the machine while mDNS is on: both its name and
+    /// that name under `.local` are admitted by one certificate issued
+    /// again, not by two.
+    #[test]
+    fn a_new_name_while_mdns_is_on_issues_the_ca_once_for_both_names() {
+        let dir = temp_pki("mdns-name");
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(None, true).expect("a fresh CA, mDNS on");
+        let unnamed = pki.ca_cert_pem().unwrap();
+        assert!(pki.set().admits_name(&format!("embraos-{}.local", &pki.ca_id().unwrap()[..4])));
+        assert!(pki.admit(Some("orrery"), true).unwrap());
+        assert_ne!(pki.ca_cert_pem().unwrap(), unnamed);
+        assert_eq!(std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap(), "set=private.v1\nhostname=orrery\nlocal=orrery.local\n");
+        let named = pki.ca_cert_pem().unwrap();
+        assert!(!pki.admit(Some("orrery"), true).unwrap());
+        assert_eq!(pki.ca_cert_pem().unwrap(), named);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An authority from before the constraints signs any name: mDNS on
+    /// changes nothing of it, and its certificate names the `.local` name.
+    #[test]
+    fn an_authority_without_limits_is_left_alone_and_signs_the_local_name() {
+        let dir = temp_pki("mdns-unconstrained");
+        let (old_cert, _) = ca_from_before(&dir, false);
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(Some("orrery"), true).expect("the CA loads");
+        assert!(!pki.admit(None, true).unwrap());
+        assert_eq!(std::fs::read(dir.join("ca.crt")).unwrap(), old_cert, "byte for byte");
+        let leaf = pki.generate_service_cert("embra-web", &names(&["localhost", "orrery.local"]), &ips(&["127.0.0.1"]), true, false).unwrap().cert_pem;
+        verifies(&trusting(&old_cert), &leaf, "orrery.local", UnixTime::now()).expect("an authority without limits signs it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -738,7 +850,7 @@ mod tests {
     fn a_leaf_is_dated_an_hour_back_and_says_when_it_ends() {
         let dir = temp_pki("dates");
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("a fresh CA");
+        pki.init(None, false).expect("a fresh CA");
         let browser = trusting(&pki.ca_cert_pem().unwrap());
         let before = time::OffsetDateTime::now_utc().unix_timestamp();
         let minted = pki.generate_service_cert("embra-web", &names(&["localhost"]), &ips(&["127.0.0.1"]), true, false).unwrap();

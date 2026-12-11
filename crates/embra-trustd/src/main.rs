@@ -20,19 +20,27 @@ use tonic::{transport::Server, Request, Response, Status};
 use tracing::info;
 
 /// What trustd reads of the machine when it mints: the kernel's name for
-/// it, the addresses its cards hold, and the name the operator stored
-/// (`/network hostname`).
+/// it, the addresses its cards hold, the name the operator stored
+/// (`/network hostname`) and whether mDNS is on.
 #[derive(Clone, Debug, Default)]
 struct Seen {
     hostname: Option<String>,
     addresses: Vec<IpAddr>,
     operator: Option<String>,
+    /// The operator's mDNS switch (`/network mdns`): the machine answers to
+    /// its name under `.local`, and the certificate names it.
+    mdns: bool,
 }
 
 impl Seen {
     fn now() -> Seen {
-        let (settings, _) = embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
-        Seen { hostname: names::hostname(), addresses: names::addresses(), operator: settings.hostname }
+        Seen::with(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH))
+    }
+
+    /// The machine, with the operator's settings read from `settings`.
+    fn with(settings: &std::path::Path) -> Seen {
+        let (settings, _) = embra_boot::net_settings::read(settings);
+        Seen { hostname: names::hostname(), addresses: names::addresses(), operator: settings.hostname, mdns: settings.mdns }
     }
 }
 
@@ -86,11 +94,13 @@ impl TrustService for TrustServiceImpl {
         let look = self.seen.clone();
         let seen = tokio::task::spawn_blocking(move || look()).await.map_err(|e| Status::internal(format!("The machine's names could not be read: {e}")))?;
         let mut pki = self.pki.write().await;
-        // The operator's name for the machine is a name the CA signs from
-        // here on: its certificate is issued again when it does not admit it.
-        pki.admit(seen.operator.as_deref())
+        // The operator's name for the machine, and its name under `.local`
+        // while mDNS is on, are names the CA signs from here on: its
+        // certificate is issued again when it does not admit them.
+        pki.admit(seen.operator.as_deref(), seen.mdns)
             .map_err(|e| Status::internal(format!("The CA certificate could not be issued again: {e}")))?;
-        let own = names::leaf_names(pki.set(), seen.hostname.as_deref(), None, &seen.addresses);
+        let local = seen.mdns.then(|| names::local_name(seen.operator.as_deref(), pki.ca_id().as_deref())).flatten();
+        let own = names::leaf_names(pki.set(), seen.hostname.as_deref(), local.as_deref(), &seen.addresses);
         let (dns, ips) = requested(&req, &own).map_err(Status::invalid_argument)?;
 
         let (is_server, is_client) = usages_for(req.role());
@@ -191,7 +201,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize PKI
     let mut pki = PKIManager::new(config.pki_dir());
-    pki.init(Seen::now().operator.as_deref())?;
+    let seen = Seen::now();
+    pki.init(seen.operator.as_deref(), seen.mdns)?;
     let pki = Arc::new(RwLock::new(pki));
 
     // Initialize soul verifier
@@ -408,7 +419,7 @@ mod minting_gate_tests {
     }
 
     fn seen(hostname: Option<&str>, operator: Option<&str>, addresses: &[&str]) -> Seen {
-        Seen { hostname: hostname.map(str::to_string), operator: operator.map(str::to_string), addresses: addresses.iter().map(|a| a.parse().unwrap()).collect() }
+        Seen { hostname: hostname.map(str::to_string), operator: operator.map(str::to_string), addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(), mdns: false }
     }
 
     /// The service over a fresh CA in a directory of the test's own, on a
@@ -417,7 +428,7 @@ mod minting_gate_tests {
         let dir = std::env::temp_dir().join(format!("embra-trustd-gate-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut pki = PKIManager::new(dir.clone());
-        pki.init(None).expect("a fresh CA");
+        pki.init(None, false).expect("a fresh CA");
         let service = TrustServiceImpl {
             verifier: Arc::new(SoulVerifier::new("http://127.0.0.1:1".to_string(), dir.join("soul.sha256"))),
             pki: Arc::new(RwLock::new(pki)),
@@ -485,6 +496,40 @@ mod minting_gate_tests {
     /// name, a DNS name or an address the machine does not hold is refused,
     /// naming it, before the CA signs anything — on the pure gate and
     /// through the RPC (#10).
+    /// The operator's name for the machine and the mDNS switch are read from
+    /// the network's settings at every request.
+    #[test]
+    fn the_operators_name_and_the_mdns_switch_are_read_from_the_networks_settings() {
+        let dir = std::env::temp_dir().join(format!("embra-trustd-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings");
+        assert!(!Seen::with(&path).mdns && Seen::with(&path).operator.is_none(), "no file: nothing set");
+        std::fs::write(&path, "hostname=orrery\nmdns=on\n").unwrap();
+        let seen = Seen::with(&path);
+        assert_eq!((seen.operator.as_deref(), seen.mdns), (Some("orrery"), true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With mDNS on the web console's certificate names the machine's name
+    /// under `.local`, under the authority issued again for it at the
+    /// request; with it off, not.
+    #[tokio::test]
+    async fn the_certificate_names_the_local_name_while_mdns_is_on_and_verifies_under_the_ca_issued_for_it() {
+        let (service, dir) = service_on("mdns", Seen { mdns: true, ..seen(Some("orrery"), Some("orrery"), &["127.0.0.1"]) });
+        let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.expect("minted").into_inner();
+        let ca = service.pki.read().await.ca_cert_pem().unwrap();
+        for held in ["localhost", "orrery", "orrery.local", "127.0.0.1"] {
+            assert!(verifies(&ca, &minted.cert_pem, held), "{held}");
+        }
+        assert_eq!(CaSet::read(&dir), Some(CaSet::Private { hostname: Some("orrery".into()), local: Some("orrery.local".into()) }));
+        let (off, dir_off) = service_on("mdns-off", seen(Some("orrery"), Some("orrery"), &["127.0.0.1"]));
+        let minted = off.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.expect("minted").into_inner();
+        let ca = off.pki.read().await.ca_cert_pem().unwrap();
+        assert!(!verifies(&ca, &minted.cert_pem, "orrery.local"), "mDNS off: not named");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_off);
+    }
+
     #[tokio::test]
     async fn a_listed_name_the_machine_does_not_hold_is_refused() {
         let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &["10.0.2.15".parse().unwrap()]);
