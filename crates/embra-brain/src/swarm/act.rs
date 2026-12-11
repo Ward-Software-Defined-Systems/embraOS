@@ -109,11 +109,23 @@ fn endpoint_of(text: &str) -> Option<wire::Endpoint> {
     Some(wire::Endpoint { ip: ip.octets().to_vec(), scope: 0, port: u32::from(port) })
 }
 
+/// A machine's whole id as a word: its sixty-four hex digits. No instance's
+/// name is as long (`embra_swarm::charter::INSTANCE_MAX_BYTES`), so nothing
+/// a machine calls itself stands in for another's whole id. The swarm page
+/// names a machine this way; an operator at a console writes a name or the
+/// id's first digits.
+fn whole_id(word: &str) -> Option<Vec<u8>> {
+    if word.len() != 64 {
+        return None;
+    }
+    hex::decode(word).ok()
+}
+
 /// A machine as the operator names one for an invitation: an address, the
-/// name an instance heard on the network gives itself, or the first digits
-/// of its id.
+/// name an instance heard on the network gives itself, the first digits of
+/// its id, or its whole id.
 fn invite_ok(text: &str) -> bool {
-    endpoint_of(text).is_some() || embra_swarm::charter::instance_name_ok(text)
+    endpoint_of(text).is_some() || whole_id(text).is_some() || embra_swarm::charter::instance_name_ok(text)
 }
 
 fn verdict_words(clearance: Option<&wire::Clearance>) -> Option<String> {
@@ -405,6 +417,14 @@ fn invited(hub: &Hub) -> Result<Vec<wire::InviteWhom>, String> {
             whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Address(reach)) });
             continue;
         }
+        // A whole id is the machine it is of, whatever any machine is called.
+        if let Some(id) = whole_id(&name) {
+            if !found.iter().any(|peer| peer.id == id) {
+                return Err(format!("no instance heard on the network has the id {}…. /swarm peers lists the ones that are heard", name[..8].to_ascii_lowercase()));
+            }
+            whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Machine(id)) });
+            continue;
+        }
         let by_name: Vec<&wire::FoundPeer> = found.iter().filter(|peer| peer.name.eq_ignore_ascii_case(&name)).collect();
         let by_id: Vec<&wire::FoundPeer> = found.iter().filter(|peer| name.len() >= 6 && hex::encode(&peer.id).starts_with(&name.to_ascii_lowercase())).collect();
         let machine = match (by_name.as_slice(), by_id.as_slice()) {
@@ -597,10 +617,17 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
                     let names: Vec<String> = waiting.iter().map(|row| shown(&row.name, 64)).collect();
                     return not_run("code", format!("codes wait for {}: name the machine, /swarm code confirm <machine>", names.join(", ")));
                 }
-                (Some(name), rows) => match rows.iter().find(|row| row.name.eq_ignore_ascii_case(name) || (name.len() >= 6 && hex::encode(&row.peer).starts_with(&name.to_ascii_lowercase()))) {
-                    Some(row) => row.clone(),
-                    None => return not_run("code", format!("no code waits to be compared with {}", shown(name, 64))),
-                },
+                (Some(name), rows) => {
+                    // A whole id is the machine it is of, whatever any machine is called.
+                    let row = match whole_id(name) {
+                        Some(id) => rows.iter().find(|row| row.peer == id),
+                        None => rows.iter().find(|row| row.name.eq_ignore_ascii_case(name) || (name.len() >= 6 && hex::encode(&row.peer).starts_with(&name.to_ascii_lowercase()))),
+                    };
+                    match row {
+                        Some(row) => row.clone(),
+                        None => return not_run("code", format!("no code waits to be compared with {}", shown(name, 64))),
+                    }
+                }
             };
             Done::Said(ask(hub, "code", Control::Confirm(wire::ConfirmCode { peer: row.peer, same })).await)
         }
@@ -750,13 +777,37 @@ mod tests {
         );
         assert!(hub.invites().is_empty(), "the machines named went with the epoch that was formed");
 
+        // A machine's whole id, as the swarm page names one, is that machine: also while another machine
+        // calls itself by digits of that id, which a name may be, or claims the whole of it as its name,
+        // which no name the service admits is long enough for.
+        let digits = "09".repeat(16);
+        hub.told(event(5, Change::Peer(peer(6, &digits, 14))));
+        let whole = "09".repeat(32);
+        hub.told(event(6, Change::Peer(peer(5, &whole, 15))));
+        assert!(!rig.run(&hub, &format!("invite {whole} {}", "07".repeat(32).to_uppercase())).await.refused);
+        assert!(!form(&deps, "survey", "g", 20, None).await.refused);
+        let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
+        assert_eq!(sent.invite.iter().map(|whom| whom.whom.clone().unwrap()).collect::<Vec<_>>(), [wire::invite_whom::Whom::Machine(vec![9; 32]), wire::invite_whom::Whom::Machine(vec![7; 32])]);
+        // The same digits as a name are the machine that is called so.
+        rig.run(&hub, &format!("invite {digits}")).await;
+        assert!(!form(&deps, "survey", "g", 20, None).await.refused);
+        let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
+        assert_eq!(sent.invite[0].whom, Some(wire::invite_whom::Whom::Machine(vec![6; 32])));
+        // A whole id that no machine heard has, and a word of its length that is no id.
+        let asked = link.controls.lock().unwrap().len();
+        rig.run(&hub, &format!("invite {}", "0a".repeat(32))).await;
+        assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. No instance heard on the network has the id 0a0a0a0a…. /swarm peers lists the ones that are heard.");
+        rig.run(&hub, "invite clear").await;
+        assert!(rig.run(&hub, &format!("invite {}", "zz".repeat(32))).await.text.starts_with("Not run: /swarm invite. A machine is named as /swarm peers shows it"));
+        assert_eq!(link.controls.lock().unwrap().len(), asked);
+
         // A name nobody heard has, and one that two have.
         rig.run(&hub, "invite zephyr").await;
         assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. No instance heard on the network is called zephyr. /swarm peers lists the ones that are; a machine that is not heard is named by its address.");
         rig.run(&hub, "invite clear").await;
         rig.run(&hub, "invite embra").await;
         assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. Several instances heard are called embra. Name the one meant by the first digits of its id, which /swarm peers shows.");
-        assert_eq!(link.controls.lock().unwrap().len(), 1, "the service was not asked for an epoch that cannot be formed");
+        assert_eq!(link.controls.lock().unwrap().len(), asked, "the service was not asked for an epoch that cannot be formed");
         // What the service refuses is the service's sentence.
         rig.run(&hub, "invite clear").await;
         rig.run(&hub, "invite boreas").await;
@@ -866,8 +917,21 @@ mod tests {
         assert_eq!(rig.run(&hub, "code confirm").await.text, "Not run: /swarm code. Codes wait for boreas, cirrus: name the machine, /swarm code confirm <machine>.");
         assert_eq!(rig.run(&hub, "code reject cirrus").await.text, "Done.");
         assert_eq!(rig.run(&hub, "code confirm zephyr").await.text, "Not run: /swarm code. No code waits to be compared with zephyr.");
+        // By its whole id, as the swarm page names it: the machine of that id, also while another row is
+        // called by digits of it.
+        hub.told(event(5, Change::Invitation(row(9, &"0a".repeat(32), "300300", true))));
+        hub.told(event(6, Change::Invitation(row(10, "delta", "118204", true))));
+        assert_eq!(rig.run(&hub, &format!("code confirm {}", "0a".repeat(32))).await.text, "Done.");
+        assert_eq!(rig.run(&hub, &format!("code confirm {}", "0b".repeat(32))).await.text, format!("Not run: /swarm code. No code waits to be compared with {}.", "0b".repeat(32)));
         let sent: Vec<Control> = link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();
-        assert_eq!(sent, [Control::Confirm(wire::ConfirmCode { peer: vec![7; 32], same: true }), Control::Confirm(wire::ConfirmCode { peer: vec![8; 32], same: false })]);
+        assert_eq!(
+            sent,
+            [
+                Control::Confirm(wire::ConfirmCode { peer: vec![7; 32], same: true }),
+                Control::Confirm(wire::ConfirmCode { peer: vec![8; 32], same: false }),
+                Control::Confirm(wire::ConfirmCode { peer: vec![10; 32], same: true }),
+            ]
+        );
     }
 
     /// In an epoch: what the standing says, the leader's removal of a
