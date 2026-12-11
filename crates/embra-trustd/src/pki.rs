@@ -15,15 +15,18 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 /// The common names the OS mints certificates for (#10): embra-web's, for
-/// its listener on `:3345` (`crates/embra-web/src/tls.rs`), the one caller
-/// of `GenerateCertificate`. The names and the addresses on a certificate
+/// its listeners (`crates/embra-web/src/tls.rs`), and the swarm service's,
+/// for its links to the other machines of an epoch. Each is minted for one
+/// role and no other (`main.rs::SERVICE_ROLES`): the web console's is a
+/// server's alone, so it is no swarm identity, which is a certificate good
+/// for both ends of a link. The names and the addresses on a certificate
 /// are this machine's own (`embra_boot::names::leaf_names`): the RPC fills
 /// them in, refuses a listed one the machine does not hold
 /// (`main.rs::requested`), and the Root CA's name constraints
 /// ([`ca_params`]) keep its key from signing for a name or an address
 /// outside `localhost`, the machine's name and the private ranges, whoever
 /// holds the key.
-pub const SERVICE_COMMON_NAMES: &[&str] = &["embra-web"];
+pub const SERVICE_COMMON_NAMES: &[&str] = &["embra-web", "embra-swarmd"];
 
 /// How far before the clock's reading a certificate begins: a browser whose
 /// clock is a little behind this machine's does not find it "not valid yet".
@@ -638,6 +641,56 @@ mod tests {
         assert!(first_certificate(&std::fs::read(dir.join("ca.crt")).unwrap()).is_some());
         assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The swarm knows a machine by the key of its CA, and not by the CA's
+    /// certificate: the certificate is issued again when the operator
+    /// names the machine, with the same key, other name constraints and
+    /// another serial. A pin made of the first certificate, with its
+    /// constraints left out (`embra_swarm::chain::Pin::of`), verifies a
+    /// certificate minted after the CA was issued again, and the key's
+    /// fingerprint is what it was. With the first certificate's
+    /// constraints kept, the same certificate fails: that is why the pin
+    /// leaves them out.
+    #[test]
+    fn a_ca_key_pinned_before_its_certificate_was_issued_again_still_verifies_its_leaves() {
+        use embra_swarm::chain::{Pin, key_fp, verify};
+        let dir = temp_pki("pinned");
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(None).expect("a fresh CA");
+        let first = pki.ca_cert_pem().unwrap();
+        let first_der = first_certificate(&first).unwrap();
+        let pinned = Pin::of(&first_der).expect("the pin of the first certificate");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+        assert!(pki.admit(Some("aspen")).unwrap(), "the operator names the machine: the certificate is issued again");
+        let second = pki.ca_cert_pem().unwrap();
+        let second_der = first_certificate(&second).unwrap();
+        assert_ne!(second_der, first_der);
+        assert_eq!(key_fp(&second_der).unwrap(), pinned.fp(), "the key is the one that was pinned");
+        let key = KeyPair::from_pem(&String::from_utf8(std::fs::read(dir.join("ca.key")).unwrap()).unwrap()).unwrap();
+        assert_eq!(pinned.fp().0, <[u8; 32]>::from(Sha256::digest(key.public_key_der())), "the fingerprint is of the key's SubjectPublicKeyInfo");
+
+        // The swarm service's certificate, with the machine's new name on it.
+        let leaf_pem = pki.generate_service_cert("embra-swarmd", &names(&["localhost", "aspen"]), &ips(&["127.0.0.1"]), true, true).unwrap().cert_pem;
+        let leaf = first_certificate(&leaf_pem).unwrap();
+        assert_eq!(verify(&leaf, &[], std::slice::from_ref(&pinned), now), Ok(0), "the pin of the first certificate verifies it");
+        assert_eq!(verify(&leaf, &[], &[Pin::of(&second_der).unwrap()], now), Ok(0));
+        // A verifier that holds the first certificate whole, constraints and all, refuses it.
+        assert!(verifies(&trusting(&first), &leaf_pem, "localhost", UnixTime::now()).is_err(), "the first certificate does not admit the name");
+        verifies(&trusting(&second), &leaf_pem, "localhost", UnixTime::now()).expect("the one issued again does");
+
+        // The web console's certificate is a server's alone: no pin takes it for a swarm identity.
+        let web = pki.generate_service_cert("embra-web", &names(&["localhost"]), &[], true, false).unwrap().cert_pem;
+        assert!(verify(&first_certificate(&web).unwrap(), &[], std::slice::from_ref(&pinned), now).is_err());
+        // Another machine's CA is another key.
+        let other_dir = temp_pki("pinned-other");
+        let mut other = PKIManager::new(other_dir.clone());
+        other.init(None).unwrap();
+        let foreign = other.generate_service_cert("embra-swarmd", &names(&["localhost"]), &[], true, true).unwrap().cert_pem;
+        assert!(verify(&first_certificate(&foreign).unwrap(), &[], std::slice::from_ref(&pinned), now).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 
     #[test]

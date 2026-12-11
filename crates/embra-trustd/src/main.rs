@@ -266,21 +266,44 @@ mod role_tests {
         assert_eq!(usages_for(CertRole::try_from(0).unwrap()), (true, true), "the wire's zero value");
     }
 }
+/// The one role each service identity is minted for. The web console's
+/// certificate is a server's: a request for it with another role, the
+/// wire's zero value among them (which is both usages, `usages_for`), is
+/// refused, so nothing holds a certificate of that name that is good for
+/// a client. The swarm service's is a peer's, good for both ends of a
+/// link: that pair of usages is what tells a swarm identity from the web
+/// console's certificate under the same CA (`embra_swarm::chain::verify`).
+const SERVICE_ROLES: &[(&str, CertRole)] = &[("embra-web", CertRole::Server), ("embra-swarmd", CertRole::Peer)];
+
+fn role_word(role: CertRole) -> &'static str {
+    match role {
+        CertRole::Server => "server",
+        CertRole::Client => "client",
+        CertRole::Peer => "peer",
+        CertRole::Unspecified => "no",
+    }
+}
+
 /// The gate of `GenerateCertificate` (#10): a certificate is minted for the
-/// OS's own service identities (`pki::SERVICE_COMMON_NAMES`) and carries
-/// this machine's own names (`own`: `localhost`, its name when the CA
-/// admits it, the loopback addresses and the private addresses its cards
-/// hold). A request without names gets them all, which is what embra-web
-/// sends: the list is then read in one place, and a name that changed
-/// between two readings cannot fail the request of a service the boot
-/// cannot do without. A request that lists names gets those, and the first
-/// one the machine does not hold is named in the refusal. The port is
-/// unauthenticated by the Phase-1 posture, so the request's list is never
-/// the list of what the CA signs.
+/// OS's own service identities (`pki::SERVICE_COMMON_NAMES`), each for its
+/// one role ([`SERVICE_ROLES`]), and carries this machine's own names
+/// (`own`: `localhost`, its name when the CA admits it, the loopback
+/// addresses and the private addresses its cards hold). A request without
+/// names gets them all, which is what the services send: the list is then
+/// read in one place, and a name that changed between two readings cannot
+/// fail the request of a service the boot cannot do without. A request
+/// that lists names gets those, and the first one the machine does not
+/// hold is named in the refusal. The port is unauthenticated by the
+/// Phase-1 posture, so the request's list is never the list of what the CA
+/// signs.
 fn requested(req: &GenerateCertRequest, own: &LeafNames) -> Result<(Vec<String>, Vec<IpAddr>), String> {
     let cn = req.common_name.as_str();
-    if !pki::SERVICE_COMMON_NAMES.contains(&cn) {
+    let role = SERVICE_ROLES.iter().find(|(name, _)| *name == cn).map(|(_, role)| *role);
+    let Some(role) = role.filter(|_| pki::SERVICE_COMMON_NAMES.contains(&cn)) else {
         return Err(format!("common name {cn:?} is not a service identity of this OS"));
+    };
+    if req.role() != role {
+        return Err(format!("common name {cn:?} is minted for the {} role alone; the request asks for {} role", role_word(role), role_word(req.role())));
     }
     if req.san_dns.is_empty() && req.san_ip.is_empty() {
         return Ok((own.dns.clone(), own.ips.clone()));
@@ -313,6 +336,75 @@ mod minting_gate_tests {
             san_ip: ips.iter().map(|s| s.to_string()).collect(),
             role: CertRole::Server as i32,
         }
+    }
+
+    fn request_as(cn: &str, role: CertRole) -> GenerateCertRequest {
+        GenerateCertRequest { role: role as i32, ..request(cn, &[], &[]) }
+    }
+
+    /// Whether `leaf` is good for a client, for a peer that trusts `ca`.
+    fn is_a_clients(ca_pem: &[u8], leaf_pem: &[u8]) -> bool {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(ca_pem).unwrap()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap();
+        clients.verify_client_cert(&CertificateDer::from_pem_slice(leaf_pem).unwrap(), &[], UnixTime::now()).is_ok()
+    }
+
+    /// Every service identity has its one role, and the list of the names
+    /// is the list of the roles.
+    #[test]
+    fn every_service_identity_has_its_one_role() {
+        assert_eq!(SERVICE_ROLES.iter().map(|(name, _)| *name).collect::<Vec<_>>(), pki::SERVICE_COMMON_NAMES);
+        assert_eq!(SERVICE_ROLES, [("embra-web", CertRole::Server), ("embra-swarmd", CertRole::Peer)]);
+    }
+
+    /// The swarm service is minted a certificate that is good for both
+    /// ends of a link, and no other: a request for its name as a server
+    /// alone, as a client alone or with no role is refused, naming the
+    /// role, on the gate and through the RPC.
+    #[tokio::test]
+    async fn the_swarm_service_is_minted_a_peer_certificate_and_no_other() {
+        let own = names::leaf_names(&CaSet::Private { hostname: None }, Some("embraos"), &["10.0.2.15".parse().unwrap()]);
+        assert_eq!(requested(&request_as("embra-swarmd", CertRole::Peer), &own), Ok((own.dns.clone(), own.ips.clone())));
+        for (role, asked) in [(CertRole::Server, "server"), (CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
+            assert_eq!(
+                requested(&request_as("embra-swarmd", role), &own),
+                Err(format!("common name \"embra-swarmd\" is minted for the peer role alone; the request asks for {asked} role"))
+            );
+        }
+
+        let (service, dir) = service_on("swarm-peer", seen(Some("embraos"), None, &["10.0.2.15"]));
+        let minted = service.generate_certificate(Request::new(request_as("embra-swarmd", CertRole::Peer))).await.expect("the swarm service's request is minted").into_inner();
+        let ca = service.pki.read().await.ca_cert_pem().unwrap();
+        assert!(verifies(&ca, &minted.cert_pem, "localhost") && verifies(&ca, &minted.cert_pem, "10.0.2.15"), "good for a server");
+        assert!(is_a_clients(&ca, &minted.cert_pem), "and for a client");
+        let refused = service.generate_certificate(Request::new(request_as("embra-swarmd", CertRole::Server))).await.expect_err("a server's alone");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(refused.message().contains("the peer role alone"), "{}", refused.message());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The web console is minted a server's certificate, and no other: a
+    /// request for its name with no role, which is both usages on the
+    /// wire, got a certificate good for a client before this gate.
+    #[tokio::test]
+    async fn the_web_console_is_minted_a_server_certificate_and_no_other() {
+        let own = names::leaf_names(&CaSet::Private { hostname: None }, Some("embraos"), &[]);
+        for (role, asked) in [(CertRole::Peer, "peer"), (CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
+            assert_eq!(
+                requested(&request_as("embra-web", role), &own),
+                Err(format!("common name \"embra-web\" is minted for the server role alone; the request asks for {asked} role"))
+            );
+        }
+        let (service, dir) = service_on("web-server", seen(Some("embraos"), None, &[]));
+        let minted = service.generate_certificate(Request::new(request_as("embra-web", CertRole::Server))).await.unwrap().into_inner();
+        let ca = service.pki.read().await.ca_cert_pem().unwrap();
+        assert!(verifies(&ca, &minted.cert_pem, "localhost"));
+        assert!(!is_a_clients(&ca, &minted.cert_pem), "a server's certificate is no client's");
+        let refused = service.generate_certificate(Request::new(request_as("embra-web", CertRole::Unspecified))).await.expect_err("no role");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn seen(hostname: Option<&str>, operator: Option<&str>, addresses: &[&str]) -> Seen {
@@ -403,6 +495,9 @@ mod minting_gate_tests {
         let cases = [
             (request("evil.example", &["localhost"], &[]), "common name \"evil.example\""),
             (request("localhost", &[], &[]), "common name \"localhost\""),
+            (request("embra-apid", &[], &[]), "common name \"embra-apid\""),
+            (request("embra-swarmd", &["localhost"], &[]), "common name \"embra-swarmd\" is minted for the peer role alone"),
+            (request_as("embra-swarm", CertRole::Peer), "common name \"embra-swarm\""),
             (request("embra-web", &["localhost", "evil.example"], &[]), "DNS name \"evil.example\""),
             (request("embra-web", &["buildroot"], &[]), "DNS name \"buildroot\""),
             (request("embra-web", &[], &["192.168.1.9"]), "address \"192.168.1.9\""),

@@ -1652,6 +1652,7 @@ dependencies = [
  "anyhow",
  "embra-boot",
  "embra-common",
+ "embra-swarm",
  "rcgen",
  "reqwest",
  "rustls",
