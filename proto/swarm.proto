@@ -66,6 +66,7 @@ message Pulse {
   bool paused = 12;             // its operator paused it: it takes no swarm turn
   uint32 turns_this_hour = 13;
   uint64 gone = 14;             // the sender counts for no leader of a term up to this one (its `gone` entries, its claims)
+  uint64 wall_ms = 15;          // the sender's wall clock as it sent this, ms since 1970: shown, never ordered by. 0: not told
 }
 
 // The plaintext of a sealed datagram.
@@ -502,6 +503,7 @@ message MemberRow {
   bool says_gone = 10;          // it says the leader is gone
   bool forked = 11;             // its log has two histories
   Clearance clearance = 12;     // its soul's judgment of the charter
+  sint32 clock_ahead_min = 13;  // how far its wall clock is ahead of this machine's, in whole minutes toward zero (behind when below 0); 0 within a minute, or not told
 }
 
 enum InviteStanding {

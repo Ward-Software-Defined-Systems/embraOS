@@ -171,6 +171,7 @@ fn member(row: wire::MemberRow) -> Member {
         },
         turns_hour: row.turns_hour,
         seen_ms: row.seen_ms,
+        clock_min: row.clock_ahead_min,
         paused: row.paused,
         says_gone: row.says_gone,
         forked: row.forked,
@@ -463,6 +464,7 @@ pub(crate) mod tests {
             says_gone: false,
             forked: false,
             clearance: clearance(if n == 2 { wire::Verdict::Unjudged } else { wire::Verdict::Allow }),
+            clock_ahead_min: if n == 2 { -3 } else { 0 },
         };
         wire::Snapshot {
             seq: 41,
@@ -553,6 +555,7 @@ pub(crate) mod tests {
         let rows: Vec<_> = page.members.iter().map(|member| (member.n, member.name.as_str(), member.role, member.link, member.doing, member.turns_hour)).collect();
         assert_eq!(rows, [(0, "Embra", Role::Leader, Link::Own, Doing::Turn, 0), (1, "Aspen", Role::Member, Link::Up, Doing::Tool, 1), (2, "Cerulean", Role::Member, Link::Lost, Doing::Away, 2)]);
         assert_eq!(page.members[1].id, "a1".repeat(32));
+        assert_eq!(page.members.iter().map(|member| member.clock_min).collect::<Vec<_>>(), [0, 0, -3], "how far each member's clock is, in whole minutes");
         let verdict = page.members[1].verdict.as_ref().unwrap();
         assert_eq!((verdict.word, verdict.reason.text.as_str(), verdict.lines[0].text.as_str(), verdict.judge.as_str()), (VerdictWord::Allow, "Within what this soul allows.", "I keep my operator's data.", "anthropic claude"));
         assert_eq!(page.members[2].verdict.as_ref().unwrap().word, VerdictWord::Unjudged, "a member nobody judged for is shown as that");

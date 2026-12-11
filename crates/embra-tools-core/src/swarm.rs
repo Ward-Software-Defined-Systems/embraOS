@@ -228,6 +228,10 @@ pub struct Member {
     /// Swarm turns in the hour that runs.
     pub turns_hour: u32,
     pub seen_ms: u64,
+    /// How far its wall clock is ahead of this machine's, in whole
+    /// minutes (behind below 0); 0 within a minute, or not told.
+    #[serde(default)]
+    pub clock_min: i32,
     /// Its operator paused it.
     pub paused: bool,
     /// It says the leader is gone.
@@ -934,6 +938,7 @@ mod tests {
                 doing: Doing::Tool,
                 turns_hour: 3,
                 seen_ms: 1_784_505_599_500,
+                clock_min: 0,
                 paused: false,
                 says_gone: false,
                 forked: false,
@@ -1010,7 +1015,7 @@ mod tests {
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
             r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false}},"#,
-            r#""members":[{"n":1,"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","turns_hour":3,"seen_ms":1784505599500,"paused":false,"says_gone":false,"forked":false,"verdict":"#,
+            r#""members":[{"n":1,"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","turns_hour":3,"seen_ms":1784505599500,"clock_min":0,"paused":false,"says_gone":false,"forked":false,"verdict":"#,
             verdict,
             r#"}],"#,
             r#""invitations":[{"peer":"a1","name":"Aspen","address":"192.0.2.111","code":"042917","asks_code":false,"standing":"accepted","verdict":"#,

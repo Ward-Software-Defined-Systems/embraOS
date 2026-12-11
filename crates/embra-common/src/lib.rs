@@ -127,6 +127,7 @@ mod swarm_wire_tests {
             paused: false,
             turns_this_hour: 4,
             gone: 2,
+            wall_ms: 1_784_505_600_000,
         };
         let signed = Signed { body: pulse.encode_to_vec(), signature: vec![1; 64] };
         let on_the_bus = BusMessage { message: Some(bus_message::Message::Pulse(signed.clone())) }.encode_to_vec();

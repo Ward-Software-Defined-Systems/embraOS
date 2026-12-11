@@ -86,6 +86,9 @@ pub(crate) struct Node {
     /// How far the leader's log was settled as this machine knew it, with
     /// the term: kept by the store, as the node hands it over.
     pub(crate) kept: Option<(u64, u64)>,
+    /// How far this machine's wall clock is from the world's, in
+    /// milliseconds: two machines' clocks are rarely one.
+    pub(crate) skew: i64,
     /// How often the service was started.
     pub(crate) life: u64,
     /// Whether the brain is attached while the service runs.
@@ -150,6 +153,7 @@ impl World {
                     unsynced: Vec::new(),
                     acked: Vec::new(),
                     kept: None,
+                    skew: 0,
                     life: 0,
                     brain: true,
                     acks: true,
@@ -483,6 +487,7 @@ impl World {
                 if self.nodes[node].life != life {
                     return;
                 }
+                let wall = wall.saturating_add_signed(self.nodes[node].skew);
                 let Some(member) = self.nodes[node].member.as_mut() else { return };
                 member.tick(now, wall, &mut outs);
                 self.schedule(at + TICK_MS, What::Tick { node, life });
@@ -1230,6 +1235,40 @@ mod tests {
         let mut forged = world.member(0).pulse_saying(Time(at.0 + 1), 90);
         forged.signature[0] ^= 1;
         assert_eq!(world.with(1, |member, _, _| member.hears_over_its_link(Time(at.0 + 1), &forged, 0)), 40);
+    }
+
+    /// A member knows how far another member's wall clock is from its own,
+    /// by the clock each pulse carries: ahead and behind, as near as the
+    /// network's moment allows. It is shown, never an order of anything:
+    /// every log converges whatever the clocks say.
+    #[test]
+    fn a_member_knows_how_far_another_members_clock_is_from_its_own() {
+        let mut world = settled_world(32, 3);
+        world.nodes[1].skew = 220_000;
+        world.nodes[2].skew = -90_000;
+        world.run(3_000);
+        let near = |ahead: Option<i64>, want: i64| ahead.is_some_and(|ahead| (ahead - want).abs() < 1_000);
+        assert!(near(world.member(0).clock_ahead_ms(1), 220_000), "{:?}", world.member(0).clock_ahead_ms(1));
+        assert!(near(world.member(0).clock_ahead_ms(2), -90_000), "{:?}", world.member(0).clock_ahead_ms(2));
+        assert!(near(world.member(1).clock_ahead_ms(2), -310_000), "{:?}", world.member(1).clock_ahead_ms(2));
+        assert!(near(world.member(2).clock_ahead_ms(0), 90_000), "{:?}", world.member(2).clock_ahead_ms(0));
+        world.send(0, frame::FINDING, &[], b"clocks apart").unwrap();
+        world.run(3_000);
+        assert!(world.agree());
+    }
+
+    /// A pulse that tells no clock, as an earlier release's, says nothing
+    /// of its sender's: what was known of it goes with it.
+    #[test]
+    fn a_pulse_that_tells_no_clock_says_nothing_of_it() {
+        let mut world = settled_world(33, 2);
+        world.nodes[0].skew = 240_000;
+        world.run(3_000);
+        assert!(world.member(1).clock_ahead_ms(0).is_some_and(|ahead| (ahead - 240_000).abs() < 1_000));
+        let at = Time(world.now + 50);
+        let older = world.member(0).pulse_of_an_earlier_release(at);
+        world.with(1, |member, _, _| member.hears_over_its_link(at, &older, 0));
+        assert_eq!(world.member(1).clock_ahead_ms(0), None);
     }
 
     /// Nobody holds a key after every member was restarted: a key is never

@@ -402,6 +402,16 @@ pub fn doing_word(doing: Doing) -> &'static str {
     }
 }
 
+/// What a member's card says of its clock: nothing within a minute of
+/// this machine's.
+pub fn clock_word(minutes: i32) -> Option<String> {
+    match minutes {
+        0 => None,
+        ahead if ahead > 0 => Some(format!("its clock is {ahead} min ahead of this machine's")),
+        behind => Some(format!("its clock is {} min behind this machine's", behind.unsigned_abs())),
+    }
+}
+
 pub fn peer_word(standing: PeerStanding) -> &'static str {
     match standing {
         PeerStanding::Found => "heard; not open to an invitation",
@@ -779,6 +789,16 @@ mod tests {
         distinct([TaskState::Open, TaskState::Reported, TaskState::Declined].map(task_word));
         distinct([End::None, End::Satisfied, End::Broken, End::Voided].map(end_word));
         assert!([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known].into_iter().all(invitable) && !invitable(PeerStanding::Busy));
+    }
+
+    /// A clock that is apart is said in whole minutes, ahead or behind,
+    /// and one within a minute of this machine's is not said.
+    #[test]
+    fn a_clock_that_is_apart_is_said_in_whole_minutes() {
+        assert_eq!(clock_word(0), None);
+        assert_eq!(clock_word(3).as_deref(), Some("its clock is 3 min ahead of this machine's"));
+        assert_eq!(clock_word(-1).as_deref(), Some("its clock is 1 min behind this machine's"));
+        assert_eq!(clock_word(i32::MIN).as_deref(), Some("its clock is 2147483648 min behind this machine's"));
     }
 
     #[test]

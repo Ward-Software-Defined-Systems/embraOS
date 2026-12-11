@@ -213,6 +213,31 @@ fn reach_ok(reach: &Endpoint) -> bool {
     matches!(reach.ip.len(), 4 | 16) && (1..=65_535).contains(&reach.port)
 }
 
+/// A minute of a clock, in milliseconds.
+const MINUTE_MS: i64 = 60_000;
+/// How far past the edges of the minute that was told a clock's measured
+/// difference must go before another minute is told: a clock that sits on
+/// a minute's edge would otherwise tell every watcher a change each second.
+const CLOCK_MARGIN_MS: i64 = 5_000;
+
+/// How far another member's clock is ahead of this machine's, in whole
+/// minutes toward zero (behind below 0), as the watchers are told it: the
+/// minute `told` stands while `ahead_ms` is within [`CLOCK_MARGIN_MS`] of
+/// the measurements that give it.
+fn clock_minutes(ahead_ms: i64, told: i32) -> i32 {
+    let told_ms = i64::from(told) * MINUTE_MS;
+    let (low, high) = match told.signum() {
+        1 => (told_ms, told_ms + MINUTE_MS - 1),
+        -1 => (told_ms - MINUTE_MS + 1, told_ms),
+        _ => (-MINUTE_MS + 1, MINUTE_MS - 1),
+    };
+    if (low - CLOCK_MARGIN_MS..=high + CLOCK_MARGIN_MS).contains(&ahead_ms) {
+        told
+    } else {
+        (ahead_ms / MINUTE_MS).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+}
+
 /// Whether the store is handed `known` in place of `kept`, each a term
 /// and how far its leader's log is settled: what is settled only rises
 /// within a term, and a later term's word stands over an earlier one's. A
@@ -1090,6 +1115,13 @@ impl Node {
                     }
                 };
                 let seen_ms = if own { wall_ms } else { member.heard_at(index).map_or(0, |at| wall_ms.saturating_sub(now.since(at))) };
+                // Its clock in whole minutes, against what the watchers
+                // were told last, and of a member that is heard alone.
+                let told = self.told.rows.get(index).map_or(0, |row| row.clock_ahead_min);
+                let clock_ahead_min = match (link, member.clock_ahead_ms(index)) {
+                    (MemberLink::Up, Some(ahead)) => clock_minutes(ahead, told),
+                    _ => 0,
+                };
                 MemberRow {
                     member: index as u32,
                     id: sealed.view.fps[index].0.to_vec(),
@@ -1103,6 +1135,7 @@ impl Node {
                     says_gone: link != MemberLink::Out && gone >= state.term(),
                     forked: member.is_forked(index),
                     clearance: sealed.answers.get(index).and_then(Option::as_ref).map(|answer| answer.clearance.clone()),
+                    clock_ahead_min,
                 }
             })
             .collect()
@@ -1221,6 +1254,8 @@ mod tests {
         next_link: LinkId,
         now: u64,
         trust_told: Vec<u32>,
+        /// How far each machine's wall clock is from the Town's.
+        skews: Vec<i64>,
     }
 
     impl Town {
@@ -1253,6 +1288,7 @@ mod tests {
                 next_link: 1,
                 now: 0,
                 trust_told: vec![0; machines],
+                skews: vec![0; machines],
             };
             for machine in 0..machines {
                 town.start(machine);
@@ -1398,7 +1434,7 @@ mod tests {
             for _ in 0..ms / 100 {
                 self.now += 100;
                 for machine in 0..self.nodes.len() {
-                    let (now, wall) = (Time(self.now), self.wall());
+                    let (now, wall) = (Time(self.now), self.wall().saturating_add_signed(self.skews[machine]));
                     let mut outs = Vec::new();
                     if let Some(node) = self.nodes[machine].as_mut() {
                         node.tick(now, wall, &mut outs);
@@ -1869,6 +1905,58 @@ mod tests {
         town.run(6_000);
         assert_eq!((town.phase(0), town.phase(1)), (Phase::Ended, Phase::Ended));
         assert_eq!(Outcome::try_from(town.snapshot(1).epoch.unwrap().end), Ok(Outcome::Voided));
+    }
+
+    /// A member's row says how far its clock is from this machine's, in
+    /// whole minutes toward zero, and nothing within a minute; and nothing
+    /// of a member that is not heard.
+    #[test]
+    fn a_members_row_says_its_clock_in_whole_minutes_and_nothing_within_one() {
+        let mut town = Town::formed(3);
+        town.skews[1] = 220_000;
+        town.skews[2] = -30_000;
+        town.run(4_000);
+        let minutes = |town: &Town, machine: usize| town.snapshot(machine).members.iter().map(|row| row.clock_ahead_min).collect::<Vec<_>>();
+        assert_eq!(minutes(&town, 0), [0, 3, 0], "3 min 40 s ahead is 3 min; 30 s behind is nothing");
+        assert_eq!(minutes(&town, 1), [-3, 0, -4]);
+        assert_eq!(minutes(&town, 2), [0, 4, 0]);
+        town.stop(1);
+        town.run(5_000);
+        assert_eq!(minutes(&town, 0), [0, 0, 0], "a member that is not heard says nothing of its clock");
+    }
+
+    /// A clock that sits on a minute's edge tells the watchers once: the
+    /// minute told stands until the difference is a margin past the
+    /// measurements that give it, both ways.
+    #[test]
+    fn a_clock_on_a_minutes_edge_tells_the_watchers_once() {
+        let mut town = Town::formed(2);
+        town.run(4_000);
+        let told = |town: &Town| -> Vec<i32> {
+            town.watched[0].iter().filter_map(|event| match &event.change {
+                Some(Change::Member(row)) if row.member == 1 => Some(row.clock_ahead_min),
+                _ => None,
+            }).collect()
+        };
+        let before = told(&town).len();
+        for (skew, minute) in [(61_000, 0), (66_000, 1), (59_000, 1), (61_000, 1), (56_000, 1), (54_000, 0), (63_000, 0), (66_000, 1), (-61_000, -1), (-56_000, -1), (-54_000, 0)] {
+            town.skews[1] = skew;
+            town.run(2_000);
+            assert_eq!(town.snapshot(0).members[1].clock_ahead_min, minute, "a clock {skew} ms ahead");
+        }
+        assert_eq!(told(&town)[before..], [1, 0, 1, -1, 0], "each minute told once");
+    }
+
+    #[test]
+    fn a_clocks_minute_stands_within_its_margin() {
+        for (ahead, told, minute) in [
+            (0, 0, 0), (59_999, 0, 0), (64_999, 0, 0), (65_000, 0, 1), (-64_999, 0, 0), (-65_000, 0, -1),
+            (60_000, 1, 1), (55_000, 1, 1), (54_999, 1, 0), (124_999, 1, 1), (125_000, 1, 2),
+            (-60_000, -1, -1), (-55_000, -1, -1), (-54_999, -1, 0), (-124_999, -1, -1), (-125_000, -1, -2),
+            (220_000, 0, 3), (-220_000, 0, -3), (i64::MAX, 0, i32::MAX), (i64::MIN, 0, i32::MIN),
+        ] {
+            assert_eq!(clock_minutes(ahead, told), minute, "{ahead} ms ahead, {told} told");
+        }
     }
 
     #[test]

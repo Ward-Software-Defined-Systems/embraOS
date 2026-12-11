@@ -122,6 +122,10 @@ struct Heard {
     /// Its start was met over a link: only then does it count as heard.
     counts: bool,
     pulse: Pulse,
+    /// How far its wall clock was ahead of this machine's as the pulse
+    /// arrived, in milliseconds (behind when below 0). `None`: the pulse
+    /// told no clock, or this machine has had no tick yet.
+    ahead_ms: Option<i64>,
 }
 
 struct LinkState {
@@ -196,6 +200,10 @@ pub struct Member {
     windows: HashMap<(usize, u64), ReplayWindow>,
     brain: Option<BrainReport>,
     first_tick: Option<Time>,
+    /// The last tick's two clocks: the time and this machine's wall clock
+    /// at it. A pulse carries the wall clock, and another member's is
+    /// measured against this machine's by them.
+    clocks: Option<(Time, u64)>,
     wrote_key: bool,
     last_pulse: Option<Time>,
     /// This member counts for no leader of a term up to this one: what its
@@ -284,6 +292,7 @@ impl Member {
             windows: HashMap::new(),
             brain: None,
             first_tick: None,
+            clocks: None,
             wrote_key: false,
             last_pulse: None,
             promised: 0,
@@ -414,6 +423,19 @@ impl Member {
         self.settled
     }
 
+    /// How far `member`'s wall clock is ahead of this machine's, in
+    /// milliseconds (behind when below 0), by its last pulse heard here.
+    /// `None`: none of its pulses told a clock.
+    pub fn clock_ahead_ms(&self, member: usize) -> Option<i64> {
+        self.heard.get(member)?.as_ref()?.ahead_ms
+    }
+
+    /// This machine's wall clock at `now`, from the last tick's two clocks.
+    fn wall_at(&self, now: Time) -> Option<u64> {
+        let (at, wall) = self.clocks?;
+        Some(wall.saturating_add(now.since(at)))
+    }
+
     /// How far the term's leader's log is settled as this machine knows
     /// it, with the term: its own word where it leads, else what it was
     /// told. The store keeps the pair for the next start.
@@ -467,6 +489,7 @@ impl Member {
     // ----- time
 
     pub fn tick(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
+        self.clocks = Some((now, wall_ms));
         if self.first_tick.is_none() {
             self.first_tick = Some(now);
             self.majority_heard = now;
@@ -625,6 +648,7 @@ impl Member {
             paused: self.brain.is_some_and(|report| report.paused),
             turns_this_hour: self.brain.map_or(0, |report| report.turns_this_hour),
             gone: self.promised,
+            wall_ms: self.wall_at(now).unwrap_or(0),
         };
         let body = pulse.encode_to_vec();
         Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
@@ -752,7 +776,13 @@ impl Member {
             self.want[log] = self.want[log].max(*head);
         }
         let counts = self.met[member].contains(&pulse.start_id);
-        self.heard[member] = Some(Heard { at: now, counts, pulse });
+        // Its clock against this machine's: shown to the operator, never
+        // an order of anything.
+        let ahead_ms = match (pulse.wall_ms, self.wall_at(now)) {
+            (0, _) | (_, None) => None,
+            (theirs, Some(ours)) => Some((i128::from(theirs) - i128::from(ours)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64),
+        };
+        self.heard[member] = Some(Heard { at: now, counts, pulse, ahead_ms });
         Pulsed::New
     }
 
@@ -1811,6 +1841,15 @@ impl Member {
     /// settled as far as `settled` at the least.
     pub(crate) fn pulse_saying(&self, now: Time, settled: u64) -> Signed {
         self.signed_pulse_settled(now, settled)
+    }
+
+    /// This member's pulse at `now` as a release before the clock in a
+    /// pulse sends it: it tells no clock.
+    pub(crate) fn pulse_of_an_earlier_release(&self, now: Time) -> Signed {
+        let mut pulse = Pulse::decode(self.signed_pulse(now).body.as_slice()).expect("its own pulse reads");
+        pulse.wall_ms = 0;
+        let body = pulse.encode_to_vec();
+        Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
     }
 
     /// A pulse of `author` that arrived over its link; how far this member

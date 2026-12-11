@@ -4,7 +4,7 @@
 
 use embra_tools_core::swarm::{BUILT_IN_KINDS, Epoch as EpochFacts, FrameView, Link, Member, Phase, Role, Task, This, WireRow, kind_classes, kind_number};
 use embra_tools_core::swarm_page::{
-    Control, Layout, controls, doing_word, end_word, expel_ask, link_word, may_expel, name_of, phase_word, role_word, span, task_word, to_whom, verdict_word,
+    Control, Layout, clock_word, controls, doing_word, end_word, expel_ask, link_word, may_expel, name_of, phase_word, role_word, span, task_word, to_whom, verdict_word,
 };
 use leptos::prelude::*;
 
@@ -73,6 +73,7 @@ fn member_card(member: Member, this: &This, bound: u32, can: &[String], page: Pa
                 <dt>"Swarm turns"</dt><dd>{format!("{} of {bound} this hour", member.turns_hour)}</dd>
                 {member.verdict.as_ref().map(|verdict| view! { <dt>"Charter"</dt><dd>{verdict_word(verdict.word)}</dd> })}
             </dl>
+            {(member.link == Link::Up).then(|| clock_word(member.clock_min)).flatten().map(|said| view! { <p class="sw-note">{said}</p> })}
             {member.paused.then(|| view! { <p class="sw-note">"Its operator holds its swarm turns."</p> })}
             {member.says_gone.then(|| view! { <p class="sw-note">"It says the leader is gone."</p> })}
             {member.forked.then(|| view! { <p class="sw-bad">"Its log has two histories: nothing it writes is in effect."</p> })}
