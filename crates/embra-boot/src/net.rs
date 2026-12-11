@@ -9,10 +9,14 @@
 //! The root is a path so a test builds a tree; on a machine it is
 //! [`SYS_CLASS_NET`].
 
+use std::net::Ipv6Addr;
 use std::path::Path;
 
 /// Where the kernel lists its network interfaces.
 pub const SYS_CLASS_NET: &str = "/sys/class/net";
+
+/// Where the kernel lists the IPv6 addresses of every interface.
+pub const PROC_NET_IF_INET6: &str = "/proc/net/if_inet6";
 
 /// `ARPHRD_ETHER`: what `/sys/class/net/<if>/type` reads for an Ethernet
 /// card and for a Wi-Fi card alike.
@@ -123,6 +127,57 @@ pub fn carrier(root: &Path, name: &str) -> Option<bool> {
         }
         Some(_) => Some(false),
     }
+}
+
+/// The flags of an address that is not ready (`include/uapi/linux/if_addr.h`):
+/// duplicate-address detection is still running on it, or found that another
+/// machine holds it.
+const IFA_F_TENTATIVE: u8 = 0x40;
+const IFA_F_DADFAILED: u8 = 0x08;
+
+/// A card's IPv6 link-local address, with the card's name and index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkLocal {
+    pub card: String,
+    pub index: u32,
+    pub address: Ipv6Addr,
+}
+
+/// The link-local addresses that are ready, in the kernel's list at `path`
+/// (on a machine [`PROC_NET_IF_INET6`]). The kernel gives a card one when
+/// the card has a link, whatever DHCP does. An address is ready once
+/// duplicate-address detection is done with it and found it this
+/// machine's: until then nothing is sent from it. No file, or one that does
+/// not read, is no address. The file is handed out without the kernel's
+/// network lock.
+pub fn link_locals(path: &Path) -> Vec<LinkLocal> {
+    std::fs::read_to_string(path).map(|text| link_locals_in(&text)).unwrap_or_default()
+}
+
+/// The same, over the list's text. A line is the address in 32 hexadecimal
+/// digits, then the interface's index, the prefix's length, the scope and
+/// the flags in hexadecimal, then the interface's name (`if6_seq_show`,
+/// `net/ipv6/addrconf.c`). A line that does not read so is skipped.
+pub fn link_locals_in(text: &str) -> Vec<LinkLocal> {
+    text.lines().filter_map(link_local_of).collect()
+}
+
+fn link_local_of(line: &str) -> Option<LinkLocal> {
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    let [address, index, prefix, scope, flags, card] = fields.as_slice() else { return None };
+    let hex = |field: &str, digits: usize| (!field.is_empty() && field.len() <= digits && field.bytes().all(|b| b.is_ascii_hexdigit())).then_some(());
+    hex(address, 32)?;
+    hex(index, 8)?;
+    hex(prefix, 2)?;
+    hex(scope, 8)?;
+    hex(flags, 2)?;
+    let address = Ipv6Addr::from(u128::from_str_radix(address, 16).ok()?);
+    let index = u32::from_str_radix(index, 16).ok().filter(|index| *index != 0)?;
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    if !address.is_unicast_link_local() || flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED) != 0 || !card_name_ok(card) {
+        return None;
+    }
+    Some(LinkLocal { card: card.to_string(), index, address })
 }
 
 /// The metric of a card's default route: a wired card's is lower than any
@@ -274,6 +329,79 @@ pub(crate) mod tests {
         assert_eq!(carrier(&root, "eth0"), Some(false));
         assert_eq!(carrier(&root, "../eth0"), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The kernel's list as `if6_seq_show` writes it: the loopback's
+    /// address, a card's link-local address and a global one, a link-local
+    /// address whose duplicate-address detection still runs, one that
+    /// another machine holds, and a card whose index and name are long.
+    const IF_INET6: &str = "\
+00000000000000000000000000000001 01 80 10 80       lo
+fe8000000000000002005efffe005301 02 40 20 80     eth0
+20010db8000000000000000000000001 02 40 00 00     eth0
+fe8000000000000002005efffe005302 03 40 20 c0     eth1
+fe8000000000000002005efffe005303 04 40 20 88     eth2
+fe8000000000000002005efffe005304 1a2 40 20 80 enx0011223344ff
+";
+
+    #[test]
+    fn a_cards_link_local_address_is_read_from_the_kernels_list_and_a_tentative_one_is_not_ready() {
+        let root = scratch("if-inet6");
+        std::fs::write(root.join("if_inet6"), IF_INET6).unwrap();
+        let address = |text: &str| text.parse::<Ipv6Addr>().unwrap();
+        assert_eq!(
+            link_locals(&root.join("if_inet6")),
+            [
+                LinkLocal { card: "eth0".into(), index: 2, address: address("fe80::200:5eff:fe00:5301") },
+                LinkLocal { card: "enx0011223344ff".into(), index: 0x1a2, address: address("fe80::200:5eff:fe00:5304") },
+            ],
+            "eth1's address is tentative and eth2's another machine's; the loopback's and the global one are no link-local addresses"
+        );
+        // Once duplicate-address detection is done, eth1's is ready.
+        assert_eq!(link_locals_in(&IF_INET6.replace(" c0     eth1", " 80     eth1")).len(), 3);
+        // A kernel without IPv6 has no list.
+        assert_eq!(link_locals(&root.join("absent")), []);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_hostile_address_list_reads_as_no_address_and_never_panics() {
+        let good = "fe8000000000000002005efffe005301 02 40 20 80     eth0";
+        assert_eq!(link_locals_in(good).len(), 1);
+        for line in [
+            "",
+            "fe8000000000000002005efffe005301 02 40 20 80",
+            "fe8000000000000002005efffe005301 02 40 20 80 eth0 eth1",
+            "fe8000000000000002005efffe00530 02 40 20 80 eth0",
+            "fe8000000000000002005efffe0053011 02 40 20 80 eth0",
+            "+e8000000000000002005efffe005301 02 40 20 80 eth0",
+            "fe8000000000000002005efffe00530g 02 40 20 80 eth0",
+            "fe8000000000000002005efffe005301 +2 40 20 80 eth0",
+            "fe8000000000000002005efffe005301 00 40 20 80 eth0",
+            "fe8000000000000002005efffe005301 100000000 40 20 80 eth0",
+            "fe8000000000000002005efffe005301 02 40 20 180 eth0",
+            "fe8000000000000002005efffe005301 02 40 20 -1 eth0",
+            "fe8000000000000002005efffe005301 02 40 20 80 ../eth0",
+            "fe8000000000000002005efffe005301 02 40 20 80 sixteen-chars-xx",
+            "fe8000000000000002005efffe005301 02 40 20 80 et\u{0}h0",
+            "fe8000000000000002005efffe005301 02 40 20 80 éth0",
+            "ｆe8000000000000002005efffe00530 02 40 20 80 eth0",
+        ] {
+            assert_eq!(link_locals_in(line), [], "{line:?}");
+        }
+        // Every cut of a good line, and every byte in every place of it.
+        for end in 0..good.len() {
+            if good.is_char_boundary(end) {
+                let _ = link_locals_in(&good[..end]);
+            }
+        }
+        for place in 0..good.len() {
+            for byte in 0..=255u8 {
+                let mut bytes = good.as_bytes().to_vec();
+                bytes[place] = byte;
+                let _ = link_locals_in(&String::from_utf8_lossy(&bytes));
+            }
+        }
     }
 
     #[test]

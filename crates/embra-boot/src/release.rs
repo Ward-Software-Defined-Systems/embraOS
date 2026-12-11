@@ -1423,19 +1423,23 @@ mod tests {
     /// which needs the kernel's IGMP: `IP_MULTICAST`. Both base
     /// configurations set it today and nothing else held them to it. The
     /// shared fragment names it, built in, so the image's read-back of the
-    /// fragments fails a kernel without it on either architecture.
+    /// fragments fails a kernel without it on either architecture. Over
+    /// IPv6 the bus and the links need the kernel's IPv6, MLD and
+    /// link-local addresses with it: `IPV6`, built in by the same fragment.
     #[test]
     fn the_shared_fragment_names_multicast_for_the_swarms_bus() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lines = |fragment: &str| -> Vec<String> {
             std::fs::read_to_string(repo.join("buildroot/board/embraos").join(fragment)).unwrap().lines().map(str::to_string).collect()
         };
-        assert!(lines("linux.fragment").contains(&"CONFIG_IP_MULTICAST=y".to_string()), "the shared fragment builds IP_MULTICAST in");
-        for fragment in ["linux.fragment", "linux-x86_64.fragment", "linux-aarch64.fragment"] {
-            assert!(
-                !lines(fragment).iter().any(|l| l == "CONFIG_IP_MULTICAST=m" || l == "# CONFIG_IP_MULTICAST is not set"),
-                "{fragment} does not take it back"
-            );
+        for symbol in ["IP_MULTICAST", "IPV6"] {
+            assert!(lines("linux.fragment").contains(&format!("CONFIG_{symbol}=y")), "the shared fragment builds {symbol} in");
+            for fragment in ["linux.fragment", "linux-x86_64.fragment", "linux-aarch64.fragment"] {
+                assert!(
+                    !lines(fragment).iter().any(|l| *l == format!("CONFIG_{symbol}=m") || *l == format!("# CONFIG_{symbol} is not set")),
+                    "{fragment} does not take {symbol} back"
+                );
+            }
         }
     }
 

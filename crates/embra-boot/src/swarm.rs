@@ -10,7 +10,7 @@
 //! and what embrad made of the service, which the brain and the web console
 //! read.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// The operator's setting, on STATE: the brain writes it (`/swarm on`,
@@ -49,6 +49,14 @@ pub const SERVICE_ID: u32 = 3346;
 /// The bus: one multicast group of the IPv4 Local Scope (RFC 2365), on
 /// every card that has an address, with a TTL of 1.
 pub const BUS_GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 33, 46);
+
+/// The bus over IPv6: one group, on every card that has a link and a
+/// link-local address, with a hop limit of 1. A transient group of link
+/// scope (`ff12`, RFC 4291 2.7) whose group id lies in the range RFC 3307
+/// (4.3) keeps apart from the ones IANA assigns, so that its Ethernet
+/// address (`33:33`, then the group id's four bytes: RFC 2464 7) is no
+/// assigned group's. The port is [`BUS_PORT`] on both families.
+pub const BUS_GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x8000, 0x3346);
 
 /// The bus's UDP port. The swarm page's TCP port is the same number
 /// (`web::SWARM_PORT`).
@@ -415,7 +423,25 @@ mod tests {
         assert_eq!(BUS_PORT, crate::web::SWARM_PORT, "one number: the page on TCP, the bus on UDP");
         assert_eq!(BUS_GROUP_V4.to_string(), "239.255.33.46");
         assert!(BUS_GROUP_V4.is_multicast() && BUS_GROUP_V4.octets()[..2] == [239, 255], "the IPv4 Local Scope");
+        assert_eq!(BUS_GROUP_V6.to_string(), "ff12::8000:3346");
         assert_eq!(loopback_url(), "http://127.0.0.1:50003");
         assert_eq!(SERVICE_ID, 3346);
+    }
+
+    /// The IPv6 group is one that no authority assigns and that leaves no
+    /// link: transient and of link scope (RFC 4291 2.7), its group id in
+    /// the range RFC 3307 (4.3) keeps for groups that are not assigned,
+    /// and nothing between the scope and the group id, so the group id
+    /// alone is its Ethernet address (RFC 2464 7).
+    #[test]
+    fn the_ipv6_group_is_a_transient_group_of_link_scope_outside_the_assigned_ids() {
+        let octets = BUS_GROUP_V6.octets();
+        assert!(BUS_GROUP_V6.is_multicast());
+        assert_eq!(octets[1] >> 4, 0b0001, "its flags: no rendezvous point, no prefix, transient");
+        assert_eq!(octets[1] & 0x0f, 2, "its scope: the link");
+        let group_id = u32::from_be_bytes([octets[12], octets[13], octets[14], octets[15]]);
+        assert!(group_id >= 0x8000_0000, "outside 0x00000001 to 0x7FFFFFFF, which IANA assigns");
+        assert!(octets[2..12].iter().all(|byte| *byte == 0));
+        assert_eq!([0x33, 0x33, octets[12], octets[13], octets[14], octets[15]], [0x33, 0x33, 0x80, 0x00, 0x33, 0x46], "its Ethernet address");
     }
 }
