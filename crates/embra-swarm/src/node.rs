@@ -16,7 +16,7 @@ use crate::charter::Sealed;
 use crate::crypto::{BusKey, Entropy};
 use crate::frame::{self, Class};
 use crate::id::{KeyFp, StartId};
-use crate::lobby::{Beacons, Form, Invite, Known, LinkId, Lobby, LobbyEvent, LobbyOut, LobbyPhase, Machine, Owed, Row, Shown, Standing};
+use crate::lobby::{Beacons, Form, Invite, Known, LinkId, Lobby, LobbyEvent, LobbyOut, LobbyPhase, Machine, Owed, Row, Shown, Standing, same_place};
 use crate::member::{BrainReport, Event, Identity, Member, Out};
 use crate::proto::{
     BrainState, Bye, CanList, CharterBefore, ControlRequest, Declare, Delivery, Endpoint, EntryRef, Envelope, EpochChange, EpochInfo, FoundPeer, InvitationRow,
@@ -390,15 +390,31 @@ impl Node {
         out.push(Do::Watch(WatchEvent { seq: self.seq, at_ms, change: Some(change) }));
     }
 
-    /// A machine was reached at `reach`: remembered first.
+    /// A machine was reached at `reach`: remembered first. A place is its
+    /// address and port: reached through another card of this machine, it
+    /// is the same place, and its scope says the card it was reached
+    /// through last.
     fn reached(&mut self, fp: &KeyFp, reach: Endpoint) {
         if !reach_ok(&reach) || *fp == self.me {
             return;
         }
         let places = self.reach.entry(*fp).or_default();
-        places.retain(|held| *held != reach);
+        places.retain(|held| !same_place(held, &reach));
         places.insert(0, reach);
         places.truncate(REACH_MAX);
+    }
+
+    /// A machine is reached at `reach` too, as it was heard or as a member
+    /// said: remembered after the places this machine reached it at, while
+    /// there is room, and never over one of them.
+    fn reached_too(&mut self, fp: &KeyFp, reach: Endpoint) {
+        if !reach_ok(&reach) || *fp == self.me {
+            return;
+        }
+        let places = self.reach.entry(*fp).or_default();
+        if !places.iter().any(|held| same_place(held, &reach)) && places.len() < REACH_MAX {
+            places.push(reach);
+        }
     }
 
     /// The epoch begins, or is taken up after a restart of the service, or
@@ -595,7 +611,11 @@ impl Node {
     pub fn datagram(&mut self, now: Time, wall_ms: u64, from: &Endpoint, bytes: &[u8], out: &mut Vec<Do>) {
         match wire::read(bytes) {
             Ok(Datagram::Beacon(signed)) => {
-                if let Some(found) = self.beacons.take(now, &self.me, from, signed) {
+                let heard = self.beacons.take(now, &self.me, from, signed);
+                if let Some((fp, place)) = heard.also {
+                    self.reached_too(&fp, place);
+                }
+                if let Some(found) = heard.news {
                     self.reached(&found.fp, found.reach.clone());
                     let peer = FoundPeer {
                         id: found.fp.0.to_vec(),
@@ -643,11 +663,15 @@ impl Node {
                 self.reached(&fp, Endpoint { ip: from.ip.clone(), scope: from.scope, port });
             }
         }
-        // What this machine knows of where the members are.
+        // What this machine knows of where the members are. A scope is a
+        // card of this machine and means nothing on another: it is not told.
         let peers: Vec<PeerEndpoints> = fps
             .iter()
             .enumerate()
-            .filter_map(|(index, fp)| self.reach.get(fp).filter(|places| !places.is_empty()).map(|places| PeerEndpoints { member: index as u32, endpoints: places.clone() }))
+            .filter_map(|(index, fp)| {
+                let places = self.reach.get(fp).filter(|places| !places.is_empty())?;
+                Some(PeerEndpoints { member: index as u32, endpoints: places.iter().map(|place| Endpoint { scope: 0, ..place.clone() }).collect() })
+            })
             .collect();
         if !peers.is_empty() {
             out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::Peers(Peers { peers })) });
@@ -822,20 +846,16 @@ impl Node {
         self.tell(now, wall_ms, out);
     }
 
-    /// A member said where the members are reached.
+    /// A member said where the members are reached. What this machine
+    /// found itself stays first, and a scope the member told, a card of
+    /// its own, is none of this machine's.
     fn told_where(&mut self, peers: &Peers) {
         let Some(run) = &self.run else { return };
         let fps = run.fps.clone();
         for told in peers.peers.iter().take(fps.len()) {
             let Some(fp) = fps.get(told.member as usize).copied() else { continue };
-            // What this machine found itself stays first.
             for reach in told.endpoints.iter().take(REACH_MAX) {
-                if reach_ok(reach) && fp != self.me {
-                    let places = self.reach.entry(fp).or_default();
-                    if !places.contains(reach) && places.len() < REACH_MAX {
-                        places.push(reach.clone());
-                    }
-                }
+                self.reached_too(&fp, Endpoint { scope: 0, ..reach.clone() });
             }
         }
     }
@@ -1467,6 +1487,14 @@ mod tests {
         Endpoint { ip: vec![192, 0, 2, 110 + machine as u8], scope: 0, port: 3347 }
     }
 
+    /// A machine's link-local address, as a card of the receiving machine
+    /// heard it: `fe80::200:5eff:fe00:53xx`, with the card's index.
+    fn link_local(machine: usize, card: u32) -> Endpoint {
+        let mut ip = vec![0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00, 0x53];
+        ip.push(machine as u8);
+        Endpoint { ip, scope: card, port: 3347 }
+    }
+
     /// What a machine's store holds, as the node's own outputs wrote it.
     #[derive(Default, Clone)]
     struct Disk {
@@ -1509,6 +1537,15 @@ mod tests {
         /// made by [`Town::release_calls`].
         hold_calls: bool,
         held_calls: Vec<(usize, Do)>,
+        /// `(from, to)`: the places `to` hears `from`'s datagrams at, each
+        /// datagram once from each, in turn first: a machine on both
+        /// families, or with two cards. Without an entry, `reach_of(from)`.
+        heard_at: BTreeMap<(usize, usize), Vec<Endpoint>>,
+        /// The datagrams each machine sent.
+        sent: Vec<usize>,
+        /// Where the members are, as each machine told another on a link:
+        /// from, to, what.
+        peers_told: Vec<(usize, usize, Peers)>,
     }
 
     impl Town {
@@ -1557,6 +1594,9 @@ mod tests {
                 charters_sent: Vec::new(),
                 hold_calls: false,
                 held_calls: Vec::new(),
+                heard_at: BTreeMap::new(),
+                sent: vec![0; machines],
+                peers_told: Vec::new(),
             };
             for machine in 0..machines {
                 town.start(machine);
@@ -1615,10 +1655,16 @@ mod tests {
                 let mut at = machine;
                 match done {
                     Do::Datagram(bytes) => {
+                        self.sent[machine] += 1;
                         for to in (0..self.nodes.len()).filter(|to| *to != machine && !self.deaf.contains(&(machine, *to))) {
+                            let mut places = self.heard_at.get(&(machine, to)).cloned().unwrap_or_else(|| vec![reach_of(machine)]);
+                            let turn = self.sent[machine] % places.len().max(1);
+                            places.rotate_left(turn);
                             let mut outs = Vec::new();
                             if let Some(node) = self.nodes[to].as_mut() {
-                                node.datagram(now, wall, &reach_of(machine), &bytes, &mut outs);
+                                for place in &places {
+                                    node.datagram(now, wall, place, &bytes, &mut outs);
+                                }
                             }
                             todo.extend(outs.into_iter().map(|out| (to, out)).rev());
                         }
@@ -1691,6 +1737,9 @@ mod tests {
                             at = if a == machine { b } else { a };
                             if matches!(frame.frame, Some(link_frame::Frame::SealedCharter(_))) {
                                 self.charters_sent.push((machine, at, self.now));
+                            }
+                            if let Some(link_frame::Frame::Peers(peers)) = &frame.frame {
+                                self.peers_told.push((machine, at, peers.clone()));
                             }
                             if let Some(node) = self.nodes[at].as_mut() {
                                 node.link_frame(now, wall, link, frame, &mut made);
@@ -2415,6 +2464,91 @@ mod tests {
         }
         assert_eq!(waits.last(), Some(&HANDED_BACK_AFTER_MS), "the absence time is reached: {waits:?}");
         assert!(town.node(1).member().is_none(), "its brain names no epoch: it takes none");
+    }
+
+    /// The link between two members, made again: each end tells the
+    /// other where the members are.
+    fn link_again(town: &mut Town, a: usize, b: usize) {
+        let link = town.links.iter().find(|(_, ends)| (ends.0, ends.1) == (a, b) || (ends.0, ends.1) == (b, a)).map(|(link, _)| *link).expect("the two are linked");
+        town.drop_link(link);
+        town.run(10_000);
+        assert!(town.links.values().any(|ends| (ends.0, ends.1) == (a, b) || (ends.0, ends.1) == (b, a)), "linked again");
+    }
+
+    /// Where a member reached the others is told to each member it links
+    /// with, and a scope is no part of it: a card of this machine means
+    /// nothing on another.
+    #[test]
+    fn a_place_is_told_to_another_machine_without_this_machines_card() {
+        let mut town = Town::formed(3);
+        // Machine 0 hears machine 1 on a card of its own as well.
+        town.heard_at.insert((1, 0), vec![reach_of(1), link_local(1, 3)]);
+        town.run(4_000);
+        let aspen = town.node(1).me();
+        assert!(town.node(0).reach[&aspen].contains(&link_local(1, 3)), "held here with the card it was heard through");
+        town.peers_told.clear();
+        link_again(&mut town, 0, 2);
+        let told: Vec<Endpoint> = town.peers_told.iter().filter(|(from, to, _)| (*from, *to) == (0, 2)).flat_map(|(_, _, peers)| peers.peers.iter().flat_map(|peer| peer.endpoints.clone())).collect();
+        assert!(told.contains(&link_local(1, 0)), "the place, told: {told:?}");
+        assert!(told.iter().all(|place| place.scope == 0), "no card: {told:?}");
+    }
+
+    /// A place a member told is kept after the places this machine found,
+    /// without the card the member named; told at an address this machine
+    /// found already, it changes nothing of it.
+    #[test]
+    fn a_place_another_machine_told_has_no_card_here_and_does_not_stand_over_one_found_here() {
+        let mut town = Town::formed(3);
+        town.heard_at.insert((1, 0), vec![reach_of(1), link_local(1, 3)]);
+        town.run(4_000);
+        let aspen = town.node(1).me();
+        let (elsewhere, more) = (link_local(9, 8), [link_local(10, 8), link_local(11, 8)]);
+        let link = town.links.iter().find(|(_, ends)| (ends.0, ends.1) == (0, 2) || (ends.0, ends.1) == (2, 0)).map(|(link, _)| *link).unwrap();
+        let told = Peers { peers: vec![PeerEndpoints { member: 1, endpoints: vec![link_local(1, 7), elsewhere.clone(), more[0].clone(), more[1].clone()] }] };
+        let (now, wall) = (Time(town.now), town.wall());
+        let mut outs = Vec::new();
+        town.nodes[0].as_mut().unwrap().link_frame(now, wall, link, frame_of(link_frame::Frame::Peers(told)), &mut outs);
+        town.act(0, outs);
+        let places = &town.node(0).reach[&aspen];
+        assert_eq!(places[..2], [reach_of(1), link_local(1, 3)], "what was found here, first and with its card");
+        assert_eq!(places[2..], [Endpoint { scope: 0, ..elsewhere }, Endpoint { scope: 0, ..more[0].clone() }], "places only told, after them, with no card, and four in all");
+    }
+
+    /// A place is an address and a port: reached through another card of
+    /// this machine, it is the same place, and the four a machine keeps
+    /// are four addresses.
+    #[test]
+    fn one_address_is_one_place_whatever_card_it_was_reached_through() {
+        let mut town = Town::formed(2);
+        let aspen = town.node(1).me();
+        // Machine 1 is heard on one card of machine 0's after another.
+        for card in [3, 4, 5, 6] {
+            town.heard_at.insert((1, 0), vec![link_local(1, card)]);
+            town.run(crate::lobby::SHOWN_WHILE_HEARD_MS + BEACON_EVERY_MS);
+            assert_eq!(town.node(0).reach[&aspen][0], link_local(1, card), "shown, and reached, through card {card} now");
+        }
+        assert_eq!(town.node(0).reach[&aspen], [link_local(1, 6), reach_of(1)], "one place for the address, with the card it was reached through last");
+        // Kept so: the store has one place for it.
+        let kept = town.disks[0].reach.iter().find(|kept| kept.member == 1).expect("kept");
+        assert_eq!(kept.endpoints, [link_local(1, 6), reach_of(1)]);
+    }
+
+    /// A machine heard on two families, each beacon once at each address
+    /// and in either order, is shown at one address, the better, and is
+    /// reached at both: the shown one first.
+    #[test]
+    fn a_machine_heard_on_two_families_is_shown_at_one_address_and_reached_at_both() {
+        let mut town = Town::new(2);
+        town.heard_at.insert((1, 0), vec![reach_of(1), link_local(1, 3)]);
+        town.run(BEACON_EVERY_MS + 100);
+        let aspen = town.node(1).me();
+        let told = |town: &Town| town.watched[0].iter().filter(|event| matches!(&event.change, Some(Change::Peer(peer)) if peer.id == aspen.0)).count();
+        let first = told(&town);
+        assert!(first >= 1);
+        town.run(60_000);
+        assert_eq!(told(&town), first, "a minute of beacons in either order: nothing changed to tell");
+        assert_eq!(town.snapshot(0).peers.iter().find(|peer| peer.id == aspen.0).and_then(|peer| peer.reach.clone()), Some(reach_of(1)));
+        assert_eq!(town.node(0).reach[&aspen], [reach_of(1), link_local(1, 3)]);
     }
 
     /// The whole way through one node: machines find each other on the

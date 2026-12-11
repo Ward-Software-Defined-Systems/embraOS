@@ -43,6 +43,10 @@ pub const NONE_PAIRED: &str = "no machine that was invited could be paired";
 
 /// A machine that is not heard for this long is no longer listed.
 pub const FOUND_FOR_MS: u64 = 4 * BEACON_EVERY_MS;
+/// A machine heard at two places is shown at the one it was shown at while
+/// that one was heard this recently, unless the other is better: one of its
+/// beacons may be lost there.
+pub const SHOWN_WHILE_HEARD_MS: u64 = 2 * BEACON_EVERY_MS + 1_000;
 /// The most machines that are listed.
 pub const FOUND_MAX: usize = 64;
 /// A machine that does not answer is called again this often, and one
@@ -75,8 +79,35 @@ pub struct Found {
     /// It is in an epoch.
     pub busy: bool,
     pub seen: Time,
+    /// When a beacon came from the place it is shown at.
+    heard: Time,
     start: u64,
     session_ms: u64,
+}
+
+/// What a beacon brought: the machine, when it is new or what it says
+/// changed, and another place the machine was heard at, when it was.
+#[derive(Debug, Default, PartialEq)]
+pub struct Heard {
+    pub news: Option<Found>,
+    pub also: Option<(KeyFp, Endpoint)>,
+}
+
+/// Two places are one when their address and port are: the scope says only
+/// through which card of this machine one was reached last.
+pub fn same_place(a: &Endpoint, b: &Endpoint) -> bool {
+    a.ip == b.ip && a.port == b.port
+}
+
+/// How good a place is to show a machine at, the best first: an IPv4
+/// address, an IPv6 address that is not link-local, a link-local one, which
+/// holds only with a card of this machine.
+fn rank(place: &Endpoint) -> u8 {
+    match place.ip.as_slice() {
+        [_, _, _, _] => 0,
+        ip if ip.len() == 16 && ip[0] == 0xfe && ip[1] & 0xc0 == 0x80 => 2,
+        _ => 1,
+    }
 }
 
 /// A machine this one was paired with before: no code is asked again.
@@ -115,9 +146,20 @@ impl Beacons {
         wire::beacon_datagram(&signed.encode_to_vec())
     }
 
-    /// Takes a beacon that arrived from `from`. Returns the machine when
-    /// it is new or what it says changed.
-    pub fn take(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Option<Found> {
+    /// Takes a beacon that arrived from `from`: the machine when it is new
+    /// or what it says changed, and another place it was heard at.
+    ///
+    /// A machine on both families, or with two cards, is heard at several
+    /// places, each beacon once from each, in no fixed order. It is shown
+    /// at one: a place takes the shown one's at once when it is better
+    /// (see [`rank`]), and otherwise only once the shown one has not been
+    /// heard for [`SHOWN_WHILE_HEARD_MS`]. A copy of a beacon taken already
+    /// says nothing new and can still be heard at a better place.
+    pub fn take(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Heard {
+        self.take_one(now, me, from, signed).unwrap_or_default()
+    }
+
+    fn take_one(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Option<Heard> {
         let signed = Signed::decode(signed).ok()?;
         let beacon = Beacon::decode(signed.body.as_slice()).ok()?;
         let fp = KeyFp::from_slice(&beacon.ca_key_sha256)?;
@@ -128,21 +170,30 @@ impl Beacons {
         if !crypto::verify(&beacon.bus_public_key, CTX_BEACON, &signed.body, &signed.signature) {
             return None;
         }
+        let place = Endpoint { ip: from.ip.clone(), scope: from.scope, port: u32::from(port) };
         let held = self.found.get(&fp);
-        if held.is_some_and(|held| held.start == beacon.start_id && beacon.session_ms <= held.session_ms) {
+        // A copy of the beacon taken last is taken again: it may come from a better place.
+        if held.is_some_and(|held| held.start == beacon.start_id && beacon.session_ms < held.session_ms) {
             return None;
         }
         if held.is_none() && self.found.len() >= FOUND_MAX {
             return None;
         }
+        // Where it is shown, and since when it was heard there.
+        let (reach, heard, also) = match held {
+            Some(held) if held.reach == place => (place, now, None),
+            Some(held) if rank(&place) >= rank(&held.reach) && now.since(held.heard) <= SHOWN_WHILE_HEARD_MS => (held.reach.clone(), held.heard, Some((fp, place))),
+            _ => (place, now, None),
+        };
         let found = Found {
             fp,
             name: beacon.instance,
-            reach: Endpoint { ip: from.ip.clone(), scope: from.scope, port: u32::from(port) },
+            reach,
             release: beacon.release,
             open: beacon.open,
             busy: !beacon.epoch_tag.is_empty(),
             seen: now,
+            heard,
             start: beacon.start_id,
             session_ms: beacon.session_ms,
         };
@@ -150,7 +201,7 @@ impl Beacons {
             (&held.name, &held.reach, &held.release, held.open, held.busy) != (&found.name, &found.reach, &found.release, found.open, found.busy)
         });
         self.found.insert(fp, found.clone());
-        news.then_some(found)
+        Some(Heard { news: news.then_some(found), also })
     }
 
     /// The machines that were not heard for a while: they are listed no
@@ -584,7 +635,7 @@ impl Lobby {
                 },
                 Invite::Address(reach) => (None, reach.clone()),
             };
-            if invited.iter().any(|other: &Relation| (fp.is_some() && other.fp == fp) || other.reach.as_ref() == Some(&reach)) {
+            if invited.iter().any(|other: &Relation| (fp.is_some() && other.fp == fp) || other.reach.as_ref().is_some_and(|held| same_place(held, &reach))) {
                 return Err("a machine is named twice".to_string());
             }
             let invite_id = self.random::<INVITE_ID_LEN>().to_vec();
@@ -1698,25 +1749,89 @@ mod tests {
         };
         let mine = room.lobbies[0].me();
         let mut heard = Beacons::default();
-        assert!(heard.take(Time(0), &mine, &reach_of(1), &signed_of(&beacon(1_000, false, &[]))).is_some(), "a machine that is new");
-        assert!(heard.take(Time(100), &mine, &reach_of(1), &signed_of(&beacon(2_000, false, &[]))).is_none(), "the same again is no news");
-        assert!(heard.take(Time(200), &mine, &reach_of(1), &signed_of(&beacon(1_500, true, &[]))).is_none(), "an older one is not taken");
-        let opened = heard.take(Time(300), &mine, &reach_of(1), &signed_of(&beacon(3_000, true, &[]))).expect("it is open now");
+        assert!(heard.take(Time(0), &mine, &reach_of(1), &signed_of(&beacon(1_000, false, &[]))).news.is_some(), "a machine that is new");
+        assert!(heard.take(Time(100), &mine, &reach_of(1), &signed_of(&beacon(2_000, false, &[]))).news.is_none(), "the same again is no news");
+        assert_eq!(heard.take(Time(200), &mine, &reach_of(1), &signed_of(&beacon(1_500, true, &[]))), Heard::default(), "an older one is not taken");
+        let opened = heard.take(Time(300), &mine, &reach_of(1), &signed_of(&beacon(3_000, true, &[]))).news.expect("it is open now");
         assert!(opened.open && !opened.busy);
-        assert!(heard.take(Time(400), &mine, &reach_of(1), &signed_of(&beacon(4_000, true, &[9; 8]))).is_some_and(|found| found.busy), "it is in an epoch");
-        assert!(heard.take(Time(500), &mine, &reach_of(3), &signed_of(&beacon(5_000, true, &[9; 8]))).is_some_and(|found| found.reach == reach_of(3)), "its address changed");
+        assert!(heard.take(Time(400), &mine, &reach_of(1), &signed_of(&beacon(4_000, true, &[9; 8]))).news.is_some_and(|found| found.busy), "it is in an epoch");
+        // Another address while the one it is shown at is heard is kept for
+        // calling; once that one is not heard, the machine is shown there.
+        assert_eq!(heard.take(Time(500), &mine, &reach_of(3), &signed_of(&beacon(5_000, true, &[9; 8]))), Heard { news: None, also: Some((me, reach_of(3))) });
+        let moved = heard.take(Time(401 + SHOWN_WHILE_HEARD_MS), &mine, &reach_of(3), &signed_of(&beacon(6_000, true, &[9; 8])));
+        assert!(moved.news.is_some_and(|found| found.reach == reach_of(3)), "its address changed");
 
         // A beacon someone altered, and one's own.
         let mut altered = signed_of(&beacon(9_000, false, &[]));
         let last = altered.len() - 70;
         altered[last] ^= 1;
-        assert!(heard.take(Time(600), &mine, &reach_of(1), &altered).is_none());
-        assert!(heard.take(Time(600), &me, &reach_of(1), &signed_of(&beacon(9_000, false, &[]))).is_none(), "a machine does not list itself");
+        assert_eq!(heard.take(Time(7_500), &mine, &reach_of(1), &altered), Heard::default());
+        assert_eq!(heard.take(Time(7_500), &me, &reach_of(1), &signed_of(&beacon(9_000, false, &[]))), Heard::default(), "a machine does not list itself");
 
-        assert!(heard.expire(Time(500 + FOUND_FOR_MS)).is_empty());
-        assert_eq!(heard.expire(Time(501 + FOUND_FOR_MS)), [me]);
+        assert!(heard.expire(Time(401 + SHOWN_WHILE_HEARD_MS + FOUND_FOR_MS)).is_empty());
+        assert_eq!(heard.expire(Time(402 + SHOWN_WHILE_HEARD_MS + FOUND_FOR_MS)), [me]);
         assert_eq!(heard.found().count(), 0);
         room.run(100);
+    }
+
+    /// A link-local address, as a card of the receiving machine heard it.
+    fn link_local(machine: usize, card: u32) -> Endpoint {
+        let mut ip = vec![0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00, 0x53];
+        ip.push(machine as u8);
+        Endpoint { ip, scope: card, port: 3347 }
+    }
+
+    /// A machine heard at two places, as a machine on both families is, or
+    /// one with two cards on the segment, is shown at one: a place takes
+    /// the shown one's at once only when it is better (an IPv4 address, an
+    /// IPv6 one, a link-local one), and otherwise once the shown one has
+    /// not been heard for two beacons and a second. Each copy of a beacon
+    /// counts as heard; a card is part of where it was heard.
+    #[test]
+    fn an_address_that_is_heard_no_longer_gives_way_to_the_one_that_is() {
+        let room = Room::new(2);
+        let (lobby, them) = (&room.lobbies[1], room.lobbies[1].me());
+        let mine = room.lobbies[0].me();
+        let signed = |session_ms: u64| match wire::read(&Beacons::datagram(lobby.machine(), &them, lobby.start, &room.bus[1], Time(session_ms), &[], false)) {
+            Ok(wire::Datagram::Beacon(signed)) => signed.to_vec(),
+            other => panic!("a beacon: {other:?}"),
+        };
+        let (v4, v6) = (reach_of(1), Endpoint { ip: vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], scope: 0, port: 3347 });
+        let (card3, card4) = (link_local(1, 3), link_local(1, 4));
+        let mut heard = Beacons::default();
+        let shown = |heard: &Beacons| heard.get(&them).map(|found| found.reach.clone());
+
+        // First heard on a link-local address; its copy from the IPv4
+        // address, a better place, is shown at once.
+        assert!(heard.take(Time(0), &mine, &card3, &signed(1_000)).news.is_some());
+        assert!(heard.take(Time(0), &mine, &v4, &signed(1_000)).news.is_some_and(|found| found.reach == v4), "a better place, from a copy");
+        // Every later beacon, in either order: shown at the IPv4 address, the others kept for calling.
+        for (n, order) in [[&card3, &v4], [&v4, &card3], [&v6, &v4], [&card4, &v6]].into_iter().enumerate() {
+            let at = Time(3_000 * (n as u64 + 1));
+            for place in order {
+                let taken = heard.take(at, &mine, place, &signed(1_000 + at.0));
+                assert!(taken.news.is_none(), "{n}: {place:?}");
+                assert_eq!(taken.also, (*place != v4).then(|| (them, place.clone())), "{n}");
+            }
+            assert_eq!(shown(&heard), Some(v4.clone()));
+        }
+        // No IPv4 copy came at 12 s: the last one was heard at 9 s. The
+        // shown place holds for two beacons and a second from then: one
+        // beacon lost there moves nothing.
+        let last_heard = 9_000;
+        assert_eq!(heard.take(Time(15_000), &mine, &v6, &signed(16_000)), Heard { news: None, also: Some((them, v6.clone())) }, "the next beacon, 6 s after");
+        let taken = heard.take(Time(last_heard + SHOWN_WHILE_HEARD_MS), &mine, &v6, &signed(20_000));
+        assert_eq!(taken, Heard { news: None, also: Some((them, v6.clone())) }, "a worse place while the shown one was heard 7 s ago");
+        let taken = heard.take(Time(last_heard + SHOWN_WHILE_HEARD_MS + 1), &mine, &card3, &signed(20_001));
+        assert!(taken.news.is_some_and(|found| found.reach == card3), "the shown one is not heard: the place that is");
+        // An IPv6 address is better than a link-local one, a card of the
+        // same address no better: it waits for the shown card to be unheard.
+        let at = last_heard + SHOWN_WHILE_HEARD_MS + 1;
+        assert_eq!(heard.take(Time(at + 100), &mine, &card4, &signed(20_100)).also, Some((them, card4.clone())));
+        assert_eq!(shown(&heard), Some(card3.clone()));
+        assert!(heard.take(Time(at + 200), &mine, &v6, &signed(20_200)).news.is_some_and(|found| found.reach == v6));
+        // The IPv4 address again: at once.
+        assert!(heard.take(Time(at + 300), &mine, &v4, &signed(20_300)).news.is_some_and(|found| found.reach == v4));
     }
 
     /// The whole way to an epoch: an instance forms one with two machines
@@ -2031,6 +2146,7 @@ mod tests {
             (form("atlas", 12, vec![Invite::Machine(room_fp(3))]), "a machine that was named is not heard on the network any more"),
             (form("atlas", 12, vec![other.clone(), other.clone()]), "a machine is named twice"),
             (form("atlas", 12, vec![other.clone(), Invite::Address(reach_of(1))]), "a machine is named twice"),
+            (form("atlas", 12, vec![Invite::Address(link_local(2, 3)), Invite::Address(link_local(2, 4))]), "a machine is named twice"),
         ];
         for (form, why) in cases {
             assert_eq!(room.with(0, |lobby, found, now, outs| lobby.form(now, found, form, outs)).unwrap_err(), why);
