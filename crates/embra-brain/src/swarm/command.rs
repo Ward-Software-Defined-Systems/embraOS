@@ -23,6 +23,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm open                Take an invitation for the next five minutes.\n\
   /swarm bound [<n>]         The swarm turns an hour each instance runs in an epoch formed here. Nothing is formed without it.\n\
   /swarm invite <machine>…   Name the machines for the epoch formed next, by the name /swarm peers shows or by address[:port]; blank lists them, clear forgets them. The lead passes in this order.\n\
+  /swarm order [<machine>…]  Put the machines named into another order, the one the lead passes in after this instance; blank shows the order.\n\
   /swarm form <name> <goal>  Form an epoch with this instance as its leader: the intelligence drafts the frame, then the machines are called.\n\
   /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not.\n\
   /swarm charter | frame     The charter before this instance or of its epoch; the epoch's frame.\n\
@@ -78,6 +79,9 @@ pub(crate) enum Action {
     Tools(Option<ToolPolicy>),
     Judge(Judge),
     Invite(Invites),
+    /// The machines named for the epoch formed next, in another order;
+    /// none shows the order.
+    Order(Vec<String>),
     Form { name: String, goal: String },
     Code { same: bool, machine: Option<String> },
     Charter,
@@ -160,6 +164,7 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
             "clear" => Ok(Action::Invite(Invites::Clear)),
             names => Ok(Action::Invite(Invites::Add(names.split_whitespace().map(str::to_string).collect()))),
         },
+        "order" => Ok(Action::Order(rest.split_whitespace().map(str::to_string).collect())),
         "form" => match word(rest) {
             ("", _) | (_, "") => not("/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             (name, goal) => Ok(Action::Form { name: name.to_string(), goal: goal.to_string() }),
@@ -232,10 +237,13 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
             "none" => Judge::Clear,
             name => Judge::Name(name.to_string()),
         })),
-        "invite" => {
+        verb @ ("invite" | "order") => {
             let names: Vec<String> = request.names.iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect();
             if names.iter().any(|name| name.contains(char::is_whitespace)) {
                 return not("a machine is named by one word: its name, the first digits of its id, or address[:port]");
+            }
+            if verb == "order" {
+                return Ok(Action::Order(names));
             }
             Ok(Action::Invite(match (names.is_empty(), text) {
                 (true, "clear") => Invites::Clear,
@@ -304,6 +312,8 @@ pub(crate) enum Show {
     Tools,
     Judge,
     Invites,
+    /// The order the lead passes in.
+    Order,
 }
 
 /// What an action comes to.
@@ -320,6 +330,8 @@ pub(crate) enum Step {
     /// `None` names none any more.
     SetJudge(Option<String>),
     Invites(Invites),
+    /// The machines named for the epoch formed next, put into this order.
+    Order(Vec<String>),
     /// An epoch is formed here: the machines named are called.
     Form { name: String, goal: String, bound: u32 },
     /// The charter before this instance is answered: the soul first.
@@ -411,6 +423,16 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         Action::Judge(Judge::Name(name)) => now(Step::SetJudge(Some(name.clone()))),
         Action::Invite(Invites::List) => now(Step::Show(Show::Invites)),
         Action::Invite(edit) => now(Step::Invites(edit.clone())),
+        Action::Order(names) if names.is_empty() => now(Step::Show(Show::Order)),
+        // The order of the machines named for the epoch formed next. An
+        // epoch that is formed, offered or under way has the order of its
+        // charter, which nothing here changes.
+        Action::Order(names) => match standing {
+            Standing::Off(_) | Idle | Ended(_) => now(Step::Order(names.clone())),
+            Forming => Err(not_run("order", "This instance forms an epoch: its machines were called, and the lead passes in the order of its charter (/swarm charter). /swarm void ends what is being formed.")),
+            Invited => Err(not_run("order", "An invitation is before this instance: the order the lead passes in is the inviting instance's, in its charter (/swarm charter).")),
+            Running(_) | Paused(..) => Err(not_run("order", format!("This instance is in {}: the lead passes in the order of its charter (/swarm charter).", epoch_words(standing)))),
+        },
 
         Action::Switch { on: true, .. } => now(Step::Switch(true)),
         Action::Switch { on: false, confirmed } => match standing {
@@ -540,7 +562,7 @@ impl Action {
     /// what sets does not, and neither does the switch.
     fn asks_the_service(&self) -> bool {
         match self {
-            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Judge(_) | Action::Invite(_) | Action::Charter | Action::Frame => false,
+            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Judge(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
             Action::Open
             | Action::Form { .. }
             | Action::Code { .. }
@@ -570,6 +592,7 @@ impl Action {
             Action::Tools(_) => "tools",
             Action::Judge(_) => "judge",
             Action::Invite(_) => "invite",
+            Action::Order(_) => "order",
             Action::Form { .. } => "form",
             Action::Code { .. } => "code",
             Action::Charter => "charter",
@@ -616,6 +639,8 @@ mod tests {
             ("invite", Action::Invite(Invites::List)),
             ("invite clear", Action::Invite(Invites::Clear)),
             ("invite boreas  10.33.46.12:3347 cirrus", Action::Invite(Invites::Add(vec![s("boreas"), s("10.33.46.12:3347"), s("cirrus")]))),
+            ("order", Action::Order(Vec::new())),
+            ("order cirrus  boreas", Action::Order(vec![s("cirrus"), s("boreas")])),
             ("form survey Map the three archives,  and say where they disagree.", Action::Form { name: s("survey"), goal: s("Map the three archives,  and say where they disagree.") }),
             ("code confirm", Action::Code { same: true, machine: None }),
             ("code reject boreas", Action::Code { same: false, machine: Some(s("boreas")) }),
@@ -742,6 +767,8 @@ mod tests {
                 ("invite", Step::Show(Show::Invites)),
                 ("invite boreas cirrus", Step::Invites(Invites::Add(vec!["boreas".into(), "cirrus".into()]))),
                 ("invite clear", Step::Invites(Invites::Clear)),
+                ("order", Step::Show(Show::Order)),
+                ("order cirrus boreas", Step::Order(vec!["cirrus".into(), "boreas".into()])),
                 ("on", Step::Switch(true)),
                 ("off", Step::Switch(false)),
             ] {
@@ -870,7 +897,7 @@ mod tests {
     /// set or switch.
     #[test]
     fn every_form_that_asks_the_service_is_refused_without_one() {
-        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "judge", "invite", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
+        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "judge", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
         let off = Standing::Off(Off::Switched);
         let mut asks = Vec::new();
         for line in lines {
@@ -947,6 +974,8 @@ mod tests {
             (request("invite"), "invite"),
             (Request { text: "clear".into(), ..request("invite") }, "invite clear"),
             (Request { names: names(&["boreas", " 10.33.46.12:3347 ", ""]), ..request("invite") }, "invite boreas 10.33.46.12:3347"),
+            (request("order"), "order"),
+            (Request { names: names(&["cirrus", " boreas "]), ..request("order") }, "order cirrus boreas"),
             (Request { name: "survey".into(), text: "Map the three archives.".into(), ..request("form") }, "form survey Map the three archives."),
             (Request { confirmed: true, ..request("code") }, "code confirm"),
             (Request { names: names(&["boreas"]), ..request("code") }, "code reject boreas"),
@@ -978,6 +1007,7 @@ mod tests {
             (request("status"), "/swarm has no form \"status\""),
             (Request { text: "some".into(), ..request("tools") }, "/swarm tools takes read-only or all"),
             (Request { names: names(&["two words"]), ..request("invite") }, "a machine is named by one word: its name, the first digits of its id, or address[:port]"),
+            (Request { names: names(&["two words"]), ..request("order") }, "a machine is named by one word: its name, the first digits of its id, or address[:port]"),
             (Request { name: "survey".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
             (Request { name: "two words".into(), text: "g".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
             (Request { text: "anyway".into(), ..request("accept") }, "/swarm accept takes confirm or unjudged after it, or nothing"),
@@ -987,11 +1017,33 @@ mod tests {
         }
     }
 
+    /// The order of the machines named is set where nothing is formed or
+    /// offered or under way: with the swarm off, in no epoch, and after
+    /// one that is over, when the next is formed. An epoch that is formed,
+    /// offered or under way passes the lead in the order of its charter,
+    /// and the command says so. What the order is, is shown everywhere.
+    #[test]
+    fn an_order_is_not_set_for_an_epoch_that_is_formed_or_runs() {
+        let (leader, member) = (place(Role::Leader), place(Role::Member));
+        let order = || Step::Order(vec!["cirrus".into(), "boreas".into()]);
+        for standing in [Standing::Off(Off::Switched), Standing::Idle, Standing::Ended(member.clone())] {
+            assert_eq!(step("order cirrus boreas", &standing), order(), "{standing:?}");
+        }
+        assert_eq!(refusal("order cirrus boreas", &Standing::Forming), "Not run: /swarm order. This instance forms an epoch: its machines were called, and the lead passes in the order of its charter (/swarm charter). /swarm void ends what is being formed.");
+        assert_eq!(refusal("order cirrus boreas", &Standing::Invited), "Not run: /swarm order. An invitation is before this instance: the order the lead passes in is the inviting instance's, in its charter (/swarm charter).");
+        for standing in [Standing::Running(leader.clone()), Standing::Running(member.clone()), Standing::Paused(member.clone(), Pause::Here), Standing::Paused(leader.clone(), Pause::Epoch)] {
+            assert_eq!(refusal("order cirrus boreas", &standing), "Not run: /swarm order. This instance is in epoch 3f9a1c2e77b0: the lead passes in the order of its charter (/swarm charter).", "{standing:?}");
+        }
+        for standing in [Standing::Off(Off::KernelLine), Standing::Idle, Standing::Forming, Standing::Invited, Standing::Running(leader), Standing::Ended(member)] {
+            assert_eq!(step("order", &standing), Step::Show(Show::Order), "{standing:?}");
+        }
+    }
+
     /// The usage names every form the reader takes, once, and nothing it
     /// does not take.
     #[test]
     fn the_usage_names_every_form_and_no_other() {
-        let forms = ["on", "off", "peers", "open", "bound", "invite", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "judge"];
+        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "judge"];
         let mut named: Vec<String> = Vec::new();
         for line in USAGE.lines() {
             let line = line.trim_start();

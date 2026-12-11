@@ -155,7 +155,7 @@
         "On every instance that is to take part: /swarm on. /swarm peers then lists the instances heard on the network segment; one on another segment is named by its address.",
         "On each instance that is to be invited: /swarm open, which takes an invitation for five minutes. Between two machines that were paired before it is not needed.",
         "On the instance that is to lead: /swarm bound <n>, the swarm turns an hour each instance runs. The number is the operator's, and the OS suggests none.",
-        "There too: /swarm invite <machine> … in the order the lead should pass in, then /swarm form <name> <goal>. The intelligence drafts the frame in one turn, and the machines are called.",
+        "There too: /swarm invite <machine> … in the order the lead should pass in (/swarm order <machine> … puts them in another), then /swarm form <name> <goal>. The intelligence drafts the frame in one turn, and the machines are called.",
         "Where two machines meet for the first time both show a six-digit code: the operators compare them and type /swarm code confirm on both, or /swarm code reject when they differ.",
         "Each invited instance's soul judges the charter by itself, and its operator then types /swarm accept (/swarm accept confirm where the soul was unsure). /swarm shows where each machine stands.",
         "At the leader: /swarm start begins the epoch with the machines that accepted. The swarm page on port 3346 does all of this with a form and buttons."

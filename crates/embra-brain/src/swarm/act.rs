@@ -391,6 +391,31 @@ fn charter_text(hub: &Hub) -> String {
     }
 }
 
+/// The order the lead passes in. An epoch that is formed, offered or
+/// under way has its charter's; otherwise it is the order of the machines
+/// named for the epoch formed next, after this instance.
+fn order_text(hub: &Hub) -> String {
+    let at_hand = matches!(hub.standing(), Standing::Forming | Standing::Invited | Standing::Running(_) | Standing::Paused(..));
+    if at_hand {
+        let Some(bytes) = hub.with_view(|view| view.charter.clone()).filter(|bytes| !bytes.is_empty()) else {
+            return "No charter is written yet: the lead passes in the order of the charter, which is written once every machine is paired or out. /swarm shows where the forming stands.".to_string();
+        };
+        return match CharterView::read(&bytes) {
+            Ok(view) => {
+                let names: Vec<String> = view.order.iter().map(|member| shown(view.name_of(*member), 64)).collect();
+                format!("By the charter of the epoch \"{}\" the lead passes in this order: {}.", shown(&view.name, 64), names.join(", "))
+            }
+            Err(why) => format!("The charter does not read: {}", sentence(&why)),
+        };
+    }
+    let invites = hub.invites();
+    if invites.is_empty() {
+        "No machine is named for the epoch formed next. /swarm invite <machine>… names them, and the lead passes in the order they are named, after this instance.".to_string()
+    } else {
+        format!("The lead passes in this order after this instance: {}. /swarm order <machine>… puts them in another order.", invites.join(", "))
+    }
+}
+
 /// A frame for the operator: its version, terms and kinds, one a line.
 fn frame_lines(frame: &wire::Frame) -> String {
     let mut text = format!("Frame, version {}:", frame.version);
@@ -545,6 +570,7 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
                 format!("Named for the epoch formed next, in the order the lead passes in after this instance: {}. /swarm invite clear forgets them.", invites.join(", "))
             })
         }
+        Step::Show(Show::Order) => said(order_text(hub)),
         Step::Say(text) => said(text),
         Step::Switch(on) => {
             let switch = if on { embra_boot::swarm::Switch::On } else { embra_boot::swarm::Switch::Off };
@@ -636,6 +662,31 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
             }
             let text = format!("Named for the epoch formed next, in the order the lead passes in after this instance: {}. /swarm form <name> <goal> forms it.", invites.join(", "));
             hub.set_invites(invites);
+            said(text)
+        }
+        Step::Order(names) => {
+            // The same machines, each once, by the names they were named
+            // with: the order is all that changes.
+            let invites = hub.invites();
+            if invites.is_empty() {
+                return not_run("order", "no machine is named for the epoch formed next: /swarm invite <machine>… names them, in the order the lead passes in");
+            }
+            let mut ordered: Vec<String> = Vec::with_capacity(invites.len());
+            for name in &names {
+                let Some(held) = invites.iter().find(|held| held.eq_ignore_ascii_case(name)) else {
+                    return not_run("order", format!("no machine called {} is named for the epoch formed next; the machines named are {}", shown(name, 64), invites.join(", ")));
+                };
+                if ordered.contains(held) {
+                    return not_run("order", format!("a machine is named once in the order, and {} is named twice", shown(name, 64)));
+                }
+                ordered.push(held.clone());
+            }
+            let left_out: Vec<&str> = invites.iter().filter(|held| !ordered.contains(held)).map(String::as_str).collect();
+            if !left_out.is_empty() {
+                return not_run("order", format!("the order names every machine named for the epoch formed next, each once, and it leaves out {}", left_out.join(", ")));
+            }
+            let text = format!("The lead passes in this order after this instance: {}. /swarm form <name> <goal> forms it.", ordered.join(", "));
+            hub.set_invites(ordered);
             said(text)
         }
         Step::Form { name, goal, bound } => Done::Form { name, goal, bound },
@@ -852,6 +903,86 @@ mod tests {
         assert!(!form(&deps, "survey", "g", 20, Some(drafted.clone())).await.refused);
         let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
         assert_eq!(sent.frame, Some(drafted));
+    }
+
+    /// `/swarm order` puts the machines named into another order: the same
+    /// machines, each once, by any case of the names they were named with,
+    /// which are kept as they were typed. The epoch formed next calls them,
+    /// and passes the lead, in the new order. A machine that was not
+    /// named, one named twice and one left out are each said, and nothing
+    /// changes.
+    #[tokio::test]
+    async fn the_machines_named_are_put_into_another_order_and_only_those() {
+        let rig = Rig::new("order").await;
+        let (hub, link) = idle_hub();
+        for (seq, found) in [(2, peer(7, "boreas", 11)), (3, peer(8, "cirrus", 12))] {
+            hub.told(event(seq, Change::Peer(found)));
+        }
+        assert_eq!(rig.run(&hub, "order").await.text, "No machine is named for the epoch formed next. /swarm invite <machine>… names them, and the lead passes in the order they are named, after this instance.");
+        assert_eq!(rig.run(&hub, "order boreas").await.text, "Not run: /swarm order. No machine is named for the epoch formed next: /swarm invite <machine>… names them, in the order the lead passes in.");
+        rig.run(&hub, "invite boreas 192.0.2.20:3447 Cirrus").await;
+        assert_eq!(rig.run(&hub, "order").await.text, "The lead passes in this order after this instance: boreas, 192.0.2.20:3447, Cirrus. /swarm order <machine>… puts them in another order.");
+
+        let put = rig.run(&hub, "order cirrus 192.0.2.20:3447 BOREAS").await;
+        assert_eq!(put.text, "The lead passes in this order after this instance: Cirrus, 192.0.2.20:3447, boreas. /swarm form <name> <goal> forms it.");
+        assert_eq!(hub.invites(), ["Cirrus", "192.0.2.20:3447", "boreas"], "the names as they were typed, in the new order");
+
+        for (line, said) in [
+            ("order cirrus boreas zephyr", "Not run: /swarm order. No machine called zephyr is named for the epoch formed next; the machines named are Cirrus, 192.0.2.20:3447, boreas."),
+            ("order cirrus CIRRUS 192.0.2.20:3447 boreas", "Not run: /swarm order. A machine is named once in the order, and CIRRUS is named twice."),
+            ("order boreas cirrus", "Not run: /swarm order. The order names every machine named for the epoch formed next, each once, and it leaves out 192.0.2.20:3447."),
+        ] {
+            assert_eq!(rig.run(&hub, line).await.text, said, "/swarm {line}");
+            assert_eq!(hub.invites(), ["Cirrus", "192.0.2.20:3447", "boreas"], "/swarm {line} changed nothing");
+        }
+
+        // The epoch formed next calls the machines in that order.
+        let deps = Deps { hub: &hub, db: &rig.db, paths: &rig.paths };
+        assert!(!form(&deps, "survey", "Map the archives.", 20, None).await.refused);
+        let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
+        assert_eq!(
+            sent.invite.iter().map(|whom| whom.whom.clone().unwrap()).collect::<Vec<_>>(),
+            [
+                wire::invite_whom::Whom::Machine(vec![8; 32]),
+                wire::invite_whom::Whom::Address(wire::Endpoint { ip: vec![192, 0, 2, 20], scope: 0, port: 3447 }),
+                wire::invite_whom::Whom::Machine(vec![7; 32]),
+            ]
+        );
+    }
+
+    /// Where an epoch is formed, offered or under way, the order the lead
+    /// passes in is its charter's, read from the charter's own order of
+    /// leaders and not from the order its members are listed in.
+    #[tokio::test]
+    async fn the_order_shown_in_an_epoch_is_its_charters() {
+        use prost::Message as _;
+        let rig = Rig::new("order-charter").await;
+        let (hub, _link) = hub_in_epoch(1);
+        hub.set_invites(vec!["zephyr".into()]);
+        let member = |name: &str| wire::Member { instance: name.into(), ca_key_sha256: vec![7; 32], ca_certificate: vec![1], soul_sha256: vec![9; 32] };
+        let charter = wire::Charter {
+            epoch_id: vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            name: "survey".into(),
+            goal: "Map the three archives.".into(),
+            members: vec![member("atlas"), member("boreas"), member("cirrus")],
+            order: vec![0, 2, 1],
+            turn_bound: 20,
+            frame: Some(wire::Frame::default()),
+            formed_wall_ms: 0,
+        };
+        let mut snapshot = running(1);
+        snapshot.seq = 60;
+        snapshot.charter = charter.encode_to_vec();
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) });
+        assert_eq!(rig.run(&hub, "order").await.text, "By the charter of the epoch \"survey\" the lead passes in this order: atlas, cirrus, boreas.");
+
+        // Over, the next epoch's order is the machines named for it.
+        let mut over = running(1);
+        over.seq = 70;
+        over.phase = wire::Phase::Ended as i32;
+        over.charter = charter.encode_to_vec();
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(over)) });
+        assert_eq!(rig.run(&hub, "order").await.text, "The lead passes in this order after this instance: zephyr. /swarm order <machine>… puts them in another order.");
     }
 
     /// The operator's three settings are stored in the configuration, each

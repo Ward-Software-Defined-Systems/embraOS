@@ -44,7 +44,7 @@ Every step is a command at a console, and a button or a form on the swarm page. 
 1. **Switch the swarm on**, on every instance that is to take part: `/swarm on`.
 2. **Open each instance that is to be invited**: `/swarm open`. It takes an invitation for five minutes. Without it an instance takes an invitation only from a machine it was paired with before.
 3. **At the instance that is to lead, give the bound**: `/swarm bound <n>`.
-4. **Name the machines**: `/swarm invite <machine> …`, by the name `/swarm peers` shows, by the first digits of an id, or by address. Their order is the order the lead passes in when a leader is gone.
+4. **Name the machines**: `/swarm invite <machine> …`, by the name `/swarm peers` shows, by the first digits of an id, or by address. Their order is the order the lead passes in when a leader is gone; `/swarm order <machine> …` puts them in another, as the page's form does with its buttons.
 5. **Form the epoch**: `/swarm form <name> <goal>`. The intelligence drafts the epoch's first frame in one turn, shown on every console. Then the machines are called with the charter and that frame.
 6. **Compare the pairing codes.** Two machines that meet for the first time each show six digits. When they are the same on both, both operators confirm: `/swarm code confirm`. Two different codes mean that something stands between the two machines: `/swarm code reject` ends the invitation. Two machines that were paired before show no code.
 7. **Each instance's soul judges the charter**, by itself, when the charter arrives ([Who may join](#who-may-join)). What it allows, the invited instance's operator joins with `/swarm accept`. The instance that forms the epoch accepts by itself what its own soul allows.
