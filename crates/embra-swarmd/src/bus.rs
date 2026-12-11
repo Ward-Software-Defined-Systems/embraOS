@@ -188,7 +188,7 @@ fn open_v4(card: &Card, group: Ipv4Addr, port: u16, hops: u32) -> io::Result<Udp
     socket.bind_device_by_index_v4(NonZeroU32::new(card.index))?;
     // The group arrives on the card this socket joined it on, and on no other.
     socket.set_multicast_all_v4(false)?;
-    socket.set_multicast_ttl_v4(hops)?;
+    hop_limits(&socket, Family::V4, hops)?;
     // Its own datagrams are dropped by their header; two services on one machine hear each other.
     socket.set_multicast_loop_v4(true)?;
     socket.bind(&SocketAddr::from((group, port)).into())?;
@@ -207,13 +207,29 @@ fn open_v6(card: &Card, group: Ipv6Addr, port: u16, hops: u32) -> io::Result<Udp
     socket.set_reuse_address(true)?;
     socket.bind_device_by_index_v6(NonZeroU32::new(card.index))?;
     socket.set_multicast_all_v6(false)?;
-    socket.set_multicast_hops_v6(hops)?;
+    hop_limits(&socket, Family::V6, hops)?;
     socket.set_multicast_loop_v6(true)?;
     socket.set_multicast_if_v6(card.index)?;
     socket.bind(&SocketAddr::V6(SocketAddrV6::new(group, port, 0, card.index)).into())?;
     socket.join_multicast_v6(&group, card.index)?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
+}
+
+/// The hop limit of what a socket sends, to its group and by unicast alike:
+/// mDNS answers some questions by unicast, with 255 as RFC 6762 11 has
+/// every response; the bus sends to its group alone.
+fn hop_limits(socket: &Socket, family: Family, hops: u32) -> io::Result<()> {
+    match family {
+        Family::V4 => {
+            socket.set_multicast_ttl_v4(hops)?;
+            socket.set_ttl_v4(hops)
+        }
+        Family::V6 => {
+            socket.set_multicast_hops_v6(hops)?;
+            socket.set_unicast_hops_v6(hops)
+        }
+    }
 }
 
 pub(crate) fn open(card: &Card, groups: Groups) -> io::Result<UdpSocket> {
@@ -340,6 +356,21 @@ pub async fn run(which: BusCards, groups: Groups, mut send: mpsc::Receiver<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A socket's hop limit holds for unicast as well as for its group,
+    /// on both families: mDNS's unicast answers leave with 255.
+    #[test]
+    fn the_hop_limit_holds_for_what_is_sent_by_unicast_too() {
+        let v4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        hop_limits(&v4, Family::V4, 255).unwrap();
+        assert_eq!((v4.multicast_ttl_v4().unwrap(), v4.ttl_v4().unwrap()), (255, 255));
+        let v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        hop_limits(&v6, Family::V6, 255).unwrap();
+        assert_eq!((v6.multicast_hops_v6().unwrap(), v6.unicast_hops_v6().unwrap()), (255, 255));
+        let bus = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        hop_limits(&bus, Family::V4, 1).unwrap();
+        assert_eq!(bus.multicast_ttl_v4().unwrap(), 1, "the bus leaves no link");
+    }
 
     fn card(name: &str, index: u32) -> Card {
         Card { name: name.to_string(), index, family: Family::V4 }

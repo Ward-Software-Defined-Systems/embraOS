@@ -393,9 +393,9 @@ impl Responder {
         // What the asker says it holds, with at least half the time to
         // live, is not sent again (7.1).
         answers.retain(|ours| !message.answers.iter().any(|known| known.name == ours.name && known.data.canonical() == ours.data.canonical() && known.ttl >= ours.ttl / 2));
-        answers.dedup();
+        once(&mut answers);
         additional.retain(|r| !answers.contains(r));
-        additional.dedup();
+        once(&mut additional);
         if answers.is_empty() {
             return Vec::new();
         }
@@ -431,6 +431,19 @@ impl Responder {
         }
         self.cards.iter().map(|card| Send { card: card.index, to: To::Group, message: self.announcement(card, Some(0)) }).collect()
     }
+}
+
+/// Keeps the first of each record: two services that point at the host
+/// bring its addresses twice, and two questions can find one record twice.
+fn once(records: &mut Vec<Record>) {
+    let mut kept: Vec<Record> = Vec::with_capacity(records.len());
+    records.retain(|record| {
+        let first = !kept.contains(record);
+        if first {
+            kept.push(record.clone());
+        }
+        first
+    });
 }
 
 #[cfg(test)]
@@ -666,6 +679,24 @@ mod tests {
         // The service types are listed (RFC 6763 9).
         let listed = r.arrived(Time(5_000), 2, asker(40_000), &query(vec![(services(), TYPE_PTR, false)]));
         assert_eq!(listed[0].message.answers[0].data, Rdata::Ptr(service_type()));
+    }
+
+    /// An answer names each record once: the host's addresses that both
+    /// consoles' records bring along, and a record two questions find.
+    #[test]
+    fn an_answer_names_each_record_once() {
+        let mut r = running();
+        r.arrived(Time(4_000), 2, asker(5353), &query(vec![(service_type(), TYPE_PTR, false)]));
+        let reply = &run(&mut r, 4_000, 4_200)[0].1.message;
+        for record in reply.answers.iter().chain(&reply.additional) {
+            assert_eq!(reply.answers.iter().chain(&reply.additional).filter(|other| *other == record).count(), 1, "{record:?} in {reply:?}");
+        }
+        assert!(reply.additional.iter().any(|r| matches!(r.data, Rdata::A(_))), "the host's address is there, once");
+        let both = r.arrived(Time(6_000), 2, asker(40_000), &query(vec![(host(), TYPE_A, false), (host(), TYPE_AAAA, false), (host(), TYPE_ANY, false)]));
+        let answers = &both[0].message.answers;
+        for record in answers {
+            assert_eq!(answers.iter().filter(|other| *other == record).count(), 1, "{record:?} in {answers:?}");
+        }
     }
 
     #[test]
