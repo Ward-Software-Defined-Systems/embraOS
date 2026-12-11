@@ -121,12 +121,30 @@ fn refused(why: impl std::fmt::Display) -> rustls::Error {
     rustls::Error::General(why.to_string())
 }
 
+/// A chain that does not verify, as TLS says it: one that fails on its
+/// dates is rustls's own date error, so that a call can tell it apart.
+fn chain_refused(e: chain::ChainError) -> rustls::Error {
+    match e {
+        chain::ChainError::Dates(why) if why.contains("NotValidYet") => rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet),
+        chain::ChainError::Dates(_) => rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+        other => refused(other),
+    }
+}
+
+/// Whether a call failed on the other end's certificate's dates, by this
+/// machine's clock.
+pub fn refused_for_dates(e: &anyhow::Error) -> bool {
+    let dates = |e: &rustls::Error| matches!(e, rustls::Error::InvalidCertificate(rustls::CertificateError::Expired | rustls::CertificateError::NotValidYet));
+    // The handshake's error is the stream's, with rustls's inside it.
+    e.chain().any(|cause| cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref).and_then(|inner| inner.downcast_ref::<rustls::Error>()).is_some_and(dates))
+}
+
 impl Verifier {
     fn check(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], now: UnixTime) -> Result<(), rustls::Error> {
         match &self.whom {
-            Whom::Pinned(pins) => chain::verify(end_entity.as_ref(), &[], pins, now.as_secs()).map(|_| ()).map_err(refused),
+            Whom::Pinned(pins) => chain::verify(end_entity.as_ref(), &[], pins, now.as_secs()).map(|_| ()).map_err(chain_refused),
             Whom::Candidate => match intermediates {
-                [ca] => chain::candidate(end_entity.as_ref(), ca.as_ref(), now.as_secs()).map(|_| ()).map_err(refused),
+                [ca] => chain::candidate(end_entity.as_ref(), ca.as_ref(), now.as_secs()).map(|_| ()).map_err(chain_refused),
                 _ => Err(refused("a candidate shows its certificate and its CA's, and nothing else")),
             },
         }
@@ -375,6 +393,20 @@ pub(crate) mod test_support {
         pub(crate) fn peer(&self) -> Leaf {
             self.leaf(&[ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth])
         }
+
+        /// A swarm certificate of this CA good from `from` to `to` alone.
+        pub(crate) fn peer_dated(&self, from: (i32, u8, u8), to: (i32, u8, u8)) -> Leaf {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let mut name = DistinguishedName::new();
+            name.push(DnType::CommonName, "embra-swarmd");
+            params.distinguished_name = name;
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+            params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+            params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
+            let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+            Leaf::new(cert.pem().as_bytes(), key.serialize_pem().as_bytes(), self.pem.as_bytes()).unwrap()
+        }
     }
 
     pub(crate) fn now_secs() -> u64 {
@@ -449,6 +481,30 @@ mod tests {
         // A machine that is called as a member it does not pin is called by nobody.
         let (dialled, _) = link(&first, &second, Some(5)).await;
         assert_eq!(dialled.unwrap_err().to_string(), "that machine is no member");
+    }
+
+    /// A member whose certificate is not good by the caller's clock (its
+    /// clock is ahead, and its certificate begins after the caller's now;
+    /// or one that ended) is refused, and the call says it was for the
+    /// certificate's dates. A refusal for another reason says nothing of
+    /// dates.
+    #[tokio::test]
+    async fn a_call_refused_for_the_other_ends_dates_says_so() {
+        let (embra, aspen) = (Ca::new("Embra"), Ca::new("Aspen"));
+        let first = tls_of(embra.peer());
+        first.set_members(&[(1, aspen.der())]);
+        for (dated, what, said) in [(aspen.peer_dated((2099, 1, 1), (2100, 1, 1)), "not begun", "NotValidYet"), (aspen.peer_dated((2020, 1, 1), (2021, 1, 1)), "ended", "Expired")] {
+            let second = tls_of(dated);
+            second.set_members(&[(0, embra.der())]);
+            let (dialled, _) = link(&first, &second, Some(1)).await;
+            let refused = dialled.unwrap_err();
+            assert!(refused_for_dates(&refused), "{what}: {refused:#}");
+            assert!(format!("{refused:#}").contains(said), "the log says which: {refused:#}");
+        }
+        let second = tls_of(Ca::new("Stranger").peer());
+        second.set_members(&[(0, embra.der())]);
+        let (dialled, _) = link(&first, &second, Some(1)).await;
+        assert!(!refused_for_dates(&dialled.unwrap_err()), "another key");
     }
 
     /// A certificate of a CA that no member has is refused on a member's

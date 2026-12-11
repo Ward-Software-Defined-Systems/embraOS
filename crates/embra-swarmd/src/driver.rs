@@ -82,8 +82,9 @@ pub enum Input {
     /// call it answers, when this machine made it.
     LinkUp { stream: Box<Stream>, peer: Peer, from: Endpoint, dialled: Option<DialTo> },
     /// A call came to nothing; the first place where the connection was
-    /// made and the handshake failed, when one was.
-    DialFailed(DialTo, Option<Endpoint>),
+    /// made and the handshake failed, when one was, and whether a
+    /// handshake failed on the other end's certificate's dates.
+    DialFailed(DialTo, Option<Endpoint>, bool),
     Persisted { author: usize, seq: u64 },
     StoreFailed(String),
     /// This start's certificate, and when it ends.
@@ -386,7 +387,7 @@ impl Driver {
         }
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
-            let mut answered = None;
+            let (mut answered, mut dates) = (None, false);
             for place in reach {
                 let Some(address) = address_of(&place) else { continue };
                 let Ok(Ok(tcp)) = tokio::time::timeout(CALL_WITHIN, TcpStream::connect(address)).await else { continue };
@@ -405,12 +406,13 @@ impl Driver {
                     }
                     Ok(Err(e)) => {
                         tracing::debug!(%address, error = %format!("{e:#}"), "a call was answered and no link came of it");
+                        dates |= crate::tls::refused_for_dates(&e);
                         answered.get_or_insert(place);
                     }
                     Err(_) => tracing::debug!(%address, "a call's handshake took too long"),
                 }
             }
-            let _ = inputs.send(Input::DialFailed(to, answered)).await;
+            let _ = inputs.send(Input::DialFailed(to, answered, dates)).await;
         });
     }
 
@@ -576,9 +578,9 @@ impl Driver {
                 self.with_node(|node, now, wall, outs| node.datagram(now, wall, &from, &bytes, outs));
             }
             Input::LinkUp { stream, peer, from, dialled } => self.link_up(*stream, peer, from, dialled),
-            Input::DialFailed(to, answered) => {
+            Input::DialFailed(to, answered, dates) => {
                 self.calling.remove(&call_key(to));
-                self.with_node(|node, _, _, _| node.dial_failed(to, answered));
+                self.with_node(|node, _, _, _| node.dial_failed(to, answered, dates));
             }
             Input::Persisted { author, seq } => {
                 self.with_node(|node, now, wall, outs| node.persisted(now, wall, author, seq, outs));

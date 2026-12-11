@@ -412,6 +412,28 @@ pub fn clock_word(minutes: i32) -> Option<String> {
     }
 }
 
+/// What the page says of an epoch the brain says goes on, when nothing of
+/// it is on this machine: its swarm directory was lost.
+pub fn lost_word(epoch: &str) -> String {
+    format!(
+        "Epoch {epoch} is not on this machine any more: its swarm directory was lost. A member of the epoch hands it back once this machine has been unheard for five minutes, and this instance reads its own log back before it takes part again. Putting it away lets it go."
+    )
+}
+
+/// What the page says of an epoch this machine took back from `from`
+/// after its swarm directory was lost, and while it reads its own log back.
+pub fn taken_back_word(from: &str, reading: bool) -> String {
+    if reading {
+        format!("Taken back from {from} after this machine's swarm directory was lost: this instance reads its own log back from the members, and writes nothing and takes no swarm turn until it has.")
+    } else {
+        format!("Taken back from {from} after this machine's swarm directory was lost.")
+    }
+}
+
+/// What a member's card says when this machine's last call to it failed on
+/// its certificate's dates.
+pub const DATES_REFUSED: &str = "Its certificate is not good by this machine's clock: one of the two clocks is off.";
+
 pub fn peer_word(standing: PeerStanding) -> &'static str {
     match standing {
         PeerStanding::Found => "heard; not open to an invitation",
@@ -799,6 +821,16 @@ mod tests {
         assert_eq!(clock_word(3).as_deref(), Some("its clock is 3 min ahead of this machine's"));
         assert_eq!(clock_word(-1).as_deref(), Some("its clock is 1 min behind this machine's"));
         assert_eq!(clock_word(i32::MIN).as_deref(), Some("its clock is 2147483648 min behind this machine's"));
+    }
+
+    /// An epoch lost here, and one taken back, are said in the page's own
+    /// words: what comes next, and what the operator may do.
+    #[test]
+    fn a_lost_epoch_and_one_taken_back_are_said_with_what_comes_next() {
+        assert!(lost_word("3f9a1c2e77b0").starts_with("Epoch 3f9a1c2e77b0 is not on this machine any more: its swarm directory was lost. A member of the epoch hands it back once this machine has been unheard for five minutes"));
+        assert!(lost_word("3f9a1c2e77b0").ends_with("Putting it away lets it go."));
+        assert_eq!(taken_back_word("Aspen", false), "Taken back from Aspen after this machine's swarm directory was lost.");
+        assert!(taken_back_word("Aspen", true).ends_with("writes nothing and takes no swarm turn until it has."));
     }
 
     #[test]

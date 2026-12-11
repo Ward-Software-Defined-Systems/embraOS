@@ -133,6 +133,19 @@ fn a_click_on_the_picture_focuses_a_members_card_and_goes_nowhere() {
     assert!(crate::theme_contract::CSS.contains(".sw-member:focus { outline: 2px solid var(--focus); outline-offset: 2px; }"));
 }
 
+/// The page says what the service says of a lost epoch, of one taken
+/// back, and of a member whose certificate is not good by this machine's
+/// clock, in the words the page's model holds (`swarm_page`).
+#[test]
+fn the_page_says_a_lost_epoch_one_taken_back_and_a_certificates_dates() {
+    let source = |name: &str| code(&sources().into_iter().find(|(file, _)| file == name).unwrap_or_else(|| panic!("{name}")).1);
+    let open = source("swarm/open.rs");
+    assert!(open.contains("(!this.lost.is_empty()).then(|| embra_tools_core::swarm_page::lost_word(&this.lost))"));
+    let epoch = source("swarm/epoch.rs");
+    assert!(epoch.contains("epoch.taken_from.map(|from| (from, epoch.reading_log))") && epoch.contains("taken_back_word(&name_of(members, from), reading)"));
+    assert!(epoch.contains("{member.dates_refused.then(|| view! { <p class=\"sw-bad\">{DATES_REFUSED}</p> })}"));
+}
+
 /// The display console draws no list or picker a control opens (its
 /// launcher has none), so the page is made of buttons and plain fields.
 #[test]

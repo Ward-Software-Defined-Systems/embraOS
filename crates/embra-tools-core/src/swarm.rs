@@ -143,6 +143,11 @@ pub struct This {
     /// It leads and hears no majority: it sends nothing a leader alone
     /// may send.
     pub held: bool,
+    /// The epoch its brain says goes on, by its id as shown, when nothing
+    /// of it is on this machine: its swarm directory was lost. Empty for
+    /// none.
+    #[serde(default)]
+    pub lost: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +205,14 @@ pub struct Epoch {
     pub end: End,
     /// What the leader or the operator said of the end.
     pub reason: Text,
+    /// The member this machine took the epoch back from, after its swarm
+    /// directory was lost.
+    #[serde(default)]
+    pub taken_from: Option<u32>,
+    /// It reads its own log back from the members: it writes nothing and
+    /// takes no swarm turn until it has.
+    #[serde(default)]
+    pub reading_log: bool,
 }
 
 /// How an epoch ended.
@@ -238,6 +251,10 @@ pub struct Member {
     pub says_gone: bool,
     /// Its log has two histories: nothing it writes is in effect.
     pub forked: bool,
+    /// This machine's last call to it failed on its certificate's dates,
+    /// by this machine's clock: one of the two clocks is off.
+    #[serde(default)]
+    pub dates_refused: bool,
     /// Its soul's judgment of the charter, as its acceptance carries it.
     pub verdict: Option<VerdictView>,
 }
@@ -914,7 +931,7 @@ mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: Phase::Running,
-            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false },
+            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new() },
             peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000 }],
             epoch: Some(Epoch {
                 id: "0303".into(),
@@ -928,6 +945,8 @@ mod tests {
                 ended_ms: 0,
                 end: End::None,
                 reason: Text::default(),
+                taken_from: None,
+                reading_log: false,
             }),
             members: vec![Member {
                 n: 1,
@@ -942,6 +961,7 @@ mod tests {
                 paused: false,
                 says_gone: false,
                 forked: false,
+                dates_refused: false,
                 verdict: Some(verdict()),
             }],
             invitations: vec![Invitation {
@@ -1011,11 +1031,11 @@ mod tests {
         let verdict = r#"{"word":"allow","reason":{"text":"Within what this soul allows.","bytes":29,"cut":false},"lines":[{"text":"I keep my operator's data.","bytes":26,"cut":false}],"judge":"anthropic claude"}"#;
         let expected = [
             r#"{"t":"snapshot","seq":41,"now_ms":1784505600000,"phase":"running","#,
-            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false},"#,
+            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":""},"#,
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
-            r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false}},"#,
-            r#""members":[{"n":1,"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","turns_hour":3,"seen_ms":1784505599500,"clock_min":0,"paused":false,"says_gone":false,"forked":false,"verdict":"#,
+            r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false},"#,
+            r#""members":[{"n":1,"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","turns_hour":3,"seen_ms":1784505599500,"clock_min":0,"paused":false,"says_gone":false,"forked":false,"dates_refused":false,"verdict":"#,
             verdict,
             r#"}],"#,
             r#""invitations":[{"peer":"a1","name":"Aspen","address":"192.0.2.111","code":"042917","asks_code":false,"standing":"accepted","verdict":"#,
@@ -1039,7 +1059,7 @@ mod tests {
             (
                 SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default(), note: text("voided") },
                 [
-                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false},"#,
+                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":""},"#,
                     r#""epoch":null,"charter":{"text":"","bytes":0,"cut":false},"note":{"text":"voided","bytes":6,"cut":false}}"#,
                 ]
                 .concat(),

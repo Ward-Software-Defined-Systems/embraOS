@@ -177,6 +177,10 @@ pub fn Open() -> impl IntoView {
         <div class="sw-cols">
             <div class="sw-col">
                 <ThisCard this=this />
+                // The epoch the brain says goes on, when nothing of it is on this machine.
+                {move || this.with(|this| (!this.lost.is_empty()).then(|| embra_tools_core::swarm_page::lost_word(&this.lost))).map(|said| view! {
+                    <section class="sw-card"><p class="sw-note">{said}</p></section>
+                })}
                 {move || (!note.get().is_empty()).then(|| view! {
                     <section class="sw-card"><p class="sw-note">{embra_tools_core::swarm_page::NOTE_LEAD}" "{note.get()}</p></section>
                 })}

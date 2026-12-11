@@ -174,6 +174,9 @@ struct Run {
     taken_back: Option<u32>,
     /// The members whose calls were answered and refused, by member.
     returns: BTreeMap<usize, Return>,
+    /// The members this machine's last call to failed on their
+    /// certificate's dates by this machine's clock.
+    dates: BTreeSet<usize>,
 }
 
 /// What the watchers were last told.
@@ -438,6 +441,7 @@ impl Node {
             kept: (0, 0),
             taken_back: None,
             returns: BTreeMap::new(),
+            dates: BTreeSet::new(),
         }));
         Ok(())
     }
@@ -627,6 +631,7 @@ impl Node {
             return;
         };
         self.links.insert(link, Linked::Member);
+        run.dates.remove(&member);
         let mut outs = Vec::new();
         run.member.link_up(now, link, member, &mut outs);
         let fps = run.fps.clone();
@@ -713,8 +718,10 @@ impl Node {
 
     /// A call did not come about. `answered` is the first place where the
     /// connection was made and the handshake failed: a time that ran out is
-    /// no refusal.
-    pub fn dial_failed(&mut self, to: DialTo, answered: Option<Endpoint>) {
+    /// no refusal. `dates`: a handshake failed on the other end's
+    /// certificate's dates, by this machine's clock; that member's row says
+    /// so until a link to it is made.
+    pub fn dial_failed(&mut self, to: DialTo, answered: Option<Endpoint>, dates: bool) {
         match to {
             DialTo::Candidate(token) => {
                 self.lobby.dial_failed(token);
@@ -732,6 +739,13 @@ impl Node {
                 }
             }
             DialTo::Member(member) => {
+                if let Some(run) = &mut self.run {
+                    if dates {
+                        run.dates.insert(member);
+                    } else {
+                        run.dates.remove(&member);
+                    }
+                }
                 if let (Some(place), Some(run)) = (answered, &mut self.run) {
                     match run.returns.get_mut(&member) {
                         Some(back) => back.place = place,
@@ -1357,6 +1371,7 @@ impl Node {
                     forked: member.is_forked(index),
                     clearance: sealed.answers.get(index).and_then(Option::as_ref).map(|answer| answer.clearance.clone()),
                     clock_ahead_min,
+                    dates_refused: run.dates.contains(&index),
                 }
             })
             .collect()
@@ -1647,7 +1662,7 @@ mod tests {
                                     break;
                                 }
                                 if !made && let Some(node) = self.nodes[machine].as_mut() {
-                                    node.dial_failed(to, answered);
+                                    node.dial_failed(to, answered, false);
                                 }
                             }
                             (DialTo::Candidate(token), Some(target)) => {
@@ -1666,7 +1681,7 @@ mod tests {
                             }
                             (to, _) => {
                                 if let Some(node) = self.nodes[machine].as_mut() {
-                                    node.dial_failed(to, None);
+                                    node.dial_failed(to, None, false);
                                 }
                             }
                         }
@@ -2842,6 +2857,28 @@ mod tests {
     /// A member's row says how far its clock is from this machine's, in
     /// whole minutes toward zero, and nothing within a minute; and nothing
     /// of a member that is not heard.
+    /// A call to a member that failed on its certificate's dates, by this
+    /// machine's clock, is said on that member's row: one of the two
+    /// clocks is off. Once a link to it is made, the row says it no more.
+    #[test]
+    fn a_call_refused_for_a_certificates_dates_is_said_on_that_members_row() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let row = |town: &Town| town.snapshot(0).members.iter().find(|row| row.member == 2).map(|row| row.dates_refused);
+        assert_eq!(row(&town), Some(false));
+        town.nodes[0].as_mut().unwrap().dial_failed(DialTo::Member(2), Some(reach_of(2)), true);
+        assert_eq!(row(&town), Some(true));
+        town.nodes[0].as_mut().unwrap().dial_failed(DialTo::Member(2), None, false);
+        assert_eq!(row(&town), Some(false), "a call that failed for another reason says nothing of the dates");
+        town.nodes[0].as_mut().unwrap().dial_failed(DialTo::Member(2), Some(reach_of(2)), true);
+        let links: Vec<LinkId> = town.links.iter().filter(|(_, ends)| ((ends.0, ends.1) == (0, 2) || (ends.0, ends.1) == (2, 0)) && ends.2).map(|(link, _)| *link).collect();
+        for link in links {
+            town.drop_link(link);
+        }
+        town.run(10_000);
+        assert_eq!(row(&town), Some(false), "a link was made again");
+    }
+
     #[test]
     fn a_members_row_says_its_clock_in_whole_minutes_and_nothing_within_one() {
         let mut town = Town::formed(3);

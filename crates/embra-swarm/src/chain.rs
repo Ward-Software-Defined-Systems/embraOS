@@ -31,6 +31,9 @@ pub enum ChainError {
     /// both, at the time asked. The reason is the verifier's for the last
     /// pin it tried.
     NotVerified(String),
+    /// It chains to the last pin tried, and is not good at the time asked:
+    /// it ended, or has not begun, by the verifier's clock.
+    Dates(String),
 }
 
 impl std::fmt::Display for ChainError {
@@ -38,6 +41,7 @@ impl std::fmt::Display for ChainError {
         match self {
             ChainError::NotACertificate(why) => write!(f, "not a certificate: {why}"),
             ChainError::NotVerified(why) => write!(f, "the certificate chains to no admitted machine's key: {why}"),
+            ChainError::Dates(why) => write!(f, "the certificate is not good by this machine's clock: {why}"),
         }
     }
 }
@@ -104,13 +108,17 @@ pub fn verify(leaf: &[u8], intermediates: &[&[u8]], pins: &[Pin], wall_secs: u64
     let parsed = EndEntityCert::try_from(&der).map_err(|e| ChainError::NotACertificate(format!("{e:?}")))?;
     let intermediates: Vec<CertificateDer<'_>> = intermediates.iter().map(|der| CertificateDer::from(*der)).collect();
     let mut last = String::from("no machine is admitted");
+    let mut dates = false;
     for (index, pin) in pins.iter().enumerate() {
         match verifies(&parsed, &intermediates, &pin.anchor, wall_secs) {
             Ok(()) => return Ok(index),
-            Err(e) => last = format!("{e:?}"),
+            Err(e) => {
+                dates = matches!(e, webpki::Error::CertExpired { .. } | webpki::Error::CertNotValidYet { .. });
+                last = format!("{e:?}");
+            }
         }
     }
-    Err(ChainError::NotVerified(last))
+    Err(if dates { ChainError::Dates(last) } else { ChainError::NotVerified(last) })
 }
 
 /// A machine that is not admitted yet shows its certificate and its CA's.
@@ -446,7 +454,7 @@ mod tests {
         let (ended, _key) = ca.leaf_dated(&[ServerAuth, ClientAuth], &["localhost"], (2026, 1, 1), (2026, 2, 1));
         let (to_come, _key) = ca.leaf_dated(&[ServerAuth, ClientAuth], &["localhost"], (2027, 1, 1), (2028, 1, 1));
         for (leaf, what) in [(&ended, "ended"), (&to_come, "not begun")] {
-            let Err(ChainError::NotVerified(why)) = verify(leaf, &[], &pins, NOW) else { panic!("{what}: refused") };
+            let Err(ChainError::Dates(why)) = verify(leaf, &[], &pins, NOW) else { panic!("{what}: refused for its dates") };
             assert!(why.contains("Expired") || why.contains("NotValidYet"), "{what}: {why}");
         }
         assert_eq!(verify(&ended, &[], &pins, NOW - 190 * 86_400), Ok(0), "good by a clock inside its dates");

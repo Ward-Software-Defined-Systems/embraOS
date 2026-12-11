@@ -108,6 +108,7 @@ fn this(this: Option<wire::ThisMachine>, address: &dyn Fn(u32) -> String) -> Thi
         n: this.member,
         open: this.open,
         held: this.held,
+        lost: epoch_id(&this.lost_epoch),
     }
 }
 
@@ -175,6 +176,7 @@ fn member(row: wire::MemberRow) -> Member {
         paused: row.paused,
         says_gone: row.says_gone,
         forked: row.forked,
+        dates_refused: row.dates_refused,
         verdict: verdict(row.clearance),
     }
 }
@@ -276,6 +278,8 @@ fn epoch(info: Option<wire::EpochInfo>, charter: Option<&wire::Charter>) -> Opti
             ended_ms: info.ended_ms,
             end: end(info.end),
             reason: shown(&info.reason, REASON_MAX),
+            taken_from: info.taken_back.map(|taken| taken.from),
+            reading_log: info.taken_back.is_some_and(|taken| !taken.whole),
         });
     }
     let charter = charter?;
@@ -463,6 +467,7 @@ pub(crate) mod tests {
             seen_ms: 1_784_505_599_000,
             says_gone: false,
             forked: false,
+            dates_refused: n == 2,
             clearance: clearance(if n == 2 { wire::Verdict::Unjudged } else { wire::Verdict::Allow }),
             clock_ahead_min: if n == 2 { -3 } else { 0 },
         };
@@ -546,7 +551,7 @@ pub(crate) mod tests {
     fn a_snapshot_of_the_service_is_the_pages_snapshot() {
         let page = snapshot_of(running());
         assert_eq!((page.seq, page.now_ms, page.phase), (41, 1_784_505_600_000, Phase::Running));
-        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false });
+        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new() });
         assert_eq!(page.peers, [Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500 }]);
         let epoch = page.epoch.as_ref().unwrap();
         assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.term, epoch.bound), ("3f9a1c2e77b0", "atlas", 0, &[0, 1, 2][..], 1, 12));
@@ -557,6 +562,15 @@ pub(crate) mod tests {
         assert_eq!(rows, [(0, "Embra", Role::Leader, Link::Own, Doing::Turn, 0), (1, "Aspen", Role::Member, Link::Up, Doing::Tool, 1), (2, "Cerulean", Role::Member, Link::Lost, Doing::Away, 2)]);
         assert_eq!(page.members[1].id, "a1".repeat(32));
         assert_eq!(page.members.iter().map(|member| member.clock_min).collect::<Vec<_>>(), [0, 0, -3], "how far each member's clock is, in whole minutes");
+        assert_eq!(page.members.iter().map(|member| member.dates_refused).collect::<Vec<_>>(), [false, false, true], "a call refused for a certificate's dates");
+        assert_eq!((epoch.taken_from, epoch.reading_log), (None, false));
+        // A machine that took its epoch back, and reads its log back; and one whose files are gone.
+        let mut taken = running();
+        taken.epoch.as_mut().unwrap().taken_back = Some(wire::TakenBack { from: 1, whole: false });
+        assert_eq!(snapshot_of(taken).epoch.map(|epoch| (epoch.taken_from, epoch.reading_log)), Some((Some(1), true)));
+        let mut lost = running();
+        lost.this.as_mut().unwrap().lost_epoch = vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0];
+        assert_eq!(snapshot_of(lost).this.lost, "3f9a1c2e77b0");
         let verdict = page.members[1].verdict.as_ref().unwrap();
         assert_eq!((verdict.word, verdict.reason.text.as_str(), verdict.lines[0].text.as_str(), verdict.judge.as_str()), (VerdictWord::Allow, "Within what this soul allows.", "I keep my operator's data.", "anthropic claude"));
         assert_eq!(page.members[2].verdict.as_ref().unwrap().word, VerdictWord::Unjudged, "a member nobody judged for is shown as that");

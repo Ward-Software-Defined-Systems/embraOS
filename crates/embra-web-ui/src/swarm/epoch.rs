@@ -4,7 +4,8 @@
 
 use embra_tools_core::swarm::{BUILT_IN_KINDS, Epoch as EpochFacts, FrameView, Link, Member, Phase, Role, Task, This, WireRow, kind_classes, kind_number};
 use embra_tools_core::swarm_page::{
-    Control, Layout, clock_word, controls, doing_word, end_word, expel_ask, link_word, may_expel, name_of, phase_word, role_word, span, task_word, to_whom, verdict_word,
+    Control, DATES_REFUSED, Layout, clock_word, controls, doing_word, end_word, expel_ask, link_word, may_expel, name_of, phase_word, role_word, span, taken_back_word, task_word, to_whom,
+    verdict_word,
 };
 use leptos::prelude::*;
 
@@ -77,6 +78,7 @@ fn member_card(member: Member, this: &This, bound: u32, can: &[String], page: Pa
             {member.paused.then(|| view! { <p class="sw-note">"Its operator holds its swarm turns."</p> })}
             {member.says_gone.then(|| view! { <p class="sw-note">"It says the leader is gone."</p> })}
             {member.forked.then(|| view! { <p class="sw-bad">"Its log has two histories: nothing it writes is in effect."</p> })}
+            {member.dates_refused.then(|| view! { <p class="sw-bad">{DATES_REFUSED}</p> })}
             {expel}
         </li>
     }
@@ -236,6 +238,11 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                     _ => None,
                 }
                 .map(|line| view! { <p class="sw-note">{line}</p> })}
+                // An epoch taken back after this machine's swarm directory was lost, from whom.
+                {move || epoch.get().and_then(|epoch| epoch.taken_from.map(|from| (from, epoch.reading_log))).map(|(from, reading)| {
+                    let said = members.with(|members| taken_back_word(&name_of(members, from), reading));
+                    view! { <p class="sw-note">{said}</p> }
+                })}
                 {move || this.with(|this| this.held).then(|| view! {
                     <p class="sw-bad">"This instance leads and hears no majority of the members: it sends nothing a leader alone may send until it hears one again."</p>
                 })}

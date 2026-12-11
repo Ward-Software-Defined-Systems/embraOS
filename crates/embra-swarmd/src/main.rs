@@ -119,8 +119,13 @@ mod tests {
         /// 0), and whose brain says its open session goes on in the epoch
         /// `epoch_open` names (none when empty).
         async fn start_with(dir: PathBuf, name: &str, ca: &Ca, link_port: u16, epoch_open: Vec<u8>) -> Self {
+            Self::start_leaf(dir, name, ca.peer(), link_port, epoch_open).await
+        }
+
+        /// The same, with the certificate this start shows.
+        async fn start_leaf(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-            let leaf = Arc::new(ca.peer());
+            let leaf = Arc::new(leaf);
             let data_dir = dir.clone();
             // The sockets are the service's runtime's: bound on it.
             let bound = runtime.spawn(async move {
@@ -413,6 +418,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_service_whose_brain_attaches_again_naming_the_epoch_takes_it_back_then() {
         lose_the_third("reattached", Named::Reattached).await;
+    }
+
+    /// A member whose certificate is not good by this machine's clock (it
+    /// started again with one that begins in 2099: its clock is ahead, as
+    /// this machine sees it) is said so on its row: this machine's calls to
+    /// it fail on the certificate's dates.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_whose_certificate_is_not_good_by_this_clock_is_said_so_on_its_row() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("dates", name, ca).await);
+        }
+        form(&mut machines).await;
+        assert!(!machines[0].snapshot().await.members[1].dates_refused);
+        let port = machines[1].link_port;
+        let dir = machines.pop().unwrap().stop();
+        machines[0].until("the leader hears it no longer", |s| s.members[1].link == MemberLink::Lost as i32).await;
+        let _again = Machine::start_leaf(dir, "Aspen", cas[1].peer_dated((2099, 1, 1), (2100, 1, 1)), port, Vec::new()).await;
+        machines[0].until("its row says its certificate is not good by this machine's clock", |s| s.members[1].dates_refused).await;
     }
 
     /// An epoch that was over is over when the service starts again, with
