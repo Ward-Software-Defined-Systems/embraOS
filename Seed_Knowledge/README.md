@@ -2,7 +2,7 @@
 
 Curated packs of knowledge-graph nodes and edges that the brain loads into
 the **live** knowledge collections (`memory.semantic` / `memory.procedural`
-+ `memory.edges`) on every boot. Four packs ship committed: `embraos-core` is
++ `memory.edges`) on every boot. Five packs ship committed: `embraos-core` is
 the OS knowing itself (boot chain, the clock, the network with `/network` and
 Wi-Fi, services, storage model, the two OS
 slots with updates, backups and installation, trust/soul mechanics, the
@@ -12,10 +12,13 @@ volatile counters deliberately excluded in favor of live-source pointers), `embr
 teaches an instance how its own memory works, `embraos-guardian` is
 the Guardian tool-authoring reference (the sandbox contract, the vendored
 guest APIs, and the pitfalls where general Rust training conflicts with
-the scoped `no_std` environment), and `embraos-git` covers self-hosted
+the scoped `no_std` environment), `embraos-git` covers self-hosted
 git servers (how a private CA becomes trusted, from the image's
 certificates and the `/embra/state/ca-certificates/` drop-in that `/ca import` fills, `/git-token` per-host
-auth, the `gl_*` GitLab tools, and the TLS/auth/DNS diagnosis flow);
+auth, the `gl_*` GitLab tools, and the TLS/auth/DNS diagnosis flow), and
+`embraos-swarm` covers embraOS-Epoch-Swarm (experimental: what an epoch
+is, how its members speak, who may join one, and three procedures, a
+member's work, the leader's, and the operator's commands in order);
 operators can ship their own packs the same way. This is the `Imported_Intelligence/` pattern applied to
 knowledge instead of identity — packs are **mutable knowledge**, never
 sealed, and never touch `identity.graph`.
@@ -134,7 +137,7 @@ applied):
   a pack without one of the two is refused whole, with the reason in the
   brain's log.
 - **Edges** start at a node of the pack that lists them (`src`). `dst` is a
-  node of the same pack or of another pack that is loaded: the four
+  node of the same pack or of another pack that is loaded: the five
   committed packs link into one another this way. An edge whose `dst` no
   loaded pack provides is not written, and the boot journal names it at
   every boot — the pack it points into is not installed, or the id is
@@ -165,7 +168,7 @@ Every committed pack in this folder is parsed and validated by the test
 so `cargo test` fails before an invalid pack can ship in an image. Two more
 tests read the committed packs together:
 `every_edge_of_the_committed_packs_ends_at_a_committed_node`, and
-`the_committed_packs_are_one_connected_graph` — every node of the four
+`the_committed_packs_are_one_connected_graph` — every node of the five
 packs is reachable from every other through the edges the packs list, so a
 fresh instance boots with its seed knowledge in one piece. A node added
 without an edge to the rest fails that test. A fourth,
