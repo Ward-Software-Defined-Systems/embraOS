@@ -62,10 +62,10 @@ Options, none taken: decay `same_session`/`temporal` weights with age and prune 
 
 The certificate `embra-trustd` mints for `embra-web` names the machine as its network sees it: `localhost`, the machine's name, the loopback addresses and every private address a card holds (`embra_boot::names::leaf_names`). It is minted again when those change, and the certificate of the CA that signs it is handed out at `/api/ca.crt` for a browser to import once ([QUICK-START.md](BUILD/QUICK-START.md), The web console's certificate). Four things stay outside it.
 
-- **A name with a domain.** A browser pointed at `axiom.lan`, the name a router's DNS serves for the machine, is shown a certificate that names `axiom`. The machine's domain is the network's word (the lease's), not its own, and the CA's name constraints admit the names it was made with. mDNS (`embraos.local`) is deferred with the roadmap.
+- **A name with a domain.** A browser pointed at `orrery.lan`, the name a router's DNS serves for the machine, is shown a certificate that names `orrery`. The machine's domain is the network's word (the lease's), not its own, and the CA's name constraints admit the names it was made with. The one name with a domain the certificate carries is the machine's name under `.local`, while its operator has mDNS on (`/network mdns on`).
 - **A name a DHCP server assigns.** It is the machine's name and is not on the certificate: the CA would be issued again each time a network renamed the machine. `/network hostname <name>` makes a name the machine's own and the certificate's.
 - **A public address.** The CA signs for loopback, the private ranges and the link-local range alone, so a machine reached at a public address shows a certificate that does not name it. The limit is meant: the key in STATE cannot sign for a public name or address, whoever holds it.
-- **The import is by hand.** A browser trusts the CA after its operator imports the file, and after `/network hostname` issues the CA again, once more: a copy from before keeps the limits it had.
+- **The import is by hand.** A browser trusts the CA after its operator imports the file, and after `/network hostname` or `/network mdns on` issues the CA again, once more: a copy from before keeps the limits it had.
 
 ## The clock: an unauthenticated answer
 
