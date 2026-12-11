@@ -86,7 +86,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > no direct endpoint; with the gateway off, such a preset says so.
 > **[Routing the providers through the gateway →](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)**
 
-> **Local inference — model selection matters.** All 122 tools dispatch identically on
+> **Local inference — model selection matters.** All 125 tools dispatch identically on
 > every backend, but a locally-served model has to handle a large tool schema without
 > truncating or hallucinating calls, and plenty of otherwise-capable ones cannot. For
 > MoE models the number that matters is *active* parameters, not total: below ~27–49B
@@ -202,7 +202,7 @@ A minimal setup: accept the licence, say whether every console asks for a passph
 A six-phase guided setup (`UserConfiguration → IdentityFormation → SoulDefinition → InitialToolset → Confirmation → Complete`, `crates/embra-brain/src/learning/mod.rs:12–19`) walks through user profile, identity, values, and toolset — or, after the user-profile phase, offers importing a pre-built intelligence graph from `Imported_Intelligence/`. On approval the identity and values become a canonical IDENTITY+SOUL graph, serialized with `serde_json::to_string_pretty`, hashed with SHA-256, and the hash is written to `/embra/state/soul.sha256`. Subsequent boots verify the hash via `embra-trustd` and HALT on mismatch.
 
 ### 3. Persistent Terminal
-You're dropped into a conversational session — no shell, no command line. All interaction goes through the brain's 122-tool surface (workspace path-restricted, RFC 1918-restricted for SSH). By default the session is delivered through the **embra-web** console (xterm.js over a PTY→WebSocket bridge); `EMBRA_TUI=1` delivers it on the serial terminal instead.
+You're dropped into a conversational session — no shell, no command line. All interaction goes through the brain's 125-tool surface (workspace path-restricted, RFC 1918-restricted for SSH). By default the session is delivered through the **embra-web** console (xterm.js over a PTY→WebSocket bridge); `EMBRA_TUI=1` delivers it on the serial terminal instead.
 
 Sessions are named, stored in WardSONDB, and survive disconnection. Reconnect and the full history is restored with an auto-generated briefing on what changed while you were away.
 
@@ -219,7 +219,7 @@ embraOS is built on a 7-layer continuity architecture (descended from the OpenCl
 | **Invariant Kernel** | Sealed IDENTITY+SOUL graph — operator-defined values, constraints, purpose as nodes + relations (legacy instances: flat document). SHA-256 verified at every boot. | `soul.invariant` in WardSONDB; hash at `/embra/state/soul.sha256` |
 | **World-State Model** | Active session, current provider, in-flight tool calls, profile context. | `crates/embra-brain/src/brain/`, sessions in WardSONDB |
 | **Continuity Engine** | Health checks, restart policies with exponential backoff, soul verification gate. | `crates/embrad/src/{supervisor,reconcile}.rs` (5-second health checks) |
-| **Influence & Propagation** | Tool dispatch, LLM provider routing, Guardian dynamic-tool gateway. | `crates/embra-brain/src/{tools,provider,guardian}/`; 122 tools, 5 providers |
+| **Influence & Propagation** | Tool dispatch, LLM provider routing, Guardian dynamic-tool gateway. | `crates/embra-brain/src/{tools,provider,guardian}/`; 125 tools, 5 providers |
 | **Action Layer** | Tool calls that touch the world — filesystem, git, HTTP, SSH, cron. | `crates/embra-brain/src/tools/registry.rs` |
 | **Governance & Guardrails** | Soul injection into the system prompt, workspace path restriction, RFC 1918 SSH constraint, Guardian capability broker. | `crates/embra-brain/src/brain/prompts.rs`; tool-layer enforcement |
 | **Memory & Knowledge** | Session history + cross-session knowledge graph (entries / semantic / procedural / typed edges) with auto-enrichment on every turn (score ≥ 0.3 and a relevance floor). | `crates/embra-brain/src/knowledge/` |
@@ -231,8 +231,9 @@ The runtime services that implement those layers:
 | `wardsondb` | 8090 | Rust JSON document database. Holds soul, memory, knowledge graph, sessions, schedules, and Guardian tool definitions. |
 | `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y, service certs 1y). |
 | `embra-apid` | 50000 / 8443 | gRPC + REST gateway, proxies brain RPCs. |
-| `embra-brain` | 50002 | LLM runtime — provider abstraction, 122 tools, session manager, knowledge graph, Learning Mode. |
-| `embra-web` | 3345 | HTTPS web console (default UI); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
+| `embra-brain` | 50002 | LLM runtime — provider abstraction, 125 tools, session manager, knowledge graph, Learning Mode. |
+| `embra-web` | 3345, 3346 | HTTPS web console (default UI), and on its second port the swarm page (embraOS-Epoch-Swarm, experimental); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
+| `embra-swarmd` | 3346/udp, 3347, 50003 | The swarm service (embraOS-Epoch-Swarm, experimental), kept by embrad while the operator has the swarm switched on: a multicast group on which instances find each other, TLS links between the members of an epoch, and a loopback gRPC for the brain and the web console. Off by default. |
 | `udevd` | — | eudev, for the display console's keyboard and mouse. Not essential: a boot goes on without it. |
 | `embra-kiosk` | — | The display console: the web console rendered on the machine's own display by cog (WPE WebKit), drawn on the GPU where the image has a driver for the card (Mesa's for AMD's and Intel's, and for a virtual machine's own GPU where the hypervisor offers OpenGL; NVIDIA's own for NVIDIA's) and in software elsewhere. Started where the machine has a display; not essential. |
 | `embra-console` | — | Conversational TUI (serial; PTY-child of embra-web in default mode). |
@@ -242,7 +243,7 @@ The runtime services that implement those layers:
 
 embrad also keeps helper processes that are no services of this table: one `udhcpc` for each card on DHCP and one `wpa_supplicant` for each Wi-Fi card, started and stopped as the cards come and go, and one `llama-server` on the machine's loopback while a native model is kept loaded (experimental).
 
-Persistence is [WardSONDB](https://github.com/ward-software-defined-systems/wardsondb) — a Rust JSON document database, vendored into this workspace at `crates/wardsondb` as a deliberate in-tree fork (the upstream project continues independently). Soul, memory, knowledge graph, sessions, schedules, and Guardian dynamic-tool definitions are all WardSONDB collections; there is no config file to edit, and the few settings outside the database (the provider keys, the network's settings) are small files on STATE that the operator's commands write. A pluggable LLM provider abstraction routes the Brain through one of five backends — **Anthropic Claude**, **Google Gemini**, **Ollama**, **LM Studio**, or a **native model** on the machine itself (experimental) — chosen at first boot and switchable at runtime via `/provider`; all 122 tools work identically across every backend.
+Persistence is [WardSONDB](https://github.com/ward-software-defined-systems/wardsondb) — a Rust JSON document database, vendored into this workspace at `crates/wardsondb` as a deliberate in-tree fork (the upstream project continues independently). Soul, memory, knowledge graph, sessions, schedules, and Guardian dynamic-tool definitions are all WardSONDB collections; there is no config file to edit, and the few settings outside the database (the provider keys, the network's settings) are small files on STATE that the operator's commands write. A pluggable LLM provider abstraction routes the Brain through one of five backends — **Anthropic Claude**, **Google Gemini**, **Ollama**, **LM Studio**, or a **native model** on the machine itself (experimental) — chosen at first boot and switchable at runtime via `/provider`; all 125 tools work identically across every backend.
 
 Provider wire details, per-family reasoning controls, bearer storage, and the prompt-caching model: **[docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md)**.
 
@@ -258,7 +259,7 @@ The session model and keyboard shortcuts live in **[docs/OPERATIONS/OPERATION.md
 
 ## Tools
 
-embraOS ships **122 built-in tools** the intelligence invokes during conversation — spanning system status, memory and the cross-session knowledge graph, sessions, scheduling (reminders and cron jobs whose results the intelligence reads back and can act on), the filesystem (including atomic in-place patching, host-side file/tree copying, reading PDF, Office and OpenDocument files, and handing a file to the operator as a download), engineering / project management (git + GitHub + self-hosted GitLab), security / SSH, media (image, text-file and document input on every surface, image generation on Gemini or Higgsfield), the Guardian dynamic-tool gateway, and a question to the native model (`native_ask`). All 122 work identically across all five LLM providers. That includes reading the OS's own service logs (`system_logs`) — the intelligence can diagnose its own retrieval, memory, and service behavior from inside a session.
+embraOS ships **125 built-in tools** the intelligence invokes during conversation — spanning system status, memory and the cross-session knowledge graph, sessions, scheduling (reminders and cron jobs whose results the intelligence reads back and can act on), the filesystem (including atomic in-place patching, host-side file/tree copying, reading PDF, Office and OpenDocument files, and handing a file to the operator as a download), engineering / project management (git + GitHub + self-hosted GitLab), security / SSH, media (image, text-file and document input on every surface, image generation on Gemini or Higgsfield), the Guardian dynamic-tool gateway, and a question to the native model (`native_ask`). All 125 work identically across all five LLM providers. That includes reading the OS's own service logs (`system_logs`) — the intelligence can diagnose its own retrieval, memory, and service behavior from inside a session.
 
 The full per-tool catalog, plus the workspace-restriction, GitHub, and SSH safety notes: **[docs/OPERATIONS/TOOL-REFERENCE.md](docs/OPERATIONS/TOOL-REFERENCE.md)**.
 
@@ -277,7 +278,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Operation](docs/OPERATIONS/OPERATION.md)** | The session model, keyboard shortcuts, the console login, themes, fonts and accessibility, current limitations |
 | **[Command Reference](docs/OPERATIONS/COMMAND-REFERENCE.md)** | Every slash command |
 | **[Updates and Backups](docs/OPERATIONS/UPDATES-AND-BACKUPS.md)** | The two OS slots and GRUB's A/B state, in-OS backups and restores, the signed OS update, disk encryption |
-| **[Tool Reference](docs/OPERATIONS/TOOL-REFERENCE.md)** | All 122 built-in tools by category, plus workspace / GitHub / SSH safety notes |
+| **[Tool Reference](docs/OPERATIONS/TOOL-REFERENCE.md)** | All 125 built-in tools by category, plus workspace / GitHub / SSH safety notes |
 | **[System Design](docs/SYSTEM-DESIGN.md)** | The 7-layer continuity architecture, the boot chain and disk layout, network exposure and trust boundaries, the five LLM providers, reasoning controls, prompt caching |
 | **[Knowledge Graph](docs/MULTI-GRAPH/KNOWLEDGE-GRAPH.md)** | The cross-session memory graph — promotion at creation, link candidates, auto-derived edges, auto-enrichment, retrieval ranking, in-OS embeddings, the thirteen `knowledge_*` tools |
 | **[Identity Graph](docs/MULTI-GRAPH/IDENTITY-GRAPH.md)** | The sealed IDENTITY+SOUL graph — format, the Learning-Mode import, KG projection, prompt rendering, and the re-seal migration ceremony |
@@ -285,6 +286,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Recommended Local Models](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)** | Vetted models and server configuration for the Ollama / LM Studio backends |
 | **[Nemotron vs Qwen3.8 Benchmark](docs/LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md)** | A long-context benchmark: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and LM Studio |
 | **[Local AI Gateway](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)** | Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks |
+| **[Epoch Swarm](docs/OPERATIONS/EPOCH-SWARM.md)** | embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch — what an epoch is and needs, forming one, the swarm page, the work and its messages, who may join, a leader that is gone, what is kept |
 | **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the five models and what they need, a model's files, `/native`, the `native_ask` tool |
 | **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, and how to test it |
 | **[Guardian Tool Examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)** | Paste-ready dynamic-tool modules (embra-guardian-v1) |

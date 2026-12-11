@@ -140,7 +140,7 @@ box(60, 294, 128, 90, "llama-server", [
 # row C
 box(60, 400, 680, 124, "embra-brain", [
     "headless AI runtime: providers (Anthropic, Gemini, Ollama,",
-    "LM Studio, native) · 122 tools · sessions · Learning Mode",
+    "LM Studio, native) · 125 tools · sessions · Learning Mode",
     "knowledge graph + in-OS embeddings (tract · bge-small)",
     "proactive: reminders, cron · images in and out, documents in",
     "tools write under /embra/workspace only · read everything",
@@ -201,8 +201,8 @@ box(880, 560, 280, 110, "Writable mounts", [
     "the root filesystem is a slot's read-only SquashFS",
     "/embra/state ← STATE: soul.sha256, keys (0600), CA",
     "drop-ins, imported-intelligence/, update-source,",
-    "network/, native-model/, web-console/ (the token),",
-    "last-known-time, license-acceptance",
+    "network/, native-model/, swarm/, web-console/",
+    "(the token), last-known-time, license-acceptance",
     "/embra/data ← DATA: WardSONDB, backups, models",
     "/embra/workspace: the one place the tools write",
 ], SLAB, size=9.6, lead=11.2)
