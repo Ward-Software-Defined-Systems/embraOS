@@ -154,6 +154,27 @@ fn the_swarm_pages_boxes_never_grow_with_what_they_hold() {
     }
 }
 
+/// The conversation's column stays mounted while another tab is shown
+/// where the window is narrow, so that its timeline lives: it is hidden,
+/// by a rule that outranks the column's own `display`. A rule of the same
+/// rank written before the column's loses to it, and the conversation is
+/// then drawn under every tab. And the pane, which is the phone page's
+/// conversation in a box of this page's, takes the box's height and not
+/// the window's.
+#[test]
+fn the_conversations_column_is_hidden_where_it_is_not_shown_and_the_pane_takes_its_boxes_height() {
+    assert_eq!(declared(&rule(".swarm .sw-hidden"), "display").as_deref(), Some("none"));
+    assert!(declared(&rule(".sw-col"), "display").is_some(), "the column has a display of its own, which a rule of one class would lose to");
+    assert!(!rules().iter().any(|(_, selector, _)| selector == ".sw-hidden"), "a rule of one class alone is outranked by none and overridden by any later one");
+    let views = sources().into_iter().find(|(name, _)| name == "swarm/epoch.rs").unwrap().1;
+    assert!(views.contains("<div class=\"sw-col sw-col-pane\" class:sw-hidden=move || narrow() && shown() != Tab::Talk>"));
+    let pane = rule(".chat-app.pane");
+    assert_eq!((declared(&pane, "height").as_deref(), declared(&pane, "min-height").as_deref(), declared(&pane, "min-width").as_deref()), (Some("100%"), Some("0"), Some("0")));
+    assert!(declared(&pane, "grid-template-rows").is_some_and(|rows| rows.contains("minmax(0, 1fr)")), "the timeline's row may be shorter than the timeline");
+    // The composer's slash button opens a sheet only the phone's page has.
+    assert_eq!(declared(&rule(".chat-app.pane .ci-slash"), "display").as_deref(), Some("none"));
+}
+
 /// A kind of message has one colour and one mark on every page of every
 /// instance. The stylesheet's five colour classes are the five slots'
 /// tokens, in the slots' order; a kind no frame declares has the dim
@@ -218,4 +239,51 @@ fn the_pairing_code_is_the_pages_largest_text_and_is_spelled_for_a_reader() {
     assert_eq!(declared(&code, "font-family").as_deref(), Some("var(--font-code)"));
     let views = sources().into_iter().find(|(name, _)| name == "swarm/forming.rs").unwrap().1;
     assert!(views.contains("<span class=\"sw-code\" aria-label=spelled(&row.code)>{row.code.clone()}</span>"));
+}
+
+/// The views the display console shows of the conversation (the swarm
+/// page's pane: the timeline's bubbles, a wizard's prompt, the composer)
+/// and every view of the swarm page draw no emoji outside an element of
+/// the class the display hides: its fonts have none, and one drawn there
+/// is an empty box. A sign that carries meaning has a word beside it.
+#[test]
+fn the_views_the_display_shows_wrap_every_emoji() {
+    fn emoji(c: char) -> bool {
+        matches!(u32::from(c), 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F)
+    }
+    let chat = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-web-ui/src/chat.rs")).expect("the chat views");
+    // The file's functions, each from its own line to the next one's.
+    let mut functions: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in chat.lines() {
+        let head = line.strip_prefix("pub fn ").or_else(|| line.strip_prefix("fn ")).or_else(|| line.strip_prefix("async fn "));
+        if let Some(head) = head {
+            let name: String = head.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            functions.push((name, Vec::new()));
+        }
+        if let Some((_, lines)) = functions.last_mut() {
+            lines.push(line);
+        }
+    }
+    let mut read = 0;
+    let mut bare = Vec::new();
+    for shown in ["ChatPane", "PaneBody", "ChatScroll", "BubbleView", "SetupOverlay", "ChatInput"] {
+        let (_, lines) = functions.iter().find(|(name, _)| name == shown).unwrap_or_else(|| panic!("the view {shown}"));
+        for line in lines.iter().filter(|line| !line.trim_start().starts_with("//")) {
+            if line.chars().any(emoji) {
+                read += 1;
+                if !line.contains("emoji\"") {
+                    bare.push(format!("{shown}: {}", line.trim()));
+                }
+            }
+        }
+    }
+    assert!(read >= 6, "the emoji of the pane's views were read: {read}");
+    for (name, source) in sources() {
+        for line in code(&source).lines().filter(|line| line.chars().any(emoji)) {
+            bare.push(format!("{name}: {}", line.trim()));
+        }
+    }
+    assert!(bare.is_empty(), "an emoji outside an element of the class `emoji`:\n{}", bare.join("\n"));
+    // And the display hides that class.
+    assert!(crate::theme_contract::CSS.contains("body.kiosk .emoji { display: none; }"));
 }

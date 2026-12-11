@@ -278,7 +278,7 @@ pub fn SwarmApp() -> impl IntoView {
     let view_now = Memo::new(move |_| page.feed.with(|feed| view_of(feed.as_ref())));
 
     view! {
-        <div class="swarm" class:narrow=move || layout.get() == Layout::Narrow>
+        <div class="swarm" class:narrow=move || layout.get() == Layout::Narrow class:broad=move || layout.get() == Layout::Broad>
             <header class="sw-top">
                 <div class="brand">
                     <img class="logo" src="/assets/embra-logo.png" alt="embraOS" />

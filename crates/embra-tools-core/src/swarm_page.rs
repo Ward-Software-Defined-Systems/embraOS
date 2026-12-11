@@ -244,22 +244,32 @@ pub fn form_ask(form: &Form) -> Result<Ask, &'static str> {
     Ok(Ask { verb: "form".to_string(), names: form.machines.clone(), name: name.to_string(), text: goal.to_string(), number: bound, confirmed: false })
 }
 
-/// The page's two layouts.
+/// The page's three layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// Columns side by side.
-    Wide,
-    /// One column under a bar of tabs.
+    /// One column under a bar of tabs; the conversation is one of them.
     Narrow,
+    /// Two columns: what the epoch shows, and the conversation beside it.
+    Wide,
+    /// Three columns: the members, what passes between them, and the
+    /// conversation.
+    Broad,
 }
 
 /// The layout for a window's width, in pixels, and the page's scale of
 /// its text (`--font-scale`): narrow when the width holds 768 pixels of
-/// text at the default size or fewer. A stylesheet's own width rule
-/// cannot read the scale.
+/// text at the default size or fewer, broad when it holds more than
+/// 1,500. A stylesheet's own width rule cannot read the scale.
 pub fn layout_for(width: f64, scale: f64) -> Layout {
     let scale = if scale.is_finite() && scale >= 1.0 { scale } else { 1.0 };
-    if width / scale <= 768.0 { Layout::Narrow } else { Layout::Wide }
+    let room = width / scale;
+    if room <= 768.0 {
+        Layout::Narrow
+    } else if room <= 1500.0 {
+        Layout::Wide
+    } else {
+        Layout::Broad
+    }
 }
 
 /// Where the swarm stands on this instance, in a word or two. A state is
@@ -592,13 +602,17 @@ mod tests {
     /// page's scale.
     #[test]
     fn the_layout_is_narrow_where_the_width_holds_768_pixels_of_text_or_fewer() {
-        assert_eq!(layout_for(1920.0, 1.0), Layout::Wide);
+        assert_eq!(layout_for(1920.0, 1.0), Layout::Broad);
+        assert_eq!(layout_for(1501.0, 1.0), Layout::Broad);
+        assert_eq!(layout_for(1500.0, 1.0), Layout::Wide);
         assert_eq!(layout_for(769.0, 1.0), Layout::Wide);
         assert_eq!(layout_for(768.0, 1.0), Layout::Narrow);
         assert_eq!(layout_for(390.0, 1.0), Layout::Narrow);
-        // Larger text needs more room: a window of 1100 pixels at a scale of 1.6 is 687 of text.
+        // Larger text needs more room: a window of 1100 pixels at a scale of 1.6 is 687 of text,
+        // and one of 1920 is 1200.
         assert_eq!(layout_for(1100.0, 1.6), Layout::Narrow);
         assert_eq!(layout_for(1300.0, 1.6), Layout::Wide);
+        assert_eq!(layout_for(1920.0, 1.6), Layout::Wide);
         // The scale is never under 1, and one that does not read is 1.
         for scale in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(layout_for(800.0, scale), Layout::Wide, "{scale}");

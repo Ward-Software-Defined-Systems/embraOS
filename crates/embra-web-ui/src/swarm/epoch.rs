@@ -17,6 +17,8 @@ const WIRE_SHOWN: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
+    /// The conversation, where there is no room for it beside the rest.
+    Talk,
     Members,
     Wire,
     Tasks,
@@ -27,6 +29,7 @@ enum Tab {
 impl Tab {
     const fn label(self) -> &'static str {
         match self {
+            Tab::Talk => "Talk",
             Tab::Members => "Members",
             Tab::Wire => "Wire",
             Tab::Tasks => "Tasks",
@@ -184,15 +187,18 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
     let frame = Memo::new(move |_| page.with(|feed| feed.state.frame.clone()).unwrap_or_default());
     let tab = RwSignal::new(Tab::Wire);
     let narrow = move || layout.get() == Layout::Narrow;
-    // The members have a column of their own where there is room for one.
+    // The members and the conversation each have a column of their own
+    // where there is room for one, and are tabs where there is not.
     let shown = move || match (tab.get(), narrow()) {
-        (Tab::Members, false) => Tab::Wire,
+        (Tab::Members | Tab::Talk, false) => Tab::Wire,
         (tab, _) => tab,
     };
+    // A member's conversation is the epoch's, written by the swarm: it is read here.
+    let reading = Signal::derive(move || this.with(|this| this.role != Role::Leader));
     let tabs = move || {
-        let all = [Tab::Members, Tab::Wire, Tab::Tasks, Tab::Frame, Tab::Charter];
+        let all = [Tab::Talk, Tab::Members, Tab::Wire, Tab::Tasks, Tab::Frame, Tab::Charter];
         all.into_iter()
-            .filter(|tab| narrow() || *tab != Tab::Members)
+            .filter(|tab| narrow() || !matches!(tab, Tab::Members | Tab::Talk))
             .map(|each| {
                 view! {
                     <button type="button" class="sw-tab" role="tab" aria-selected=move || (shown() == each).to_string() on:click=move |_| tab.set(each)>
@@ -215,6 +221,7 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
 
     view! {
         <div class="sw-epoch">
+            <div class="sw-epoch-main">
             <section class="sw-card sw-head">
                 {move || epoch.get().map(|epoch| view! {
                     <h2>{epoch.name.clone()}" "<span class="sw-mono sw-dim">{epoch.id.clone()}</span></h2>
@@ -237,10 +244,12 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
             </section>
             <div class="sw-cols">
                 {move || (!narrow()).then(|| view! { <div class="sw-col sw-col-members">{member_cards}</div> })}
-                <div class="sw-col">
+                <div class="sw-col sw-col-tabs">
                     <div class="sw-tabs" role="tablist">{tabs}</div>
-                    <section class="sw-card sw-tab-body" role="tabpanel">
+                    <section class="sw-card sw-tab-body" role="tabpanel" class:sw-hidden=move || shown() == Tab::Talk>
                         {move || match shown() {
+                            // The conversation is drawn beside this, once, and shown in this tab's place.
+                            Tab::Talk => ().into_any(),
                             Tab::Members => member_cards.into_any(),
                             Tab::Wire => {
                                 let (rows, dropped) = wire.get();
@@ -273,6 +282,13 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                         }}
                     </section>
                 </div>
+            </div>
+            </div>
+            // The conversation, beside all of the above for the window's whole
+            // height: mounted once for the epoch's view, so that its timeline
+            // lives while another tab is shown.
+            <div class="sw-col sw-col-pane" class:sw-hidden=move || narrow() && shown() != Tab::Talk>
+                <crate::chat::ChatPane reading=reading />
             </div>
         </div>
     }

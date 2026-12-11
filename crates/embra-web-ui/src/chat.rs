@@ -26,6 +26,14 @@
 //! There's no outbound queue — messages typed mid-disconnect would
 //! need pre-reconnect resend logic that isn't worth the complexity for
 //! a v1.
+//!
+//! One conversation on a page is a [`Chat`]: its state and its socket,
+//! with the four ways something is sent. The phone's page ([`ChatApp`])
+//! is one, for the page's lifetime. The swarm page's pane ([`ChatPane`],
+//! embraOS-Epoch-Swarm, experimental) is another, which comes and goes
+//! with the view it is in and takes its [`Seat`] from where the instance
+//! stands in its epoch: a console's on the leader, the reading seat on a
+//! member.
 
 use futures::channel::mpsc;
 use futures_util::{SinkExt, StreamExt};
@@ -35,6 +43,7 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::ev::{KeyboardEvent, MouseEvent};
 use leptos::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::json_view::{json_pre, pretty_json_capped, truncate};
 use serde::{Deserialize, Serialize};
@@ -57,7 +66,40 @@ enum ClientMsg {
     /// observes. Sent before the message that asked for it.
     Takeover,
     Slash { command: String, args: String },
-    Attach { session: String },
+    /// `mirror` asks to be shown the turns other consoles start, as they
+    /// run. It is written only when asked for: a console's attach is the
+    /// frame it always was.
+    Attach {
+        session: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        mirror: bool,
+    },
+}
+
+/// A chat socket's seat (embra-web's `chat_bridge::Seat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seat {
+    /// The reading seat, `/ws/chat?read=1`: it attaches and sends nothing,
+    /// and is no console of the one-writer rule.
+    pub reading: bool,
+    /// Ask at the attach to be shown the turns other consoles start.
+    pub mirror: bool,
+}
+
+impl Seat {
+    /// A console, as the phone's page is one: it is shown the turns it
+    /// started, and the swarm's.
+    pub const CONSOLE: Seat = Seat { reading: false, mirror: false };
+    /// The conversation shown beside something else by a console that
+    /// may write: it is shown every turn, whichever console started it.
+    pub const PANE: Seat = Seat { reading: false, mirror: true };
+    /// The conversation read, on an instance whose turns are the swarm's.
+    pub const READING: Seat = Seat { reading: true, mirror: true };
+
+    /// The socket's path and query on this origin.
+    const fn path(self) -> &'static str {
+        if self.reading { "/ws/chat?read=1" } else { "/ws/chat" }
+    }
 }
 
 // Several variant fields are deserialized but not yet consumed in the
@@ -465,10 +507,10 @@ struct SetupData {
 // ── Helpers ──────────────────────────────────────────────────────────
 
 /// Build the WS URL relative to the current document.
-fn ws_url() -> String {
+fn ws_url(seat: Seat) -> String {
     let win = match web_sys::window() {
         Some(w) => w,
-        None => return String::from("wss://localhost:3345/ws/chat"),
+        None => return format!("wss://localhost:3345{}", seat.path()),
     };
     let loc = win.location();
     let scheme = match loc.protocol().as_deref() {
@@ -476,7 +518,7 @@ fn ws_url() -> String {
         _ => "ws",
     };
     let host = loc.host().unwrap_or_default();
-    format!("{}://{}/ws/chat", scheme, host)
+    format!("{}://{}{}", scheme, host, seat.path())
 }
 
 /// Split a slash line into `(command, args)`. Caller must have verified
@@ -742,71 +784,103 @@ enum Held {
     Answer(String, bool),
 }
 
-// ── ChatApp root ─────────────────────────────────────────────────────
+// ── One conversation ─────────────────────────────────────────────────
 
-#[component]
-pub fn ChatApp() -> impl IntoView {
-    let messages: Timeline = RwSignal::new(Vec::new());
-    // Live-streaming assistant text — flushed to a Bubble::Assistant
-    // on Done. Cleared on each new turn.
-    let streaming = RwSignal::new(String::new());
-    let connected = RwSignal::new(false);
-    let thinking = RwSignal::new(false);
-    let thinking_tool = RwSignal::new(String::new());
-    let session_name = RwSignal::new(String::new());
-    let input = RwSignal::new(String::new());
-    // Phase 2 bottom sheets — only one open at a time.
-    let sessions_open = RwSignal::new(false);
-    let slashes_open = RwSignal::new(false);
-    let services_open = RwSignal::new(false);
-    let theme_open = RwSignal::new(false);
-    let font_open = RwSignal::new(false);
-    // Phase 3b — live reasoning shard accumulator + sheet toggle.
-    // Cleared on Done / Error / Mode / user submit / reconnect (matches
-    // the TUI expression-panel contract; never persisted client-side per
-    // REASONING-STREAM-01).
-    let reasoning = RwSignal::new(String::new());
-    let reasoning_open = RwSignal::new(false);
-    // Phase 3c — interactive wizard prompt overlay state.
-    let current_setup = RwSignal::new(None::<SetupData>);
-    // Whether this page writes (`ServerMsg::Role`); until the first role
-    // frame it is taken to, and embra-web refuses an observer's send anyway.
-    let writes = RwSignal::new(true);
-    // The send that waits for the operator to take control, and its sheet.
-    let held = RwSignal::new(None::<Held>);
-    let takeover_open = RwSignal::new(false);
-    // Service-health snapshot (5 s poll loop shared with the desktop UI).
-    let status = use_status();
-    // Media wave: images picked/pasted/dropped into the composer, and
-    // the full-screen viewer. The lightbox signal rides Leptos context so
-    // media bubbles deep in the keyed list can open it.
-    let pending = RwSignal::new(Vec::<PendingAttachment>::new());
-    let next_local_id = RwSignal::new(0u32);
-    let lightbox = RwSignal::new(None::<MediaCard>);
-    provide_context(lightbox);
+/// One conversation on a page: what it shows, what is being typed into
+/// it, and the socket it runs on. Every part is a signal, so the value is
+/// `Copy` and the closures of a view take it whole.
+#[derive(Clone, Copy)]
+pub struct Chat {
+    messages: Timeline,
+    /// Live-streaming assistant text — flushed to a Bubble::Assistant
+    /// on Done. Cleared on each new turn.
+    streaming: RwSignal<String>,
+    connected: RwSignal<bool>,
+    thinking: RwSignal<bool>,
+    thinking_tool: RwSignal<String>,
+    session_name: RwSignal<String>,
+    input: RwSignal<String>,
+    /// Phase 3b — live reasoning shard accumulator. Cleared on Done /
+    /// Error / Mode / user submit / reconnect (matches the TUI
+    /// expression-panel contract; never persisted client-side per
+    /// REASONING-STREAM-01).
+    reasoning: RwSignal<String>,
+    /// Phase 3c — interactive wizard prompt overlay state.
+    current_setup: RwSignal<Option<SetupData>>,
+    /// Whether this page writes (`ServerMsg::Role`); until the first role
+    /// frame it is taken to, and embra-web refuses an observer's send anyway.
+    writes: RwSignal<bool>,
+    /// The send that waits for the operator to take control, and its sheet.
+    held: RwSignal<Option<Held>>,
+    takeover_open: RwSignal<bool>,
+    /// Media wave: images picked/pasted/dropped into the composer.
+    pending: RwSignal<Vec<PendingAttachment>>,
+    next_local_id: RwSignal<u32>,
+    /// Outbound sender — replaced on each WS reconnect cycle. A signal
+    /// (rather than Rc<RefCell<...>>) so the value stays `Copy`.
+    /// `UnboundedSender<ClientMsg>` is Send+Sync+'static which is the
+    /// storage requirement here.
+    outbound: RwSignal<Option<mpsc::UnboundedSender<ClientMsg>>>,
+}
 
-    // Outbound sender — replaced on each WS reconnect cycle. A signal
-    // (rather than Rc<RefCell<...>>) so the `send_msg` closure stays
-    // `Fn + Copy` (Leptos prop bound). `UnboundedSender<ClientMsg>` is
-    // Send+Sync+'static which is the storage requirement here.
-    let outbound = RwSignal::new(None::<mpsc::UnboundedSender<ClientMsg>>);
+/// Ends a conversation's socket task when the view that started it is
+/// gone. The phone's page never is; a pane comes and goes with the view it
+/// is in, and its signals go with it: the task reads none of them after
+/// this says so.
+struct Stop {
+    stopped: Arc<AtomicBool>,
+    woken: mpsc::UnboundedReceiver<()>,
+}
 
-    Effect::new(move |_| {
-        spawn_local(run_ws_forever(
-            outbound,
-            messages,
-            streaming,
-            connected,
-            thinking,
-            thinking_tool,
-            session_name,
-            reasoning,
-            current_setup,
-            writes,
-        ));
-    });
+impl Stop {
+    fn is_set(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
 
-    let send_msg = move || {
+impl Chat {
+    /// A conversation's state, and its socket in `seat`: opened once the
+    /// view that calls this is on the page, kept open across reconnects,
+    /// and closed when that view is gone.
+    fn start(seat: Seat) -> Chat {
+        let chat = Chat {
+            messages: RwSignal::new(Vec::new()),
+            streaming: RwSignal::new(String::new()),
+            connected: RwSignal::new(false),
+            thinking: RwSignal::new(false),
+            thinking_tool: RwSignal::new(String::new()),
+            session_name: RwSignal::new(String::new()),
+            input: RwSignal::new(String::new()),
+            reasoning: RwSignal::new(String::new()),
+            current_setup: RwSignal::new(None::<SetupData>),
+            // A reading seat never writes, and is told of no role.
+            writes: RwSignal::new(!seat.reading),
+            held: RwSignal::new(None::<Held>),
+            takeover_open: RwSignal::new(false),
+            pending: RwSignal::new(Vec::<PendingAttachment>::new()),
+            next_local_id: RwSignal::new(0u32),
+            outbound: RwSignal::new(None::<mpsc::UnboundedSender<ClientMsg>>),
+        };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (wake, woken) = mpsc::unbounded::<()>();
+        let mut stop = Some(Stop { stopped: stopped.clone(), woken });
+        Effect::new(move |_| {
+            if let Some(stop) = stop.take() {
+                spawn_local(run_ws_forever(chat, seat, stop));
+            }
+        });
+        on_cleanup(move || {
+            stopped.store(true, Ordering::SeqCst);
+            let _ = wake.unbounded_send(());
+        });
+        chat
+    }
+
+    /// The composer's text and what was picked for it, sent: a message, or
+    /// a command when it starts with a slash. While this page observes it
+    /// first asks for control.
+    fn send_msg(self) {
+        let Chat { messages, input, reasoning, writes, held, takeover_open, pending, outbound, .. } = self;
         if send_step(writes.get_untracked()) == SendStep::AskForControl {
             held.set(Some(Held::Composer));
             takeover_open.set(true);
@@ -867,12 +941,12 @@ pub fn ChatApp() -> impl IntoView {
         // New turn → any in-flight reasoning shard from the previous
         // turn is stale. Mirror what the brain will do server-side.
         reasoning.set(String::new());
-    };
+    }
 
-    // Shared dispatcher for slashes triggered from sheets (sessions /
-    // services / future flows). Mirrors `send_msg`'s local-echo +
-    // outbound-send pattern but takes the command + args directly.
-    let dispatch_slash = move |command: String, args: String| {
+    /// A command from a sheet. Mirrors `send_msg`'s local echo and send,
+    /// with the command and its arguments given.
+    fn dispatch_slash(self, command: String, args: String) {
+        let Chat { messages, reasoning, writes, held, takeover_open, outbound, .. } = self;
         if send_step(writes.get_untracked()) == SendStep::AskForControl {
             held.set(Some(Held::Slash(command, args)));
             takeover_open.set(true);
@@ -889,13 +963,13 @@ pub fn ChatApp() -> impl IntoView {
             let _ = tx.unbounded_send(ClientMsg::Slash { command, args });
         }
         reasoning.set(String::new());
-    };
+    }
 
-    // Wizard answers go on the wire as plain UserMessages — same as
-    // typing the answer into the input bar. Used by the SetupOverlay
-    // submit path. Echoes locally so the timeline shows what was
-    // answered next to the wizard prompt bubble.
-    let send_text = move |text: String, secret: bool| {
+    /// A wizard's answer: a plain message on the wire, as if it had been
+    /// typed into the composer. Echoed beside the wizard's prompt, a secret
+    /// as its mask.
+    fn send_text(self, text: String, secret: bool) {
+        let Chat { messages, reasoning, writes, held, takeover_open, outbound, .. } = self;
         if text.is_empty() {
             return;
         }
@@ -911,29 +985,59 @@ pub fn ChatApp() -> impl IntoView {
             let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new() });
         }
         reasoning.set(String::new());
-    };
+    }
 
-    // "Take control": the takeover goes out first, then what was held, in
-    // that order on the one socket, so the message reaches the brain from
-    // the writer. The role frame that follows confirms the role.
-    let take_control = move || {
+    /// "Take control": the takeover goes out first, then what was held, in
+    /// that order on the one socket, so the message reaches the brain from
+    /// the writer. The role frame that follows confirms the role.
+    fn take_control(self) {
+        let Chat { writes, held, takeover_open, outbound, .. } = self;
         if let Some(tx) = outbound.get_untracked() {
             let _ = tx.unbounded_send(ClientMsg::Takeover);
         }
         writes.set(true);
         takeover_open.set(false);
         match held.get_untracked() {
-            Some(Held::Composer) => send_msg(),
-            Some(Held::Slash(command, args)) => dispatch_slash(command, args),
-            Some(Held::Answer(text, secret)) => send_text(text, secret),
+            Some(Held::Composer) => self.send_msg(),
+            Some(Held::Slash(command, args)) => self.dispatch_slash(command, args),
+            Some(Held::Answer(text, secret)) => self.send_text(text, secret),
             None => {}
         }
         held.set(None);
-    };
-    let keep_observing = move || {
+    }
+
+    fn keep_observing(self) {
+        let Chat { held, takeover_open, .. } = self;
         held.set(None);
         takeover_open.set(false);
-    };
+    }
+}
+
+// ── ChatApp root ─────────────────────────────────────────────────────
+
+#[component]
+pub fn ChatApp() -> impl IntoView {
+    let chat = Chat::start(Seat::CONSOLE);
+    let Chat { messages, streaming, connected, thinking, thinking_tool, session_name, input, reasoning, current_setup, writes, takeover_open, pending, next_local_id, .. } = chat;
+    // Phase 2 bottom sheets — only one open at a time.
+    let sessions_open = RwSignal::new(false);
+    let slashes_open = RwSignal::new(false);
+    let services_open = RwSignal::new(false);
+    let theme_open = RwSignal::new(false);
+    let font_open = RwSignal::new(false);
+    let reasoning_open = RwSignal::new(false);
+    // Service-health snapshot (5 s poll loop shared with the desktop UI).
+    let status = use_status();
+    // The full-screen viewer. The lightbox signal rides Leptos context so
+    // media bubbles deep in the keyed list can open it.
+    let lightbox = RwSignal::new(None::<MediaCard>);
+    provide_context(lightbox);
+
+    let send_msg = move || chat.send_msg();
+    let dispatch_slash = move |command: String, args: String| chat.dispatch_slash(command, args);
+    let send_text = move |text: String, secret: bool| chat.send_text(text, secret);
+    let take_control = move || chat.take_control();
+    let keep_observing = move || chat.keep_observing();
 
     let on_dragover = move |e: leptos::ev::DragEvent| {
         e.prevent_default();
@@ -1260,43 +1364,118 @@ pub fn ChatApp() -> impl IntoView {
     }
 }
 
+// ── The pane ─────────────────────────────────────────────────────────
+
+/// What the pane says in the reading seat, in place of a composer.
+const READING_LINE: &str = "This instance is a member of the epoch: its conversation is the epoch's, and the swarm's turns are written into it. It is shown here, and nothing is typed into it. The commands of the console still run there: /swarm pause holds this instance's swarm turns, /swarm leave leaves the epoch.";
+
+/// The conversation inside another page: the swarm page's pane
+/// (embraOS-Epoch-Swarm, experimental). `reading` is whether the
+/// conversation is read here and not written, which is so on an instance
+/// that is a member of an epoch. It is a signal: an instance that takes
+/// the lead writes, and the pane takes its other seat on a new socket.
+#[component]
+pub fn ChatPane(#[prop(into)] reading: Signal<bool>) -> impl IntoView {
+    // The seat is fixed for a socket's life: another seat is another pane.
+    let seat = Memo::new(move |_| reading.get());
+    view! {
+        {move || {
+            let reading = seat.get();
+            view! { <PaneBody reading /> }
+        }}
+    }
+}
+
+/// One seat's pane: a slim head, the timeline, and for a console's seat
+/// the composer. No top bar and no sheet of its own: the page it is in
+/// has the theme, the font and the lock.
+#[component]
+fn PaneBody(reading: bool) -> impl IntoView {
+    let chat = Chat::start(if reading { Seat::READING } else { Seat::PANE });
+    let Chat { messages, streaming, connected, thinking, thinking_tool, session_name, input, current_setup, writes, takeover_open, pending, next_local_id, .. } = chat;
+    let lightbox = RwSignal::new(None::<MediaCard>);
+    provide_context(lightbox);
+    // The composer's slash button opens the phone page's sheet, which a
+    // pane does not have: the stylesheet takes the button away, and a
+    // command is typed.
+    let slashes_open = RwSignal::new(false);
+    let state = move || {
+        if !connected.get() {
+            "not connected".to_string()
+        } else if thinking.get() {
+            thinking_text(&thinking_tool.get(), None)
+        } else {
+            String::new()
+        }
+    };
+    view! {
+        <div class="chat-app pane" class:reading=reading>
+            <div class="pane-head">
+                <b class="pane-title">"Conversation"</b>
+                <span class="pane-session">{move || session_name.get()}</span>
+                <span class="pane-state" class:down=move || !connected.get() role="status">{state}</span>
+                // While another console writes: said in words, with the two steps to take control.
+                {(!reading).then(|| view! {
+                    {move || (connected.get() && !writes.get() && !takeover_open.get()).then(|| view! {
+                        <button type="button" class="ct-observing" title="Another console writes; press to take control"
+                            on:click=move |_| takeover_open.set(true)>"observing"</button>
+                    })}
+                })}
+            </div>
+            <ChatScroll messages streaming />
+            {if reading {
+                view! { <p class="pane-reading">{READING_LINE}</p> }.into_any()
+            } else {
+                view! {
+                    {move || takeover_open.get().then(|| view! {
+                        <div class="pane-takeover" role="alertdialog" aria-label="Take control">
+                            <span>"Another console writes this conversation. Taking control here makes that one observe."</span>
+                            <button type="button" class="btn" on:click=move |_| chat.take_control()>"Take control"</button>
+                            <button type="button" class="btn ghost" on:click=move |_| chat.keep_observing()>"Not now"</button>
+                        </div>
+                    })}
+                    <SetupOverlay current_setup on_submit=move |text: String, secret: bool| chat.send_text(text, secret) />
+                    <ChatInput input connected slashes_open pending next_local_id session_name messages
+                        busy=Signal::derive(move || !streaming.with(|s| s.is_empty()) || thinking.get())
+                        on_send=move || chat.send_msg()
+                        pane=true />
+                }.into_any()
+            }}
+            {move || lightbox.get().map(|card| {
+                let url = card.url.clone();
+                let caption = format!("{} · {}×{} · {} KB", card.name, card.width, card.height, card.byte_size / 1024);
+                view! {
+                    <div class="lightbox" on:click=move |_| lightbox.set(None)>
+                        <img class="lightbox-img" src=url alt=card.name.clone() />
+                        <div class="lightbox-cap">{caption}" — press to close"</div>
+                    </div>
+                }
+            })}
+        </div>
+    }
+}
+
 // ── WS task ──────────────────────────────────────────────────────────
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one signal per piece of chat state the socket task feeds; the reasoning \
-              text stays its own signal so it can never reach the timeline"
-)]
-async fn run_ws_forever(
-    outbound: RwSignal<Option<mpsc::UnboundedSender<ClientMsg>>>,
-    messages: Timeline,
-    streaming: RwSignal<String>,
-    connected: RwSignal<bool>,
-    thinking: RwSignal<bool>,
-    thinking_tool: RwSignal<String>,
-    session_name: RwSignal<String>,
-    reasoning: RwSignal<String>,
-    current_setup: RwSignal<Option<SetupData>>,
-    writes: RwSignal<bool>,
-) {
+/// The socket of one conversation, for as long as its view is on the
+/// page. The reasoning text stays its own signal so it can never reach the
+/// timeline.
+async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
+    let Chat { outbound, connected, thinking, reasoning, current_setup, .. } = chat;
     let mut backoff_ms: u32 = 1000;
     loop {
+        if stop.is_set() {
+            return;
+        }
         let (tx, rx) = mpsc::unbounded::<ClientMsg>();
         outbound.set(Some(tx));
 
-        let exit = run_ws_once(
-            rx,
-            messages,
-            streaming,
-            connected,
-            thinking,
-            thinking_tool,
-            session_name,
-            reasoning,
-            current_setup,
-            writes,
-        )
-        .await;
+        let exit = run_ws_once(rx, chat, seat, &mut stop).await;
+        // The view is gone, and its signals with it: nothing more is read
+        // or told. The socket closed when its two halves were dropped.
+        if matches!(exit, ExitReason::Stopped) || stop.is_set() {
+            return;
+        }
 
         outbound.set(None);
         connected.set(false);
@@ -1316,6 +1495,7 @@ async fn run_ws_forever(
                     &format!("/ws/chat connection ended: {e}").into(),
                 );
             }
+            ExitReason::Stopped => return,
         }
 
         // A handshake the login refused ends with no close code of its
@@ -1332,25 +1512,13 @@ async fn run_ws_forever(
 enum ExitReason {
     Ok,
     Err(String),
+    /// The view that held the conversation is gone.
+    Stopped,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the same signals as run_ws_forever, which calls it"
-)]
-async fn run_ws_once(
-    mut rx: mpsc::UnboundedReceiver<ClientMsg>,
-    messages: Timeline,
-    streaming: RwSignal<String>,
-    connected: RwSignal<bool>,
-    thinking: RwSignal<bool>,
-    thinking_tool: RwSignal<String>,
-    session_name: RwSignal<String>,
-    reasoning: RwSignal<String>,
-    current_setup: RwSignal<Option<SetupData>>,
-    writes: RwSignal<bool>,
-) -> ExitReason {
-    let ws = match WebSocket::open(&ws_url()) {
+async fn run_ws_once(mut rx: mpsc::UnboundedReceiver<ClientMsg>, chat: Chat, seat: Seat, stop: &mut Stop) -> ExitReason {
+    let Chat { messages, connected, writes, .. } = chat;
+    let ws = match WebSocket::open(&ws_url(seat)) {
         Ok(ws) => ws,
         Err(e) => return ExitReason::Err(format!("open: {e:?}")),
     };
@@ -1379,6 +1547,7 @@ async fn run_ws_once(
     let attach_json =
         serde_json::to_string(&ClientMsg::Attach {
             session: String::new(),
+            mirror: seat.mirror,
         })
         .expect("ClientMsg always serializes");
     if let Err(e) = sink.send(WsMessage::Text(attach_json)).await {
@@ -1399,8 +1568,18 @@ async fn run_ws_once(
         }
     });
 
-    // Inbound: stream → signals.
-    while let Some(msg) = stream.next().await {
+    // Inbound: stream → signals, until the socket ends or the view that
+    // holds the conversation is gone.
+    loop {
+        let msg = match futures::future::select(stream.next(), stop.woken.next()).await {
+            futures::future::Either::Left((Some(msg), _)) => msg,
+            futures::future::Either::Left((None, _)) => break,
+            futures::future::Either::Right(_) => return ExitReason::Stopped,
+        };
+        // A frame that arrived with the view's end is for nobody.
+        if stop.is_set() {
+            return ExitReason::Stopped;
+        }
         match msg {
             Ok(WsMessage::Text(t)) => {
                 let Ok(srv) = serde_json::from_str::<ServerMsg>(&t) else {
@@ -1414,17 +1593,7 @@ async fn run_ws_once(
                     writes.set(role == "writer");
                     continue;
                 }
-                handle_server_msg(
-                    srv,
-                    messages,
-                    streaming,
-                    thinking,
-                    thinking_tool,
-                    session_name,
-                    reasoning,
-                    current_setup,
-                    &mut had_content_at_connect,
-                );
+                handle_server_msg(srv, chat, &mut had_content_at_connect);
             }
             Ok(WsMessage::Bytes(_)) => {
                 // /ws/chat is text-only; ignore stray binary.
@@ -1440,21 +1609,8 @@ async fn run_ws_once(
     ExitReason::Ok
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the same signals as run_ws_once, which calls it"
-)]
-fn handle_server_msg(
-    srv: ServerMsg,
-    messages: Timeline,
-    streaming: RwSignal<String>,
-    thinking: RwSignal<bool>,
-    thinking_tool: RwSignal<String>,
-    session_name: RwSignal<String>,
-    reasoning: RwSignal<String>,
-    current_setup: RwSignal<Option<SetupData>>,
-    had_content_at_connect: &mut bool,
-) {
+fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bool) {
+    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, .. } = chat;
     // The transcript-reset frame heads every history replay (an attach, a
     // /switch, a /new) and names the session. Another session than the one
     // shown: the timeline starts over and the replay that follows renders.
@@ -1861,7 +2017,7 @@ fn BubbleView(idx: usize, bubble: Arc<Bubble>) -> impl IntoView {
                     .map(|f| {
                         view! {
                             <span class="user-file" title=f.path.clone()>
-                                {format!("📄 {} ({} KB)", f.name, f.byte_size / 1024)}
+                                <span class="emoji">"📄 "</span>{format!("{} ({} KB)", f.name, f.byte_size / 1024)}
                             </span>
                         }
                     })
@@ -1889,7 +2045,7 @@ fn BubbleView(idx: usize, bubble: Arc<Bubble>) -> impl IntoView {
                     .map(|f| {
                         view! {
                             <span class="user-file" title=f.path.clone()>
-                                {format!("📄 {} ({} KB)", f.name, f.byte_size / 1024)}
+                                <span class="emoji">"📄 "</span>{format!("{} ({} KB)", f.name, f.byte_size / 1024)}
                             </span>
                         }
                     })
@@ -1913,7 +2069,7 @@ fn BubbleView(idx: usize, bubble: Arc<Bubble>) -> impl IntoView {
             view! {
                 <div class="bubble file" title=card.path.clone()>
                     <div class="f-row">
-                        <span class="f-icon">"📄"</span>
+                        <span class="f-icon emoji">"📄"</span>
                         <span class="f-name">{card.name.clone()}</span>
                         <span class="f-meta">{meta}</span>
                     </div>
@@ -2008,7 +2164,7 @@ fn BubbleView(idx: usize, bubble: Arc<Bubble>) -> impl IntoView {
         }
         Bubble::Setup { prompt } => view! {
             <div class="bubble setup-history">
-                <span class="s-hint">"⚙ asked: "</span>
+                <span class="s-hint"><span class="emoji">"⚙ "</span>"asked: "</span>
                 <span class="s-text">{prompt}</span>
             </div>
         }
@@ -2101,7 +2257,7 @@ where
 
             view! {
                 <div class="setup-overlay">
-                    <div class="setup-prompt">"⚙ " {prompt}</div>
+                    <div class="setup-prompt"><span class="emoji">"⚙ "</span>{prompt}</div>
                     {body}
                 </div>
             }
@@ -2124,13 +2280,19 @@ fn ChatInput<F>(
     messages: Timeline,
     busy: Signal<bool>,
     on_send: F,
+    /// The composer is part of a pane: it does not take the focus when it
+    /// appears. On the phone's page it is the page, and does.
+    #[prop(optional)]
+    pane: bool,
 ) -> impl IntoView
 where
     F: Fn() + 'static + Copy,
 {
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
-    textarea_ref.on_load(|el| {
-        let _ = el.focus();
+    textarea_ref.on_load(move |el| {
+        if !pane {
+            let _ = el.focus();
+        }
     });
     let file_ref = NodeRef::<leptos::html::Input>::new();
 
@@ -2224,7 +2386,7 @@ where
                         let face = if is_file {
                             view! {
                                 <div class="pt-file">
-                                    <span class="pt-icon">"📄"</span>
+                                    <span class="pt-icon emoji">"📄"</span>
                                     <span class="pt-name">{a.name.clone()}</span>
                                 </div>
                             }
@@ -2251,7 +2413,7 @@ where
             <button class="ci-attach"
                 title="Attach an image, a document or a text file"
                 disabled=move || !connected.get()
-                on:click=open_picker>"📎"</button>
+                on:click=open_picker><span class="emoji">"📎"</span></button>
             <input node_ref=file_ref type="file" accept=crate::app::ACCEPT multiple class="ci-file" on:change=on_files />
             <textarea
                 node_ref=textarea_ref
@@ -2309,6 +2471,24 @@ where
             </button>
         </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    /// A console's attach is the frame it always was; a pane asks for
+    /// every turn; the reading seat is its own path on the socket. The
+    /// frames are the ones embra-web's `chat_bridge::ClientMsg` reads.
+    #[test]
+    fn a_consoles_attach_is_unchanged_and_a_pane_asks_for_every_turn() {
+        let attach = |seat: Seat| serde_json::to_string(&ClientMsg::Attach { session: String::new(), mirror: seat.mirror }).unwrap();
+        assert_eq!(attach(Seat::CONSOLE), r#"{"t":"attach","session":""}"#);
+        assert_eq!(attach(Seat::PANE), r#"{"t":"attach","session":"","mirror":true}"#);
+        assert_eq!(attach(Seat::READING), r#"{"t":"attach","session":"","mirror":true}"#);
+        assert_eq!((Seat::CONSOLE.path(), Seat::PANE.path(), Seat::READING.path()), ("/ws/chat", "/ws/chat", "/ws/chat?read=1"));
+        assert_eq!([Seat::CONSOLE, Seat::PANE, Seat::READING].map(|seat| seat.reading), [false, false, true]);
     }
 }
 
