@@ -20,6 +20,7 @@ mod epoch;
 mod forming;
 mod open;
 mod socket;
+mod stage;
 
 use embra_tools_core::swarm::{Feed, View, view_of};
 use embra_tools_core::swarm_page::{Answer, Ask, Control, Layout, Outcome, layout_for, said_of};
@@ -68,6 +69,10 @@ pub struct Page {
     /// The control that was pressed once and asks to be pressed again.
     pub armed: RwSignal<Option<String>>,
     pub form: FormFields,
+    /// The entries that arrived since the picture last drew, for it to
+    /// play: the newest few, and none while no picture is there to take
+    /// them. No view reads this; it tells nobody when it changes.
+    pub arrivals: StoredValue<Vec<embra_tools_core::swarm::WireRow>>,
     /// The browser's clock, each second.
     tick: RwSignal<f64>,
     /// The machine's clock and the browser's at the feed's last word of
@@ -90,6 +95,7 @@ impl Page {
                 address: RwSignal::new(String::new()),
                 judge: RwSignal::new(String::new()),
             },
+            arrivals: StoredValue::new(Vec::new()),
             tick: RwSignal::new(js_sys::Date::now()),
             synced: RwSignal::new((0, js_sys::Date::now())),
         }

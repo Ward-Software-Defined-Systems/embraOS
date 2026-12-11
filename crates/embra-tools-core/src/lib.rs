@@ -15,6 +15,7 @@ pub mod login;
 pub mod mask;
 pub mod swarm;
 pub mod swarm_page;
+pub mod swarm_scene;
 pub mod theme;
 pub use json_tokens::{JsonToken, JsonTokenKind, tokenize_line};
 pub use mask::{

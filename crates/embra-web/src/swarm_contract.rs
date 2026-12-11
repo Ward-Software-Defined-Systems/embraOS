@@ -287,3 +287,119 @@ fn the_views_the_display_shows_wrap_every_emoji() {
     // And the display hides that class.
     assert!(crate::theme_contract::CSS.contains("body.kiosk .emoji { display: none; }"));
 }
+
+/// The picture's source, without its comments and its tests.
+fn stage() -> String {
+    let source = sources().into_iter().find(|(name, _)| name == "swarm/stage.rs").expect("the picture's file").1;
+    let source = &source[..source.find("#[cfg(test)]").expect("its tests")];
+    code(source)
+}
+
+/// The words of the picture are drawn on a canvas, where no rule of the
+/// stylesheet reaches them and the theme's contract reads nothing. They
+/// are all drawn by one function: in the page's family, at a size that
+/// is one of four constants of twelve pixels or more, in the theme's
+/// text colour or its dim one, whole. On the canvas's own ground that is
+/// a pair the theme's contract already holds in every theme.
+#[test]
+fn the_swarm_scenes_words_keep_their_size_and_their_contrast() {
+    let stage = stage();
+    assert_eq!(stage.matches("fill_text(").count(), 1, "one function draws every word");
+    assert_eq!(stage.matches("stroke_text(").count(), 0);
+    let ink = &stage[stage.find("fn ink_text(").expect("the function that draws a word")..];
+    let ink = &ink[..ink.find("\n}\n").expect("its end")];
+    assert!(ink.contains("fill_text(") && ink.contains("ctx.set_fill_style_str(&paint(colour, 1.0));"), "a word is drawn whole: {ink}");
+    for (name, _) in sources().into_iter().filter(|(name, _)| name != "swarm/stage.rs") {
+        let other = sources().into_iter().find(|(n, _)| *n == name).unwrap().1;
+        assert!(!code(&other).contains("fill_text(") && !code(&other).contains("get_context("), "{name} draws on a canvas");
+    }
+    let mut drawn = 0;
+    for line in stage.lines().filter(|line| line.contains("ink_text(") && !line.contains("fn ink_text(")) {
+        drawn += 1;
+        assert!(["NAME_PX", "STATE_PX", "PLATE_PX", "COUNT_PX"].iter().any(|size| line.contains(&format!(", {size}, "))), "a word's size is one of the four: {}", line.trim());
+        assert!(line.contains(", ink.txt, ") || line.contains(", ink.txt_dim, "), "a word is drawn in the theme's text colour: {}", line.trim());
+    }
+    assert!(drawn >= 4, "the words of the picture were read: {drawn}");
+    for size in ["NAME_PX", "STATE_PX", "PLATE_PX", "COUNT_PX"] {
+        let at = stage.find(&format!("const {size}: f64 = ")).unwrap_or_else(|| panic!("{size}"));
+        let value = &stage[at + size.len() + 14..];
+        let px: f64 = value[..value.find(';').unwrap()].parse().unwrap_or_else(|_| panic!("{size} is a number"));
+        assert!(px >= 12.0, "{size} draws a word at {px} pixels");
+    }
+    // The ground the words stand on is the theme's, painted whole at every frame, and a plate under a word is that ground too.
+    assert!(stage.contains("ctx.set_fill_style_str(&paint(ink.bg, 1.0));\n    ctx.fill_rect(0.0, 0.0, w, h);"));
+    // The picture is said in words for a reader who does not see it.
+    assert!(stage.contains("<canvas node_ref=canvas_ref class=\"sw-canvas\" role=\"img\" aria-label=move || said.get()></canvas>"));
+    assert!(stage.contains("let words = st.scene.describe();"));
+}
+
+#[test]
+fn the_swarm_scene_draws_with_the_pages_family() {
+    let stage = stage();
+    let fonts: Vec<&str> = stage.lines().filter(|line| line.contains("set_font(")).collect();
+    assert_eq!(fonts.len(), 1, "{fonts:?}");
+    assert!(fonts[0].contains("letters.family"), "{}", fonts[0]);
+    assert!(stage.contains("crate::theme::token(\"--font-ui\")") && stage.contains("crate::theme::token(\"--font-scale\")"));
+    // The sizes follow the page's scale: the picture is drawn in a space that many times smaller.
+    assert!(stage.contains("ctx.set_transform(ratio * s, 0.0, 0.0, ratio * s, 0.0, 0.0);"));
+}
+
+/// Every colour of the picture is a token of the theme, read from the
+/// page: the picture follows the theme, and a theme cannot replace a
+/// colour that is written in the source. One function writes a colour
+/// for the canvas, of three channels it was handed.
+#[test]
+fn the_swarm_scene_names_no_colour_of_its_own() {
+    let stage = stage();
+    assert_eq!(stage.matches("rgba(").count(), 1, "one function writes a colour for the canvas");
+    let paint = &stage[stage.find("fn paint(").expect("that function")..];
+    assert!(paint[..paint.find("\n}\n").unwrap()].contains("format!(\"rgba({r},{g},{b},{:.3})\""));
+    for written in ["rgb(", "hsl(", "hsla(", "\"#", "\"white\"", "\"black\"", "\"red\"", "\"transparent\""] {
+        assert!(!stage.contains(written), "the picture's source writes {written}");
+    }
+    // Each token it reads is one every theme defines.
+    let themes = blocks();
+    let mut read = Vec::new();
+    for part in stage.split("read(\"--").skip(1) {
+        read.push(part[..part.find('"').unwrap()].to_string());
+    }
+    assert!(read.len() >= 10, "the tokens the picture reads: {read:?}");
+    for token in read.iter().map(String::as_str).chain(KIND_SLOTS.iter().chain([&KIND_UNDECLARED]).map(|token| token.trim_start_matches("--"))) {
+        for (theme, tokens) in &themes {
+            assert!(tokens.contains_key(token), "{theme} defines no --{token}");
+        }
+    }
+    assert!(stage.contains("kinds: [read(KIND_SLOTS[0])?, read(KIND_SLOTS[1])?, read(KIND_SLOTS[2])?, read(KIND_SLOTS[3])?, read(KIND_SLOTS[4])?],"));
+    // No colour stands in for a token that does not read: nothing is drawn until every one does.
+    assert!(stage.contains("let Some(ink) = stage.ink.as_ref() else { return };"));
+}
+
+/// The display console draws in software, the whole screen for every
+/// frame. The picture asks it for nothing that costs it most (a blur, a
+/// gradient, a dashed stroke, a fade over the canvas), draws there from a
+/// timer at the activity strip's pace and not at every frame of the
+/// screen, draws no frame for a picture that stands still, and keeps at
+/// most a bounded number of pixels behind the canvas.
+#[test]
+fn the_swarm_scene_asks_nothing_costly_of_the_display() {
+    let stage = stage();
+    for costly in ["shadow_blur", "set_shadow", "set_line_dash", "create_linear_gradient", "create_radial_gradient", "create_pattern", "set_global_alpha", "set_filter", "set_global_composite_operation"] {
+        assert!(!stage.contains(costly), "the picture uses {costly}");
+    }
+    let strip = crate::theme_contract::STRIP;
+    let pace = |source: &str, name: &str| -> i32 {
+        let at = source.find(&format!("const {name}: i32 = ")).unwrap_or_else(|| panic!("{name}"));
+        let value = &source[at + name.len() + 14..];
+        value[..value.find(';').unwrap()].parse().unwrap_or_else(|_| panic!("{name} is a number"))
+    };
+    assert_eq!(pace(&stage, "DISPLAY_FRAME_MS_MOVING"), pace(strip, "KIOSK_FRAME_MS_BUSY"), "the strip's pace while something moves");
+    assert_eq!(pace(&stage, "QUIET_FRAME_MS"), pace(strip, "KIOSK_FRAME_MS_IDLE"), "the strip's pace while nothing does");
+    assert!(stage.contains("Fidelity::Stepped => {") && stage.contains("again.set_timeout_with_callback_and_timeout_and_arguments_0(cb, wait)"), "the display's frames come from a timer");
+    assert!(stage.contains("let wanted = !stage.borrow().hidden && (moving || stage.borrow().dirty);"), "a picture that stands still is not drawn again");
+    assert!(stage.contains("let ratio = dpr.min((BACKING_PIXELS_MAX / (w * h)).sqrt()).max(0.5);") && stage.contains("const BACKING_PIXELS_MAX: f64 = 1_500_000.0;"));
+    // A reader who asked for less motion gets a picture that does not move, and a hidden page plays nothing back.
+    assert!(stage.contains("let fidelity = if less_motion() {\n        Fidelity::Still"));
+    assert!(stage.contains("if st.hidden && !hidden {\n                st.scene.settle();"));
+    // The frames end with the view that holds the canvas.
+    assert!(stage.contains("if gone.load(Ordering::SeqCst) {") && stage.contains("on_cleanup(move || gone.store(true, Ordering::SeqCst));"));
+}

@@ -25,15 +25,33 @@ fn url() -> String {
 /// change no newer than the state) tells nobody, so nothing is drawn
 /// again for it.
 fn take(page: Page, msg: SwarmMsg) {
+    // An entry that arrives while the page is open is one the picture
+    // plays; what a snapshot holds is of the past.
+    let arrived = match &msg {
+        SwarmMsg::Message { row, .. } => Some(row.clone()),
+        _ => None,
+    };
     let mut changed = false;
     page.feed.update_untracked(|feed| {
         let first = feed.is_none();
         changed = feed.get_or_insert_with(Feed::default).apply(msg) || first;
     });
     if changed {
+        if let Some(row) = arrived {
+            page.arrivals.update_value(|rows| {
+                if rows.len() >= ARRIVALS_MAX {
+                    rows.remove(0);
+                }
+                rows.push(row);
+            });
+        }
         page.feed.notify();
     }
 }
+
+/// The entries kept for the picture between two of its frames, and while
+/// it is not on the page.
+const ARRIVALS_MAX: usize = 64;
 
 /// The web console itself is away: the page keeps nothing it cannot
 /// stand for.

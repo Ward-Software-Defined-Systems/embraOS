@@ -1425,6 +1425,12 @@ body.kiosk .chat-app.pane .ci-attach { display: none; }
 .sw-pre { margin: 10px 0 0; font-family: var(--font-code); font-size: var(--text-xs);
   white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* The epoch's picture (`src/swarm/stage.rs`): a canvas the size of its box.
+   The canvas paints its own ground, the theme's, at every frame. */
+.sw-stage { height: calc(340px * var(--font-scale)); min-width: 0; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.sw-tab-body .sw-stage { margin-bottom: 12px; }
+.sw-canvas { display: block; width: 100%; height: 100%; }
 /* An epoch: its members, and what passes between them. A member that is
    out, or not heard, is said so in words; its card's edge repeats it. */
 .sw-standing { color: var(--txt-dim); }

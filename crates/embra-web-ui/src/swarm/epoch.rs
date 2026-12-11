@@ -243,14 +243,14 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                 </div>
             </section>
             <div class="sw-cols">
-                {move || (!narrow()).then(|| view! { <div class="sw-col sw-col-members">{member_cards}</div> })}
+                {move || (!narrow()).then(|| view! { <div class="sw-col sw-col-members"><super::stage::Stage />{member_cards}</div> })}
                 <div class="sw-col sw-col-tabs">
                     <div class="sw-tabs" role="tablist">{tabs}</div>
                     <section class="sw-card sw-tab-body" role="tabpanel" class:sw-hidden=move || shown() == Tab::Talk>
                         {move || match shown() {
                             // The conversation is drawn beside this, once, and shown in this tab's place.
                             Tab::Talk => ().into_any(),
-                            Tab::Members => member_cards.into_any(),
+                            Tab::Members => view! { <super::stage::Stage />{member_cards} }.into_any(),
                             Tab::Wire => {
                                 let (rows, dropped) = wire.get();
                                 let members = members.get();
