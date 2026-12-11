@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 use crate::config::SystemConfig;
 use crate::db::WardsonDbClient;
 
-mod replicant;
+pub(crate) mod replicant;
 mod save;
 pub(crate) mod ws;
 
@@ -819,7 +819,7 @@ async fn egress_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
 /// model call and can take as long as one (a local model reads a long
 /// prompt for minutes; the wait for it is two hours by default). Dropping
 /// it closes its connection, which ends the model server's work on it.
-async fn unless_stopped<T>(
+pub(crate) async fn unless_stopped<T>(
     work: impl std::future::Future<Output = T>,
     stopped: impl std::future::Future<Output = ()>,
 ) -> Option<T> {
@@ -1001,28 +1001,7 @@ async fn run_replicant_check_at(
     module: &ValidatedModule,
     hash_path: &Path,
 ) -> Result<Option<(replicant::ReplicantVerdict, String)>, String> {
-    let soul = match crate::learning::load_soul(db).await {
-        Ok(Some(s)) => s,
-        // No document is "nothing to evaluate against" only on a machine that
-        // was never sealed. A hash file beside a missing document is the state
-        // trustd halts a boot on; here it refuses every authoring path (#11).
-        Ok(None) => {
-            return match crate::learning::soul_hash_is_stored(hash_path) {
-                Ok(false) => Ok(None),
-                Ok(true) => Err(format!(
-                    "the soul document is missing but a sealed hash is stored at {} — restore \
-                     DATA, or remove the hash to start over",
-                    hash_path.display()
-                )),
-                Err(e) => Err(format!(
-                    "the stored soul hash at {} could not be checked — {e}",
-                    hash_path.display()
-                )),
-            };
-        }
-        // A database error is not "no soul": every caller fails closed.
-        Err(e) => return Err(format!("soul read failed — {e}")),
-    };
+    let Some(soul) = sealed_soul(db, hash_path).await? else { return Ok(None) };
     // After the soul read: before the seal there is nothing to judge
     // against on any provider, and a `define` proceeds as it always has.
     if !judges_tools(&cfg.api_provider) {
@@ -1036,6 +1015,59 @@ async fn run_replicant_check_at(
         .await
         .map_err(|e| format!("replicant check could not complete ({e})"))?;
     Ok(Some((verdict, model)))
+}
+
+/// The sealed soul a judgment is made against. `Ok(None)`: no soul is
+/// sealed and no seal hash is stored, so there is nothing to judge
+/// against. `Err`: the soul could not be read, or its document is missing
+/// beside a stored hash; every caller fails closed.
+async fn sealed_soul(db: &WardsonDbClient, hash_path: &Path) -> Result<Option<serde_json::Value>, String> {
+    match crate::learning::load_soul(db).await {
+        Ok(Some(soul)) => Ok(Some(soul)),
+        // No document is "nothing to evaluate against" only on a machine that
+        // was never sealed. A hash file beside a missing document is the state
+        // trustd halts a boot on; here it refuses every authoring path (#11).
+        Ok(None) => match crate::learning::soul_hash_is_stored(hash_path) {
+            Ok(false) => Ok(None),
+            Ok(true) => Err(format!(
+                "the soul document is missing but a sealed hash is stored at {} — restore \
+                 DATA, or remove the hash to start over",
+                hash_path.display()
+            )),
+            Err(e) => Err(format!(
+                "the stored soul hash at {} could not be checked — {e}",
+                hash_path.display()
+            )),
+        },
+        // A database error is not "no soul": every caller fails closed.
+        Err(e) => Err(format!("soul read failed — {e}")),
+    }
+}
+
+/// The soul's judgment of an epoch's charter (embraOS-Epoch-Swarm,
+/// experimental), by the model of `judge`: the active provider, or the one
+/// this instance's operator named for it. `subject` is what the judge is
+/// shown of the charter. Returns the verdict with who judged, as the
+/// record names it; an error is the sentence that says why there is none,
+/// and nothing is joined on it: no sealed soul, a soul that cannot be
+/// read, a provider that is not set up, a call that failed, an answer that
+/// is no verdict.
+pub(crate) async fn run_charter_check(
+    db: &WardsonDbClient,
+    cfg: &SystemConfig,
+    judge: crate::provider::ProviderKind,
+    subject: &str,
+    hash_path: &Path,
+) -> Result<(replicant::ReplicantVerdict, String), String> {
+    let Some(soul) = sealed_soul(db, hash_path).await? else { return Err("no soul is sealed on this instance".to_string()) };
+    // The judge's provider as the stored configuration has it set up,
+    // whichever provider is the active one.
+    let mut judging = cfg.clone();
+    judging.api_provider = judge.as_str().to_string();
+    let provider = crate::grpc_service::build_provider_from_config(&judging, &provider_state_key(&judging), None).map_err(|e| format!("{} is not set up to judge: {e}", judge.label()))?;
+    let by = format!("{} · {}", judge.label(), provider.display_name());
+    let verdict = replicant::evaluate_charter_against_soul(provider.as_ref(), &soul, subject).await.map_err(|e| format!("the judgment could not be completed ({e})"))?;
+    Ok((verdict, by))
 }
 
 fn replicant_record(v: &replicant::ReplicantVerdict, model: &str, now: &str) -> ReplicantRecord {
@@ -2778,6 +2810,37 @@ mod replicant_gate_tests {
         fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
             self.0.notify_one();
             ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(86_400))
+        }
+    }
+
+    /// A charter is judged against a sealed soul, and against nothing
+    /// else: where no soul is sealed there is no judgment, and so no
+    /// joining; a soul document that is missing beside a stored hash, and
+    /// a database that does not answer, are each an error too. A provider
+    /// that is not set up to judge says which.
+    #[tokio::test]
+    async fn a_charter_is_not_judged_without_a_sealed_soul() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let anthropic = crate::provider::ProviderKind::from_str("anthropic").unwrap();
+        let unsealed = hash_file("charter-unsealed", None);
+        assert_eq!(run_charter_check(&db, &config(), anthropic, "Epoch: survey", &unsealed).await.unwrap_err(), "no soul is sealed on this instance");
+
+        let sealed = hash_file("charter-missing", Some("abc"));
+        let missing = run_charter_check(&db, &config(), anthropic, "Epoch: survey", &sealed).await.unwrap_err();
+        assert!(missing.starts_with("the soul document is missing but a sealed hash is stored at "), "{missing}");
+
+        mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {"name": "Embra"}}));
+        mem.fail("soul.invariant", true);
+        let unread = run_charter_check(&db, &config(), anthropic, "Epoch: survey", &sealed).await.unwrap_err();
+        assert!(unread.starts_with("soul read failed"), "{unread}");
+
+        // A sealed soul, and a judge that is not set up: an endpoint is asked of a local server.
+        mem.fail("soul.invariant", false);
+        let lm_studio = crate::provider::ProviderKind::from_str("lm_studio").unwrap();
+        let not_set_up = run_charter_check(&db, &config(), lm_studio, "Epoch: survey", &sealed).await.unwrap_err();
+        assert!(not_set_up.starts_with("LM Studio is not set up to judge: "), "{not_set_up}");
+        for file in [unsealed, sealed] {
+            let _ = std::fs::remove_dir_all(file.parent().unwrap());
         }
     }
 

@@ -74,6 +74,16 @@ impl CharterView {
     }
 }
 
+/// The charter `bytes` hold, as it is before the machine whose id is
+/// `machine` (the SHA-256 of its CA's public key): which member of it this
+/// machine is, and whether it leads the first term. `None`: the bytes are
+/// no charter, or name no such machine.
+pub(crate) fn before(bytes: &[u8], machine: &[u8]) -> Option<embra_common::proto::swarm::CharterBefore> {
+    let charter = Charter::decode(bytes).ok()?;
+    let member = charter.members.iter().position(|member| !machine.is_empty() && member.ca_key_sha256 == machine)? as u32;
+    Some(embra_common::proto::swarm::CharterBefore { charter: bytes.to_vec(), member, leads: charter.order.first() == Some(&member) })
+}
+
 /// What the judge of a charter is shown beside this instance's soul: the
 /// user message of the soul's clearance. `me` is this instance's number.
 pub(crate) fn subject(view: &CharterView, me: u32) -> String {

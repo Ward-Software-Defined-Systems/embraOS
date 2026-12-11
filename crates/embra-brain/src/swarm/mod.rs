@@ -11,6 +11,7 @@
 //! - `frame`: the frame as the intelligence writes it, and as it is shown
 //!   to it;
 //! - `charter`: the charter as this instance's soul is asked about it;
+//! - `clearance`: who judges it, and what follows from each judgment;
 //! - `texts`: every block a swarm turn carries, every row it leaves in the
 //!   session, and the operator's sentences;
 //! - `budget`: the bound, in swarm turns an hour;
@@ -27,6 +28,7 @@
 pub(crate) mod act;
 pub(crate) mod budget;
 pub(crate) mod charter;
+pub(crate) mod clearance;
 pub(crate) mod command;
 pub(crate) mod frame;
 pub(crate) mod hub;

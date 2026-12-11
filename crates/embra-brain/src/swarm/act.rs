@@ -381,7 +381,7 @@ async fn store(db: &WardsonDbClient, cfg: &crate::config::SystemConfig, done: St
 }
 
 /// Asks the service one thing; its sentence is the answer.
-async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
+pub(crate) async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
     let Some(link) = hub.link() else { return refusal(form, "the swarm service does not answer") };
     match link.control(wire::ControlRequest { control: Some(control) }).await {
         Ok(reply) if reply.ok => Reply::said(sentence(&reply.message)),

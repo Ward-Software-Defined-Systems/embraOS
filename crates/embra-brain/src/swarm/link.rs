@@ -159,19 +159,20 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
         let stirred = hub.stirred();
         tokio::select! {
             message = down.message() => match message {
-                Ok(Some(message)) => {
-                    if let Some(Asked::Keep(machine)) = hub.told(message) {
-                        match known::keep(&env.known, &machine) {
-                            // The service is handed the list again: the machine is known from now on.
-                            Ok(true) => {
-                                info!("swarm: {} is kept as a machine this instance was paired with", machine.name);
-                                link.tell(hello(env, &me));
-                            }
-                            Ok(false) => {}
-                            Err(why) => warn!("swarm: the machine that was paired is not kept ({why}): a pairing code is asked of it again"),
+                Ok(Some(message)) => match hub.told(message) {
+                    Some(Asked::Keep(machine)) => match known::keep(&env.known, &machine) {
+                        // The service is handed the list again: the machine is known from now on.
+                        Ok(true) => {
+                            info!("swarm: {} is kept as a machine this instance was paired with", machine.name);
+                            link.tell(hello(env, &me));
                         }
-                    }
-                }
+                        Ok(false) => {}
+                        Err(why) => warn!("swarm: the machine that was paired is not kept ({why}): a pairing code is asked of it again"),
+                    },
+                    // The soul is asked by whoever runs the brain's own turns.
+                    Some(Asked::Judge(before)) => hub.judge(before),
+                    None => {}
+                },
                 Ok(None) => return Ok(()),
                 Err(status) => {
                     warn!("swarm: the stream to the swarm service ended ({})", status.message());

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
 use super::budget::HourlyBudget;
+use super::clearance::Checked;
 use super::view::{Asked, View};
 use super::{MsgId, Off, Pause, Place, Role, Standing, frame, standing_of};
 use embra_tools_core::swarm as page;
@@ -132,6 +133,11 @@ struct Inner {
     drafted: Option<Option<wire::Frame>>,
     /// What this instance's intelligence sent in the running turn.
     sent: Vec<Sent>,
+    /// A charter that is before this instance's soul, and not judged yet.
+    to_judge: Option<wire::CharterBefore>,
+    /// The soul's judgment of the charter before this instance: the
+    /// charter's SHA-256 in hex, and what became of asking.
+    clearance: Option<(String, Checked)>,
 }
 
 pub(crate) struct Hub {
@@ -180,6 +186,8 @@ impl Hub {
                 invites: Vec::new(),
                 drafted: None,
                 sent: Vec::new(),
+                to_judge: None,
+                clearance: None,
             }),
             standing,
             stir: Notify::new(),
@@ -200,6 +208,12 @@ impl Hub {
         if inner.view.as_ref().is_some_and(|view| matches!(view.phase, wire::Phase::Idle | wire::Phase::Forming | wire::Phase::Invited | wire::Phase::Ended)) {
             inner.last_place = None;
             inner.paused_here = false;
+        }
+        // A judgment is of the charter that is before this instance: once
+        // the service says none is, there is nothing to judge or to answer.
+        if !inner.view.as_ref().is_some_and(|view| matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited)) {
+            inner.to_judge = None;
+            inner.clearance = None;
         }
         let standing = standing_of(inner.status.as_ref(), inner.view.as_ref().map(View::said), inner.paused_here);
         if let Standing::Running(place) | Standing::Paused(place, _) = &standing {
@@ -464,6 +478,36 @@ impl Hub {
 
     pub(crate) fn drafting(&self) -> bool {
         self.lock().drafted.is_some()
+    }
+
+    // ----- the charter before this instance
+
+    /// A charter is before this instance's soul: it is judged next. What
+    /// was made of another charter goes.
+    pub(crate) fn judge(&self, before: wire::CharterBefore) {
+        use sha2::Digest as _;
+        let sha256 = hex::encode(sha2::Sha256::digest(&before.charter));
+        let mut inner = self.lock();
+        if inner.clearance.as_ref().is_some_and(|(of, _)| *of != sha256) {
+            inner.clearance = None;
+        }
+        inner.to_judge = Some(before);
+        self.stir.notify_waiters();
+    }
+
+    /// The charter to judge, taken by whoever judges it.
+    pub(crate) fn take_to_judge(&self) -> Option<wire::CharterBefore> {
+        self.lock().to_judge.take()
+    }
+
+    /// What became of asking the soul about the charter of that SHA-256.
+    pub(crate) fn set_clearance(&self, sha256: String, checked: Checked) {
+        self.lock().clearance = Some((sha256, checked));
+    }
+
+    /// The soul's judgment of the charter of that SHA-256, when it was asked.
+    pub(crate) fn clearance(&self, sha256: &str) -> Option<Checked> {
+        self.lock().clearance.as_ref().filter(|(of, _)| of == sha256).map(|(_, checked)| checked.clone())
     }
 
     // ----- what the tools read
@@ -887,6 +931,46 @@ mod tests {
         assert_eq!(hub.seat(), Some(seat));
         hub.set_seat(None);
         assert_eq!(hub.seat(), None);
+    }
+
+    /// A judgment is of one charter, and stands while that charter is
+    /// before this instance. The charter to judge is taken once, by
+    /// whoever judges it; another charter's judgment goes when a new one
+    /// arrives; and once the service says that no charter is before the
+    /// instance (the epoch began, the invitation was declined or fell
+    /// away), neither the question nor the answer is kept.
+    #[test]
+    fn the_hub_drops_a_judgment_with_the_charter_it_was_of() {
+        use sha2::Digest as _;
+        let hub = Hub::new();
+        hub.up(FakeLink::new(1));
+        let invited = |seq: u64, phase: wire::Phase| wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq, phase: phase as i32, ..Default::default() })) };
+        hub.told(invited(1, wire::Phase::Invited));
+        let before = |charter: &[u8]| wire::CharterBefore { charter: charter.to_vec(), member: 1, leads: false };
+        let sha = |charter: &[u8]| hex::encode(sha2::Sha256::digest(charter));
+
+        hub.judge(before(b"one"));
+        assert_eq!(hub.take_to_judge(), Some(before(b"one")));
+        assert_eq!(hub.take_to_judge(), None, "taken once");
+        hub.set_clearance(sha(b"one"), Checked::Nobody);
+        assert_eq!((hub.clearance(&sha(b"one")), hub.clearance(&sha(b"two"))), (Some(Checked::Nobody), None));
+        // The same charter asked about again keeps its judgment until the new one is in.
+        hub.judge(before(b"one"));
+        assert_eq!(hub.clearance(&sha(b"one")), Some(Checked::Nobody));
+        // Another charter: the judgment of the first is none of it.
+        hub.judge(before(b"two"));
+        assert_eq!(hub.clearance(&sha(b"one")), None);
+
+        hub.set_clearance(sha(b"two"), Checked::Failed("x".into()));
+        hub.told(invited(2, wire::Phase::Invited));
+        assert!(hub.clearance(&sha(b"two")).is_some() && hub.take_to_judge().is_some(), "kept while a charter is before the instance");
+        hub.judge(before(b"two"));
+        for (seq, phase) in [(3, wire::Phase::Idle), (4, wire::Phase::Running), (5, wire::Phase::Ended)] {
+            hub.judge(before(b"two"));
+            hub.set_clearance(sha(b"two"), Checked::Nobody);
+            hub.told(invited(seq, phase));
+            assert_eq!((hub.take_to_judge(), hub.clearance(&sha(b"two"))), (None, None), "{phase:?}");
+        }
     }
 
     /// The hub's standing is off until the service's stream is up, follows

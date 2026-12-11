@@ -104,7 +104,7 @@ pub(super) fn guardian_runs_the_check(args: &str) -> bool {
 }
 
 /// The frame that tells a console whether something runs, and what.
-async fn send_thinking(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, on: bool, what: &str) {
+pub(super) async fn send_thinking(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, on: bool, what: &str) {
     let _ = tx
         .send(Ok(ConversationResponse {
             response_type: Some(conversation_response::ResponseType::Thinking(ThinkingState {

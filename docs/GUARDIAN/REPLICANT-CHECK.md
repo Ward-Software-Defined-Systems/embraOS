@@ -141,10 +141,22 @@ The rebuild gate, the database-error rule and the stored-hash rule above are uni
 | The judging provider (same backend as the main loop) | `crates/embra-brain/src/grpc_service/provider_setup.rs::build_provider_from_config` |
 | `guardian_propose` meta-tool | `crates/embra-brain/src/tools/guardian.rs` |
 | `ToolStatus::Proposed` + `ReplicantRecord` (persisted verdict) | `crates/embra-guardian/src/store.rs` |
+| The same judgment for an epoch's charter: its own prompt, who judges, what follows from each verdict | `guardian/replicant.rs::evaluate_charter_against_soul`, `guardian/mod.rs::run_charter_check`, `crates/embra-brain/src/swarm/clearance.rs` |
 
 It sits entirely above `apid` — no proto, WardSONDB-schema, or gateway change.
 
 ---
+
+## The same judgment for an epoch's charter
+
+embraOS-Epoch-Swarm (experimental) asks the soul a second question with the same isolated call: before an instance joins an epoch, its sealed soul judges the epoch's charter, and answers with the same three verdicts. The prompt is the charter's own; the tool check's prompt is unchanged. What follows from a verdict differs from a tool's:
+
+- `allow`: the charter is joined on the operator's word, `/swarm accept`. The instance that forms the epoch accepts by itself.
+- `escalate`: it is joined on the operator's second word, `/swarm accept confirm`, and the acceptance records it.
+- `refuse`: the invitation is declined by itself, and no word of the operator's joins it.
+- A judgment that could not be had (a call that failed, an answer that is no verdict, a stop) joins nothing.
+
+A native model does not judge a charter either. There the provider its operator named with `/swarm judge` judges, and the sealed soul is sent to that provider for the judgment; with none named no model is asked, and `/swarm accept unjudged` joins on the operator's word alone, recorded as not judged. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
 
 ## What's next
 
