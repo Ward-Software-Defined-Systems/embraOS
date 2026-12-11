@@ -647,7 +647,8 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
 
     let (bus_send, bus_rx) = mpsc::channel(256);
     let (heard, mut hearing) = mpsc::channel::<(Endpoint, Vec<u8>)>(1024);
-    tokio::spawn(bus::run(config.bus.clone(), config.bus_group, config.bus_port, bus_rx, heard));
+    let groups = bus::Groups { v4: config.bus_group, v6: config.bus_group_v6, port: config.bus_port };
+    tokio::spawn(bus::run(config.bus.clone(), groups, bus_rx, heard));
     let (link_events, mut link_arriving) = mpsc::channel(1024);
     let (watch, _) = broadcast::channel(1024);
 

@@ -31,8 +31,8 @@ An epoch has two to sixteen members, the leader among them (`embra_swarm::MAX_ME
 
 - **Two or more embraOS instances, each with a sealed soul.** An instance in Learning Mode forms and joins nothing.
 - **The swarm switched on at each** (`/swarm on`). The switch is a record on STATE, `/embra/state/swarm/settings`, and embrad follows it within a few seconds.
-- **A network the instances share.** Each instance says that it is there every three seconds, to the multicast group `239.255.33.46` on UDP port 3346 with a hop limit of 1, on every card that has an address and a link. `/swarm peers` and the page list the instances heard. An instance that is not heard is named by its address: `/swarm invite 192.0.2.17`, or `192.0.2.17:3347`.
-- **TCP port 3347 between every two members.** The links carry everything an epoch exchanges; the multicast group is the faster path beside them and never the only one.
+- **A network the instances share.** Each instance says that it is there every three seconds on UDP port 3346 with a hop limit of 1: to the multicast group `239.255.33.46` on every card that has an IPv4 address and a link, and to `ff12::8000:3346` on every card that has a link, from the link-local address the kernel gives such a card. `/swarm peers` and the page list the instances heard, each at one address: an IPv4 address before an IPv6 one, and an IPv6 one before a link-local one. An instance that is not heard is named by its address: `/swarm invite 192.0.2.17`, or `192.0.2.17:3347`.
+- **TCP port 3347 between every two members.** The links carry everything an epoch exchanges; the bus is the faster path beside them and never the only one.
 - **At the instance that leads:** a bound, the machines named, and a session attached.
 
 Under QEMU's user-mode network a virtual machine hears no multicast. `EMBRA_SWARM_NET=1` gives each instance of one host a second card on a segment they share, and `EMBRA_INSTANCE=<n>` runs an instance beside the first on a disk of its own ([BUILD/QUICK-START.md](../BUILD/QUICK-START.md)).
@@ -129,7 +129,7 @@ The frame declares further kinds, sixteen at most, each with its name, who may s
 
 A native model does not judge a charter. On an instance one leads, the provider its operator named with `/swarm judge` judges, and the sealed soul is sent to that provider for the judgment and for nothing else. With none named no model is asked: `/swarm accept unjudged` joins on the operator's word alone, and the acceptance records that it was not judged.
 
-**What goes between the machines.** The links are TLS 1.3 with a certificate at both ends. A datagram on the multicast group is sealed with a key of the epoch (ChaCha20-Poly1305) and signed (Ed25519); the leader makes a new key when a member is removed. Every member keeps a signed log of what it sent, each entry chained to the one before, and every other member keeps a copy: a message is its author's by that log.
+**What goes between the machines.** The links are TLS 1.3 with a certificate at both ends. A datagram on the bus is sealed with a key of the epoch (ChaCha20-Poly1305) and signed (Ed25519); the leader makes a new key when a member is removed. Every member keeps a signed log of what it sent, each entry chained to the one before, and every other member keeps a copy: a message is its author's by that log.
 
 ## When the leader is gone
 
@@ -185,7 +185,7 @@ What is not taken back: an epoch whose every member lost its files; an epoch on 
 - **embrad keeps it** while the switch is on, as it keeps the model server of the native models: it never waits for it, starts it again when it ends, and leaves it alone after three ends before it answered, until the switch changes (`crates/embrad/src/swarm.rs`). Its failure stops neither the machine nor the conversation.
 - **It runs without privilege**, as a user and a group no other program runs as (3346), with no environment.
 - **Its identity** is a certificate `embra-trustd` mints for it at its start, under the machine's CA.
-- **Its ports**: the multicast group on UDP 3346, the links on TCP 3347, and a gRPC port on loopback, 50003.
+- **Its ports**: the bus on UDP 3346, a multicast group a family, the links on TCP 3347, and a gRPC port on loopback, 50003.
 - **Its log** is `/embra/ephemeral/embra-swarmd.log`: `system_logs` with the service `embra-swarmd`. `/status` and the web console's status strip say whether it runs.
 
 The protocol itself is a crate with no I/O, `crates/embra-swarm`: it is handed what arrived and the time, and hands back what is to be done. The service around it is `crates/embra-swarmd`, the brain's side `crates/embra-brain/src/swarm/`, the page `crates/embra-web-ui/src/swarm/`.

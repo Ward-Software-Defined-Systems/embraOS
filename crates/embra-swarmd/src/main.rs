@@ -149,6 +149,7 @@ mod tests {
                     grpc: grpc_at,
                     bus: BusCards::Off,
                     bus_group: embra_boot::swarm::BUS_GROUP_V4,
+                    bus_group_v6: embra_boot::swarm::BUS_GROUP_V6,
                     bus_port: embra_boot::swarm::BUS_PORT,
                     // A member whose call is refused is handed its charter back after two seconds here.
                     handed_back_after_ms: 2_000,

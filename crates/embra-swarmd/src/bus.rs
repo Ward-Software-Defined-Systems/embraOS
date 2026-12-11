@@ -1,18 +1,23 @@
-//! The bus: one multicast group, on every card that has an address.
+//! The bus: one multicast group a family, on every card that can carry it.
+//! On IPv4, a card that has a link and an address; on IPv6, a card that
+//! has a link and a link-local address, which the kernel gives every card
+//! with a link: two machines on one cable find each other with no address
+//! given.
 //!
-//! One socket a card, for receiving and for sending: bound to the card by
-//! its index (never its name), told to take the group only where it joined
-//! it, with a hop limit of 1 so that nothing leaves the link, and bound to
-//! the group's own address so that no unicast and no other group arrives.
-//! Neither needs root.
+//! One socket a card and a family, for receiving and for sending: bound to
+//! the card by its index (never its name), told to take the group only
+//! where it joined it, with a hop limit of 1 so that nothing leaves the
+//! link, and bound to the group's own address (on IPv6 with the card's
+//! scope) so that no unicast and no other group arrives. Neither needs
+//! root.
 //!
 //! The cards are looked at every few seconds: a card that came gets a
 //! socket, one that went loses it. Every minute each membership is left
 //! and joined again. The kernel says that it is a member only when a
-//! card's membership goes from none to one, and a switch that snoops
-//! memberships with nobody on the network asking for them forgets one
-//! after a few minutes: the leave has to come first for the join to be
-//! said.
+//! card's membership goes from none to one (IGMP and MLD alike), and a
+//! switch that snoops memberships with nobody on the network asking for
+//! them forgets one after a few minutes: the leave has to come first for
+//! the join to be said.
 //!
 //! The bus is the fast path and never the only one: a network that drops
 //! multicast between its stations (many wireless access points do) leaves
@@ -20,13 +25,14 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use embra_boot::{net, net_lease};
+use embra_boot::net::{self, LinkLocal};
+use embra_boot::net_lease::{self, Lease};
 use embra_swarm::proto::Endpoint;
 use embra_swarm::wire::DATAGRAM_MAX;
 use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockRef, Socket, Type};
@@ -40,52 +46,79 @@ use crate::config::BusCards;
 pub const LOOK_EVERY_MS: u64 = 5_000;
 pub const REJOIN_EVERY_MS: u64 = 60_000;
 
-// A switch that snoops memberships forgets a member after 260 s (RFC 3376,
-// 8.4): the membership is said again in well under half of that.
+// A switch that snoops memberships forgets a member after 260 s (IGMP:
+// RFC 3376, 8.4; MLD: RFC 3810, 9.4): the membership is said again in well
+// under half of that.
 const _: () = assert!(REJOIN_EVERY_MS * 2 < 260_000 && LOOK_EVERY_MS < REJOIN_EVERY_MS);
 
-/// A card the bus can be on.
+/// The bus's two families: a card is on each by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    fn as_str(self) -> &'static str {
+        match self {
+            Family::V4 => "IPv4",
+            Family::V6 => "IPv6",
+        }
+    }
+}
+
+/// A card the bus can be on, on one family.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub name: String,
     pub index: u32,
+    pub family: Family,
+}
+
+/// The groups the bus speaks on, one a family, and its port.
+#[derive(Clone, Copy, Debug)]
+pub struct Groups {
+    pub v4: Ipv4Addr,
+    pub v6: Ipv6Addr,
+    pub port: u16,
 }
 
 /// What is to be done to the bus's sockets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// A card that came: open a socket on it and join the group.
+    /// A card that came on a family: open a socket on it and join the group.
     Open(Card),
-    /// A card that went, by its index: its socket is dropped.
-    Close(u32),
-    /// Leave the group on this card and join it again.
-    Rejoin(u32),
+    /// A card that went from a family, by its index: its socket is dropped.
+    Close(u32, Family),
+    /// Leave the group on this card and family and join it again.
+    Rejoin(u32, Family),
 }
 
-/// Which cards the bus is on, and when each was last joined.
+/// Which cards the bus is on, on which family, and when each was last
+/// joined.
 #[derive(Default)]
 pub struct Plan {
-    joined: BTreeMap<u32, u64>,
+    joined: BTreeMap<(u32, Family), u64>,
 }
 
 impl Plan {
     /// What is to be done now, with these cards there.
     pub fn step(&mut self, now_ms: u64, cards: &[Card]) -> Vec<Step> {
         let mut steps = Vec::new();
-        let gone: Vec<u32> = self.joined.keys().copied().filter(|index| cards.iter().all(|card| card.index != *index)).collect();
-        for index in gone {
-            self.joined.remove(&index);
-            steps.push(Step::Close(index));
+        let gone: Vec<(u32, Family)> = self.joined.keys().copied().filter(|key| cards.iter().all(|card| (card.index, card.family) != *key)).collect();
+        for (index, family) in gone {
+            self.joined.remove(&(index, family));
+            steps.push(Step::Close(index, family));
         }
         for card in cards {
-            match self.joined.get_mut(&card.index) {
+            match self.joined.get_mut(&(card.index, card.family)) {
                 None => {
-                    self.joined.insert(card.index, now_ms);
+                    self.joined.insert((card.index, card.family), now_ms);
                     steps.push(Step::Open(card.clone()));
                 }
                 Some(at) if now_ms.saturating_sub(*at) >= REJOIN_EVERY_MS => {
                     *at = now_ms;
-                    steps.push(Step::Rejoin(card.index));
+                    steps.push(Step::Rejoin(card.index, card.family));
                 }
                 Some(_) => {}
             }
@@ -95,37 +128,56 @@ impl Plan {
 
     /// A card whose socket could not be opened is tried again at the next
     /// look.
-    pub fn failed(&mut self, index: u32) {
-        self.joined.remove(&index);
+    pub fn failed(&mut self, index: u32, family: Family) {
+        self.joined.remove(&(index, family));
     }
 }
 
-/// The cards the bus is on, as the flag says: the machine's own that have
-/// an address and a link, the ones named, or none.
+/// The cards the bus is on, as the flag says: the machine's own, the ones
+/// named, or none.
 pub fn cards(which: &BusCards) -> Vec<Card> {
-    let sys = Path::new(net::SYS_CLASS_NET);
     match which {
         BusCards::Off => Vec::new(),
-        BusCards::Named(names) => names
-            .iter()
-            .filter_map(|name| {
-                let index = std::fs::read_to_string(sys.join(name).join("ifindex")).ok()?.trim().parse().ok()?;
-                Some(Card { name: name.clone(), index })
-            })
-            .collect(),
-        BusCards::Leased => {
-            let leases = net_lease::read();
-            net::cards(sys)
-                .into_iter()
-                .filter(|card| leases.iter().any(|lease| lease.interface == card.name && !lease.ip.is_empty()) && net::carrier(sys, &card.name) == Some(true))
-                .map(|card| Card { name: card.name, index: card.index })
-                .collect()
-        }
+        _ => cards_in(which, Path::new(net::SYS_CLASS_NET), &net_lease::read(), &net::link_locals(Path::new(net::PROC_NET_IF_INET6))),
     }
 }
 
-/// A socket for the bus on one card.
-fn open(card: &Card, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
+/// The cards the bus is on, from the interfaces under `sys`, the lease
+/// records embrad's network keeps and the link-local addresses that are
+/// ready. The machine's own: on IPv4 a card that has a link and an
+/// address, on IPv6 a card that has a link and a ready link-local address.
+/// Cards named: each on IPv4, and on IPv6 with a ready link-local address.
+fn cards_in(which: &BusCards, sys: &Path, leases: &[Lease], link_locals: &[LinkLocal]) -> Vec<Card> {
+    let ready = |index: u32| link_locals.iter().any(|address| address.index == index);
+    let mut cards = Vec::new();
+    let mut add = |name: &str, index: u32, family: Family| cards.push(Card { name: name.to_string(), index, family });
+    match which {
+        BusCards::Off => {}
+        BusCards::Named(names) => {
+            for name in names {
+                let Some(index) = std::fs::read_to_string(sys.join(name).join("ifindex")).ok().and_then(|text| text.trim().parse().ok()) else { continue };
+                add(name, index, Family::V4);
+                if ready(index) {
+                    add(name, index, Family::V6);
+                }
+            }
+        }
+        BusCards::Leased => {
+            for card in net::cards(sys).into_iter().filter(|card| net::carrier(sys, &card.name) == Some(true)) {
+                if leases.iter().any(|lease| lease.interface == card.name && !lease.ip.is_empty()) {
+                    add(&card.name, card.index, Family::V4);
+                }
+                if ready(card.index) {
+                    add(&card.name, card.index, Family::V6);
+                }
+            }
+        }
+    }
+    cards
+}
+
+/// A socket for the bus on one card, on IPv4.
+fn open_v4(card: &Card, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     // Every card's socket binds the same address.
     socket.set_reuse_address(true)?;
@@ -141,12 +193,54 @@ fn open(card: &Card, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-fn rejoin(socket: &UdpSocket, index: u32, group: Ipv4Addr) -> io::Result<()> {
+/// A socket for the bus on one card, on IPv6: the same, for the IPv6
+/// group, which is bound and sent to with the card's scope (a group of
+/// link scope is one a link).
+fn open_v6(card: &Card, group: Ipv6Addr, port: u16) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    // IPv6 alone: the IPv4 group has its own socket.
+    socket.set_only_v6(true)?;
+    socket.set_reuse_address(true)?;
+    socket.bind_device_by_index_v6(NonZeroU32::new(card.index))?;
+    socket.set_multicast_all_v6(false)?;
+    socket.set_multicast_hops_v6(1)?;
+    socket.set_multicast_loop_v6(true)?;
+    socket.set_multicast_if_v6(card.index)?;
+    socket.bind(&SocketAddr::V6(SocketAddrV6::new(group, port, 0, card.index)).into())?;
+    socket.join_multicast_v6(&group, card.index)?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+fn open(card: &Card, groups: Groups) -> io::Result<UdpSocket> {
+    match card.family {
+        Family::V4 => open_v4(card, groups.v4, groups.port),
+        Family::V6 => open_v6(card, groups.v6, groups.port),
+    }
+}
+
+fn rejoin(socket: &UdpSocket, index: u32, family: Family, groups: Groups) -> io::Result<()> {
     let socket = SockRef::from(socket);
-    let on = InterfaceIndexOrAddress::Index(index);
     // The leave first: a second join only raises a count, and nothing is said.
-    let _ = socket.leave_multicast_v4_n(&group, &on);
-    socket.join_multicast_v4_n(&group, &on)
+    match family {
+        Family::V4 => {
+            let on = InterfaceIndexOrAddress::Index(index);
+            let _ = socket.leave_multicast_v4_n(&groups.v4, &on);
+            socket.join_multicast_v4_n(&groups.v4, &on)
+        }
+        Family::V6 => {
+            let _ = socket.leave_multicast_v6(&groups.v6, index);
+            socket.join_multicast_v6(&groups.v6, index)
+        }
+    }
+}
+
+/// Where a datagram for the bus goes from a card's socket.
+fn group_of(index: u32, family: Family, groups: Groups) -> SocketAddr {
+    match family {
+        Family::V4 => SocketAddr::from((groups.v4, groups.port)),
+        Family::V6 => SocketAddr::V6(SocketAddrV6::new(groups.v6, groups.port, 0, index)),
+    }
 }
 
 fn endpoint_of(from: SocketAddr) -> Endpoint {
@@ -175,10 +269,10 @@ async fn receive(socket: Arc<UdpSocket>, heard: mpsc::Sender<(Endpoint, Vec<u8>)
 }
 
 /// Runs the bus: follows the cards, sends what it is handed on every card
-/// and hands on what arrives.
-pub async fn run(which: BusCards, group: Ipv4Addr, port: u16, mut send: mpsc::Receiver<Vec<u8>>, heard: mpsc::Sender<(Endpoint, Vec<u8>)>) {
+/// and family and hands on what arrives.
+pub async fn run(which: BusCards, groups: Groups, mut send: mpsc::Receiver<Vec<u8>>, heard: mpsc::Sender<(Endpoint, Vec<u8>)>) {
     let mut plan = Plan::default();
-    let mut sockets: BTreeMap<u32, (Arc<UdpSocket>, tokio::task::JoinHandle<()>)> = BTreeMap::new();
+    let mut sockets: BTreeMap<(u32, Family), (Arc<UdpSocket>, tokio::task::JoinHandle<()>)> = BTreeMap::new();
     let started = tokio::time::Instant::now();
     let mut look = tokio::time::interval(Duration::from_millis(LOOK_EVERY_MS));
     loop {
@@ -189,28 +283,28 @@ pub async fn run(which: BusCards, group: Ipv4Addr, port: u16, mut send: mpsc::Re
                 let there = tokio::task::spawn_blocking(move || cards(&which)).await.unwrap_or_default();
                 for step in plan.step(started.elapsed().as_millis() as u64, &there) {
                     match step {
-                        Step::Open(card) => match open(&card, group, port) {
+                        Step::Open(card) => match open(&card, groups) {
                             Ok(socket) => {
-                                tracing::info!(card = %card.name, "the bus is on this card");
+                                tracing::info!(card = %card.name, family = card.family.as_str(), "the bus is on this card");
                                 let socket = Arc::new(socket);
                                 let task = tokio::spawn(receive(socket.clone(), heard.clone()));
-                                sockets.insert(card.index, (socket, task));
+                                sockets.insert((card.index, card.family), (socket, task));
                             }
                             Err(e) => {
-                                tracing::warn!(card = %card.name, error = %e, "no socket for the bus on this card; tried again at the next look");
-                                plan.failed(card.index);
+                                tracing::warn!(card = %card.name, family = card.family.as_str(), error = %e, "no socket for the bus on this card; tried again at the next look");
+                                plan.failed(card.index, card.family);
                             }
                         },
-                        Step::Close(index) => {
-                            if let Some((_, task)) = sockets.remove(&index) {
+                        Step::Close(index, family) => {
+                            if let Some((_, task)) = sockets.remove(&(index, family)) {
                                 task.abort();
                             }
                         }
-                        Step::Rejoin(index) => {
-                            if let Some((socket, _)) = sockets.get(&index)
-                                && let Err(e) = rejoin(socket, index, group)
+                        Step::Rejoin(index, family) => {
+                            if let Some((socket, _)) = sockets.get(&(index, family))
+                                && let Err(e) = rejoin(socket, index, family, groups)
                             {
-                                tracing::warn!(error = %e, "the bus's group could not be joined again on a card");
+                                tracing::warn!(family = family.as_str(), error = %e, "the bus's group could not be joined again on a card");
                             }
                         }
                     }
@@ -218,9 +312,9 @@ pub async fn run(which: BusCards, group: Ipv4Addr, port: u16, mut send: mpsc::Re
             }
             datagram = send.recv() => {
                 let Some(datagram) = datagram else { break };
-                for (socket, _) in sockets.values() {
+                for ((index, family), (socket, _)) in &sockets {
                     // A card that cannot send now does not hold the others up.
-                    let _ = socket.try_send_to(&datagram, SocketAddr::from((group, port)));
+                    let _ = socket.try_send_to(&datagram, group_of(*index, *family, groups));
                 }
             }
         }
@@ -235,7 +329,11 @@ mod tests {
     use super::*;
 
     fn card(name: &str, index: u32) -> Card {
-        Card { name: name.to_string(), index }
+        Card { name: name.to_string(), index, family: Family::V4 }
+    }
+
+    fn card_v6(name: &str, index: u32) -> Card {
+        Card { name: name.to_string(), index, family: Family::V6 }
     }
 
     /// The bus is on every card that is there: a card that came is opened,
@@ -248,13 +346,13 @@ mod tests {
         assert_eq!(plan.step(0, &[]), []);
         assert_eq!(plan.step(0, &[card("eth0", 2), card("wlan0", 3)]), [Step::Open(card("eth0", 2)), Step::Open(card("wlan0", 3))]);
         assert_eq!(plan.step(LOOK_EVERY_MS, &[card("eth0", 2), card("wlan0", 3)]), [], "nothing changed");
-        assert_eq!(plan.step(2 * LOOK_EVERY_MS, &[card("eth0", 2)]), [Step::Close(3)], "the wireless card lost its address");
+        assert_eq!(plan.step(2 * LOOK_EVERY_MS, &[card("eth0", 2)]), [Step::Close(3, Family::V4)], "the wireless card lost its address");
         assert_eq!(plan.step(3 * LOOK_EVERY_MS, &[card("eth0", 2), card("wlan0", 7)]), [Step::Open(card("wlan0", 7))], "back, as another card");
-        assert_eq!(plan.step(4 * LOOK_EVERY_MS, &[]), [Step::Close(2), Step::Close(7)]);
+        assert_eq!(plan.step(4 * LOOK_EVERY_MS, &[]), [Step::Close(2, Family::V4), Step::Close(7, Family::V4)]);
 
         // A socket that could not be opened is tried again at the next look.
         assert_eq!(plan.step(5 * LOOK_EVERY_MS, &[card("eth0", 2)]), [Step::Open(card("eth0", 2))]);
-        plan.failed(2);
+        plan.failed(2, Family::V4);
         assert_eq!(plan.step(6 * LOOK_EVERY_MS, &[card("eth0", 2)]), [Step::Open(card("eth0", 2))]);
     }
 
@@ -267,10 +365,87 @@ mod tests {
         plan.step(20_000, &[card("eth0", 2), card("eth1", 4)]);
         let both = [card("eth0", 2), card("eth1", 4)];
         assert_eq!(plan.step(REJOIN_EVERY_MS - 1, &both), []);
-        assert_eq!(plan.step(REJOIN_EVERY_MS, &both), [Step::Rejoin(2)]);
+        assert_eq!(plan.step(REJOIN_EVERY_MS, &both), [Step::Rejoin(2, Family::V4)]);
         assert_eq!(plan.step(REJOIN_EVERY_MS + LOOK_EVERY_MS, &both), []);
-        assert_eq!(plan.step(REJOIN_EVERY_MS + 20_000, &both), [Step::Rejoin(4)]);
-        assert_eq!(plan.step(2 * REJOIN_EVERY_MS, &both), [Step::Rejoin(2)]);
+        assert_eq!(plan.step(REJOIN_EVERY_MS + 20_000, &both), [Step::Rejoin(4, Family::V4)]);
+        assert_eq!(plan.step(2 * REJOIN_EVERY_MS, &both), [Step::Rejoin(2, Family::V4)]);
+    }
+
+    /// A card with a lease is on both families, each a socket of its own:
+    /// the IPv6 one opened when its link-local address became ready, each
+    /// joined again by its own minute, and each closed alone.
+    #[test]
+    fn a_card_with_a_lease_is_on_the_bus_over_both_families_each_joined_again_by_its_own_minute() {
+        let mut plan = Plan::default();
+        assert_eq!(plan.step(0, &[card("eth0", 2)]), [Step::Open(card("eth0", 2))]);
+        let both = [card("eth0", 2), card_v6("eth0", 2)];
+        assert_eq!(plan.step(LOOK_EVERY_MS, &both), [Step::Open(card_v6("eth0", 2))], "its link-local address is ready now");
+        assert_eq!(plan.step(REJOIN_EVERY_MS, &both), [Step::Rejoin(2, Family::V4)]);
+        assert_eq!(plan.step(REJOIN_EVERY_MS + LOOK_EVERY_MS, &both), [Step::Rejoin(2, Family::V6)]);
+        assert_eq!(plan.step(REJOIN_EVERY_MS + 2 * LOOK_EVERY_MS, &[card_v6("eth0", 2)]), [Step::Close(2, Family::V4)], "its lease ended: IPv6 goes on");
+        plan.failed(2, Family::V6);
+        assert_eq!(plan.step(REJOIN_EVERY_MS + 3 * LOOK_EVERY_MS, &[card_v6("eth0", 2)]), [Step::Open(card_v6("eth0", 2))]);
+        // Each family's datagrams go to its own group, IPv6's with the card.
+        let groups = Groups { v4: embra_boot::swarm::BUS_GROUP_V4, v6: embra_boot::swarm::BUS_GROUP_V6, port: 3346 };
+        assert_eq!(group_of(2, Family::V4, groups).to_string(), "239.255.33.46:3346");
+        assert_eq!(group_of(2, Family::V6, groups).to_string(), "[ff12::8000:3346%2]:3346");
+    }
+
+    /// A tree of interfaces as sysfs shows them: each with a device behind
+    /// it, its index and its link.
+    fn interfaces(tag: &str, cards: &[(&str, u32, bool, bool)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("embra-swarmd-bus-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, index, link, wireless) in cards {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("device")).unwrap();
+            std::fs::write(dir.join("type"), "1\n").unwrap();
+            std::fs::write(dir.join("ifindex"), format!("{index}\n")).unwrap();
+            std::fs::write(dir.join("operstate"), if *link { "up\n" } else { "down\n" }).unwrap();
+            if *wireless {
+                std::fs::create_dir_all(dir.join("wireless")).unwrap();
+            }
+        }
+        root
+    }
+
+    fn lease(card: &str) -> Lease {
+        Lease {
+            interface: card.to_string(),
+            ip: "192.0.2.10".to_string(),
+            prefix: "24".to_string(),
+            router: None,
+            dns: Vec::new(),
+            hostname: None,
+            domain: None,
+            ntp: Vec::new(),
+            metric: 100,
+            source: net_lease::Source::Dhcp,
+        }
+    }
+
+    fn link_local(card: &str, index: u32) -> LinkLocal {
+        LinkLocal { card: card.to_string(), index, address: Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5300 + index as u16) }
+    }
+
+    /// A card with a cable and no address from DHCP is on the bus over
+    /// IPv6 once its link-local address is ready; a card with a lease is
+    /// on both; a card without a link is on neither, whatever it holds.
+    #[test]
+    fn a_card_with_a_cable_and_no_lease_is_on_the_bus_over_ipv6_alone() {
+        let sys = interfaces("cable", &[("eth0", 2, true, false), ("eth1", 3, true, false), ("eth2", 4, true, false), ("eth3", 5, false, false), ("wlan0", 6, true, true)]);
+        let leases = [lease("eth0"), lease("eth3")];
+        let ready = [link_local("eth0", 2), link_local("eth1", 3), link_local("eth3", 5), link_local("wlan0", 6)];
+        assert_eq!(
+            cards_in(&BusCards::Leased, &sys, &leases, &ready),
+            [card("eth0", 2), card_v6("eth0", 2), card_v6("eth1", 3), card_v6("wlan0", 6)],
+            "eth2's address is not ready (it is not in the list), eth3 has no link"
+        );
+        // Cards named: on IPv4 as named, on IPv6 with a ready address.
+        let named = BusCards::Named(vec!["eth1".into(), "eth2".into(), "absent".into()]);
+        assert_eq!(cards_in(&named, &sys, &[], &ready), [card("eth1", 3), card_v6("eth1", 3), card("eth2", 4)]);
+        assert_eq!(cards_in(&BusCards::Off, &sys, &leases, &ready), []);
+        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     /// No card is named for a bus that is off, and a card that is named
@@ -280,7 +455,7 @@ mod tests {
         assert_eq!(cards(&BusCards::Off), []);
         assert_eq!(cards(&BusCards::Named(vec!["no-such-card-here".to_string()])), []);
         let named = cards(&BusCards::Named(vec!["lo".to_string()]));
-        assert!(named.len() <= 1 && named.iter().all(|card| card.name == "lo" && card.index > 0));
+        assert!(named.len() <= 1 && named.iter().all(|card| card.name == "lo" && card.index > 0 && card.family == Family::V4), "the loopback has no link-local address");
     }
 
     /// Two sockets on one card hear each other on the group. Run by hand
@@ -290,14 +465,32 @@ mod tests {
     #[ignore = "needs a card that carries multicast; EMBRA_BUS_CARD names it"]
     async fn two_sockets_on_one_card_hear_each_other_on_the_group() {
         let name = std::env::var("EMBRA_BUS_CARD").expect("EMBRA_BUS_CARD names a card");
-        let card = cards(&BusCards::Named(vec![name])).pop().expect("the card is there");
-        let (group, port) = (Ipv4Addr::new(239, 255, 33, 46), 43_346);
-        let first = open(&card, group, port).unwrap();
-        let second = open(&card, group, port).unwrap();
-        rejoin(&second, card.index, group).unwrap();
-        first.send_to(b"ESW1 from the first", SocketAddr::from((group, port))).await.unwrap();
+        let card = cards(&BusCards::Named(vec![name])).into_iter().find(|card| card.family == Family::V4).expect("the card is there");
+        let groups = Groups { v4: Ipv4Addr::new(239, 255, 33, 46), v6: embra_boot::swarm::BUS_GROUP_V6, port: 43_346 };
+        let first = open(&card, groups).unwrap();
+        let second = open(&card, groups).unwrap();
+        rejoin(&second, card.index, card.family, groups).unwrap();
+        first.send_to(b"ESW1 from the first", group_of(card.index, card.family, groups)).await.unwrap();
         let mut buffer = [0u8; 64];
         let (len, _) = tokio::time::timeout(Duration::from_secs(5), second.recv_from(&mut buffer)).await.expect("heard within five seconds").unwrap();
         assert_eq!(&buffer[..len], b"ESW1 from the first");
+    }
+
+    /// The same on the IPv6 group, bound and sent to with the card's scope:
+    /// the card needs a link and a ready link-local address.
+    #[tokio::test]
+    #[ignore = "needs a card with a link and a link-local address; EMBRA_BUS_CARD names it"]
+    async fn two_sockets_on_one_card_hear_each_other_on_the_ipv6_group() {
+        let name = std::env::var("EMBRA_BUS_CARD").expect("EMBRA_BUS_CARD names a card");
+        let card = cards(&BusCards::Named(vec![name])).into_iter().find(|card| card.family == Family::V6).expect("the card has a ready link-local address");
+        let groups = Groups { v4: Ipv4Addr::new(239, 255, 33, 46), v6: embra_boot::swarm::BUS_GROUP_V6, port: 43_346 };
+        let first = open(&card, groups).unwrap();
+        let second = open(&card, groups).unwrap();
+        rejoin(&second, card.index, card.family, groups).unwrap();
+        first.send_to(b"ESW1 from the first", group_of(card.index, card.family, groups)).await.unwrap();
+        let mut buffer = [0u8; 64];
+        let (len, from) = tokio::time::timeout(Duration::from_secs(5), second.recv_from(&mut buffer)).await.expect("heard within five seconds").unwrap();
+        assert_eq!(&buffer[..len], b"ESW1 from the first");
+        assert!(matches!(from, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == card.index), "from the card's link-local address, with its scope: {from}");
     }
 }
