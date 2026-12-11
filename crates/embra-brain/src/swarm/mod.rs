@@ -1,0 +1,354 @@
+//! embraOS-Epoch-Swarm in the brain (experimental).
+//!
+//! Several embraOS instances on one network work toward one goal for the
+//! life of an epoch. The swarm service (`embra-swarmd`) carries their
+//! messages and keeps the epoch's rules; the brain is its client on
+//! loopback. What is the brain's own is here, and none of it calls the
+//! service or runs a turn (`grpc_service/swarm.rs` does):
+//!
+//! - `kinds`: what the intelligence may send, and which message that
+//!   arrives starts a turn;
+//! - `frame`: the frame as the intelligence writes it, and as it is shown
+//!   to it;
+//! - `charter`: the charter as this instance's soul is asked about it;
+//! - `texts`: every block a swarm turn carries, every row it leaves in the
+//!   session, and the operator's sentences;
+//! - `budget`: the bound, in swarm turns an hour;
+//! - `command`: `/swarm`, read into one type.
+
+// The turns, the tools and the command that use this module arrive in the
+// commits after it. The expectation goes when the last of them has: it is
+// unfulfilled then, and the lint says so.
+#![cfg_attr(not(test), expect(dead_code, reason = "the swarm's turns, tools and command arrive in the commits after this one; until then the tests alone call most of this"))]
+
+pub(crate) mod budget;
+pub(crate) mod charter;
+pub(crate) mod command;
+pub(crate) mod frame;
+pub(crate) mod kinds;
+pub(crate) mod texts;
+
+use embra_common::proto::swarm as wire;
+use serde::{Deserialize, Serialize};
+
+/// An epoch's session is named `epoch-<id>`. The prefix is the brain's own:
+/// no session the operator makes begins with it (`sessions::SessionStore::create`).
+pub(crate) const SESSION_PREFIX: &str = "epoch-";
+
+/// What a swarm turn's tools may do on this instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPolicy {
+    /// No tool that changes something runs in a swarm turn.
+    ReadOnly,
+    /// Every tool, as in the operator's own turns.
+    All,
+}
+
+/// The policy of an instance whose operator set none.
+pub(crate) const DEFAULT_TOOL_POLICY: ToolPolicy = ToolPolicy::All;
+
+impl ToolPolicy {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            ToolPolicy::ReadOnly => "read-only",
+            ToolPolicy::All => "all",
+        }
+    }
+
+    pub(crate) fn parse(word: &str) -> Option<Self> {
+        match word {
+            "read-only" | "readonly" => Some(ToolPolicy::ReadOnly),
+            "all" => Some(ToolPolicy::All),
+            _ => None,
+        }
+    }
+}
+
+/// The swarm's settings of one instance (`SystemConfig::swarm`), each the
+/// operator's and none with a number or a name of the OS's choosing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSettings {
+    /// What a swarm turn's tools may do here (`/swarm tools`); unset is
+    /// [`DEFAULT_TOOL_POLICY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolPolicy>,
+    /// The provider the operator named to judge a charter when the active
+    /// one cannot (`/swarm judge`): an instance a native model leads sends
+    /// its soul to no other provider unless its operator says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<String>,
+    /// The swarm turns an hour an instance runs in an epoch that is formed
+    /// here (`/swarm bound`). Nothing is formed without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<u32>,
+}
+
+impl SwarmSettings {
+    pub(crate) fn tool_policy(&self) -> ToolPolicy {
+        self.tools.unwrap_or(DEFAULT_TOOL_POLICY)
+    }
+}
+
+/// What this instance is in an epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Leader,
+    Member,
+}
+
+/// An epoch's id as it is shown, and as its session is named: the first
+/// twelve hex digits of the charter's sixteen random bytes.
+pub(crate) fn epoch_id(id: &[u8]) -> String {
+    hex::encode(id).chars().take(12).collect()
+}
+
+/// The session of the epoch `id` ([`epoch_id`]).
+pub(crate) fn session_name(id: &str) -> String {
+    format!("{SESSION_PREFIX}{id}")
+}
+
+/// One entry of the epoch's logs as the intelligence and the operator name
+/// it: its author's number in the charter and its place in that member's
+/// log, `<member>.<place>`. Every member's log has one writer, so the two
+/// numbers name one message on every instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct MsgId {
+    pub author: u32,
+    pub seq: u64,
+}
+
+impl MsgId {
+    pub(crate) fn of(at: &wire::EntryRef) -> Self {
+        MsgId { author: at.author, seq: at.seq }
+    }
+
+    pub(crate) fn to_ref(self) -> wire::EntryRef {
+        wire::EntryRef { author: self.author, seq: self.seq }
+    }
+
+    /// `<member>.<place>`, both decimal with no sign and no leading zero;
+    /// a place is 1 or more.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (author, seq) = text.trim().split_once('.')?;
+        let plain = |digits: &str| !digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'));
+        if !plain(author) || !plain(seq) {
+            return None;
+        }
+        let id = MsgId { author: author.parse().ok()?, seq: seq.parse().ok()? };
+        (id.seq >= 1).then_some(id)
+    }
+}
+
+impl std::fmt::Display for MsgId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.author, self.seq)
+    }
+}
+
+/// Why no swarm is on this instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Off {
+    /// The operator's switch is off.
+    Switched,
+    /// `embra.swarm=0` on the kernel line.
+    KernelLine,
+    /// The service is switched on and does not answer: embrad's sentence
+    /// for it, or that the brain's stream to it is not up.
+    Away(String),
+}
+
+/// Whose pause it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pause {
+    /// The leader paused the epoch's work for every member.
+    Epoch,
+    /// This instance's operator paused it here; the epoch goes on.
+    Here,
+}
+
+/// Where this instance is in an epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The epoch's id as it is shown ([`epoch_id`]).
+    pub epoch: String,
+    pub role: Role,
+}
+
+impl Place {
+    pub(crate) fn session(&self) -> String {
+        session_name(&self.epoch)
+    }
+}
+
+/// Where the swarm stands on this instance, as the brain acts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Off(Off),
+    /// On, and in no epoch.
+    Idle,
+    /// This instance forms an epoch: machines are called, paired, asked.
+    Forming,
+    /// Another instance invited this one.
+    Invited,
+    /// In an epoch whose work goes on here: swarm turns run.
+    Running(Place),
+    /// In an epoch, and no swarm turn runs here.
+    Paused(Place, Pause),
+    /// The epoch is over, and its operator has not put it away yet.
+    Ended(Place),
+}
+
+impl Standing {
+    /// The epoch this instance is in, whatever its state.
+    pub(crate) fn place(&self) -> Option<&Place> {
+        match self {
+            Standing::Running(place) | Standing::Paused(place, _) | Standing::Ended(place) => Some(place),
+            Standing::Off(_) | Standing::Idle | Standing::Forming | Standing::Invited => None,
+        }
+    }
+
+    /// The epoch whose work goes on here.
+    pub(crate) fn running(&self) -> Option<&Place> {
+        match self {
+            Standing::Running(place) => Some(place),
+            _ => None,
+        }
+    }
+}
+
+/// The standing the service's word and the operator's own pause make.
+///
+/// `status` is embrad's record of the service (`None` on a machine without
+/// embrad, where a service started by hand may still answer). `said` is
+/// what the service last said on the brain's stream: its phase, this
+/// instance's role and the epoch's id; `None` while the stream is not up.
+/// `paused_here` is this operator's own pause, which the brain keeps and
+/// tells the service.
+pub(crate) fn standing_of(status: Option<&embra_boot::swarm::Status>, said: Option<(wire::Phase, wire::Role, &[u8])>, paused_here: bool) -> Standing {
+    use embra_boot::swarm::ServiceState;
+    if let Some(status) = status {
+        let why = || status.reason.clone().unwrap_or_default();
+        match status.state {
+            ServiceState::Off => return Standing::Off(Off::Switched),
+            ServiceState::Disabled => return Standing::Off(Off::KernelLine),
+            ServiceState::Halted | ServiceState::Unavailable => return Standing::Off(Off::Away(why())),
+            ServiceState::Starting | ServiceState::Running => {}
+        }
+    }
+    let Some((phase, role, epoch)) = said else {
+        return Standing::Off(Off::Away(if status.is_some() { "the swarm service is starting".to_string() } else { "the swarm service does not answer".to_string() }));
+    };
+    let place = || Place { epoch: epoch_id(epoch), role: if role == wire::Role::Leader { Role::Leader } else { Role::Member } };
+    match phase {
+        wire::Phase::Starting => Standing::Off(Off::Away("the swarm service is starting".to_string())),
+        wire::Phase::Idle => Standing::Idle,
+        wire::Phase::Forming => Standing::Forming,
+        wire::Phase::Invited => Standing::Invited,
+        wire::Phase::Paused => Standing::Paused(place(), Pause::Epoch),
+        // The service says "suspended" of an instance whose brain is away
+        // or paused. A brain that reads it is not away: it is paused when
+        // its operator paused it, and else the service has not heard its
+        // report yet.
+        wire::Phase::Running | wire::Phase::Suspended if paused_here => Standing::Paused(place(), Pause::Here),
+        wire::Phase::Running | wire::Phase::Suspended => Standing::Running(place()),
+        wire::Phase::Ended => Standing::Ended(place()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embra_boot::swarm::{ServiceState, Status};
+
+    /// A message's id is its author's number and its place in that
+    /// member's log, and reads back as written. Nothing else is one: a
+    /// model that writes an id from memory gets a refusal, never another
+    /// message.
+    #[test]
+    fn a_messages_id_is_its_author_and_its_place() {
+        let id = MsgId { author: 2, seq: 17 };
+        assert_eq!(id.to_string(), "2.17");
+        assert_eq!(MsgId::parse("2.17"), Some(id));
+        assert_eq!(MsgId::parse(" 0.1 "), Some(MsgId { author: 0, seq: 1 }));
+        assert_eq!(MsgId::of(&id.to_ref()), id);
+        for bad in ["", "2", "2.", ".17", "2.0", "2.-1", "+2.17", "2.17.1", "02.17", "2.017", "a.b", "2,17", "2.1e3", "99999999999999999999999.1"] {
+            assert_eq!(MsgId::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    /// An epoch's session is named for the epoch, with a prefix no session
+    /// of the operator's has, and the name is a session name.
+    #[test]
+    fn an_epochs_session_is_named_for_the_epoch() {
+        let id = epoch_id(&[0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a]);
+        assert_eq!(id, "3f9a1c2e77b0");
+        let session = session_name(&id);
+        assert_eq!(session, "epoch-3f9a1c2e77b0");
+        assert!(session.starts_with(SESSION_PREFIX));
+        assert!(crate::sessions::valid_session_name(&session).is_ok());
+        assert_eq!(Place { epoch: id, role: Role::Member }.session(), session);
+    }
+
+    /// The settings are the operator's: a stored document without them
+    /// reads as none set, the tools' policy is then every tool, and each
+    /// reads back as written.
+    #[test]
+    fn the_settings_are_absent_until_the_operator_sets_one() {
+        let none: SwarmSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(none, SwarmSettings::default());
+        assert_eq!((none.tool_policy(), none.judge.as_deref(), none.bound), (ToolPolicy::All, None, None));
+        assert_eq!(serde_json::to_string(&none).unwrap(), "{}", "an unset field is not written");
+        let set = SwarmSettings { tools: Some(ToolPolicy::ReadOnly), judge: Some("anthropic".into()), bound: Some(20) };
+        let text = serde_json::to_string(&set).unwrap();
+        assert_eq!(text, r#"{"tools":"read-only","judge":"anthropic","bound":20}"#);
+        assert_eq!(serde_json::from_str::<SwarmSettings>(&text).unwrap(), set);
+        for policy in [ToolPolicy::ReadOnly, ToolPolicy::All] {
+            assert_eq!(ToolPolicy::parse(policy.as_str()), Some(policy));
+        }
+        assert_eq!(ToolPolicy::parse("some"), None);
+    }
+
+    /// The standing follows what embrad and the service say, and is off
+    /// without the service: switched off, disabled on the kernel line, not
+    /// answering. In an epoch the operator's own pause is the brain's to
+    /// know: the service's "suspended" is said of a brain that is away or
+    /// paused, and a brain that reads it is not away.
+    #[test]
+    fn the_standing_follows_what_the_service_says_and_is_off_without_it() {
+        let epoch = [0xab; 16];
+        let place = |role| Place { epoch: "abababababab".to_string(), role };
+        let running = Status::of(ServiceState::Running);
+        let said = |phase, role| Some((phase, role, &epoch[..]));
+
+        assert_eq!(standing_of(Some(&Status::of(ServiceState::Off)), None, false), Standing::Off(Off::Switched));
+        assert_eq!(standing_of(Some(&Status::because(ServiceState::Disabled, "the kernel line")), said(wire::Phase::Running, wire::Role::Leader), false), Standing::Off(Off::KernelLine));
+        assert_eq!(
+            standing_of(Some(&Status::because(ServiceState::Halted, "it ended 3 times")), None, false),
+            Standing::Off(Off::Away("it ended 3 times".to_string()))
+        );
+        assert_eq!(standing_of(Some(&Status::of(ServiceState::Starting)), None, false), Standing::Off(Off::Away("the swarm service is starting".to_string())));
+        assert_eq!(standing_of(Some(&running), None, false), Standing::Off(Off::Away("the swarm service is starting".to_string())));
+        assert_eq!(standing_of(None, None, false), Standing::Off(Off::Away("the swarm service does not answer".to_string())));
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Starting, wire::Role::None), false), Standing::Off(Off::Away("the swarm service is starting".to_string())));
+
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Idle, wire::Role::None), false), Standing::Idle);
+        assert_eq!(standing_of(None, said(wire::Phase::Idle, wire::Role::None), false), Standing::Idle, "a service started by hand, on a machine without embrad");
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Forming, wire::Role::None), false), Standing::Forming);
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Invited, wire::Role::None), true), Standing::Invited);
+
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Running, wire::Role::Leader), false), Standing::Running(place(Role::Leader)));
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Running, wire::Role::Member), false), Standing::Running(place(Role::Member)));
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Suspended, wire::Role::Member), false), Standing::Running(place(Role::Member)), "its report has not arrived yet");
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Suspended, wire::Role::Member), true), Standing::Paused(place(Role::Member), Pause::Here));
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Running, wire::Role::Member), true), Standing::Paused(place(Role::Member), Pause::Here));
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Paused, wire::Role::Member), false), Standing::Paused(place(Role::Member), Pause::Epoch));
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Paused, wire::Role::Leader), true), Standing::Paused(place(Role::Leader), Pause::Epoch), "the epoch's pause is said first");
+        assert_eq!(standing_of(Some(&running), said(wire::Phase::Ended, wire::Role::Member), true), Standing::Ended(place(Role::Member)));
+
+        let standing = Standing::Running(place(Role::Leader));
+        assert_eq!(standing.place().map(Place::session), Some("epoch-abababababab".to_string()));
+        assert!(standing.running().is_some() && Standing::Ended(place(Role::Leader)).running().is_none() && Standing::Idle.place().is_none());
+    }
+}

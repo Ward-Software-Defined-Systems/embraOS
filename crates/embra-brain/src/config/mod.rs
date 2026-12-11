@@ -201,6 +201,12 @@ pub struct SystemConfig {
     /// is active (`api_provider`).
     #[serde(default)]
     pub openai_compat: OpenAiCompatConfig,
+    /// The swarm's settings of this instance (embraOS-Epoch-Swarm,
+    /// experimental; `/swarm tools`, `/swarm judge`, `/swarm bound`): each
+    /// is the operator's, and unset until set. Serde-additive `Option`: no
+    /// schema bump; one more field on every `SystemConfig` literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<crate::swarm::SwarmSettings>,
 }
 
 impl SystemConfig {
@@ -242,6 +248,7 @@ impl SystemConfig {
             show_reasoning: None,
             provider_gateway: None,
             openai_compat: OpenAiCompatConfig::default(),
+            swarm: None,
         }
     }
 
@@ -1339,6 +1346,7 @@ pub(crate) async fn run_config_wizard_with(
         show_reasoning: None,
         provider_gateway: gateway.map(|(g, _)| g),
         openai_compat,
+        swarm: None,
     };
     save_config(db, &config).await?;
     info!("Config wizard complete, saved to WardSONDB");
@@ -1637,6 +1645,7 @@ pub(crate) mod tests_support {
             show_reasoning: None,
             provider_gateway: None,
             openai_compat: crate::config::OpenAiCompatConfig::default(),
+            swarm: None,
         }
     }
 }

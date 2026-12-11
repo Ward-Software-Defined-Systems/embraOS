@@ -543,6 +543,7 @@ mod native_loop_tests {
             show_reasoning: None,
             provider_gateway: None,
             openai_compat: config::OpenAiCompatConfig::default(),
+            swarm: None,
         }
     }
 
@@ -1957,6 +1958,7 @@ mod reasoning_delta_privacy_tests {
             show_reasoning: None,
             provider_gateway: None,
             openai_compat: config::OpenAiCompatConfig::default(),
+            swarm: None,
         };
         assert!(cfg.show_reasoning(), "None should default to on");
         cfg.show_reasoning = Some(true);
@@ -2021,6 +2023,7 @@ mod soul_sealed_mode_change_tests {
             show_reasoning: None,
             provider_gateway: None,
             openai_compat: OpenAiCompatConfig::default(),
+            swarm: None,
         }
     }
 

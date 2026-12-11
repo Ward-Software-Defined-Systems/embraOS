@@ -530,6 +530,8 @@ impl Lobby {
         if form.bound == 0 {
             return Err("the bound is a number of swarm turns an hour, 1 or more".to_string());
         }
+        // The charter's frame is version 0, and its kinds are numbered here.
+        let form = Form { frame: frame::numbered_first(form.frame), ..form };
         frame::check(&form.frame).map_err(|fault| fault.0)?;
         if form.invite.is_empty() || form.invite.len() >= crate::MAX_MEMBERS {
             return Err(format!("an epoch is formed with 1 to {} other machines", crate::MAX_MEMBERS - 1));
@@ -1918,6 +1920,22 @@ mod tests {
             assert_eq!(room.with(0, |lobby, found, now, outs| lobby.form(now, found, form, outs)).unwrap_err(), why);
         }
         assert!(room.links.is_empty() && room.lobbies[0].phase() == LobbyPhase::Idle);
+        // A frame an epoch cannot have is one of them, and it is said why.
+        let mut twice = form("atlas", 12, vec![other.clone()]);
+        let decl = |name: &str| embra_common::proto::swarm::KindDecl { name: name.into(), max_bytes: 1024, meaning: "A kind.".into(), ..Default::default() };
+        twice.frame.kinds = vec![decl("challenge"), decl("challenge")];
+        assert_eq!(room.with(0, |lobby, found, now, outs| lobby.form(now, found, twice, outs)).unwrap_err(), "kind \"challenge\" is declared twice");
+
+        // The frame's kinds are named by whoever drafts it and numbered
+        // here: a draft gives no kind a number.
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        let mut drafted = form("atlas", 12, vec![other.clone()]);
+        drafted.frame = Frame { version: 9, terms: Vec::new(), kinds: vec![decl("challenge"), decl("yield")] };
+        room.with(0, |lobby, found, now, outs| lobby.form(now, found, drafted, outs)).unwrap();
+        let numbered = room.lobbies[0].draft.as_ref().map(|draft| (draft.frame.version, draft.frame.kinds.iter().map(|kind| kind.ordinal).collect::<Vec<_>>()));
+        assert_eq!(numbered, Some((0, vec![1, 2])), "version 0, its kinds numbered from 1");
+        room.with(0, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap();
+        assert!(room.lobbies[0].phase() == LobbyPhase::Idle && room.lobbies[1].phase() == LobbyPhase::Idle, "what was formed is ended on both");
 
         room.with(1, |lobby, _, now, _| lobby.open(now));
         room.form(&[1]).unwrap();

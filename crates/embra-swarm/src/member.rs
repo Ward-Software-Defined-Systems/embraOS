@@ -1152,22 +1152,12 @@ impl Member {
     /// The leader's next version of the frame. The numbers of its kinds
     /// are given here: a kind that stays keeps its own, a new one takes the
     /// next that no kind of the epoch had.
-    pub fn ratify(&mut self, wall_ms: u64, proposal: Option<EntryRef>, mut next: Frame, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+    pub fn ratify(&mut self, wall_ms: u64, proposal: Option<EntryRef>, next: Frame, out: &mut Vec<Out>) -> Result<EntryRef, String> {
         if self.pending_of_mine(frame::RATIFY) {
             return Err("the frame's last change is not settled yet; try again in a moment".to_string());
         }
         let current = self.state.frame().clone();
-        let mut used = self.state.ordinals_used();
-        next.version = current.version + 1;
-        for kind in &mut next.kinds {
-            match current.kinds.iter().find(|have| have.name == kind.name) {
-                Some(have) => kind.ordinal = have.ordinal,
-                None => {
-                    used += 1;
-                    kind.ordinal = used;
-                }
-            }
-        }
+        let next = frame::numbered_after(&current, next, self.state.ordinals_used());
         frame::check_next(&current, &next, self.state.ordinals_used()).map_err(|fault| fault.0)?;
         self.act(frame::RATIFY, &[], None, Ratify { proposal, frame: Some(next) }.encode_to_vec(), wall_ms, out)
     }

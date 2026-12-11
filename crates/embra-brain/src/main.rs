@@ -39,6 +39,7 @@ mod net;
 mod network;
 mod network_wifi;
 mod secrets;
+mod swarm;
 mod update_check;
 
 use grpc_service::BrainGrpcService;

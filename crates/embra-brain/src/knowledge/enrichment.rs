@@ -74,7 +74,8 @@ const RECENT_USER_TURNS: usize = 3;
 
 /// The last `RECENT_USER_TURNS` operator turns, newest first, without the
 /// synthetic ones: the resume marker, the image-only and file-only
-/// placeholders and the trigger turns carry no topic of the operator's.
+/// placeholders, the trigger turns and the rows of a swarm turn carry no
+/// topic of the operator's.
 /// The history never holds the current message.
 fn recent_user_turns(history: &[Message]) -> Vec<&str> {
     history
@@ -89,6 +90,7 @@ fn recent_user_turns(history: &[Message]) -> Vec<&str> {
                 && *c != crate::media::text::FILE_ONLY_PLACEHOLDER
                 && !c.starts_with(crate::proactive::TRIGGER_REMINDER_PREFIX)
                 && !c.starts_with(crate::proactive::TRIGGER_CRON_PREFIX)
+                && !c.starts_with(crate::swarm::texts::ROW_PREFIX)
         })
         .take(RECENT_USER_TURNS)
         .collect()
@@ -498,6 +500,9 @@ mod recent_turns_tests {
             turn("user", crate::media::text::FILE_ONLY_PLACEHOLDER),
             turn("user", "[Reminder fired] check the build"),
             turn("user", "[embraCRON acted] system_status: uptime 3h"),
+            turn("user", "[Swarm task 0.12 from atlas] Read archive K7 and list its gaps."),
+            turn("user", "[Swarm messages] 2 arrived:\n- report 2.5 from boreas: done"),
+            turn("user", "[Swarm epoch 3f9a1c2e77b0 ended: satisfied]"),
             turn("user", "   "),
             turn("user", "third, about the seed packs"),
             turn("assistant", "another answer"),

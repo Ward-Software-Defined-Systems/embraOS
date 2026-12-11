@@ -97,6 +97,33 @@ pub struct SessionMeta {
     /// to finish. Serde-additive, absent when empty, no schema bump.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_turns: Vec<open_turn::OpenTurn>,
+    /// What makes this the session of an epoch (embraOS-Epoch-Swarm,
+    /// experimental): the one fact of an epoch the brain keeps itself. A
+    /// field of this struct and not a patch beside it: the meta is
+    /// rewritten whole from the struct. Serde-additive, absent on every
+    /// other session, no schema bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<EpochTag>,
+}
+
+/// The session of an epoch: which epoch, what this instance is in it, and
+/// where its consoles were before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochTag {
+    /// The epoch's id as it is shown (`swarm::epoch_id`).
+    pub id: String,
+    pub role: crate::swarm::Role,
+    /// The session this instance was in when it joined: where its consoles
+    /// return to when the epoch is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub came_from: Option<String>,
+    /// How the epoch ended for this instance, once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// This instance's operator paused its swarm turns. Kept here so that a
+    /// brain that starts again does not take up work its operator held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// The provider of a session that records none: every session before
@@ -424,9 +451,28 @@ impl SessionStore {
     }
 
     /// Create the session's two documents. Runtime state is the caller's:
-    /// a session is made active on the manager.
+    /// a session is made active on the manager. A name that begins as an
+    /// epoch's session does is refused here, for every way an operator
+    /// makes a session: that prefix is the brain's own
+    /// ([`Self::create_for_epoch`]).
     pub async fn create(&self, name: &str) -> Result<SessionMeta> {
         valid_session_name(name).map_err(|e| anyhow::anyhow!(e))?;
+        if name.starts_with(crate::swarm::SESSION_PREFIX) {
+            anyhow::bail!(reserved_for_an_epoch(name));
+        }
+        self.create_tagged(name, None).await
+    }
+
+    /// The session of an epoch: the name `swarm::session_name` gives its
+    /// id, with the tag that says so.
+    #[cfg_attr(not(test), expect(dead_code, reason = "joining an epoch arrives with the swarm's session moves; until then the tests alone call this"))]
+    pub(crate) async fn create_for_epoch(&self, tag: EpochTag) -> Result<SessionMeta> {
+        let name = crate::swarm::session_name(&tag.id);
+        valid_session_name(&name).map_err(|e| anyhow::anyhow!(e))?;
+        self.create_tagged(&name, Some(tag)).await
+    }
+
+    async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
         let meta_collection = format!("sessions.{}.meta", name);
         let history_collection = format!("sessions.{}.history", name);
 
@@ -480,6 +526,7 @@ impl SessionStore {
             deleted_reason: None,
             events_seen_at: None,
             open_turns: Vec::new(),
+            epoch,
         };
 
         let history = SessionHistory {
@@ -1079,6 +1126,57 @@ mod append_turn_tests {
         assert_eq!(puts(&server).await.len(), 2);
     }
 
+    /// The session of an epoch is the brain's to make: its name begins
+    /// with a prefix no session of the operator's has, so every way an
+    /// operator makes a session (`/new`, an attach that creates one, the
+    /// `CreateSession` RPC: all through `create`) refuses such a name
+    /// before the database is asked anything. The brain's own call makes
+    /// it, with the tag that says which epoch it is of; an ordinary
+    /// session's document has no such field, and one from before the field
+    /// reads as none.
+    #[tokio::test]
+    async fn a_session_named_like_an_epochs_is_refused_to_the_operator() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+        Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
+        let store = SessionManager::new(WardsonDbClient::from_url(&server.uri())).store();
+
+        for name in ["epoch-3f9a1c2e77b0", "epoch-", "epoch-mine"] {
+            let err = store.create(name).await.expect_err("an epoch's name is not the operator's").to_string();
+            assert_eq!(err, format!("'{name}' is not a name for a session of yours: a name that begins with 'epoch-' is the session of an epoch"));
+        }
+        assert!(server.received_requests().await.unwrap_or_default().is_empty(), "refused before the database is asked");
+        // A name that only holds the word is an ordinary one.
+        for name in ["epochs", "my-epoch-1", "Epoch-1"] {
+            store.create(name).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+
+        let tag = EpochTag { id: "3f9a1c2e77b0".into(), role: crate::swarm::Role::Member, came_from: Some("main".into()), ended: None, paused: false };
+        let meta = store.create_for_epoch(tag.clone()).await.expect("the brain makes an epoch's session");
+        assert_eq!((meta.name.as_str(), meta.epoch.as_ref()), ("epoch-3f9a1c2e77b0", Some(&tag)));
+
+        let written: Vec<(String, serde_json::Value)> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with(".meta/docs"))
+            .map(|r| (r.url.path().to_string(), serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null)))
+            .collect();
+        let of = |name: &str| written.iter().find(|(path, _)| path == &format!("/sessions.{name}.meta/docs")).map(|(_, doc)| doc.clone()).unwrap_or_else(|| panic!("{name}'s meta was written: {written:?}"));
+        assert_eq!(of("epoch-3f9a1c2e77b0")["epoch"], json!({"id": "3f9a1c2e77b0", "role": "member", "came_from": "main"}), "what is unset is not written");
+        assert!(of("epochs").get("epoch").is_none(), "an ordinary session has no tag");
+
+        // The tag reads back, and a document from before it reads as an ordinary session.
+        let read: SessionMeta = serde_json::from_value(of("epoch-3f9a1c2e77b0")).unwrap();
+        assert_eq!(read.epoch, Some(tag));
+        let paused = EpochTag { id: "a".into(), role: crate::swarm::Role::Leader, came_from: None, ended: Some("voided".into()), paused: true };
+        assert_eq!(serde_json::to_value(&paused).unwrap(), json!({"id": "a", "role": "leader", "ended": "voided", "paused": true}));
+        assert_eq!(serde_json::from_value::<EpochTag>(json!({"id": "a", "role": "leader", "ended": "voided", "paused": true})).unwrap(), paused);
+        let before: SessionMeta = serde_json::from_value(json!({"id": "m1", "name": "s", "state": "Active", "created_at": "2026-10-01T00:00:00Z", "last_active": "2026-10-01T00:00:00Z"})).unwrap();
+        assert!(before.epoch.is_none());
+    }
+
     /// #59: the handlers do their round trips on `store()`, so a session
     /// is created, read and written while another task holds the
     /// manager's write lock, which is held for in-memory state alone.
@@ -1608,6 +1706,12 @@ mod staged_media_tests {
         assert_eq!(mgr.staged_media("beta").len(), 1);
         assert!(mgr.take_staged_media("alpha").is_empty(), "drained once");
     }
+}
+
+/// Why a name of the operator's is refused that begins as an epoch's
+/// session does.
+pub(crate) fn reserved_for_an_epoch(name: &str) -> String {
+    format!("'{name}' is not a name for a session of yours: a name that begins with '{}' is the session of an epoch", crate::swarm::SESSION_PREFIX)
 }
 
 /// A session name becomes a collection name and a URL path segment:

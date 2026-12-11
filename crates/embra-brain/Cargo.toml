@@ -12,6 +12,12 @@ embra-tool-macro = { path = "../embra-tool-macro" }
 # `login`: the console passphrase is checked here (embra_tools_core::login).
 embra-tools-core = { path = "../embra-tools-core", features = ["login"] }
 embra-guardian = { path = "../embra-guardian" }
+# embraOS-Epoch-Swarm (experimental): the protocol's own rules for a frame and
+# for each kind of message, asked before anything is sent to the swarm
+# service; `prost` reads the charter the service hands over as bytes. Both
+# are in the tree already: edges in the lock, no package.
+embra-swarm = { path = "../embra-swarm" }
+prost = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }

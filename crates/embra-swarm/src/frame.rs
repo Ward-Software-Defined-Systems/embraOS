@@ -233,6 +233,34 @@ pub fn check_next(frame: &Frame, next: &Frame, used: u32) -> Result<(), FrameFau
     Ok(())
 }
 
+/// An epoch's first frame: version 0, its kinds numbered from 1 in the
+/// order they are written. Whoever drafts a frame names its kinds; the
+/// numbers are given here and nowhere else.
+pub fn numbered_first(mut frame: Frame) -> Frame {
+    frame.version = 0;
+    for (index, kind) in frame.kinds.iter_mut().enumerate() {
+        kind.ordinal = index as u32 + 1;
+    }
+    frame
+}
+
+/// `next` as the version after `frame`, its kinds numbered: a kind that
+/// stays keeps its number, and a new one takes the next that no kind of
+/// the epoch had (`used` is the highest number given so far).
+pub fn numbered_after(frame: &Frame, mut next: Frame, mut used: u32) -> Frame {
+    next.version = frame.version + 1;
+    for kind in &mut next.kinds {
+        match frame.kinds.iter().find(|have| have.name == kind.name) {
+            Some(have) => kind.ordinal = have.ordinal,
+            None => {
+                used += 1;
+                kind.ordinal = used;
+            }
+        }
+    }
+    next
+}
+
 /// The highest number a kind of `frame` has.
 pub fn highest_ordinal(frame: &Frame) -> u32 {
     frame.kinds.iter().map(|kind| kind.ordinal).max().unwrap_or(0)
@@ -377,5 +405,30 @@ mod tests {
         let mut wrong = next;
         wrong.kinds[1].name = "task".into();
         assert!(check_next(&first, &wrong, used).is_err(), "and it is a frame an epoch can have");
+    }
+
+    /// Whoever writes a frame names its kinds and gives none a number: the
+    /// numbers are given where the frame is taken. A first frame is
+    /// version 0 with its kinds numbered from 1; a later one is the next
+    /// version, in which a kind that stays keeps its number and a new one
+    /// takes the next no kind of the epoch had, also when a kind that was
+    /// taken out had a higher one.
+    #[test]
+    fn a_frames_kinds_are_numbered_where_the_frame_is_taken() {
+        let drafted = Frame { version: 7, terms: vec![term("K7")], kinds: vec![kind("challenge", 0), kind("yield", 0)] };
+        assert!(check(&drafted).is_err(), "as drafted, two kinds have one number");
+        let first = numbered_first(drafted);
+        assert_eq!((first.version, first.kinds.iter().map(|k| k.ordinal).collect::<Vec<_>>()), (0, vec![1, 2]));
+        assert_eq!(check(&first), Ok(()));
+
+        // "yield" goes, "merge" comes: it is 3, never 2 again.
+        let next = numbered_after(&first, Frame { version: 0, terms: vec![], kinds: vec![kind("merge", 0), kind("challenge", 0)] }, 2);
+        assert_eq!(next.version, 1);
+        assert_eq!(next.kinds.iter().map(|k| (k.name.as_str(), k.ordinal)).collect::<Vec<_>>(), [("merge", 3), ("challenge", 1)]);
+        assert_eq!(check_next(&first, &next, 2), Ok(()));
+        // "yield" comes back after it was out: a new kind, with a new number.
+        let again = numbered_after(&next, Frame { version: 0, terms: vec![], kinds: vec![kind("yield", 0), kind("merge", 0)] }, 3);
+        assert_eq!(again.kinds.iter().map(|k| (k.name.as_str(), k.ordinal)).collect::<Vec<_>>(), [("yield", 4), ("merge", 3)]);
+        assert_eq!(check_next(&next, &again, 3), Ok(()));
     }
 }
