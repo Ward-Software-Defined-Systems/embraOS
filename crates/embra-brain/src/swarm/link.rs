@@ -123,6 +123,7 @@ fn hello(env: &Env, me: &Me) -> wire::BrainUp {
             soul_sha256: me.soul_sha256.clone(),
             release: env!("CARGO_PKG_VERSION").to_string(),
             known: known::for_the_service(&known),
+            epoch_open: Vec::new(),
         })),
     }
 }

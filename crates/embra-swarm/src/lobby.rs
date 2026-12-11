@@ -274,6 +274,11 @@ pub enum LobbyOut {
     /// `owed` are the machines that accepted: each is handed the charter
     /// until it is seen as a member.
     Sealed { sealed: SealedCharter, owed: Vec<Owed> },
+    /// A machine handed this one, which forms nothing and holds no
+    /// invitation, the sealed charter of an epoch: the node decides
+    /// whether it is one this machine takes back after its swarm directory
+    /// was lost (`Node::take_back`). `fp` is the key TLS showed.
+    Handed { link: LinkId, fp: KeyFp, sealed: SealedCharter },
 }
 
 /// A machine that accepted and is to be handed the sealed charter.
@@ -1260,8 +1265,14 @@ impl Lobby {
         }
     }
 
-    /// The sealed charter arrived at a machine that accepted.
+    /// The sealed charter arrived at a machine that accepted, or at one
+    /// that forms nothing and holds no invitation: that one is handed to
+    /// the node.
     fn sealed(&mut self, link: LinkId, fp: &KeyFp, sealed: SealedCharter, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+        if self.invited.is_none() && self.draft.is_none() {
+            out.push(LobbyOut::Handed { link, fp: *fp, sealed });
+            return;
+        }
         let Some(invited) = &self.invited else { return };
         let (Some(view), Some(own)) = (&invited.charter, &invited.own) else { return };
         if invited.inviter.link != Some(link) || invited.inviter.standing != Standing::Accepted {
@@ -1603,6 +1614,8 @@ mod tests {
                         self.owed[machine] = owed;
                         self.sealed[machine] = Some(sealed);
                     }
+                    // The node's to decide (its tests take an epoch back).
+                    LobbyOut::Handed { .. } => {}
                 }
                 todo.extend(made.into_iter().map(|out| (at, out)).rev());
             }

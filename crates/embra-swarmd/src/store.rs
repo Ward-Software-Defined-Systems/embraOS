@@ -6,6 +6,10 @@
 //! <root>/                       0700, the service's own
 //!   format                      "swarm.v1"
 //!   current                     the epoch this machine is in (hex); absent for none
+//!   taking-back                 an epoch taken back after this directory was lost, whose own log is
+//!                               read back into it (hex, then the member that handed it); absent for
+//!                               none. `current` is written in its place once that log is whole: an
+//!                               older release that starts in between sees no epoch
 //!   pending                     an epoch that is being formed (`Pending`); absent for none
 //!   <epoch hex>/
 //!     charter                   the sealed charter, written once
@@ -13,6 +17,9 @@
 //!     inbox                     what the brain acknowledged: (member, entry) records
 //!     peers                     where the members were reached
 //! ```
+//!
+//! A directory that is neither `current` nor `taking-back` is an epoch that
+//! was put away here: it is never taken back.
 //!
 //! An entry is written and synced before the service says it holds it:
 //! nothing of an own entry leaves the machine before that, and a head a
@@ -152,13 +159,22 @@ impl Store {
             Err(e) => return Err(e.into()),
         }
         let current = match fs::read_to_string(root.join("current")) {
-            Ok(word) => word.trim().to_string(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((store, stored)),
+            Ok(word) => Some(word.trim().to_string()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let taking_back = match (&current, fs::read_to_string(root.join("taking-back"))) {
+            (None, Ok(line)) => Some(read_taking_back(&line).ok_or_else(|| StoreError::Corrupt("`taking-back` names no epoch".to_string()))?),
+            (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => None,
+        };
+        let held = current.clone().or_else(|| taking_back.as_ref().map(|(name, _)| name.clone()));
+        stored.put_away = put_away(root, held.as_deref())?;
+        let Some(current) = held else { return Ok((store, stored)) };
         if current.len() != 32 || !current.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::Corrupt("`current` names no epoch".to_string()));
         }
+        stored.taking_back = taking_back.map(|(_, from)| from);
         let dir = root.join(&current);
         let charter = fs::read(dir.join("charter")).map_err(|e| StoreError::Corrupt(format!("the epoch {current} has no charter: {e}")))?;
         let sealed = SealedCharter::decode(charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("the charter of the epoch {current} does not read: {e}")))?;
@@ -221,6 +237,38 @@ impl Store {
         self.inbox = None;
         self.epoch = Some(dir);
         Ok(())
+    }
+
+    /// An epoch is taken back after this directory was lost: its sealed
+    /// charter is the epoch the own log is read back into, named by
+    /// `taking-back` and not yet `current` ([`Self::whole`]). A directory
+    /// of the epoch that is here already is never written over.
+    pub fn seal_again(&mut self, sealed: &SealedCharter, from: u32) -> Result<(), StoreError> {
+        let charter = Charter::decode(sealed.charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("a charter that does not read: {e}")))?;
+        if charter.epoch_id.len() != 16 || !(1..=MEMBERS_MAX).contains(&charter.members.len()) {
+            return Err(StoreError::Corrupt("a charter without an epoch or without machines".to_string()));
+        }
+        let name = hex(&charter.epoch_id);
+        let dir = self.root.join(&name);
+        if dir.join("charter").exists() {
+            return Err(StoreError::Corrupt(format!("the epoch {name} is here already: it is not taken back")));
+        }
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("log"))?;
+        write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
+        write_whole(&self.root.join("taking-back"), format!("{name} {from}\n").as_bytes())?;
+        self.logs = (0..charter.members.len()).map(|_| None).collect();
+        self.inbox = None;
+        self.epoch = Some(dir);
+        Ok(())
+    }
+
+    /// The epoch taken back is whole: it is this machine's epoch from here
+    /// on.
+    pub fn whole(&mut self) -> Result<(), StoreError> {
+        let Some(name) = self.epoch.as_ref().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()).map(str::to_string) else { return Ok(()) };
+        write_whole(&self.root.join("current"), format!("{name}\n").as_bytes())?;
+        remove_if_there(&self.root.join("taking-back"))?;
+        Ok(File::open(&self.root)?.sync_all()?)
     }
 
     /// Appends an entry to its author's log and syncs it. `seq` is its
@@ -292,8 +340,35 @@ impl Store {
         self.inbox = None;
         self.epoch = None;
         remove_if_there(&self.root.join("current"))?;
+        remove_if_there(&self.root.join("taking-back"))?;
         Ok(File::open(&self.root)?.sync_all()?)
     }
+}
+
+/// The epoch of `taking-back` and the member that handed it.
+fn read_taking_back(line: &str) -> Option<(String, u32)> {
+    let mut words = line.split_ascii_whitespace();
+    let name = words.next().filter(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))?.to_string();
+    let from = words.next()?.parse().ok()?;
+    words.next().is_none().then_some((name, from))
+}
+
+/// The ids of the epochs whose directories are here, but the one held.
+fn put_away(root: &Path, held: Option<&str>) -> io::Result<Vec<Vec<u8>>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || Some(name) == held || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Ok(id) = (0..16).map(|at| u8::from_str_radix(&name[2 * at..2 * at + 2], 16)).collect::<Result<Vec<u8>, _>>() {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    Ok(ids)
 }
 
 /// The term and the mark of the `settled` file: two numbers and nothing
@@ -383,6 +458,59 @@ mod tests {
         for file in ["charter", "inbox", "peers", "settled", "log/0.log"] {
             assert_eq!(fs::metadata(epoch.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An epoch taken back after the directory was lost is named by
+    /// `taking-back` with the member that handed it, and is not `current`
+    /// until its log is whole: an older release that starts in between
+    /// sees no epoch. A directory of the epoch that is here already is
+    /// never written over.
+    #[test]
+    fn an_epoch_that_is_taken_back_is_this_machines_once_its_log_is_whole() {
+        let root = scratch("taking-back");
+        let (mut store, _) = Store::open(&root).unwrap();
+        let sealed = sealed_of(0xbe, 3);
+        store.seal_again(&sealed, 1).unwrap();
+        store.append(2, &entry(4, 80)).unwrap();
+        drop(store);
+        assert!(!root.join("current").exists(), "not this machine's epoch yet");
+        assert_eq!(fs::read_to_string(root.join("taking-back")).unwrap(), format!("{} 1\n", "be".repeat(16)));
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert_eq!((stored.sealed.as_ref(), stored.taking_back), (Some(&sealed), Some(1)), "a later start reads its log back still");
+        assert_eq!(stored.logs[2], [entry(4, 80)]);
+        assert!(stored.put_away.is_empty());
+        store.whole().unwrap();
+        drop(store);
+        assert_eq!(fs::read_to_string(root.join("current")).unwrap(), format!("{}\n", "be".repeat(16)));
+        assert!(!root.join("taking-back").exists());
+        // A machine that stopped between the two files: `current` stands.
+        fs::write(root.join("taking-back"), format!("{} 1\n", "be".repeat(16))).unwrap();
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert_eq!((stored.sealed.as_ref(), stored.taking_back), (Some(&sealed), None), "the machine's own epoch");
+        assert!(store.seal_again(&sealed, 2).is_err(), "its directory is here: it is not written over");
+        assert_eq!(fs::read_to_string(root.join("current")).unwrap(), format!("{}\n", "be".repeat(16)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The epochs put away here are read from their directories at every
+    /// start, and an epoch put away while it was read back is one of them.
+    #[test]
+    fn the_epochs_that_were_put_away_are_read_from_their_directories() {
+        let root = scratch("put-away");
+        let (mut store, _) = Store::open(&root).unwrap();
+        store.seal(&sealed_of(0x11, 2)).unwrap();
+        store.close().unwrap();
+        store.seal_again(&sealed_of(0x22, 2), 0).unwrap();
+        store.close().unwrap();
+        assert!(!root.join("taking-back").exists(), "put away while it was read back");
+        store.seal(&sealed_of(0x33, 2)).unwrap();
+        fs::create_dir(root.join("not-an-epoch")).unwrap();
+        fs::create_dir(root.join("é".repeat(16))).unwrap();
+        drop(store);
+        let (_, stored) = Store::open(&root).unwrap();
+        assert_eq!(stored.put_away, [vec![0x11; 16], vec![0x22; 16]]);
+        assert_eq!(stored.sealed, Some(sealed_of(0x33, 2)));
         let _ = fs::remove_dir_all(&root);
     }
 

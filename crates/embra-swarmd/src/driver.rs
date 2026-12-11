@@ -92,6 +92,8 @@ pub enum Input {
 enum StoreCmd {
     Append { author: usize, seq: u64, envelope: Envelope },
     Seal(SealedCharter),
+    SealAgain { sealed: SealedCharter, from: u32 },
+    Whole,
     Keep(Option<Pending>),
     Acked(EntryRef),
     Reach(Vec<PeerEndpoints>),
@@ -163,6 +165,8 @@ fn store_thread(mut store: Store, cmds: std::sync::mpsc::Receiver<StoreCmd>, inp
                 })
             }
             StoreCmd::Seal(sealed) => store.seal(&sealed),
+            StoreCmd::SealAgain { sealed, from } => store.seal_again(&sealed, from),
+            StoreCmd::Whole => store.whole(),
             StoreCmd::Keep(pending) => store.keep(pending.as_ref()),
             StoreCmd::Acked(at) => store.acked(at),
             StoreCmd::Reach(reach) => store.reach(&reach),
@@ -265,7 +269,11 @@ impl Driver {
                 tracing::info!("the swarm's node is up");
                 self.act(outs);
                 if self.brain.is_some() {
-                    self.with_node(|node, now, wall, outs| node.brain(Some(IDLE), now, wall, outs));
+                    let named = self.hello.as_ref().map(|hello| hello.epoch_open.clone()).unwrap_or_default();
+                    self.with_node(|node, now, wall, outs| {
+                        node.brain(Some(IDLE), now, wall, outs);
+                        node.brain_names(&named, now, wall, outs);
+                    });
                     self.greet_the_brain();
                 }
             }
@@ -339,6 +347,8 @@ impl Driver {
                 }
                 Do::Persist { author, seq, envelope } => self.store(StoreCmd::Append { author, seq, envelope }),
                 Do::Seal(sealed) => self.store(StoreCmd::Seal(sealed)),
+                Do::SealAgain { sealed, from } => self.store(StoreCmd::SealAgain { sealed, from }),
+                Do::Whole => self.store(StoreCmd::Whole),
                 Do::Keep(pending) => self.store(StoreCmd::Keep(pending)),
                 Do::Acked(at) => self.store(StoreCmd::Acked(at)),
                 Do::Reach(reach) => self.store(StoreCmd::Reach(reach)),
@@ -478,11 +488,13 @@ impl Driver {
                 self.brain_gone = None;
                 self.brain_report = IDLE;
                 let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
+                let named = hello.epoch_open.clone();
                 self.hello = Some(hello);
                 if self.node.is_some() {
                     self.with_node(|node, now, wall, outs| {
                         node.known(known);
                         node.brain(Some(IDLE), now, wall, outs);
+                        node.brain_names(&named, now, wall, outs);
                     });
                     self.greet_the_brain();
                 } else {
@@ -499,8 +511,12 @@ impl Driver {
                 match up {
                     brain_up::Up::Hello(hello) => {
                         let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
+                        let named = hello.epoch_open.clone();
                         self.hello = Some(hello);
-                        self.with_node(|node, _, _, _| node.known(known));
+                        self.with_node(|node, now, wall, outs| {
+                            node.known(known);
+                            node.brain_names(&named, now, wall, outs);
+                        });
                     }
                     brain_up::Up::Report(report) => {
                         let state = BrainState::try_from(report.state).ok().filter(|state| *state != BrainState::Away).unwrap_or(BrainState::Idle);

@@ -137,7 +137,7 @@ mod tests {
             let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");
             // The brain attaches: its instance's name and its soul's seal.
             let (up, ups) = mpsc::channel(64);
-            let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new() };
+            let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new(), epoch_open: Vec::new() };
             up.send(BrainUp { up: Some(brain_up::Up::Hello(hello)) }).await.unwrap();
             let down = client.attach(tokio_stream::wrappers::ReceiverStream::new(ups)).await.expect("the brain attaches").into_inner();
             Self { client, link_port, up, down, dir, runtime: Some(runtime) }

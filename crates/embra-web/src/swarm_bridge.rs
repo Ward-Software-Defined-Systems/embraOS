@@ -470,7 +470,7 @@ pub(crate) mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: wire::Phase::Running as i32,
-            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347 }),
+            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347, lost_epoch: Vec::new() }),
             peers: vec![wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500 }],
             epoch: Some(wire::EpochInfo {
                 id: charter.epoch_id.clone(),
@@ -487,6 +487,7 @@ pub(crate) mod tests {
                 paused: false,
                 frame_version: 1,
                 left: false,
+                taken_back: None,
             }),
             members: vec![
                 member(0, "Embra", wire::MemberLink::Own, wire::BrainState::Turn),

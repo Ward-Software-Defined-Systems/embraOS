@@ -452,6 +452,8 @@ message ThisMachine {
   uint64 promised = 7;          // it counts for no leader of a term up to this one
   string release = 8;
   uint32 link_port = 9;
+  bytes lost_epoch = 10;        // the first six bytes of the id of the epoch its brain says goes on, when this
+                                // machine holds nothing of it (its swarm directory was lost) and is in no epoch
 }
 
 // A machine heard on the bus. What it says of itself is a claim.
@@ -481,6 +483,14 @@ message EpochInfo {
   bool paused = 12;
   uint32 frame_version = 13;
   bool left = 14;               // this instance is no member any more
+  TakenBack taken_back = 15;    // this machine took the epoch back after its swarm directory was lost
+}
+
+// An epoch a member handed back to a machine that had lost its swarm
+// directory (crates/embra-swarm/src/node.rs, `take_back`).
+message TakenBack {
+  uint32 from = 1;              // the member that handed it
+  bool whole = 2;               // its own log is read back: it writes, pulses and is handed work again
 }
 
 enum MemberLink {
@@ -625,6 +635,7 @@ message BrainHello {
   bytes soul_sha256 = 2;        // its soul's seal
   string release = 3;
   repeated KnownMachine known = 4;
+  bytes epoch_open = 5;         // the first six bytes of the id of the epoch its open session goes on in; empty for none
 }
 
 message BrainReport {
