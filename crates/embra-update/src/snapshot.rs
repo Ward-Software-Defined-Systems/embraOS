@@ -1078,6 +1078,61 @@ mod tests {
         assert!(!state_excluded(Path::new("soul.sha256")));
     }
 
+    /// The epoch a machine is in is the machine's own (embraOS-Epoch-Swarm,
+    /// experimental): its charter and logs on DATA are in no snapshot, and
+    /// a restore leaves them as they are, since a member's log brought back
+    /// from an earlier time would have it write a second entry where the
+    /// other members hold a first. The operator's switch and the machines
+    /// this one was paired with are on STATE: a snapshot holds them and a
+    /// restore brings them back. The host's backup script keeps the same
+    /// two rules.
+    #[test]
+    fn the_epoch_a_machine_is_in_is_in_no_snapshot_and_a_restore_leaves_it() {
+        let own = Path::new(embra_boot::swarm::DATA_DIR).file_name().and_then(|name| name.to_str()).expect("the swarm's directory on DATA");
+        assert_eq!(embra_boot::swarm::DATA_DIR, format!("/embra/data/{own}"));
+        let roots = temp_roots("swarm");
+        populate(&roots);
+        let epoch = roots.data().join(own).join("1f2e3d4c");
+        fs::create_dir_all(epoch.join("log")).unwrap();
+        fs::write(epoch.join("charter"), "CHARTER").unwrap();
+        fs::write(epoch.join("log/0.log"), "ENTRY-1").unwrap();
+        let on_state = roots.state().join("swarm");
+        fs::create_dir_all(&on_state).unwrap();
+        fs::write(on_state.join("settings"), "swarm=on\n").unwrap();
+        fs::write(on_state.join("known"), "KNOWN").unwrap();
+
+        let mut out = Vec::new();
+        let record = match create(&roots, "manual", "manual", Some(&release("fjall")), None, &mut out).unwrap() {
+            CreateOutcome::Created(r) => *r,
+            CreateOutcome::Refused(m) => panic!("refused: {m}"),
+        };
+        let mut ar = tar::Archive::new(GzDecoder::new(File::open(roots.backups.join(&record.name).join(ARCHIVE)).unwrap()));
+        let names: Vec<String> = ar.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string()).collect();
+        assert!(!names.iter().any(|name| name.starts_with(&format!("data/{own}"))), "nothing of the epoch is in a snapshot: {names:?}");
+        assert!(names.iter().any(|name| name == "state/swarm/settings") && names.iter().any(|name| name == "state/swarm/known"), "the switch and the paired machines are: {names:?}");
+
+        // The machine goes on in its epoch, the operator switches the swarm off, and the snapshot is restored.
+        fs::write(epoch.join("log/0.log"), "ENTRY-1ENTRY-2").unwrap();
+        fs::write(on_state.join("settings"), "swarm=off\n").unwrap();
+        fs::remove_file(on_state.join("known")).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(restore(&roots, &record.name, Some(&release("fjall")), &mut out).unwrap(), RestoreOutcome::Restored));
+        let files = tree_files(&roots.parent);
+        assert_eq!(files.get(&format!("data/{own}/1f2e3d4c/log/0.log")).map(String::as_str), Some("ENTRY-1ENTRY-2"), "the log is as the machine left it, never an earlier one");
+        assert_eq!(files.get(&format!("data/{own}/1f2e3d4c/charter")).map(String::as_str), Some("CHARTER"));
+        assert_eq!(files.get("state/swarm/settings").map(String::as_str), Some("swarm=on\n"), "the switch is the snapshot's");
+        assert_eq!(files.get("state/swarm/known").map(String::as_str), Some("KNOWN"));
+        assert!(!state_excluded(Path::new("swarm/known")) && !STATE_KEPT_BY_RESTORE.contains(&"swarm"));
+        fs::remove_dir_all(&roots.parent).unwrap();
+
+        // The host's script: the directory on DATA is the machine's own, STATE's is not.
+        let script = include_str!("../../../scripts/embraos-backup.sh");
+        let list = |name: &str| script.lines().find(|l| l.starts_with(&format!("{name}=("))).unwrap_or_else(|| panic!("the script's {name}")).to_string();
+        let words = |line: &str| line.split(['(', ')', ' ']).map(str::to_string).collect::<Vec<_>>();
+        assert!(words(&list("DATA_MACHINE_OWN")).iter().any(|word| word == own), "{}", list("DATA_MACHINE_OWN"));
+        assert!(!words(&list("STATE_MACHINE_OWN")).iter().any(|word| word == "swarm"), "{}", list("STATE_MACHINE_OWN"));
+    }
+
     /// The console login is the instance's, unlike the access token, which
     /// is the machine's: a snapshot holds its record and a restore brings it
     /// back, and so does the host's backup script. A backup from before a

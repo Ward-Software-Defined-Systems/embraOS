@@ -121,6 +121,7 @@ EMBRA_BOOT=direct ./scripts/run-qemu-aarch64.sh    # kernel + initramfs from the
 EMBRA_DHCP_START=10.0.2.200 ./scripts/run-qemu-aarch64.sh   # QEMU's DHCP leases this address: the banner's second URL
 EMBRA_USB_HOST=0bda:c811 ./scripts/run-qemu-aarch64.sh      # hand a USB device of this host to the VM (a Wi-Fi adapter)
 EMBRA_MEMORY=12G EMBRA_CPUS=8 ./scripts/run-qemu-aarch64.sh # the VM's memory (4G) and processors (4); EMBRA_CPU=<model> names another processor model
+EMBRA_INSTANCE=1 EMBRA_SWARM_NET=1 ./scripts/run-qemu-aarch64.sh   # a second VM beside the first, on a disk of its own, with a card on a segment the instances share (QUICK-START.md)
 EMBRA_ISO=output/images/embraos.iso ./scripts/run-qemu-aarch64.sh disk.qcow2   # boot the installer onto a blank qemu-img disk
 EMBRA_ISO_AS=usb EMBRA_DISK_IF=nvme ...            # the medium as a USB stick, the target on NVMe (a DVD on virtio-scsi and
                                                    # virtio-blk by default; EMBRA_DISK_IF=scsi is virtio-scsi)
@@ -250,9 +251,9 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > **skipped on macOS** and run by the Docker Buildroot pass instead. The build fails if the model is
 > missing from the rootfs rather than shipping keyword-only retrieval.
 
-> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50002, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
-> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes;
-> other machines on the host's network reach the web console and nothing else, and only with the URL embraOS printed at boot. apid's REST port answers `/health`
+> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
+> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's two ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch);
+> other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those two ports, and nothing else. apid's REST port answers `/health`
 > to any caller; `/version` and `/status` (the brain's status incl. the LLM provider
 > probe) answer the machine itself alone, and the host is refused them with 403. Test:
 > ```bash

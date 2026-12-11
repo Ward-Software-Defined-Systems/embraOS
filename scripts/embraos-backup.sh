@@ -39,14 +39,16 @@
 #       The storage engine's own directory, copied whole; its `.engine` marker
 #       names the engine (fjall: one directory per collection under partitions/;
 #       rocksdb: the column families inside one directory of .sst files)
-#     - workspace/, and everything else on it but three directories at DATA's
+#     - workspace/, and everything else on it but four directories at DATA's
 #       root: backups/ (the OS's own snapshots, each a copy of STATE and DATA
 #       already), models/ (the files of the native models, experimental:
-#       gigabytes each and installed again when wanted) and
+#       gigabytes each and installed again when wanted),
 #       native-model-cache/ (what the model server's GPU drivers compiled
-#       for this machine's GPU). A restore leaves the image's own of each
-#       where they are (DATA_MACHINE_OWN below). A directory of one of
-#       those names inside the workspace is copied like any other.
+#       for this machine's GPU) and swarm/ (the charter and the logs of the
+#       epoch this machine is in: embraOS-Epoch-Swarm, experimental). A
+#       restore leaves the image's own of each where they are
+#       (DATA_MACHINE_OWN below). A directory of one of those names inside
+#       the workspace is copied like any other.
 #
 # Ordering: WardSONDB does NOT need to be running. This is a file-level backup.
 # The engine picks up the data directory on next start. The files are crash-consistent
@@ -230,12 +232,18 @@ copy_state_in() {
 # model server's GPU drivers compiled for this machine's GPU (Mesa's
 # shaders, the kernels NVIDIA's driver compiles), each driver keying it on
 # the GPU and its own build (crates/embra-boot/src/native_model.rs,
-# SHADER_CACHE_DIR). The OS's own snapshot holds none of the three and its
-# restore leaves them where they are (it names the two directories of DATA
-# it archives and replaces: crates/embra-update/src/snapshot.rs). This
+# SHADER_CACHE_DIR). swarm/ holds the charter and every member's log of the
+# epoch this machine is in (embraOS-Epoch-Swarm, experimental;
+# crates/embra-boot/src/swarm.rs, DATA_DIR): a member writes its own log
+# once, each entry after the one before, and a log brought back from a
+# backup would have it write a second entry where the others hold a first.
+# The machines it was paired with are on STATE and travel with a backup; an
+# epoch is formed again. The OS's own snapshot holds none of the four and
+# its restore leaves them where they are (it names the two directories of
+# DATA it archives and replaces: crates/embra-update/src/snapshot.rs). This
 # script does the same: a backup carries none of them, and a restore leaves
 # the image's own of each in place, so a restore from the host does not take
-# the machine's snapshots with it. All three are names at DATA's root: a
+# the machine's snapshots with it. All four are names at DATA's root: a
 # directory of one of those names inside the workspace is the operator's and
 # is copied. (Until this rule the snapshots were left out by a pattern that
 # matched the name at any depth, so a workspace directory called backups was
@@ -244,7 +252,7 @@ copy_state_in() {
 # made before the rule for native-model-cache/ the shaders its image had
 # compiled; neither is copied back. `self-test` runs the three steps on
 # scratch directories.
-DATA_MACHINE_OWN=(backups models native-model-cache)
+DATA_MACHINE_OWN=(backups models native-model-cache swarm)
 
 # rsync's exclusions for those names, at DATA's root and nowhere deeper.
 data_excludes() {
@@ -764,7 +772,10 @@ do_self_test() {
     check "a restore onto a new image brings the rest" test -f "$t/new/pki/ca.crt" -a -f "$t/new/network/settings"
 
     # A machine's DATA: the database, the workspace, the OS's own snapshots,
-    # a native model and what the model server compiled for the GPU.
+    # a native model, what the model server compiled for the GPU and the
+    # epoch the machine is in.
+    mkdir -p "$t/data/swarm/1f2e" "$t/data/workspace/project/swarm"
+    echo charter > "$t/data/swarm/1f2e/charter"; echo plan > "$t/data/workspace/project/swarm/notes"
     mkdir -p "$t/data/wardsondb" "$t/data/workspace/project/models" "$t/data/workspace/project/backups" "$t/data/workspace/project/native-model-cache" "$t/data/workspace/notes-on" "$t/data/backups/2026-01-01_manual" "$t/data/models/qwen3.5-4b" "$t/data/native-model-cache/mesa" "$t/backup/data"
     echo segment > "$t/data/wardsondb/seg"; echo notes > "$t/data/workspace/notes"; echo mine > "$t/data/workspace/project/models/file"
     echo theirs > "$t/data/workspace/project/backups/dump.sql"; echo list > "$t/data/workspace/notes-on/backups"
@@ -779,6 +790,8 @@ do_self_test() {
     check "a directory called backups inside the workspace is no exclusion" holds "$t/backup/data/workspace/project/backups/dump.sql" theirs
     check "a file called backups inside the workspace is no exclusion" holds "$t/backup/data/workspace/notes-on/backups" list
     check "a directory called native-model-cache inside the workspace is no exclusion" holds "$t/backup/data/workspace/project/native-model-cache/file" ours
+    check "a backup holds nothing of the epoch the machine is in" absent "$t/backup/data/swarm"
+    check "a directory called swarm inside the workspace is no exclusion" holds "$t/backup/data/workspace/project/swarm/notes" plan
 
     # A backup of before the rule, which carries a model, and one made by
     # hand that carries a snapshot, onto an image with a model and snapshots
@@ -791,6 +804,8 @@ do_self_test() {
     echo compiled-in-the-backup > "$t/olddata/native-model-cache/cuda/kernel"; echo compiled-here > "$t/imgdata/native-model-cache/mesa/index"
     echo snapshot-of-the-image > "$t/imgdata/backups/2026-02-02_manual/backup.tar.gz"
     echo seed > "$t/imgdata/wardsondb/seed"; echo gone > "$t/imgdata/stale/dir/file"; echo gone > "$t/imgdata/.hidden"
+    mkdir -p "$t/olddata/swarm/0a0b" "$t/imgdata/swarm/1f2e"
+    echo charter-of-the-backup > "$t/olddata/swarm/0a0b/charter"; echo charter-of-the-image > "$t/imgdata/swarm/1f2e/charter"
     clear_data "$t/imgdata"
     check "a restore removes the image's database" absent "$t/imgdata/wardsondb"
     check "a restore removes whatever else DATA held, hidden files too" test ! -e "$t/imgdata/stale" -a ! -e "$t/imgdata/.hidden"
@@ -803,6 +818,8 @@ do_self_test() {
     check "a restore keeps the snapshots the OS took on the image" holds "$t/imgdata/backups/2026-02-02_manual/backup.tar.gz" snapshot-of-the-image
     check "a restore copies no snapshot from a backup that carries one" absent "$t/imgdata/backups/2025-12-31_other"
     check "a restore brings a workspace directory called backups" holds "$t/imgdata/workspace/project/backups/dump.sql" theirs
+    check "a restore keeps the epoch the image's machine is in" holds "$t/imgdata/swarm/1f2e/charter" charter-of-the-image
+    check "a restore copies no epoch from a backup that carries one" absent "$t/imgdata/swarm/0a0b"
 
     # An image without a model: a backup's is still not copied.
     mkdir -p "$t/newdata"
@@ -810,6 +827,7 @@ do_self_test() {
     check "a restore onto a new image copies no native model from an older backup" absent "$t/newdata/models"
     check "a restore onto a new image copies no snapshot either" absent "$t/newdata/backups"
     check "a restore onto a new image copies nothing compiled either" absent "$t/newdata/native-model-cache"
+    check "a restore onto a new image copies no epoch either" absent "$t/newdata/swarm"
     check "a restore onto a new image brings the rest of DATA" test -f "$t/newdata/wardsondb/seg" -a -f "$t/newdata/workspace/project/models/file"
 
     rm -rf "$t"

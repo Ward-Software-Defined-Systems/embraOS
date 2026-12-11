@@ -1950,6 +1950,182 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The two launchers with stand-ins on `PATH` for QEMU and for
+    /// `qemu-img` (scripts/lib/instances.sh). Without the two options a
+    /// launch is what it was and two forwards more: the swarm page and the
+    /// swarm's links, on every host interface like the web console's.
+    /// `EMBRA_INSTANCE=<n>` moves every forward up by 100 for each and the
+    /// VNC display to `:<n>`, and gives the VM a disk of its own, an overlay
+    /// of the image that is made once: set, even to 0, the VM never writes
+    /// the image. The overlay is refused once the image was built again,
+    /// whatever the VM wrote since, with the command that removes it. A
+    /// disk named `*.qcow2` and the installer's target are used as named.
+    /// `EMBRA_SWARM_NET` adds one card after the first, on a segment bound
+    /// to the host's loopback, with a hardware address of the instance's.
+    #[cfg(unix)]
+    #[test]
+    fn both_launchers_forward_the_swarms_link_and_shift_every_forward_by_the_instance() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("embra-launcher-instances-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = |name: &str, text: &str| {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        const QEMU: &str = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$STANDIN_ARGS\"\n";
+        script("qemu-system-x86_64", QEMU);
+        script("qemu-system-aarch64", QEMU);
+        // The stand-in writes its arguments down and makes the file its last one names.
+        script("qemu-img", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; last=\"$a\"; done > \"$STANDIN_IMG_ARGS\"\n: > \"$last\"\n");
+        for file in ["disk.img", "own.qcow2", "medium.iso", "code.fd", "vars.fd", "bzImage", "Image", "initramfs.cpio.gz"] {
+            std::fs::write(root.join(file), b"stand-in").unwrap();
+        }
+        let (args_file, img_args_file) = (root.join("qemu.args"), root.join("qemu-img.args"));
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        // One run of a launcher on an image with its knobs: its exit code, what it said, QEMU's arguments if QEMU was started, qemu-img's if it was run.
+        type Launched = (Option<i32>, String, Option<Vec<String>>, Option<Vec<String>>);
+        let run = |launcher: &str, image: &str, knobs: &[(&str, &str)]| -> Launched {
+            let _ = std::fs::remove_file(&args_file);
+            let _ = std::fs::remove_file(&img_args_file);
+            let mut command = Command::new("bash");
+            command
+                .current_dir(&root)
+                .arg(repo.join("scripts").join(launcher))
+                .arg(root.join(image))
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .env("PATH", &path)
+                .env("TMPDIR", &root)
+                .env("EMBRA_FW_CODE", root.join("code.fd"))
+                .env("EMBRA_FW_VARS", root.join("vars.fd"))
+                .env("STANDIN_ARGS", &args_file)
+                .env("STANDIN_IMG_ARGS", &img_args_file);
+            for (key, value) in knobs {
+                command.env(key, value);
+            }
+            let out = command.output().expect("bash runs the launcher");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let lines = |file: &Path| std::fs::read_to_string(file).ok().map(|text| text.lines().map(str::to_string).collect::<Vec<_>>());
+            (out.status.code(), said, lines(&args_file), lines(&img_args_file))
+        };
+        // The values of an option, in the order QEMU was given them.
+        let values = |args: &[String], option: &str| -> Vec<String> { args.windows(2).filter(|w| w[0] == option).map(|w| w[1].clone()).collect() };
+        // The disk's drive as far as its file and its format: the bus after them is each launcher's own.
+        let drive_of = |args: &[String]| -> String {
+            let drive = values(args, "-drive").into_iter().find(|v| !v.starts_with("if=pflash") && !v.contains("id=medium")).expect("the disk's drive");
+            drive.splitn(3, ',').take(2).collect::<Vec<_>>().join(",")
+        };
+        let forwards = |shift: u32| {
+            format!(
+                "user,hostfwd=tcp:127.0.0.1:{}-:8443,hostfwd=tcp::{}-:3345,hostfwd=tcp::{}-:3346,hostfwd=tcp::{}-:3347",
+                8443 + shift,
+                3345 + shift,
+                3346 + shift,
+                3347 + shift
+            )
+        };
+        let at = |file: &str| root.join(file).display().to_string();
+
+        for launcher in ["run-qemu.sh", "run-qemu-aarch64.sh"] {
+            // Clean slate for the launcher: the instances' disks are files beside the image.
+            for n in 0..10 {
+                let _ = std::fs::remove_file(root.join(format!("embraos-instance-{n}.qcow2")));
+                let _ = std::fs::remove_file(root.join(format!("embraos-instance-{n}.qcow2.made")));
+            }
+
+            // No option: the launch as it was, and the page's and the links' forwards.
+            let (code, said, args, img) = run(launcher, "disk.img", &[]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: QEMU was started ({code:?}): {said}"));
+            assert_eq!(values(&args, "-nic"), [forwards(0)], "{launcher}: one card, its forwards");
+            assert_eq!(drive_of(&args), format!("file={},format=raw", at("disk.img")), "{launcher}: the image itself");
+            assert!(img.is_none(), "{launcher}: no disk is made without an instance");
+            assert!(said.contains("*:3346→3346 (the swarm page), *:3347→3347 (the swarm's links)"), "{launcher}: {said}");
+            assert!(!said.contains("Instance "), "{launcher}: {said}");
+
+            // An instance: every forward 100 higher for each, a disk of its own made once, the image never written.
+            let disk = at("embraos-instance-2.qcow2");
+            let (code, said, args, img) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "2")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: QEMU was started ({code:?}): {said}"));
+            assert_eq!(values(&args, "-nic"), [forwards(200)], "{launcher}");
+            assert_eq!(drive_of(&args), format!("file={disk},format=qcow2"), "{launcher}: the instance's own disk");
+            assert_eq!(img.as_deref(), Some(&["create", "-q", "-f", "qcow2", "-F", "raw", "-b", at("disk.img").as_str(), disk.as_str()].map(str::to_string)[..]), "{launcher}: an overlay of the image");
+            assert!(root.join("embraos-instance-2.qcow2.made").exists(), "{launcher}: the file that says when the overlay was made");
+            assert!(said.contains("Instance 2: its disk was made") && said.contains("From this host its web console is on port 3545 and its swarm page on 3546"), "{launcher}: {said}");
+            // The next launch takes the disk that is there.
+            let (_, said, args, img) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "2"), ("EMBRA_VNC", "1")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert!(img.is_none() && drive_of(&args) == format!("file={disk},format=qcow2"), "{launcher}: made once");
+            assert_eq!(values(&args, "-vnc"), ["127.0.0.1:2,password-secret=vncpw"], "{launcher}: the instance's display");
+            assert!(said.contains("Display: VNC at 127.0.0.1:5902"), "{launcher}: {said}");
+            // The direct boot takes the same disk and the same forwards.
+            let (_, said, args, _) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "2"), ("EMBRA_BOOT", "direct"), ("EMBRA_SWARM_NET", "1")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert_eq!(values(&args, "-nic"), [forwards(200), "socket,mcast=230.0.33.46:13346,localaddr=127.0.0.1,mac=52:54:00:53:57:02".to_string()], "{launcher}: the direct boot");
+            assert!(drive_of(&args) == format!("file={disk},format=qcow2"), "{launcher}");
+            // Instance 0: the forwards where they are, and still never the image.
+            let (_, said, args, img) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "0")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert_eq!(values(&args, "-nic"), [forwards(0)], "{launcher}");
+            assert_eq!(drive_of(&args), format!("file={},format=qcow2", at("embraos-instance-0.qcow2")), "{launcher}: instance 0 has its own disk too");
+            assert!(img.is_some() && !said.contains("From this host its web console"), "{launcher}: {said}");
+
+            // The image was built again: the overlay over it is refused, however lately the VM wrote to it.
+            let made = root.join("embraos-instance-2.qcow2.made");
+            let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            std::fs::File::options().write(true).open(&made).unwrap().set_modified(long_ago).unwrap();
+            std::fs::write(root.join("embraos-instance-2.qcow2"), b"written by the VM just now").unwrap();
+            let (code, said, args, img) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "2")]);
+            assert_eq!(code, Some(1), "{launcher}: {said}");
+            assert!(said.contains("is an overlay of an image that was built again since it was made") && said.contains(&format!("rm -f '{disk}' '{disk}.made'")), "{launcher}: {said}");
+            assert!(args.is_none() && img.is_none(), "{launcher}: nothing is started and nothing made");
+            // And one nothing vouches for.
+            std::fs::remove_file(&made).unwrap();
+            let (code, said, args, _) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "2")]);
+            assert!(code == Some(1) && args.is_none() && said.contains("was built again since"), "{launcher}: {said}");
+
+            // A disk of the operator's own, and the installer's target: as named.
+            let (_, said, args, img) = run(launcher, "own.qcow2", &[("EMBRA_INSTANCE", "1")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert_eq!(drive_of(&args), format!("file={},format=qcow2", at("own.qcow2")), "{launcher}");
+            assert!(img.is_none() && values(&args, "-nic") == [forwards(100)], "{launcher}: {args:?}");
+            let iso = at("medium.iso");
+            let (_, said, args, img) = run(launcher, "disk.img", &[("EMBRA_INSTANCE", "1"), ("EMBRA_ISO", iso.as_str())]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert!(img.is_none() && drive_of(&args) == format!("file={},format=raw", at("disk.img")), "{launcher}: the installer writes the disk it was given: {args:?}");
+            assert_eq!(values(&args, "-nic"), [forwards(100)], "{launcher}");
+
+            // The shared segment: one more card, after the first, on the host's loopback.
+            let (_, said, args, _) = run(launcher, "disk.img", &[("EMBRA_SWARM_NET", "1")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert_eq!(values(&args, "-nic"), [forwards(0), "socket,mcast=230.0.33.46:13346,localaddr=127.0.0.1,mac=52:54:00:53:57:00".to_string()], "{launcher}");
+            assert_eq!(drive_of(&args), format!("file={},format=raw", at("disk.img")), "{launcher}: the segment alone makes no instance");
+            assert!(said.contains("hardware address 52:54:00:53:57:00") && said.contains("/network static <card> 10.33.46.10/24"), "{launcher}: {said}");
+            let (_, said, args, _) = run(launcher, "disk.img", &[("EMBRA_SWARM_NET", "239.1.2.3:4000"), ("EMBRA_INSTANCE", "3")]);
+            let args = args.unwrap_or_else(|| panic!("{launcher}: {said}"));
+            assert_eq!(values(&args, "-nic"), [forwards(300), "socket,mcast=239.1.2.3:4000,localaddr=127.0.0.1,mac=52:54:00:53:57:03".to_string()], "{launcher}");
+            assert!(said.contains("/network static <card> 10.33.46.13/24"), "{launcher}: {said}");
+
+            // Refused, each with its reason, before anything is made or started.
+            for (knobs, why) in [
+                (vec![("EMBRA_INSTANCE", "10")], "EMBRA_INSTANCE must be one digit, 0 to 9, got '10'"),
+                (vec![("EMBRA_INSTANCE", "a")], "EMBRA_INSTANCE must be one digit, 0 to 9, got 'a'"),
+                (vec![("EMBRA_SWARM_NET", "yes")], "EMBRA_SWARM_NET must be 1 or <multicast group>:<port>"),
+                (vec![("EMBRA_SWARM_NET", "10.0.0.1:4000")], "EMBRA_SWARM_NET must be 1 or <multicast group>:<port>"),
+            ] {
+                let (code, said, args, img) = run(launcher, "disk.img", &knobs);
+                assert_eq!(code, Some(2), "{launcher} {knobs:?}: {said}");
+                assert!(said.contains(why) && args.is_none() && img.is_none(), "{launcher} {knobs:?}: {said}");
+            }
+        }
+        // The built image was never written: it is what the rig made it.
+        assert_eq!(std::fs::read(root.join("disk.img")).unwrap(), b"stand-in");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `vfio_qemu_args` (scripts/lib/vfio.sh, run-qemu.sh's EMBRA_PCI_HOST),
     /// on a stand-in `/sys` and `/dev`: a GPU and its sound function of one
     /// slot go on one root port at their own function numbers; each step the

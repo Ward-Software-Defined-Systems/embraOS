@@ -112,7 +112,8 @@ The launcher is the one of [QUICK-START.md](QUICK-START.md), whose run section l
 other `EMBRA_*` knobs: the log filter, the serial image protocol, the installer medium and
 its buses, the DHCP start address, the time server (`EMBRA_NTP`), a USB device of the host
 handed to the VM (`EMBRA_USB_HOST`), the VM's memory, processors and processor model
-(`EMBRA_MEMORY`, `EMBRA_CPUS`, `EMBRA_CPU`), the firmware pair and the display
+(`EMBRA_MEMORY`, `EMBRA_CPUS`, `EMBRA_CPU`), several VMs beside each other
+(`EMBRA_INSTANCE`, `EMBRA_SWARM_NET`), the firmware pair and the display
 switches (the note below says what `EMBRA_VNC=1` meets on a Mac).
 
 Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (the licence's question, the console passphrase, name, the provider gateway or direct, LLM
@@ -230,9 +231,9 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > The build fails if the model is missing from the rootfs rather than shipping an image whose
 > retrieval silently falls back to keyword-only.
 
-> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50002, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
-> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes;
-> other machines on the host's network reach the web console and nothing else, and only with the URL embraOS printed at boot. apid's REST port answers `/health`
+> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
+> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's two ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch);
+> other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those two ports, and nothing else. apid's REST port answers `/health`
 > to any caller; `/version` and `/status` (the brain's status incl. the LLM provider
 > probe) answer the machine itself alone, and the host is refused them with 403. Test:
 > ```bash

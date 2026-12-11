@@ -47,6 +47,11 @@
 #   EMBRA_CPU=<model>               the VM's processor model as QEMU names it, in place of this
 #                                   launcher's choice (host with HVF or KVM, max without)
 # An image named *.qcow2 is opened as qcow2 (a disk the installer wrote).
+# Several VMs on one host (scripts/lib/instances.sh, as in run-qemu.sh):
+#   EMBRA_INSTANCE=<0..9>           this VM is instance <n> of this host: every forwarded port moves
+#                                   up by 100 for each, the VNC display is :<n>, and the disk is the
+#                                   instance's own overlay of the built image
+#   EMBRA_SWARM_NET=1|<group>:<port>   a second card on a segment every instance of this host shares
 # The clock's knob, which reaches the kernel line:
 #   EMBRA_NTP=<host>[:<port>]|off   embra.ntp: the time server the OS asks in
 #                                   this boot (else /network time's, the DHCP lease's, then time.cloudflare.com); off asks none
@@ -181,11 +186,43 @@ for switch in EMBRA_TUI EMBRA_DB_VERBOSE; do
     esac
 done
 
-# The user-mode network: the forwarded ports (the REST port and the web
-# console; the gRPC ports bind the guest's loopback), and
-# EMBRA_DHCP_START=<address> as the first address QEMU's DHCP server leases
-# (see run-qemu.sh).
-NIC="user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345"
+# Several VMs on one host (scripts/lib/instances.sh): the instance, its own
+# disk, and the second card on the segment the instances share.
+INSTANCE=""
+PORT_SHIFT=0
+SWARM_NIC_ARGS=()
+if [ -n "${EMBRA_INSTANCE:-}" ] || [ -n "${EMBRA_SWARM_NET:-}" ]; then
+    # shellcheck source=scripts/lib/instances.sh
+    . "$(cd "$(dirname "$0")" && pwd)/lib/instances.sh"
+    if [ -n "${EMBRA_INSTANCE:-}" ]; then
+        instance_check "$EMBRA_INSTANCE" || exit 2
+        INSTANCE="$EMBRA_INSTANCE"
+        PORT_SHIFT=$((INSTANCE * 100))
+        # The installer's target is the disk it writes, named by the operator.
+        if [ -z "${EMBRA_ISO:-}" ]; then
+            IMAGE="$(instance_disk "$INSTANCE" "$IMAGE")"
+        fi
+    fi
+    if [ -n "${EMBRA_SWARM_NET:-}" ]; then
+        SWARM_NIC="$(swarm_net_nic "${INSTANCE:-0}" "$EMBRA_SWARM_NET")" || exit 2
+        SWARM_NIC_ARGS=(-nic "$SWARM_NIC")
+        echo "  Swarm segment: a second card on the segment the instances of this host share (EMBRA_SWARM_NET), hardware address $(swarm_net_mac "${INSTANCE:-0}")"
+        echo "                 No DHCP server is on it. In the OS, once: /network static <card> $(swarm_net_address "${INSTANCE:-0}")"
+        echo "                 (/network lists the card: the second one, eth1 on this launcher)"
+    fi
+fi
+REST_PORT=$((8443 + PORT_SHIFT))
+WEB_PORT=$((3345 + PORT_SHIFT))
+SWARM_PAGE_PORT=$((3346 + PORT_SHIFT))
+SWARM_LINK_PORT=$((3347 + PORT_SHIFT))
+VNC_DISPLAY="${INSTANCE:-0}"
+VNC_PORT=$((5900 + VNC_DISPLAY))
+
+# The user-mode network: the forwarded ports (the REST port, the web console,
+# the swarm page and the swarm's links; the gRPC ports bind the guest's
+# loopback), and EMBRA_DHCP_START=<address> as the first address QEMU's DHCP
+# server leases (see run-qemu.sh).
+NIC="user,hostfwd=tcp:127.0.0.1:${REST_PORT}-:8443,hostfwd=tcp::${WEB_PORT}-:3345,hostfwd=tcp::${SWARM_PAGE_PORT}-:3346,hostfwd=tcp::${SWARM_LINK_PORT}-:3347"
 if [ -n "${EMBRA_DHCP_START:-}" ]; then
     if ! [[ "$EMBRA_DHCP_START" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
         echo "ERROR: EMBRA_DHCP_START must be an IPv4 address, got '$EMBRA_DHCP_START'" >&2; exit 2
@@ -293,11 +330,11 @@ if [ "${EMBRA_VGPU:-}" = "gl" ]; then
             || { echo "ERROR: EMBRA_VGPU_RENDERNODE=$EMBRA_VGPU_RENDERNODE is not a render node $(id -un) may read and write (ls -l /dev/dri)" >&2; exit 2; }
         VGPU_DISPLAY="egl-headless,rendernode=$EMBRA_VGPU_RENDERNODE"
     fi
-    DISPLAY_ARGS=(-display "$VGPU_DISPLAY" -object secret,id=vncpw,data=embraos -device virtio-gpu-gl-pci -vnc 127.0.0.1:0,password-secret=vncpw "${DISPLAY_INPUT[@]}")
-    echo "  Display: a virtio-gpu that draws through this host's GPU (EMBRA_VGPU=gl${EMBRA_VGPU_RENDERNODE:+, $EMBRA_VGPU_RENDERNODE}), on VNC at 127.0.0.1:5900, password embraos"
+    DISPLAY_ARGS=(-display "$VGPU_DISPLAY" -object secret,id=vncpw,data=embraos -device virtio-gpu-gl-pci -vnc "127.0.0.1:${VNC_DISPLAY},password-secret=vncpw" "${DISPLAY_INPUT[@]}")
+    echo "  Display: a virtio-gpu that draws through this host's GPU (EMBRA_VGPU=gl${EMBRA_VGPU_RENDERNODE:+, $EMBRA_VGPU_RENDERNODE}), on VNC at 127.0.0.1:${VNC_PORT}, password embraos"
 elif [ "${EMBRA_VNC:-}" = "1" ] || [ "${EMBRA_KIOSK:-}" = "1" ]; then
-    DISPLAY_ARGS=(-display none -object secret,id=vncpw,data=embraos -device virtio-gpu-pci -vnc 127.0.0.1:0,password-secret=vncpw "${DISPLAY_INPUT[@]}")
-    echo "  Display: VNC at 127.0.0.1:5900, password embraos (EMBRA_VNC=1; from another machine: ssh -L 5901:127.0.0.1:5900 <this host>, then localhost:5901)"
+    DISPLAY_ARGS=(-display none -object secret,id=vncpw,data=embraos -device virtio-gpu-pci -vnc "127.0.0.1:${VNC_DISPLAY},password-secret=vncpw" "${DISPLAY_INPUT[@]}")
+    echo "  Display: VNC at 127.0.0.1:${VNC_PORT}, password embraos (EMBRA_VNC=1; from another machine: ssh -L 5901:127.0.0.1:${VNC_PORT} <this host>, then localhost:5901)"
 elif [ -n "${EMBRA_VNC:-}" ] && [ "$EMBRA_VNC" != "0" ]; then
     echo "WARNING: EMBRA_VNC='$EMBRA_VNC' is not 1 and is ignored (the switch is EMBRA_VNC=1)" >&2
 fi
@@ -351,11 +388,14 @@ echo "  Acceleration: $ACCEL_NAME"
 echo "  Serial console: this terminal"
 if [ "${EMBRA_TUI:-}" = "1" ]; then
     echo "  UI mode: serial TUI (EMBRA_TUI=1) — embra-web not started"
-    echo "  Port forwards: 127.0.0.1:8443→8443 (REST)"
+    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${SWARM_LINK_PORT}→3347 (the swarm's links)"
 else
     echo "  UI mode: web console (default) — set EMBRA_TUI=1 for the serial TUI"
-    echo "  Port forwards: 127.0.0.1:8443→8443 (REST), *:3345→3345 (HTTPS web)"
+    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${WEB_PORT}→3345 (HTTPS web), *:${SWARM_PAGE_PORT}→3346 (the swarm page), *:${SWARM_LINK_PORT}→3347 (the swarm's links)"
     echo "  Web console: the URL embraOS prints below at boot (it carries the access token, the same at every boot; accept the embraOS-CA cert)"
+    if [ -n "$INSTANCE" ] && [ "$PORT_SHIFT" != 0 ]; then
+        echo "  Instance $INSTANCE: the OS prints its own ports (3345, 3346). From this host its web console is on port ${WEB_PORT} and its swarm page on ${SWARM_PAGE_PORT}"
+    fi
 fi
 
 # The disk and the installer medium. Without any of the knobs the disk is the
@@ -436,6 +476,7 @@ if [ "$EMBRA_BOOT" = "direct" ]; then
         ${USB_HOST_ARGS[@]+"${USB_HOST_ARGS[@]}"} \
         -serial mon:stdio \
         -nic "$NIC" \
+        ${SWARM_NIC_ARGS[@]+"${SWARM_NIC_ARGS[@]}"} \
         -no-reboot
     exit $?
 fi
@@ -466,4 +507,5 @@ qemu-system-aarch64 \
     ${USB_HOST_ARGS[@]+"${USB_HOST_ARGS[@]}"} \
     ${PCI_HOST_ARGS[@]+"${PCI_HOST_ARGS[@]}"} \
     -serial mon:stdio \
-    -nic "$NIC"
+    -nic "$NIC" \
+    ${SWARM_NIC_ARGS[@]+"${SWARM_NIC_ARGS[@]}"}
