@@ -13,12 +13,18 @@
 //!
 //! A turn that nobody is to be shown goes straight to its sink
 //! ([`Tee::Direct`]): an instance on which no console asks runs as it did.
+//!
+//! The bus also carries what the brain does to every console at once, with
+//! no console asking: a move to another session ([`BusEvent::Session`]: an
+//! epoch began, was paused or was taken up again here), and a line of the
+//! brain's own ([`BusEvent::Notice`]). Every stream is sent those, whatever
+//! it asked at its attach.
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use embra_common::proto::brain::{ConversationResponse, SystemMessage, SystemMessageType, conversation_response};
+use embra_common::proto::brain::{ConversationResponse, ModeTransition, OperatingMode, SystemMessage, SystemMessageType, conversation_response};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tonic::Status;
@@ -46,20 +52,39 @@ pub(super) enum Origin {
     Console(StreamId),
 }
 
-/// What the bus carries of one turn, in this order: its start, each of its
-/// frames, its end.
+/// What the bus carries. Of one turn, in this order: its start, each of
+/// its frames, its end. And what the brain does to every console at once.
 #[derive(Debug, Clone)]
 pub(super) enum BusEvent {
     /// A turn starts with `row`, the text it is saved under.
     Begin { origin: Origin, row: String },
     Frame { origin: Origin, frame: ConversationResponse },
     End { origin: Origin },
+    /// The brain moved its consoles to another session, or to none.
+    Session(Arc<Moved>),
+    /// One line of the brain's own for every console.
+    Notice { kind: SystemMessageType, text: String },
+}
+
+/// A move of every console to another session that no console asked for.
+#[derive(Debug)]
+pub(super) struct Moved {
+    /// The session the consoles are in now; `None` when they are in none.
+    pub session: Option<String>,
+    /// That session's history, which each console is replayed.
+    pub history: Vec<crate::brain::Message>,
+    /// The status line with the session's name, as an attach sends it.
+    pub status: String,
+    /// Why, in one line: said after the replay, where it stays on screen.
+    pub why: String,
 }
 
 impl BusEvent {
-    fn origin(&self) -> Origin {
+    /// The turn's origin, for an event of a turn.
+    fn origin(&self) -> Option<Origin> {
         match self {
-            BusEvent::Begin { origin, .. } | BusEvent::Frame { origin, .. } | BusEvent::End { origin } => *origin,
+            BusEvent::Begin { origin, .. } | BusEvent::Frame { origin, .. } | BusEvent::End { origin } => Some(*origin),
+            BusEvent::Session(_) | BusEvent::Notice { .. } => None,
         }
     }
 }
@@ -105,6 +130,16 @@ impl MirrorBus {
     /// Nobody listening is no failure: the event is for whoever does.
     fn publish(&self, event: BusEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// Every console is replayed the session the brain moved them to.
+    pub(super) fn moved(&self, moved: Moved) {
+        self.publish(BusEvent::Session(Arc::new(moved)));
+    }
+
+    /// Every console is told one line.
+    pub(super) fn notice(&self, kind: SystemMessageType, text: String) {
+        self.publish(BusEvent::Notice { kind, text });
     }
 
     fn set_live(&self, origin: Option<Origin>) {
@@ -260,9 +295,23 @@ fn fell_behind(missed: u64) -> String {
     )
 }
 
+/// What a console is sent of a move: the session's replay as an attach
+/// sends it (the reset, then each row), the status line with the session's
+/// name, and why. A move to no session replays nothing: what the console
+/// shows stays, under the line that says so.
+async fn tell_moved(sink: &Sink, moved: &Moved) {
+    if let Some(session) = &moved.session {
+        super::replay_history(sink, session, &moved.history).await;
+    }
+    let status = ModeTransition { from_mode: OperatingMode::Operational as i32, to_mode: OperatingMode::Operational as i32, message: moved.status.clone() };
+    let _ = sink.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::ModeChange(status)) })).await;
+    let _ = sink.send(Ok(system(SystemMessageType::Info, moved.why.clone()))).await;
+}
+
 /// One stream's reading of the bus, for the life of its operational loop:
-/// what `forwards` gives it goes to its client. Ends when the client or the
-/// bus is gone.
+/// what `forwards` gives it of a turn goes to its client, and so does what
+/// the brain does to every console. Ends when the client or the bus is
+/// gone.
 pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<BusEvent>, sink: Sink) {
     loop {
         let event = match events.recv().await {
@@ -275,13 +324,26 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        if !forwards(event.origin(), outlet.stream, outlet.wants_all()) {
-            continue;
-        }
         let frame = match event {
-            BusEvent::Begin { row, .. } => system(SystemMessageType::MirrorBegin, format!("[user] {row}")),
-            BusEvent::Frame { frame, .. } => frame,
-            BusEvent::End { .. } => system(SystemMessageType::MirrorEnd, String::new()),
+            BusEvent::Session(moved) => {
+                tell_moved(&sink, &moved).await;
+                if sink.is_closed() {
+                    return;
+                }
+                continue;
+            }
+            BusEvent::Notice { kind, text } => system(kind, text),
+            turn => {
+                if !turn.origin().is_some_and(|origin| forwards(origin, outlet.stream, outlet.wants_all())) {
+                    continue;
+                }
+                match turn {
+                    BusEvent::Begin { row, .. } => system(SystemMessageType::MirrorBegin, format!("[user] {row}")),
+                    BusEvent::Frame { frame, .. } => frame,
+                    BusEvent::End { .. } => system(SystemMessageType::MirrorEnd, String::new()),
+                    BusEvent::Session(_) | BusEvent::Notice { .. } => continue,
+                }
+            }
         };
         if sink.send(Ok(frame)).await.is_err() {
             return;
@@ -346,6 +408,8 @@ mod tests {
                 BusEvent::Begin { row, .. } => format!("begin:{row}"),
                 BusEvent::Frame { frame, .. } => word(&frame),
                 BusEvent::End { .. } => "end".to_string(),
+                BusEvent::Session(moved) => format!("session:{}", moved.session.as_deref().unwrap_or("-")),
+                BusEvent::Notice { text, .. } => format!("notice:{text}"),
             });
         }
         words

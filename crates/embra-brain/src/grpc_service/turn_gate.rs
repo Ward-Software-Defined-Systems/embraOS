@@ -30,6 +30,9 @@ pub(super) enum Holder {
     Turn,
     /// The replicant check a Guardian command waits for.
     Check,
+    /// The brain moves its consoles to another session: an epoch began,
+    /// was paused or was taken up again here (`swarm.rs`).
+    Move,
 }
 
 impl Holder {
@@ -37,6 +40,7 @@ impl Holder {
         match self {
             Holder::Turn => 1,
             Holder::Check => 2,
+            Holder::Move => 3,
         }
     }
 
@@ -44,6 +48,7 @@ impl Holder {
         match code {
             1 => Some(Holder::Turn),
             2 => Some(Holder::Check),
+            3 => Some(Holder::Move),
             _ => None,
         }
     }
@@ -53,6 +58,7 @@ impl Holder {
         match self {
             Holder::Turn => "A turn is running on this instance. Yours starts after it.",
             Holder::Check => "A replicant check is running on this instance. Your turn starts after it.",
+            Holder::Move => "This instance is moving to another session for its epoch. Your turn starts after it.",
         }
     }
 }
@@ -258,7 +264,7 @@ mod tests {
 
     #[test]
     fn each_holder_has_its_sentence_for_one_who_waits() {
-        for holder in [Holder::Turn, Holder::Check] {
+        for holder in [Holder::Turn, Holder::Check, Holder::Move] {
             assert_eq!(Holder::of(holder.code()), Some(holder));
             assert!(holder.told_to_one_who_waits().ends_with("starts after it."), "{holder:?}");
         }

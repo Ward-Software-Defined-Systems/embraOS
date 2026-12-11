@@ -1,0 +1,206 @@
+//! A stand-in for the database, for a test: collections of documents kept
+//! in memory behind the calls the brain's client makes of the real one.
+//!
+//! It answers what a test of sessions and settings needs: whether a
+//! collection is there, making one, writing (a document whose `_id` is
+//! taken is a conflict, as it is to the database), reading, replacing and
+//! patching a document by its id, and a query, whose filter is equality on
+//! top-level fields and whose answer is in the order of writing. It sorts
+//! nothing and pages nothing: a test that needs either is a test of the
+//! query, and has a server of its own.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use super::WardsonDbClient;
+
+#[derive(Clone, Default)]
+pub(crate) struct MemDb {
+    collections: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
+    /// The collections that answer 500 to everything, for a test of what a
+    /// failed round trip does.
+    failing: Arc<Mutex<Vec<String>>>,
+    /// The calls answered 500 so far.
+    refused: Arc<Mutex<u64>>,
+    written: Arc<Mutex<u64>>,
+}
+
+fn data(value: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": value}))
+}
+
+fn absent() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(json!({"ok": false, "error": {"code": "NOT_FOUND", "message": "no such collection or document"}}))
+}
+
+impl MemDb {
+    /// A server that answers from a database of its own, and a client of it.
+    pub(crate) async fn start() -> (MockServer, MemDb, WardsonDbClient) {
+        let server = MockServer::start().await;
+        let db = MemDb::default();
+        Mock::given(wiremock::matchers::any()).respond_with(db.clone()).mount(&server).await;
+        let client = WardsonDbClient::from_url(&server.uri());
+        (server, db, client)
+    }
+
+    /// Puts `doc` into `collection`, which is made when it is not there.
+    /// A document without an `_id` is given one.
+    pub(crate) fn put(&self, collection: &str, doc: Value) {
+        let mut collections = self.collections.lock().unwrap();
+        let docs = collections.entry(collection.to_string()).or_default();
+        let doc = self.with_id(doc);
+        match docs.iter_mut().find(|held| held["_id"] == doc["_id"]) {
+            Some(held) => *held = doc,
+            None => docs.push(doc),
+        }
+    }
+
+    fn with_id(&self, mut doc: Value) -> Value {
+        if doc.get("_id").and_then(Value::as_str).is_none() {
+            let mut written = self.written.lock().unwrap();
+            *written += 1;
+            doc["_id"] = json!(format!("d{written}"));
+        }
+        doc
+    }
+
+    /// The documents of `collection`, in the order they were written; none
+    /// when there is no such collection.
+    pub(crate) fn docs(&self, collection: &str) -> Vec<Value> {
+        self.collections.lock().unwrap().get(collection).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn has(&self, collection: &str) -> bool {
+        self.collections.lock().unwrap().contains_key(collection)
+    }
+
+    /// From now on every call that names `collection` is answered 500, or
+    /// is answered again.
+    pub(crate) fn fail(&self, collection: &str, failing: bool) {
+        let mut held = self.failing.lock().unwrap();
+        held.retain(|name| name != collection);
+        if failing {
+            held.push(collection.to_string());
+        }
+    }
+
+    /// How many calls were answered 500 so far.
+    pub(crate) fn refused(&self) -> u64 {
+        *self.refused.lock().unwrap()
+    }
+}
+
+impl Respond for MemDb {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let path = request.url.path().trim_matches('/').to_string();
+        let parts: Vec<&str> = path.split('/').collect();
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if let Some(collection) = parts.first()
+            && self.failing.lock().unwrap().iter().any(|name| name == collection)
+        {
+            *self.refused.lock().unwrap() += 1;
+            return ResponseTemplate::new(500).set_body_string("the stand-in was told to fail this collection");
+        }
+        let mut collections = self.collections.lock().unwrap();
+        match (request.method.as_str(), parts.as_slice()) {
+            ("GET", ["_collections"]) => data(Value::Array(collections.iter().map(|(name, docs)| json!({"name": name, "doc_count": docs.len()})).collect())),
+            ("POST", ["_collections"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_string();
+                if collections.contains_key(&name) {
+                    return ResponseTemplate::new(409).set_body_string("the collection exists");
+                }
+                collections.insert(name, Vec::new());
+                data(json!({}))
+            }
+            ("GET", [collection]) => match collections.get(*collection) {
+                Some(docs) => data(json!({"name": collection, "doc_count": docs.len()})),
+                None => absent(),
+            },
+            ("POST", [collection, "docs"]) => {
+                let Some(docs) = collections.get_mut(*collection) else { return absent() };
+                let doc = self.with_id(body);
+                let id = doc["_id"].clone();
+                if docs.iter().any(|held| held["_id"] == id) {
+                    return ResponseTemplate::new(409).set_body_string("a document with this _id exists");
+                }
+                docs.push(doc);
+                data(json!({"_id": id}))
+            }
+            ("GET", [collection, "docs", id]) => match collections.get(*collection).and_then(|docs| docs.iter().find(|doc| doc["_id"] == *id)) {
+                Some(doc) => data(doc.clone()),
+                None => absent(),
+            },
+            ("PUT", [collection, "docs", id]) => match collections.get_mut(*collection).and_then(|docs| docs.iter_mut().find(|doc| doc["_id"] == *id)) {
+                Some(held) => {
+                    let mut doc = body;
+                    doc["_id"] = json!(id);
+                    *held = doc;
+                    data(json!({}))
+                }
+                None => absent(),
+            },
+            ("PATCH", [collection, "docs", id]) => match collections.get_mut(*collection).and_then(|docs| docs.iter_mut().find(|doc| doc["_id"] == *id)) {
+                Some(held) => {
+                    for (key, value) in body.as_object().cloned().unwrap_or_default() {
+                        held[key] = value;
+                    }
+                    data(json!({}))
+                }
+                None => absent(),
+            },
+            ("POST", [collection, "query"]) => match collections.get(*collection) {
+                Some(docs) => {
+                    let wanted = body["filter"].as_object().cloned().unwrap_or_default();
+                    data(Value::Array(docs.iter().filter(|doc| wanted.iter().all(|(key, value)| doc.get(key) == Some(value))).cloned().collect()))
+                }
+                None => absent(),
+            },
+            _ => absent(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stand-in answers the client as the database does for what the
+    /// tests use of it: a collection is there once it is made, a document
+    /// is read back by the id it was given, replaced and patched in place,
+    /// found by a filter on its fields, and an absent collection is an
+    /// absence to `collection_exists` and an error to a query.
+    #[tokio::test]
+    async fn the_stand_in_keeps_documents_as_the_clients_calls_expect() {
+        let (_server, mem, db) = MemDb::start().await;
+        assert!(!db.collection_exists("sessions.main.meta").await.unwrap());
+        assert!(db.query("sessions.main.meta", &json!({"limit": 10})).await.is_err());
+        db.create_collection("sessions.main.meta").await.unwrap();
+        assert!(db.collection_exists("sessions.main.meta").await.unwrap());
+        assert_eq!(db.list_collections().await.unwrap(), ["sessions.main.meta"]);
+
+        let id = db.write("sessions.main.meta", &json!({"name": "main", "state": "Active"})).await.unwrap();
+        assert_eq!(db.read("sessions.main.meta", &id).await.unwrap()["name"], "main");
+        db.update("sessions.main.meta", &id, &json!({"name": "main", "state": "Detached"})).await.unwrap();
+        assert_eq!(mem.docs("sessions.main.meta"), [json!({"_id": id, "name": "main", "state": "Detached"})]);
+        db.patch_document("sessions.main.meta", &id, &json!({"state": "Closed"})).await.unwrap();
+        assert_eq!(db.query("sessions.main.meta", &json!({"limit": 10, "filter": {"state": "Closed"}})).await.unwrap().len(), 1);
+        assert!(db.query("sessions.main.meta", &json!({"limit": 10, "filter": {"state": "Active"}})).await.unwrap().is_empty());
+
+        mem.put("config.system", json!({"_id": "config", "name": "Embra"}));
+        assert!(mem.has("config.system"));
+        assert_eq!(db.read("config.system", "config").await.unwrap()["name"], "Embra");
+        assert!(db.read("config.system", "other").await.is_err());
+        let taken = db.write("config.system", &json!({"_id": "config", "name": "Other"})).await.unwrap_err();
+        assert!(taken.downcast_ref::<crate::db::WardsonDbError>().is_some_and(|error| error.is_conflict()), "{taken}");
+
+        mem.fail("sessions.main.meta", true);
+        assert!(db.collection_exists("sessions.main.meta").await.is_err(), "a failing server is no absence");
+        assert_eq!(mem.refused(), 1);
+        mem.fail("sessions.main.meta", false);
+        assert!(db.collection_exists("sessions.main.meta").await.unwrap());
+        assert_eq!(mem.refused(), 1);
+    }
+}

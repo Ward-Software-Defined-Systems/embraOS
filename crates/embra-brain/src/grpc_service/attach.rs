@@ -89,8 +89,9 @@ pub(crate) fn trigger_turn_text(act: &crate::proactive::ActTrigger) -> String {
 
 /// Why a trigger turn cannot run now, or `None` when it can: the soul is
 /// sealed, a session is active, no turn is running on any stream, no
-/// setup or delete flow is waiting for the operator's answer, and the
-/// hourly cap has room.
+/// setup or delete flow is waiting for the operator's answer, the work of
+/// no epoch goes on here (the turn would be saved into the epoch's
+/// session, among the swarm's), and the hourly cap has room.
 pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) -> Option<String> {
     let ServiceCtx {
         db,
@@ -100,10 +101,14 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
         pending_openai_compat_setup,
         pending_session_delete,
         pending_backup_restore,
+        swarm,
         ..
     } = ctx;
     if !matches!(learning::is_soul_sealed(db).await, Ok(true)) {
         return Some("the soul is not sealed yet".to_string());
+    }
+    if let crate::swarm::Standing::Running(place) = swarm.standing() {
+        return Some(format!("this instance works in epoch {}, and its turns are the swarm's meanwhile", place.epoch));
     }
     if session_mgr.read().await.active_session.is_none() {
         return Some("no session is active".to_string());
@@ -241,7 +246,7 @@ pub(super) fn session_list_line(s: &SessionMeta, is_sealed: bool, tz: &str) -> S
     let (indicator, provider) = if s.name == "learning" {
         (if is_sealed { " [sealed]" } else { " [learning]" }, String::new())
     } else {
-        ("", format!(" {} ·", crate::provider::provider_label(s.recorded_provider())))
+        (if s.epoch.is_some() { " [epoch]" } else { "" }, format!(" {} ·", crate::provider::provider_label(s.recorded_provider())))
     };
     let n = s.turn_count.unwrap_or(0);
     format!(

@@ -288,6 +288,7 @@ impl Rig {
             login: Arc::new(super::login::Flow::nowhere()),
             turns,
             mirror: Outlet::for_a_test(),
+            swarm: crate::swarm::hub::Hub::new(),
         };
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }
     }
@@ -350,6 +351,7 @@ impl Rig {
             login: Arc::new(super::login::Flow::nowhere()),
             turns: self.ctx.turns.clone(),
             mirror: outlet,
+            swarm: self.ctx.swarm.clone(),
         };
         (ctx, events)
     }
@@ -819,6 +821,41 @@ async fn a_briefing_that_is_cut_saves_nothing() {
     assert!(!said.iter().any(|m| m.contains("/continue")), "nothing is kept of a briefing: {said:?}");
     let after = rig.command("/continue", "").await;
     assert!(self::said(&after).iter().any(|m| m.starts_with("Nothing to continue.")));
+}
+
+/// A briefing and a trigger's turn are decided on before the turn gate.
+/// The brain may take its seat in an epoch while one waits there: the
+/// consoles are in the epoch's session then, and its turns are the
+/// swarm's. Neither is run in it: the model is not called and nothing is
+/// saved, and the marker is spent, so the operator's next message is no
+/// briefing. In any other session both run as they did.
+#[tokio::test]
+async fn a_briefing_or_a_trigger_decided_on_before_the_seat_is_not_run_in_the_epochs_session() {
+    let seat = crate::swarm::hub::Seat { epoch: "3f9a1c2e77b0".to_string(), session: SESSION.to_string() };
+    let trigger = || crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string() };
+
+    let rig = Rig::new().await;
+    rig.ctx.swarm.set_seat(Some(seat.clone()));
+    rig.ctx.session_mgr.write().await.pending_resume_briefing = Some(crate::sessions::ResumeBriefing { away_since: None });
+    assert_eq!(rig.say("[Session resumed]").await, []);
+    rig.ctx.session_mgr.write().await.pending_trigger = Some(trigger());
+    assert_eq!(rig.say("[Reminder fired] the tea is ready").await, []);
+    assert!(rig.asked().await.is_empty(), "the model was not called");
+    assert_eq!(rig.saved(), [] as [(String, String); 0]);
+    {
+        let manager = rig.ctx.session_mgr.read().await;
+        assert!(manager.pending_resume_briefing.is_none() && manager.pending_trigger.is_none(), "each marker is spent");
+    }
+    assert!(!rig.ctx.in_turn.load(Ordering::SeqCst), "no turn is left marked as running");
+
+    // The seat is another session's: this one's briefing and trigger run.
+    rig.ctx.swarm.set_seat(Some(crate::swarm::hub::Seat { session: "epoch-3f9a1c2e77b0".to_string(), ..seat }));
+    rig.then(says("Welcome back.")).then(says("Tea, then."));
+    rig.ctx.session_mgr.write().await.pending_resume_briefing = Some(crate::sessions::ResumeBriefing { away_since: None });
+    assert_eq!(dones(&rig.say("[Session resumed]").await), ["Welcome back."]);
+    rig.ctx.session_mgr.write().await.pending_trigger = Some(trigger());
+    assert_eq!(dones(&rig.say("[Reminder fired] the tea is ready").await), ["Tea, then."]);
+    assert_eq!(rig.asked().await.len(), 2);
 }
 
 /// The memorize turn of a guided delete, cut after the model wrote the

@@ -145,6 +145,10 @@ pub struct BrainGrpcService {
     turn_gate: Arc<TurnGate>,
     /// A turn's frames for the consoles that did not start it (`mirror`).
     mirror: Arc<MirrorBus>,
+    /// The swarm's state in this brain (embraOS-Epoch-Swarm, experimental):
+    /// the hub the brain's loop to the swarm service keeps, or one of the
+    /// service's own, on which the swarm is off, where no loop was started.
+    swarm: Arc<crate::swarm::hub::Hub>,
     /// Cross-stream onboarding-stage signal (Setup → Learning →
     /// Operational, carried as `OperatingMode as i32`). Each `converse`
     /// call spawns its own task; while the soul is unsealed every attached
@@ -198,7 +202,24 @@ impl BrainGrpcService {
             stop_generation: Arc::new(watch::channel(0u64).0),
             turn_gate: TurnGate::new(),
             mirror: MirrorBus::new(),
+            swarm: crate::swarm::hub::hub().unwrap_or_else(crate::swarm::hub::Hub::new),
         }
+    }
+
+    /// Starts the task that keeps the brain's consoles in the session its
+    /// epoch has them in (`swarm::Mover`), for the life of the brain.
+    pub fn follow_the_swarm(&self) {
+        let mover = swarm::Mover {
+            hub: self.swarm.clone(),
+            db: self.db.clone(),
+            sessions: self.session_manager.clone(),
+            gate: self.turn_gate.clone(),
+            bus: self.mirror.clone(),
+            pending_session_delete: self.pending_session_delete.clone(),
+            config_tz: self.config_tz.clone(),
+            retry: swarm::MOVE_RETRY,
+        };
+        crate::proactive::supervise("swarm-sessions", move || mover.clone().follow());
     }
 }
 
@@ -230,6 +251,7 @@ impl BrainService for BrainGrpcService {
         let turns = Turns { gate: self.turn_gate.clone(), stop: self.stop_generation.clone() };
         let mirror_bus = self.mirror.clone();
         let outlet = Arc::new(self.mirror.outlet());
+        let swarm_hub = self.swarm.clone();
 
         tokio::spawn(async move {
             let mut config_tz = config_tz;
@@ -247,6 +269,7 @@ impl BrainService for BrainGrpcService {
                 login: Arc::new(login::Flow::machine()),
                 turns,
                 mirror: outlet.clone(),
+                swarm: swarm_hub,
             };
 
             // Before a session (the wizard and Learning Mode below) a
@@ -592,7 +615,9 @@ impl BrainService for BrainGrpcService {
 
     /// The swarm page's controls: `/swarm` in fields (`swarm.rs`).
     async fn swarm_command(&self, request: Request<SwarmCommandRequest>) -> Result<Response<SwarmCommandResponse>, Status> {
-        Ok(Response::new(swarm::swarm_command(request.into_inner(), &self.db).await))
+        let paths = crate::swarm::act::Paths::in_force();
+        let desk = swarm::Desk { hub: &self.swarm, db: &self.db, sessions: &self.session_manager, paths: &paths };
+        Ok(Response::new(desk.answer(request.into_inner(), swarm::sealed(&self.db).await).await))
     }
 
     // --- Media store ---
@@ -712,6 +737,11 @@ impl BrainService for BrainGrpcService {
 
     async fn create_session(&self, request: Request<CreateSessionRequest>) -> Result<Response<CreateSessionResponse>, Status> {
         let name = request.into_inner().name;
+        // While this instance works in an epoch its consoles stay in the
+        // epoch's session, whichever way a session is asked for.
+        if let Some(why) = swarm::held(&self.swarm, "/new", &name) {
+            return Err(Status::failed_precondition(why));
+        }
         let store = self.session_manager.read().await.store();
         let session = store.create(&name).await
             .map_err(|e| Status::internal(format!("Failed to create session: {}", e)))?;
@@ -734,6 +764,9 @@ impl BrainService for BrainGrpcService {
 
     async fn switch_session(&self, request: Request<SwitchSessionRequest>) -> Result<Response<SwitchSessionResponse>, Status> {
         let name = request.into_inner().name;
+        if let Some(why) = swarm::held(&self.swarm, "/switch", &name) {
+            return Err(Status::failed_precondition(why));
+        }
 
         // Cross-provider guard — same rule as SessionAttach. The check
         // runs before any state mutation so a rejected switch leaves
@@ -795,6 +828,9 @@ impl BrainService for BrainGrpcService {
     }
 
     async fn close_session(&self, _req: Request<CloseSessionRequest>) -> Result<Response<CloseSessionResponse>, Status> {
+        if let Some(why) = swarm::held(&self.swarm, "/close", "") {
+            return Err(Status::failed_precondition(why));
+        }
         let (store, closed) = {
             let mgr = self.session_manager.read().await;
             (mgr.store(), mgr.active_session.clone().unwrap_or_default())
@@ -943,6 +979,9 @@ struct ServiceCtx {
     /// This stream's side of the mirror: the tee of the turns it starts,
     /// and whether it asked to be shown the others'.
     mirror: Arc<Outlet>,
+    /// Where the swarm stands on this instance (embraOS-Epoch-Swarm): the
+    /// brain's one hub, the same on every stream.
+    swarm: Arc<crate::swarm::hub::Hub>,
 }
 
 /// One request a console sent, in the operational loop.
@@ -953,9 +992,13 @@ struct ServiceCtx {
 /// console login's question, while one is open on this console: a message
 /// is its answer and goes no further (`login::Flow::take`), and on a machine
 /// with no record the question follows the boot's first attach once the
-/// licence is settled. Only what a console sends comes this way. A
-/// trigger's turn, and the turn `/continue` hands over, are the brain's own
-/// and go to `handle_request` as they did.
+/// licence is settled. Then the epoch this instance is a member of, while
+/// its work goes on: a message is not sent on to the intelligence, whose
+/// turns are the swarm's (`swarm::hold`). It comes after the other two: a
+/// passphrase and an answer to the licence's question are never refused as
+/// a message. Only what a console sends comes this way. A trigger's turn,
+/// and the turn `/continue` hands over, are the brain's own and go to
+/// `handle_request` as they did.
 async fn console_request(
     req: ConversationRequest,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -969,6 +1012,7 @@ async fn console_request(
     if ctx.login.take(&req, tx).await {
         return;
     }
+    let Some(req) = swarm::hold(req, tx, ctx).await else { return };
     if let Err(e) = handle_request(req, tx, ctx, config_tz, api_key, stop_rx).await {
         error!("Error handling request: {}", e);
         let _ = tx

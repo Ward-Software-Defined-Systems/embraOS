@@ -17,7 +17,7 @@ use super::charter::CharterView;
 use super::command::{Accept, Invites, Planned, Show, Step, USAGE};
 use super::hub::Hub;
 use super::texts::shown;
-use super::{Off, Pause, Role, Standing, ToolPolicy, epoch_id, known};
+use super::{Off, Pause, Role, Standing, ToolPolicy, known};
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
 
@@ -53,14 +53,21 @@ pub(crate) enum Done {
     /// The charter before this instance is to be answered: the caller asks
     /// the soul.
     Accept(Accept),
+    /// This instance's own swarm turns are to pause, or to go on: the
+    /// caller keeps the pause where a brain that starts again finds it.
+    Pause(bool),
 }
 
 fn said(text: impl Into<String>) -> Done {
     Done::Said(Reply::said(text))
 }
 
+fn refusal(form: &str, why: impl AsRef<str>) -> Reply {
+    Reply::refusal(format!("Not run: /swarm {form}. {}", sentence(why.as_ref())))
+}
+
 fn not_run(form: &str, why: impl AsRef<str>) -> Done {
-    Done::Said(Reply::refusal(format!("Not run: /swarm {form}. {}", sentence(why.as_ref()))))
+    Done::Said(refusal(form, why))
 }
 
 /// A fragment of the service's as a sentence: its first letter a capital,
@@ -374,12 +381,12 @@ async fn store(db: &WardsonDbClient, cfg: &crate::config::SystemConfig, done: St
 }
 
 /// Asks the service one thing; its sentence is the answer.
-async fn ask(hub: &Hub, form: &str, control: Control) -> Done {
-    let Some(link) = hub.link() else { return not_run(form, "the swarm service does not answer") };
+async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
+    let Some(link) = hub.link() else { return refusal(form, "the swarm service does not answer") };
     match link.control(wire::ControlRequest { control: Some(control) }).await {
-        Ok(reply) if reply.ok => said(sentence(&reply.message)),
-        Ok(reply) => not_run(form, reply.message),
-        Err(why) => not_run(form, why),
+        Ok(reply) if reply.ok => Reply::said(sentence(&reply.message)),
+        Ok(reply) => refusal(form, reply.message),
+        Err(why) => refusal(form, why),
     }
 }
 
@@ -414,18 +421,16 @@ pub(crate) async fn form(deps: &Deps<'_>, name: &str, goal: &str, bound: u32, fr
     };
     let count = invite.len();
     let control = Control::Form(wire::FormEpoch { name: name.to_string(), goal: goal.to_string(), bound, frame, invite });
-    match ask(deps.hub, "form", control).await {
-        Done::Said(reply) if !reply.refused => {
-            deps.hub.set_invites(Vec::new());
-            Reply::said(format!(
-                "The epoch \"{}\" is being formed: {count} {} called. A machine this one was not paired with before shows a six-digit code, and so does this one (/swarm): compare the two. /swarm shows where each machine stands.",
-                shown(name, 64),
-                if count == 1 { "machine is" } else { "machines are" }
-            ))
-        }
-        Done::Said(reply) => reply,
-        Done::Form { .. } | Done::Accept(_) => Reply::refusal("Not run: /swarm form."),
+    let reply = ask(deps.hub, "form", control).await;
+    if reply.refused {
+        return reply;
     }
+    deps.hub.set_invites(Vec::new());
+    Reply::said(format!(
+        "The epoch \"{}\" is being formed: {count} {} called. A machine this one was not paired with before shows a six-digit code, and so does this one (/swarm): compare the two. /swarm shows where each machine stands.",
+        shown(name, 64),
+        if count == 1 { "machine is" } else { "machines are" }
+    ))
 }
 
 /// Carries a planned step out. `form` is the command's word, for the
@@ -434,11 +439,11 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
     let hub = deps.hub;
     // An epoch that is over is put away before a new one is formed or an
     // invitation taken: the operator's word that it is done with.
-    if planned.dismiss_first
-        && let Done::Said(reply) = ask(hub, form, Control::Dismiss(true)).await
-        && reply.refused
-    {
-        return Done::Said(reply);
+    if planned.dismiss_first {
+        let reply = ask(hub, form, Control::Dismiss(true)).await;
+        if reply.refused {
+            return Done::Said(reply);
+        }
     }
     match planned.step {
         Step::Show(Show::Standing) => said(standing_text(hub)),
@@ -576,7 +581,7 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
         }
         Step::Form { name, goal, bound } => Done::Form { name, goal, bound },
         Step::Accept(how) => Done::Accept(how),
-        Step::Ask(control) => ask(hub, form, control).await,
+        Step::Ask(control) => Done::Said(ask(hub, form, control).await),
         Step::Code { same, machine } => {
             let waiting: Vec<wire::InvitationRow> = hub.with_view(|view| view.invitations.iter().filter(|row| row.asks_code).cloned().collect()).unwrap_or_default();
             let row = match (&machine, waiting.as_slice()) {
@@ -591,26 +596,18 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
                     None => return not_run("code", format!("no code waits to be compared with {}", shown(name, 64))),
                 },
             };
-            ask(hub, "code", Control::Confirm(wire::ConfirmCode { peer: row.peer, same })).await
+            Done::Said(ask(hub, "code", Control::Confirm(wire::ConfirmCode { peer: row.peer, same })).await)
         }
         Step::Expel { member, reason } => {
             let found = hub.with_view(|view| (view.member_named(&member), view.me(), view.names()));
             match found {
-                Some((Some(number), me, _)) if number != me => ask(hub, "expel", Control::Expel(wire::ExpelMember { member: number, reason })).await,
+                Some((Some(number), me, _)) if number != me => Done::Said(ask(hub, "expel", Control::Expel(wire::ExpelMember { member: number, reason })).await),
                 Some((Some(_), _, _)) => not_run("expel", "the leader does not remove itself: /swarm void confirm ends the epoch"),
                 Some((None, _, names)) => not_run("expel", format!("no member of the epoch is called {}. Its members are {}", shown(&member, 64), names.join(", "))),
                 None => not_run("expel", "the swarm service does not answer"),
             }
         }
-        Step::PauseHere(paused) => {
-            hub.set_paused_here(paused);
-            let epoch = hub.with_view(|view| view.epoch.as_ref().map(|epoch| epoch_id(&epoch.id))).flatten().unwrap_or_default();
-            said(if paused {
-                format!("This instance's swarm turns are paused: it stays a member of epoch {epoch} and takes no work until /swarm resume. The others are told.")
-            } else {
-                format!("This instance takes up the work of epoch {epoch} again.")
-            })
-        }
+        Step::PauseHere(paused) => Done::Pause(paused),
     }
 }
 
@@ -646,7 +643,7 @@ mod tests {
             let action = parse(line).unwrap_or_else(|why| panic!("/swarm {line}: {}", why.0));
             let standing = hub.standing();
             let invites = hub.invites();
-            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites };
+            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites, kept: None };
             match plan(&action, &facts) {
                 Ok(planned) => carry_out(planned, action.word(), &Deps { hub, db: &self.db, paths: &self.paths }).await,
                 Err(reply) => Done::Said(reply),
@@ -888,14 +885,15 @@ mod tests {
         let sent: Vec<Control> = link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();
         assert_eq!(sent, [Control::Expel(wire::ExpelMember { member: 2, reason: "it answers nothing".into() }), Control::Pause(true)]);
 
-        // A member's own pause is the brain's, and the service is told by the brain's report.
+        // A member's own pause is the brain's: the service is asked nothing, and the caller keeps the pause.
         let (member, member_link) = hub_in_epoch(1);
-        let paused = rig.run(&member, "pause").await;
-        assert_eq!(paused.text, "This instance's swarm turns are paused: it stays a member of epoch 3f9a1c2e77b0 and takes no work until /swarm resume. The others are told.");
-        assert!(member.paused_here() && member_link.controls.lock().unwrap().is_empty());
+        let bound = SwarmSettings { bound: Some(20), ..Default::default() };
+        assert_eq!(rig.run_with(&member, "pause", &bound).await, Done::Pause(true));
+        assert!(!member.paused_here() && member_link.controls.lock().unwrap().is_empty());
+        member.set_paused_here(true);
         assert!(rig.run(&member, "").await.text.ends_with("\nThis instance's swarm turns are paused by its operator: /swarm resume takes them up again."));
-        assert_eq!(rig.run(&member, "resume").await.text, "This instance takes up the work of epoch 3f9a1c2e77b0 again.");
-        assert!(!member.paused_here());
+        assert_eq!(rig.run_with(&member, "resume", &bound).await, Done::Pause(false));
+        member.set_paused_here(false);
 
         // Over: said with how, and put away before a new one is formed.
         let mut over = running(1);

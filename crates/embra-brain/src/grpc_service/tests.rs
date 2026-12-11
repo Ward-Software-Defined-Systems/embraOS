@@ -2626,6 +2626,7 @@ mod key_setup_model_step_tests {
                 login: Arc::new(super::login::Flow::nowhere()),
                 turns: Turns::for_a_test(),
                 mirror: Outlet::for_a_test(),
+                swarm: crate::swarm::hub::Hub::new(),
             };
             let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
             handle_provider_command(arg, &tx, &ctx).await;
@@ -2664,6 +2665,7 @@ mod key_setup_model_step_tests {
             login: Arc::new(super::login::Flow::nowhere()),
             turns: Turns::for_a_test(),
             mirror: Outlet::for_a_test(),
+            swarm: crate::swarm::hub::Hub::new(),
         };
         // The switch: refused, with the way to a model.
         let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);

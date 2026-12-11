@@ -182,6 +182,13 @@ pub(super) async fn handle_slash_command(
         }
     };
 
+    // While this instance works in an epoch its consoles stay in the
+    // epoch's session: what would take them out of it is held, with why.
+    if let Some(why) = super::swarm::held(&ctx.swarm, command, args) {
+        send_msg(tx, why).await;
+        return None;
+    }
+
     match command {
         "/help" => {
             send_msg(tx, BRAIN_HELP.to_string()).await;
@@ -281,7 +288,7 @@ pub(super) async fn handle_slash_command(
             super::network::handle_network_command(args, tx).await;
         }
         "/swarm" => {
-            return super::swarm::handle_swarm_command(args, tx, db).await;
+            return super::swarm::handle_swarm_command(args, tx, ctx).await;
         }
         "/update" => {
             super::update::handle_update_command(args, tx).await;

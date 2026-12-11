@@ -22,7 +22,7 @@ use tokio::sync::{Notify, watch};
 
 use super::budget::HourlyBudget;
 use super::view::{Asked, View};
-use super::{MsgId, Off, Pause, Role, Standing, frame, standing_of};
+use super::{MsgId, Off, Pause, Place, Role, Standing, frame, standing_of};
 use embra_tools_core::swarm as page;
 
 /// The swarm service, as the brain asks it. The loop's implementation is
@@ -71,6 +71,16 @@ impl Arrival {
     }
 }
 
+/// Where the brain's consoles are while it works in an epoch: the epoch,
+/// and the session its turns are saved in. The brain is seated once its
+/// consoles are in that session, and no swarm turn runs before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Seat {
+    /// The epoch's id as it is shown.
+    pub epoch: String,
+    pub session: String,
+}
+
 /// How many acknowledged arrivals are kept for an answer that is waited
 /// for after it came.
 const KEPT_MAX: usize = 64;
@@ -89,6 +99,12 @@ struct Inner {
     link: Option<Arc<dyn Link>>,
     /// This instance's operator paused its swarm turns.
     paused_here: bool,
+    /// The epoch this instance was last said to be in, while its work went
+    /// on or was paused: what the brain still knows of it while the service
+    /// does not answer.
+    last_place: Option<Place>,
+    /// Where the brain's consoles are, while it works in an epoch.
+    seat: Option<Seat>,
     /// A turn runs on this instance, whoever started it: what its peers
     /// are told its intelligence is doing.
     in_turn: bool,
@@ -146,6 +162,8 @@ impl Hub {
                 view: None,
                 link: None,
                 paused_here: false,
+                last_place: None,
+                seat: None,
                 in_turn: false,
                 owed: Vec::new(),
                 read: BTreeSet::new(),
@@ -167,7 +185,18 @@ impl Hub {
     /// Says the standing again after something it rests on moved, and
     /// stirs whoever waits.
     fn moved(&self, inner: &mut Inner) {
+        // The service's word that this instance is in no epoch that goes
+        // on ends what the brain kept of one: the epoch, and its operator's
+        // pause of it. A service that does not answer, or is starting,
+        // says no such thing.
+        if inner.view.as_ref().is_some_and(|view| matches!(view.phase, wire::Phase::Idle | wire::Phase::Forming | wire::Phase::Invited | wire::Phase::Ended)) {
+            inner.last_place = None;
+            inner.paused_here = false;
+        }
         let standing = standing_of(inner.status.as_ref(), inner.view.as_ref().map(View::said), inner.paused_here);
+        if let Standing::Running(place) | Standing::Paused(place, _) = &standing {
+            inner.last_place = Some(place.clone());
+        }
         if let Some(epoch) = inner.view.as_ref().and_then(|view| view.epoch.as_ref()) {
             inner.budget.set_max(epoch.bound);
         }
@@ -219,6 +248,27 @@ impl Hub {
 
     pub(crate) fn paused_here(&self) -> bool {
         self.lock().paused_here
+    }
+
+    /// The epoch this instance was last said to be in while its work went
+    /// on or was paused. It outlasts the service's silence, and ends with
+    /// the service's word that the epoch is over or that there is none.
+    pub(crate) fn kept(&self) -> Option<Place> {
+        self.lock().last_place.clone()
+    }
+
+    /// The brain's consoles are in the epoch's session, or are not any
+    /// more: swarm turns run only while they are.
+    pub(crate) fn set_seat(&self, seat: Option<Seat>) {
+        let mut inner = self.lock();
+        if inner.seat != seat {
+            inner.seat = seat;
+            self.stir.notify_waiters();
+        }
+    }
+
+    pub(crate) fn seat(&self) -> Option<Seat> {
+        self.lock().seat.clone()
     }
 
     /// A turn began or ended on this instance.
@@ -768,6 +818,55 @@ mod tests {
 
     fn place(role: Role) -> Place {
         Place { epoch: "3f9a1c2e77b0".to_string(), role }
+    }
+
+    /// What the brain keeps of its epoch while the service says nothing:
+    /// the epoch itself, and its operator's pause of it. Both outlast a
+    /// stream that went down and a service that is starting, so that the
+    /// pause holds when the service says again that the work goes on. Both
+    /// end with the service's word that the epoch is over, or that this
+    /// instance is in none: a pause is of one epoch, and the next one does
+    /// not begin paused. The seat is where the brain's consoles are while
+    /// it works in an epoch, and whoever waits on the hub is stirred when
+    /// it is taken or left.
+    #[tokio::test]
+    async fn an_epoch_and_its_pause_are_kept_through_the_services_silence_and_end_with_its_word() {
+        let (hub, link) = hub_in_epoch(1);
+        assert_eq!(hub.kept(), Some(place(Role::Member)));
+        hub.set_paused_here(true);
+        assert_eq!(hub.standing(), Standing::Paused(place(Role::Member), Pause::Here));
+
+        hub.down();
+        assert!(matches!(hub.standing(), Standing::Off(Off::Away(_))));
+        assert_eq!((hub.kept(), hub.paused_here()), (Some(place(Role::Member)), true));
+        hub.up(link.clone());
+        let mut starting = running(1);
+        starting.phase = wire::Phase::Starting as i32;
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(starting)) });
+        assert_eq!((hub.kept(), hub.paused_here()), (Some(place(Role::Member)), true), "a service that is starting says nothing of the epoch");
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(1))) });
+        assert_eq!(hub.standing(), Standing::Paused(place(Role::Member), Pause::Here), "the pause holds when the work is said to go on");
+
+        for phase in [wire::Phase::Ended, wire::Phase::Idle, wire::Phase::Forming, wire::Phase::Invited] {
+            let (hub, _link) = hub_in_epoch(1);
+            hub.set_paused_here(true);
+            let mut said = running(1);
+            said.seq = 40;
+            said.phase = phase as i32;
+            hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
+            assert_eq!((hub.kept(), hub.paused_here()), (None, false), "{phase:?}");
+        }
+
+        let seat = Seat { epoch: "3f9a1c2e77b0".to_string(), session: "epoch-3f9a1c2e77b0".to_string() };
+        assert_eq!(hub.seat(), None);
+        let stirred = hub.stirred();
+        tokio::pin!(stirred);
+        stirred.as_mut().enable();
+        hub.set_seat(Some(seat.clone()));
+        tokio::time::timeout(Duration::from_secs(120), stirred).await.expect("taking the seat stirs whoever waits");
+        assert_eq!(hub.seat(), Some(seat));
+        hub.set_seat(None);
+        assert_eq!(hub.seat(), None);
     }
 
     /// The hub's standing is off until the service's stream is up, follows

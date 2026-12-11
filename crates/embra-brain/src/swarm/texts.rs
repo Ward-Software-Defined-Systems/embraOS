@@ -14,7 +14,7 @@
 use embra_tools_core::swarm as page;
 
 use super::kinds;
-use super::MsgId;
+use super::{MsgId, Place, Role};
 
 /// What every row the brain writes into an epoch's session begins with:
 /// such a row is no topic of the operator's (`knowledge::enrichment`).
@@ -266,7 +266,8 @@ Goal of the epoch: {goal}\n\
 }
 
 /// What the leader's intelligence is told when its operator forms an
-/// epoch: the row of that turn, kept in the epoch's session.
+/// epoch: the row of that turn, kept in the session the operator formed
+/// the epoch in. The epoch's own session begins with the epoch's work.
 pub(crate) fn kickoff(name: &str, goal: &str, invited: usize) -> String {
     format!(
         "[Swarm epoch being formed: {name}]\n\
@@ -311,6 +312,40 @@ pub(crate) fn member_gate(epoch: &str) -> String {
 /// What a session command is answered with while an epoch runs here.
 pub(crate) fn held(command: &str, epoch: &str, session: &str) -> String {
     format!("Not run: {command}. This instance works in epoch {epoch}, in its session '{session}'; /swarm pause first.")
+}
+
+/// What deleting the session of an epoch this instance is still in is
+/// answered with, also while the epoch is paused.
+pub(crate) fn held_own_session(epoch: &str, session: &str) -> String {
+    format!("Not run: /sessions delete. Session '{session}' is the session of epoch {epoch}, which this instance is in: it is deleted like any other once the epoch is over.")
+}
+
+/// What every console is told when the brain has moved it into an epoch's
+/// session: the first time, what the epoch makes of this console; later,
+/// that the work is taken up again.
+pub(crate) fn seated(place: &Place, session: &str, again: bool) -> String {
+    let epoch = &place.epoch;
+    match (again, place.role) {
+        (true, _) => format!("This instance takes up the work of epoch {epoch}: its consoles are in the epoch's session '{session}' again."),
+        (false, Role::Leader) => format!(
+            "Epoch {epoch} has begun, and this instance leads it. Its consoles are in the epoch's session '{session}' while the epoch's work goes on: what its members send arrives here, and what you type goes to the intelligence as always. /swarm shows where the epoch stands."
+        ),
+        (false, Role::Member) => format!(
+            "Epoch {epoch} has begun, and this instance is a member of it. Its consoles are in the epoch's session '{session}' while the epoch's work goes on here: its turns are the swarm's, and a message typed here is not sent on. /swarm pause gives this console back, /swarm leave leaves the epoch."
+        ),
+    }
+}
+
+/// What every console is told when its operator's pause took the brain
+/// out of the epoch's session; where the consoles are now follows it.
+pub(crate) fn stepped_out(epoch: &str) -> String {
+    format!("This instance's swarm turns are paused by its operator; it stays a member of epoch {epoch}.")
+}
+
+/// Why an epoch's session is not taken up under another provider than it
+/// began with, and the way back.
+pub(crate) fn other_provider(session: &str, session_provider: &str, active_provider: &str) -> String {
+    format!("The epoch's session '{session}' was recorded under {session_provider}, and the active provider is {active_provider}: an instance stays on the provider it began an epoch with. /close, then /provider {session_provider}, then /swarm resume.")
 }
 
 /// What a console is told when it comes to wait behind a swarm turn.

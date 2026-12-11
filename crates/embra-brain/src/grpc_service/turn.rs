@@ -64,6 +64,7 @@ async fn run_request(
         login: _,
         turns,
         mirror,
+        swarm,
     } = ctx;
     let self_in_turn = in_turn.clone();
     match req.request_type {
@@ -436,6 +437,21 @@ async fn run_request(
             // operator turn for the events block.
             let pending_trigger =
                 if continuing { None } else { session_mgr.write().await.pending_trigger.take() };
+            // A briefing or a trigger's turn is decided on before the gate,
+            // and the brain may have taken its seat in an epoch while this
+            // one waited: the consoles are in the epoch's session now, and
+            // its turns are the swarm's. Neither is run there. The
+            // briefing's attach showed the session it was for; the
+            // trigger's notice was shown.
+            if (pending_briefing.is_some() || pending_trigger.is_some()) && swarm.seat().is_some_and(|seat| seat.session == session_name) {
+                info!(
+                    target: "sessions",
+                    session = %session_name,
+                    what = if pending_briefing.is_some() { "resume briefing" } else { "trigger turn" },
+                    "not run: the session is an epoch's, and its work goes on"
+                );
+                return Ok(());
+            }
             // A message of the operator's own goes on from where the session
             // is: a turn that was cut before it is no longer the one to
             // continue (this turn is told what was cut). A briefing and a
@@ -1863,6 +1879,14 @@ async fn run_request(
             } else {
                 "main".to_string()
             };
+            // While this instance works in an epoch its consoles are in the
+            // epoch's session: an attach that names another one lands
+            // there, and is told so under the replay.
+            let seat = swarm.seat();
+            let (session_name, turned_from) = match &seat {
+                Some(seat) if seat.session != session_name => (seat.session.clone(), Some(session_name)),
+                _ => (session_name, None),
+            };
 
             // Ensure session exists. A probe that failed is not an absent
             // session: "new" would skip the deleted-session guard and the
@@ -2017,6 +2041,15 @@ async fn run_request(
                 )),
             })).await;
 
+            if let (Some(asked), Some(seat)) = (&turned_from, &seat) {
+                send_system(
+                    tx,
+                    crate::swarm::texts::held(&format!("the attach of session '{asked}'"), &seat.epoch, &seat.session),
+                    SystemMessageType::Info,
+                )
+                .await;
+            }
+
             // A snapshot this boot was to take and could not: the first
             // console to attach is told, here, after its history, where the
             // line stays on its screen.
@@ -2094,7 +2127,11 @@ async fn run_request(
             // follows this attach (`console_request`), and it is what the
             // console is shown first. No attempt is recorded, so the attach
             // after the answer briefs as it would have.
-            if !new_session && is_sealed && history_len > 0 && running.is_none() && !the_license.open() {
+            //
+            // Not in the session of an epoch whose work goes on here: its
+            // turns are the swarm's.
+            let works_in_it = seat.as_ref().is_some_and(|seat| seat.session == session_name);
+            if !new_session && is_sealed && history_len > 0 && running.is_none() && !the_license.open() && !works_in_it {
                 let meta = store.get_meta(&session_name).await.ok().flatten();
                 let (idle_ok, idle_secs) = match &meta {
                     Some(m) => resume_briefing_idle_ok(m.last_active, chrono::Utc::now()),

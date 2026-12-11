@@ -12,7 +12,7 @@
 
 use embra_common::proto::swarm::control_request::Control;
 
-use super::{Off, Pause, Role, Standing, SwarmSettings, ToolPolicy};
+use super::{Off, Pause, Place, Role, Standing, SwarmSettings, ToolPolicy};
 use crate::network::Reply;
 
 /// The command's forms, as `/swarm help` and a line that is none of them
@@ -286,6 +286,10 @@ pub(crate) struct Facts<'a> {
     pub settings: &'a SwarmSettings,
     /// The machines named for the epoch that is formed next.
     pub invites: &'a [String],
+    /// The epoch this instance is in as far as the brain knows, while the
+    /// service does not answer: an operator holds its own instance's swarm
+    /// turns without the service.
+    pub kept: Option<&'a Place>,
 }
 
 /// What is shown.
@@ -365,6 +369,26 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
     let after_dismissal = |step: Step| Ok(Planned { step, dismiss_first: true });
     let ask = |control: Control| now(Step::Ask(control));
     let in_epoch = || format!("This instance is in {}, and an instance is in one epoch at a time.", epoch_words(standing));
+    // A member's own pause is the brain's: it is set and lifted while the
+    // service does not answer, and holds when the service answers again.
+    // Leaving is said to the other members, through the service.
+    if let Standing::Off(Off::Away(why)) = standing
+        && let Some(place) = facts.kept
+        && place.role == Role::Member
+    {
+        match action {
+            Action::Pause if facts.paused_here => return now(Step::Say("This instance's swarm turns are paused already: /swarm resume takes them up again.".to_string())),
+            Action::Pause => return now(Step::PauseHere(true)),
+            Action::Resume if facts.paused_here => return now(Step::PauseHere(false)),
+            Action::Leave(_) => {
+                return Err(not_run(
+                    "leave",
+                    format!("An instance leaves epoch {} by saying so to its other members, through the swarm service, which does not answer ({why}). /swarm pause holds this instance's swarm turns meanwhile, also once the service answers again.", place.epoch),
+                ));
+            }
+            _ => {}
+        }
+    }
     // What asks the service is not run while there is none to ask.
     if let Standing::Off(off) = standing
         && action.asks_the_service()
@@ -672,7 +696,7 @@ mod tests {
     fn planned_with(line: &str, standing: &Standing, sealed: bool, paused_here: bool, bound: Option<u32>, invites: &[&str]) -> Result<Planned, Reply> {
         let settings = SwarmSettings { bound, ..Default::default() };
         let invites: Vec<String> = invites.iter().map(|name| name.to_string()).collect();
-        plan(&parse(line).unwrap(), &Facts { standing, sealed, paused_here, settings: &settings, invites: &invites })
+        plan(&parse(line).unwrap(), &Facts { standing, sealed, paused_here, settings: &settings, invites: &invites, kept: None })
     }
 
     fn step(line: &str, standing: &Standing) -> Step {
@@ -858,6 +882,42 @@ mod tests {
             }
         }
         assert_eq!(asks, ["open", "form", "code", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss"]);
+    }
+
+    /// A member's operator holds its own instance's swarm turns whether or
+    /// not the swarm service answers: the pause is the brain's, set and
+    /// lifted without the service, for the epoch the brain knows itself to
+    /// be in. Leaving is said to the other members and waits for the
+    /// service, with the pause named as what holds meanwhile. A leader's
+    /// pause is the epoch's, and so the service's; and an instance the
+    /// brain knows to be in no epoch is told that the service is away.
+    #[test]
+    fn a_members_own_pause_is_planned_while_the_service_is_away() {
+        let away = Standing::Off(Off::Away("it is starting".to_string()));
+        let settings = SwarmSettings::default();
+        let planned = |line: &str, kept: Option<&Place>, paused_here: bool| plan(&parse(line).unwrap(), &Facts { standing: &away, sealed: true, paused_here, settings: &settings, invites: &[], kept });
+        let member = Place { epoch: "3f9a1c2e77b0".to_string(), role: Role::Member };
+        let leader = Place { epoch: "3f9a1c2e77b0".to_string(), role: Role::Leader };
+
+        assert_eq!(planned("pause", Some(&member), false).unwrap().step, Step::PauseHere(true));
+        assert!(matches!(planned("pause", Some(&member), true).unwrap().step, Step::Say(text) if text.starts_with("This instance's swarm turns are paused already")));
+        assert_eq!(planned("resume", Some(&member), true).unwrap().step, Step::PauseHere(false));
+        assert_eq!(
+            planned("leave", Some(&member), false).unwrap_err().text,
+            "Not run: /swarm leave. An instance leaves epoch 3f9a1c2e77b0 by saying so to its other members, through the swarm service, which does not answer (it is starting). /swarm pause holds this instance's swarm turns meanwhile, also once the service answers again."
+        );
+
+        let away_words = "The swarm service does not answer (it is starting).";
+        // Nothing is paused: there is nothing to take up again.
+        assert_eq!(planned("resume", Some(&member), false).unwrap_err().text, format!("Not run: /swarm resume. {away_words}"));
+        for (line, kept) in [("pause", Some(&leader)), ("resume", Some(&leader)), ("leave", Some(&leader)), ("pause", None), ("resume", None), ("leave", None), ("void confirm", Some(&member)), ("promote confirm", Some(&member))] {
+            let word = line.split(' ').next().unwrap();
+            assert_eq!(planned(line, kept, false).unwrap_err().text, format!("Not run: /swarm {word}. {away_words}"), "/swarm {line}");
+        }
+        // A switch that is off is no silence of the service: nothing of an epoch is kept in force then.
+        let off = Standing::Off(Off::Switched);
+        let refused = plan(&parse("pause").unwrap(), &Facts { standing: &off, sealed: true, paused_here: false, settings: &settings, invites: &[], kept: Some(&member) }).unwrap_err();
+        assert!(refused.text.starts_with("Not run: /swarm pause. embraOS-Epoch-Swarm is switched off"), "{}", refused.text);
     }
 
     /// The swarm page's request is `/swarm` in fields: each form read from

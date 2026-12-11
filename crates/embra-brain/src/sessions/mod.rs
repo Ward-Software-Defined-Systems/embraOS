@@ -465,11 +465,27 @@ impl SessionStore {
 
     /// The session of an epoch: the name `swarm::session_name` gives its
     /// id, with the tag that says so.
-    #[cfg_attr(not(test), expect(dead_code, reason = "joining an epoch arrives with the swarm's session moves; until then the tests alone call this"))]
     pub(crate) async fn create_for_epoch(&self, tag: EpochTag) -> Result<SessionMeta> {
         let name = crate::swarm::session_name(&tag.id);
         valid_session_name(&name).map_err(|e| anyhow::anyhow!(e))?;
         self.create_tagged(&name, Some(tag)).await
+    }
+
+    /// Changes what an epoch's session says of its epoch, in the session's
+    /// one meta document and under its write lock. `false`: the session is
+    /// no epoch's, or has no meta document; nothing was written. A session
+    /// whose collection is not there is an error, as for every read of it.
+    pub(crate) async fn retag_epoch(&self, name: &str, change: impl FnOnce(&mut EpochTag)) -> Result<bool> {
+        let mut tagged = false;
+        let found = self
+            .rewrite_meta(name, |meta| {
+                if let Some(tag) = meta.epoch.as_mut() {
+                    change(tag);
+                    tagged = true;
+                }
+            })
+            .await?;
+        Ok(found && tagged)
     }
 
     async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
@@ -1175,6 +1191,32 @@ mod append_turn_tests {
         assert_eq!(serde_json::from_value::<EpochTag>(json!({"id": "a", "role": "leader", "ended": "voided", "paused": true})).unwrap(), paused);
         let before: SessionMeta = serde_json::from_value(json!({"id": "m1", "name": "s", "state": "Active", "created_at": "2026-10-01T00:00:00Z", "last_active": "2026-10-01T00:00:00Z"})).unwrap();
         assert!(before.epoch.is_none());
+    }
+
+    /// What an epoch's session says of its epoch is changed in place: the
+    /// session keeps its one meta document, and everything else of it
+    /// stands. An ordinary session has nothing to change and is left as it
+    /// is, and so says the answer; a session that is not there is an error.
+    #[tokio::test]
+    async fn an_epochs_tag_is_changed_in_the_sessions_one_document() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create("main").await.unwrap();
+        let tag = EpochTag { id: "3f9a1c2e77b0".into(), role: crate::swarm::Role::Member, came_from: Some("main".into()), ended: None, paused: false };
+        let made = store.create_for_epoch(tag.clone()).await.unwrap();
+
+        assert!(store.retag_epoch("epoch-3f9a1c2e77b0", |tag| tag.paused = true).await.unwrap());
+        let meta = store.get_meta("epoch-3f9a1c2e77b0").await.unwrap().expect("the session's meta");
+        assert_eq!(meta.epoch, Some(EpochTag { paused: true, ..tag.clone() }));
+        assert_eq!((meta.id, meta.state, meta.turn_count, meta.provider), (made.id, SessionState::Active, Some(0), made.provider));
+        assert_eq!(mem.docs("sessions.epoch-3f9a1c2e77b0.meta").len(), 1, "one document, rewritten");
+        assert!(store.retag_epoch("epoch-3f9a1c2e77b0", |tag| tag.came_from = None).await.unwrap());
+        assert_eq!(store.get_meta("epoch-3f9a1c2e77b0").await.unwrap().unwrap().epoch, Some(EpochTag { paused: true, came_from: None, ..tag }));
+
+        let before = mem.docs("sessions.main.meta");
+        assert!(!store.retag_epoch("main", |tag| tag.paused = true).await.unwrap(), "an ordinary session has no tag to change");
+        assert_eq!(mem.docs("sessions.main.meta"), before, "and stands as it was");
+        assert!(store.retag_epoch("epoch-0000", |tag| tag.paused = true).await.is_err());
     }
 
     /// #59: the handlers do their round trips on `store()`, so a session

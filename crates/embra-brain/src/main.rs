@@ -309,6 +309,7 @@ async fn serve() -> anyhow::Result<()> {
 
     // Create the gRPC service
     let service = BrainGrpcService::new(db, config_tz, api_key, proactive_rx);
+    service.follow_the_swarm();
 
     let addr = listen.parse()?;
     info!("embra-brain listening on {}", addr);
