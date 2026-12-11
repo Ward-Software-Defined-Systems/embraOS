@@ -19,8 +19,47 @@ pub enum BusCards {
     Off,
 }
 
+/// A console mDNS announces by DNS-SD: the word its instance's name ends
+/// with (`<machine> console`), its port and its path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleAd {
+    pub word: String,
+    pub port: u16,
+    pub path: String,
+}
+
+/// mDNS's part of the service (experimental): the name the machine answers
+/// to, mDNS's port, and the consoles it announces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mdns {
+    pub name: String,
+    pub port: u16,
+    pub consoles: Vec<ConsoleAd>,
+}
+
+/// The consoles as `--consoles` names them: `<word>:<port>:<path>`, comma
+/// separated (`console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm`).
+pub fn consoles_of(text: &str) -> Result<Vec<ConsoleAd>, String> {
+    text.split(',')
+        .filter(|item| !item.trim().is_empty())
+        .map(|item| {
+            let mut parts = item.splitn(3, ':');
+            let (word, port, path) = (parts.next().unwrap_or_default().trim(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+            let port = port.parse::<u16>().ok().filter(|port| *port != 0).ok_or_else(|| format!("{item}: no port"))?;
+            if word.is_empty() || word.len() > 30 || word.chars().any(|c| c.is_control() || c == '.') || !path.starts_with('/') || path.chars().any(char::is_whitespace) {
+                return Err(format!("{item}: a console is <word>:<port>:<path>"));
+            }
+            Ok(ConsoleAd { word: word.to_string(), port, path: path.to_string() })
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Whether the swarm is on: off, the service answers for mDNS alone and
+    /// opens no link, no bus and no store.
+    pub swarm: bool,
+    pub mdns: Option<Mdns>,
     /// Where the service keeps an epoch's charter and logs.
     pub data_dir: PathBuf,
     pub trustd_url: String,
@@ -51,14 +90,29 @@ impl Config {
     /// flag without its value, or with one that does not read, is a
     /// configuration error, and the service stops there rather than guess.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I) -> Self {
-        let known = ["--data-dir", "--trustd-url", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port"];
+        let known = ["--data-dir", "--trustd-url", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles"];
         let flags = Flags::parse(args.into_iter().skip(1), &known).unwrap_or_else(|e| panic!("{e}"));
         let bus = match flags.value("--bus") {
             None | Some("cards") => BusCards::Leased,
             Some("off") => BusCards::Off,
             Some(names) => BusCards::Named(names.split(',').map(str::to_string).collect()),
         };
+        let swarm = match flags.value("--swarm") {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(other) => panic!("--swarm is on or off, not {other}"),
+        };
+        let mdns = flags.value("--mdns-name").map(|name| {
+            assert!(embra_boot::names::local_name_ok(name), "--mdns-name is a name under .local, not {name}");
+            Mdns {
+                name: name.to_string(),
+                port: flags.value("--mdns-port").map_or(embra_boot::mdns::PORT, |v| v.parse().expect("--mdns-port is a port")),
+                consoles: consoles_of(flags.value("--consoles").unwrap_or_default()).unwrap_or_else(|e| panic!("--consoles: {e}")),
+            }
+        });
         Self {
+            swarm,
+            mdns,
             data_dir: flags.value("--data-dir").map_or_else(|| PathBuf::from(swarm::DATA_DIR), PathBuf::from),
             trustd_url: flags.value("--trustd-url").unwrap_or("http://127.0.0.1:50001").to_string(),
             link_bind: flags.value("--link-bind").map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |v| v.parse().expect("--link-bind is an address")),
@@ -95,6 +149,24 @@ mod tests {
         assert_eq!((config.bus, config.bus_group.to_string().as_str(), config.bus_port), (BusCards::Leased, "239.255.33.46", 3346));
         assert_eq!(config.bus_group_v6.to_string(), "ff12::8000:3346");
         assert_eq!(config.handed_back_after_ms, 300_000, "the protocol's own absence time: no flag changes it");
+        assert!(config.swarm && config.mdns.is_none(), "the swarm on, no mDNS");
+    }
+
+    /// mDNS's flags: the name, its port, the consoles; the swarm off.
+    #[test]
+    fn mdns_and_the_swarms_switch_are_read_from_their_flags() {
+        let config = parse(&["--swarm", "off", "--mdns-name", "orrery.local", "--consoles", "console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm"]);
+        assert!(!config.swarm);
+        let mdns = config.mdns.unwrap();
+        assert_eq!((mdns.name.as_str(), mdns.port), ("orrery.local", 5353));
+        assert_eq!(mdns.consoles, [ConsoleAd { word: "console".into(), port: 3345, path: "/embraOS".into() }, ConsoleAd { word: "swarm page".into(), port: 3346, path: "/embraOS_Epoch_Swarm".into() }]);
+        assert_eq!(parse(&["--mdns-name", "orrery.local", "--mdns-port", "15353"]).mdns.unwrap().port, 15353);
+        assert_eq!(parse(&["--mdns-name", "orrery.local"]).mdns.unwrap().consoles, []);
+        for bad in ["console", "console:0:/x", "console:3345:x", ":3345:/x", "a.b:3345:/x", "console:3345:/a b"] {
+            assert!(consoles_of(bad).is_err(), "{bad}");
+        }
+        assert!(std::panic::catch_unwind(|| parse(&["--mdns-name", "orrery"])).is_err(), "not under .local");
+        assert!(std::panic::catch_unwind(|| parse(&["--swarm", "maybe"])).is_err());
     }
 
     #[test]

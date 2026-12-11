@@ -5,6 +5,7 @@
 //! hand back what to send, as the swarm's own protocol is.
 
 pub mod responder;
+pub mod sockets;
 pub mod wire;
 
 #[cfg(test)]

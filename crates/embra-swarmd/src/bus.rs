@@ -59,7 +59,7 @@ pub enum Family {
 }
 
 impl Family {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Family::V4 => "IPv4",
             Family::V6 => "IPv6",
@@ -75,12 +75,16 @@ pub struct Card {
     pub family: Family,
 }
 
-/// The groups the bus speaks on, one a family, and its port.
+/// The groups the bus speaks on, one a family, its port, and the hop limit
+/// of what it sends: 1, so that nothing leaves the link. mDNS's sockets are
+/// the bus's with mDNS's groups and port and its hop limit, 255 (RFC 6762
+/// 11).
 #[derive(Clone, Copy, Debug)]
 pub struct Groups {
     pub v4: Ipv4Addr,
     pub v6: Ipv6Addr,
     pub port: u16,
+    pub hops: u32,
 }
 
 /// What is to be done to the bus's sockets.
@@ -147,7 +151,7 @@ pub fn cards(which: &BusCards) -> Vec<Card> {
 /// ready. The machine's own: on IPv4 a card that has a link and an
 /// address, on IPv6 a card that has a link and a ready link-local address.
 /// Cards named: each on IPv4, and on IPv6 with a ready link-local address.
-fn cards_in(which: &BusCards, sys: &Path, leases: &[Lease], link_locals: &[LinkLocal]) -> Vec<Card> {
+pub(crate) fn cards_in(which: &BusCards, sys: &Path, leases: &[Lease], link_locals: &[LinkLocal]) -> Vec<Card> {
     let ready = |index: u32| link_locals.iter().any(|address| address.index == index);
     let mut cards = Vec::new();
     let mut add = |name: &str, index: u32, family: Family| cards.push(Card { name: name.to_string(), index, family });
@@ -177,14 +181,14 @@ fn cards_in(which: &BusCards, sys: &Path, leases: &[Lease], link_locals: &[LinkL
 }
 
 /// A socket for the bus on one card, on IPv4.
-fn open_v4(card: &Card, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
+fn open_v4(card: &Card, group: Ipv4Addr, port: u16, hops: u32) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     // Every card's socket binds the same address.
     socket.set_reuse_address(true)?;
     socket.bind_device_by_index_v4(NonZeroU32::new(card.index))?;
     // The group arrives on the card this socket joined it on, and on no other.
     socket.set_multicast_all_v4(false)?;
-    socket.set_multicast_ttl_v4(1)?;
+    socket.set_multicast_ttl_v4(hops)?;
     // Its own datagrams are dropped by their header; two services on one machine hear each other.
     socket.set_multicast_loop_v4(true)?;
     socket.bind(&SocketAddr::from((group, port)).into())?;
@@ -196,14 +200,14 @@ fn open_v4(card: &Card, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
 /// A socket for the bus on one card, on IPv6: the same, for the IPv6
 /// group, which is bound and sent to with the card's scope (a group of
 /// link scope is one a link).
-fn open_v6(card: &Card, group: Ipv6Addr, port: u16) -> io::Result<UdpSocket> {
+fn open_v6(card: &Card, group: Ipv6Addr, port: u16, hops: u32) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     // IPv6 alone: the IPv4 group has its own socket.
     socket.set_only_v6(true)?;
     socket.set_reuse_address(true)?;
     socket.bind_device_by_index_v6(NonZeroU32::new(card.index))?;
     socket.set_multicast_all_v6(false)?;
-    socket.set_multicast_hops_v6(1)?;
+    socket.set_multicast_hops_v6(hops)?;
     socket.set_multicast_loop_v6(true)?;
     socket.set_multicast_if_v6(card.index)?;
     socket.bind(&SocketAddr::V6(SocketAddrV6::new(group, port, 0, card.index)).into())?;
@@ -212,14 +216,14 @@ fn open_v6(card: &Card, group: Ipv6Addr, port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-fn open(card: &Card, groups: Groups) -> io::Result<UdpSocket> {
+pub(crate) fn open(card: &Card, groups: Groups) -> io::Result<UdpSocket> {
     match card.family {
-        Family::V4 => open_v4(card, groups.v4, groups.port),
-        Family::V6 => open_v6(card, groups.v6, groups.port),
+        Family::V4 => open_v4(card, groups.v4, groups.port, groups.hops),
+        Family::V6 => open_v6(card, groups.v6, groups.port, groups.hops),
     }
 }
 
-fn rejoin(socket: &UdpSocket, index: u32, family: Family, groups: Groups) -> io::Result<()> {
+pub(crate) fn rejoin(socket: &UdpSocket, index: u32, family: Family, groups: Groups) -> io::Result<()> {
     let socket = SockRef::from(socket);
     // The leave first: a second join only raises a count, and nothing is said.
     match family {
@@ -236,7 +240,7 @@ fn rejoin(socket: &UdpSocket, index: u32, family: Family, groups: Groups) -> io:
 }
 
 /// Where a datagram for the bus goes from a card's socket.
-fn group_of(index: u32, family: Family, groups: Groups) -> SocketAddr {
+pub(crate) fn group_of(index: u32, family: Family, groups: Groups) -> SocketAddr {
     match family {
         Family::V4 => SocketAddr::from((groups.v4, groups.port)),
         Family::V6 => SocketAddr::V6(SocketAddrV6::new(groups.v6, groups.port, 0, index)),
@@ -395,7 +399,7 @@ mod tests {
         plan.failed(2, Family::V6);
         assert_eq!(plan.step(REJOIN_EVERY_MS + 3 * LOOK_EVERY_MS, &[card_v6("eth0", 2)]), [Step::Open(card_v6("eth0", 2))]);
         // Each family's datagrams go to its own group, IPv6's with the card.
-        let groups = Groups { v4: embra_boot::swarm::BUS_GROUP_V4, v6: embra_boot::swarm::BUS_GROUP_V6, port: 3346 };
+        let groups = Groups { v4: embra_boot::swarm::BUS_GROUP_V4, v6: embra_boot::swarm::BUS_GROUP_V6, port: 3346, hops: 1 };
         assert_eq!(group_of(2, Family::V4, groups).to_string(), "239.255.33.46:3346");
         assert_eq!(group_of(2, Family::V6, groups).to_string(), "[ff12::8000:3346%2]:3346");
     }
@@ -475,7 +479,7 @@ mod tests {
     async fn two_sockets_on_one_card_hear_each_other_on_the_group() {
         let name = std::env::var("EMBRA_BUS_CARD").expect("EMBRA_BUS_CARD names a card");
         let card = cards(&BusCards::Named(vec![name])).into_iter().find(|card| card.family == Family::V4).expect("the card is there");
-        let groups = Groups { v4: Ipv4Addr::new(239, 255, 33, 46), v6: embra_boot::swarm::BUS_GROUP_V6, port: 43_346 };
+        let groups = Groups { v4: Ipv4Addr::new(239, 255, 33, 46), v6: embra_boot::swarm::BUS_GROUP_V6, port: 43_346, hops: 1 };
         let first = open(&card, groups).unwrap();
         let second = open(&card, groups).unwrap();
         rejoin(&second, card.index, card.family, groups).unwrap();
@@ -492,7 +496,7 @@ mod tests {
     async fn two_sockets_on_one_card_hear_each_other_on_the_ipv6_group() {
         let name = std::env::var("EMBRA_BUS_CARD").expect("EMBRA_BUS_CARD names a card");
         let card = cards(&BusCards::Named(vec![name])).into_iter().find(|card| card.family == Family::V6).expect("the card has a ready link-local address");
-        let groups = Groups { v4: Ipv4Addr::new(239, 255, 33, 46), v6: embra_boot::swarm::BUS_GROUP_V6, port: 43_346 };
+        let groups = Groups { v4: Ipv4Addr::new(239, 255, 33, 46), v6: embra_boot::swarm::BUS_GROUP_V6, port: 43_346, hops: 1 };
         let first = open(&card, groups).unwrap();
         let second = open(&card, groups).unwrap();
         rejoin(&second, card.index, card.family, groups).unwrap();

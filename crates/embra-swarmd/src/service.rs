@@ -1,6 +1,8 @@
 //! The loopback gRPC service: what the brain, the web console and embrad
 //! ask of the swarm service. Every call is one question to the service's
-//! loop and its answer; nothing is decided here.
+//! loop and its answer; nothing is decided here. With the swarm switched off
+//! the service runs for mDNS alone: there is no loop, the swarm's calls are
+//! refused with one sentence, and the health check still answers.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,27 +15,43 @@ use embra_swarm::proto::{
     BrainDown, BrainUp, ControlReply, ControlRequest, Phase, ReadReply, ReadRequest, SendReply, SendRequest, Snapshot, StatusRequest, WatchFrame, WatchRequest,
     brain_up, watch_frame,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::driver::{Ask, Input};
+use crate::mdns::sockets::Says;
+
+/// What a call of the swarm's is told while the swarm is off.
+pub const SWARM_OFF: &str = "the swarm is switched off on this machine: its service answers for mDNS alone";
 
 pub struct Service {
-    inputs: mpsc::Sender<Input>,
+    /// The service's loop; none while the swarm is off.
+    inputs: Option<mpsc::Sender<Input>>,
+    /// What mDNS's responder says of itself, while it runs.
+    mdns: watch::Receiver<Option<Says>>,
     started: Instant,
     attaches: AtomicU64,
 }
 
 impl Service {
-    pub fn new(inputs: mpsc::Sender<Input>) -> Self {
-        Self { inputs, started: Instant::now(), attaches: AtomicU64::new(0) }
+    pub fn new(inputs: mpsc::Sender<Input>, mdns: watch::Receiver<Option<Says>>) -> Self {
+        Self { inputs: Some(inputs), mdns, started: Instant::now(), attaches: AtomicU64::new(0) }
+    }
+
+    /// The service with the swarm off: its health, and mDNS's word in it.
+    pub fn mdns_alone(mdns: watch::Receiver<Option<Says>>) -> Self {
+        Self { inputs: None, mdns, started: Instant::now(), attaches: AtomicU64::new(0) }
+    }
+
+    fn inputs(&self) -> Result<&mpsc::Sender<Input>, Status> {
+        self.inputs.as_ref().ok_or_else(|| Status::failed_precondition(SWARM_OFF))
     }
 
     async fn ask<R>(&self, make: impl FnOnce(oneshot::Sender<R>) -> Ask) -> Result<R, Status> {
         let (reply, answer) = oneshot::channel();
-        self.inputs.send(Input::Ask(make(reply))).await.map_err(|_| Status::unavailable("the swarm service is stopping"))?;
+        self.inputs()?.send(Input::Ask(make(reply))).await.map_err(|_| Status::unavailable("the swarm service is stopping"))?;
         answer.await.map_err(|_| Status::unavailable("the swarm service is stopping"))
     }
 }
@@ -45,14 +63,14 @@ impl SwarmService for Service {
     type AttachStream = Down<BrainDown>;
 
     async fn attach(&self, request: Request<Streaming<BrainUp>>) -> Result<Response<Self::AttachStream>, Status> {
+        let inputs = self.inputs()?.clone();
         let mut up = request.into_inner();
         let Some(brain_up::Up::Hello(hello)) = up.message().await?.and_then(|first| first.up) else {
             return Err(Status::invalid_argument("the brain greets first: its instance's name and its soul's seal"));
         };
         let id = self.attaches.fetch_add(1, Ordering::Relaxed) + 1;
         let (down, owed) = mpsc::channel(1024);
-        self.inputs.send(Input::Ask(Ask::Attach { id, hello, down })).await.map_err(|_| Status::unavailable("the swarm service is stopping"))?;
-        let inputs = self.inputs.clone();
+        inputs.send(Input::Ask(Ask::Attach { id, hello, down })).await.map_err(|_| Status::unavailable("the swarm service is stopping"))?;
         tokio::spawn(async move {
             while let Ok(Some(message)) = up.message().await {
                 if let Some(up) = message.up
@@ -92,7 +110,7 @@ impl SwarmService for Service {
     /// the snapshot again: the changes it missed are in it.
     async fn watch(&self, _request: Request<WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let (snapshot, mut changes) = self.ask(|reply| Ask::Watch { reply }).await?;
-        let inputs = self.inputs.clone();
+        let inputs = self.inputs()?.clone();
         let (frames, out) = mpsc::channel(256);
         tokio::spawn(async move {
             let frame = |frame| WatchFrame { frame: Some(frame) };
@@ -121,13 +139,24 @@ impl SwarmService for Service {
         Ok(Response::new(Box::pin(ReceiverStream::new(out).map(Ok))))
     }
 
+    /// The service's health: the swarm's phase (`off` while the swarm is
+    /// switched off), and while mDNS's responder runs what it says of
+    /// itself (`mdns`: probing, running, conflict, stopped) and its name.
     async fn health_check(&self, _request: Request<HealthCheckRequest>) -> Result<Response<HealthCheckResponse>, Status> {
-        let snapshot = self.ask(|reply| Ask::Status { reply }).await?;
-        let phase = Phase::try_from(snapshot.phase).unwrap_or(Phase::Starting);
         let mut details = std::collections::HashMap::new();
-        details.insert("phase".to_string(), phase.as_str_name().trim_start_matches("PHASE_").to_lowercase());
-        if !snapshot.note.is_empty() {
-            details.insert("note".to_string(), snapshot.note);
+        if self.inputs.is_some() {
+            let snapshot = self.ask(|reply| Ask::Status { reply }).await?;
+            let phase = Phase::try_from(snapshot.phase).unwrap_or(Phase::Starting);
+            details.insert("phase".to_string(), phase.as_str_name().trim_start_matches("PHASE_").to_lowercase());
+            if !snapshot.note.is_empty() {
+                details.insert("note".to_string(), snapshot.note);
+            }
+        } else {
+            details.insert("phase".to_string(), "off".to_string());
+        }
+        if let Some(says) = self.mdns.borrow().clone() {
+            details.insert("mdns".to_string(), says.state.word().to_string());
+            details.insert("mdns_name".to_string(), says.name);
         }
         Ok(Response::new(HealthCheckResponse {
             status: HealthStatus::Healthy as i32,

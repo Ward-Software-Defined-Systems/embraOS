@@ -10,7 +10,6 @@ mod bus;
 mod config;
 mod driver;
 mod link;
-#[cfg_attr(not(test), expect(dead_code, reason = "the responder is wired to its sockets in the next stage"))]
 mod mdns;
 mod service;
 mod store;
@@ -22,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use embra_swarm::proto::swarm_service_server::SwarmServiceServer;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::transport::Server;
 use tracing::info;
 
@@ -68,9 +67,9 @@ fn bound_or_on_ipv4<T>(bind: IpAddr, port: u16, listen: impl Fn(SocketAddr) -> s
 
 /// Runs the service on these two sockets: links on the first, the
 /// loopback gRPC on the second.
-async fn serve(config: Config, links: TcpListener, grpc: TcpListener, leaf: LeafFrom) -> anyhow::Result<()> {
+async fn serve(config: Config, links: TcpListener, grpc: TcpListener, leaf: LeafFrom, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
     let inputs = mpsc::channel(1024);
-    let service = service::Service::new(inputs.0.clone());
+    let service = service::Service::new(inputs.0.clone(), mdns);
     tokio::spawn(async move {
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc);
         if let Err(e) = Server::builder().add_service(SwarmServiceServer::new(service)).serve_with_incoming(incoming).await {
@@ -80,17 +79,62 @@ async fn serve(config: Config, links: TcpListener, grpc: TcpListener, leaf: Leaf
     driver::run(Sources { config, links, leaf, inputs }).await
 }
 
+/// The service with the swarm off: its loopback gRPC alone, for mDNS's
+/// word in its health. No link is taken, no bus is joined, nothing is
+/// stored and no certificate is asked for.
+async fn serve_mdns_alone(grpc: TcpListener, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc);
+    Server::builder().add_service(SwarmServiceServer::new(service::Service::mdns_alone(mdns))).serve_with_incoming(incoming).await?;
+    Ok(())
+}
+
+/// The service as its flags say: the swarm's (links, bus, store) when it is
+/// on, the loopback gRPC alone when it is off, and mDNS's responder beside
+/// either while it has a name. A stop takes the responder's records back.
+async fn run(config: Config, grpc: TcpListener, leaf: LeafFrom, stopping: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
+    let (says, mdns_says) = watch::channel(None);
+    let (stop, stopped) = watch::channel(false);
+    let responder = config.mdns.clone().map(|mdns| {
+        let mut seed = [0u8; 8];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed);
+        tokio::spawn(mdns::sockets::run(mdns, config.bus.clone(), says, stopped, u64::from_le_bytes(seed)))
+    });
+    let served = async {
+        if config.swarm {
+            info!(links = %format!("{}:{}", config.link_bind, config.link_port), "the swarm's links");
+            let links = links_listener(config.link_bind, config.link_port)?;
+            serve(config, links, grpc, leaf, mdns_says).await
+        } else {
+            info!("the swarm is off: the service answers for mDNS alone");
+            serve_mdns_alone(grpc, mdns_says).await
+        }
+    };
+    let ended = tokio::select! {
+        ended = served => ended,
+        () = stopping => Ok(()),
+    };
+    let _ = stop.send(true);
+    if let Some(responder) = responder {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), responder).await;
+    }
+    ended
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // The subscriber never prints its own complaint: that is an eprintln!,
     // a panic when the log stream refuses a write.
     tracing_subscriber::fmt().with_env_filter(log_filter()).with_ansi(false).log_internal_errors(false).init();
     let config = Config::from_args();
-    info!(links = %format!("{}:{}", config.link_bind, config.link_port), grpc = %config.grpc, "embra-swarmd starting");
-    let links = links_listener(config.link_bind, config.link_port)?;
+    info!(swarm = config.swarm, mdns = %config.mdns.as_ref().map_or("off", |mdns| mdns.name.as_str()), grpc = %config.grpc, "embra-swarmd starting");
     let grpc = TcpListener::bind(config.grpc).await?;
     let leaf = LeafFrom::Trustd(config.trustd_url.clone());
-    serve(config, links, grpc, leaf).await
+    // embrad's stop is SIGTERM: the responder's records are taken back first.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    run(config, grpc, leaf, async move {
+        terminate.recv().await;
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -178,6 +222,8 @@ mod tests {
                 let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
                 let (link_port, grpc_at) = (links.local_addr().unwrap().port(), grpc.local_addr().unwrap());
                 let config = Config {
+                    swarm: true,
+                    mdns: None,
                     data_dir,
                     trustd_url: String::new(),
                     link_bind: bind,
@@ -190,7 +236,7 @@ mod tests {
                     // A member whose call is refused is handed its charter back after two seconds here.
                     handed_back_after_ms: 2_000,
                 };
-                tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf)));
+                tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf), watch::channel(None).1));
                 (link_port, grpc_at)
             });
             let (link_port, grpc_at): (u16, SocketAddr) = bound.await.unwrap();
@@ -582,5 +628,66 @@ mod tests {
         let in_use = |address: SocketAddr| if address.is_ipv6() { Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE)) } else { Ok(address) };
         assert!(bound_or_on_ipv4(Ipv6Addr::UNSPECIFIED.into(), 3347, in_use).is_err(), "the port is taken: no other socket is made");
         assert_eq!(bound_or_on_ipv4(Ipv6Addr::UNSPECIFIED.into(), 3347, Ok).unwrap(), "[::]:3347".parse().unwrap());
+    }
+
+    /// With the swarm off the service answers for mDNS alone: it takes no
+    /// link (the links' port stays free), stores nothing (no directory is
+    /// made), joins no bus and asks for no certificate (the swarm's loop,
+    /// which owns them, is not run), and a caller of the swarm's is told so
+    /// in one sentence; its health says the swarm is off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_the_swarm_off_the_service_opens_no_link_and_no_bus_and_says_so_to_a_caller() {
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let link_port = free.local_addr().unwrap().port();
+        drop(free);
+        let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let grpc_at = grpc.local_addr().unwrap();
+        let config = Config {
+            swarm: false,
+            mdns: None,
+            data_dir: dir.clone(),
+            trustd_url: "http://127.0.0.1:1".to_string(),
+            link_bind: Ipv4Addr::LOCALHOST.into(),
+            link_port,
+            grpc: grpc_at,
+            bus: BusCards::Off,
+            bus_group: embra_boot::swarm::BUS_GROUP_V4,
+            bus_group_v6: embra_boot::swarm::BUS_GROUP_V6,
+            bus_port: embra_boot::swarm::BUS_PORT,
+            handed_back_after_ms: 2_000,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd("http://127.0.0.1:1".to_string()), async move {
+            let _ = stopped.await;
+        }));
+        let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");
+        let refused = client.status(StatusRequest {}).await.unwrap_err();
+        assert_eq!((refused.code(), refused.message()), (tonic::Code::FailedPrecondition, crate::service::SWARM_OFF));
+        assert_eq!(client.control(ControlRequest { control: Some(Control::Open(true)) }).await.unwrap_err().message(), crate::service::SWARM_OFF);
+        let health = client.health_check(embra_common::proto::common::HealthCheckRequest {}).await.unwrap().into_inner();
+        assert_eq!(health.details.get("phase").map(String::as_str), Some("off"));
+        assert!(!health.details.contains_key("mdns"), "no responder: no word of it");
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await.is_ok(), "no link was taken on its port");
+        assert!(!dir.exists(), "nothing was stored");
+        stop.send(()).unwrap();
+        tokio::time::timeout(WITHIN, running).await.expect("it ends at its stop").unwrap().unwrap();
+    }
+
+    /// The health check carries what mDNS's responder says of itself and the
+    /// name it answers to, with the swarm on or off.
+    #[tokio::test]
+    async fn the_service_says_the_responders_state_in_its_health() {
+        use embra_swarm::proto::swarm_service_server::SwarmService;
+        let (says, heard) = watch::channel(None);
+        let service = crate::service::Service::mdns_alone(heard);
+        let request = || tonic::Request::new(embra_common::proto::common::HealthCheckRequest {});
+        assert!(!service.health_check(request()).await.unwrap().into_inner().details.contains_key("mdns"), "nothing said yet");
+        for (state, word) in [(crate::mdns::responder::State::Probing, "probing"), (crate::mdns::responder::State::Running, "running"), (crate::mdns::responder::State::Conflict, "conflict")] {
+            says.send(Some(crate::mdns::sockets::Says { state, name: "orrery.local".into() })).unwrap();
+            let details = service.health_check(request()).await.unwrap().into_inner().details;
+            assert_eq!((details.get("mdns").map(String::as_str), details.get("mdns_name").map(String::as_str)), (Some(word), Some("orrery.local")));
+        }
     }
 }
