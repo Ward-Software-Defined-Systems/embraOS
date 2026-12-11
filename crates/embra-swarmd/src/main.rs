@@ -10,6 +10,8 @@ mod bus;
 mod config;
 mod driver;
 mod link;
+#[cfg_attr(not(test), expect(dead_code, reason = "the responder is wired to its sockets in the next stage"))]
+mod mdns;
 mod service;
 mod store;
 mod tls;
