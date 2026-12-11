@@ -13,9 +13,13 @@
 pub mod chain;
 pub mod charter;
 pub mod crypto;
+pub mod failover;
 pub mod frame;
 pub mod id;
 pub mod log;
+pub mod member;
+#[cfg(test)]
+mod sim;
 pub mod state;
 pub mod time;
 pub mod wire;

@@ -1,0 +1,1746 @@
+//! One instance in an epoch: what it does with what arrives.
+//!
+//! A [`Member`] is handed the time and what arrived (a tick, a datagram of
+//! the bus, a link's frame, the store's word that an entry is on disk, the
+//! brain's state, a message to send) and hands back what is to be done
+//! ([`Out`]): send this datagram, dial that member, store this entry, give
+//! the brain that one. It reads no clock and touches nothing: the service
+//! is the shell around it, and a simulated network is another.
+//!
+//! An entry leaves this machine, and is counted in what it says it holds,
+//! only once the store said it is on disk. Every exchange completes over
+//! links alone; the bus is the fast path.
+//!
+//! What every member has to agree on (who leads, the frame, the members,
+//! what is in effect) is a function of the logs alone, never of when
+//! something arrived: `state` is the fold, `failover` judges a claim, and
+//! this module reads the logs as they come and follows the claim of the
+//! highest term that holds.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use prost::Message as _;
+
+use crate::chain::{Trust, voucher_message};
+use crate::charter::Sealed;
+use crate::crypto::{self, BusKey, Entropy, EpochKey, ReplayWindow, Sealer};
+use crate::failover::{Ground, Judged, Standing, gone_upto, judge_claim, next_term_of, settled_mark};
+use crate::frame::{self, Class, Who};
+use crate::id::{EpochId, Generation, StartId};
+use crate::log::{AuthorLog, Entry, Offered};
+use crate::proto::{
+    BrainState, BusMessage, Claim, Declare, Entries, EntryRef, Envelope, Fence, Fetch, Frame, Gone, Hello, KeyAsk, KeyGrant, KeyRecord, LinkFrame,
+    Outcome, Pulse, Ratify, Rekey, Remove, Signed, bus_message, link_frame,
+};
+use crate::state::{Applied, EpochState, Verdict, View};
+use crate::time::{
+    BUS_QUIET_MS, FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, KEY_GRACE_MS, LEASE_MS, PULSE_EVERY_MS, REJOIN_WAIT_MS, Time,
+};
+use crate::wire::{self, BUS_PAYLOAD_MAX, CTX_ENTRY, CTX_PULSE, Datagram, Header, SEALED_PLAIN_MAX};
+
+/// A link, as the shell names it.
+pub type LinkId = u64;
+
+/// How far ahead of a log's head an entry is kept while those before it are
+/// fetched, and how large an entry that is kept so may be: what the bus
+/// carries. A larger one is fetched in its turn.
+const AHEAD_MAX: u64 = 64;
+const AHEAD_BYTES: usize = 2 << 10;
+/// How much one answer to a fetch carries.
+const FETCH_BYTES: usize = 256 << 10;
+/// A member without a link is dialled this often.
+const DIAL_EVERY_MS: u64 = 2_000;
+
+/// What this start of the service is in the epoch: handed in by the shell,
+/// which had the certificate's key sign the key record's voucher.
+pub struct Identity {
+    pub member: usize,
+    pub start: StartId,
+    pub bus: BusKey,
+    pub key: KeyRecord,
+}
+
+/// What the brain says of itself while it is attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrainReport {
+    pub state: BrainState,
+    pub paused: bool,
+    pub turns_this_hour: u32,
+}
+
+/// What is to be done.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Out {
+    /// A sealed datagram for the bus.
+    Datagram(Vec<u8>),
+    /// A link to this member is wanted, and there is none: dial it.
+    Dial(usize),
+    LinkSend { link: LinkId, frame: LinkFrame },
+    LinkClose { link: LinkId, reason: String },
+    /// Store this entry as its author's next, and say so with `persisted`.
+    Persist { author: usize, seq: u64, envelope: Envelope },
+    /// For the brain: an entry of the work that is in effect and is
+    /// addressed to this member, in the order it took effect here. It is
+    /// owed until the brain acknowledges it.
+    Deliver(Entry),
+    /// An entry the brain was handed is not in effect after all: the term
+    /// it was written in ended before it.
+    Withdrawn(EntryRef),
+    Event(Event),
+}
+
+/// What happened, for the page and the brain.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A term began.
+    Term { term: u64, leader: usize },
+    /// An entry was judged: in effect, or refused and why.
+    Entry { author: usize, seq: u64, kind: String, refused: Option<String> },
+    Frame(u32),
+    Removed(usize),
+    Paused(bool),
+    Rekeyed(Generation),
+    Ended(Outcome),
+    /// A member says the leaders of the terms up to this one are gone.
+    Gone { member: usize, upto: u64 },
+    /// A member's log has two histories: nothing more is taken of it.
+    Forked(usize),
+    /// This member leads and counts no majority, so it sends nothing a
+    /// leader alone may send; or it counts one again.
+    LeaderHeld(bool),
+    /// Whether a member is heard changed.
+    Heard { member: usize, heard: bool },
+    /// A state entry of the leader's did not hold and changed nothing.
+    Void { seq: u64, why: String },
+    /// The epoch follows other claims than it did here: the state is the
+    /// one of those, and every entry is judged again.
+    Rebuilt,
+}
+
+struct Heard {
+    at: Time,
+    /// Its start was met over a link: only then does it count as heard.
+    counts: bool,
+    pulse: Pulse,
+}
+
+struct LinkState {
+    member: usize,
+    greeted: bool,
+}
+
+/// What a pulse that arrived was.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pulsed {
+    /// Not the member's own, or of no member.
+    NotTheirs,
+    /// The member's own, and no newer than the last one taken: the same
+    /// pulse comes on the bus and on the member's link.
+    Known,
+    New,
+}
+
+/// One instance in an epoch.
+pub struct Member {
+    sealed: Sealed,
+    me: usize,
+    epoch: EpochId,
+    start: StartId,
+    bus: BusKey,
+    key_record: KeyRecord,
+    trust: Box<dyn Trust + Send>,
+    entropy: Box<dyn Entropy + Send>,
+    state: EpochState,
+    /// The claims that hold, by term.
+    standing: BTreeMap<u64, Standing>,
+    /// Every member's log as far as it is verified here: what is on disk,
+    /// and what the store was handed and has not answered for yet.
+    logs: Vec<AuthorLog>,
+    /// How far each log is on disk.
+    durable: Vec<u64>,
+    /// How far each log is judged.
+    judged: Vec<u64>,
+    /// How far each log was read for claims and for who is found gone.
+    read: Vec<u64>,
+    /// The highest term each machine's claims name, as far as read.
+    claimed_before: Vec<u64>,
+    /// Each member's last word of who is gone: where it is, and what.
+    gone_by: Vec<Option<(u64, Gone)>>,
+    ahead: Vec<BTreeMap<u64, Entry>>,
+    /// The highest entry of each log that is known to exist.
+    want: Vec<u64>,
+    forked: Vec<bool>,
+    /// Each member's bus keys, by start: those its log vouches for, which
+    /// its entries are verified with, and those it named on a link.
+    vouched: Vec<HashMap<u64, Vec<u8>>>,
+    greeted_keys: Vec<HashMap<u64, Vec<u8>>>,
+    /// Each member's starts that were met over a link.
+    met: Vec<HashSet<u64>>,
+    heard: Vec<Option<Heard>>,
+    heard_on_bus: Vec<Option<Time>>,
+    was_heard: Vec<bool>,
+    unable_since: Vec<Option<Time>>,
+    links: BTreeMap<LinkId, LinkState>,
+    fetching: Vec<Option<(Time, LinkId)>>,
+    dialled: Vec<Option<Time>>,
+    keys: BTreeMap<Generation, EpochKey>,
+    /// The seals made of those keys, by generation, member and start: one
+    /// is derived once and used for every datagram of its start.
+    sealers: HashMap<(Generation, usize, u64), Sealer>,
+    /// The generation datagrams are sealed with, and the one before it
+    /// while it still opens.
+    sealing: Option<Generation>,
+    retired: Option<(Generation, Time)>,
+    key_asked: Option<Time>,
+    counter: u64,
+    windows: HashMap<(usize, u64), ReplayWindow>,
+    brain: Option<BrainReport>,
+    first_tick: Option<Time>,
+    wrote_key: bool,
+    last_pulse: Option<Time>,
+    /// This member counts for no leader of a term up to this one: what its
+    /// `gone` entries and its claims say.
+    promised: u64,
+    /// The highest term this machine wrote a claim for.
+    claiming: u64,
+    /// The leader's: how far a majority holds its log.
+    settled: u64,
+    /// A follower's: how far the leader said a majority holds its log, in
+    /// this term.
+    settled_seen: u64,
+    majority_heard: Time,
+    leader_held: bool,
+    /// Members that said they leave, and members the operator has the
+    /// leader remove, with the reason.
+    leaving: Vec<bool>,
+    removing: Vec<Option<String>>,
+    /// What the brain was handed and has not acknowledged, and everything
+    /// it was ever handed.
+    inbox: VecDeque<EntryRef>,
+    handed: HashSet<(u32, u64)>,
+}
+
+fn link(frame: link_frame::Frame) -> LinkFrame {
+    LinkFrame { frame: Some(frame) }
+}
+
+fn at(author: usize, seq: u64) -> EntryRef {
+    EntryRef { author: author as u32, seq }
+}
+
+impl Member {
+    /// An instance in the epoch of `sealed`, with the logs its store holds
+    /// (`held`, by member) and what its brain acknowledged. What is held
+    /// is verified again as it is taken.
+    pub fn new(
+        sealed: Sealed,
+        identity: Identity,
+        held: Vec<Vec<Envelope>>,
+        acked: &[EntryRef],
+        trust: Box<dyn Trust + Send>,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Self {
+        let n = sealed.view.len();
+        let state = EpochState::new(&sealed);
+        let mut member = Self {
+            me: identity.member,
+            epoch: sealed.view.epoch,
+            start: identity.start,
+            key_record: identity.key,
+            trust,
+            entropy,
+            state,
+            standing: BTreeMap::new(),
+            logs: vec![AuthorLog::default(); n],
+            durable: vec![0; n],
+            judged: vec![0; n],
+            read: vec![0; n],
+            claimed_before: vec![0; n],
+            gone_by: vec![None; n],
+            ahead: vec![BTreeMap::new(); n],
+            want: vec![0; n],
+            forked: vec![false; n],
+            vouched: vec![HashMap::new(); n],
+            greeted_keys: vec![HashMap::new(); n],
+            met: vec![HashSet::new(); n],
+            heard: (0..n).map(|_| None).collect(),
+            heard_on_bus: vec![None; n],
+            was_heard: vec![false; n],
+            unable_since: vec![None; n],
+            links: BTreeMap::new(),
+            fetching: vec![None; n],
+            dialled: vec![None; n],
+            keys: BTreeMap::new(),
+            sealers: HashMap::new(),
+            sealing: None,
+            retired: None,
+            key_asked: None,
+            counter: 0,
+            windows: HashMap::new(),
+            brain: None,
+            first_tick: None,
+            wrote_key: false,
+            last_pulse: None,
+            promised: 0,
+            claiming: 0,
+            settled: 0,
+            settled_seen: 0,
+            majority_heard: Time(0),
+            leader_held: false,
+            leaving: vec![false; n],
+            removing: vec![None; n],
+            inbox: VecDeque::new(),
+            handed: acked.iter().map(|at| (at.author, at.seq)).collect(),
+            bus: identity.bus,
+            sealed,
+        };
+        for (author, envelopes) in held.into_iter().enumerate().take(n) {
+            for envelope in envelopes {
+                let Ok(entry) = Entry::read(envelope) else { break };
+                if member.logs[author].offered(&entry) != Offered::Next || !member.verifies(&entry) {
+                    break;
+                }
+                member.note_key(&entry);
+                member.logs[author].append(entry);
+            }
+            member.durable[author] = member.logs[author].head();
+        }
+        // What this machine promised before it was restarted still stands.
+        for entry in member.logs[member.me].range(1, u64::MAX) {
+            match entry.body.kind.as_str() {
+                frame::GONE => {
+                    if let Ok(gone) = Gone::decode(entry.body.payload.as_slice()) {
+                        member.promised = member.promised.max(gone.upto);
+                    }
+                }
+                frame::CLAIM => {
+                    if let Ok(claim) = Claim::decode(entry.body.payload.as_slice()) {
+                        member.promised = member.promised.max(claim.term.saturating_sub(1));
+                        member.claiming = member.claiming.max(claim.term);
+                    }
+                }
+                _ => {}
+            }
+        }
+        member
+    }
+
+    // ----- what the shell asks
+
+    pub fn me(&self) -> usize {
+        self.me
+    }
+
+    pub fn epoch(&self) -> EpochId {
+        self.epoch
+    }
+
+    pub fn state(&self) -> &EpochState {
+        &self.state
+    }
+
+    pub fn sealed(&self) -> &Sealed {
+        &self.sealed
+    }
+
+    /// How far each member's log is on disk here.
+    pub fn heads(&self) -> &[u64] {
+        &self.durable
+    }
+
+    pub fn entry(&self, author: usize, seq: u64) -> Option<&Entry> {
+        self.logs.get(author).filter(|_| seq <= self.durable[author]).and_then(|log| log.get(seq))
+    }
+
+    /// Whether `member` is heard now: a pulse within the window, under a
+    /// start that was met over a link.
+    pub fn hears(&self, member: usize, now: Time) -> bool {
+        member == self.me
+            || self.heard.get(member).and_then(Option::as_ref).is_some_and(|heard| heard.counts && now.since(heard.at) <= HEARD_WITHIN_MS)
+    }
+
+    /// The last pulse taken of `member`.
+    pub fn pulse_of(&self, member: usize) -> Option<&Pulse> {
+        self.heard.get(member).and_then(Option::as_ref).map(|heard| &heard.pulse)
+    }
+
+    pub fn is_forked(&self, member: usize) -> bool {
+        self.forked.get(member).copied().unwrap_or(false)
+    }
+
+    pub fn leads(&self) -> bool {
+        self.state.leader() == self.me && self.state.ended().is_none()
+    }
+
+    /// Whether this member leads and sends nothing a leader alone may
+    /// send, because it counts no majority.
+    pub fn is_held(&self) -> bool {
+        self.leader_held
+    }
+
+    /// The key generation datagrams are sealed with here, when one is held.
+    pub fn sealing(&self) -> Option<Generation> {
+        self.sealing
+    }
+
+    /// The highest term whose leader this member counts for no longer.
+    pub fn promised(&self) -> u64 {
+        self.promised
+    }
+
+    /// The leader's: how far a majority holds its log.
+    pub fn settled(&self) -> u64 {
+        self.settled
+    }
+
+    /// What the brain was handed and did not acknowledge, oldest first.
+    pub fn owed(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.inbox.iter().filter_map(|at| self.logs[at.author as usize].get(at.seq))
+    }
+
+    fn view(&self) -> View {
+        self.state.current()
+    }
+
+    fn n(&self) -> usize {
+        self.logs.len()
+    }
+
+    fn is_member(&self) -> bool {
+        self.view().is_member(self.me)
+    }
+
+    // ----- the brain
+
+    /// The brain's state while it is attached; `None` when it is away.
+    pub fn set_brain(&mut self, report: Option<BrainReport>) {
+        self.brain = report;
+    }
+
+    /// The brain took this entry.
+    pub fn ack(&mut self, entry: EntryRef) {
+        self.inbox.retain(|owed| *owed != entry);
+    }
+
+    // ----- time
+
+    pub fn tick(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
+        if self.first_tick.is_none() {
+            self.first_tick = Some(now);
+            self.majority_heard = now;
+        }
+        let live = self.state.ended().is_none() && self.is_member();
+        if live {
+            self.write_key_when_due(now, wall_ms, out);
+        }
+        self.note_who_is_heard(now, out);
+        if live {
+            self.lease(now, out);
+            self.gone_when_due(now, wall_ms, out);
+            self.claim_when_due(wall_ms, out);
+            self.remove_when_due(wall_ms, out);
+            self.keep_a_key(now, wall_ms, out);
+        }
+        if self.is_member() {
+            if self.last_pulse.is_none_or(|last| now.since(last) >= PULSE_EVERY_MS) {
+                self.last_pulse = Some(now);
+                self.pulse(now, out);
+            }
+            self.dial_whom_it_lacks(now, out);
+        }
+        self.fetch_what_it_lacks(now, out);
+        self.progress(now, out);
+    }
+
+    /// The first entry of a start is its key. Before it is written this
+    /// machine compares its own log with what its peers hold of it: after a
+    /// restore, or on a machine whose disk went back in time, they hold
+    /// more, and the entries are fetched before anything is written beside
+    /// them. It waits for every member's greeting, or for a while when not
+    /// all of them are in reach.
+    fn write_key_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
+        if self.wrote_key || self.forked[self.me] {
+            return;
+        }
+        let view = self.view();
+        let all_greeted =
+            (0..self.n()).filter(|member| *member != self.me && view.is_member(*member)).all(|member| self.link_to(member).is_some());
+        let waited = self.first_tick.is_some_and(|first| now.since(first) >= REJOIN_WAIT_MS);
+        if !all_greeted && !waited {
+            return;
+        }
+        if self.want[self.me] > self.logs[self.me].head() {
+            return;
+        }
+        self.wrote_key = true;
+        let payload = self.key_record.encode_to_vec();
+        self.write(frame::KEY, &[], None, payload, wall_ms, out);
+    }
+
+    fn brain_state(&self) -> BrainState {
+        self.brain.map_or(BrainState::Away, |report| report.state)
+    }
+
+    /// Bit `i`: member `i` is heard and its brain answers. This machine's
+    /// own bit says whether its brain is attached.
+    fn able(&self, now: Time) -> u32 {
+        let mut bits = 0u32;
+        for member in 0..self.n() {
+            let able = if member == self.me {
+                self.brain.is_some()
+            } else {
+                self.hears(member, now) && self.pulse_of(member).is_some_and(|pulse| pulse.brain != BrainState::Away as i32)
+            };
+            if able {
+                bits |= 1 << member;
+            }
+        }
+        bits
+    }
+
+    fn note_who_is_heard(&mut self, now: Time, out: &mut Vec<Out>) {
+        let able = self.able(now);
+        for member in 0..self.n() {
+            let heard = self.hears(member, now);
+            if member != self.me && heard != self.was_heard[member] {
+                self.was_heard[member] = heard;
+                out.push(Out::Event(Event::Heard { member, heard }));
+            }
+            if able & (1 << member) != 0 {
+                self.unable_since[member] = None;
+            } else if self.unable_since[member].is_none() {
+                self.unable_since[member] = Some(now);
+            }
+        }
+    }
+
+    /// Whether what `member` holds counts for the leader of `term`: it is
+    /// heard, and it did not say that leader is gone.
+    fn counts(&self, member: usize, term: u64, now: Time) -> bool {
+        if member == self.me {
+            self.promised < term
+        } else {
+            self.hears(member, now) && self.pulse_of(member).is_some_and(|pulse| pulse.gone < term)
+        }
+    }
+
+    /// A leader that has counted no majority for the length of its lease
+    /// sends nothing a leader alone may send, until it counts one again.
+    /// The lease is shorter than the wait before anyone takes over.
+    fn lease(&mut self, now: Time, out: &mut Vec<Out>) {
+        let view = self.view();
+        let term = self.state.term();
+        let counted = (0..self.n()).filter(|member| view.is_member(*member) && self.counts(*member, term, now)).count();
+        if counted >= view.majority() {
+            self.majority_heard = now;
+        }
+        let held = self.leads() && now.since(self.majority_heard) > LEASE_MS;
+        if held != self.leader_held {
+            self.leader_held = held;
+            out.push(Out::Event(Event::LeaderHeld(held)));
+        }
+    }
+
+    /// How far a majority of the members that count holds this leader's
+    /// log.
+    fn majority_mark(&self, now: Time) -> u64 {
+        let view = self.view();
+        let term = self.state.term();
+        let mut holding = Vec::new();
+        for member in (0..self.n()).filter(|member| view.is_member(*member) && self.counts(*member, term, now)) {
+            holding.push(if member == self.me {
+                self.durable[self.me]
+            } else {
+                self.pulse_of(member).and_then(|pulse| pulse.heads.get(self.me).copied()).unwrap_or(0)
+            });
+        }
+        settled_mark(&holding, view.majority())
+    }
+
+    // ----- pulses
+
+    fn signed_pulse(&self, now: Time) -> Signed {
+        let generation = self.sealing.unwrap_or_default();
+        let pulse = Pulse {
+            epoch_id: self.epoch.0.to_vec(),
+            member: self.me as u32,
+            start_id: self.start.0,
+            session_ms: now.0,
+            term: self.state.term(),
+            brain: self.brain_state() as i32,
+            able: self.able(now),
+            heads: self.durable.clone(),
+            settled: if self.state.leader() == self.me { self.settled } else { self.settled_seen },
+            key_term: generation.term,
+            key_generation: generation.n,
+            paused: self.brain.is_some_and(|report| report.paused),
+            turns_this_hour: self.brain.map_or(0, |report| report.turns_this_hour),
+            gone: self.promised,
+        };
+        let body = pulse.encode_to_vec();
+        Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
+    }
+
+    fn pulse(&mut self, now: Time, out: &mut Vec<Out>) {
+        let signed = self.signed_pulse(now);
+        self.seal_onto_the_bus(BusMessage { message: Some(bus_message::Message::Pulse(signed.clone())) }, out);
+        for id in self.links.keys().copied().collect::<Vec<_>>() {
+            out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Pulse(signed.clone())) });
+        }
+    }
+
+    fn sealer_of(&mut self, generation: Generation, member: usize, start: u64) -> Option<&Sealer> {
+        let key = self.keys.get(&generation)?;
+        let (epoch, fp) = (&self.epoch, &self.sealed.view.fps[member]);
+        Some(self.sealers.entry((generation, member, start)).or_insert_with(|| crypto::sealer(epoch, key, generation, fp, StartId(start))))
+    }
+
+    /// Takes a generation's key.
+    fn hold_key(&mut self, generation: Generation, key: EpochKey) {
+        self.sealers.retain(|(of, _, _), _| *of != generation);
+        self.keys.insert(generation, key);
+    }
+
+    fn seal_onto_the_bus(&mut self, message: BusMessage, out: &mut Vec<Out>) -> bool {
+        let Some(generation) = self.sealing else { return false };
+        let plain = message.encode_to_vec();
+        if plain.len() > SEALED_PLAIN_MAX {
+            return false;
+        }
+        let counter = self.counter;
+        let header = Header {
+            member: self.me as u8,
+            epoch_tag: self.epoch.tag(),
+            key_term: generation.term as u32,
+            key_generation: generation.n as u32,
+            start_id: self.start.0,
+            counter,
+        }
+        .encode();
+        let Some(sealer) = self.sealer_of(generation, self.me, self.start.0) else { return false };
+        let mut datagram = header.to_vec();
+        datagram.extend(sealer.seal(counter, &header, &plain));
+        self.counter += 1;
+        out.push(Out::Datagram(datagram));
+        true
+    }
+
+    // ----- the bus
+
+    /// A datagram that arrived on the bus. Returns whether it was taken:
+    /// sealed by a member under a key held here, not seen before, and with
+    /// a message that is that member's own.
+    pub fn datagram(&mut self, now: Time, bytes: &[u8], out: &mut Vec<Out>) -> bool {
+        let Ok(Datagram::Sealed { header, associated, sealed }) = wire::read(bytes) else { return false };
+        let author = usize::from(header.member);
+        if header.epoch_tag != self.epoch.tag() || author >= self.n() || author == self.me || !self.view().is_member(author) {
+            return false;
+        }
+        let generation = Generation { term: u64::from(header.key_term), n: u64::from(header.key_generation) };
+        let window = self.windows.get(&(author, header.start_id)).copied().unwrap_or_default();
+        if !window.is_new(header.counter) {
+            return false;
+        }
+        let Some(plain) = self.sealer_of(generation, author, header.start_id).and_then(|sealer| sealer.open(header.counter, associated, sealed)) else {
+            return false;
+        };
+        let Ok(message) = BusMessage::decode(plain.as_slice()) else { return false };
+        // The window moves once the seal held and the message is the
+        // author's own: a member that holds the epoch's key cannot move
+        // another member's window with a datagram it made up.
+        let taken = match message.message {
+            Some(bus_message::Message::Pulse(signed)) => self.take_pulse(now, &signed, author, false) != Pulsed::NotTheirs,
+            Some(bus_message::Message::Entry(envelope)) => match Entry::read(envelope) {
+                Ok(entry) if entry.body.author as usize == author && self.verifies(&entry) => {
+                    self.take_entry(entry, out);
+                    true
+                }
+                _ => false,
+            },
+            None => false,
+        };
+        if taken {
+            self.windows.entry((author, header.start_id)).or_default().accept(header.counter);
+            self.heard_on_bus[author] = Some(now);
+            self.progress(now, out);
+        }
+        taken
+    }
+
+    /// Takes a member's pulse, from the bus or from the member's own link
+    /// (`over_its_link`). A pulse counts for who is heard when it is newer
+    /// than the last one of its start.
+    fn take_pulse(&mut self, now: Time, signed: &Signed, author: usize, over_its_link: bool) -> Pulsed {
+        let Ok(pulse) = Pulse::decode(signed.body.as_slice()) else { return Pulsed::NotTheirs };
+        let member = pulse.member as usize;
+        if pulse.epoch_id != self.epoch.0 || member != author || member == self.me || !self.view().is_member(member) {
+            return Pulsed::NotTheirs;
+        }
+        let known = self.heard[member].as_ref().is_some_and(|last| last.pulse.start_id == pulse.start_id && pulse.session_ms <= last.pulse.session_ms);
+        if known && over_its_link {
+            // The bus brought it first; nothing rests on this copy.
+            return Pulsed::Known;
+        }
+        let Some(key) = self.vouched[member].get(&pulse.start_id).or_else(|| self.greeted_keys[member].get(&pulse.start_id)) else {
+            return Pulsed::NotTheirs;
+        };
+        if !crypto::verify(key, CTX_PULSE, &signed.body, &signed.signature) {
+            return Pulsed::NotTheirs;
+        }
+        if known {
+            return Pulsed::Known;
+        }
+        if over_its_link {
+            self.met[member].insert(pulse.start_id);
+        }
+        for (log, head) in pulse.heads.iter().enumerate().take(self.n()) {
+            self.want[log] = self.want[log].max(*head);
+        }
+        // How far the term's leader settled its log: its own word, or what
+        // a member heard of it. A member that the leader does not reach
+        // learns it from one the leader does.
+        if pulse.term == self.state.term() {
+            self.settled_seen = self.settled_seen.max(pulse.settled);
+        }
+        let counts = self.met[member].contains(&pulse.start_id);
+        self.heard[member] = Some(Heard { at: now, counts, pulse });
+        Pulsed::New
+    }
+
+    // ----- links
+
+    /// A link to `member` is up, in either direction. The shell verified
+    /// the peer's certificate to that member's pinned key.
+    pub fn link_up(&mut self, now: Time, id: LinkId, member: usize, out: &mut Vec<Out>) {
+        if member >= self.n() || member == self.me || !self.view().is_member(member) {
+            out.push(Out::LinkClose { link: id, reason: "no member of this epoch".to_string() });
+            return;
+        }
+        self.links.insert(id, LinkState { member, greeted: false });
+        let generation = self.sealing.unwrap_or_default();
+        let hello = Hello {
+            epoch_id: self.epoch.0.to_vec(),
+            charter_sha256: self.sealed.view.sha256.to_vec(),
+            start_id: self.start.0,
+            bus_public_key: self.bus.public().to_vec(),
+            voucher: self.key_record.voucher.clone(),
+            session_ms: now.0,
+            term: self.state.term(),
+            heads: self.durable.clone(),
+            key_term: generation.term,
+            key_generation: generation.n,
+        };
+        out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Hello(hello)) });
+    }
+
+    pub fn link_down(&mut self, id: LinkId) {
+        self.links.remove(&id);
+        for fetch in &mut self.fetching {
+            if fetch.is_some_and(|(_, over)| over == id) {
+                *fetch = None;
+            }
+        }
+    }
+
+    fn link_to(&self, member: usize) -> Option<LinkId> {
+        self.links.iter().find(|(_, state)| state.member == member && state.greeted).map(|(id, _)| *id)
+    }
+
+    fn greeted_links(&self) -> Vec<LinkId> {
+        self.links.iter().filter(|(_, state)| state.greeted).map(|(id, _)| *id).collect()
+    }
+
+    /// A frame that arrived on a link.
+    pub fn link_frame(&mut self, now: Time, id: LinkId, frame: LinkFrame, out: &mut Vec<Out>) {
+        let Some(member) = self.links.get(&id).map(|state| state.member) else { return };
+        match frame.frame {
+            Some(link_frame::Frame::Hello(hello)) => self.greeted(id, member, hello, out),
+            Some(link_frame::Frame::Pulse(signed)) => {
+                self.take_pulse(now, &signed, member, true);
+            }
+            Some(link_frame::Frame::Fetch(fetch)) => self.answer_fetch(id, &fetch, out),
+            Some(link_frame::Frame::Entries(entries)) => {
+                let author = entries.author as usize;
+                for envelope in entries.entries {
+                    if let Ok(entry) = Entry::read(envelope) {
+                        self.take_entry(entry, out);
+                    }
+                }
+                if author < self.n() {
+                    self.fetching[author] = None;
+                    if entries.more {
+                        self.fetch(now, author, id, out);
+                    }
+                }
+            }
+            Some(link_frame::Frame::Entry(envelope)) => {
+                if let Ok(entry) = Entry::read(envelope) {
+                    self.take_entry(entry, out);
+                }
+            }
+            Some(link_frame::Frame::KeyAsk(KeyAsk {})) => self.grant(id, out),
+            Some(link_frame::Frame::KeyGrant(grant)) => self.granted(now, member, &grant),
+            Some(link_frame::Frame::Bye(_)) => {
+                self.link_down(id);
+                out.push(Out::LinkClose { link: id, reason: "the peer said goodbye".to_string() });
+            }
+            // What a link between members does not carry.
+            _ => {}
+        }
+        self.progress(now, out);
+    }
+
+    fn greeted(&mut self, id: LinkId, member: usize, hello: Hello, out: &mut Vec<Out>) {
+        if hello.epoch_id != self.epoch.0 || hello.charter_sha256 != self.sealed.view.sha256 {
+            self.links.remove(&id);
+            out.push(Out::LinkClose { link: id, reason: "another epoch, or another charter".to_string() });
+            return;
+        }
+        if let Some(state) = self.links.get_mut(&id) {
+            state.greeted = true;
+        }
+        // The link is the member's own: what it says of its start here is
+        // the member's word, and its pulses are verified with it.
+        self.greeted_keys[member].entry(hello.start_id).or_insert(hello.bus_public_key);
+        self.met[member].insert(hello.start_id);
+        for (log, head) in hello.heads.iter().enumerate().take(self.n()) {
+            self.want[log] = self.want[log].max(*head);
+        }
+        self.grant(id, out);
+        let wanted = self.state.generation();
+        if wanted != Generation::default() && self.sealing != Some(wanted) {
+            out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::KeyAsk(KeyAsk {})) });
+        }
+    }
+
+    /// Hands the member at the other end of a link the key generation in
+    /// effect, when it is held here, and the leader's next one when this
+    /// machine made it.
+    fn grant(&mut self, id: LinkId, out: &mut Vec<Out>) {
+        let Some(member) = self.links.get(&id).map(|state| state.member) else { return };
+        if !self.view().is_member(member) {
+            return;
+        }
+        let in_effect = self.state.generation();
+        for (generation, key) in &self.keys {
+            let next_of_mine = *generation > in_effect && self.leads();
+            if (*generation == in_effect && self.sealing == Some(in_effect)) || next_of_mine {
+                let grant = KeyGrant { key_term: generation.term, key_generation: generation.n, key: key.bytes().to_vec() };
+                out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::KeyGrant(grant)) });
+            }
+        }
+    }
+
+    /// A key a member handed over. The generation in effect is taken when
+    /// it is the one the leader announced; a later one is the leader's
+    /// alone to hand out, before it announces it.
+    fn granted(&mut self, now: Time, from: usize, grant: &KeyGrant) {
+        let generation = Generation { term: grant.key_term, n: grant.key_generation };
+        let Some(key) = EpochKey::from_slice(&grant.key) else { return };
+        let in_effect = self.state.generation();
+        let takes = if generation == in_effect {
+            key.check().as_slice() == self.state.check()
+        } else {
+            generation > in_effect && from == self.state.leader()
+        };
+        if takes {
+            self.hold_key(generation, key);
+            self.use_the_key_in_effect(now);
+        }
+    }
+
+    fn dial_whom_it_lacks(&mut self, now: Time, out: &mut Vec<Out>) {
+        let view = self.view();
+        for member in (0..self.n()).filter(|member| *member != self.me && view.is_member(*member)) {
+            let linked = self.links.values().any(|state| state.member == member);
+            if !linked && self.dialled[member].is_none_or(|last| now.since(last) >= DIAL_EVERY_MS) {
+                self.dialled[member] = Some(now);
+                out.push(Out::Dial(member));
+            }
+        }
+    }
+
+    // ----- gaps
+
+    fn fetch(&mut self, now: Time, author: usize, over: LinkId, out: &mut Vec<Out>) {
+        let from = self.logs[author].head() + 1;
+        if self.want[author] < from {
+            return;
+        }
+        self.fetching[author] = Some((now, over));
+        let fetch = Fetch { author: author as u32, from_seq: from, to_seq: self.want[author] };
+        out.push(Out::LinkSend { link: over, frame: link(link_frame::Frame::Fetch(fetch)) });
+    }
+
+    /// Asks for what is known to exist and is not held: of the author
+    /// itself when it is linked, else of a member that holds it. An
+    /// unanswered fetch is asked of another member after a wait.
+    fn fetch_what_it_lacks(&mut self, now: Time, out: &mut Vec<Out>) {
+        for author in 0..self.n() {
+            if self.forked[author] || self.want[author] <= self.logs[author].head() {
+                continue;
+            }
+            let asked = self.fetching[author];
+            if asked.is_some_and(|(at, _)| now.since(at) < FETCH_WAIT_MS) {
+                continue;
+            }
+            let holds = |member: usize| self.pulse_of(member).and_then(|pulse| pulse.heads.get(author).copied()).unwrap_or(0) > self.logs[author].head();
+            let last = asked.map(|(_, over)| over);
+            let mut sources: Vec<LinkId> = Vec::new();
+            sources.extend(self.link_to(author).filter(|_| author != self.me));
+            sources.extend(self.links.iter().filter(|(_, state)| state.greeted && holds(state.member)).map(|(id, _)| *id));
+            sources.extend(self.links.iter().filter(|(_, state)| state.greeted).map(|(id, _)| *id));
+            let source = sources.iter().find(|id| Some(**id) != last).or(sources.first()).copied();
+            if let Some(over) = source {
+                self.fetch(now, author, over, out);
+            }
+        }
+    }
+
+    fn answer_fetch(&mut self, id: LinkId, fetch: &Fetch, out: &mut Vec<Out>) {
+        let author = fetch.author as usize;
+        if author >= self.n() {
+            return;
+        }
+        let to = fetch.to_seq.min(self.durable[author]);
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut more = false;
+        for entry in self.logs[author].range(fetch.from_seq, to) {
+            let size = entry.envelope.body.len() + entry.envelope.signature.len();
+            if !entries.is_empty() && bytes + size > FETCH_BYTES {
+                more = true;
+                break;
+            }
+            bytes += size;
+            entries.push(entry.envelope.clone());
+        }
+        out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Entries(Entries { author: fetch.author, entries, more })) });
+    }
+
+    // ----- entries
+
+    /// Whether an entry is its author's: a start's first entry by the key
+    /// its certificate vouches for, any other by the key its start's first
+    /// entry vouched for. The certificate is read at the time the entry
+    /// names, so an entry verifies the same whenever it is read.
+    fn verifies(&self, entry: &Entry) -> bool {
+        let author = entry.body.author as usize;
+        if entry.body.epoch_id != self.epoch.0 || author >= self.n() {
+            return false;
+        }
+        let start = entry.body.start_id;
+        if entry.body.kind == frame::KEY {
+            let Ok(record) = KeyRecord::decode(entry.body.payload.as_slice()) else { return false };
+            let machine = &self.sealed.view.charter.members[author];
+            let vouched = voucher_message(&self.epoch, StartId(start), &record.bus_public_key);
+            return record.start_id == start
+                && record.charter_sha256 == self.sealed.view.sha256
+                && self.trust.chains(&record.leaf_certificate, &machine.ca_certificate, entry.body.wall_ms / 1000)
+                && self.trust.leaf_signed(&record.leaf_certificate, &vouched, &record.voucher)
+                && crypto::verify(&record.bus_public_key, CTX_ENTRY, &entry.envelope.body, &entry.envelope.signature);
+        }
+        self.vouched[author].get(&start).is_some_and(|key| crypto::verify(key, CTX_ENTRY, &entry.envelope.body, &entry.envelope.signature))
+    }
+
+    /// A start's first entry that was verified and taken: its key is the
+    /// one the start's later entries are verified with.
+    fn note_key(&mut self, entry: &Entry) {
+        if entry.body.kind == frame::KEY
+            && let Ok(record) = KeyRecord::decode(entry.body.payload.as_slice())
+        {
+            self.vouched[entry.body.author as usize].insert(entry.body.start_id, record.bus_public_key);
+        }
+    }
+
+    /// An entry that arrived, from the bus or a link: taken as its
+    /// author's next when it is, kept while those before it are fetched,
+    /// and told as a fork when its author has two histories.
+    fn take_entry(&mut self, entry: Entry, out: &mut Vec<Out>) {
+        let author = entry.body.author as usize;
+        if entry.body.epoch_id != self.epoch.0 || author >= self.n() || self.forked[author] {
+            return;
+        }
+        self.want[author] = self.want[author].max(entry.body.seq);
+        match self.logs[author].offered(&entry) {
+            Offered::Held => {}
+            Offered::Ahead => {
+                let small = entry.envelope.body.len() <= AHEAD_BYTES;
+                if small && entry.body.seq <= self.logs[author].head() + AHEAD_MAX {
+                    self.ahead[author].insert(entry.body.seq, entry);
+                }
+            }
+            Offered::Fork => {
+                if self.verifies(&entry) {
+                    self.forked[author] = true;
+                    self.ahead[author].clear();
+                    out.push(Out::Event(Event::Forked(author)));
+                    // Its author is shown the entry held here, and finds
+                    // the fork in its own log: it writes nothing more, and
+                    // shows every member the entry it holds there itself.
+                    let held = self.logs[author].get(entry.body.seq).or_else(|| self.logs[author].get(self.logs[author].head()));
+                    let told = if author == self.me { self.greeted_links() } else { self.link_to(author).into_iter().collect() };
+                    if let Some(held) = held {
+                        for id in told {
+                            out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Entry(held.envelope.clone())) });
+                        }
+                    }
+                }
+            }
+            Offered::Next => {
+                let mut next = Some(entry);
+                while let Some(entry) = next.take() {
+                    if self.logs[author].offered(&entry) != Offered::Next || !self.verifies(&entry) {
+                        break;
+                    }
+                    self.note_key(&entry);
+                    out.push(Out::Persist { author, seq: entry.body.seq, envelope: entry.envelope.clone() });
+                    self.logs[author].append(entry);
+                    next = self.ahead[author].remove(&(self.logs[author].head() + 1));
+                }
+                let head = self.logs[author].head();
+                self.ahead[author].retain(|seq, _| *seq > head);
+            }
+        }
+    }
+
+    /// The store's word: `author`'s log is on disk up to `seq`.
+    pub fn persisted(&mut self, now: Time, author: usize, seq: u64, out: &mut Vec<Out>) {
+        if author >= self.n() {
+            return;
+        }
+        let before = self.durable[author];
+        self.durable[author] = before.max(seq.min(self.logs[author].head()));
+        if author == self.me {
+            for seq in before + 1..=self.durable[author] {
+                self.publish(now, seq, out);
+            }
+        }
+        self.progress(now, out);
+    }
+
+    /// Sends one of this machine's own entries, now that it is on disk: a
+    /// small one on the bus, and on the link of every member that was not
+    /// heard on the bus of late; a large one on every link.
+    fn publish(&mut self, now: Time, seq: u64, out: &mut Vec<Out>) {
+        let Some(entry) = self.logs[self.me].get(seq) else { return };
+        let envelope = entry.envelope.clone();
+        let small = entry.body.payload.len() <= BUS_PAYLOAD_MAX;
+        let on_the_bus = small && self.seal_onto_the_bus(BusMessage { message: Some(bus_message::Message::Entry(envelope.clone())) }, out);
+        for (id, state) in &self.links {
+            let quiet = self.heard_on_bus[state.member].is_none_or(|at| now.since(at) > BUS_QUIET_MS);
+            if state.greeted && (!on_the_bus || quiet) {
+                out.push(Out::LinkSend { link: *id, frame: link(link_frame::Frame::Entry(envelope.clone())) });
+            }
+        }
+    }
+
+    /// This machine's next entry, signed and not yet written.
+    fn drafted(&self, kind: &str, to: &[usize], re: Option<EntryRef>, payload: Vec<u8>, wall_ms: u64) -> Option<Entry> {
+        let log = &self.logs[self.me];
+        let body = crate::proto::EnvelopeBody {
+            epoch_id: self.epoch.0.to_vec(),
+            author: self.me as u32,
+            seq: log.head() + 1,
+            prev: log.head_hash().map(|hash| hash.to_vec()).unwrap_or_default(),
+            start_id: self.start.0,
+            term: self.state.term(),
+            leader_seq: self.state.applied(),
+            frame_version: self.view().frame,
+            kind: kind.to_string(),
+            to: to.iter().map(|member| *member as u32).collect(),
+            re,
+            wall_ms,
+            payload,
+        }
+        .encode_to_vec();
+        let signature = self.bus.sign(CTX_ENTRY, &body);
+        Entry::read(Envelope { body, signature }).ok()
+    }
+
+    /// Takes a drafted entry into this machine's log and hands it to the
+    /// store.
+    fn keep(&mut self, entry: Entry, out: &mut Vec<Out>) -> EntryRef {
+        let at = at(self.me, entry.body.seq);
+        out.push(Out::Persist { author: self.me, seq: entry.body.seq, envelope: entry.envelope.clone() });
+        self.logs[self.me].append(entry);
+        at
+    }
+
+    /// Writes an entry of the service's own: a start's key, who is gone, a
+    /// claim, the leader's removal and key generation.
+    fn write(&mut self, kind: &str, to: &[usize], re: Option<EntryRef>, payload: Vec<u8>, wall_ms: u64, out: &mut Vec<Out>) -> Option<EntryRef> {
+        let entry = self.drafted(kind, to, re, payload, wall_ms)?;
+        Some(self.keep(entry, out))
+    }
+
+    /// Whether an entry of `kind` that this machine wrote waits to be
+    /// applied: one in its log after what is applied of it.
+    fn pending_of_mine(&self, kind: &str) -> bool {
+        self.leads() && self.logs[self.me].range(self.state.applied() + 1, u64::MAX).iter().any(|entry| entry.body.kind == kind)
+    }
+
+    /// Why this instance writes nothing now, when it does not.
+    fn cannot_write(&self) -> Option<String> {
+        if let Some(outcome) = self.state.ended() {
+            return Some(format!("the epoch has ended ({})", outcome.as_str_name().trim_start_matches("OUTCOME_").to_lowercase()));
+        }
+        if !self.is_member() {
+            return Some("this instance is no member of the epoch any more".to_string());
+        }
+        if self.forked[self.me] {
+            return Some("this machine's own log has two histories (a restored backup, a cloned disk): it writes nothing more in this epoch".to_string());
+        }
+        if !self.wrote_key {
+            return Some("the service has just started and compares its log with its peers before it writes; try again in a moment".to_string());
+        }
+        None
+    }
+
+    /// One entry of this instance's own, refused here with the reason
+    /// every member would refuse it for.
+    fn act(&mut self, kind: &str, to: &[usize], re: Option<EntryRef>, payload: Vec<u8>, wall_ms: u64, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        if let Some(why) = self.cannot_write() {
+            return Err(why);
+        }
+        let Some(rule) = frame::rule(self.state.frame(), kind) else {
+            return Err(format!("the frame's version {} declares no kind \"{kind}\"", self.view().frame));
+        };
+        if rule.may_send == Who::Leader {
+            if !self.leads() {
+                return Err(format!("the kind \"{kind}\" is the leader's, and this instance does not lead"));
+            }
+            if self.leader_held {
+                return Err("this instance leads and counts no majority of the members: it sends nothing a leader alone may send until it does".to_string());
+            }
+        }
+        let Some(entry) = self.drafted(kind, to, re, payload, wall_ms) else {
+            return Err("the message is larger than a log takes".to_string());
+        };
+        match self.state.verdict(&entry) {
+            Verdict::InEffect => Ok(self.keep(entry, out)),
+            Verdict::Refused(why) => Err(why),
+            Verdict::NeedsClaim(_) | Verdict::NeedsLeader { .. } => Err("the epoch's state is not caught up here yet; try again in a moment".to_string()),
+        }
+    }
+
+    // ----- what the brain and the operator do
+
+    /// One message of the work, from this instance's intelligence.
+    pub fn send(&mut self, wall_ms: u64, kind: &str, to: &[usize], re: Option<EntryRef>, payload: Vec<u8>, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        if frame::rule(self.state.frame(), kind).is_some_and(|rule| rule.class == Class::State) {
+            return Err(format!("the kind \"{kind}\" is the service's own, and no message of the work"));
+        }
+        self.act(kind, to, re, payload, wall_ms, out)
+    }
+
+    /// The leader's next version of the frame. The numbers of its kinds
+    /// are given here: a kind that stays keeps its own, a new one takes the
+    /// next that no kind of the epoch had.
+    pub fn ratify(&mut self, wall_ms: u64, proposal: Option<EntryRef>, mut next: Frame, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        if self.pending_of_mine(frame::RATIFY) {
+            return Err("the frame's last change is not settled yet; try again in a moment".to_string());
+        }
+        let current = self.state.frame().clone();
+        let mut used = self.state.ordinals_used();
+        next.version = current.version + 1;
+        for kind in &mut next.kinds {
+            match current.kinds.iter().find(|have| have.name == kind.name) {
+                Some(have) => kind.ordinal = have.ordinal,
+                None => {
+                    used += 1;
+                    kind.ordinal = used;
+                }
+            }
+        }
+        frame::check_next(&current, &next, self.state.ordinals_used()).map_err(|fault| fault.0)?;
+        self.act(frame::RATIFY, &[], None, Ratify { proposal, frame: Some(next) }.encode_to_vec(), wall_ms, out)
+    }
+
+    /// The leader pauses the epoch's work, or resumes it.
+    pub fn pause(&mut self, wall_ms: u64, paused: bool, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        self.act(if paused { frame::PAUSE } else { frame::RESUME }, &[], None, Vec::new(), wall_ms, out)
+    }
+
+    /// This member leaves the epoch: its own word, which the leader makes
+    /// the epoch's.
+    pub fn leave(&mut self, wall_ms: u64, reason: &str, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        if self.leads() {
+            return Err("the leader does not leave: promote another member first, or void the epoch".to_string());
+        }
+        let remove = Remove { member: self.me as u32, reason: reason.to_string() };
+        self.act(frame::REMOVE, &[], None, remove.encode_to_vec(), wall_ms, out)
+    }
+
+    /// The leader removes a member. The removal is written once the one
+    /// before it is settled.
+    pub fn expel(&mut self, member: usize, reason: &str) -> Result<(), String> {
+        if let Some(why) = self.cannot_write() {
+            return Err(why);
+        }
+        if !self.leads() {
+            return Err("only the leader removes a member".to_string());
+        }
+        if member == self.me || !self.view().is_member(member) {
+            return Err("the leader removes a member other than itself".to_string());
+        }
+        self.removing[member] = Some(reason.to_string());
+        Ok(())
+    }
+
+    /// The operator ends the epoch from this instance.
+    pub fn void(&mut self, wall_ms: u64, note: &str, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        let declare = Declare { outcome: Outcome::Voided as i32, note: note.to_string() };
+        self.act(frame::VOID, &[], None, declare.encode_to_vec(), wall_ms, out)
+    }
+
+    /// The leader ends the epoch: satisfied, or broken.
+    pub fn declare(&mut self, wall_ms: u64, outcome: Outcome, note: &str, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        if !matches!(outcome, Outcome::Satisfied | Outcome::Broken) {
+            return Err("the leader declares an epoch satisfied or broken".to_string());
+        }
+        let declare = Declare { outcome: outcome as i32, note: note.to_string() };
+        self.act(frame::DECLARE, &[], None, declare.encode_to_vec(), wall_ms, out)
+    }
+
+    /// The operator makes this member the leader: a claim for the next
+    /// term it alone can lead, on the operator's word. What the leader
+    /// before wrote and this machine does not hold is not in effect
+    /// afterwards.
+    pub fn promote(&mut self, wall_ms: u64, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+        if let Some(why) = self.cannot_write() {
+            return Err(why);
+        }
+        if self.leads() {
+            return Err("this instance leads already".to_string());
+        }
+        let term = self.state.term();
+        let Some(next) = next_term_of(self.me, term.max(self.claiming), self.n(), |term| self.state.leader_of(term)) else {
+            return Err("the order does not name this instance".to_string());
+        };
+        let claim = Claim { term: next, left: term, fences: self.fences(), gone: Vec::new(), by_operator: true };
+        self.claim(&claim, wall_ms, out).ok_or_else(|| "the claim could not be written".to_string())
+    }
+
+    // ----- taking over
+
+    /// What this machine holds of every other member's log, as a claim
+    /// names it.
+    fn fences(&self) -> Vec<Fence> {
+        (0..self.n())
+            .filter(|of| *of != self.me)
+            .map(|of| {
+                let seq = self.durable[of];
+                Fence { author: of as u32, seq, hash: self.logs[of].get(seq).map(|entry| entry.hash.to_vec()).unwrap_or_default() }
+            })
+            .collect()
+    }
+
+    /// The state where the leader's log ends as this machine holds it:
+    /// what is applied, and what the leader wrote after it that is on disk
+    /// here. When the leader is gone, the next term begins there.
+    fn at_fence(&self) -> EpochState {
+        let leader = self.state.leader();
+        let mut at_fence = self.state.clone();
+        for entry in self.logs[leader].range(at_fence.applied() + 1, self.durable[leader]) {
+            at_fence.apply(entry);
+        }
+        at_fence
+    }
+
+    /// The members where the leader's log ends as this machine holds it.
+    fn view_at_fence(&self) -> View {
+        if self.durable[self.state.leader()] > self.state.applied() { self.at_fence().current() } else { self.view() }
+    }
+
+    /// Writes a claim. From here on this machine counts for no leader of
+    /// a term before the one it claims.
+    fn claim(&mut self, claim: &Claim, wall_ms: u64, out: &mut Vec<Out>) -> Option<EntryRef> {
+        self.promised = self.promised.max(claim.term.saturating_sub(1));
+        self.claiming = self.claiming.max(claim.term);
+        self.write(frame::CLAIM, &[], None, claim.encode_to_vec(), wall_ms, out)
+    }
+
+    /// Says that the leaders of the terms up to one are gone, when they
+    /// are: each has been unable by this machine's own view for as long as
+    /// its place asks, and a majority of the members this machine hears
+    /// says the same. A member that hears no majority says nothing: it is
+    /// the one that is cut off.
+    fn gone_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
+        if !self.wrote_key || self.forked[self.me] {
+            return;
+        }
+        // The members are those where the leader's log ends as this
+        // machine holds it: a machine the leader removed there, settled
+        // or not, takes no term.
+        let view = self.view_at_fence();
+        if !view.is_member(self.me) {
+            return;
+        }
+        let term = self.state.term();
+        let mut says = vec![self.able(now)];
+        for member in (0..self.n()).filter(|member| *member != self.me && view.is_member(*member) && self.hears(*member, now)) {
+            let Some(pulse) = self.pulse_of(member) else { continue };
+            if pulse.term > term {
+                // A later term began and its claim is not held here yet.
+                return;
+            }
+            says.push(pulse.able);
+        }
+        if says.len() < view.majority() {
+            return;
+        }
+        // A leader that hears a majority and counts none of it for the
+        // length of its lease: the members it hears said it is gone, and
+        // nothing it writes is settled any more. It gives the term up, and
+        // the next in the order takes over.
+        let gives_up = self.leads() && self.leader_held;
+        let upto = gone_upto(
+            term,
+            self.n(),
+            |term| self.state.leader_of(term),
+            |machine, place| {
+                if !view.is_member(machine) {
+                    // A machine that is out is waited for by nobody.
+                    return place > 0;
+                }
+                // A machine that said its own term's leader is gone gave
+                // that term up: nobody waits for it.
+                let gave_up = if machine == self.me {
+                    self.promised >= term + place || (place == 0 && gives_up)
+                } else {
+                    self.hears(machine, now) && self.pulse_of(machine).is_some_and(|pulse| pulse.gone >= term + place)
+                };
+                if gave_up {
+                    return true;
+                }
+                let wait = FAILOVER_AFTER_MS + place * FAILOVER_STEP_MS;
+                self.unable_since[machine].is_some_and(|since| now.since(since) >= wait)
+                    && says.iter().filter(|able| **able & (1 << machine) == 0).count() >= view.majority()
+            },
+        );
+        let Some(upto) = upto.filter(|upto| *upto > self.promised) else { return };
+        // From here on what this machine holds counts for none of them.
+        self.promised = upto;
+        let payload = Gone { upto, heads: self.durable.clone() }.encode_to_vec();
+        self.write(frame::GONE, &[], None, payload, wall_ms, out);
+    }
+
+    /// Claims the next term this machine leads, once a majority of the
+    /// members says the leaders before it are gone, this machine holds
+    /// every log as far as they held it, and its own brain answers.
+    fn claim_when_due(&mut self, wall_ms: u64, out: &mut Vec<Out>) {
+        if !self.wrote_key || self.forked[self.me] || self.brain.is_none() || self.leads() {
+            return;
+        }
+        // Every claim in the logs held here is judged first: this one is
+        // built on the one of the highest term that holds.
+        if (0..self.n()).any(|of| self.read[of] < self.durable[of]) || self.logs[self.me].head() > self.durable[self.me] {
+            return;
+        }
+        let term = self.state.term();
+        let Some(next) = next_term_of(self.me, term.max(self.claiming), self.n(), |term| self.state.leader_of(term)) else { return };
+        let says = |of: usize| self.gone_by[of].as_ref().filter(|(_, gone)| gone.upto + 1 >= next);
+        if !(0..self.n()).any(|of| says(of).is_some()) {
+            return;
+        }
+        // The members are those where the leader's log ends as this
+        // machine holds it.
+        let view = self.view_at_fence();
+        if !view.is_member(self.me) {
+            return;
+        }
+        let mut gone = Vec::new();
+        let mut lacking = Vec::new();
+        for of in (0..self.n()).filter(|of| view.is_member(*of)) {
+            let Some((seq, said)) = says(of) else { continue };
+            gone.push(at(of, *seq));
+            lacking.extend(said.heads.iter().enumerate().take(self.n()).filter(|(log, head)| **head > self.durable[*log]).map(|(log, head)| (log, *head)));
+        }
+        if !lacking.is_empty() {
+            for (log, head) in lacking {
+                self.want[log] = self.want[log].max(head);
+            }
+            return;
+        }
+        if gone.len() < view.majority() {
+            return;
+        }
+        let claim = Claim { term: next, left: term, fences: self.fences(), gone, by_operator: false };
+        self.claim(&claim, wall_ms, out);
+    }
+
+    /// Reads what is on disk for claims and for who is found gone. A claim
+    /// that holds is kept; one that waits for a log is read again when the
+    /// log is here.
+    fn read_logs(&mut self, out: &mut Vec<Out>) -> bool {
+        let mut moved = false;
+        loop {
+            let mut again = false;
+            for author in 0..self.n() {
+                while self.read[author] < self.durable[author] {
+                    let seq = self.read[author] + 1;
+                    let Some(entry) = self.logs[author].get(seq) else { break };
+                    match entry.body.kind.as_str() {
+                        frame::GONE => {
+                            if let Ok(gone) = Gone::decode(entry.body.payload.as_slice())
+                                && self.gone_by[author].as_ref().is_none_or(|(_, last)| gone.upto > last.upto)
+                            {
+                                out.push(Out::Event(Event::Gone { member: author, upto: gone.upto }));
+                                self.gone_by[author] = Some((seq, gone));
+                            }
+                        }
+                        frame::CLAIM => {
+                            if let Ok(claim) = Claim::decode(entry.body.payload.as_slice()) {
+                                let ground =
+                                    Ground { sealed: &self.sealed, logs: &self.logs, durable: &self.durable, read: &self.read, standing: &self.standing };
+                                let refused = match judge_claim(&ground, author, seq, &claim, self.claimed_before[author]) {
+                                    Judged::Waits(wanted) => {
+                                        for (log, head) in wanted {
+                                            self.want[log] = self.want[log].max(head);
+                                        }
+                                        break;
+                                    }
+                                    Judged::Refused(why) => Some(why),
+                                    Judged::Holds(standing) => {
+                                        self.standing.insert(standing.term, *standing);
+                                        None
+                                    }
+                                };
+                                self.claimed_before[author] = self.claimed_before[author].max(claim.term);
+                                out.push(Out::Event(Event::Entry { author, seq, kind: frame::CLAIM.to_string(), refused }));
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.read[author] = seq;
+                    again = true;
+                }
+            }
+            if !again {
+                break;
+            }
+            moved = true;
+        }
+        moved
+    }
+
+    /// Follows the claim of the highest term that holds. Most often it
+    /// continues the term this machine was in: the log of the leader
+    /// before is applied to its fence and the term begins. When it is
+    /// built on other claims than this machine followed (the operator
+    /// promoted a member that had not held everything), the state is the
+    /// one of those claims and every entry is judged again.
+    fn follow(&mut self, now: Time, out: &mut Vec<Out>) -> bool {
+        let current = self.state.term();
+        let Some(top) = self.standing.values().next_back().filter(|standing| standing.term > current) else { return false };
+        // The claim of the highest term, and the claims it was built on,
+        // down to the one built on the term this machine is in: that one
+        // is taken next. A machine that was away for several terms takes
+        // them one by one.
+        let mut standing = top;
+        while standing.left > current {
+            match self.standing.get(&standing.left) {
+                Some(below) => standing = below,
+                None => break,
+            }
+        }
+        let continues = standing.left == current && standing.fence >= self.state.applied();
+        if !continues {
+            standing = top;
+        }
+        let (term, author, seq, fence) = (standing.term, standing.author, standing.seq, standing.fence);
+        let start = standing.start.clone();
+        let former = self.state.leader();
+        // An operator's void that is held here stays: it is no part of
+        // what the claims make of the epoch.
+        let voided = self.state.is_voided();
+        if continues {
+            self.apply_leader_upto(fence, out);
+            let taken = self.state.adopt(term, seq);
+            debug_assert!(taken && self.state.fold() == start, "a claim's fold is the same wherever it is made");
+            self.judged[former] = self.judged[former].min(fence);
+        } else {
+            self.judged.fill(0);
+            self.leaving.fill(false);
+            out.push(Out::Event(Event::Rebuilt));
+            if let Some(outcome) = start.ended().filter(|_| !voided) {
+                out.push(Out::Event(Event::Ended(outcome)));
+            }
+        }
+        self.state = start;
+        if voided {
+            self.state.void();
+        }
+        let view = self.view();
+        for id in self.links.iter().filter(|(_, state)| !view.is_member(state.member)).map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.links.remove(&id);
+            out.push(Out::LinkClose { link: id, reason: "it is no member any more".to_string() });
+        }
+        self.settled = 0;
+        self.settled_seen = 0;
+        self.majority_heard = now;
+        self.removing.fill(None);
+        if self.leader_held {
+            self.leader_held = false;
+            out.push(Out::Event(Event::LeaderHeld(false)));
+        }
+        out.push(Out::Event(Event::Term { term, leader: author }));
+        true
+    }
+
+    // ----- the leader's own
+
+    /// The leader removes a member that said it leaves, or one the
+    /// operator named: one removal at a time, each written when the one
+    /// before is settled and something of this term is. So the members
+    /// before and after a removal that was not settled share a majority.
+    fn remove_when_due(&mut self, wall_ms: u64, out: &mut Vec<Out>) {
+        if !self.leads() || self.leader_held || !self.wrote_key {
+            return;
+        }
+        if self.settled < self.state.term_from() || self.pending_of_mine(frame::REMOVE) {
+            return;
+        }
+        let view = self.view();
+        let Some(member) = (0..self.n()).find(|member| *member != self.me && view.is_member(*member) && (self.leaving[*member] || self.removing[*member].is_some()))
+        else {
+            return;
+        };
+        let reason = self.removing[member].clone().unwrap_or_else(|| "it left".to_string());
+        self.write(frame::REMOVE, &[], None, Remove { member: member as u32, reason }.encode_to_vec(), wall_ms, out);
+    }
+
+    // ----- keys
+
+    /// The generation in effect is the one datagrams are sealed with, once
+    /// its key is held; the one before still opens for a while.
+    fn use_the_key_in_effect(&mut self, now: Time) {
+        let wanted = self.state.generation();
+        if wanted != Generation::default() && self.sealing != Some(wanted) && self.keys.contains_key(&wanted) {
+            if let Some(before) = self.sealing {
+                self.retired = Some((before, now));
+            }
+            self.sealing = Some(wanted);
+            self.key_asked = None;
+        }
+        if self.retired.is_some_and(|(_, at)| now.since(at) > KEY_GRACE_MS) {
+            self.retired = None;
+        }
+        let (sealing, retired) = (self.sealing, self.retired.map(|(generation, _)| generation));
+        self.keys.retain(|generation, _| *generation >= wanted || Some(*generation) == sealing || Some(*generation) == retired);
+        let keys = &self.keys;
+        self.sealers.retain(|(generation, _, _), _| keys.contains_key(generation));
+    }
+
+    /// The leader gives the bus a key generation when it owes one: the
+    /// first, and one after a removal. A member that does not hold the
+    /// generation in effect asks for it on its links; when nobody answers
+    /// the leader (every member was restarted, and a key is never on
+    /// disk), it makes the next one.
+    fn keep_a_key(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
+        self.use_the_key_in_effect(now);
+        if !self.wrote_key {
+            return;
+        }
+        let leads = self.leads() && !self.leader_held;
+        if leads && self.state.rekey_owed() {
+            // A removal that is written and not settled is waited for: the
+            // key goes to the members that remain after it.
+            if !self.pending_of_mine(frame::REKEY) && !self.pending_of_mine(frame::REMOVE) {
+                self.rekey(wall_ms, out);
+            }
+            return;
+        }
+        let wanted = self.state.generation();
+        if wanted == Generation::default() || self.sealing == Some(wanted) {
+            return;
+        }
+        let greeted = self.greeted_links();
+        if greeted.is_empty() || self.key_asked.is_some_and(|at| now.since(at) < FETCH_WAIT_MS) {
+            return;
+        }
+        if leads && self.key_asked.is_some() && !self.pending_of_mine(frame::REKEY) {
+            self.rekey(wall_ms, out);
+        } else {
+            for id in greeted {
+                out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::KeyAsk(KeyAsk {})) });
+            }
+        }
+        self.key_asked = Some(now);
+    }
+
+    /// The leader makes the next key generation and says so in its log;
+    /// the key itself goes to the members over their links.
+    fn rekey(&mut self, wall_ms: u64, out: &mut Vec<Out>) {
+        let term = self.state.term();
+        let current = self.state.generation();
+        let next = if current.term == term { Generation { term, n: current.n + 1 } } else { Generation { term, n: 1 } };
+        let key = EpochKey::generate(self.entropy.as_mut());
+        let rekey = Rekey { key_term: next.term, key_generation: next.n, check: key.check().to_vec() };
+        self.hold_key(next, key);
+        self.write(frame::REKEY, &[], None, rekey.encode_to_vec(), wall_ms, out);
+        for id in self.greeted_links() {
+            self.grant(id, out);
+        }
+    }
+
+    // ----- what took effect
+
+    /// Everything that can be told now: the claims that hold and the term
+    /// they make, the leader's state entries that a majority holds, and
+    /// each log's entries in their order.
+    fn progress(&mut self, now: Time, out: &mut Vec<Out>) {
+        loop {
+            let mut moved = self.read_logs(out);
+            moved |= self.follow(now, out);
+            moved |= if self.leads() { self.settle(now, out) } else { self.apply_leader_upto(self.settled_seen, out) };
+            moved |= self.judge(out);
+            if !moved {
+                break;
+            }
+        }
+        self.use_the_key_in_effect(now);
+    }
+
+    /// The leader applies its own entries as far as a majority holds them,
+    /// one at a time: a removal changes who the majority is of.
+    fn settle(&mut self, now: Time, out: &mut Vec<Out>) -> bool {
+        let mut moved = false;
+        loop {
+            let mark = self.majority_mark(now).min(self.durable[self.me]);
+            self.settled = self.settled.max(mark.min(self.state.applied()));
+            if self.state.applied() >= mark {
+                break;
+            }
+            if !self.apply_leader_upto(self.state.applied() + 1, out) {
+                break;
+            }
+            self.settled = self.settled.max(self.state.applied());
+            moved = true;
+        }
+        moved
+    }
+
+    /// Applies the current leader's log up to `limit`, as far as it is on
+    /// disk here.
+    fn apply_leader_upto(&mut self, limit: u64, out: &mut Vec<Out>) -> bool {
+        let leader = self.state.leader();
+        let limit = limit.min(self.durable[leader]);
+        let mut moved = false;
+        while self.state.applied() < limit {
+            let seq = self.state.applied() + 1;
+            let Some(entry) = self.logs[leader].get(seq) else { break };
+            moved = true;
+            match self.state.apply(entry) {
+                Applied::Nothing => {}
+                Applied::Frame(version) => out.push(Out::Event(Event::Frame(version))),
+                Applied::Paused(paused) => out.push(Out::Event(Event::Paused(paused))),
+                Applied::Ended(outcome) => out.push(Out::Event(Event::Ended(outcome))),
+                Applied::Rekeyed { generation, check } => {
+                    if self.keys.get(&generation).is_some_and(|key| key.check().as_slice() != check.as_slice()) {
+                        self.keys.remove(&generation);
+                        self.sealers.retain(|(of, _, _), _| *of != generation);
+                    }
+                    out.push(Out::Event(Event::Rekeyed(generation)));
+                }
+                Applied::Removed(member) => {
+                    self.leaving[member] = false;
+                    self.removing[member] = None;
+                    for id in self.links.iter().filter(|(_, state)| state.member == member).map(|(id, _)| *id).collect::<Vec<_>>() {
+                        self.links.remove(&id);
+                        out.push(Out::LinkClose { link: id, reason: "it is no member any more".to_string() });
+                    }
+                    out.push(Out::Event(Event::Removed(member)));
+                }
+                Applied::Void(why) => out.push(Out::Event(Event::Void { seq, why })),
+            }
+        }
+        moved
+    }
+
+    /// Judges each log's entries in their order, as far as they are on
+    /// disk and can be told.
+    fn judge(&mut self, out: &mut Vec<Out>) -> bool {
+        let mut moved = false;
+        for author in 0..self.n() {
+            while self.judged[author] < self.durable[author] {
+                let seq = self.judged[author] + 1;
+                let Some(entry) = self.logs[author].get(seq) else { break };
+                let kind = entry.body.kind.as_str();
+                if matches!(kind, frame::KEY | frame::CLAIM | frame::GONE) {
+                    // Read where the logs are read; no verdict is theirs.
+                    self.judged[author] = seq;
+                    moved = true;
+                    continue;
+                }
+                let refused = match self.state.verdict(entry) {
+                    Verdict::InEffect => None,
+                    Verdict::Refused(why) => Some(why),
+                    Verdict::NeedsClaim(_) | Verdict::NeedsLeader { .. } => break,
+                };
+                let kind = kind.to_string();
+                // Its kind is what the frame it was written under says.
+                let under = self.state.frame_of(entry.body.frame_version).unwrap_or_else(|| self.state.frame());
+                let work = frame::rule(under, &kind).is_some_and(|rule| rule.class == Class::Work);
+                let mine = entry.body.to.is_empty() || entry.body.to.contains(&(self.me as u32));
+                let leaves = kind == frame::REMOVE
+                    && author != self.state.leader()
+                    && Remove::decode(entry.body.payload.as_slice()).is_ok_and(|remove| remove.member as usize == author);
+                self.judged[author] = seq;
+                moved = true;
+                let entry_ref = at(author, seq);
+                if refused.is_some() {
+                    // An entry the brain was handed, written in a term that
+                    // ended before it: it is not in effect after all.
+                    if self.handed.contains(&(entry_ref.author, seq)) && self.inbox.contains(&entry_ref) {
+                        self.inbox.retain(|owed| *owed != entry_ref);
+                        out.push(Out::Withdrawn(entry_ref));
+                    }
+                } else if kind == frame::VOID {
+                    if !self.state.is_voided() {
+                        self.state.void();
+                        out.push(Out::Event(Event::Ended(Outcome::Voided)));
+                    }
+                } else if leaves {
+                    // A member's own word that it leaves: the leader makes
+                    // it the epoch's.
+                    self.leaving[author] = true;
+                } else if work && mine && author != self.me && self.handed.insert((entry_ref.author, seq)) {
+                    self.inbox.push_back(entry_ref);
+                    if let Some(entry) = self.logs[author].get(seq) {
+                        out.push(Out::Deliver(entry.clone()));
+                    }
+                }
+                out.push(Out::Event(Event::Entry { author, seq, kind, refused }));
+            }
+        }
+        moved
+    }
+}
+
+#[cfg(test)]
+impl Member {
+    /// Writes an entry that no check of this machine's passed: what the
+    /// service of a member that misbehaves would write.
+    pub(crate) fn write_unchecked(&mut self, kind: &str, to: &[usize], payload: Vec<u8>, wall_ms: u64, out: &mut Vec<Out>) -> Option<EntryRef> {
+        self.write(kind, to, None, payload, wall_ms, out)
+    }
+
+    pub(crate) fn holds_key(&self, generation: Generation) -> bool {
+        self.keys.contains_key(&generation)
+    }
+
+    pub(crate) fn heard_on_the_bus(&self, member: usize) -> Option<Time> {
+        self.heard_on_bus[member]
+    }
+
+    pub(crate) fn linked_to(&self, member: usize) -> bool {
+        self.link_to(member).is_some()
+    }
+
+    /// How many entries on disk here have no verdict yet.
+    pub(crate) fn unjudged(&self) -> u64 {
+        (0..self.n()).map(|author| self.durable[author] - self.judged[author]).sum()
+    }
+}

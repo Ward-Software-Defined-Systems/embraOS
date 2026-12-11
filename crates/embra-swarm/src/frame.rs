@@ -50,6 +50,8 @@ const fn work(may_send: Who, expects_answer: bool, max_bytes: usize) -> Rule {
 /// A start's first entry: its bus key, vouched for by the member's
 /// certificate.
 pub const KEY: &str = "key";
+/// A member finds the leader unable, and counts for it no longer.
+pub const GONE: &str = "gone";
 /// The leader of a new term says so.
 pub const CLAIM: &str = "claim";
 /// The frame's next version.
@@ -79,6 +81,7 @@ pub const PROPOSE: &str = "propose";
 /// another thing of it.
 pub const BUILT_IN: &[(&str, Rule)] = &[
     (KEY, state(Who::Any)),
+    (GONE, state(Who::Any)),
     (CLAIM, state(Who::Leader)),
     (RATIFY, state(Who::Leader)),
     (REMOVE, state(Who::Any)),
@@ -266,7 +269,7 @@ mod tests {
         for leaders in [TASK, DECLARE, RATIFY, REKEY, PAUSE, RESUME, CLAIM] {
             assert_eq!(rule(&empty, leaders).map(|r| r.may_send), Some(Who::Leader), "{leaders}");
         }
-        for anyones in [ASK, ANSWER, REPORT, DECLINE, FINDING, POLL, PROPOSE, KEY, VOID, REMOVE] {
+        for anyones in [ASK, ANSWER, REPORT, DECLINE, FINDING, POLL, PROPOSE, KEY, VOID, REMOVE, GONE] {
             assert_eq!(rule(&empty, anyones).map(|r| r.may_send), Some(Who::Any), "{anyones}");
         }
         let answered: Vec<&str> = BUILT_IN.iter().filter(|(_, r)| r.expects_answer).map(|(name, _)| *name).collect();

@@ -1,0 +1,1624 @@
+//! A simulated network: real [`Member`]s, each with a disk in memory, on a
+//! bus and links that lose, delay, repeat and cut what they carry, by a
+//! seed. Time is the world's own and moves from one event to the next, so
+//! a run of minutes takes milliseconds and the same seed gives the same
+//! run.
+//!
+//! What is checked here is what the members agree on in the end, whatever
+//! the network did on the way: one history of terms, the same state, the
+//! same verdict on every entry, and nothing a leader settled lost.
+
+use std::collections::{BTreeMap, HashMap};
+
+use prost::Message as _;
+
+use crate::chain::fake::{self, FakeTrust};
+use crate::chain::voucher_message;
+use crate::charter::test_support::{answer_of, charter_of};
+use crate::charter::{CharterView, Sealed};
+use crate::crypto::{BusKey, Entropy};
+use crate::id::StartId;
+use crate::log::Entry;
+use crate::member::{BrainReport, Event, Identity, LinkId, Member, Out};
+use crate::proto::{BrainState, EntryRef, Envelope, KeyRecord, LinkFrame, SealedCharter, Verdict as Clearance};
+use crate::time::{TICK_MS, Time};
+
+pub(crate) const NAMES: [&str; 5] = ["Embra", "Aspen", "Cerulean", "Delta", "Echo"];
+
+/// The wall clock at the world's start: the middle of 2026.
+const WALL0: u64 = 1_784_505_600_000;
+
+/// SplitMix64: the run's one source of chance, written here so that no
+/// version of a crate changes a run.
+#[derive(Clone)]
+pub(crate) struct Rng(pub u64);
+
+impl Rng {
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number below `n`.
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next() % n }
+    }
+
+    pub(crate) fn chance(&mut self, per_mille: u64) -> bool {
+        self.below(1000) < per_mille
+    }
+
+    fn between(&mut self, range: (u64, u64)) -> u64 {
+        range.0 + self.below(range.1.saturating_sub(range.0) + 1)
+    }
+}
+
+impl Entropy for Rng {
+    fn fill(&mut self, out: &mut [u8]) {
+        for chunk in out.chunks_mut(8) {
+            let bytes = self.next().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+}
+
+enum What {
+    Tick { node: usize, life: u64 },
+    Datagram { to: usize, bytes: Vec<u8> },
+    Frame { to: usize, link: LinkId, frame: LinkFrame },
+    Synced { node: usize, life: u64, author: usize, seq: u64, envelope: Envelope },
+}
+
+/// One machine: the member while its service runs, and what outlives it.
+pub(crate) struct Node {
+    pub(crate) member: Option<Member>,
+    /// What is on disk, by author.
+    pub(crate) disk: Vec<Vec<Envelope>>,
+    /// What the store was handed and has not synced.
+    unsynced: Vec<(usize, Envelope)>,
+    /// What the brain acknowledged: kept by the store.
+    pub(crate) acked: Vec<EntryRef>,
+    /// How often the service was started.
+    pub(crate) life: u64,
+    /// Whether the brain is attached while the service runs.
+    pub(crate) brain: bool,
+    /// Whether the brain acknowledges what it is handed at once.
+    pub(crate) acks: bool,
+    pub(crate) delivered: Vec<Entry>,
+    pub(crate) withdrawn: Vec<EntryRef>,
+    pub(crate) events: Vec<Event>,
+}
+
+pub(crate) struct World {
+    pub(crate) sealed: Sealed,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) now: u64,
+    queue: BTreeMap<(u64, u64), What>,
+    queued: u64,
+    rng: Rng,
+    seed: u64,
+    links: BTreeMap<LinkId, (usize, usize)>,
+    next_link: LinkId,
+    /// When the last frame of a link's direction arrives: a link keeps
+    /// its order.
+    link_clock: HashMap<(LinkId, usize), u64>,
+    sync_clock: Vec<u64>,
+    /// `bus_reach[a][b]`: what `a` sends on the bus arrives at `b`.
+    bus_reach: Vec<Vec<bool>>,
+    /// `link_reach[a][b]`: `a` and `b` can hold a link.
+    link_reach: Vec<Vec<bool>>,
+    /// Whether there is a bus at all.
+    pub(crate) bus: bool,
+    /// Of a thousand datagrams, how many the bus loses, and how many it
+    /// carries twice.
+    pub(crate) loss: u64,
+    pub(crate) twice: u64,
+    /// How long the network takes, in milliseconds: at least and at most.
+    pub(crate) delay: (u64, u64),
+    pub(crate) largest_datagram: usize,
+    /// Every datagram sent, with its sender, while `record` is on.
+    pub(crate) record: bool,
+    pub(crate) datagrams: Vec<(usize, Vec<u8>)>,
+}
+
+/// The charter of `machines` machines, all of which accepted, the first
+/// leading.
+pub(crate) fn sealed_of(machines: usize) -> Sealed {
+    let view = CharterView::read(&charter_of(&NAMES[..machines]).encode_to_vec(), &FakeTrust).unwrap();
+    let acceptances = (0..machines).map(|member| answer_of(&view, member, true, Clearance::Allow)).collect();
+    Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances }, &FakeTrust, 0).unwrap()
+}
+
+impl World {
+    /// `machines` instances in one epoch on a network that loses nothing,
+    /// all started at once with their brains attached.
+    pub(crate) fn new(seed: u64, machines: usize) -> Self {
+        let mut world = Self {
+            sealed: sealed_of(machines),
+            nodes: (0..machines)
+                .map(|_| Node {
+                    member: None,
+                    disk: vec![Vec::new(); machines],
+                    unsynced: Vec::new(),
+                    acked: Vec::new(),
+                    life: 0,
+                    brain: true,
+                    acks: true,
+                    delivered: Vec::new(),
+                    withdrawn: Vec::new(),
+                    events: Vec::new(),
+                })
+                .collect(),
+            now: 0,
+            queue: BTreeMap::new(),
+            queued: 0,
+            rng: Rng(seed),
+            seed,
+            links: BTreeMap::new(),
+            next_link: 1,
+            link_clock: HashMap::new(),
+            sync_clock: vec![0; machines],
+            bus_reach: vec![vec![true; machines]; machines],
+            link_reach: vec![vec![true; machines]; machines],
+            bus: true,
+            loss: 0,
+            twice: 0,
+            delay: (1, 5),
+            largest_datagram: 0,
+            record: false,
+            datagrams: Vec::new(),
+        };
+        for node in 0..machines {
+            world.start(node);
+        }
+        world
+    }
+
+    pub(crate) fn machines(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn wall(&self) -> u64 {
+        WALL0 + self.now
+    }
+
+    pub(crate) fn time(&self) -> Time {
+        Time(self.now)
+    }
+
+    fn schedule(&mut self, at: u64, what: What) {
+        self.queued += 1;
+        self.queue.insert((at, self.queued), what);
+    }
+
+    pub(crate) fn is_up(&self, node: usize) -> bool {
+        self.nodes[node].member.is_some()
+    }
+
+    /// The member of a machine whose service runs.
+    pub(crate) fn member(&self, node: usize) -> &Member {
+        self.nodes[node].member.as_ref().expect("the service runs")
+    }
+
+    /// Starts a machine's service: a new start, with what is on its disk.
+    pub(crate) fn start(&mut self, node: usize) {
+        assert!(!self.is_up(node), "the service runs already");
+        let life = self.nodes[node].life + 1;
+        self.nodes[node].life = life;
+        let name = self.sealed.view.name(node).to_string();
+        let start = (node as u64 + 1) * 1_000_000 + life;
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&start.to_le_bytes());
+        seed[8..16].copy_from_slice(&self.seed.to_le_bytes());
+        let bus = BusKey::from_seed(&seed);
+        let leaf = fake::leaf(&name, start);
+        let key = KeyRecord {
+            start_id: start,
+            bus_public_key: bus.public().to_vec(),
+            voucher: fake::sign(&leaf, &voucher_message(&self.sealed.view.epoch, StartId(start), &bus.public())),
+            leaf_certificate: leaf,
+            charter_sha256: self.sealed.view.sha256.to_vec(),
+        };
+        let identity = Identity { member: node, start: StartId(start), bus, key };
+        let entropy = Rng(self.seed ^ start.wrapping_mul(0x5851_F42D_4C95_7F2D));
+        let mut member =
+            Member::new(self.sealed.clone(), identity, self.nodes[node].disk.clone(), &self.nodes[node].acked, Box::new(FakeTrust), Box::new(entropy));
+        if self.nodes[node].brain {
+            member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }));
+        }
+        self.nodes[node].member = Some(member);
+        self.schedule(self.now, What::Tick { node, life });
+    }
+
+    /// Stops a machine's service as a crash does. What its store had not
+    /// synced is lost, or is on disk after all (`synced`).
+    pub(crate) fn crash(&mut self, node: usize, synced: bool) {
+        let unsynced = std::mem::take(&mut self.nodes[node].unsynced);
+        if synced {
+            for (author, envelope) in unsynced {
+                self.nodes[node].disk[author].push(envelope);
+            }
+        }
+        self.nodes[node].member = None;
+        self.nodes[node].life += 1;
+        let gone: Vec<LinkId> = self.links.iter().filter(|(_, ends)| ends.0 == node || ends.1 == node).map(|(id, _)| *id).collect();
+        for id in gone {
+            self.drop_link(id);
+        }
+    }
+
+    /// Attaches or detaches a machine's brain.
+    pub(crate) fn set_brain(&mut self, node: usize, attached: bool) {
+        self.nodes[node].brain = attached;
+        if let Some(member) = self.nodes[node].member.as_mut() {
+            member.set_brain(attached.then_some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }));
+        }
+    }
+
+    // ----- the network
+
+    fn drop_link(&mut self, id: LinkId) {
+        if let Some((a, b)) = self.links.remove(&id) {
+            for end in [a, b] {
+                if let Some(member) = self.nodes[end].member.as_mut() {
+                    member.link_down(id);
+                }
+            }
+        }
+    }
+
+    fn drop_links_that_cannot_be(&mut self) {
+        let gone: Vec<LinkId> =
+            self.links.iter().filter(|(_, (a, b))| !self.link_reach[*a][*b] || !self.link_reach[*b][*a]).map(|(id, _)| *id).collect();
+        for id in gone {
+            self.drop_link(id);
+        }
+    }
+
+    /// Nothing passes between `a` and `b`, on the bus or on a link.
+    pub(crate) fn cut(&mut self, a: usize, b: usize) {
+        self.cut_bus(a, b);
+        self.cut_link(a, b);
+    }
+
+    pub(crate) fn cut_bus(&mut self, a: usize, b: usize) {
+        self.bus_reach[a][b] = false;
+        self.bus_reach[b][a] = false;
+    }
+
+    pub(crate) fn cut_link(&mut self, a: usize, b: usize) {
+        self.link_reach[a][b] = false;
+        self.link_reach[b][a] = false;
+        self.drop_links_that_cannot_be();
+    }
+
+    /// What `from` sends on the bus no longer arrives at `to`; the other
+    /// direction stays.
+    pub(crate) fn cut_bus_one_way(&mut self, from: usize, to: usize) {
+        self.bus_reach[from][to] = false;
+    }
+
+    pub(crate) fn heal(&mut self, a: usize, b: usize) {
+        for reach in [&mut self.bus_reach, &mut self.link_reach] {
+            reach[a][b] = true;
+            reach[b][a] = true;
+        }
+    }
+
+    pub(crate) fn heal_all(&mut self) {
+        for a in 0..self.machines() {
+            for b in 0..self.machines() {
+                self.heal(a, b);
+            }
+        }
+    }
+
+    /// Cuts `node` off from every other machine.
+    pub(crate) fn isolate(&mut self, node: usize) {
+        for other in (0..self.machines()).filter(|other| *other != node) {
+            self.cut(node, other);
+        }
+    }
+
+    /// The machines of each group reach each other and no machine of
+    /// another group.
+    pub(crate) fn partition(&mut self, groups: &[&[usize]]) {
+        self.heal_all();
+        for a in 0..self.machines() {
+            for b in 0..a {
+                let together = groups.iter().any(|group| group.contains(&a) && group.contains(&b));
+                if !together {
+                    self.cut(a, b);
+                }
+            }
+        }
+    }
+
+    // ----- the run
+
+    /// Does what a member asked for, and what that makes others ask for.
+    fn act(&mut self, node: usize, outs: Vec<Out>) {
+        let mut todo: Vec<(usize, Out)> = outs.into_iter().map(|out| (node, out)).collect();
+        todo.reverse();
+        while let Some((node, out)) = todo.pop() {
+            match out {
+                Out::Datagram(bytes) => {
+                    self.largest_datagram = self.largest_datagram.max(bytes.len());
+                    if self.record {
+                        self.datagrams.push((node, bytes.clone()));
+                    }
+                    if !self.bus {
+                        continue;
+                    }
+                    for to in (0..self.machines()).filter(|to| *to != node) {
+                        if !self.bus_reach[node][to] || self.rng.chance(self.loss) {
+                            continue;
+                        }
+                        let copies = if self.rng.chance(self.twice) { 2 } else { 1 };
+                        for _ in 0..copies {
+                            let at = self.now + self.rng.between(self.delay);
+                            self.schedule(at, What::Datagram { to, bytes: bytes.clone() });
+                        }
+                    }
+                }
+                Out::Dial(to) => {
+                    let linked = self.links.values().any(|ends| *ends == (node, to) || *ends == (to, node));
+                    if linked || !self.is_up(to) || !self.link_reach[node][to] || !self.link_reach[to][node] {
+                        continue;
+                    }
+                    let id = self.next_link;
+                    self.next_link += 1;
+                    self.links.insert(id, (node, to));
+                    let now = self.time();
+                    for (end, peer) in [(node, to), (to, node)] {
+                        let mut outs = Vec::new();
+                        if let Some(member) = self.nodes[end].member.as_mut() {
+                            member.link_up(now, id, peer, &mut outs);
+                        }
+                        todo.extend(outs.into_iter().rev().map(|out| (end, out)));
+                    }
+                }
+                Out::LinkSend { link, frame } => {
+                    let Some((a, b)) = self.links.get(&link).copied() else { continue };
+                    let to = if a == node { b } else { a };
+                    let earliest = self.now + self.rng.between(self.delay);
+                    let clock = self.link_clock.entry((link, to)).or_insert(0);
+                    *clock = earliest.max(*clock);
+                    let at = *clock;
+                    self.schedule(at, What::Frame { to, link, frame });
+                }
+                Out::LinkClose { link, .. } => self.drop_link(link),
+                Out::Persist { author, seq, envelope } => {
+                    self.nodes[node].unsynced.push((author, envelope.clone()));
+                    let at = (self.now + self.rng.between((1, 3))).max(self.sync_clock[node]);
+                    self.sync_clock[node] = at;
+                    let life = self.nodes[node].life;
+                    self.schedule(at, What::Synced { node, life, author, seq, envelope });
+                }
+                Out::Deliver(entry) => {
+                    let at = EntryRef { author: entry.body.author, seq: entry.body.seq };
+                    self.nodes[node].delivered.push(entry);
+                    if self.nodes[node].acks {
+                        self.ack(node, at);
+                    }
+                }
+                Out::Withdrawn(at) => self.nodes[node].withdrawn.push(at),
+                Out::Event(event) => self.nodes[node].events.push(event),
+            }
+        }
+    }
+
+    /// The brain of `node` acknowledges an entry it was handed.
+    pub(crate) fn ack(&mut self, node: usize, at: EntryRef) {
+        self.nodes[node].acked.push(at);
+        if let Some(member) = self.nodes[node].member.as_mut() {
+            member.ack(at);
+        }
+    }
+
+    /// Calls a member, and does what it asks for.
+    pub(crate) fn with<R>(&mut self, node: usize, call: impl FnOnce(&mut Member, u64, &mut Vec<Out>) -> R) -> R {
+        let wall = self.wall();
+        let mut outs = Vec::new();
+        let result = call(self.nodes[node].member.as_mut().expect("the service runs"), wall, &mut outs);
+        self.act(node, outs);
+        result
+    }
+
+    /// One message of the work from `node`'s intelligence.
+    pub(crate) fn send(&mut self, node: usize, kind: &str, to: &[usize], payload: &[u8]) -> Result<EntryRef, String> {
+        self.with(node, |member, wall, outs| member.send(wall, kind, to, None, payload.to_vec(), outs))
+    }
+
+    /// Hands `node` a datagram as the bus would. Returns whether it was
+    /// taken.
+    pub(crate) fn inject(&mut self, node: usize, bytes: &[u8]) -> bool {
+        let now = self.time();
+        self.with(node, |member, _, outs| member.datagram(now, bytes, outs))
+    }
+
+    fn step(&mut self) {
+        let Some(((at, _), what)) = self.queue.pop_first() else { return };
+        self.now = at;
+        let (now, wall) = (self.time(), self.wall());
+        let mut outs = Vec::new();
+        let node = match what {
+            What::Tick { node, life } => {
+                if self.nodes[node].life != life {
+                    return;
+                }
+                let Some(member) = self.nodes[node].member.as_mut() else { return };
+                member.tick(now, wall, &mut outs);
+                self.schedule(at + TICK_MS, What::Tick { node, life });
+                node
+            }
+            What::Datagram { to, bytes } => {
+                let Some(member) = self.nodes[to].member.as_mut() else { return };
+                member.datagram(now, &bytes, &mut outs);
+                to
+            }
+            What::Frame { to, link, frame } => {
+                if !self.links.contains_key(&link) {
+                    return;
+                }
+                let Some(member) = self.nodes[to].member.as_mut() else { return };
+                member.link_frame(now, link, frame, &mut outs);
+                to
+            }
+            What::Synced { node, life, author, seq, envelope } => {
+                if self.nodes[node].life != life {
+                    return;
+                }
+                let place = self.nodes[node].unsynced.iter().position(|(of, held)| *of == author && *held == envelope);
+                if let Some(place) = place {
+                    self.nodes[node].unsynced.remove(place);
+                }
+                assert_eq!(self.nodes[node].disk[author].len() as u64 + 1, seq, "a log is stored in its order");
+                self.nodes[node].disk[author].push(envelope);
+                let Some(member) = self.nodes[node].member.as_mut() else { return };
+                member.persisted(now, author, seq, &mut outs);
+                node
+            }
+        };
+        self.act(node, outs);
+    }
+
+    /// Lets `ms` milliseconds pass.
+    pub(crate) fn run(&mut self, ms: u64) {
+        let until = self.now + ms;
+        while self.queue.first_key_value().is_some_and(|((at, _), _)| *at <= until) {
+            self.step();
+        }
+        self.now = until;
+    }
+
+    /// Lets time pass until `done`, for `ms` milliseconds at most. Returns
+    /// whether it came about.
+    pub(crate) fn run_until(&mut self, ms: u64, mut done: impl FnMut(&World) -> bool) -> bool {
+        let until = self.now + ms;
+        loop {
+            if done(self) {
+                return true;
+            }
+            if !self.queue.first_key_value().is_some_and(|((at, _), _)| *at <= until) {
+                self.now = until;
+                return done(self);
+            }
+            self.step();
+        }
+    }
+
+    // ----- what a test asks
+
+    /// The machines whose service runs.
+    pub(crate) fn up(&self) -> Vec<usize> {
+        (0..self.machines()).filter(|node| self.is_up(*node)).collect()
+    }
+
+    /// The machine that leads, as every running machine has it; `None`
+    /// while they differ.
+    pub(crate) fn leader(&self) -> Option<usize> {
+        let mut leaders = self.up().into_iter().map(|node| (self.member(node).state().term(), self.member(node).state().leader()));
+        let first = leaders.next()?;
+        leaders.all(|other| other == first).then_some(first.1)
+    }
+
+    /// The last verdict `node` reached on an entry: `None` while it has
+    /// none, `Some(None)` in effect, `Some(Some(why))` refused.
+    pub(crate) fn verdict(&self, node: usize, at: EntryRef) -> Option<Option<String>> {
+        self.nodes[node].events.iter().rev().find_map(|event| match event {
+            Event::Entry { author, seq, refused, .. } if *author == at.author as usize && *seq == at.seq => Some(refused.clone()),
+            _ => None,
+        })
+    }
+
+    /// Whether `node` was handed the entry.
+    pub(crate) fn was_handed(&self, node: usize, at: EntryRef) -> bool {
+        self.nodes[node].delivered.iter().any(|entry| entry.body.author == at.author && entry.body.seq == at.seq)
+    }
+
+    /// Whether the running machines hold the same logs and have the same
+    /// state.
+    pub(crate) fn agree(&self) -> bool {
+        let up = self.up();
+        let Some(first) = up.first() else { return true };
+        up.iter().all(|node| self.member(*node).heads() == self.member(*first).heads() && self.member(*node).state() == self.member(*first).state())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame;
+    use crate::id::Generation;
+    use crate::proto::{Frame, KindDecl, Outcome, Sender};
+    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, HEARD_WITHIN_MS, LEASE_MS};
+
+    const FIRST_KEY: Generation = Generation { term: 1, n: 1 };
+
+    /// A world whose members have met, hold the bus's first key and agree.
+    fn settled_world(seed: u64, machines: usize) -> World {
+        let mut world = World::new(seed, machines);
+        let ready = world.run_until(10_000, |world| world.agree() && world.up().iter().all(|node| world.member(*node).sealing() == Some(FIRST_KEY)));
+        assert!(ready, "the members meet and the leader gives the bus its first key");
+        world
+    }
+
+    fn refusal(world: &World, node: usize, at: EntryRef) -> String {
+        world.verdict(node, at).flatten().unwrap_or_else(|| panic!("machine {node} refused {at:?}"))
+    }
+
+    /// Every member starts with its key, the leader gives the bus its
+    /// first key generation once a majority holds the entry that says so,
+    /// and from then on the members hear each other on the bus.
+    #[test]
+    fn the_members_meet_and_the_leader_gives_the_bus_its_first_key() {
+        let mut world = settled_world(1, 3);
+        assert_eq!(world.leader(), Some(0));
+        for node in 0..3 {
+            let member = world.member(node);
+            assert_eq!(member.heads(), &[2, 1, 1], "the leader's key and its key generation; a key each");
+            assert_eq!((member.state().term(), member.state().generation()), (1, FIRST_KEY));
+            assert!(!member.state().rekey_owed());
+            for other in (0..3).filter(|other| *other != node) {
+                assert!(member.hears(other, world.time()), "{node} hears {other}");
+                assert!(member.linked_to(other));
+            }
+        }
+        world.run(3_000);
+        for node in 0..3 {
+            for other in (0..3).filter(|other| *other != node) {
+                assert!(world.member(node).heard_on_the_bus(other).is_some(), "{node} hears {other} on the bus");
+            }
+        }
+    }
+
+    /// The leader's task reaches the member it names and nobody else's
+    /// intelligence; the member's report reaches the leader. Every member
+    /// holds both and has them in effect.
+    #[test]
+    fn a_task_reaches_the_member_it_names_and_its_report_the_leader() {
+        let mut world = settled_world(2, 3);
+        let task = world.send(0, frame::TASK, &[1], b"compare the two archives").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, task));
+        assert!(!world.was_handed(2, task), "it names the second machine alone");
+        let report = world.with(1, |member, wall, outs| member.send(wall, frame::REPORT, &[0], Some(task), b"they differ in three places".to_vec(), outs)).unwrap();
+        world.run(500);
+        assert!(world.was_handed(0, report));
+        assert_eq!(world.nodes[0].delivered.last().unwrap().body.re, Some(task));
+        for node in 0..3 {
+            assert_eq!(world.verdict(node, task), Some(None), "in effect at {node}");
+            assert_eq!(world.verdict(node, report), Some(None));
+        }
+        assert!(world.run_until(3_000, |world| world.agree()));
+    }
+
+    /// Only the term's leader sends a task: one from another member is
+    /// refused where it is sent, and one that a misbehaving service wrote
+    /// all the same is stored by every member, refused by each, and handed
+    /// to nobody's intelligence.
+    #[test]
+    fn a_task_from_a_member_that_is_not_the_leader_is_refused() {
+        let mut world = settled_world(3, 3);
+        assert_eq!(world.send(1, frame::TASK, &[2], b"do this").unwrap_err(), "the kind \"task\" is the leader's, and this instance does not lead");
+
+        let crafted = world.with(1, |member, wall, outs| member.write_unchecked(frame::TASK, &[2], b"do this".to_vec(), wall, outs)).unwrap();
+        world.run(500);
+        for node in 0..3 {
+            assert_eq!(world.member(node).heads()[1], crafted.seq, "stored at {node}: the chain needs it");
+            assert_eq!(refusal(&world, node, crafted), "the kind \"task\" is the leader's, and its author did not lead term 1");
+        }
+        assert!(!world.was_handed(2, crafted));
+        // The service's own kinds are not the intelligence's to send.
+        assert_eq!(world.send(0, frame::REKEY, &[], b"").unwrap_err(), "the kind \"rekey\" is the service's own, and no message of the work");
+        assert_eq!(world.send(1, frame::CLAIM, &[], b"").unwrap_err(), "the kind \"claim\" is the service's own, and no message of the work");
+    }
+
+    /// A kind the frame does not declare is refused where it is sent, and
+    /// by every member when a service wrote it all the same. Once the
+    /// leader ratified a frame that declares it, any member sends it.
+    #[test]
+    fn an_envelope_of_a_kind_the_frame_does_not_declare_is_refused() {
+        let mut world = settled_world(4, 3);
+        assert_eq!(world.send(1, "challenge", &[], b"that finding is wrong").unwrap_err(), "the frame's version 0 declares no kind \"challenge\"");
+        let crafted = world.with(1, |member, wall, outs| member.write_unchecked("challenge", &[], b"that finding is wrong".to_vec(), wall, outs)).unwrap();
+        world.run(500);
+        for node in 0..3 {
+            assert_eq!(refusal(&world, node, crafted), "the frame's version 0 declares no kind \"challenge\"");
+        }
+        assert!(world.nodes[0].delivered.is_empty() && world.nodes[2].delivered.is_empty());
+
+        let challenge = KindDecl {
+            name: "challenge".to_string(),
+            may_send: Sender::Any as i32,
+            expects_answer: true,
+            max_bytes: 4096,
+            meaning: "A finding is disputed: its author answers.".to_string(),
+            ordinal: 0,
+            by: 1,
+        };
+        let next = Frame { version: 0, terms: Vec::new(), kinds: vec![challenge] };
+        assert_eq!(
+            world.with(1, |member, wall, outs| member.ratify(wall, None, next.clone(), outs)).unwrap_err(),
+            "the kind \"ratify\" is the leader's, and this instance does not lead"
+        );
+        world.with(0, |member, wall, outs| member.ratify(wall, None, next, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.member(node).state().current().frame == 1)), "the frame's next version takes effect");
+        assert_eq!(world.member(2).state().frame().kinds[0].ordinal, 1, "the leader numbered the new kind");
+
+        let sent = world.send(1, "challenge", &[], b"that finding is wrong").unwrap();
+        world.run(500);
+        assert!(world.was_handed(0, sent) && world.was_handed(2, sent), "a message to nobody by name is every member's");
+        assert_eq!(world.verdict(2, sent), Some(None));
+        assert_eq!(refusal(&world, 2, crafted), "the frame's version 0 declares no kind \"challenge\"", "what was written before it was declared stays refused");
+    }
+
+    /// A leader's state entry takes effect once a majority holds it. Cut
+    /// off from every member the leader pauses the epoch: nothing is
+    /// paused, there or anywhere. With the members back it is, everywhere.
+    #[test]
+    fn a_state_entry_takes_effect_once_a_majority_holds_it() {
+        let mut world = settled_world(5, 3);
+        world.isolate(0);
+        let pause = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        world.run(3_000);
+        assert_eq!(world.member(0).heads()[0], pause.seq, "written and on disk");
+        assert!(world.member(0).settled() < pause.seq);
+        assert!((0..3).all(|node| !world.member(node).state().current().paused), "the leader alone is no majority");
+
+        world.heal_all();
+        assert!(world.run_until(5_000, |world| (0..3).all(|node| world.member(node).state().current().paused)), "paused once a majority holds the entry");
+        assert_eq!(world.member(0).settled(), pause.seq);
+        assert_eq!(world.send(1, frame::FINDING, &[], b"text").unwrap_err(), "the epoch's work was paused there");
+        world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| !world.member(node).state().current().paused)));
+        world.send(1, frame::FINDING, &[], b"text").unwrap();
+    }
+
+    /// When the leader is gone the members that remain say so, each in its
+    /// own log and once it has not heard the leader for the wait; the next
+    /// machine in the order claims the next term on their word, and the
+    /// work goes on under it.
+    #[test]
+    fn the_next_member_in_the_order_takes_over_when_a_majority_finds_the_leader_gone() {
+        let mut world = settled_world(6, 3);
+        let before = world.send(0, frame::TASK, &[2], b"count the entries").unwrap();
+        world.run(1_000);
+        world.crash(0, true);
+        let down_at = world.now;
+
+        world.run(HEARD_WITHIN_MS + FAILOVER_AFTER_MS - 1_000);
+        assert_eq!((world.member(1).state().term(), world.member(1).promised()), (1, 0), "nobody says so before the wait is over");
+        assert!(world.run_until(5_000, |world| world.member(1).leads() && world.member(2).state().term() == 2), "the second machine leads term 2");
+        assert!(world.now - down_at < HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 2_000, "{} ms after the leader went", world.now - down_at);
+        for node in [1, 2] {
+            let member = world.member(node);
+            assert_eq!((member.state().leader(), member.promised()), (1, 1));
+            assert_eq!(member.state().fence(1), Some(before.seq), "the first leader's log ends with its task");
+            assert!(world.nodes[node].events.contains(&Event::Gone { member: 1, upto: 1 }) && world.nodes[node].events.contains(&Event::Gone { member: 2, upto: 1 }));
+            assert!(world.nodes[node].events.contains(&Event::Term { term: 2, leader: 1 }));
+            assert_eq!(world.verdict(node, before), Some(None), "what the first leader sent inside its fence stays in effect");
+        }
+        assert!(!world.nodes[1].events.contains(&Event::Rebuilt) && !world.nodes[2].events.contains(&Event::Rebuilt));
+
+        let task = world.send(1, frame::TASK, &[2], b"and compare them").unwrap();
+        world.run(500);
+        assert!(world.was_handed(2, task));
+        assert_eq!(world.send(2, frame::TASK, &[1], b"no").unwrap_err(), "the kind \"task\" is the leader's, and this instance does not lead");
+    }
+
+    /// A member that is cut off from the others says nothing: it is the
+    /// one that is gone. The others take over without it; and in a
+    /// partition without a majority on either side nobody does.
+    #[test]
+    fn without_a_majority_nobody_takes_over() {
+        let mut world = settled_world(7, 3);
+        world.isolate(2);
+        world.run(60_000);
+        assert_eq!((world.member(2).state().term(), world.member(2).promised()), (1, 0), "the member that is cut off says nothing");
+        assert_eq!((world.member(0).state().term(), world.member(1).promised()), (1, 0), "the others hear their leader");
+        assert!(world.member(0).leads() && !world.member(0).is_held());
+
+        // Five machines, the leader with one member and three by themselves, each alone.
+        let mut world = settled_world(8, 5);
+        world.partition(&[&[0, 1], &[2], &[3], &[4]]);
+        world.run(90_000);
+        for node in 0..5 {
+            assert_eq!((world.member(node).state().term(), world.member(node).promised()), (1, 0), "machine {node}");
+        }
+        assert!(world.member(0).is_held(), "the leader counts two of five and sends nothing a leader alone may send");
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| !world.member(0).is_held() && world.agree()));
+        assert_eq!(world.leader(), Some(0));
+    }
+
+    /// Two members never take over by themselves: with the leader gone the
+    /// other is no majority. The operator promotes it, and when the first
+    /// machine is back it follows.
+    #[test]
+    fn two_members_never_take_over_by_themselves_and_the_operator_can_promote_one() {
+        let mut world = settled_world(9, 2);
+        world.crash(0, true);
+        world.run(120_000);
+        assert_eq!((world.member(1).state().term(), world.member(1).promised()), (1, 0));
+        assert!(!world.nodes[1].events.iter().any(|event| matches!(event, Event::Gone { .. })));
+
+        let claim = world.with(1, |member, wall, outs| member.promote(wall, outs)).unwrap();
+        assert!(world.run_until(1_000, |world| world.member(1).leads()), "the operator's word is enough");
+        assert_eq!(world.member(1).state().term(), 2);
+        assert_eq!(world.with(1, |member, wall, outs| member.promote(wall, outs)).unwrap_err(), "this instance leads already");
+        world.run(LEASE_MS + 1_000);
+        assert!(world.member(1).is_held(), "alone it sends nothing a leader alone may send");
+
+        world.start(0);
+        assert!(world.run_until(10_000, |world| world.agree() && !world.member(1).is_held()), "the first machine follows");
+        assert_eq!((world.member(0).state().term(), world.member(0).state().leader()), (2, 1));
+        assert_eq!(world.verdict(0, claim), Some(None));
+        let task = world.send(1, frame::TASK, &[0], b"carry on").unwrap();
+        world.run(500);
+        assert!(world.was_handed(0, task));
+    }
+
+    /// With two members and both services running, the leader's brain
+    /// away is something both of them see: the leader's own service says
+    /// so, the two are the majority, and the other member takes over.
+    #[test]
+    fn two_members_agree_that_the_leaders_brain_is_away() {
+        let mut world = settled_world(32, 2);
+        world.set_brain(0, false);
+        assert!(world.run_until(30_000, |world| world.agree() && world.leader() == Some(1)));
+        assert!(world.nodes[1].events.contains(&Event::Gone { member: 0, upto: 1 }) && world.nodes[1].events.contains(&Event::Gone { member: 1, upto: 1 }));
+        let task = world.send(1, frame::TASK, &[0], b"when your brain is back").unwrap();
+        world.run(500);
+        assert_eq!(world.verdict(0, task), Some(None));
+    }
+
+    /// A leader that counts no majority for the length of its lease sends
+    /// nothing a leader alone may send, well before anyone takes over.
+    /// What it sent before that and nobody held is past the next term's
+    /// fence: when the leader is back it follows, and every member,
+    /// itself among them, has that task as not in effect.
+    #[test]
+    fn a_leader_that_hears_no_majority_sends_no_task() {
+        let mut world = settled_world(10, 3);
+        world.isolate(0);
+        world.run(2_000);
+        let lost = world.send(0, frame::TASK, &[1], b"nobody will hold this").unwrap();
+        world.run(HEARD_WITHIN_MS + LEASE_MS);
+        assert!(world.member(0).is_held());
+        assert!(world.nodes[0].events.contains(&Event::LeaderHeld(true)));
+        assert_eq!(
+            world.send(0, frame::TASK, &[1], b"nor this").unwrap_err(),
+            "this instance leads and counts no majority of the members: it sends nothing a leader alone may send until it does"
+        );
+        world.send(0, frame::FINDING, &[], b"what any member may send it still writes").unwrap();
+
+        assert!(world.run_until(30_000, |world| world.member(1).leads()), "the others take over");
+        assert_eq!(world.member(0).state().term(), 1, "the first leader does not know yet");
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| world.agree() && world.leader() == Some(1)), "a leader that returns sees the higher term and steps down");
+        assert!(!world.member(0).leads() && !world.member(0).is_held());
+        assert_eq!(world.nodes[0].events.iter().filter(|event| matches!(event, Event::LeaderHeld(_))).collect::<Vec<_>>(), [&Event::LeaderHeld(true), &Event::LeaderHeld(false)]);
+        for node in 0..3 {
+            assert_eq!(refusal(&world, node, lost), "its author led term 1, and wrote it after that term's log ended for the epoch", "machine {node}");
+        }
+        assert!(!world.was_handed(1, lost));
+        assert_eq!(world.send(0, frame::TASK, &[1], b"no").unwrap_err(), "the kind \"task\" is the leader's, and this instance does not lead");
+    }
+
+    /// A leader that was stopped and comes back finds the later term in
+    /// its peers' logs before it writes anything, and follows.
+    #[test]
+    fn a_leader_that_returns_sees_the_higher_term_and_steps_down() {
+        let mut world = settled_world(11, 3);
+        world.crash(0, true);
+        assert!(world.run_until(40_000, |world| world.member(1).leads() && world.member(2).state().term() == 2));
+        world.start(0);
+        assert!(world.run_until(10_000, |world| world.agree() && world.member(0).sealing() == Some(FIRST_KEY)), "it follows and is handed the bus's key");
+        assert_eq!((world.member(0).state().term(), world.member(0).state().leader()), (2, 1));
+        assert!(world.nodes[0].events.contains(&Event::Term { term: 2, leader: 1 }));
+        let finding = world.send(0, frame::FINDING, &[], b"back").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, finding) && world.was_handed(2, finding));
+        // The order goes on from the term in effect: the third machine is next.
+        world.crash(1, true);
+        assert!(world.run_until(40_000, |world| world.member(2).leads() && world.member(0).state().term() == 3));
+    }
+
+    /// When the next machine in the order is gone as well, the one after
+    /// it takes over, a step later, with the term that is its own.
+    #[test]
+    fn the_member_after_the_next_takes_over_when_the_next_is_gone_too() {
+        let mut world = settled_world(12, 5);
+        world.crash(0, true);
+        world.crash(1, true);
+        let down_at = world.now;
+        assert!(world.run_until(60_000, |world| world.member(2).leads()), "the third machine leads");
+        let took = world.now - down_at;
+        let a_step_later = FAILOVER_AFTER_MS + FAILOVER_STEP_MS..HEARD_WITHIN_MS + FAILOVER_AFTER_MS + FAILOVER_STEP_MS + 2_000;
+        assert!(a_step_later.contains(&took), "{took} ms");
+        assert!(world.run_until(2_000, |world| world.agree()));
+        assert_eq!((world.member(4).state().term(), world.member(4).state().leader()), (3, 2), "term 2 is the second machine's and was never claimed");
+        assert_eq!(world.member(3).state().former_leaders(), [(1, 0), (3, 2)]);
+    }
+
+    /// A member whose brain is away is no leader: when the leader's brain
+    /// does not come back the others, and the leader's own service, say
+    /// so, and the next machine takes over. The machine itself stays a
+    /// member and follows.
+    #[test]
+    fn a_leader_whose_brain_is_away_gives_way() {
+        let mut world = settled_world(13, 3);
+        world.set_brain(0, false);
+        assert!(world.run_until(40_000, |world| world.agree() && world.leader() == Some(1)));
+        assert!(world.nodes[1].events.contains(&Event::Gone { member: 0, upto: 1 }), "the leader's own service said so too");
+        assert_eq!(world.member(0).state().term(), 2);
+        // A machine whose brain is away claims nothing: the next term skips it.
+        world.set_brain(2, false);
+        world.crash(1, true);
+        world.run(90_000);
+        assert_eq!(world.member(0).state().term(), 2, "the first machine's brain is away, and so is the third's");
+        world.set_brain(0, true);
+        assert!(world.run_until(40_000, |world| world.member(0).leads() && world.member(2).state().term() == 4), "term 3 was the third machine's; the first takes term 4");
+    }
+
+    /// A member that said the leader is gone counts for that leader no
+    /// longer: what the leader writes afterwards is not settled by what
+    /// that member holds of it, however much it holds.
+    #[test]
+    fn a_member_that_said_the_leader_is_gone_counts_for_that_leader_no_longer() {
+        let mut world = settled_world(14, 3);
+        // The leader's brain is away, and the second machine's too: the
+        // first to take over would be the third, a step later.
+        world.set_brain(0, false);
+        world.set_brain(1, false);
+        assert!(world.run_until(30_000, |world| (0..3).all(|node| world.member(node).promised() == 1)), "every member says the leader is gone");
+        assert!(world.member(0).leads() && !world.member(0).is_held(), "its lease has not run out");
+        let pause = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        world.run(3_000);
+        assert!((0..3).all(|node| world.member(node).heads()[0] == pause.seq), "every member holds the entry");
+        assert!(world.member(0).settled() < pause.seq, "and none of them counts");
+        assert!((0..3).all(|node| !world.member(node).state().current().paused));
+        assert_eq!(world.member(2).state().term(), 1);
+        // The third machine takes over and holds the entry: it is inside
+        // the fence, and in effect in the term that follows.
+        assert!(world.run_until(20_000, |world| world.agree() && world.leader() == Some(2)));
+        assert!(world.member(1).state().current().paused);
+        assert!(world.member(1).state().fence(1) >= Some(pause.seq));
+    }
+
+    /// On a network where two members cannot reach each other and both
+    /// reach a third (two wireless clients an access point keeps apart),
+    /// the member that never hears the leader says nothing, since the
+    /// member it does hear hears the leader. The work passes through the
+    /// third.
+    #[test]
+    fn a_member_that_cannot_reach_the_leader_stays_while_the_others_hear_it() {
+        let mut world = World::new(15, 3);
+        world.cut(0, 2);
+        assert!(world.run_until(20_000, |world| world.agree() && (0..3).all(|node| world.member(node).sealing() == Some(FIRST_KEY))));
+        world.run(60_000);
+        assert!(!world.member(2).hears(0, world.time()) && !world.member(2).linked_to(0));
+        assert_eq!((world.member(2).state().term(), world.member(2).promised()), (1, 0));
+        assert!(world.member(0).leads() && !world.member(0).is_held());
+        let task = world.send(0, frame::TASK, &[2], b"through the second machine").unwrap();
+        assert!(world.run_until(8_000, |world| world.was_handed(2, task)), "fetched from the member that holds it");
+        let report = world.send(2, frame::REPORT, &[0], b"done").unwrap();
+        assert!(world.run_until(8_000, |world| world.was_handed(0, report)));
+    }
+
+    /// The operator promotes a member that was cut off while the leader
+    /// went on with the others. Its claim is of the highest term, so every
+    /// member follows it; what the leader settled meanwhile is past the
+    /// claim's fence and not in effect, and the members that had it judge
+    /// every entry again.
+    #[test]
+    fn the_operators_promotion_of_a_member_that_was_cut_off_is_followed_by_all() {
+        let mut world = settled_world(16, 3);
+        world.isolate(2);
+        let pause = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(world.run_until(5_000, |world| world.member(0).state().current().paused && world.member(1).state().current().paused));
+        let claim = world.with(2, |member, wall, outs| member.promote(wall, outs)).unwrap();
+        assert!(world.run_until(1_000, |world| world.member(2).leads()));
+        assert_eq!(world.member(2).state().term(), 3, "the third machine's own next term");
+
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| world.agree() && world.leader() == Some(2)));
+        for node in 0..3 {
+            assert!(!world.member(node).state().current().paused, "machine {node}: the pause is past the fence");
+            assert_eq!(world.verdict(node, claim), Some(None));
+            assert_eq!(refusal(&world, node, pause), "its author led term 1, and wrote it after that term's log ended for the epoch");
+            assert_eq!(world.nodes[node].events.contains(&Event::Rebuilt), node != 2, "machine {node}");
+        }
+    }
+
+    /// A member that missed entries fetches them over a link: from their
+    /// author, or from whoever holds them.
+    #[test]
+    fn a_gap_in_a_members_log_is_fetched_over_a_link() {
+        let mut world = settled_world(17, 3);
+        world.isolate(2);
+        let sent: Vec<EntryRef> = (0..5).map(|n| world.send(0, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap()).collect();
+        world.run(1_000);
+        assert_eq!(world.member(2).heads()[0], sent[0].seq - 1, "nothing arrived");
+        // Its link to the author stays cut: the second machine has them.
+        world.heal(1, 2);
+        world.heal(2, 1);
+        assert!(world.run_until(10_000, |world| world.member(2).heads()[0] == sent[4].seq), "fetched from the member that holds them");
+        assert!(!world.member(2).linked_to(0));
+        for at in &sent {
+            assert!(world.was_handed(2, *at));
+        }
+        let order: Vec<u64> = world.nodes[2].delivered.iter().map(|entry| entry.body.seq).collect();
+        assert_eq!(order, sent.iter().map(|at| at.seq).collect::<Vec<_>>(), "in the order they were written");
+    }
+
+    /// With no bus at all the epoch works: the members meet, the leader's
+    /// key generation is settled, a task and its report pass, and a
+    /// takeover comes about, all over links.
+    #[test]
+    fn every_exchange_completes_over_links_alone() {
+        let mut world = World::new(18, 3);
+        world.bus = false;
+        assert!(world.run_until(10_000, |world| world.agree() && (0..3).all(|node| world.member(node).sealing() == Some(FIRST_KEY))));
+        let task = world.send(0, frame::TASK, &[1], b"over a link").unwrap();
+        assert!(world.run_until(2_000, |world| world.was_handed(1, task)));
+        let report = world.send(1, frame::REPORT, &[0], b"done").unwrap();
+        assert!(world.run_until(2_000, |world| world.was_handed(0, report)));
+        assert!((0..3).all(|node| world.member(node).heard_on_the_bus((node + 1) % 3).is_none()), "nothing was heard on a bus");
+        world.crash(0, true);
+        assert!(world.run_until(40_000, |world| world.member(1).leads() && world.member(2).state().term() == 2));
+    }
+
+    /// A datagram is taken once. The same bytes again are refused before
+    /// anything is opened, and so is one that was altered on the way, in
+    /// its header or in what is sealed.
+    #[test]
+    fn a_replayed_datagram_is_refused() {
+        let mut world = settled_world(19, 3);
+        world.record = true;
+        world.run(2_500);
+        world.record = false;
+        let of_the_leader: Vec<Vec<u8>> = world.datagrams.iter().filter(|(from, _)| *from == 0).map(|(_, bytes)| bytes.clone()).collect();
+        assert!(of_the_leader.len() >= 2, "the leader's pulses");
+        for bytes in &of_the_leader {
+            assert!(!world.inject(1, bytes), "the second machine took it when the bus carried it");
+        }
+        // A machine that never saw them takes one, once.
+        world.isolate(2);
+        world.record = true;
+        world.run(1_500);
+        world.record = false;
+        let unseen = world.datagrams.iter().rev().find(|(from, _)| *from == 0).map(|(_, bytes)| bytes.clone()).unwrap();
+        assert!(world.inject(2, &unseen));
+        assert!(!world.inject(2, &unseen), "the same bytes again");
+    }
+
+    #[test]
+    fn a_datagram_altered_on_the_way_is_refused() {
+        let mut world = settled_world(20, 3);
+        world.isolate(2);
+        world.record = true;
+        world.run(1_500);
+        world.record = false;
+        let unseen = world.datagrams.iter().rev().find(|(from, _)| *from == 0).map(|(_, bytes)| bytes.clone()).unwrap();
+        for place in [5, 12, 30, 39, 40, unseen.len() - 1] {
+            let mut altered = unseen.clone();
+            altered[place] ^= 0x01;
+            assert!(!world.inject(2, &altered), "byte {place}");
+        }
+        let mut longer = unseen.clone();
+        longer.push(0);
+        assert!(!world.inject(2, &longer));
+        assert!(!world.inject(2, &unseen[..unseen.len() - 1]));
+        assert!(world.inject(2, &unseen), "as it was sent it is taken");
+    }
+
+    /// A pulse counts for who is heard only under a start that was met
+    /// over a link: what a restarted member sends on the bus opens, and
+    /// counts for nothing where its new start has no link.
+    #[test]
+    fn a_pulse_under_a_start_never_met_over_a_link_counts_for_nothing() {
+        let mut world = settled_world(21, 3);
+        world.crash(2, true);
+        world.cut_link(1, 2);
+        world.start(2);
+        assert!(world.run_until(10_000, |world| world.member(2).sealing() == Some(FIRST_KEY) && world.member(0).hears(2, world.time())));
+        assert!(world.run_until(10_000, |world| world.member(1).heads()[2] == 2), "the key of its new start reaches the second machine");
+        world.run(3_000);
+        assert!(world.member(1).heard_on_the_bus(2).is_some_and(|at| world.time().since(at) < 1_500), "its pulses open at the second machine");
+        assert!(!world.member(1).hears(2, world.time()), "and count for nothing: this start was never met there");
+        world.heal(1, 2);
+        assert!(world.run_until(5_000, |world| world.member(1).hears(2, world.time())), "met over a link, it is heard");
+    }
+
+    /// A member leaves. The leader removes it and gives the bus a key
+    /// generation the member is never handed: what the others send from
+    /// then on does not open there.
+    #[test]
+    fn a_member_that_left_cannot_open_the_next_key_generation() {
+        let mut world = settled_world(22, 3);
+        assert_eq!(world.with(0, |member, wall, outs| member.leave(wall, "done", outs)).unwrap_err(), "the leader does not leave: promote another member first, or void the epoch");
+        world.with(2, |member, wall, outs| member.leave(wall, "done here", outs)).unwrap();
+        let next = Generation { term: 1, n: 2 };
+        assert!(world.run_until(10_000, |world| [0, 1].iter().all(|node| world.member(*node).sealing() == Some(next))), "the two that remain seal with the next generation");
+        for node in [0, 1] {
+            assert_eq!(world.member(node).state().current().members, 0b011);
+            assert!(world.nodes[node].events.contains(&Event::Removed(2)) && world.nodes[node].events.contains(&Event::Rekeyed(next)));
+            assert!(!world.member(node).linked_to(2));
+        }
+        assert!(!world.member(2).holds_key(next), "it was never handed the key");
+        assert!(world.nodes[2].events.contains(&Event::Removed(2)), "it knows it is out");
+        assert_eq!(world.send(2, frame::FINDING, &[], b"text").unwrap_err(), "this instance is no member of the epoch any more");
+
+        world.record = true;
+        world.run(12_000);
+        world.record = false;
+        let later: Vec<Vec<u8>> = world.datagrams.iter().filter(|(from, _)| *from == 0).map(|(_, bytes)| bytes.clone()).collect();
+        assert!(later.len() >= 10);
+        for bytes in later.iter().rev().take(3) {
+            assert!(!world.inject(2, bytes), "sealed with a key it does not hold");
+        }
+        let finding = world.send(1, frame::FINDING, &[], b"between the two").unwrap();
+        world.run(500);
+        assert!(world.was_handed(0, finding) && !world.was_handed(2, finding));
+    }
+
+    /// The leader removes a member on the operator's word: one removal at
+    /// a time, each settled before the next is written.
+    #[test]
+    fn the_leader_removes_one_member_at_a_time() {
+        let mut world = settled_world(23, 5);
+        assert_eq!(world.with(1, |member, _, _| member.expel(3, "it does not answer")).unwrap_err(), "only the leader removes a member");
+        assert_eq!(world.with(0, |member, _, _| member.expel(0, "no")).unwrap_err(), "the leader removes a member other than itself");
+        world.with(0, |member, _, _| member.expel(3, "it does not answer")).unwrap();
+        world.with(0, |member, _, _| member.expel(4, "nor does it")).unwrap();
+        world.run(300);
+        let removals = |world: &World| world.member(0).heads()[0] - 2;
+        assert_eq!(removals(&world), 1, "the second waits for the first to be settled");
+        assert!(world.run_until(10_000, |world| [0, 1, 2].iter().all(|node| world.member(*node).state().current().members == 0b00111)));
+        let next = Generation { term: 1, n: 2 };
+        assert!(world.run_until(10_000, |world| [0, 1, 2].iter().all(|node| world.member(*node).sealing() == Some(next))), "one key generation after both");
+        assert!(!world.member(3).holds_key(next) && !world.member(4).holds_key(next), "which neither of them was handed");
+        assert_eq!(world.member(0).heads()[0], 5, "its key, the first generation, two removals, the next generation");
+    }
+
+    /// Nobody holds a key after every member was restarted: a key is never
+    /// on disk. The leader asks its members, and when none answers it
+    /// makes the next generation.
+    #[test]
+    fn after_every_member_restarted_the_leader_makes_a_new_key() {
+        let mut world = settled_world(24, 3);
+        for node in 0..3 {
+            world.crash(node, true);
+        }
+        for node in 0..3 {
+            world.start(node);
+        }
+        let next = Generation { term: 1, n: 2 };
+        assert!(world.run_until(20_000, |world| (0..3).all(|node| world.member(node).sealing() == Some(next))), "the leader made the next generation");
+        assert!(world.agree());
+        assert_eq!(world.leader(), Some(0), "the term is the one it was");
+        world.run(3_000);
+        assert!(world.member(1).heard_on_the_bus(2).is_some(), "the bus carries pulses again");
+        // One member restarted is handed the key by the others.
+        world.crash(1, true);
+        world.start(1);
+        assert!(world.run_until(5_000, |world| world.member(1).sealing() == Some(next)));
+        assert_eq!(world.member(0).state().generation(), next, "no new generation for one restart");
+    }
+
+    /// A machine whose disk went back in time finds that its peers hold
+    /// more of its own log than it does, and fetches its own entries
+    /// before it writes anything beside them.
+    #[test]
+    fn a_member_whose_log_is_ahead_elsewhere_fetches_its_own_entries_before_it_writes() {
+        let mut world = settled_world(25, 3);
+        for n in 0..3 {
+            world.send(2, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(1_000);
+        world.crash(2, true);
+        let held = world.nodes[2].disk[2].len();
+        world.nodes[2].disk[2].truncate(held - 2);
+        world.start(2);
+        assert!(world.run_until(10_000, |world| world.agree() && world.member(2).heads()[2] == held as u64 + 1), "its own entries, then the key of this start");
+        assert!((0..3).all(|node| !world.member(node).is_forked(2)));
+        world.send(2, frame::FINDING, &[], b"and on").unwrap();
+    }
+
+    /// A machine that wrote beside what its peers hold of its log (a
+    /// backup restored on a machine nobody could reach in time, a cloned
+    /// disk) has two histories. Its peers take nothing more of it, show it
+    /// the entry they hold, and it writes nothing more.
+    #[test]
+    fn two_entries_of_one_author_at_one_place_stop_that_author() {
+        let mut world = settled_world(26, 3);
+        for n in 0..3 {
+            world.send(2, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(1_000);
+        world.crash(2, true);
+        let held = world.nodes[2].disk[2].len();
+        world.nodes[2].disk[2].truncate(held - 2);
+        world.isolate(2);
+        world.start(2);
+        world.run(8_000);
+        assert_eq!(world.member(2).heads()[2], held as u64 - 1, "alone, it wrote its key where its peers hold a finding");
+
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| world.member(node).is_forked(2))), "every member finds the two histories");
+        assert!(world.nodes[0].events.contains(&Event::Forked(2)) && world.nodes[2].events.contains(&Event::Forked(2)));
+        assert_eq!(
+            world.send(2, frame::FINDING, &[], b"text").unwrap_err(),
+            "this machine's own log has two histories (a restored backup, a cloned disk): it writes nothing more in this epoch"
+        );
+        assert_eq!(world.member(0).heads()[2], held as u64, "its peers keep what they held");
+        // The others go on.
+        let task = world.send(0, frame::TASK, &[1], b"without the third").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, task));
+    }
+
+    /// What the brain was handed is owed until it acknowledges it: a
+    /// service that is restarted hands it over again, and what was
+    /// acknowledged never again.
+    #[test]
+    fn what_the_brain_was_handed_is_owed_until_it_acknowledges_it() {
+        let mut world = settled_world(27, 3);
+        world.nodes[1].acks = false;
+        let first = world.send(0, frame::TASK, &[1], b"first").unwrap();
+        let second = world.send(0, frame::FINDING, &[], b"second").unwrap();
+        world.run(500);
+        let owed = |world: &World| world.member(1).owed().map(|entry| entry.body.seq).collect::<Vec<_>>();
+        assert_eq!(owed(&world), [first.seq, second.seq]);
+        world.ack(1, second);
+        assert_eq!(owed(&world), [first.seq], "one acknowledged out of its order");
+
+        world.crash(1, true);
+        world.nodes[1].delivered.clear();
+        world.start(1);
+        assert!(world.run_until(10_000, |world| world.was_handed(1, first)), "handed over again by the service that was restarted");
+        assert!(!world.was_handed(1, second), "what was acknowledged is not");
+        world.ack(1, first);
+        assert_eq!(owed(&world), Vec::<u64>::new());
+    }
+
+    /// The operator ends the epoch from any member, and it is over where
+    /// the word is held; the leader declares it satisfied, and it is over
+    /// once a majority holds that. Nothing is written afterwards.
+    #[test]
+    fn an_epoch_ends_by_any_members_void_or_the_leaders_word() {
+        let mut world = settled_world(28, 3);
+        world.with(2, |member, wall, outs| member.void(wall, "enough", outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.member(node).state().ended() == Some(Outcome::Voided))));
+        assert_eq!(world.send(0, frame::TASK, &[1], b"text").unwrap_err(), "the epoch has ended (voided)");
+        assert!((0..3).all(|node| world.nodes[node].events.iter().filter(|event| matches!(event, Event::Ended(_))).count() == 1));
+
+        let mut world = settled_world(29, 3);
+        assert_eq!(
+            world.with(1, |member, wall, outs| member.declare(wall, Outcome::Satisfied, "done", outs)).unwrap_err(),
+            "the kind \"declare\" is the leader's, and this instance does not lead"
+        );
+        world.with(0, |member, wall, outs| member.declare(wall, Outcome::Satisfied, "the archives agree", outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.member(node).state().ended() == Some(Outcome::Satisfied))));
+        // A member that was away when it ended learns it when it is back.
+        let mut world = settled_world(30, 3);
+        world.crash(2, true);
+        world.with(0, |member, wall, outs| member.declare(wall, Outcome::Broken, "no way on", outs)).unwrap();
+        world.run(3_000);
+        world.start(2);
+        assert!(world.run_until(10_000, |world| world.member(2).state().ended() == Some(Outcome::Broken)));
+    }
+
+    /// Nothing a member puts on the bus is larger than the bus carries: an
+    /// entry that would be goes over the links.
+    #[test]
+    fn no_datagram_is_larger_than_the_bus_carries() {
+        let mut world = settled_world(31, 5);
+        for size in [1usize, 600, 899, 900, 901, 2_000, 60_000] {
+            let sent = world.send(0, frame::FINDING, &[], &vec![b'x'; size]).unwrap();
+            assert!(world.run_until(3_000, |world| (1..5).all(|node| world.was_handed(node, sent))), "{size} bytes");
+        }
+        assert!(world.largest_datagram <= crate::wire::DATAGRAM_MAX, "{}", world.largest_datagram);
+        assert!(world.largest_datagram > 1_000, "an entry of 900 bytes went on the bus: {}", world.largest_datagram);
+    }
+}
+
+/// Runs of many minutes in which the network and the machines do what a
+/// seed says: partitions, cuts, a bus that is lost, crashes with and
+/// without what was not synced, brains that go away, and the members'
+/// work and the operators' acts meanwhile. In the end the network heals,
+/// every machine runs, and the members have to agree.
+#[cfg(test)]
+mod chaos {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::frame::{self, Class};
+    use crate::proto::{Frame, KindDecl, Sender};
+    use crate::state::EpochState;
+
+    pub(super) struct Run {
+        pub(super) world: World,
+        /// By term: how far its leader said a majority held its log.
+        pub(super) settled: BTreeMap<u64, u64>,
+        pub(super) at_rest: bool,
+    }
+
+    fn leaders(world: &World) -> Vec<usize> {
+        world.up().into_iter().filter(|node| world.member(*node).leads()).collect()
+    }
+
+    fn note(world: &World, settled: &mut BTreeMap<u64, u64>) {
+        for node in leaders(world) {
+            let member = world.member(node);
+            // A term counts once something of it is settled: its claim.
+            if member.settled() >= member.state().term_from() {
+                let highest = settled.entry(member.state().term()).or_insert(0);
+                *highest = (*highest).max(member.settled());
+            }
+        }
+    }
+
+    fn one_more_kind(frame: &Frame) -> Option<Frame> {
+        const NAMES: [&str; 3] = ["challenge", "yield", "merge"];
+        let name = NAMES.iter().find(|name| frame.kinds.iter().all(|kind| kind.name != **name))?;
+        let mut next = frame.clone();
+        next.kinds.push(KindDecl {
+            name: (*name).to_string(),
+            may_send: Sender::Any as i32,
+            expects_answer: false,
+            max_bytes: 2048,
+            meaning: "A kind the members agreed on.".to_string(),
+            ordinal: 0,
+            by: 0,
+        });
+        Some(next)
+    }
+
+    fn act(world: &mut World, rng: &mut Rng, promotes: bool) {
+        let machines = world.machines();
+        let any = |rng: &mut Rng| rng.below(machines as u64) as usize;
+        match rng.below(25) {
+            // The machine that leads goes: cut off, or stopped.
+            22..=24 => {
+                for node in leaders(world) {
+                    if rng.chance(500) { world.isolate(node) } else { world.crash(node, rng.chance(500)) }
+                }
+            }
+            0 | 1 => {
+                let node = any(rng);
+                world.isolate(node);
+            }
+            2 | 3 => world.heal_all(),
+            4 => {
+                let side: Vec<bool> = (0..machines).map(|_| rng.chance(500)).collect();
+                for a in 0..machines {
+                    for b in 0..a {
+                        if side[a] == side[b] { world.heal(a, b) } else { world.cut(a, b) }
+                    }
+                }
+            }
+            5 => {
+                let (a, b) = (any(rng), any(rng));
+                if a != b {
+                    match rng.below(3) {
+                        0 => world.cut_link(a, b),
+                        1 => world.cut_bus(a, b),
+                        _ => world.cut_bus_one_way(a, b),
+                    }
+                }
+            }
+            6 | 7 => {
+                let node = any(rng);
+                if world.is_up(node) {
+                    world.crash(node, rng.chance(500));
+                }
+            }
+            8 | 9 => {
+                let node = any(rng);
+                if !world.is_up(node) {
+                    world.start(node);
+                }
+            }
+            10 => {
+                let node = any(rng);
+                let attached = rng.chance(600);
+                world.set_brain(node, attached);
+            }
+            11 => world.bus = !world.bus,
+            12..=15 => {
+                for node in leaders(world) {
+                    let to = any(rng);
+                    let size = [20, 200, 880, 3_000][rng.below(4) as usize];
+                    let _ = world.send(node, frame::TASK, &[to], &vec![b't'; size]);
+                }
+            }
+            16 | 17 => {
+                let node = any(rng);
+                if world.is_up(node) {
+                    let kind = [frame::FINDING, frame::REPORT, frame::ASK, "challenge"][rng.below(4) as usize];
+                    let to: Vec<usize> = if rng.chance(500) { Vec::new() } else { vec![any(rng)] };
+                    let _ = world.send(node, kind, &to, b"what a member says");
+                }
+            }
+            18 => {
+                for node in leaders(world) {
+                    let paused = world.member(node).state().current().paused;
+                    let _ = world.with(node, |member, wall, outs| member.pause(wall, !paused, outs));
+                }
+            }
+            19 => {
+                for node in leaders(world) {
+                    if let Some(next) = one_more_kind(world.member(node).state().frame()) {
+                        let _ = world.with(node, |member, wall, outs| member.ratify(wall, None, next, outs));
+                    }
+                }
+            }
+            20 => {
+                let node = any(rng);
+                if world.is_up(node) && world.member(node).state().current().count() > 3 {
+                    if world.member(node).leads() {
+                        let other = any(rng);
+                        let _ = world.with(node, |member, _, _| member.expel(other, "the operator's word"));
+                    } else {
+                        let _ = world.with(node, |member, wall, outs| member.leave(wall, "done here", outs));
+                    }
+                }
+            }
+            _ => {
+                let node = any(rng);
+                if promotes && world.is_up(node) {
+                    let _ = world.with(node, |member, wall, outs| member.promote(wall, outs));
+                } else if world.is_up(node) && rng.chance(120) {
+                    // One run in some ends: by the leader's word, or by any member's operator.
+                    let _ = if world.member(node).leads() {
+                        world.with(node, |member, wall, outs| member.declare(wall, crate::proto::Outcome::Satisfied, "done", outs))
+                    } else {
+                        world.with(node, |member, wall, outs| member.void(wall, "enough", outs))
+                    };
+                }
+            }
+        }
+    }
+
+    /// The members as the running machine of the highest term has them.
+    pub(super) fn members(world: &World) -> Vec<usize> {
+        let Some(ahead) = world.up().into_iter().max_by_key(|node| (world.member(*node).state().term(), world.member(*node).state().applied())) else {
+            return Vec::new();
+        };
+        let view = world.member(ahead).state().current();
+        (0..world.machines()).filter(|node| view.is_member(*node)).collect()
+    }
+
+    /// Every member runs, they hold the same logs and have the same state,
+    /// one of them leads and counts a majority, everything it wrote is
+    /// settled, and every entry has its verdict.
+    fn at_rest(world: &World) -> bool {
+        let members = members(world);
+        let Some(first) = members.first().copied() else { return false };
+        if !members.iter().all(|node| world.is_up(*node)) {
+            return false;
+        }
+        let state = world.member(first).state();
+        let leader = state.leader();
+        members.iter().all(|node| {
+            let member = world.member(*node);
+            member.heads() == world.member(first).heads() && member.state() == state && member.unjudged() == 0
+        }) && members.contains(&leader)
+            && (state.ended().is_some() || (world.member(leader).leads() && !world.member(leader).is_held() && world.member(leader).settled() == world.member(leader).heads()[leader]))
+    }
+
+    pub(super) fn run(seed: u64, promotes: bool) -> Run {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x00C0_FFEE);
+        let machines = 3 + rng.below(3) as usize;
+        let mut world = World::new(seed, machines);
+        world.loss = rng.below(4) * 30;
+        world.twice = rng.below(3) * 20;
+        world.delay = (1, [5, 40, 300][rng.below(3) as usize]);
+        let mut settled = BTreeMap::new();
+        world.run(4_000);
+        for _ in 0..22 {
+            act(&mut world, &mut rng, promotes);
+            let mut left = 300 + rng.below(9_000);
+            while left > 0 {
+                let step = left.min(400);
+                world.run(step);
+                note(&world, &mut settled);
+                left -= step;
+            }
+        }
+        // The network heals, and every machine runs with its brain.
+        world.heal_all();
+        world.bus = true;
+        world.loss = 0;
+        world.twice = 0;
+        world.delay = (1, 5);
+        for node in 0..machines {
+            if !world.is_up(node) {
+                world.start(node);
+            }
+            world.set_brain(node, true);
+        }
+        let mut rested = false;
+        for _ in 0..600 {
+            world.run(500);
+            note(&world, &mut settled);
+            if at_rest(&world) {
+                rested = true;
+                break;
+            }
+        }
+        Run { world, settled, at_rest: rested }
+    }
+
+    fn describe(world: &World) -> String {
+        let mut text = format!("at {} ms\n", world.now);
+        for node in 0..world.machines() {
+            if !world.is_up(node) {
+                text.push_str(&format!("  {node}: down\n"));
+                continue;
+            }
+            let member = world.member(node);
+            let state = member.state();
+            text.push_str(&format!(
+                "  {node}: term {} leader {} applied {} settled {} promised {} held {} heads {:?} unjudged {} view {:#b} frame {} paused {} ended {:?} terms {:?}\n",
+                state.term(),
+                state.leader(),
+                state.applied(),
+                member.settled(),
+                member.promised(),
+                member.is_held(),
+                member.heads(),
+                member.unjudged(),
+                state.current().members,
+                state.current().frame,
+                state.current().paused,
+                state.ended(),
+                state.former_leaders().iter().map(|(term, leader)| (*term, *leader, state.fence(*term))).collect::<Vec<_>>(),
+            ));
+        }
+        text
+    }
+
+    /// What has to hold at the end of a run, whatever happened in it.
+    pub(super) fn check(seed: u64, run: &Run, settled_stays: bool) {
+        let world = &run.world;
+        assert!(run.at_rest, "seed {seed}: the members did not come to rest\n{}", describe(world));
+        let members = members(world);
+        let state: &EpochState = world.member(members[0]).state();
+        // Every log converged, and nobody has two histories.
+        for node in &members {
+            assert_eq!(world.member(*node).heads(), world.member(members[0]).heads(), "seed {seed}");
+            for author in 0..world.machines() {
+                assert!(!world.member(*node).is_forked(author), "seed {seed}: machine {author} has two histories at {node}");
+                let head = world.member(*node).heads()[author];
+                for seq in 1..=head {
+                    assert_eq!(world.member(*node).entry(author, seq).map(|entry| entry.hash), world.member(members[0]).entry(author, seq).map(|entry| entry.hash));
+                }
+            }
+        }
+        // A term has one leader, and it is the order's.
+        for (term, leader) in state.former_leaders() {
+            assert_eq!(leader, state.leader_of(term), "seed {seed}: term {term}");
+        }
+        // What a leader settled is in effect: its term is one of the
+        // epoch's, and its log ends for the epoch no earlier.
+        if settled_stays {
+            for (term, mark) in &run.settled {
+                let end = if *term == state.term() { Some(state.applied()) } else { state.fence(*term) };
+                assert!(end.is_some_and(|end| end >= *mark), "seed {seed}: term {term} settled its log to {mark}; it ends at {end:?}\n{}", describe(world));
+            }
+        }
+        // Every member has the same verdict on every entry, and the work
+        // in effect reached the intelligence of each member it names.
+        let reference = world.member(members[0]);
+        for author in 0..world.machines() {
+            for seq in 1..=reference.heads()[author] {
+                let entry = reference.entry(author, seq).unwrap();
+                let kind = entry.body.kind.as_str();
+                if matches!(kind, frame::KEY | frame::CLAIM | frame::GONE) {
+                    continue;
+                }
+                let at = EntryRef { author: author as u32, seq };
+                let verdict = world.verdict(members[0], at);
+                assert!(verdict.is_some(), "seed {seed}: {at:?} ({kind}) has no verdict");
+                for node in &members {
+                    assert_eq!(world.verdict(*node, at), verdict, "seed {seed}: {at:?} ({kind}) at machine {node}\n{}", describe(world));
+                }
+                let work = frame::rule(state.frame(), kind).is_some_and(|rule| rule.class == Class::Work);
+                if verdict == Some(None) && work {
+                    for node in members.iter().filter(|node| **node != author) {
+                        let named = entry.body.to.is_empty() || entry.body.to.contains(&(*node as u32));
+                        assert_eq!(world.was_handed(*node, at), named, "seed {seed}: {at:?} ({kind}) and machine {node}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn digest(world: &World) -> String {
+        let mut text = String::new();
+        for node in 0..world.machines() {
+            text.push_str(&format!("{node}: {:?} {:?}\n", world.is_up(node).then(|| world.member(node).heads().to_vec()), world.nodes[node].events));
+        }
+        text
+    }
+
+    /// A run is a function of its seed: the same seed gives the same run,
+    /// to the last event of every machine.
+    #[test]
+    fn the_same_seed_gives_the_same_run() {
+        let first = run(7, false);
+        let second = run(7, false);
+        assert_eq!(first.world.now, second.world.now);
+        assert_eq!(digest(&first.world), digest(&second.world));
+        let other = run(8, false);
+        assert_ne!(digest(&first.world), digest(&other.world), "another seed is another run");
+    }
+
+    /// Across two hundred runs, each with its own network and its own
+    /// misfortunes: no term has two leaders, every log converges, every
+    /// member has the same state and the same verdict on every entry, the
+    /// work in effect reached everyone it names, and nothing a leader
+    /// settled is lost.
+    #[test]
+    fn across_two_hundred_seeds_no_term_has_two_leaders_and_every_log_converges() {
+        let (mut takeovers, mut removed, mut ended, mut settled) = (0, 0, 0, 0);
+        for seed in 1..=200 {
+            let run = run(seed, false);
+            check(seed, &run, true);
+            let members = members(&run.world);
+            let state = run.world.member(members[0]).state();
+            takeovers += state.former_leaders().len() - 1;
+            removed += run.world.machines() - members.len();
+            ended += usize::from(state.ended().is_some());
+            settled += run.settled.len();
+        }
+        // The runs are of what they are meant to be of.
+        assert!(takeovers >= 60, "{takeovers} takeovers");
+        assert!(settled >= 200 && removed >= 20 && ended >= 5, "{settled} terms with something settled, {removed} members removed, {ended} epochs ended");
+    }
+
+    /// With operators who promote members at any moment, what a leader
+    /// settled can end outside a later term (the operator's word is
+    /// taken as it is); the members agree in the end all the same.
+    #[test]
+    fn with_operators_promoting_at_any_moment_the_members_still_agree() {
+        let (mut promoted, mut rebuilt) = (0, 0);
+        for seed in 1_001..=1_060 {
+            let run = run(seed, true);
+            check(seed, &run, false);
+            let world = &run.world;
+            let members = members(world);
+            promoted += usize::from(world.member(members[0]).state().term() > 1);
+            rebuilt += world.nodes.iter().filter(|node| node.events.contains(&Event::Rebuilt)).count();
+        }
+        assert!(promoted >= 30 && rebuilt >= 3, "{promoted} runs with a later term, {rebuilt} machines that judged every entry again");
+    }
+}

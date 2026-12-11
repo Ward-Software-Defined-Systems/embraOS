@@ -58,11 +58,12 @@ message Pulse {
   BrainState brain = 6;
   uint32 able = 7;              // bit i: member i was heard within the window and its brain answers
   repeated uint64 heads = 8;    // heads[i]: the contiguous, durable head held of member i's log
-  uint64 settled = 9;           // the leader's: how far a majority holds its log
+  uint64 settled = 9;           // how far a majority holds the leader's log: the leader's count, or what a member heard of it
   uint64 key_term = 10;
   uint64 key_generation = 11;
   bool paused = 12;             // its operator paused it: it takes no swarm turn
   uint32 turns_this_hour = 13;
+  uint64 gone = 14;             // the sender counts for no leader of a term up to this one (its `gone` entries, its claims)
 }
 
 // The plaintext of a sealed datagram.
@@ -201,9 +202,20 @@ message SealedCharter {
   repeated Acceptance acceptances = 2;
 }
 
+// `gone`: a member finds the leaders of the terms up to `upto` unable, and
+// from this entry on it counts for none of them: a leader settles nothing
+// with what this member holds of its log afterwards. `heads` is what the
+// member held of every log when it wrote this: a claim that rests on the
+// entry holds at least that much.
+message Gone {
+  uint64 upto = 1;
+  repeated uint64 heads = 2;
+}
+
 // `claim`: the leader of a new term says so. The fences name the last
-// entry of each former leader the claimant holds; the evidence is the
-// signed pulses of a majority that no longer hears the leader.
+// entry of every other member's log the claimant held: where the log of
+// the leader before ends for the epoch, and what the claim was judged on.
+// It rests on the `gone` entries of a majority, or on the operator's word.
 message Fence {
   uint32 author = 1;
   uint64 seq = 2;
@@ -213,8 +225,9 @@ message Fence {
 message Claim {
   uint64 term = 1;
   repeated Fence fences = 2;
-  repeated Signed evidence = 3;
+  repeated EntryRef gone = 3;   // one `gone` entry a member, each naming at least the term before this one
   bool by_operator = 4;
+  uint64 left = 5;              // the term the claimant was in
 }
 
 // `ratify`: the frame's next version.
