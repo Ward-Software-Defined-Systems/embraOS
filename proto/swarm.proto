@@ -1,6 +1,8 @@
 syntax = "proto3";
 package embra.swarm;
 
+import "common.proto";
+
 // The swarm's wire (experimental): what the embraOS instances of one epoch
 // send each other, on the bus (a multicast group) and on links (TLS between
 // two members), and what each keeps in its log. crates/embra-swarm reads and
@@ -351,6 +353,7 @@ message PairHello {
   bytes soul_sha256 = 3;
   string epoch_name = 4;
   bool leads = 5;               // the sender is the epoch's leader
+  uint32 link_port = 6;         // where the sender's service listens: the address is the connection's
 }
 
 message PairCommit {
@@ -378,4 +381,365 @@ message PairVerdict {
 message CharterProposal {
   bytes charter = 1;            // an encoded Charter
   uint32 member = 2;            // the invited machine's index in it
+}
+
+// What a machine keeps of an epoch that is being formed, once its charter
+// is proposed: a restart of the service then does not lose its place. It
+// holds no key.
+message Pending {
+  bool leads = 1;
+  bytes charter = 2;                  // the proposed charter
+  uint32 member = 3;                  // this machine's index in it
+  Acceptance acceptance = 4;          // this machine's answer, once given
+  repeated Acceptance answers = 5;    // the leader's: the answers it was given
+  repeated PeerEndpoints reach = 6;   // where each machine was reached
+  repeated bytes invite_ids = 7;      // by machine, in the charter's order; empty for the machine itself
+}
+
+// ---------------------------------------------------------------------------
+// The loopback service: what the brain, the web console and embrad ask of
+// the swarm service on 127.0.0.1. Like the OS's other loopback ports it
+// has no authentication of its own. Three groups keep a later rule per
+// caller simple: the brain's (`Attach`, `Send`, `Read`), the operator's
+// commands, which the brain passes on (`Control`), and the watchers'
+// (`Status`, `Watch`, `HealthCheck`). Nothing under `Control` is a tool of
+// the model.
+
+service SwarmService {
+  // The brain's presence: its state up, what is owed to it down. Without
+  // this stream the instance is away to its peers.
+  rpc Attach(stream BrainUp) returns (stream BrainDown);
+  // One message of the work, from the intelligence.
+  rpc Send(SendRequest) returns (SendReply);
+  // An act of the operator.
+  rpc Control(ControlRequest) returns (ControlReply);
+  // Entries of the epoch's logs, with what became of each.
+  rpc Read(ReadRequest) returns (ReadReply);
+  rpc Status(StatusRequest) returns (Snapshot);
+  // A snapshot, then every change.
+  rpc Watch(WatchRequest) returns (stream WatchFrame);
+  rpc HealthCheck(embra.common.HealthCheckRequest) returns (embra.common.HealthCheckResponse);
+}
+
+// Where the swarm stands on this instance.
+enum Phase {
+  PHASE_STARTING = 0;           // the service runs and has no certificate or no brain yet
+  PHASE_IDLE = 1;               // on, and in no epoch
+  PHASE_FORMING = 2;            // this instance forms an epoch
+  PHASE_INVITED = 3;            // another instance invited this one
+  PHASE_RUNNING = 4;
+  PHASE_PAUSED = 5;             // the leader paused the epoch's work
+  PHASE_SUSPENDED = 6;          // the epoch runs and this instance takes no swarm turn
+  PHASE_ENDED = 7;              // over, and not dismissed yet
+}
+
+enum Role {
+  ROLE_NONE = 0;
+  ROLE_LEADER = 1;
+  ROLE_MEMBER = 2;
+}
+
+message ThisMachine {
+  bytes id = 1;                 // the SHA-256 of its CA's public key
+  string name = 2;
+  Role role = 3;
+  uint32 member = 4;            // its number in the charter, in an epoch
+  bool open = 5;                // its operator opened it to an invitation
+  bool held = 6;                // it leads and counts no majority
+  uint64 promised = 7;          // it counts for no leader of a term up to this one
+  string release = 8;
+  uint32 link_port = 9;
+}
+
+// A machine heard on the bus. What it says of itself is a claim.
+message FoundPeer {
+  bytes id = 1;
+  string name = 2;
+  Endpoint reach = 3;
+  string release = 4;
+  bool open = 5;
+  bool busy = 6;                // it is in an epoch
+  bool known = 7;               // paired with this machine before
+  uint64 seen_ms = 8;           // this machine's clock
+}
+
+message EpochInfo {
+  bytes id = 1;
+  string name = 2;
+  string goal = 3;
+  uint32 leader = 4;            // the member that leads
+  repeated uint32 order = 5;
+  uint64 term = 6;
+  uint32 bound = 7;
+  uint64 started_ms = 8;        // the charter's own time
+  uint64 ended_ms = 9;
+  Outcome end = 10;
+  string reason = 11;
+  bool paused = 12;
+  uint32 frame_version = 13;
+  bool left = 14;               // this instance is no member any more
+}
+
+enum MemberLink {
+  MEMBER_LINK_OWN = 0;          // the member is this instance
+  MEMBER_LINK_UP = 1;
+  MEMBER_LINK_LOST = 2;         // not heard within the window
+  MEMBER_LINK_OUT = 3;          // it left, or was removed, or never accepted
+}
+
+message MemberRow {
+  uint32 member = 1;
+  bytes id = 2;
+  string name = 3;
+  bool leads = 4;
+  MemberLink link = 5;
+  BrainState brain = 6;
+  bool paused = 7;              // its operator paused it
+  uint32 turns_hour = 8;
+  uint64 seen_ms = 9;
+  bool says_gone = 10;          // it says the leader is gone
+  bool forked = 11;             // its log has two histories
+  Clearance clearance = 12;     // its soul's judgment of the charter
+}
+
+enum InviteStanding {
+  INVITE_STANDING_CALLING = 0;
+  INVITE_STANDING_PAIRING = 1;
+  INVITE_STANDING_PAIRED = 2;
+  INVITE_STANDING_PROPOSED = 3;
+  INVITE_STANDING_ACCEPTED = 4;
+  INVITE_STANDING_DECLINED = 5;
+  INVITE_STANDING_FAILED = 6;
+}
+
+message InvitationRow {
+  bytes peer = 1;               // empty while nothing answered at an address
+  string name = 2;
+  Endpoint reach = 3;
+  string code = 4;              // the six digits, while they matter
+  bool asks_code = 5;           // this side's operator has the code to compare
+  InviteStanding standing = 6;
+  Clearance clearance = 7;
+  string why = 8;               // why it failed
+}
+
+// One entry of a member's log as a watcher is told of it: who, what kind,
+// how large, what became of it, and the first of its text. The whole text
+// is read with `Read`.
+message WireEntry {
+  EntryRef at = 1;
+  uint64 at_ms = 2;             // its author's clock
+  repeated uint32 to = 3;
+  string kind = 4;
+  uint32 ordinal = 5;           // a declared kind's number; 0 for a built-in kind and for one the frame does not have
+  EntryRef re = 6;
+  uint64 bytes = 7;
+  bytes preview = 8;
+  string refused = 9;           // why it is not in effect, when it is not
+  bool work = 10;               // a message of the work, and no entry of the service's own
+  uint64 term = 11;
+}
+
+message Snapshot {
+  uint64 seq = 1;               // the number of the last change in it
+  uint64 now_ms = 2;
+  Phase phase = 3;
+  ThisMachine this = 4;
+  repeated FoundPeer peers = 5;
+  EpochInfo epoch = 6;
+  repeated MemberRow members = 7;
+  repeated InvitationRow invitations = 8;
+  bytes charter = 9;            // an encoded Charter: the one proposed, or the epoch's
+  Frame frame = 10;
+  repeated WireEntry wire = 11; // the newest entries
+  uint64 wire_dropped = 12;
+  repeated string can = 13;     // what this instance's operator may do now
+  string note = 14;             // why what was last formed here ended
+}
+
+message EpochChange {
+  Phase phase = 1;
+  ThisMachine this = 2;
+  EpochInfo epoch = 3;
+  bytes charter = 4;
+  string note = 5;
+}
+
+message CanList {
+  repeated string can = 1;
+}
+
+// Two machines are paired: the brain keeps the other one as known.
+message PairedMachine {
+  bytes id = 1;
+  string name = 2;
+  bytes ca_certificate = 3;
+}
+
+// A charter is before this instance's soul: the brain judges it.
+message CharterBefore {
+  bytes charter = 1;
+  uint32 member = 2;
+  bool leads = 3;
+}
+
+message WatchEvent {
+  uint64 seq = 1;
+  uint64 at_ms = 2;
+  oneof change {
+    FoundPeer peer = 3;
+    bytes peer_gone = 4;
+    InvitationRow invitation = 5;
+    MemberRow member = 6;
+    EpochChange epoch = 7;
+    WireEntry entry = 8;
+    Frame frame = 9;
+    CanList can = 10;
+    PairedMachine paired = 11;
+    CharterBefore charter = 12;
+  }
+}
+
+message WatchFrame {
+  oneof frame {
+    Snapshot snapshot = 1;
+    WatchEvent event = 2;
+  }
+}
+
+message WatchRequest {}
+message StatusRequest {}
+
+// A machine the brain keeps as known: paired with this one before.
+message KnownMachine {
+  string name = 1;
+  bytes ca_certificate = 2;
+}
+
+message BrainHello {
+  string instance = 1;          // the instance's name
+  bytes soul_sha256 = 2;        // its soul's seal
+  string release = 3;
+  repeated KnownMachine known = 4;
+}
+
+message BrainReport {
+  BrainState state = 1;
+  bool paused = 2;              // its operator paused it
+  uint32 turns_this_hour = 3;
+}
+
+message BrainUp {
+  oneof up {
+    BrainHello hello = 1;       // first, and again when what it says changed
+    BrainReport report = 2;
+    EntryRef ack = 3;           // the brain took this entry
+  }
+}
+
+// Work that is in effect and names this instance. It is owed until the
+// brain acknowledges it, and handed over again after a restart of either.
+message Delivery {
+  EntryRef at = 1;
+  EnvelopeBody body = 2;
+  string author = 3;            // the author's name
+}
+
+message BrainDown {
+  oneof down {
+    Snapshot snapshot = 1;      // first
+    WatchEvent event = 2;
+    Delivery delivery = 3;
+    EntryRef withdrawn = 4;     // an entry that was handed over is not in effect after all
+  }
+}
+
+message SendRequest {
+  string kind = 1;
+  repeated uint32 to = 2;       // members; empty is every member
+  EntryRef re = 3;
+  bytes payload = 4;
+}
+
+message SendReply {
+  EntryRef at = 1;
+  string refused = 2;           // why nothing was sent, when nothing was
+}
+
+message InviteWhom {
+  oneof whom {
+    bytes machine = 1;          // a machine that was found, by its id
+    Endpoint address = 2;
+  }
+}
+
+message FormEpoch {
+  string name = 1;
+  string goal = 2;
+  uint32 bound = 3;
+  Frame frame = 4;
+  repeated InviteWhom invite = 5;
+}
+
+message ConfirmCode {
+  bytes peer = 1;
+  bool same = 2;
+}
+
+message AnswerCharter {
+  bool accept = 1;
+  Clearance clearance = 2;
+}
+
+message ExpelMember {
+  uint32 member = 1;
+  string reason = 2;
+}
+
+message RatifyFrame {
+  EntryRef proposal = 1;
+  Frame frame = 2;
+}
+
+message ControlRequest {
+  oneof control {
+    bool open = 1;              // open this instance to an invitation
+    FormEpoch form = 2;
+    ConfirmCode confirm = 3;
+    Clearance note = 4;         // the soul's judgment, shown while the operator decides
+    AnswerCharter answer = 5;
+    bool start = 6;
+    string void = 7;            // end what is formed, or the epoch: the note
+    string leave = 8;
+    bool pause = 9;             // the leader pauses the epoch's work (true) or resumes it
+    bool promote = 10;
+    ExpelMember expel = 11;
+    Declare declare = 12;
+    RatifyFrame ratify = 13;
+    bool dismiss = 14;          // an epoch that ended is put away
+  }
+}
+
+message ControlReply {
+  bool ok = 1;
+  string message = 2;           // the sentence the operator is shown
+  EntryRef at = 3;              // the entry that was written, when one was
+}
+
+message ReadRequest {
+  uint32 author = 1;
+  uint64 from_seq = 2;
+  uint64 to_seq = 3;
+  uint32 max_bytes = 4;         // of payloads, in all; the service has a bound of its own
+}
+
+message ReadEntry {
+  EnvelopeBody body = 1;
+  bool judged = 2;
+  string refused = 3;
+}
+
+message ReadReply {
+  repeated ReadEntry entries = 1;
+  uint64 head = 2;              // how far that member's log is held here
 }

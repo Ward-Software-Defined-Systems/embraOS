@@ -16,8 +16,10 @@ pub mod crypto;
 pub mod failover;
 pub mod frame;
 pub mod id;
+pub mod lobby;
 pub mod log;
 pub mod member;
+pub mod node;
 pub mod pairing;
 #[cfg(test)]
 mod sim;

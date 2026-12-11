@@ -176,6 +176,42 @@ impl Trust for X509 {
     }
 }
 
+impl<T: Trust + ?Sized> Trust for std::sync::Arc<T> {
+    fn key_fp(&self, ca_certificate: &[u8]) -> Option<KeyFp> {
+        (**self).key_fp(ca_certificate)
+    }
+
+    fn chains(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool {
+        (**self).chains(leaf, ca_certificate, wall_secs)
+    }
+
+    fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        (**self).leaf_signed(leaf, message, signature)
+    }
+}
+
+/// The key of this start's certificate, as the protocol uses it: it signs
+/// a start's voucher and this machine's answer to a charter. The service
+/// holds the key (the one its links are made with); the protocol is handed
+/// this and never the key.
+pub trait LeafKey {
+    /// The certificate, in DER.
+    fn certificate(&self) -> &[u8];
+    /// The key's signature over `message`, as [`Trust::leaf_signed`] reads
+    /// one; `None` when the key cannot sign.
+    fn sign(&self, message: &[u8]) -> Option<Vec<u8>>;
+}
+
+impl<T: LeafKey + ?Sized> LeafKey for std::sync::Arc<T> {
+    fn certificate(&self) -> &[u8] {
+        (**self).certificate()
+    }
+
+    fn sign(&self, message: &[u8]) -> Option<Vec<u8>> {
+        (**self).sign(message)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fake {
     //! Machines without certificates, for the tests of what stands above
@@ -202,6 +238,20 @@ pub(crate) mod fake {
         hash.update(leaf);
         hash.update(message);
         hash.finalize().to_vec()
+    }
+
+    /// The fake certificate of a machine's start, with the key that signs
+    /// as the fake trust reads signatures.
+    pub(crate) struct FakeLeaf(pub(crate) Vec<u8>);
+
+    impl super::LeafKey for FakeLeaf {
+        fn certificate(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn sign(&self, message: &[u8]) -> Option<Vec<u8>> {
+            Some(sign(&self.0, message))
+        }
     }
 
     impl Trust for FakeTrust {

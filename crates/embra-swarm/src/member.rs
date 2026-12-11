@@ -364,6 +364,21 @@ impl Member {
         self.heard.get(member).and_then(Option::as_ref).map(|heard| &heard.pulse)
     }
 
+    /// When `member` was last heard.
+    pub fn heard_at(&self, member: usize) -> Option<Time> {
+        self.heard.get(member).and_then(Option::as_ref).filter(|heard| heard.counts).map(|heard| heard.at)
+    }
+
+    /// Whether a link to `member` is up.
+    pub fn is_linked(&self, member: usize) -> bool {
+        self.links.values().any(|state| state.member == member)
+    }
+
+    /// What this instance's brain said of itself, while it is attached.
+    pub fn brain(&self) -> Option<BrainReport> {
+        self.brain
+    }
+
     pub fn is_forked(&self, member: usize) -> bool {
         self.forked.get(member).copied().unwrap_or(false)
     }

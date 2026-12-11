@@ -1,0 +1,2056 @@
+//! Before an epoch: the machines found on the network, an invitation, the
+//! pairing, the charter and each machine's answer to it.
+//!
+//! An instance that forms an epoch (the inviter, which will lead it) calls
+//! each machine it invites over a candidate link: a TLS session in which
+//! each side showed a certificate and its CA's, and nothing more is known.
+//! The two are paired by a code both operators compare ([`crate::pairing`]),
+//! or need none when each knows the other's CA key from an earlier
+//! pairing. With every invited machine paired, the inviter writes the
+//! charter, which names them all, and proposes it. Each machine's soul
+//! judges it and its operator accepts or declines; the answer is signed by
+//! its certificate's key. The inviter's operator starts the epoch: the
+//! charter and the answers are the sealed charter, which every member that
+//! accepted is handed, and from there [`crate::member`] runs.
+//!
+//! Like the member, this is handed what arrived and the time, and hands
+//! back what is to be done. A machine takes an invitation from a machine
+//! it does not know only while its operator opened it to one.
+
+use std::collections::BTreeMap;
+
+use prost::Message as _;
+
+use crate::chain::{LeafKey, Trust, voucher_message};
+use crate::charter::{CharterView, Sealed, acceptance_message, instance_name_ok, read_acceptance};
+use crate::crypto::{self, BusKey, Entropy};
+use crate::frame;
+use crate::id::{EpochId, KeyFp, StartId};
+use crate::pairing::{self, EXPORT_LEN, INVITE_ID_LEN};
+use crate::proto::{
+    Acceptance, AcceptanceBody, Beacon, Bye, Charter, CharterProposal, Clearance, Endpoint, Frame, KeyRecord, LinkFrame, Member as Machine_, PairAnswer,
+    PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, Signed, link_frame,
+};
+use crate::time::{BEACON_EVERY_MS, PAIRING_WINDOW_MS, Time};
+use crate::wire::{self, CTX_BEACON};
+
+/// A link, as the shell names it.
+pub type LinkId = u64;
+
+/// A machine that is not heard for this long is no longer listed.
+pub const FOUND_FOR_MS: u64 = 4 * BEACON_EVERY_MS;
+/// The most machines that are listed.
+pub const FOUND_MAX: usize = 64;
+/// A machine that does not answer is called again this often, and one
+/// that was paired this often while something waits to be exchanged.
+const CALL_EVERY_MS: u64 = 2_000;
+const RECALL_EVERY_MS: u64 = 3_000;
+
+/// This machine, as it shows itself to the others.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    pub instance: String,
+    /// Its CA certificate, in DER.
+    pub ca_certificate: Vec<u8>,
+    pub soul_sha256: Vec<u8>,
+    pub release: String,
+    /// Where its service listens for links.
+    pub link_port: u16,
+}
+
+/// A machine heard on the bus. What a beacon says is a claim and nothing
+/// more: who the machine is, is settled by the pairing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub fp: KeyFp,
+    pub name: String,
+    pub reach: Endpoint,
+    pub release: String,
+    /// Its operator opened it to an invitation.
+    pub open: bool,
+    /// It is in an epoch.
+    pub busy: bool,
+    pub seen: Time,
+    start: u64,
+    session_ms: u64,
+}
+
+/// A machine this one was paired with before: no code is asked again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Known {
+    pub name: String,
+    pub ca_certificate: Vec<u8>,
+}
+
+/// The machines heard on the bus, and this machine's own beacon.
+#[derive(Default)]
+pub struct Beacons {
+    found: BTreeMap<KeyFp, Found>,
+}
+
+impl Beacons {
+    /// This machine's beacon, as a datagram: its name, its CA key's
+    /// fingerprint, where its service listens, its start and bus key, and
+    /// whether it is open or in an epoch. It carries no address (the
+    /// receiver takes the datagram's) and nothing of the soul.
+    pub fn datagram(machine: &Machine, me: &KeyFp, start: StartId, bus: &BusKey, now: Time, epoch_tag: &[u8], open: bool) -> Vec<u8> {
+        let beacon = Beacon {
+            protocol: wire::PROTOCOL,
+            instance: machine.instance.clone(),
+            ca_key_sha256: me.0.to_vec(),
+            link_port: u32::from(machine.link_port),
+            start_id: start.0,
+            bus_public_key: bus.public().to_vec(),
+            session_ms: now.0,
+            epoch_tag: epoch_tag.to_vec(),
+            release: machine.release.clone(),
+            open,
+        };
+        let body = beacon.encode_to_vec();
+        let signed = Signed { signature: bus.sign(CTX_BEACON, &body), body };
+        wire::beacon_datagram(&signed.encode_to_vec())
+    }
+
+    /// Takes a beacon that arrived from `from`. Returns the machine when
+    /// it is new or what it says changed.
+    pub fn take(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Option<Found> {
+        let signed = Signed::decode(signed).ok()?;
+        let beacon = Beacon::decode(signed.body.as_slice()).ok()?;
+        let fp = KeyFp::from_slice(&beacon.ca_key_sha256)?;
+        if beacon.protocol != wire::PROTOCOL || fp == *me || !instance_name_ok(&beacon.instance) || beacon.release.len() > 32 {
+            return None;
+        }
+        let port = u16::try_from(beacon.link_port).ok().filter(|port| *port != 0)?;
+        if !crypto::verify(&beacon.bus_public_key, CTX_BEACON, &signed.body, &signed.signature) {
+            return None;
+        }
+        let held = self.found.get(&fp);
+        if held.is_some_and(|held| held.start == beacon.start_id && beacon.session_ms <= held.session_ms) {
+            return None;
+        }
+        if held.is_none() && self.found.len() >= FOUND_MAX {
+            return None;
+        }
+        let found = Found {
+            fp,
+            name: beacon.instance,
+            reach: Endpoint { ip: from.ip.clone(), scope: from.scope, port: u32::from(port) },
+            release: beacon.release,
+            open: beacon.open,
+            busy: !beacon.epoch_tag.is_empty(),
+            seen: now,
+            start: beacon.start_id,
+            session_ms: beacon.session_ms,
+        };
+        let news = held.is_none_or(|held| {
+            (&held.name, &held.reach, &held.release, held.open, held.busy) != (&found.name, &found.reach, &found.release, found.open, found.busy)
+        });
+        self.found.insert(fp, found.clone());
+        news.then_some(found)
+    }
+
+    /// The machines that were not heard for a while: they are listed no
+    /// longer.
+    pub fn expire(&mut self, now: Time) -> Vec<KeyFp> {
+        let gone: Vec<KeyFp> = self.found.values().filter(|found| now.since(found.seen) > FOUND_FOR_MS).map(|found| found.fp).collect();
+        for fp in &gone {
+            self.found.remove(fp);
+        }
+        gone
+    }
+
+    pub fn found(&self) -> impl Iterator<Item = &Found> + '_ {
+        self.found.values()
+    }
+
+    pub fn get(&self, fp: &KeyFp) -> Option<&Found> {
+        self.found.get(fp)
+    }
+}
+
+/// Whom an invitation goes to: a machine that was found, or an address.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Invite {
+    Machine(KeyFp),
+    Address(Endpoint),
+}
+
+/// What an operator fills in to form an epoch. The machines are invited in
+/// this order, which is also the order the lead passes in after this
+/// instance.
+#[derive(Clone, Debug)]
+pub struct Form {
+    pub name: String,
+    pub goal: String,
+    /// Swarm turns an hour, per instance.
+    pub bound: u32,
+    /// The frame's first version.
+    pub frame: Frame,
+    pub invite: Vec<Invite>,
+}
+
+/// Where an invitation stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The other machine is being called.
+    Calling,
+    /// The two exchange what the code is made of, and the operators
+    /// compare it.
+    Pairing,
+    /// Paired; the charter is not proposed yet.
+    Paired,
+    /// The charter is before the invited machine.
+    Proposed,
+    Accepted,
+    Declined,
+    Failed,
+}
+
+/// One invitation as a page shows it: on the inviter one a machine, on an
+/// invited machine the one it received.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub peer: Option<KeyFp>,
+    pub name: String,
+    pub reach: Option<Endpoint>,
+    /// The six digits, once they are known and while they matter.
+    pub code: String,
+    /// This side's operator has the code to compare.
+    pub asks_code: bool,
+    pub standing: Standing,
+    /// The soul's judgment that came with the answer, or that the brain
+    /// reported while its operator decides.
+    pub clearance: Option<Clearance>,
+    /// Why it failed, when it did.
+    pub why: String,
+}
+
+/// What is to be done.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LobbyOut {
+    /// Call a machine on the candidate protocol; say `link_up` with the
+    /// token, or `dial_failed`.
+    Dial { token: u64, reach: Endpoint },
+    LinkSend { link: LinkId, frame: LinkFrame },
+    /// Close the link once what was sent on it is out.
+    LinkClose { link: LinkId, reason: String },
+    /// Keep this for a restart of the service, or forget what was kept.
+    Keep(Option<Pending>),
+    Event(LobbyEvent),
+    /// The epoch begins: this is its sealed charter. On the inviter,
+    /// `owed` are the machines that accepted: each is handed the charter
+    /// until it is seen as a member.
+    Sealed { sealed: SealedCharter, owed: Vec<Owed> },
+}
+
+/// A machine that accepted and is to be handed the sealed charter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Owed {
+    /// Its number in the charter.
+    pub member: usize,
+    pub invite_id: Vec<u8>,
+    pub reach: Option<Endpoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LobbyEvent {
+    /// An invitation's row changed.
+    Invitation(Row),
+    /// Two machines are paired: each knows the other from now on.
+    Paired { fp: KeyFp, name: String, ca_certificate: Vec<u8> },
+    /// A charter is before this instance's soul: its own, when it leads.
+    Charter { charter: Vec<u8>, member: usize, leads: bool },
+    /// What was being formed is over, and why.
+    Dropped(String),
+}
+
+/// The other end of a candidate link, as TLS showed it.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    /// Its certificate and its CA's, in DER.
+    pub leaf: Vec<u8>,
+    pub ca_certificate: Vec<u8>,
+    /// The session's exported secret ([`pairing::EXPORT_LABEL`]).
+    pub exporter: Vec<u8>,
+    /// Where the connection comes from, or goes to.
+    pub from: Endpoint,
+}
+
+struct Candidate {
+    fp: KeyFp,
+    ca_certificate: Vec<u8>,
+    exporter: Vec<u8>,
+    from: Endpoint,
+}
+
+enum Pair {
+    New,
+    /// The inviter committed and waits for the invited side's nonce.
+    Committed(pairing::Inviter),
+    /// The invited side answered and waits for the reveal.
+    Answered(pairing::Invited),
+    /// The code is known: who confirmed it.
+    Code { code: String, mine: bool, theirs: bool },
+    Done,
+}
+
+/// One side of an invitation.
+struct Relation {
+    invite_id: Vec<u8>,
+    /// The other machine, once TLS showed it.
+    fp: Option<KeyFp>,
+    /// What it said of itself, and what TLS showed of its CA.
+    identity: Option<Machine_>,
+    reach: Option<Endpoint>,
+    link: Option<LinkId>,
+    dial: Option<u64>,
+    called_at: Option<Time>,
+    since: Time,
+    standing: Standing,
+    pair: Pair,
+    answer: Option<Acceptance>,
+    clearance: Option<Clearance>,
+    why: String,
+}
+
+impl Relation {
+    fn new(invite_id: Vec<u8>, fp: Option<KeyFp>, reach: Option<Endpoint>, now: Time) -> Self {
+        Self {
+            invite_id,
+            fp,
+            identity: None,
+            reach,
+            link: None,
+            dial: None,
+            called_at: None,
+            since: now,
+            standing: Standing::Calling,
+            pair: Pair::New,
+            answer: None,
+            clearance: None,
+            why: String::new(),
+        }
+    }
+
+    fn row(&self) -> Row {
+        let (code, asks_code) = match &self.pair {
+            Pair::Code { code, mine, .. } => (code.clone(), !mine),
+            _ => (String::new(), false),
+        };
+        Row {
+            peer: self.fp,
+            name: self.identity.as_ref().map(|identity| identity.instance.clone()).unwrap_or_default(),
+            reach: self.reach.clone(),
+            code,
+            asks_code,
+            standing: self.standing,
+            clearance: self.clearance.clone(),
+            why: self.why.clone(),
+        }
+    }
+
+    fn live(&self) -> bool {
+        !matches!(self.standing, Standing::Failed | Standing::Declined)
+    }
+}
+
+/// An epoch this instance forms.
+struct Draft {
+    epoch: EpochId,
+    name: String,
+    goal: String,
+    bound: u32,
+    frame: Frame,
+    invited: Vec<Relation>,
+    /// The charter, once every invited machine is paired or out.
+    charter: Option<CharterView>,
+    /// Each invited machine's place in the charter, by its place in
+    /// `invited`.
+    places: Vec<Option<usize>>,
+    own: Option<Acceptance>,
+}
+
+/// An invitation this instance received.
+struct Invited {
+    inviter: Relation,
+    epoch_name: String,
+    charter: Option<CharterView>,
+    member: usize,
+    own: Option<Acceptance>,
+}
+
+/// Where this instance stands before an epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LobbyPhase {
+    Idle,
+    Forming,
+    Invited,
+}
+
+pub struct Lobby {
+    machine: Machine,
+    me: KeyFp,
+    start: StartId,
+    bus_public_key: Vec<u8>,
+    trust: Box<dyn Trust + Send>,
+    leaf: Box<dyn LeafKey + Send>,
+    entropy: Box<dyn Entropy + Send>,
+    known: BTreeMap<KeyFp, Known>,
+    open_until: Option<Time>,
+    links: BTreeMap<LinkId, Candidate>,
+    draft: Option<Draft>,
+    invited: Option<Invited>,
+    next_token: u64,
+}
+
+fn frame_of(frame: link_frame::Frame) -> LinkFrame {
+    LinkFrame { frame: Some(frame) }
+}
+
+fn bye(link: LinkId, reason: &str, out: &mut Vec<LobbyOut>) {
+    out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Bye(Bye { reason: reason.to_string() })) });
+    out.push(LobbyOut::LinkClose { link, reason: reason.to_string() });
+}
+
+impl Lobby {
+    /// `None` when the machine's own CA certificate does not read.
+    pub fn new(
+        machine: Machine,
+        start: StartId,
+        bus_public_key: Vec<u8>,
+        trust: Box<dyn Trust + Send>,
+        leaf: Box<dyn LeafKey + Send>,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Option<Self> {
+        let me = trust.key_fp(&machine.ca_certificate)?;
+        Some(Self {
+            machine,
+            me,
+            start,
+            bus_public_key,
+            trust,
+            leaf,
+            entropy,
+            known: BTreeMap::new(),
+            open_until: None,
+            links: BTreeMap::new(),
+            draft: None,
+            invited: None,
+            next_token: 1,
+        })
+    }
+
+    pub fn me(&self) -> KeyFp {
+        self.me
+    }
+
+    pub fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    /// The machines this one was paired with before, as its brain keeps
+    /// them.
+    pub fn set_known(&mut self, known: impl IntoIterator<Item = Known>) {
+        self.known = known.into_iter().filter_map(|known| self.trust.key_fp(&known.ca_certificate).map(|fp| (fp, known))).collect();
+        self.known.remove(&self.me);
+    }
+
+    pub fn knows(&self, fp: &KeyFp) -> bool {
+        self.known.contains_key(fp)
+    }
+
+    pub fn phase(&self) -> LobbyPhase {
+        if self.draft.is_some() {
+            LobbyPhase::Forming
+        } else if self.invited.is_some() {
+            LobbyPhase::Invited
+        } else {
+            LobbyPhase::Idle
+        }
+    }
+
+    pub fn is_open(&self, now: Time) -> bool {
+        self.open_until.is_some_and(|until| now.0 < until.0)
+    }
+
+    /// The invitations, as a page lists them.
+    pub fn rows(&self) -> Vec<Row> {
+        match (&self.draft, &self.invited) {
+            (Some(draft), _) => draft.invited.iter().map(Relation::row).collect(),
+            (None, Some(invited)) => vec![invited.inviter.row()],
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// The charter that is proposed, when one is.
+    pub fn charter(&self) -> Option<&CharterView> {
+        self.draft.as_ref().and_then(|draft| draft.charter.as_ref()).or_else(|| self.invited.as_ref().and_then(|invited| invited.charter.as_ref()))
+    }
+
+    /// Whether this instance answered the charter before it.
+    pub fn answered(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.own.is_some()) || self.invited.as_ref().is_some_and(|invited| invited.own.is_some())
+    }
+
+    fn random<const N: usize>(&mut self) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        self.entropy.fill(&mut bytes);
+        bytes
+    }
+
+    fn hello(&self, invite_id: &[u8], epoch_name: &str, leads: bool) -> LinkFrame {
+        frame_of(link_frame::Frame::PairHello(PairHello {
+            invite_id: invite_id.to_vec(),
+            instance: self.machine.instance.clone(),
+            soul_sha256: self.machine.soul_sha256.clone(),
+            epoch_name: epoch_name.to_string(),
+            leads,
+            link_port: u32::from(self.machine.link_port),
+        }))
+    }
+
+    // ----- the operator
+
+    /// The operator opens this instance to an invitation, for a while.
+    pub fn open(&mut self, now: Time) {
+        self.open_until = Some(now.after(PAIRING_WINDOW_MS));
+    }
+
+    /// Forms an epoch: the machines named are called.
+    pub fn form(&mut self, now: Time, found: &Beacons, form: Form, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+        if self.draft.is_some() {
+            return Err("this instance forms an epoch already".to_string());
+        }
+        if self.invited.is_some() {
+            return Err("this instance has an invitation before it: answer it first".to_string());
+        }
+        if form.name.trim().is_empty() || form.goal.trim().is_empty() {
+            return Err("an epoch has a name and a goal".to_string());
+        }
+        if form.bound == 0 {
+            return Err("the bound is a number of swarm turns an hour, 1 or more".to_string());
+        }
+        frame::check(&form.frame).map_err(|fault| fault.0)?;
+        if form.invite.is_empty() || form.invite.len() >= crate::MAX_MEMBERS {
+            return Err(format!("an epoch is formed with 1 to {} other machines", crate::MAX_MEMBERS - 1));
+        }
+        let mut invited = Vec::new();
+        for invite in &form.invite {
+            let (fp, reach) = match invite {
+                Invite::Machine(fp) if *fp == self.me => return Err("this instance leads the epoch it forms, and is not invited to it".to_string()),
+                Invite::Machine(fp) => match found.get(fp) {
+                    Some(found) => (Some(*fp), found.reach.clone()),
+                    None => return Err("a machine that was named is not heard on the network any more".to_string()),
+                },
+                Invite::Address(reach) => (None, reach.clone()),
+            };
+            if invited.iter().any(|other: &Relation| (fp.is_some() && other.fp == fp) || other.reach.as_ref() == Some(&reach)) {
+                return Err("a machine is named twice".to_string());
+            }
+            let invite_id = self.random::<INVITE_ID_LEN>().to_vec();
+            invited.push(Relation::new(invite_id, fp, Some(reach), now));
+        }
+        let places = vec![None; invited.len()];
+        let epoch = EpochId(self.random());
+        self.draft = Some(Draft { epoch, name: form.name, goal: form.goal, bound: form.bound, frame: form.frame, invited, charter: None, places, own: None });
+        self.call_who_is_due(now, out);
+        for row in self.rows() {
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(row)));
+        }
+        Ok(())
+    }
+
+    /// The operator compared the code with the other machine's page: it is
+    /// the same, or it is not.
+    pub fn confirm(&mut self, peer: &KeyFp, same: bool, now: Time, wall_ms: u64, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+        let relation = match (&mut self.draft, &mut self.invited) {
+            (Some(draft), _) => draft.invited.iter_mut().find(|relation| relation.fp.as_ref() == Some(peer)),
+            (None, Some(invited)) => Some(&mut invited.inviter).filter(|relation| relation.fp.as_ref() == Some(peer)),
+            (None, None) => None,
+        };
+        let Some(relation) = relation else { return Err("no invitation with that machine".to_string()) };
+        let Pair::Code { mine, .. } = &mut relation.pair else { return Err("no code waits to be compared with that machine".to_string()) };
+        if *mine {
+            return Err("the code was confirmed here already".to_string());
+        }
+        let answer = if same { PairAnswer::Confirm } else { PairAnswer::Reject };
+        if let Some(link) = relation.link {
+            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairVerdict(PairVerdict { answer: answer as i32 })) });
+        }
+        if same {
+            *mine = true;
+            self.paired_when_both_confirmed(peer, now, wall_ms, out);
+        } else {
+            self.fail(peer, "the two pages showed two codes: someone may sit between the two machines", out);
+        }
+        Ok(())
+    }
+
+    /// The soul's judgment while the operator has not answered yet: the
+    /// page of an invited instance shows it.
+    pub fn note(&mut self, clearance: Clearance, out: &mut Vec<LobbyOut>) {
+        if let Some(invited) = &mut self.invited
+            && invited.own.is_none()
+        {
+            invited.inviter.clearance = Some(clearance);
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
+        }
+    }
+
+    /// This instance's answer to the charter before it: its soul's
+    /// judgment and its operator's word, signed by its certificate's key.
+    pub fn answer(&mut self, wall_ms: u64, accept: bool, clearance: Clearance, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+        let (view, member, answered) = match (&self.draft, &self.invited) {
+            (Some(draft), _) => (draft.charter.as_ref(), 0, draft.own.is_some()),
+            (None, Some(invited)) => (invited.charter.as_ref(), invited.member, invited.own.is_some()),
+            (None, None) => (None, 0, false),
+        };
+        let Some(view) = view else { return Err("no charter is before this instance".to_string()) };
+        if answered {
+            return Err("this instance answered the charter already".to_string());
+        }
+        let voucher = self.leaf.sign(&voucher_message(&view.epoch, self.start, &self.bus_public_key));
+        let key = KeyRecord {
+            start_id: self.start.0,
+            bus_public_key: self.bus_public_key.clone(),
+            leaf_certificate: self.leaf.certificate().to_vec(),
+            voucher: voucher.ok_or("this machine's certificate key did not sign")?,
+            charter_sha256: view.sha256.to_vec(),
+        };
+        let signed =
+            AcceptanceBody { charter_sha256: view.sha256.to_vec(), member: member as u32, accepted: accept, clearance: Some(clearance.clone()), key: Some(key) }
+                .encode_to_vec();
+        let signature = self.leaf.sign(&acceptance_message(&signed)).ok_or("this machine's certificate key did not sign")?;
+        let acceptance = Acceptance { signed, signature };
+        // What is written here is what every member will verify.
+        read_acceptance(view, &acceptance, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0)?;
+
+        if let Some(draft) = &mut self.draft {
+            draft.own = Some(acceptance);
+            if !accept {
+                self.drop_draft("this instance did not accept its own charter", out);
+                return Ok(());
+            }
+        } else if let Some(invited) = &mut self.invited {
+            invited.own = Some(acceptance.clone());
+            invited.inviter.clearance = Some(clearance);
+            invited.inviter.standing = if accept { Standing::Accepted } else { Standing::Declined };
+            if let Some(link) = invited.inviter.link {
+                out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Acceptance(acceptance)) });
+            }
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
+            if !accept {
+                // The inviter is told; nothing more is kept of it here.
+                if let Some(link) = invited.inviter.link {
+                    out.push(LobbyOut::LinkClose { link, reason: "declined".to_string() });
+                    self.links.remove(&link);
+                }
+                self.invited = None;
+                out.push(LobbyOut::Keep(None));
+                out.push(LobbyOut::Event(LobbyEvent::Dropped("this instance declined the invitation".to_string())));
+                return Ok(());
+            }
+        }
+        out.push(LobbyOut::Keep(self.pending()));
+        Ok(())
+    }
+
+    /// The operator starts the epoch: the charter and the answers are
+    /// sealed, and every machine that accepted is handed them.
+    pub fn start(&mut self, wall_ms: u64, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+        let Some(draft) = &self.draft else { return Err("this instance forms no epoch".to_string()) };
+        let Some(view) = &draft.charter else { return Err("the machines that were invited are not all paired yet".to_string()) };
+        let Some(own) = &draft.own else { return Err("this instance has not answered its own charter yet".to_string()) };
+        let mut acceptances = vec![own.clone()];
+        acceptances.extend(draft.invited.iter().filter_map(|relation| relation.answer.clone()));
+        let sealed = SealedCharter { charter: view.bytes.clone(), acceptances };
+        Sealed::read(&sealed, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0)?;
+        let mut owed = Vec::new();
+        for (place, relation) in draft.invited.iter().enumerate().filter(|(_, relation)| relation.standing == Standing::Accepted) {
+            if let Some(link) = relation.link {
+                out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(sealed.clone())) });
+                out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
+            }
+            if let Some(member) = draft.places[place] {
+                owed.push(Owed { member, invite_id: relation.invite_id.clone(), reach: relation.reach.clone() });
+            }
+        }
+        // The machines that did not accept are told that it began without them.
+        for relation in draft.invited.iter().filter(|relation| relation.standing != Standing::Accepted) {
+            if let Some(link) = relation.link {
+                bye(link, "the epoch began without this machine", out);
+            }
+        }
+        self.draft = None;
+        self.links.clear();
+        out.push(LobbyOut::Keep(None));
+        out.push(LobbyOut::Sealed { sealed, owed });
+        Ok(())
+    }
+
+    /// Whether the inviter's operator can start: the charter is proposed,
+    /// this instance accepted it, and so did one machine at the least.
+    pub fn startable(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| {
+            draft.charter.is_some() && draft.own.is_some() && draft.invited.iter().any(|relation| relation.standing == Standing::Accepted)
+        })
+    }
+
+    /// The operator ends what is being formed: the inviter drops its
+    /// draft, an invited instance declines.
+    pub fn void(&mut self, wall_ms: u64, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+        if self.draft.is_some() {
+            self.drop_draft("its operator ended it before it began", out);
+            return Ok(());
+        }
+        let Some(invited) = &self.invited else { return Err("nothing is being formed here".to_string()) };
+        if invited.own.is_some() {
+            return Err("this instance accepted and waits for the epoch to begin: it leaves it once it has".to_string());
+        }
+        if invited.charter.is_some() {
+            return self.answer(wall_ms, false, Clearance::default(), out);
+        }
+        if let Some(link) = invited.inviter.link {
+            bye(link, "its operator declined", out);
+            self.links.remove(&link);
+        }
+        self.invited = None;
+        out.push(LobbyOut::Event(LobbyEvent::Dropped("this instance declined the invitation".to_string())));
+        Ok(())
+    }
+
+    // ----- time
+
+    pub fn tick(&mut self, now: Time, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+        if self.open_until.is_some_and(|until| now.0 >= until.0) {
+            self.open_until = None;
+        }
+        // A machine that does not answer, or whose code nobody confirms.
+        let mut late: Vec<KeyFp> = Vec::new();
+        let mut late_unknown = Vec::new();
+        if let Some(draft) = &self.draft {
+            for (place, relation) in draft.invited.iter().enumerate() {
+                if matches!(relation.standing, Standing::Calling | Standing::Pairing) && now.since(relation.since) > PAIRING_WINDOW_MS {
+                    match relation.fp {
+                        Some(fp) => late.push(fp),
+                        None => late_unknown.push(place),
+                    }
+                }
+            }
+        }
+        for fp in late {
+            self.fail(&fp, "it did not answer, or the code was not compared in time", out);
+        }
+        for place in late_unknown {
+            self.fail_at(place, "nothing answers at that address", out);
+        }
+        if let Some(invited) = &self.invited
+            && matches!(invited.inviter.standing, Standing::Calling | Standing::Pairing)
+            && now.since(invited.inviter.since) > PAIRING_WINDOW_MS
+        {
+            self.drop_invitation("the code was not compared in time", out);
+        }
+        self.call_who_is_due(now, out);
+        self.propose_when_all_are_paired(wall_ms, out);
+    }
+
+    /// Calls the machines that are to be called: one that was invited and
+    /// has not answered, and one that was paired when the link to it is
+    /// gone while something waits to be exchanged.
+    fn call_who_is_due(&mut self, now: Time, out: &mut Vec<LobbyOut>) {
+        let mut next_token = self.next_token;
+        let due = |relation: &mut Relation, out: &mut Vec<LobbyOut>, next_token: &mut u64| {
+            let every = match relation.standing {
+                Standing::Calling => CALL_EVERY_MS,
+                Standing::Proposed | Standing::Accepted | Standing::Paired => RECALL_EVERY_MS,
+                _ => return,
+            };
+            let (Some(reach), None, None) = (&relation.reach, relation.link, relation.dial) else { return };
+            if relation.called_at.is_some_and(|at| now.since(at) < every) {
+                return;
+            }
+            *next_token += 1;
+            relation.dial = Some(*next_token);
+            relation.called_at = Some(now);
+            out.push(LobbyOut::Dial { token: *next_token, reach: reach.clone() });
+        };
+        if let Some(draft) = &mut self.draft {
+            for relation in &mut draft.invited {
+                due(relation, out, &mut next_token);
+            }
+        }
+        if let Some(invited) = &mut self.invited {
+            due(&mut invited.inviter, out, &mut next_token);
+        }
+        self.next_token = next_token;
+    }
+
+    // ----- links
+
+    fn relation_of_link(&mut self, link: LinkId) -> Option<&mut Relation> {
+        match (&mut self.draft, &mut self.invited) {
+            (Some(draft), _) => draft.invited.iter_mut().find(|relation| relation.link == Some(link)),
+            (None, Some(invited)) => Some(&mut invited.inviter).filter(|relation| relation.link == Some(link)),
+            (None, None) => None,
+        }
+    }
+
+    /// A call did not come about.
+    pub fn dial_failed(&mut self, token: u64) {
+        let relations = self.draft.iter_mut().flat_map(|draft| draft.invited.iter_mut()).chain(self.invited.iter_mut().map(|invited| &mut invited.inviter));
+        for relation in relations {
+            if relation.dial == Some(token) {
+                relation.dial = None;
+            }
+        }
+    }
+
+    /// A candidate link is up: TLS showed the other end's certificate and
+    /// its CA's, and they hold together. `dialled` is the token of the
+    /// call when this machine made it.
+    pub fn link_up(&mut self, now: Time, wall_ms: u64, link: LinkId, shown: Shown, dialled: Option<u64>, out: &mut Vec<LobbyOut>) {
+        let fp = self.trust.key_fp(&shown.ca_certificate).filter(|_| self.trust.chains(&shown.leaf, &shown.ca_certificate, wall_ms / 1000));
+        let Some(fp) = fp.filter(|fp| *fp != self.me && shown.exporter.len() == EXPORT_LEN) else {
+            out.push(LobbyOut::LinkClose { link, reason: "its certificate does not hold together, or it is this machine's own".to_string() });
+            if let Some(token) = dialled {
+                self.dial_failed(token);
+            }
+            return;
+        };
+        self.links.insert(link, Candidate { fp, ca_certificate: shown.ca_certificate, exporter: shown.exporter, from: shown.from });
+        let Some(token) = dialled else { return };
+
+        // The machine this one called answered.
+        let epoch_name = self.draft.as_ref().map(|draft| draft.name.clone()).unwrap_or_default();
+        let leads = self.draft.is_some();
+        let twice = self.draft.as_ref().is_some_and(|draft| draft.invited.iter().any(|other| other.dial != Some(token) && other.fp == Some(fp)));
+        let relations = self.draft.iter_mut().flat_map(|draft| draft.invited.iter_mut()).chain(self.invited.iter_mut().map(|invited| &mut invited.inviter));
+        let Some(relation) = relations.into_iter().find(|relation| relation.dial == Some(token)) else {
+            out.push(LobbyOut::LinkClose { link, reason: "nothing waits for this call any more".to_string() });
+            self.links.remove(&link);
+            return;
+        };
+        relation.dial = None;
+        let other_machine = relation.fp.is_some_and(|expected| expected != fp);
+        if other_machine || twice {
+            let why = if twice { "it was invited twice" } else { "another machine answers where it was found" };
+            relation.standing = Standing::Failed;
+            relation.why = why.to_string();
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+            bye(link, why, out);
+            self.links.remove(&link);
+            return;
+        }
+        relation.fp = Some(fp);
+        relation.link = Some(link);
+        let invite_id = relation.invite_id.clone();
+        let standing = relation.standing;
+        let answer = if leads { None } else { relation.answer.clone() };
+        let hello = self.hello(&invite_id, &epoch_name, leads);
+        out.push(LobbyOut::LinkSend { link, frame: hello });
+        if leads && standing == Standing::Calling {
+            let inviter = pairing::Inviter::new(self.entropy.as_mut());
+            let commit = inviter.commit(&self.links[&link].exporter);
+            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairCommit(commit)) });
+            if let Some(relation) = self.relation_of_link(link) {
+                relation.standing = Standing::Pairing;
+                relation.pair = Pair::Committed(inviter);
+                relation.since = now;
+                out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+            }
+        } else if leads {
+            self.send_what_is_owed(link, out);
+        } else if let Some(own) = self.invited.as_ref().and_then(|invited| invited.own.clone()).or(answer) {
+            // The invited side called back: its answer again, in case it
+            // did not arrive.
+            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Acceptance(own)) });
+        }
+    }
+
+    /// The inviter sends a machine that is paired what it has for it: the
+    /// charter, while no answer came.
+    fn send_what_is_owed(&mut self, link: LinkId, out: &mut Vec<LobbyOut>) {
+        let Some(draft) = &self.draft else { return };
+        let Some(place) = draft.invited.iter().position(|relation| relation.link == Some(link)) else { return };
+        if let (Some(view), Some(member), Standing::Proposed) = (&draft.charter, draft.places[place], draft.invited[place].standing) {
+            let proposal = CharterProposal { charter: view.bytes.clone(), member: member as u32 };
+            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::CharterProposal(proposal)) });
+        }
+    }
+
+    pub fn link_down(&mut self, link: LinkId) {
+        self.links.remove(&link);
+        if let Some(relation) = self.relation_of_link(link) {
+            relation.link = None;
+            // A pairing that was not finished starts again with the call.
+            if matches!(relation.standing, Standing::Pairing) {
+                relation.standing = Standing::Calling;
+                relation.pair = Pair::New;
+            }
+        }
+        if self.invited.as_ref().is_some_and(|invited| invited.inviter.standing == Standing::Calling && invited.inviter.reach.is_none()) {
+            // The inviter hung up before the two were paired, and this
+            // machine has nowhere to call it.
+            self.invited = None;
+        }
+    }
+
+    /// A frame that arrived on a candidate link.
+    pub fn link_frame(&mut self, now: Time, wall_ms: u64, link: LinkId, frame: LinkFrame, out: &mut Vec<LobbyOut>) {
+        let Some(candidate) = self.links.get(&link) else { return };
+        let (fp, exporter) = (candidate.fp, candidate.exporter.clone());
+        match frame.frame {
+            Some(link_frame::Frame::PairHello(hello)) => self.greeted(now, link, hello, out),
+            Some(link_frame::Frame::PairCommit(commit)) => {
+                let Some(invited) = &mut self.invited else { return };
+                if invited.inviter.link != Some(link) || !matches!(invited.inviter.pair, Pair::New) {
+                    return;
+                }
+                match pairing::Invited::answer(&commit, self.entropy.as_mut()) {
+                    Ok((part, nonce)) => {
+                        invited.inviter.pair = Pair::Answered(part);
+                        out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairNonce(nonce)) });
+                    }
+                    Err(fault) => self.fail(&fp, &fault.to_string(), out),
+                }
+            }
+            Some(link_frame::Frame::PairNonce(nonce)) => {
+                let me = self.me;
+                let knows = self.knows(&fp);
+                let Some(relation) = self.relation_of_link(link) else { return };
+                let Pair::Committed(_) = &relation.pair else { return };
+                let Pair::Committed(inviter) = std::mem::replace(&mut relation.pair, Pair::New) else { return };
+                match inviter.reveal(&exporter, &nonce, &me, &fp, &relation.invite_id) {
+                    Ok((reveal, code)) => {
+                        relation.pair = Pair::Code { code, mine: knows, theirs: false };
+                        out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairReveal(reveal)) });
+                        if knows {
+                            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairVerdict(PairVerdict { answer: PairAnswer::Confirm as i32 })) });
+                        }
+                        out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+                    }
+                    Err(fault) => self.fail(&fp, &fault.to_string(), out),
+                }
+            }
+            Some(link_frame::Frame::PairReveal(reveal)) => {
+                let me = self.me;
+                let knows = self.knows(&fp);
+                let Some(invited) = &mut self.invited else { return };
+                if invited.inviter.link != Some(link) {
+                    return;
+                }
+                let Pair::Answered(_) = &invited.inviter.pair else { return };
+                let Pair::Answered(part) = std::mem::replace(&mut invited.inviter.pair, Pair::New) else { return };
+                match part.revealed(&exporter, &reveal, &fp, &me, &invited.inviter.invite_id) {
+                    Ok(code) => {
+                        invited.inviter.pair = Pair::Code { code, mine: knows, theirs: false };
+                        if knows {
+                            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairVerdict(PairVerdict { answer: PairAnswer::Confirm as i32 })) });
+                        }
+                        out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
+                    }
+                    Err(fault) => self.fail(&fp, &fault.to_string(), out),
+                }
+            }
+            Some(link_frame::Frame::PairVerdict(verdict)) => {
+                let Some(relation) = self.relation_of_link(link) else { return };
+                let Pair::Code { theirs, .. } = &mut relation.pair else { return };
+                if verdict.answer == PairAnswer::Confirm as i32 {
+                    *theirs = true;
+                    self.paired_when_both_confirmed(&fp, now, wall_ms, out);
+                } else {
+                    self.fail(&fp, "its operator found another code there: someone may sit between the two machines", out);
+                }
+            }
+            Some(link_frame::Frame::CharterProposal(proposal)) => self.proposed(link, &fp, &proposal, out),
+            Some(link_frame::Frame::Acceptance(acceptance)) => self.answered_by(link, &acceptance, wall_ms, out),
+            Some(link_frame::Frame::SealedCharter(sealed)) => self.sealed(link, &fp, sealed, wall_ms, out),
+            Some(link_frame::Frame::Bye(said)) => {
+                let why = format!("the other machine ended it: {}", said.reason.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+                self.links.remove(&link);
+                out.push(LobbyOut::LinkClose { link, reason: "the other machine said goodbye".to_string() });
+                self.fail(&fp, &why, out);
+            }
+            // What a candidate link does not carry.
+            _ => {}
+        }
+        self.propose_when_all_are_paired(wall_ms, out);
+    }
+
+    /// The other end said who it is and what it calls for.
+    fn greeted(&mut self, now: Time, link: LinkId, hello: PairHello, out: &mut Vec<LobbyOut>) {
+        let Some(candidate) = self.links.get(&link) else { return };
+        let (fp, ca_certificate, from) = (candidate.fp, candidate.ca_certificate.clone(), candidate.from.clone());
+        if hello.invite_id.len() != INVITE_ID_LEN || !instance_name_ok(&hello.instance) || hello.soul_sha256.len() != 32 {
+            bye(link, "its greeting is not one", out);
+            self.links.remove(&link);
+            return;
+        }
+        let identity = Machine_ { instance: hello.instance.clone(), ca_key_sha256: fp.0.to_vec(), ca_certificate, soul_sha256: hello.soul_sha256.clone() };
+        let its_reach = u16::try_from(hello.link_port).ok().filter(|port| *port != 0).map(|port| Endpoint { ip: from.ip.clone(), scope: from.scope, port: u32::from(port) });
+
+        // The answer to a call this machine made.
+        if let Some(relation) = self.relation_of_link(link) {
+            if relation.identity.as_ref().is_some_and(|held| held.instance != identity.instance) {
+                // A machine keeps its name while an invitation stands.
+                let fp = relation.fp;
+                if let Some(fp) = fp {
+                    self.fail(&fp, "it calls itself by another name than before", out);
+                }
+                return;
+            }
+            relation.identity = Some(identity);
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+            return;
+        }
+
+        if !hello.leads {
+            // A machine this one invited calls back.
+            let epoch_name = self.draft.as_ref().map(|draft| draft.name.clone()).unwrap_or_default();
+            let place = self.draft.as_ref().and_then(|draft| draft.invited.iter().position(|relation| relation.invite_id == hello.invite_id && relation.fp == Some(fp)));
+            let (Some(place), Some(draft)) = (place, &mut self.draft) else {
+                bye(link, "no invitation of this instance is the one it names", out);
+                self.links.remove(&link);
+                return;
+            };
+            let relation = &mut draft.invited[place];
+            if let Some(old) = relation.link.replace(link) {
+                out.push(LobbyOut::LinkClose { link: old, reason: "the machine called again".to_string() });
+                self.links.remove(&old);
+            }
+            if relation.reach.is_none() {
+                relation.reach = its_reach;
+            }
+            let invite_id = relation.invite_id.clone();
+            let reply = self.hello(&invite_id, &epoch_name, true);
+            out.push(LobbyOut::LinkSend { link, frame: reply });
+            self.send_what_is_owed(link, out);
+            return;
+        }
+
+        // An invitation.
+        if self.draft.is_some() {
+            bye(link, "this instance forms an epoch of its own", out);
+            self.links.remove(&link);
+            return;
+        }
+        if let Some(invited) = &mut self.invited {
+            if invited.inviter.invite_id != hello.invite_id || invited.inviter.fp != Some(fp) {
+                bye(link, "this instance has another invitation before it", out);
+                self.links.remove(&link);
+                return;
+            }
+            // The inviter calls again.
+            if let Some(old) = invited.inviter.link.replace(link) {
+                out.push(LobbyOut::LinkClose { link: old, reason: "the machine called again".to_string() });
+                self.links.remove(&old);
+            }
+            let own = invited.own.clone();
+            let reply = self.hello(&hello.invite_id, "", false);
+            out.push(LobbyOut::LinkSend { link, frame: reply });
+            if let Some(own) = own {
+                out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Acceptance(own)) });
+            }
+            return;
+        }
+        if !self.is_open(now) && !self.knows(&fp) {
+            bye(link, "this instance is not open to an invitation: its operator opens it on its swarm page", out);
+            self.links.remove(&link);
+            return;
+        }
+        let mut inviter = Relation::new(hello.invite_id.clone(), Some(fp), its_reach, now);
+        inviter.identity = Some(identity);
+        inviter.link = Some(link);
+        inviter.standing = Standing::Pairing;
+        out.push(LobbyOut::Event(LobbyEvent::Invitation(inviter.row())));
+        self.invited = Some(Invited { inviter, epoch_name: hello.epoch_name, charter: None, member: 0, own: None });
+        let reply = self.hello(&hello.invite_id, "", false);
+        out.push(LobbyOut::LinkSend { link, frame: reply });
+    }
+
+    /// Both operators confirmed the code, or neither had to: the two
+    /// machines are paired.
+    fn paired_when_both_confirmed(&mut self, peer: &KeyFp, _now: Time, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+        let relations = self.draft.iter_mut().flat_map(|draft| draft.invited.iter_mut()).chain(self.invited.iter_mut().map(|invited| &mut invited.inviter));
+        let Some(relation) = relations.into_iter().find(|relation| relation.fp.as_ref() == Some(peer)) else { return };
+        if !matches!(relation.pair, Pair::Code { mine: true, theirs: true, .. }) {
+            return;
+        }
+        let Some(identity) = relation.identity.clone() else { return };
+        relation.pair = Pair::Done;
+        relation.standing = Standing::Paired;
+        out.push(LobbyOut::Event(LobbyEvent::Paired { fp: *peer, name: identity.instance.clone(), ca_certificate: identity.ca_certificate.clone() }));
+        out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+        self.known.insert(*peer, Known { name: identity.instance, ca_certificate: identity.ca_certificate });
+        self.propose_when_all_are_paired(wall_ms, out);
+    }
+
+    /// With every invited machine paired or out, the inviter writes the
+    /// charter and proposes it: to each of them, and to its own soul.
+    fn propose_when_all_are_paired(&mut self, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+        let Some(draft) = &mut self.draft else { return };
+        if draft.charter.is_some() || draft.invited.iter().any(|relation| matches!(relation.standing, Standing::Calling | Standing::Pairing)) {
+            return;
+        }
+        let paired: Vec<usize> = (0..draft.invited.len()).filter(|place| draft.invited[*place].standing == Standing::Paired).collect();
+        if paired.is_empty() {
+            self.drop_draft("no machine that was invited could be paired", out);
+            return;
+        }
+        let mut members = vec![Machine_ {
+            instance: self.machine.instance.clone(),
+            ca_key_sha256: self.me.0.to_vec(),
+            ca_certificate: self.machine.ca_certificate.clone(),
+            soul_sha256: self.machine.soul_sha256.clone(),
+        }];
+        members.extend(paired.iter().filter_map(|place| draft.invited[*place].identity.clone()));
+        let charter = Charter {
+            epoch_id: draft.epoch.0.to_vec(),
+            name: draft.name.clone(),
+            goal: draft.goal.clone(),
+            order: (0..members.len() as u32).collect(),
+            members,
+            turn_bound: draft.bound,
+            frame: Some(draft.frame.clone()),
+            formed_wall_ms: wall_ms,
+        };
+        let view = match CharterView::read(&charter.encode_to_vec(), self.trust.as_ref()) {
+            Ok(view) => view,
+            Err(fault) => {
+                self.drop_draft(&format!("its charter cannot be written: {}", fault.0), out);
+                return;
+            }
+        };
+        for (member, place) in paired.iter().enumerate() {
+            draft.places[*place] = Some(member + 1);
+            draft.invited[*place].standing = Standing::Proposed;
+        }
+        out.push(LobbyOut::Event(LobbyEvent::Charter { charter: view.bytes.clone(), member: 0, leads: true }));
+        draft.charter = Some(view);
+        let links: Vec<LinkId> = draft.invited.iter().filter_map(|relation| relation.link).collect();
+        for relation in &draft.invited {
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+        }
+        for link in links {
+            self.send_what_is_owed(link, out);
+        }
+        out.push(LobbyOut::Keep(self.pending()));
+    }
+
+    /// The inviter's charter arrived at a machine it paired with.
+    fn proposed(&mut self, link: LinkId, fp: &KeyFp, proposal: &CharterProposal, out: &mut Vec<LobbyOut>) {
+        let me = self.me;
+        let name = self.machine.instance.clone();
+        let Some(invited) = &mut self.invited else { return };
+        if invited.inviter.link != Some(link) || !matches!(invited.inviter.standing, Standing::Paired | Standing::Proposed) || invited.own.is_some() {
+            return;
+        }
+        let member = proposal.member as usize;
+        let read = CharterView::read(&proposal.charter, self.trust.as_ref()).map_err(|fault| fault.0).and_then(|view| {
+            let names_me = view.fps.get(member) == Some(&me) && view.name(member) == name;
+            let led_by_it = view.fps.get(view.leader_of(1)) == Some(fp);
+            if !names_me {
+                Err("it does not name this machine where it says it does".to_string())
+            } else if !led_by_it {
+                Err("the machine that sent it is not the one that leads it".to_string())
+            } else if view.charter.name != invited.epoch_name {
+                Err("it is of another epoch than the invitation".to_string())
+            } else {
+                Ok(view)
+            }
+        });
+        match read {
+            Ok(view) => {
+                if invited.charter.as_ref().is_some_and(|held| held.sha256 != view.sha256) {
+                    self.fail(fp, "it proposed a second charter", out);
+                    return;
+                }
+                let first = invited.charter.is_none();
+                invited.inviter.standing = Standing::Proposed;
+                invited.member = member;
+                invited.charter = Some(view.clone());
+                if first {
+                    out.push(LobbyOut::Event(LobbyEvent::Charter { charter: view.bytes, member, leads: false }));
+                    out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
+                    out.push(LobbyOut::Keep(self.pending()));
+                }
+            }
+            Err(why) => self.fail(fp, &format!("its charter is not one this machine can take: {why}"), out),
+        }
+    }
+
+    /// An invited machine's answer arrived at the inviter.
+    fn answered_by(&mut self, link: LinkId, acceptance: &Acceptance, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+        let Some(draft) = &mut self.draft else { return };
+        let Some(place) = draft.invited.iter().position(|relation| relation.link == Some(link)) else { return };
+        let (Some(view), Some(member)) = (&draft.charter, draft.places[place]) else { return };
+        let relation = &mut draft.invited[place];
+        if relation.answer.is_some() {
+            return;
+        }
+        match read_acceptance(view, acceptance, self.trust.as_ref(), wall_ms / 1000) {
+            Ok(answer) if answer.member == member => {
+                relation.standing = if answer.accepted { Standing::Accepted } else { Standing::Declined };
+                relation.clearance = Some(answer.clearance);
+                relation.answer = Some(acceptance.clone());
+                out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+                out.push(LobbyOut::Keep(self.pending()));
+            }
+            Ok(_) => {
+                let fp = relation.fp;
+                if let Some(fp) = fp {
+                    self.fail(&fp, "it answered in another machine's place", out);
+                }
+            }
+            Err(fault) => {
+                let fp = relation.fp;
+                if let Some(fp) = fp {
+                    self.fail(&fp, &format!("its answer does not verify: {}", fault.0), out);
+                }
+            }
+        }
+    }
+
+    /// The sealed charter arrived at a machine that accepted.
+    fn sealed(&mut self, link: LinkId, fp: &KeyFp, sealed: SealedCharter, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+        let Some(invited) = &self.invited else { return };
+        let (Some(view), Some(own)) = (&invited.charter, &invited.own) else { return };
+        if invited.inviter.link != Some(link) || invited.inviter.standing != Standing::Accepted {
+            return;
+        }
+        let holds = Sealed::read(&sealed, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0).and_then(|read| {
+            if read.view.sha256 != view.sha256 {
+                Err("it is of another charter than the one this machine accepted".to_string())
+            } else if !sealed.acceptances.contains(own) {
+                Err("this machine's own answer is not in it".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        match holds {
+            Ok(()) => {
+                self.invited = None;
+                self.links.remove(&link);
+                out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
+                out.push(LobbyOut::Keep(None));
+                out.push(LobbyOut::Sealed { sealed, owed: Vec::new() });
+            }
+            Err(why) => self.fail(fp, &format!("the sealed charter it sent does not hold: {why}"), out),
+        }
+    }
+
+    // ----- what ends
+
+    fn fail_at(&mut self, place: usize, why: &str, out: &mut Vec<LobbyOut>) {
+        let Some(draft) = &mut self.draft else { return };
+        let Some(relation) = draft.invited.get_mut(place) else { return };
+        if !relation.live() {
+            return;
+        }
+        relation.standing = Standing::Failed;
+        relation.why = why.to_string();
+        relation.pair = Pair::Done;
+        relation.dial = None;
+        if let Some(link) = relation.link.take() {
+            bye(link, why, out);
+            self.links.remove(&link);
+        }
+        out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+    }
+
+    /// An invitation with `peer` failed: on the inviter that machine is
+    /// out of what is formed, on an invited machine the invitation is
+    /// over.
+    fn fail(&mut self, peer: &KeyFp, why: &str, out: &mut Vec<LobbyOut>) {
+        if let Some(draft) = &self.draft {
+            if let Some(place) = draft.invited.iter().position(|relation| relation.fp.as_ref() == Some(peer)) {
+                self.fail_at(place, why, out);
+            }
+        } else if self.invited.as_ref().is_some_and(|invited| invited.inviter.fp.as_ref() == Some(peer)) {
+            self.drop_invitation(why, out);
+        }
+    }
+
+    fn drop_invitation(&mut self, why: &str, out: &mut Vec<LobbyOut>) {
+        let Some(mut invited) = self.invited.take() else { return };
+        if let Some(link) = invited.inviter.link.take() {
+            bye(link, why, out);
+            self.links.remove(&link);
+        }
+        invited.inviter.standing = Standing::Failed;
+        invited.inviter.why = why.to_string();
+        out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
+        out.push(LobbyOut::Keep(None));
+        out.push(LobbyOut::Event(LobbyEvent::Dropped(why.to_string())));
+    }
+
+    fn drop_draft(&mut self, why: &str, out: &mut Vec<LobbyOut>) {
+        let Some(mut draft) = self.draft.take() else { return };
+        for relation in &mut draft.invited {
+            if let Some(link) = relation.link.take() {
+                bye(link, why, out);
+                self.links.remove(&link);
+            }
+        }
+        out.push(LobbyOut::Keep(None));
+        out.push(LobbyOut::Event(LobbyEvent::Dropped(why.to_string())));
+    }
+
+    // ----- across a restart
+
+    /// What is kept for a restart of the service: nothing before a charter
+    /// is proposed, since what comes before it needs the links.
+    pub fn pending(&self) -> Option<Pending> {
+        let reach_of = |member: usize, relation: &Relation| PeerEndpoints { member: member as u32, endpoints: relation.reach.iter().cloned().collect() };
+        if let Some(draft) = &self.draft {
+            let view = draft.charter.as_ref()?;
+            let mut invite_ids = vec![Vec::new(); view.len()];
+            let mut reach = Vec::new();
+            let mut answers = Vec::new();
+            for (place, relation) in draft.invited.iter().enumerate() {
+                let Some(member) = draft.places[place] else { continue };
+                invite_ids[member].clone_from(&relation.invite_id);
+                reach.push(reach_of(member, relation));
+                answers.extend(relation.answer.clone());
+            }
+            return Some(Pending { leads: true, charter: view.bytes.clone(), member: 0, acceptance: draft.own.clone(), answers, reach, invite_ids });
+        }
+        let invited = self.invited.as_ref()?;
+        let view = invited.charter.as_ref()?;
+        let leader = view.leader_of(1);
+        let mut invite_ids = vec![Vec::new(); view.len()];
+        invite_ids[invited.member].clone_from(&invited.inviter.invite_id);
+        Some(Pending {
+            leads: false,
+            charter: view.bytes.clone(),
+            member: invited.member as u32,
+            acceptance: invited.own.clone(),
+            answers: Vec::new(),
+            reach: vec![reach_of(leader, &invited.inviter)],
+            invite_ids,
+        })
+    }
+
+    /// Takes up what was kept before the service was restarted. The links
+    /// are gone: the machines are called again.
+    pub fn resume(&mut self, pending: &Pending, now: Time, wall_ms: u64) -> Result<(), String> {
+        let view = CharterView::read(&pending.charter, self.trust.as_ref()).map_err(|fault| fault.0)?;
+        let member = pending.member as usize;
+        if view.fps.get(member) != Some(&self.me) {
+            return Err("what was kept is of another machine".to_string());
+        }
+        let reach = |member: usize| pending.reach.iter().find(|reach| reach.member as usize == member).and_then(|reach| reach.endpoints.first().cloned());
+        // An invitation's id is kept at the invited machine's place.
+        let relation_of = |member: usize, invited: usize| -> Relation {
+            let invite_id = pending.invite_ids.get(invited).cloned().unwrap_or_default();
+            let mut relation = Relation::new(invite_id, Some(view.fps[member]), reach(member), now);
+            relation.identity = Some(view.charter.members[member].clone());
+            relation.pair = Pair::Done;
+            relation.standing = Standing::Proposed;
+            relation
+        };
+        if pending.leads {
+            if member != view.leader_of(1) {
+                return Err("what was kept says this machine leads, and the charter does not".to_string());
+            }
+            let mut invited = Vec::new();
+            let mut places = Vec::new();
+            for other in (0..view.len()).filter(|other| *other != member) {
+                let mut relation = relation_of(other, other);
+                for acceptance in &pending.answers {
+                    if let Ok(answer) = read_acceptance(&view, acceptance, self.trust.as_ref(), wall_ms / 1000)
+                        && answer.member == other
+                    {
+                        relation.standing = if answer.accepted { Standing::Accepted } else { Standing::Declined };
+                        relation.clearance = Some(answer.clearance);
+                        relation.answer = Some(acceptance.clone());
+                    }
+                }
+                invited.push(relation);
+                places.push(Some(other));
+            }
+            let charter = &view.charter;
+            self.draft = Some(Draft {
+                epoch: view.epoch,
+                name: charter.name.clone(),
+                goal: charter.goal.clone(),
+                bound: charter.turn_bound,
+                frame: charter.frame.clone().unwrap_or_default(),
+                invited,
+                places,
+                own: pending.acceptance.clone(),
+                charter: Some(view),
+            });
+        } else {
+            let mut inviter = relation_of(view.leader_of(1), member);
+            if pending.acceptance.is_some() {
+                inviter.standing = Standing::Accepted;
+            }
+            self.invited = Some(Invited { inviter, epoch_name: view.charter.name.clone(), member, own: pending.acceptance.clone(), charter: Some(view) });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::fake::{self, FakeLeaf, FakeTrust};
+    use crate::proto::Verdict;
+    use crate::sim::Rng;
+
+    const NAMES: [&str; 4] = ["Embra", "Aspen", "Cerulean", "Delta"];
+
+    fn reach_of(machine: usize) -> Endpoint {
+        Endpoint { ip: vec![192, 0, 2, 110 + machine as u8], scope: 0, port: 3347 }
+    }
+
+    fn allow() -> Clearance {
+        Clearance { verdict: Verdict::Allow as i32, rationale: "Within what this soul allows.".into(), soul_lines: Vec::new(), judge: "anthropic fable-5.2".into(), judged_wall_ms: 1 }
+    }
+
+    /// Machines with their lobbies, a bus that carries their beacons and
+    /// candidate links between them: frames arrive at once and in order.
+    struct Room {
+        lobbies: Vec<Lobby>,
+        beacons: Vec<Beacons>,
+        bus: Vec<BusKey>,
+        events: Vec<Vec<LobbyEvent>>,
+        kept: Vec<Option<Pending>>,
+        sealed: Vec<Option<SealedCharter>>,
+        owed: Vec<Vec<Owed>>,
+        /// A link's two ends, and whether what it carries is passed on.
+        links: BTreeMap<LinkId, (usize, usize)>,
+        next_link: LinkId,
+        now: u64,
+        /// Machines nothing reaches.
+        down: Vec<bool>,
+        /// What someone between two machines does to a link's exported secret: the two ends then have two.
+        between: bool,
+    }
+
+    const WALL: u64 = 1_784_505_600_000;
+
+    impl Room {
+        fn lobby_of(machine: usize, start: u64) -> (Lobby, BusKey) {
+            let mut seed = [0u8; 32];
+            seed[0] = machine as u8 + 1;
+            seed[1] = start as u8;
+            let bus = BusKey::from_seed(&seed);
+            let me = Machine {
+                instance: NAMES[machine].to_string(),
+                ca_certificate: fake::ca(NAMES[machine]),
+                soul_sha256: vec![machine as u8 + 7; 32],
+                release: "0.33.0".to_string(),
+                link_port: 3347,
+            };
+            let leaf = FakeLeaf(fake::leaf(NAMES[machine], start));
+            let lobby = Lobby::new(me, StartId(start + 1_000 * machine as u64), bus.public().to_vec(), Box::new(FakeTrust), Box::new(leaf), Box::new(Rng(machine as u64 * 77 + start))).unwrap();
+            (lobby, bus)
+        }
+
+        fn new(machines: usize) -> Self {
+            let (lobbies, bus): (Vec<Lobby>, Vec<BusKey>) = (0..machines).map(|machine| Self::lobby_of(machine, 1)).unzip();
+            let mut room = Self {
+                beacons: (0..machines).map(|_| Beacons::default()).collect(),
+                events: vec![Vec::new(); machines],
+                kept: vec![None; machines],
+                sealed: vec![None; machines],
+                owed: vec![Vec::new(); machines],
+                lobbies,
+                bus,
+                links: BTreeMap::new(),
+                next_link: 1,
+                now: 0,
+                down: vec![false; machines],
+                between: false,
+            };
+            room.hear_each_other();
+            room
+        }
+
+        fn time(&self) -> Time {
+            Time(self.now)
+        }
+
+        /// Every machine sends its beacon and every other one hears it.
+        fn hear_each_other(&mut self) {
+            for from in 0..self.lobbies.len() {
+                if self.down[from] {
+                    continue;
+                }
+                let lobby = &self.lobbies[from];
+                let datagram = Beacons::datagram(lobby.machine(), &lobby.me(), lobby.start, &self.bus[from], self.time(), &[], lobby.is_open(self.time()));
+                let Ok(wire::Datagram::Beacon(signed)) = wire::read(&datagram) else { panic!("a beacon") };
+                for to in (0..self.lobbies.len()).filter(|to| *to != from) {
+                    let me = self.lobbies[to].me();
+                    self.beacons[to].take(Time(self.now), &me, &reach_of(from), signed);
+                }
+            }
+        }
+
+        fn machine_at(&self, reach: &Endpoint) -> Option<usize> {
+            (0..self.lobbies.len()).find(|machine| reach_of(*machine) == *reach)
+        }
+
+        fn act(&mut self, machine: usize, outs: Vec<LobbyOut>) {
+            let mut todo: Vec<(usize, LobbyOut)> = outs.into_iter().map(|out| (machine, out)).rev().collect();
+            while let Some((machine, out)) = todo.pop() {
+                let mut made = Vec::new();
+                let mut at = machine;
+                match out {
+                    LobbyOut::Dial { token, reach } => match self.machine_at(&reach).filter(|to| !self.down[*to] && !self.down[machine]) {
+                        Some(to) => {
+                            let link = self.next_link;
+                            self.next_link += 1;
+                            self.links.insert(link, (machine, to));
+                            let secret = |end: u8| vec![if self.between { end } else { 0 } ^ link as u8; EXPORT_LEN];
+                            let shown = |of: usize, end: u8| Shown { leaf: fake::leaf(NAMES[of], 1), ca_certificate: fake::ca(NAMES[of]), exporter: secret(end), from: reach_of(of) };
+                            let (to_dialler, to_listener) = (shown(to, 1), shown(machine, 2));
+                            let mut first = Vec::new();
+                            self.lobbies[machine].link_up(Time(self.now), WALL, link, to_dialler, Some(token), &mut first);
+                            let mut second = Vec::new();
+                            self.lobbies[to].link_up(Time(self.now), WALL, link, to_listener, None, &mut second);
+                            todo.extend(second.into_iter().map(|out| (to, out)).rev());
+                            todo.extend(first.into_iter().map(|out| (machine, out)).rev());
+                        }
+                        None => self.lobbies[machine].dial_failed(token),
+                    },
+                    LobbyOut::LinkSend { link, frame } => {
+                        if let Some((a, b)) = self.links.get(&link).copied() {
+                            at = if a == machine { b } else { a };
+                            if !self.down[at] {
+                                self.lobbies[at].link_frame(Time(self.now), WALL, link, frame, &mut made);
+                            }
+                        }
+                    }
+                    LobbyOut::LinkClose { link, .. } => {
+                        if let Some((a, b)) = self.links.remove(&link) {
+                            for end in [a, b] {
+                                self.lobbies[end].link_down(link);
+                            }
+                        }
+                    }
+                    LobbyOut::Keep(pending) => self.kept[machine] = pending,
+                    LobbyOut::Event(event) => self.events[machine].push(event),
+                    LobbyOut::Sealed { sealed, owed } => {
+                        self.owed[machine] = owed;
+                        self.sealed[machine] = Some(sealed);
+                    }
+                }
+                todo.extend(made.into_iter().map(|out| (at, out)).rev());
+            }
+        }
+
+        fn with<R>(&mut self, machine: usize, call: impl FnOnce(&mut Lobby, &Beacons, Time, &mut Vec<LobbyOut>) -> R) -> R {
+            let mut outs = Vec::new();
+            let result = call(&mut self.lobbies[machine], &self.beacons[machine], Time(self.now), &mut outs);
+            self.act(machine, outs);
+            result
+        }
+
+        fn run(&mut self, ms: u64) {
+            for _ in 0..ms / 100 {
+                self.now += 100;
+                for machine in 0..self.lobbies.len() {
+                    if !self.down[machine] {
+                        self.with(machine, |lobby, _, now, outs| lobby.tick(now, WALL, outs));
+                    }
+                }
+            }
+        }
+
+        /// Cuts every link of a machine, as its service stopping does.
+        fn cut(&mut self, machine: usize) {
+            let gone: Vec<LinkId> = self.links.iter().filter(|(_, ends)| ends.0 == machine || ends.1 == machine).map(|(link, _)| *link).collect();
+            for link in gone {
+                let (a, b) = self.links.remove(&link).unwrap();
+                self.lobbies[a].link_down(link);
+                self.lobbies[b].link_down(link);
+            }
+        }
+
+        fn form(&mut self, invite: &[usize]) -> Result<(), String> {
+            let fps: Vec<KeyFp> = invite.iter().map(|machine| self.lobbies[*machine].me()).collect();
+            let form = Form { name: "atlas".into(), goal: "Map the three archives and say where they disagree.".into(), bound: 12, frame: Frame::default(), invite: fps.into_iter().map(Invite::Machine).collect() };
+            self.with(0, |lobby, found, now, outs| lobby.form(now, found, form, outs))
+        }
+
+        fn row(&self, machine: usize, peer: usize) -> Row {
+            let fp = self.lobbies[peer].me();
+            self.lobbies[machine].rows().into_iter().find(|row| row.peer == Some(fp)).unwrap_or_else(|| panic!("machine {machine} has a row for {peer}"))
+        }
+
+        /// Both operators compare the code and find it the same.
+        fn confirm_both(&mut self, a: usize, b: usize) {
+            let (fa, fb) = (self.lobbies[a].me(), self.lobbies[b].me());
+            self.with(a, |lobby, _, now, outs| lobby.confirm(&fb, true, now, WALL, outs)).unwrap();
+            self.with(b, |lobby, _, now, outs| lobby.confirm(&fa, true, now, WALL, outs)).unwrap();
+        }
+
+        fn charter_before(&self, machine: usize) -> Option<(Vec<u8>, usize, bool)> {
+            self.events[machine].iter().rev().find_map(|event| match event {
+                LobbyEvent::Charter { charter, member, leads } => Some((charter.clone(), *member, *leads)),
+                _ => None,
+            })
+        }
+    }
+
+    /// Every machine with the swarm on says so on the bus, and the others
+    /// list it with the address its beacon came from. What changes is
+    /// news; the same again is not; a machine that falls silent is listed
+    /// no longer; and a beacon is its sender's own or it is nothing.
+    #[test]
+    fn the_machines_on_the_bus_are_found_and_lost() {
+        let mut room = Room::new(3);
+        let listed: Vec<(String, Endpoint, bool)> = room.beacons[0].found().map(|found| (found.name.clone(), found.reach.clone(), found.open)).collect();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&("Aspen".to_string(), reach_of(1), false)) && listed.contains(&("Cerulean".to_string(), reach_of(2), false)));
+
+        let (lobby, me) = (&room.lobbies[1], room.lobbies[1].me());
+        let beacon = |now: u64, open: bool, tag: &[u8]| Beacons::datagram(lobby.machine(), &me, lobby.start, &room.bus[1], Time(now), tag, open);
+        let signed_of = |datagram: &[u8]| match wire::read(datagram) {
+            Ok(wire::Datagram::Beacon(signed)) => signed.to_vec(),
+            other => panic!("a beacon: {other:?}"),
+        };
+        let mine = room.lobbies[0].me();
+        let mut heard = Beacons::default();
+        assert!(heard.take(Time(0), &mine, &reach_of(1), &signed_of(&beacon(1_000, false, &[]))).is_some(), "a machine that is new");
+        assert!(heard.take(Time(100), &mine, &reach_of(1), &signed_of(&beacon(2_000, false, &[]))).is_none(), "the same again is no news");
+        assert!(heard.take(Time(200), &mine, &reach_of(1), &signed_of(&beacon(1_500, true, &[]))).is_none(), "an older one is not taken");
+        let opened = heard.take(Time(300), &mine, &reach_of(1), &signed_of(&beacon(3_000, true, &[]))).expect("it is open now");
+        assert!(opened.open && !opened.busy);
+        assert!(heard.take(Time(400), &mine, &reach_of(1), &signed_of(&beacon(4_000, true, &[9; 8]))).is_some_and(|found| found.busy), "it is in an epoch");
+        assert!(heard.take(Time(500), &mine, &reach_of(3), &signed_of(&beacon(5_000, true, &[9; 8]))).is_some_and(|found| found.reach == reach_of(3)), "its address changed");
+
+        // A beacon someone altered, and one's own.
+        let mut altered = signed_of(&beacon(9_000, false, &[]));
+        let last = altered.len() - 70;
+        altered[last] ^= 1;
+        assert!(heard.take(Time(600), &mine, &reach_of(1), &altered).is_none());
+        assert!(heard.take(Time(600), &me, &reach_of(1), &signed_of(&beacon(9_000, false, &[]))).is_none(), "a machine does not list itself");
+
+        assert!(heard.expire(Time(500 + FOUND_FOR_MS)).is_empty());
+        assert_eq!(heard.expire(Time(501 + FOUND_FOR_MS)), [me]);
+        assert_eq!(heard.found().count(), 0);
+        room.run(100);
+    }
+
+    /// The whole way to an epoch: an instance forms one with two machines
+    /// whose operators opened them; each pair compares one code; the
+    /// charter names all three; each soul clears it and each operator
+    /// accepts; the inviter starts, and every machine holds the same
+    /// sealed charter, which the member's own reader takes.
+    #[test]
+    fn an_epoch_is_formed_by_pairing_proposing_and_answering() {
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        assert_eq!(room.lobbies[0].phase(), LobbyPhase::Forming);
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Invited);
+
+        // One code a pair, the same at both ends, and another for the other pair.
+        let codes: Vec<String> = [1, 2].iter().map(|machine| room.row(0, *machine).code).collect();
+        for (n, machine) in [1, 2].into_iter().enumerate() {
+            let at_the_inviter = room.row(0, machine);
+            let at_the_invited = room.row(machine, 0);
+            assert_eq!((at_the_inviter.standing, at_the_invited.standing), (Standing::Pairing, Standing::Pairing));
+            assert_eq!(at_the_inviter.code, at_the_invited.code);
+            assert_eq!(at_the_inviter.code.len(), 6);
+            assert!(at_the_inviter.asks_code && at_the_invited.asks_code);
+            assert_eq!((at_the_inviter.name.as_str(), at_the_invited.name.as_str()), (NAMES[machine], "Embra"));
+            assert_eq!(codes[n], at_the_inviter.code);
+        }
+        assert_ne!(codes[0], codes[1]);
+        assert!(room.lobbies[0].charter().is_none(), "no charter before every machine is paired");
+
+        room.confirm_both(0, 1);
+        assert_eq!(room.row(0, 1).standing, Standing::Paired);
+        assert!(room.lobbies[0].charter().is_none(), "the third machine is not paired yet");
+        room.confirm_both(0, 2);
+
+        // The charter names the three, the inviter first, and is before each soul.
+        let (charter, member, leads) = room.charter_before(0).expect("the inviter's own soul judges its charter");
+        assert_eq!((member, leads), (0, true));
+        let view = CharterView::read(&charter, &FakeTrust).unwrap();
+        assert_eq!(view.charter.members.iter().map(|machine| machine.instance.as_str()).collect::<Vec<_>>(), ["Embra", "Aspen", "Cerulean"]);
+        assert_eq!((view.charter.name.as_str(), view.charter.turn_bound, view.leader_of(1)), ("atlas", 12, 0));
+        for machine in [1, 2] {
+            assert_eq!(room.charter_before(machine), Some((charter.clone(), machine, false)));
+            assert_eq!(room.row(0, machine).standing, Standing::Proposed);
+            assert!(room.events[machine].iter().any(|event| matches!(event, LobbyEvent::Paired { name, .. } if name == "Embra")));
+        }
+        assert!(room.events[0].iter().filter(|event| matches!(event, LobbyEvent::Paired { .. })).count() == 2);
+
+        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap_err(), "this instance has not answered its own charter yet");
+        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        assert_eq!(
+            room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap_err(),
+            "1 machine accepted; an epoch has 2 members at the least"
+        );
+        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        let escalated = Clearance { verdict: Verdict::Escalate as i32, rationale: "The goal touches what I keep for my operator.".into(), ..allow() };
+        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, escalated.clone(), outs)).unwrap();
+        assert_eq!((room.row(0, 1).standing, room.row(0, 2).standing), (Standing::Accepted, Standing::Accepted));
+        assert_eq!(room.row(0, 2).clearance, Some(escalated), "the inviter's page shows each soul's judgment");
+        assert_eq!(room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap_err(), "this instance answered the charter already");
+
+        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        let sealed = room.sealed[0].clone().expect("the inviter's epoch begins");
+        for machine in [1, 2] {
+            assert_eq!(room.sealed[machine].as_ref(), Some(&sealed), "machine {machine} holds the same sealed charter");
+            assert_eq!(room.lobbies[machine].phase(), LobbyPhase::Idle, "the lobby's part is over");
+        }
+        let read = Sealed::read(&sealed, &FakeTrust, WALL / 1000).unwrap();
+        assert_eq!(read.members().collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(room.kept.iter().all(Option::is_none), "nothing is kept of what was formed once it began");
+        // The inviter goes on handing the charter to each machine that accepted, until it is a member.
+        assert_eq!(room.owed[0].iter().map(|owed| (owed.member, owed.reach.clone())).collect::<Vec<_>>(), [(1, Some(reach_of(1))), (2, Some(reach_of(2)))]);
+        assert!(room.owed[1].is_empty() && room.links.is_empty(), "the candidate links are closed: the members' links are another matter");
+    }
+
+    /// A machine takes an invitation from one it does not know only while
+    /// its operator opened it. One that is not open says so, and the
+    /// inviter's page shows that machine as out and why.
+    #[test]
+    fn a_machine_that_is_not_open_takes_no_invitation_from_one_it_does_not_know() {
+        let mut room = Room::new(3);
+        room.with(2, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1, 2]).unwrap();
+        let refused = room.row(0, 1);
+        assert_eq!(refused.standing, Standing::Failed);
+        assert_eq!(refused.why, "the other machine ended it: this instance is not open to an invitation: its operator opens it on its swarm page");
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
+        assert_eq!(room.row(0, 2).standing, Standing::Pairing);
+        // The epoch is formed with the machine that is left.
+        room.confirm_both(0, 2);
+        let view = CharterView::read(&room.charter_before(0).unwrap().0, &FakeTrust).unwrap();
+        assert_eq!(view.charter.members.iter().map(|machine| machine.instance.as_str()).collect::<Vec<_>>(), ["Embra", "Cerulean"]);
+
+        // The window closes by itself.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        assert!(room.lobbies[1].is_open(room.time()));
+        room.run(PAIRING_WINDOW_MS);
+        assert!(!room.lobbies[1].is_open(room.time()));
+        room.hear_each_other();
+        room.form(&[1]).unwrap();
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why.contains("is not open to an invitation"))));
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why == "no machine that was invited could be paired")));
+        assert_eq!(room.lobbies[0].phase(), LobbyPhase::Idle);
+    }
+
+    /// Two machines that were paired before need no code and no open
+    /// window: each knows the other's CA key. A machine that knows the
+    /// other while the other does not know it still asks its own operator
+    /// nothing, and the other's operator has the code to compare.
+    #[test]
+    fn machines_that_were_paired_before_need_no_code() {
+        let mut room = Room::new(3);
+        let known = |machine: usize| Known { name: NAMES[machine].to_string(), ca_certificate: fake::ca(NAMES[machine]) };
+        room.lobbies[0].set_known([known(1), known(2)]);
+        room.lobbies[1].set_known([known(0)]);
+        room.with(2, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1, 2]).unwrap();
+        assert_eq!(room.row(0, 1).standing, Standing::Paired, "neither operator was asked");
+        assert_eq!(room.row(1, 0).standing, Standing::Paired);
+        // The third machine does not know the inviter: its operator compares, the inviter's does not.
+        let (at_the_inviter, at_the_third) = (room.row(0, 2), room.row(2, 0));
+        assert_eq!((at_the_inviter.standing, at_the_inviter.asks_code), (Standing::Pairing, false));
+        assert_eq!((at_the_third.standing, at_the_third.asks_code), (Standing::Pairing, true));
+        let inviter = room.lobbies[0].me();
+        assert_eq!(room.with(0, |lobby, _, now, outs| lobby.confirm(&room_fp(2), true, now, WALL, outs)).unwrap_err(), "the code was confirmed here already");
+        room.with(2, |lobby, _, now, outs| lobby.confirm(&inviter, true, now, WALL, outs)).unwrap();
+        assert_eq!(room.row(0, 2).standing, Standing::Proposed);
+        assert!(room.lobbies[2].knows(&inviter), "paired once, it is known");
+    }
+
+    fn room_fp(machine: usize) -> KeyFp {
+        FakeTrust.key_fp(&fake::ca(NAMES[machine])).unwrap()
+    }
+
+    /// The operator who finds another code on the other machine's page
+    /// says so, and the invitation is over on both machines: neither knows
+    /// the other. With someone between the two who only passes on what it
+    /// is sent, the two ends have two sessions and the invited side finds
+    /// the inviter's commitment broken before any code is shown.
+    #[test]
+    fn two_codes_end_the_invitation() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        let inviter = room.lobbies[0].me();
+        room.with(1, |lobby, _, now, outs| lobby.confirm(&inviter, false, now, WALL, outs)).unwrap();
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.starts_with("the two pages showed two codes"))));
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why == "its operator found another code there: someone may sit between the two machines")));
+        assert_eq!(room.lobbies[0].phase(), LobbyPhase::Idle, "nobody is left to form it with");
+        assert!(!room.lobbies[0].knows(&room_fp(1)) && !room.lobbies[1].knows(&inviter), "neither knows the other");
+        assert!(room.links.is_empty());
+
+        let mut room = Room::new(2);
+        room.between = true;
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why == "the other machine revealed another number than the one it had committed to")));
+        assert!(!room.events[1].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if !row.code.is_empty())), "no code was shown there");
+        assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
+    }
+
+    /// A soul that refuses declines: the machine is told and is no member.
+    /// A refusal cannot be sent as an acceptance, and an inviter whose own
+    /// soul refuses has no epoch.
+    #[test]
+    fn a_machine_whose_soul_refuses_is_no_member() {
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        room.confirm_both(0, 1);
+        room.confirm_both(0, 2);
+        let refuse = Clearance { verdict: Verdict::Refuse as i32, rationale: "It asks for my operator's data.".into(), soul_lines: vec!["I keep what my operator tells me.".into()], ..allow() };
+        assert_eq!(room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, refuse.clone(), outs)).unwrap_err(), "Aspen accepted a charter its soul did not clear");
+        room.with(1, |lobby, _, _, outs| lobby.note(refuse.clone(), outs));
+        assert_eq!(room.row(1, 0).clearance, Some(refuse.clone()), "the page shows the judgment before the answer is given");
+        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, false, refuse.clone(), outs)).unwrap();
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
+        let declined = room.row(0, 1);
+        assert_eq!((declined.standing, declined.clearance), (Standing::Declined, Some(refuse.clone())));
+
+        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        let read = Sealed::read(room.sealed[0].as_ref().unwrap(), &FakeTrust, WALL / 1000).unwrap();
+        assert_eq!(read.members().collect::<Vec<_>>(), [0, 2], "the charter names three machines and two are its members");
+        assert!(room.sealed[1].is_none());
+
+        // The inviter's own soul.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, false, refuse, outs)).unwrap();
+        assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("this instance did not accept its own charter"))));
+    }
+
+    /// An invited machine takes a charter only from the machine that
+    /// invited it, and only one that names it in its own place and is led
+    /// by its sender. Any other ends the invitation.
+    #[test]
+    fn a_charter_that_does_not_name_this_machine_or_is_not_its_senders_is_not_taken() {
+        let paired = || {
+            let mut room = Room::new(3);
+            for machine in [1, 2] {
+                room.with(machine, |lobby, _, now, _| lobby.open(now));
+            }
+            room.form(&[1, 2]).unwrap();
+            room.confirm_both(0, 1);
+            room
+        };
+        let link_of = |room: &Room, machine: usize| *room.links.iter().find(|(_, ends)| **ends == (0, machine)).unwrap().0;
+        let members = |names: &[usize]| -> Vec<Machine_> {
+            names.iter().map(|machine| Machine_ { instance: NAMES[*machine].into(), ca_key_sha256: room_fp(*machine).0.to_vec(), ca_certificate: fake::ca(NAMES[*machine]), soul_sha256: vec![7; 32] }).collect()
+        };
+        let charter = |members: Vec<Machine_>| Charter {
+            epoch_id: vec![4; 16],
+            name: "atlas".into(),
+            goal: "A goal.".into(),
+            order: (0..members.len() as u32).collect(),
+            members,
+            turn_bound: 12,
+            frame: Some(Frame::default()),
+            formed_wall_ms: WALL,
+        };
+        let cases: [(Charter, u32, &str); 4] = [
+            (charter(members(&[0, 2])), 1, "it does not name this machine where it says it does"),
+            (charter(members(&[0, 1])), 0, "it does not name this machine where it says it does"),
+            (charter(members(&[2, 1])), 1, "the machine that sent it is not the one that leads it"),
+            (Charter { name: "other".into(), ..charter(members(&[0, 1])) }, 1, "it is of another epoch than the invitation"),
+        ];
+        for (charter, member, why) in cases {
+            let mut room = paired();
+            let link = link_of(&room, 1);
+            let mut outs = Vec::new();
+            let proposal = CharterProposal { charter: charter.encode_to_vec(), member };
+            room.lobbies[1].link_frame(Time(room.now), WALL, link, frame_of(link_frame::Frame::CharterProposal(proposal)), &mut outs);
+            room.act(1, outs);
+            assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "{why}");
+            assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(said) if said.ends_with(why))), "{why}: {:?}", room.events[1].last());
+            assert!(room.lobbies[1].charter().is_none());
+        }
+        // The charter of the machine that invited it, naming it in its place, is before its soul.
+        let mut room = paired();
+        let link = link_of(&room, 1);
+        let mut outs = Vec::new();
+        let proposal = CharterProposal { charter: charter(members(&[0, 1])).encode_to_vec(), member: 1 };
+        room.lobbies[1].link_frame(Time(room.now), WALL, link, frame_of(link_frame::Frame::CharterProposal(proposal)), &mut outs);
+        room.act(1, outs);
+        assert_eq!(room.row(1, 0).standing, Standing::Proposed);
+        // A machine that is not paired yet is sent none.
+        let link = link_of(&room, 2);
+        let mut outs = Vec::new();
+        let early = CharterProposal { charter: charter(members(&[0, 2])).encode_to_vec(), member: 1 };
+        room.lobbies[2].link_frame(Time(room.now), WALL, link, frame_of(link_frame::Frame::CharterProposal(early)), &mut outs);
+        assert!(room.lobbies[2].charter().is_none(), "the code was not compared yet");
+    }
+
+    /// What can be told at the form is: nothing is called for an epoch
+    /// that cannot be, and an instance is in one thing at a time.
+    #[test]
+    fn a_form_that_cannot_be_an_epoch_calls_nobody() {
+        let mut room = Room::new(3);
+        let form = |name: &str, bound: u32, invite: Vec<Invite>| Form { name: name.into(), goal: "A goal.".into(), bound, frame: Frame::default(), invite };
+        let other = Invite::Machine(room_fp(1));
+        let cases = [
+            (form("", 12, vec![other.clone()]), "an epoch has a name and a goal"),
+            (form("atlas", 0, vec![other.clone()]), "the bound is a number of swarm turns an hour, 1 or more"),
+            (form("atlas", 12, Vec::new()), "an epoch is formed with 1 to 15 other machines"),
+            (form("atlas", 12, vec![Invite::Machine(room_fp(0))]), "this instance leads the epoch it forms, and is not invited to it"),
+            (form("atlas", 12, vec![Invite::Machine(room_fp(3))]), "a machine that was named is not heard on the network any more"),
+            (form("atlas", 12, vec![other.clone(), other.clone()]), "a machine is named twice"),
+            (form("atlas", 12, vec![other.clone(), Invite::Address(reach_of(1))]), "a machine is named twice"),
+        ];
+        for (form, why) in cases {
+            assert_eq!(room.with(0, |lobby, found, now, outs| lobby.form(now, found, form, outs)).unwrap_err(), why);
+        }
+        assert!(room.links.is_empty() && room.lobbies[0].phase() == LobbyPhase::Idle);
+
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        assert_eq!(room.form(&[2]).unwrap_err(), "this instance forms an epoch already");
+        let invited = form("other", 12, vec![Invite::Machine(room_fp(2))]);
+        assert_eq!(room.with(1, |lobby, found, now, outs| lobby.form(now, found, invited, outs)).unwrap_err(), "this instance has an invitation before it: answer it first");
+        // A third machine that invites one of them is told it is taken.
+        room.with(0, |lobby, _, now, _| lobby.open(now));
+        let third = form("third", 12, vec![Invite::Machine(room_fp(0)), Invite::Machine(room_fp(1))]);
+        room.with(2, |lobby, found, now, outs| lobby.form(now, found, third, outs)).unwrap();
+        let told: Vec<&str> = room.events[2]
+            .iter()
+            .filter_map(|event| match event {
+                LobbyEvent::Invitation(row) if row.standing == Standing::Failed => Some(row.why.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [
+            "the other machine ended it: this instance forms an epoch of its own",
+            "the other machine ended it: this instance has another invitation before it"
+        ]);
+    }
+
+    /// A machine invited by its address alone is whoever answers there;
+    /// the pairing says who it is. An address that nothing answers at is
+    /// out once the window is over.
+    #[test]
+    fn a_machine_is_invited_by_its_address() {
+        let mut room = Room::new(3);
+        room.beacons[0] = Beacons::default();
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        let nowhere = Endpoint { ip: vec![192, 0, 2, 250], scope: 0, port: 3347 };
+        let form = Form { name: "atlas".into(), goal: "A goal.".into(), bound: 12, frame: Frame::default(), invite: vec![Invite::Address(reach_of(1)), Invite::Address(nowhere)] };
+        room.with(0, |lobby, found, now, outs| lobby.form(now, found, form, outs)).unwrap();
+        let rows = room.lobbies[0].rows();
+        assert_eq!((rows[0].name.as_str(), rows[0].standing, rows[0].peer), ("Aspen", Standing::Pairing, Some(room_fp(1))));
+        assert_eq!((rows[1].standing, rows[1].peer), (Standing::Calling, None));
+        room.confirm_both(0, 1);
+        assert!(room.lobbies[0].charter().is_none(), "the other address may still answer");
+        room.run(PAIRING_WINDOW_MS + 200);
+        let rows = room.lobbies[0].rows();
+        assert_eq!((rows[1].standing, rows[1].why.as_str()), (Standing::Failed, "nothing answers at that address"));
+        assert_eq!(rows[0].standing, Standing::Proposed, "the epoch is formed with the machine that answered");
+    }
+
+    /// The operator ends what is being formed: the inviter's machines are
+    /// told, an invited instance declines. One that accepted waits for the
+    /// epoch and leaves it there.
+    #[test]
+    fn what_is_being_formed_is_ended_by_either_operator() {
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        room.confirm_both(0, 1);
+        room.confirm_both(0, 2);
+        room.with(1, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap();
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
+        assert_eq!(room.row(0, 1).standing, Standing::Declined, "a void at an invited instance is its decline");
+        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        assert_eq!(room.with(2, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap_err(), "this instance accepted and waits for the epoch to begin: it leaves it once it has");
+
+        room.with(0, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap();
+        assert_eq!((room.lobbies[0].phase(), room.lobbies[2].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
+        assert!(room.events[2].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("its operator ended it before it began"))));
+        assert!(room.links.is_empty() && room.kept.iter().all(Option::is_none));
+        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap_err(), "nothing is being formed here");
+    }
+
+    /// An answer that was given outlasts a restart of the service on
+    /// either machine: what is kept is the charter and the answers, the
+    /// machines call each other again, and the epoch begins.
+    #[test]
+    fn what_was_proposed_and_answered_outlasts_a_restart() {
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        room.confirm_both(0, 1);
+        room.confirm_both(0, 2);
+        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        assert!(room.kept.iter().all(Option::is_some), "the charter is proposed: each machine keeps its place");
+
+        // The invited machine that answered is restarted, and so is the inviter.
+        for machine in [1, 0] {
+            room.cut(machine);
+            let (mut lobby, bus) = Room::lobby_of(machine, 2);
+            lobby.resume(room.kept[machine].as_ref().unwrap(), room.time(), WALL).unwrap();
+            room.lobbies[machine] = lobby;
+            room.bus[machine] = bus;
+        }
+        assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Forming, LobbyPhase::Invited));
+        assert_eq!((room.row(0, 1).standing, room.row(0, 2).standing), (Standing::Accepted, Standing::Proposed), "the inviter kept the answer it had");
+        assert!(room.lobbies[1].answered());
+        room.run(RECALL_EVERY_MS + 200);
+        assert!(room.links.len() >= 2, "the machines called each other again");
+
+        // The third machine answers now, to an inviter that was restarted.
+        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        assert_eq!(room.row(0, 2).standing, Standing::Accepted);
+        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        let sealed = room.sealed[0].clone().unwrap();
+        assert_eq!((room.sealed[1].as_ref(), room.sealed[2].as_ref()), (Some(&sealed), Some(&sealed)));
+        assert_eq!(Sealed::read(&sealed, &FakeTrust, WALL / 1000).unwrap().members().count(), 3);
+
+        // What was kept is of the machine it was kept on.
+        let (mut other, _) = Room::lobby_of(3, 1);
+        let kept = Pending { leads: false, charter: sealed.charter.clone(), member: 1, ..Pending::default() };
+        assert_eq!(other.resume(&kept, Time(0), WALL).unwrap_err(), "what was kept is of another machine");
+    }
+
+    /// A machine that accepted and did not get the sealed charter (its
+    /// link went as the inviter started) calls the inviter again and is
+    /// handed it by whoever answers for that epoch: the lobby's part is to
+    /// call, with its answer.
+    #[test]
+    fn a_machine_that_accepted_calls_again_with_its_answer() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.cut(1);
+        room.down[0] = true;
+        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        assert_eq!(room.row(0, 1).standing, Standing::Proposed, "the answer did not arrive");
+        room.down[0] = false;
+        room.run(RECALL_EVERY_MS + 200);
+        assert_eq!(room.row(0, 1).standing, Standing::Accepted, "it called again and gave its answer");
+        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        assert!(room.sealed[1].is_some());
+    }
+}

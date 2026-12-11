@@ -1,0 +1,1588 @@
+//! One machine's swarm service, whole: the lobby before an epoch and the
+//! member in one, the machines heard on the bus, where each machine is
+//! reached, and what the watchers (the brain, the swarm page) are told.
+//!
+//! The service is the shell around this: it hands in what arrived on its
+//! sockets and what its callers ask, and carries out what comes back
+//! ([`Do`]). Nothing here opens a socket or a file or reads a clock.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use prost::Message as _;
+
+use crate::chain::{LeafKey, Trust, voucher_message};
+use crate::charter::Sealed;
+use crate::crypto::{BusKey, Entropy};
+use crate::frame::{self, Class};
+use crate::id::{KeyFp, StartId};
+use crate::lobby::{Beacons, Form, Invite, Known, LinkId, Lobby, LobbyEvent, LobbyOut, LobbyPhase, Machine, Owed, Row, Shown, Standing};
+use crate::member::{BrainReport, Event, Identity, Member, Out};
+use crate::proto::{
+    BrainState, Bye, CanList, CharterBefore, ControlRequest, Declare, Delivery, Endpoint, EntryRef, Envelope, EpochChange, EpochInfo, FoundPeer, InvitationRow,
+    InviteStanding, KeyRecord, LinkFrame, MemberLink, MemberRow, Outcome, PairHello, PairedMachine, PeerEndpoints, Peers, Pending, Phase, ReadEntry, ReadReply,
+    Role, SealedCharter, SendRequest, Snapshot, ThisMachine, WatchEvent, WireEntry, control_request::Control, invite_whom, link_frame, watch_event::Change,
+};
+use crate::state::Verdict;
+use crate::time::{BEACON_EVERY_MS, Time};
+use crate::wire::{self, Datagram};
+
+/// How many entries the watchers' backlog holds, and how much of a
+/// message's text an entry shows.
+pub const WIRE_BACKLOG: usize = 200;
+pub const PREVIEW_BYTES: usize = 2 << 10;
+/// How much one answer to `Read` carries, whatever is asked.
+pub const READ_BYTES: usize = 1 << 20;
+/// How many places a machine is remembered at.
+const REACH_MAX: usize = 4;
+/// A machine that accepted and is not a member yet is called this often.
+const HAND_EVERY_MS: u64 = 3_000;
+
+/// What the parts of a node are made with.
+pub struct Parts {
+    pub trust: Arc<dyn Trust + Send + Sync>,
+    /// The key of this start's certificate.
+    pub leaf: Arc<dyn LeafKey + Send + Sync>,
+    /// A source of random bytes, for each part that needs one.
+    pub entropy: Box<dyn FnMut() -> Box<dyn Entropy + Send> + Send>,
+}
+
+/// What the store held when the service started.
+#[derive(Default)]
+pub struct Stored {
+    /// The epoch this machine is in, with its logs by member, what the
+    /// brain acknowledged, and where each member was reached.
+    pub sealed: Option<SealedCharter>,
+    pub logs: Vec<Vec<Envelope>>,
+    pub acked: Vec<EntryRef>,
+    pub reach: Vec<PeerEndpoints>,
+    /// An epoch that was being formed.
+    pub pending: Option<Pending>,
+}
+
+/// Whom a call goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialTo {
+    /// A member of this machine's epoch, on the members' protocol.
+    Member(usize),
+    /// A machine that is no member yet, on the candidates' protocol.
+    Candidate(u64),
+}
+
+/// What is to be done.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Do {
+    /// A datagram for the bus: a beacon, or a sealed one.
+    Datagram(Vec<u8>),
+    /// Call a machine at one of these places. For a member: say
+    /// `member_link_up`. For a candidate: `candidate_link_up` with the
+    /// token, or `dial_failed`.
+    Dial { to: DialTo, reach: Vec<Endpoint> },
+    LinkSend { link: LinkId, frame: LinkFrame },
+    /// Close the link once what was sent on it is out.
+    LinkClose { link: LinkId, reason: String },
+    /// Store an entry as its author's next, and say so with `persisted`.
+    Persist { author: usize, seq: u64, envelope: Envelope },
+    /// The epoch begins: store its sealed charter as this machine's epoch.
+    Seal(SealedCharter),
+    /// Keep this of an epoch that is being formed, or forget it.
+    Keep(Option<Pending>),
+    /// The brain took an entry: the store keeps that.
+    Acked(EntryRef),
+    /// Where the epoch's members are reached, for the next start.
+    Reach(Vec<PeerEndpoints>),
+    /// The epoch was put away: this machine is in none.
+    Closed,
+    /// For the brain.
+    Deliver(Delivery),
+    Withdrawn(EntryRef),
+    /// For every watcher.
+    Watch(WatchEvent),
+    /// The members changed: the keys a member's link is verified to are
+    /// those of [`Node::pins`] from now on.
+    Trust,
+}
+
+enum Linked {
+    Member,
+    /// A candidate link while the lobby runs.
+    Candidate,
+    /// A candidate link in an epoch: a machine that accepted asks for the
+    /// sealed charter, or is called to be handed it.
+    Handing(KeyFp),
+}
+
+struct Hand {
+    owed: Owed,
+    called_at: Option<Time>,
+    dial: Option<u64>,
+}
+
+struct Run {
+    member: Member,
+    sealed: SealedCharter,
+    fps: Vec<KeyFp>,
+    hands: Vec<Hand>,
+    wire: VecDeque<WireEntry>,
+    wire_dropped: u64,
+    ended_ms: u64,
+    reason: String,
+}
+
+/// What the watchers were last told.
+#[derive(Default, PartialEq)]
+struct Told {
+    epoch: Option<EpochChange>,
+    can: Vec<String>,
+    rows: Vec<MemberRow>,
+}
+
+pub struct Node {
+    machine: Machine,
+    me: KeyFp,
+    start: StartId,
+    seed: [u8; 32],
+    bus: BusKey,
+    parts: Parts,
+    lobby: Lobby,
+    beacons: Beacons,
+    /// Where each machine was reached, the last place first.
+    reach: BTreeMap<KeyFp, Vec<Endpoint>>,
+    reach_kept: Vec<PeerEndpoints>,
+    run: Option<Box<Run>>,
+    links: BTreeMap<LinkId, Linked>,
+    brain: Option<BrainReport>,
+    last_beacon: Option<Time>,
+    seq: u64,
+    told: Told,
+    /// Why what was last formed here ended.
+    note: String,
+    next_token: u64,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.seed.fill(0);
+    }
+}
+
+fn frame_of(frame: link_frame::Frame) -> LinkFrame {
+    LinkFrame { frame: Some(frame) }
+}
+
+fn standing_of(standing: Standing) -> InviteStanding {
+    match standing {
+        Standing::Calling => InviteStanding::Calling,
+        Standing::Pairing => InviteStanding::Pairing,
+        Standing::Paired => InviteStanding::Paired,
+        Standing::Proposed => InviteStanding::Proposed,
+        Standing::Accepted => InviteStanding::Accepted,
+        Standing::Declined => InviteStanding::Declined,
+        Standing::Failed => InviteStanding::Failed,
+    }
+}
+
+fn row_of(row: &Row) -> InvitationRow {
+    InvitationRow {
+        peer: row.peer.map(|fp| fp.0.to_vec()).unwrap_or_default(),
+        name: row.name.clone(),
+        reach: row.reach.clone(),
+        code: row.code.clone(),
+        asks_code: row.asks_code,
+        standing: standing_of(row.standing) as i32,
+        clearance: row.clearance.clone(),
+        why: row.why.clone(),
+    }
+}
+
+fn reach_ok(reach: &Endpoint) -> bool {
+    matches!(reach.ip.len(), 4 | 16) && (1..=65_535).contains(&reach.port)
+}
+
+impl Node {
+    /// A node for this start of the service, with what the store held.
+    /// `bus_seed` is the seed of the start's bus key: random bytes that
+    /// are never written anywhere.
+    pub fn new(machine: Machine, start: StartId, bus_seed: [u8; 32], mut parts: Parts, stored: Stored, now: Time, wall_ms: u64) -> Result<(Self, Vec<Do>), String> {
+        let bus = BusKey::from_seed(&bus_seed);
+        let lobby = Lobby::new(machine.clone(), start, bus.public().to_vec(), Box::new(parts.trust.clone()), Box::new(parts.leaf.clone()), (parts.entropy)())
+            .ok_or("this machine's CA certificate does not read")?;
+        let me = lobby.me();
+        let mut node = Self {
+            machine,
+            me,
+            start,
+            seed: bus_seed,
+            bus,
+            parts,
+            lobby,
+            beacons: Beacons::default(),
+            reach: BTreeMap::new(),
+            reach_kept: Vec::new(),
+            run: None,
+            links: BTreeMap::new(),
+            brain: None,
+            last_beacon: None,
+            seq: 0,
+            told: Told::default(),
+            note: String::new(),
+            next_token: 1 << 62,
+        };
+        let mut out = Vec::new();
+        if let Some(sealed) = stored.sealed {
+            node.begin(sealed, Vec::new(), stored.logs, &stored.acked, wall_ms)?;
+            let fps = node.run.as_ref().map(|run| run.fps.clone()).unwrap_or_default();
+            for kept in &stored.reach {
+                if let Some(fp) = fps.get(kept.member as usize) {
+                    for reach in kept.endpoints.iter().rev() {
+                        node.reached(fp, reach.clone());
+                    }
+                }
+            }
+            node.reach_kept = stored.reach;
+            out.push(Do::Trust);
+        } else if let Some(pending) = &stored.pending {
+            // What cannot be taken up is forgotten: the operator forms again.
+            if node.lobby.resume(pending, now, wall_ms).is_err() {
+                out.push(Do::Keep(None));
+            }
+        }
+        Ok((node, out))
+    }
+
+    pub fn me(&self) -> KeyFp {
+        self.me
+    }
+
+    /// The member of the epoch this machine is in.
+    pub fn member(&self) -> Option<&Member> {
+        self.run.as_ref().map(|run| &run.member)
+    }
+
+    /// The CA certificates a member's link is verified to, by member.
+    pub fn pins(&self) -> Vec<(usize, Vec<u8>)> {
+        let Some(run) = &self.run else { return Vec::new() };
+        let sealed = run.member.sealed();
+        let view = run.member.state().current();
+        (0..sealed.view.len())
+            .filter(|member| *member != run.member.me() && sealed.is_member(*member) && view.is_member(*member))
+            .map(|member| (member, sealed.view.charter.members[member].ca_certificate.clone()))
+            .collect()
+    }
+
+    fn watch(&mut self, at_ms: u64, change: Change, out: &mut Vec<Do>) {
+        self.seq += 1;
+        out.push(Do::Watch(WatchEvent { seq: self.seq, at_ms, change: Some(change) }));
+    }
+
+    /// A machine was reached at `reach`: remembered first.
+    fn reached(&mut self, fp: &KeyFp, reach: Endpoint) {
+        if !reach_ok(&reach) || *fp == self.me {
+            return;
+        }
+        let places = self.reach.entry(*fp).or_default();
+        places.retain(|held| *held != reach);
+        places.insert(0, reach);
+        places.truncate(REACH_MAX);
+    }
+
+    /// The epoch begins, or is taken up after a restart of the service.
+    fn begin(&mut self, sealed: SealedCharter, owed: Vec<Owed>, logs: Vec<Vec<Envelope>>, acked: &[EntryRef], wall_ms: u64) -> Result<(), String> {
+        let read = Sealed::read(&sealed, self.parts.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0)?;
+        let Some(index) = read.view.index_of(&self.me).filter(|index| read.is_member(*index)) else {
+            return Err("this machine is no member of the epoch that is stored here".to_string());
+        };
+        let bus = BusKey::from_seed(&self.seed);
+        let voucher = self.parts.leaf.sign(&voucher_message(&read.view.epoch, self.start, &bus.public()));
+        let key = KeyRecord {
+            start_id: self.start.0,
+            bus_public_key: bus.public().to_vec(),
+            leaf_certificate: self.parts.leaf.certificate().to_vec(),
+            voucher: voucher.ok_or("this machine's certificate key did not sign")?,
+            charter_sha256: read.view.sha256.to_vec(),
+        };
+        let fps = read.view.fps.clone();
+        let identity = Identity { member: index, start: self.start, bus, key };
+        let mut member = Member::new(read, identity, logs, acked, Box::new(self.parts.trust.clone()), (self.parts.entropy)());
+        member.set_brain(self.brain);
+        let hands: Vec<Hand> = owed.into_iter().map(|owed| Hand { owed, called_at: None, dial: None }).collect();
+        for hand in &hands {
+            if let (Some(fp), Some(reach)) = (fps.get(hand.owed.member), &hand.owed.reach) {
+                let (fp, reach) = (*fp, reach.clone());
+                self.reached(&fp, reach);
+            }
+        }
+        self.run = Some(Box::new(Run { member, sealed, fps, hands, wire: VecDeque::new(), wire_dropped: 0, ended_ms: 0, reason: String::new() }));
+        Ok(())
+    }
+
+    // ----- time
+
+    pub fn tick(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        if self.last_beacon.is_none_or(|last| now.since(last) >= BEACON_EVERY_MS) {
+            self.last_beacon = Some(now);
+            let tag = self.run.as_ref().map(|run| run.member.epoch().tag().to_vec()).unwrap_or_default();
+            out.push(Do::Datagram(Beacons::datagram(&self.machine, &self.me, self.start, &self.bus, now, &tag, self.lobby.is_open(now))));
+            for fp in self.beacons.expire(now) {
+                self.watch(wall_ms, Change::PeerGone(fp.0.to_vec()), out);
+            }
+        }
+        if self.run.is_some() {
+            let mut outs = Vec::new();
+            if let Some(run) = &mut self.run {
+                run.member.tick(now, wall_ms, &mut outs);
+            }
+            self.member_did(outs, now, wall_ms, out);
+            self.hand_the_charter(now, out);
+        } else {
+            let mut outs = Vec::new();
+            self.lobby.tick(now, wall_ms, &mut outs);
+            self.lobby_did(outs, now, wall_ms, out);
+        }
+        self.tell(now, wall_ms, out);
+    }
+
+    /// A machine that accepted is handed the sealed charter until it is
+    /// seen as a member: it may not have been reached when the epoch
+    /// began.
+    fn hand_the_charter(&mut self, now: Time, out: &mut Vec<Do>) {
+        let mut next_token = self.next_token;
+        let Some(run) = &mut self.run else { return };
+        let member = &run.member;
+        run.hands.retain(|hand| !member.is_linked(hand.owed.member));
+        for hand in &mut run.hands {
+            let Some(reach) = &hand.owed.reach else { continue };
+            if hand.dial.is_some() || hand.called_at.is_some_and(|at| now.since(at) < HAND_EVERY_MS) {
+                continue;
+            }
+            next_token += 1;
+            hand.dial = Some(next_token);
+            hand.called_at = Some(now);
+            out.push(Do::Dial { to: DialTo::Candidate(next_token), reach: vec![reach.clone()] });
+        }
+        self.next_token = next_token;
+    }
+
+    // ----- the bus
+
+    /// A datagram that arrived on the bus from `from`.
+    pub fn datagram(&mut self, now: Time, wall_ms: u64, from: &Endpoint, bytes: &[u8], out: &mut Vec<Do>) {
+        match wire::read(bytes) {
+            Ok(Datagram::Beacon(signed)) => {
+                if let Some(found) = self.beacons.take(now, &self.me, from, signed) {
+                    self.reached(&found.fp, found.reach.clone());
+                    let peer = FoundPeer {
+                        id: found.fp.0.to_vec(),
+                        name: found.name,
+                        reach: Some(found.reach),
+                        release: found.release,
+                        open: found.open,
+                        busy: found.busy,
+                        known: self.lobby.knows(&found.fp),
+                        seen_ms: wall_ms,
+                    };
+                    self.watch(wall_ms, Change::Peer(peer), out);
+                }
+            }
+            Ok(Datagram::Sealed { .. }) => {
+                let mut outs = Vec::new();
+                if let Some(run) = &mut self.run {
+                    run.member.datagram(now, bytes, &mut outs);
+                }
+                self.member_did(outs, now, wall_ms, out);
+            }
+            Err(_) => {}
+        }
+    }
+
+    // ----- links
+
+    /// A link to a member of this machine's epoch is up, in either
+    /// direction: its certificate verified to that member's key.
+    pub fn member_link_up(&mut self, now: Time, wall_ms: u64, link: LinkId, member: usize, from: &Endpoint, out: &mut Vec<Do>) {
+        let Some(run) = &mut self.run else {
+            out.push(Do::LinkClose { link, reason: "this instance is in no epoch".to_string() });
+            return;
+        };
+        self.links.insert(link, Linked::Member);
+        let mut outs = Vec::new();
+        run.member.link_up(now, link, member, &mut outs);
+        let fps = run.fps.clone();
+        // Where it was reached: the connection's address, with the port it
+        // listens on when one is known.
+        if let Some(fp) = fps.get(member).copied() {
+            let port = self.reach.get(&fp).and_then(|places| places.first()).map(|place| place.port);
+            if let Some(port) = port {
+                self.reached(&fp, Endpoint { ip: from.ip.clone(), scope: from.scope, port });
+            }
+        }
+        // What this machine knows of where the members are.
+        let peers: Vec<PeerEndpoints> = fps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fp)| self.reach.get(fp).filter(|places| !places.is_empty()).map(|places| PeerEndpoints { member: index as u32, endpoints: places.clone() }))
+            .collect();
+        if !peers.is_empty() {
+            out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::Peers(Peers { peers })) });
+        }
+        self.member_did(outs, now, wall_ms, out);
+        self.tell(now, wall_ms, out);
+    }
+
+    /// A candidate link is up: TLS showed the other end's certificate and
+    /// its CA's.
+    pub fn candidate_link_up(&mut self, now: Time, wall_ms: u64, link: LinkId, shown: Shown, dialled: Option<u64>, out: &mut Vec<Do>) {
+        if self.run.is_none() {
+            self.links.insert(link, Linked::Candidate);
+            let mut outs = Vec::new();
+            self.lobby.link_up(now, wall_ms, link, shown, dialled, &mut outs);
+            self.lobby_did(outs, now, wall_ms, out);
+            self.tell(now, wall_ms, out);
+            return;
+        }
+        // In an epoch a candidate link is for one thing: a machine that
+        // accepted is handed the sealed charter.
+        let fp = self.parts.trust.key_fp(&shown.ca_certificate).filter(|_| self.parts.trust.chains(&shown.leaf, &shown.ca_certificate, wall_ms / 1000));
+        let (Some(fp), Some(run)) = (fp, &mut self.run) else {
+            out.push(Do::LinkClose { link, reason: "its certificate does not hold together".to_string() });
+            return;
+        };
+        let Some(token) = dialled else {
+            self.links.insert(link, Linked::Handing(fp));
+            return;
+        };
+        let Some(hand) = run.hands.iter_mut().find(|hand| hand.dial == Some(token)) else {
+            out.push(Do::LinkClose { link, reason: "nothing waits for this call any more".to_string() });
+            return;
+        };
+        hand.dial = None;
+        if run.fps.get(hand.owed.member) != Some(&fp) {
+            out.push(Do::LinkClose { link, reason: "another machine answers where it was reached".to_string() });
+            return;
+        }
+        let hello = PairHello {
+            invite_id: hand.owed.invite_id.clone(),
+            instance: self.machine.instance.clone(),
+            soul_sha256: self.machine.soul_sha256.clone(),
+            epoch_name: run.member.sealed().view.charter.name.clone(),
+            leads: true,
+            link_port: u32::from(self.machine.link_port),
+        };
+        out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::PairHello(hello)) });
+        out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
+        out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
+    }
+
+    /// A call did not come about.
+    pub fn dial_failed(&mut self, to: DialTo) {
+        let DialTo::Candidate(token) = to else { return };
+        self.lobby.dial_failed(token);
+        if let Some(run) = &mut self.run {
+            for hand in &mut run.hands {
+                if hand.dial == Some(token) {
+                    hand.dial = None;
+                }
+            }
+        }
+    }
+
+    pub fn link_down(&mut self, now: Time, wall_ms: u64, link: LinkId, out: &mut Vec<Do>) {
+        match self.links.remove(&link) {
+            Some(Linked::Member) => {
+                if let Some(run) = &mut self.run {
+                    run.member.link_down(link);
+                }
+            }
+            Some(Linked::Candidate) => self.lobby.link_down(link),
+            Some(Linked::Handing(_)) | None => {}
+        }
+        self.tell(now, wall_ms, out);
+    }
+
+    /// A frame that arrived on a link.
+    pub fn link_frame(&mut self, now: Time, wall_ms: u64, link: LinkId, frame: LinkFrame, out: &mut Vec<Do>) {
+        match self.links.get(&link) {
+            Some(Linked::Member) => {
+                if let Some(link_frame::Frame::Peers(peers)) = &frame.frame {
+                    self.told_where(peers);
+                    return;
+                }
+                let mut outs = Vec::new();
+                if let Some(run) = &mut self.run {
+                    run.member.link_frame(now, link, frame, &mut outs);
+                }
+                self.member_did(outs, now, wall_ms, out);
+            }
+            Some(Linked::Candidate) => {
+                let mut outs = Vec::new();
+                self.lobby.link_frame(now, wall_ms, link, frame, &mut outs);
+                self.lobby_did(outs, now, wall_ms, out);
+            }
+            Some(Linked::Handing(fp)) => {
+                let fp = *fp;
+                let Some(link_frame::Frame::PairHello(_)) = &frame.frame else { return };
+                let Some(run) = &self.run else { return };
+                let sealed = run.member.sealed();
+                let accepted = sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member));
+                if accepted {
+                    out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
+                    out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
+                } else {
+                    let reason = "this instance is in an epoch".to_string();
+                    out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::Bye(Bye { reason: reason.clone() })) });
+                    out.push(Do::LinkClose { link, reason });
+                }
+                self.links.remove(&link);
+            }
+            None => {}
+        }
+        self.tell(now, wall_ms, out);
+    }
+
+    /// A member said where the members are reached.
+    fn told_where(&mut self, peers: &Peers) {
+        let Some(run) = &self.run else { return };
+        let fps = run.fps.clone();
+        for told in peers.peers.iter().take(fps.len()) {
+            let Some(fp) = fps.get(told.member as usize).copied() else { continue };
+            // What this machine found itself stays first.
+            for reach in told.endpoints.iter().take(REACH_MAX) {
+                if reach_ok(reach) && fp != self.me {
+                    let places = self.reach.entry(fp).or_default();
+                    if !places.contains(reach) && places.len() < REACH_MAX {
+                        places.push(reach.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The store's word: `author`'s log is on disk up to `seq`.
+    pub fn persisted(&mut self, now: Time, wall_ms: u64, author: usize, seq: u64, out: &mut Vec<Do>) {
+        let mut outs = Vec::new();
+        if let Some(run) = &mut self.run {
+            run.member.persisted(now, author, seq, &mut outs);
+        }
+        self.member_did(outs, now, wall_ms, out);
+        self.tell(now, wall_ms, out);
+    }
+
+    // ----- what the parts ask for
+
+    fn lobby_did(&mut self, outs: Vec<LobbyOut>, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        for done in outs {
+            match done {
+                LobbyOut::Dial { token, reach } => out.push(Do::Dial { to: DialTo::Candidate(token), reach: vec![reach] }),
+                LobbyOut::LinkSend { link, frame } => out.push(Do::LinkSend { link, frame }),
+                LobbyOut::LinkClose { link, reason } => {
+                    self.links.remove(&link);
+                    out.push(Do::LinkClose { link, reason });
+                }
+                LobbyOut::Keep(pending) => out.push(Do::Keep(pending)),
+                LobbyOut::Event(LobbyEvent::Invitation(row)) => {
+                    if let (Some(fp), Some(reach)) = (row.peer, &row.reach) {
+                        self.reached(&fp, reach.clone());
+                    }
+                    self.watch(wall_ms, Change::Invitation(row_of(&row)), out);
+                }
+                LobbyOut::Event(LobbyEvent::Paired { fp, name, ca_certificate }) => {
+                    self.watch(wall_ms, Change::Paired(PairedMachine { id: fp.0.to_vec(), name, ca_certificate }), out);
+                }
+                LobbyOut::Event(LobbyEvent::Charter { charter, member, leads }) => {
+                    self.note.clear();
+                    self.watch(wall_ms, Change::Charter(CharterBefore { charter, member: member as u32, leads }), out);
+                }
+                LobbyOut::Event(LobbyEvent::Dropped(why)) => self.note = why,
+                LobbyOut::Sealed { sealed, owed } => {
+                    out.push(Do::Seal(sealed.clone()));
+                    match self.begin(sealed, owed, Vec::new(), &[], wall_ms) {
+                        Ok(()) => {
+                            self.note.clear();
+                            out.push(Do::Trust);
+                        }
+                        Err(why) => {
+                            self.note = why;
+                            out.push(Do::Closed);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = now;
+    }
+
+    fn member_did(&mut self, outs: Vec<Out>, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        let mut trust_changed = false;
+        for done in outs {
+            match done {
+                Out::Datagram(bytes) => out.push(Do::Datagram(bytes)),
+                Out::Dial(member) => {
+                    let reach = self.run.as_ref().and_then(|run| run.fps.get(member)).and_then(|fp| self.reach.get(fp)).cloned().unwrap_or_default();
+                    if !reach.is_empty() {
+                        out.push(Do::Dial { to: DialTo::Member(member), reach });
+                    }
+                }
+                Out::LinkSend { link, frame } => out.push(Do::LinkSend { link, frame }),
+                Out::LinkClose { link, reason } => {
+                    self.links.remove(&link);
+                    out.push(Do::LinkClose { link, reason });
+                }
+                Out::Persist { author, seq, envelope } => out.push(Do::Persist { author, seq, envelope }),
+                Out::Deliver(entry) => {
+                    let author = self.run.as_ref().map(|run| run.member.sealed().view.name(entry.body.author as usize).to_string()).unwrap_or_default();
+                    out.push(Do::Deliver(Delivery { at: Some(EntryRef { author: entry.body.author, seq: entry.body.seq }), body: Some(entry.body), author }));
+                }
+                Out::Withdrawn(at) => out.push(Do::Withdrawn(at)),
+                Out::Event(event) => {
+                    trust_changed |= matches!(event, Event::Removed(_) | Event::Rebuilt | Event::Term { .. });
+                    self.member_event(event, wall_ms, out);
+                }
+            }
+        }
+        if trust_changed {
+            out.push(Do::Trust);
+        }
+        let _ = now;
+    }
+
+    fn member_event(&mut self, event: Event, wall_ms: u64, out: &mut Vec<Do>) {
+        match event {
+            Event::Entry { author, seq, kind, refused } => {
+                let Some(run) = &mut self.run else { return };
+                let Some(entry) = run.member.entry(author, seq) else { return };
+                let state = run.member.state();
+                let under = state.frame_of(entry.body.frame_version).unwrap_or_else(|| state.frame());
+                let work = frame::rule(under, &kind).is_some_and(|rule| rule.class == Class::Work);
+                let ordinal = under.kinds.iter().find(|declared| declared.name == kind).map_or(0, |declared| declared.ordinal);
+                if matches!(kind.as_str(), frame::DECLARE | frame::VOID)
+                    && refused.is_none()
+                    && let Ok(said) = Declare::decode(entry.body.payload.as_slice())
+                {
+                    run.reason = said.note.chars().filter(|c| !c.is_control()).take(400).collect();
+                }
+                let row = WireEntry {
+                    at: Some(EntryRef { author: author as u32, seq }),
+                    at_ms: entry.body.wall_ms,
+                    to: entry.body.to.clone(),
+                    kind,
+                    ordinal,
+                    re: entry.body.re,
+                    bytes: entry.body.payload.len() as u64,
+                    preview: if work { entry.body.payload.iter().take(PREVIEW_BYTES).copied().collect() } else { Vec::new() },
+                    refused: refused.unwrap_or_default(),
+                    work,
+                    term: entry.body.term,
+                };
+                // An entry that is judged again takes its row's place.
+                match run.wire.iter_mut().find(|held| held.at == row.at) {
+                    Some(held) => *held = row.clone(),
+                    None => {
+                        run.wire.push_back(row.clone());
+                        if run.wire.len() > WIRE_BACKLOG {
+                            run.wire.pop_front();
+                            run.wire_dropped += 1;
+                        }
+                    }
+                }
+                self.watch(wall_ms, Change::Entry(row), out);
+            }
+            Event::Frame(_) => {
+                let frame = self.run.as_ref().map(|run| run.member.state().frame().clone()).unwrap_or_default();
+                self.watch(wall_ms, Change::Frame(frame), out);
+            }
+            Event::Ended(_) => {
+                if let Some(run) = &mut self.run
+                    && run.ended_ms == 0
+                {
+                    run.ended_ms = wall_ms;
+                }
+            }
+            // What the rows and the epoch's line say: told by what changed.
+            Event::Term { .. }
+            | Event::Removed(_)
+            | Event::Paused(_)
+            | Event::Rekeyed(_)
+            | Event::Gone { .. }
+            | Event::Forked(_)
+            | Event::LeaderHeld(_)
+            | Event::Heard { .. }
+            | Event::Void { .. }
+            | Event::Rebuilt => {}
+        }
+    }
+
+    // ----- the brain
+
+    /// The brain's state while it is attached; `None` when it is away.
+    pub fn brain(&mut self, report: Option<BrainReport>, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        self.brain = report;
+        if let Some(run) = &mut self.run {
+            run.member.set_brain(report);
+        }
+        self.tell(now, wall_ms, out);
+    }
+
+    /// The machines this one was paired with before, as its brain keeps
+    /// them.
+    pub fn known(&mut self, known: Vec<Known>) {
+        self.lobby.set_known(known);
+    }
+
+    /// The brain took an entry.
+    pub fn ack(&mut self, at: EntryRef, out: &mut Vec<Do>) {
+        if let Some(run) = &mut self.run {
+            run.member.ack(at);
+            out.push(Do::Acked(at));
+        }
+    }
+
+    /// What the brain was handed and did not acknowledge, oldest first.
+    pub fn owed(&self) -> Vec<Delivery> {
+        let Some(run) = &self.run else { return Vec::new() };
+        let view = &run.member.sealed().view;
+        run.member
+            .owed()
+            .map(|entry| Delivery {
+                at: Some(EntryRef { author: entry.body.author, seq: entry.body.seq }),
+                body: Some(entry.body.clone()),
+                author: view.name(entry.body.author as usize).to_string(),
+            })
+            .collect()
+    }
+
+    /// One message of the work, from this instance's intelligence.
+    pub fn send(&mut self, now: Time, wall_ms: u64, request: SendRequest, out: &mut Vec<Do>) -> Result<EntryRef, String> {
+        let Some(run) = &mut self.run else { return Err("this instance is in no epoch".to_string()) };
+        let to: Vec<usize> = request.to.iter().map(|member| *member as usize).collect();
+        let mut outs = Vec::new();
+        let sent = run.member.send(wall_ms, &request.kind, &to, request.re, request.payload, &mut outs);
+        self.member_did(outs, now, wall_ms, out);
+        sent
+    }
+
+    /// An act of the operator. The answer is a sentence for the operator,
+    /// and the entry that was written when one was.
+    pub fn control(&mut self, now: Time, wall_ms: u64, request: ControlRequest, out: &mut Vec<Do>) -> Result<(String, Option<EntryRef>), String> {
+        let Some(control) = request.control else { return Err("nothing was asked".to_string()) };
+        let in_epoch = "this instance is in an epoch".to_string();
+        let no_epoch = "this instance is in no epoch".to_string();
+        let mut member_outs = Vec::new();
+        let mut lobby_outs = Vec::new();
+        let done: Result<(String, Option<EntryRef>), String> = match (control, &mut self.run) {
+            (Control::Open(_), None) => {
+                self.lobby.open(now);
+                Ok(("This instance takes an invitation for the next five minutes.".to_string(), None))
+            }
+            (Control::Form(form), None) => {
+                let mut invite = Vec::new();
+                for whom in &form.invite {
+                    invite.push(match &whom.whom {
+                        Some(invite_whom::Whom::Machine(id)) => Invite::Machine(KeyFp::from_slice(id).ok_or("a machine's id is 32 bytes")?),
+                        Some(invite_whom::Whom::Address(reach)) if reach_ok(reach) => Invite::Address(reach.clone()),
+                        _ => return Err("a machine is invited by its id or by an address and a port".to_string()),
+                    });
+                }
+                let count = invite.len();
+                let form = Form { name: form.name, goal: form.goal, bound: form.bound, frame: form.frame.unwrap_or_default(), invite };
+                self.lobby.form(now, &self.beacons, form, &mut lobby_outs).map(|()| (format!("Calling {count} machine{}.", if count == 1 { "" } else { "s" }), None))
+            }
+            (Control::Confirm(confirm), None) => match KeyFp::from_slice(&confirm.peer) {
+                Some(peer) => self.lobby.confirm(&peer, confirm.same, now, wall_ms, &mut lobby_outs).map(|()| {
+                    (if confirm.same { "The code is confirmed here." } else { "The invitation is ended: the two pages showed two codes." }.to_string(), None)
+                }),
+                None => Err("a machine's id is 32 bytes".to_string()),
+            },
+            (Control::Note(clearance), None) => {
+                self.lobby.note(clearance, &mut lobby_outs);
+                Ok((String::new(), None))
+            }
+            (Control::Answer(answer), None) => self
+                .lobby
+                .answer(wall_ms, answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs)
+                .map(|()| (if answer.accept { "This instance accepted the charter." } else { "This instance declined." }.to_string(), None)),
+            (Control::Start(_), None) => self.lobby.start(wall_ms, &mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
+            (Control::Void(_), None) => self.lobby.void(wall_ms, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
+            (Control::Open(_) | Control::Form(_) | Control::Confirm(_) | Control::Note(_) | Control::Answer(_) | Control::Start(_), Some(_)) => Err(in_epoch),
+            (Control::Void(note), Some(run)) => run.member.void(wall_ms, &note, &mut member_outs).map(|at| ("The epoch is ended for every member.".to_string(), Some(at))),
+            (Control::Leave(reason), Some(run)) => {
+                run.member.leave(wall_ms, &reason, &mut member_outs).map(|at| ("This instance leaves the epoch: its leader removes it.".to_string(), Some(at)))
+            }
+            (Control::Pause(paused), Some(run)) => run
+                .member
+                .pause(wall_ms, paused, &mut member_outs)
+                .map(|at| (if paused { "The epoch's work pauses once a majority holds this." } else { "The epoch's work resumes once a majority holds this." }.to_string(), Some(at))),
+            (Control::Promote(_), Some(run)) => run.member.promote(wall_ms, &mut member_outs).map(|at| ("This instance claims the lead on its operator's word.".to_string(), Some(at))),
+            (Control::Expel(expel), Some(run)) => {
+                let name = run.member.sealed().view.name(expel.member as usize).to_string();
+                run.member.expel(expel.member as usize, &expel.reason).map(|()| (format!("{name} is removed once the removal is settled."), None))
+            }
+            (Control::Declare(declare), Some(run)) => {
+                let outcome = Outcome::try_from(declare.outcome).unwrap_or(Outcome::Unspecified);
+                run.member.declare(wall_ms, outcome, &declare.note, &mut member_outs).map(|at| ("The epoch ends once a majority holds this.".to_string(), Some(at)))
+            }
+            (Control::Ratify(ratify), Some(run)) => run
+                .member
+                .ratify(wall_ms, ratify.proposal, ratify.frame.unwrap_or_default(), &mut member_outs)
+                .map(|at| ("The frame's next version takes effect once a majority holds it.".to_string(), Some(at))),
+            (Control::Dismiss(_), Some(run)) => {
+                let over = run.member.state().ended().is_some() || !run.member.state().current().is_member(run.member.me());
+                if over {
+                    for (link, _) in std::mem::take(&mut self.links) {
+                        out.push(Do::LinkClose { link, reason: "the epoch was put away".to_string() });
+                    }
+                    self.run = None;
+                    self.reach_kept.clear();
+                    out.push(Do::Closed);
+                    out.push(Do::Trust);
+                    Ok(("The epoch is put away.".to_string(), None))
+                } else {
+                    Err("the epoch has not ended: leave it, or void it".to_string())
+                }
+            }
+            (Control::Leave(_) | Control::Pause(_) | Control::Promote(_) | Control::Expel(_) | Control::Declare(_) | Control::Ratify(_) | Control::Dismiss(_), None) => Err(no_epoch),
+        };
+        self.lobby_did(lobby_outs, now, wall_ms, out);
+        self.member_did(member_outs, now, wall_ms, out);
+        self.tell(now, wall_ms, out);
+        done
+    }
+
+    /// Entries of one member's log, with what became of each.
+    pub fn read(&self, author: usize, from_seq: u64, to_seq: u64, max_bytes: usize) -> ReadReply {
+        let Some(run) = &self.run else { return ReadReply::default() };
+        let head = run.member.heads().get(author).copied().unwrap_or(0);
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        for seq in from_seq.max(1)..=to_seq.min(head) {
+            let Some(entry) = run.member.entry(author, seq) else { break };
+            bytes += entry.body.payload.len();
+            if !entries.is_empty() && bytes > max_bytes.min(READ_BYTES) {
+                break;
+            }
+            let (judged, refused) = match run.member.state().verdict(entry) {
+                Verdict::InEffect => (true, String::new()),
+                Verdict::Refused(why) => (true, why),
+                Verdict::NeedsClaim(_) | Verdict::NeedsLeader { .. } => (false, String::new()),
+            };
+            entries.push(ReadEntry { body: Some(entry.body.clone()), judged, refused });
+        }
+        ReadReply { entries, head }
+    }
+
+    // ----- what the watchers are told
+
+    fn phase(&self) -> Phase {
+        match &self.run {
+            None => match self.lobby.phase() {
+                LobbyPhase::Idle => Phase::Idle,
+                LobbyPhase::Forming => Phase::Forming,
+                LobbyPhase::Invited => Phase::Invited,
+            },
+            Some(run) => {
+                let state = run.member.state();
+                let view = state.current();
+                if state.ended().is_some() || !view.is_member(run.member.me()) {
+                    Phase::Ended
+                } else if view.paused {
+                    Phase::Paused
+                } else if self.brain.is_none_or(|report| report.paused) {
+                    Phase::Suspended
+                } else {
+                    Phase::Running
+                }
+            }
+        }
+    }
+
+    fn this(&self, now: Time) -> ThisMachine {
+        let (role, member, held, promised) = match &self.run {
+            Some(run) => {
+                let leads = run.member.state().leader() == run.member.me();
+                (if leads { Role::Leader } else { Role::Member }, run.member.me() as u32, run.member.is_held(), run.member.promised())
+            }
+            None => (Role::None, 0, false, 0),
+        };
+        ThisMachine {
+            id: self.me.0.to_vec(),
+            name: self.machine.instance.clone(),
+            role: role as i32,
+            member,
+            open: self.lobby.is_open(now),
+            held,
+            promised,
+            release: self.machine.release.clone(),
+            link_port: u32::from(self.machine.link_port),
+        }
+    }
+
+    fn epoch_info(&self) -> Option<EpochInfo> {
+        let run = self.run.as_ref()?;
+        let state = run.member.state();
+        let view = state.current();
+        let charter = &run.member.sealed().view.charter;
+        Some(EpochInfo {
+            id: charter.epoch_id.clone(),
+            name: charter.name.clone(),
+            goal: charter.goal.clone(),
+            leader: state.leader() as u32,
+            order: charter.order.clone(),
+            term: state.term(),
+            bound: charter.turn_bound,
+            started_ms: charter.formed_wall_ms,
+            ended_ms: run.ended_ms,
+            end: state.ended().unwrap_or(Outcome::Unspecified) as i32,
+            reason: run.reason.clone(),
+            paused: view.paused,
+            frame_version: view.frame,
+            left: !view.is_member(run.member.me()),
+        })
+    }
+
+    /// The charter that is before this instance: the one proposed while an
+    /// epoch is formed, the epoch's own in one.
+    fn charter(&self) -> Vec<u8> {
+        match &self.run {
+            Some(run) => run.member.sealed().view.bytes.clone(),
+            None => self.lobby.charter().map(|view| view.bytes.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// What this instance's operator may do now, in the words of its
+    /// commands.
+    fn can(&self) -> Vec<String> {
+        let mut can: Vec<&str> = Vec::new();
+        match &self.run {
+            None => {
+                let asks_code = self.lobby.rows().iter().any(|row| row.asks_code);
+                let before = self.lobby.charter().is_some() && !self.lobby.answered();
+                match self.lobby.phase() {
+                    LobbyPhase::Idle => can.extend(["form", "open"]),
+                    LobbyPhase::Forming => {
+                        can.push("void");
+                        if self.lobby.startable() {
+                            can.push("start");
+                        }
+                    }
+                    LobbyPhase::Invited => {
+                        if !self.lobby.answered() {
+                            can.push("decline");
+                        }
+                    }
+                }
+                if before {
+                    can.push("accept");
+                }
+                if asks_code {
+                    can.push("code");
+                }
+            }
+            Some(run) => {
+                let state = run.member.state();
+                let view = state.current();
+                if state.ended().is_some() || !view.is_member(run.member.me()) {
+                    can.push("dismiss");
+                } else if run.member.leads() {
+                    can.push("void");
+                    if !run.member.is_held() {
+                        can.extend([if view.paused { "resume" } else { "pause" }, "expel"]);
+                    }
+                } else {
+                    can.extend(["leave", "promote", "void"]);
+                }
+            }
+        }
+        can.into_iter().map(str::to_string).collect()
+    }
+
+    fn rows(&self, now: Time, wall_ms: u64) -> Vec<MemberRow> {
+        let Some(run) = &self.run else { return Vec::new() };
+        let member = &run.member;
+        let sealed = member.sealed();
+        let state = member.state();
+        let view = state.current();
+        (0..sealed.view.len())
+            .map(|index| {
+                let own = index == member.me();
+                let pulse = member.pulse_of(index);
+                let link = if !sealed.is_member(index) || !view.is_member(index) {
+                    MemberLink::Out
+                } else if own {
+                    MemberLink::Own
+                } else if member.hears(index, now) {
+                    MemberLink::Up
+                } else {
+                    MemberLink::Lost
+                };
+                let (brain, paused, turns_hour, gone) = if own {
+                    let report = member.brain();
+                    (report.map_or(BrainState::Away, |report| report.state), report.is_some_and(|report| report.paused), report.map_or(0, |report| report.turns_this_hour), member.promised())
+                } else {
+                    match pulse.filter(|_| link == MemberLink::Up) {
+                        Some(pulse) => (BrainState::try_from(pulse.brain).unwrap_or(BrainState::Away), pulse.paused, pulse.turns_this_hour, pulse.gone),
+                        None => (BrainState::Away, false, 0, 0),
+                    }
+                };
+                let seen_ms = if own { wall_ms } else { member.heard_at(index).map_or(0, |at| wall_ms.saturating_sub(now.since(at))) };
+                MemberRow {
+                    member: index as u32,
+                    id: sealed.view.fps[index].0.to_vec(),
+                    name: sealed.view.name(index).to_string(),
+                    leads: state.leader() == index,
+                    link: link as i32,
+                    brain: brain as i32,
+                    paused,
+                    turns_hour,
+                    seen_ms,
+                    says_gone: link != MemberLink::Out && gone >= state.term(),
+                    forked: member.is_forked(index),
+                    clearance: sealed.answers.get(index).and_then(Option::as_ref).map(|answer| answer.clearance.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Tells the watchers what changed since they were last told: the
+    /// epoch's line and this instance's, what the operator may do, and
+    /// each member's row (when it was last seen alone is no change).
+    fn tell(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        let epoch = EpochChange { phase: self.phase() as i32, this: Some(self.this(now)), epoch: self.epoch_info(), charter: self.charter(), note: self.note.clone() };
+        if self.told.epoch.as_ref() != Some(&epoch) {
+            self.told.epoch = Some(epoch.clone());
+            self.watch(wall_ms, Change::Epoch(epoch), out);
+        }
+        let can = self.can();
+        if self.told.can != can {
+            self.told.can.clone_from(&can);
+            self.watch(wall_ms, Change::Can(CanList { can }), out);
+        }
+        let rows = self.rows(now, wall_ms);
+        let same = |a: &MemberRow, b: &MemberRow| MemberRow { seen_ms: 0, ..a.clone() } == MemberRow { seen_ms: 0, ..b.clone() };
+        for (index, row) in rows.iter().enumerate() {
+            if !self.told.rows.get(index).is_some_and(|told| same(told, row)) {
+                self.watch(wall_ms, Change::Member(row.clone()), out);
+            }
+        }
+        self.told.rows = rows;
+        // Where the members are reached, for the next start.
+        if let Some(run) = &self.run {
+            let kept: Vec<PeerEndpoints> = run
+                .fps
+                .iter()
+                .enumerate()
+                .filter_map(|(index, fp)| self.reach.get(fp).filter(|places| !places.is_empty()).map(|places| PeerEndpoints { member: index as u32, endpoints: places.clone() }))
+                .collect();
+            if kept != self.reach_kept {
+                self.reach_kept.clone_from(&kept);
+                out.push(Do::Reach(kept));
+            }
+        }
+    }
+
+    /// The whole state, as a watcher that connects is told it.
+    pub fn snapshot(&self, now: Time, wall_ms: u64) -> Snapshot {
+        let peers = self
+            .beacons
+            .found()
+            .map(|found| FoundPeer {
+                id: found.fp.0.to_vec(),
+                name: found.name.clone(),
+                reach: Some(found.reach.clone()),
+                release: found.release.clone(),
+                open: found.open,
+                busy: found.busy,
+                known: self.lobby.knows(&found.fp),
+                seen_ms: wall_ms.saturating_sub(now.since(found.seen)),
+            })
+            .collect();
+        let (frame, wire, wire_dropped) = match &self.run {
+            Some(run) => (Some(run.member.state().frame().clone()), run.wire.iter().cloned().collect(), run.wire_dropped),
+            None => (None, Vec::new(), 0),
+        };
+        Snapshot {
+            seq: self.seq,
+            now_ms: wall_ms,
+            phase: self.phase() as i32,
+            this: Some(self.this(now)),
+            peers,
+            epoch: self.epoch_info(),
+            members: self.rows(now, wall_ms),
+            invitations: if self.run.is_none() { self.lobby.rows().iter().map(row_of).collect() } else { Vec::new() },
+            charter: self.charter(),
+            frame,
+            wire,
+            wire_dropped,
+            can: self.can(),
+            note: self.note.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::fake::{self, FakeLeaf, FakeTrust};
+    use crate::proto::{AnswerCharter, Clearance, FormEpoch, InviteWhom, Verdict as SoulVerdict};
+    use crate::sim::Rng;
+
+    const NAMES: [&str; 3] = ["Embra", "Aspen", "Cerulean"];
+    const WALL0: u64 = 1_784_505_600_000;
+
+    fn reach_of(machine: usize) -> Endpoint {
+        Endpoint { ip: vec![192, 0, 2, 110 + machine as u8], scope: 0, port: 3347 }
+    }
+
+    /// What a machine's store holds, as the node's own outputs wrote it.
+    #[derive(Default, Clone)]
+    struct Disk {
+        sealed: Option<SealedCharter>,
+        logs: Vec<Vec<Envelope>>,
+        acked: Vec<EntryRef>,
+        reach: Vec<PeerEndpoints>,
+        pending: Option<Pending>,
+    }
+
+    /// Machines with their nodes on a network that carries everything at
+    /// once and in order.
+    struct Town {
+        nodes: Vec<Option<Node>>,
+        disks: Vec<Disk>,
+        starts: Vec<u64>,
+        watched: Vec<Vec<WatchEvent>>,
+        delivered: Vec<Vec<Delivery>>,
+        links: BTreeMap<LinkId, (usize, usize, bool)>,
+        next_link: LinkId,
+        now: u64,
+        trust_told: Vec<u32>,
+    }
+
+    impl Town {
+        fn node_of(machine: usize, start: u64, disk: &Disk) -> (Node, Vec<Do>) {
+            let me = Machine { instance: NAMES[machine].to_string(), ca_certificate: fake::ca(NAMES[machine]), soul_sha256: vec![machine as u8 + 7; 32], release: "0.33.0".to_string(), link_port: 3347 };
+            let mut stream = machine as u64 * 1_000 + start * 10;
+            let parts = Parts {
+                trust: Arc::new(FakeTrust),
+                leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[machine], start))),
+                entropy: Box::new(move || {
+                    stream += 1;
+                    Box::new(Rng(stream))
+                }),
+            };
+            let mut seed = [0u8; 32];
+            seed[0] = machine as u8 + 1;
+            seed[1] = start as u8;
+            let stored = Stored { sealed: disk.sealed.clone(), logs: disk.logs.clone(), acked: disk.acked.clone(), reach: disk.reach.clone(), pending: disk.pending.clone() };
+            Node::new(me, StartId(machine as u64 * 1_000 + start), seed, parts, stored, Time(0), WALL0).unwrap()
+        }
+
+        fn new(machines: usize) -> Self {
+            let mut town = Self {
+                nodes: (0..machines).map(|_| None).collect(),
+                disks: vec![Disk::default(); machines],
+                starts: vec![0; machines],
+                watched: vec![Vec::new(); machines],
+                delivered: vec![Vec::new(); machines],
+                links: BTreeMap::new(),
+                next_link: 1,
+                now: 0,
+                trust_told: vec![0; machines],
+            };
+            for machine in 0..machines {
+                town.start(machine);
+            }
+            town
+        }
+
+        fn start(&mut self, machine: usize) {
+            self.starts[machine] += 1;
+            let (mut node, outs) = Self::node_of(machine, self.starts[machine], &self.disks[machine]);
+            let mut more = Vec::new();
+            node.brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }), Time(self.now), self.wall(), &mut more);
+            self.nodes[machine] = Some(node);
+            self.act(machine, outs);
+            self.act(machine, more);
+        }
+
+        fn stop(&mut self, machine: usize) {
+            self.nodes[machine] = None;
+            let gone: Vec<LinkId> = self.links.iter().filter(|(_, ends)| ends.0 == machine || ends.1 == machine).map(|(link, _)| *link).collect();
+            for link in gone {
+                self.drop_link(link);
+            }
+        }
+
+        fn wall(&self) -> u64 {
+            WALL0 + self.now
+        }
+
+        fn node(&self, machine: usize) -> &Node {
+            self.nodes[machine].as_ref().expect("the service runs")
+        }
+
+        fn drop_link(&mut self, link: LinkId) {
+            if let Some((a, b, _)) = self.links.remove(&link) {
+                for end in [a, b] {
+                    let (now, wall) = (Time(self.now), self.wall());
+                    let mut outs = Vec::new();
+                    if let Some(node) = self.nodes[end].as_mut() {
+                        node.link_down(now, wall, link, &mut outs);
+                    }
+                    self.act(end, outs);
+                }
+            }
+        }
+
+        fn machine_at(&self, reach: &[Endpoint]) -> Option<usize> {
+            (0..self.nodes.len()).find(|machine| reach.contains(&reach_of(*machine)))
+        }
+
+        fn act(&mut self, machine: usize, outs: Vec<Do>) {
+            let mut todo: Vec<(usize, Do)> = outs.into_iter().map(|out| (machine, out)).rev().collect();
+            while let Some((machine, done)) = todo.pop() {
+                let (now, wall) = (Time(self.now), self.wall());
+                let mut made = Vec::new();
+                let mut at = machine;
+                match done {
+                    Do::Datagram(bytes) => {
+                        for to in (0..self.nodes.len()).filter(|to| *to != machine) {
+                            let mut outs = Vec::new();
+                            if let Some(node) = self.nodes[to].as_mut() {
+                                node.datagram(now, wall, &reach_of(machine), &bytes, &mut outs);
+                            }
+                            todo.extend(outs.into_iter().map(|out| (to, out)).rev());
+                        }
+                    }
+                    Do::Dial { to, reach } => {
+                        let target = self.machine_at(&reach).filter(|target| self.nodes[*target].is_some());
+                        let linked = |a: usize, b: usize| self.links.values().any(|ends| ((ends.0, ends.1) == (a, b) || (ends.0, ends.1) == (b, a)) && ends.2);
+                        match (to, target) {
+                            (DialTo::Member(member), Some(target)) if member == target && !linked(machine, target) => {
+                                // The other end takes a member's link only when it holds the dialler's key.
+                                let admits = self.node(target).pins().iter().any(|(pinned, _)| *pinned == machine);
+                                if admits {
+                                    let link = self.next_link;
+                                    self.next_link += 1;
+                                    self.links.insert(link, (machine, target, true));
+                                    for (end, peer) in [(machine, target), (target, machine)] {
+                                        let mut outs = Vec::new();
+                                        self.nodes[end].as_mut().unwrap().member_link_up(now, wall, link, peer, &reach_of(peer), &mut outs);
+                                        todo.extend(outs.into_iter().map(|out| (end, out)).rev());
+                                    }
+                                }
+                            }
+                            (DialTo::Candidate(token), Some(target)) => {
+                                let link = self.next_link;
+                                self.next_link += 1;
+                                self.links.insert(link, (machine, target, false));
+                                let shown = |of: usize, start: u64| Shown { leaf: fake::leaf(NAMES[of], start), ca_certificate: fake::ca(NAMES[of]), exporter: vec![link as u8; 32], from: reach_of(of) };
+                                for (end, peer, dialled) in [(machine, target, Some(token)), (target, machine, None)] {
+                                    let mut outs = Vec::new();
+                                    let shown = shown(peer, self.starts[peer]);
+                                    self.nodes[end].as_mut().unwrap().candidate_link_up(now, wall, link, shown, dialled, &mut outs);
+                                    todo.extend(outs.into_iter().map(|out| (end, out)).rev());
+                                }
+                            }
+                            (to, _) => {
+                                if let Some(node) = self.nodes[machine].as_mut() {
+                                    node.dial_failed(to);
+                                }
+                            }
+                        }
+                    }
+                    Do::LinkSend { link, frame } => {
+                        if let Some((a, b, _)) = self.links.get(&link).copied() {
+                            at = if a == machine { b } else { a };
+                            if let Some(node) = self.nodes[at].as_mut() {
+                                node.link_frame(now, wall, link, frame, &mut made);
+                            }
+                        }
+                    }
+                    Do::LinkClose { link, .. } => self.drop_link(link),
+                    Do::Persist { author, seq, envelope } => {
+                        let disk = &mut self.disks[machine];
+                        if disk.logs.len() <= author {
+                            disk.logs.resize(author + 1, Vec::new());
+                        }
+                        assert_eq!(disk.logs[author].len() as u64 + 1, seq, "a log is stored in its order");
+                        disk.logs[author].push(envelope);
+                        if let Some(node) = self.nodes[machine].as_mut() {
+                            node.persisted(now, wall, author, seq, &mut made);
+                        }
+                    }
+                    Do::Seal(sealed) => {
+                        let members = Sealed::read(&sealed, &FakeTrust, wall / 1000).unwrap().view.len();
+                        self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], ..Disk::default() };
+                    }
+                    Do::Keep(pending) => self.disks[machine].pending = pending,
+                    Do::Acked(at) => self.disks[machine].acked.push(at),
+                    Do::Reach(reach) => self.disks[machine].reach = reach,
+                    Do::Closed => self.disks[machine] = Disk::default(),
+                    Do::Deliver(delivery) => self.delivered[machine].push(delivery),
+                    Do::Withdrawn(_) => {}
+                    Do::Watch(event) => self.watched[machine].push(event),
+                    Do::Trust => self.trust_told[machine] += 1,
+                }
+                todo.extend(made.into_iter().map(|out| (at, out)).rev());
+            }
+        }
+
+        fn run(&mut self, ms: u64) {
+            for _ in 0..ms / 100 {
+                self.now += 100;
+                for machine in 0..self.nodes.len() {
+                    let (now, wall) = (Time(self.now), self.wall());
+                    let mut outs = Vec::new();
+                    if let Some(node) = self.nodes[machine].as_mut() {
+                        node.tick(now, wall, &mut outs);
+                    }
+                    self.act(machine, outs);
+                }
+            }
+        }
+
+        fn control(&mut self, machine: usize, control: Control) -> Result<(String, Option<EntryRef>), String> {
+            let (now, wall) = (Time(self.now), self.wall());
+            let mut outs = Vec::new();
+            let done = self.nodes[machine].as_mut().unwrap().control(now, wall, ControlRequest { control: Some(control) }, &mut outs);
+            self.act(machine, outs);
+            done
+        }
+
+        fn send(&mut self, machine: usize, kind: &str, to: &[usize], payload: &[u8]) -> Result<EntryRef, String> {
+            let (now, wall) = (Time(self.now), self.wall());
+            let mut outs = Vec::new();
+            let request = SendRequest { kind: kind.to_string(), to: to.iter().map(|member| *member as u32).collect(), re: None, payload: payload.to_vec() };
+            let done = self.nodes[machine].as_mut().unwrap().send(now, wall, request, &mut outs);
+            self.act(machine, outs);
+            done
+        }
+
+        fn snapshot(&self, machine: usize) -> Snapshot {
+            self.node(machine).snapshot(Time(self.now), self.wall())
+        }
+
+        fn phase(&self, machine: usize) -> Phase {
+            Phase::try_from(self.snapshot(machine).phase).unwrap()
+        }
+
+        /// The first machine forms an epoch with the others: they open,
+        /// the codes are confirmed, every soul allows, the epoch starts.
+        fn formed(machines: usize) -> Self {
+            let mut town = Self::new(machines);
+            town.run(BEACON_EVERY_MS);
+            for machine in 1..machines {
+                town.control(machine, Control::Open(true)).unwrap();
+            }
+            let invite = (1..machines).map(|machine| InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(machine).me().0.to_vec())) }).collect();
+            let form = FormEpoch { name: "atlas".into(), goal: "Map the three archives and say where they disagree.".into(), bound: 12, frame: None, invite };
+            let calling = if machines == 2 { "Calling 1 machine.".to_string() } else { format!("Calling {} machines.", machines - 1) };
+            assert_eq!(town.control(0, Control::Form(form)).unwrap().0, calling);
+            for machine in 1..machines {
+                let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(machine).me().0.to_vec());
+                town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+                town.control(machine, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+            }
+            let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+            for machine in 0..machines {
+                town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            }
+            assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
+            town
+        }
+    }
+
+    /// The whole way through one node: machines find each other on the
+    /// bus, an epoch is formed, each machine's store is handed its sealed
+    /// charter, the members link up, the leader gives the bus its key, a
+    /// task reaches the member it names, and the watchers were told each
+    /// step.
+    #[test]
+    fn an_epoch_is_formed_and_runs_through_the_nodes() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        let found = town.snapshot(0);
+        assert_eq!(Phase::try_from(found.phase), Ok(Phase::Idle));
+        assert_eq!(found.peers.iter().map(|peer| (peer.name.as_str(), peer.reach.clone(), peer.known)).collect::<Vec<_>>(), [
+            ("Aspen", Some(reach_of(1)), false),
+            ("Cerulean", Some(reach_of(2)), false)
+        ]);
+        assert_eq!(found.can, ["form", "open"]);
+
+        let mut town = Town::formed(3);
+        for machine in 0..3 {
+            assert!(town.disks[machine].sealed.is_some(), "machine {machine} stored the sealed charter");
+            assert!(town.disks[machine].pending.is_none());
+            assert!(town.trust_told[machine] >= 1, "the keys its links are verified to changed");
+            assert_eq!(town.node(machine).pins().len(), 2);
+        }
+        town.run(4_000);
+        for machine in 0..3 {
+            let snapshot = town.snapshot(machine);
+            assert_eq!(Phase::try_from(snapshot.phase), Ok(Phase::Running), "machine {machine}");
+            let this = snapshot.this.unwrap();
+            assert_eq!(Role::try_from(this.role), Ok(if machine == 0 { Role::Leader } else { Role::Member }));
+            let epoch = snapshot.epoch.unwrap();
+            assert_eq!((epoch.name.as_str(), epoch.leader, epoch.term, epoch.bound), ("atlas", 0, 1, 12));
+            let links: Vec<MemberLink> = snapshot.members.iter().map(|row| MemberLink::try_from(row.link).unwrap()).collect();
+            assert_eq!(links.iter().filter(|link| **link == MemberLink::Up).count(), 2, "machine {machine}: {links:?}");
+            assert_eq!(links[machine], MemberLink::Own);
+            assert!(snapshot.members.iter().all(|row| row.clearance.as_ref().is_some_and(|clearance| clearance.verdict == SoulVerdict::Allow as i32)));
+            assert!(town.node(machine).member().unwrap().sealing().is_some(), "the bus has its key at {machine}");
+            assert_eq!(snapshot.can, if machine == 0 { vec!["void", "pause", "expel"] } else { vec!["leave", "promote", "void"] });
+        }
+
+        let task = town.send(0, frame::TASK, &[1], b"Compare the two archives.").unwrap();
+        town.run(500);
+        assert_eq!(town.delivered[1].iter().map(|delivery| (delivery.at, delivery.author.as_str())).collect::<Vec<_>>(), [(Some(task), "Embra")]);
+        assert!(town.delivered[2].is_empty());
+        let row = town.snapshot(2).wire.into_iter().find(|row| row.at == Some(task)).expect("every member's page shows it");
+        assert_eq!((row.kind.as_str(), row.to.as_slice(), row.preview.as_slice(), row.work, row.refused.as_str()), ("task", &[1][..], &b"Compare the two archives."[..], true, ""));
+        assert_eq!(town.send(1, frame::TASK, &[2], b"no").unwrap_err(), "the kind \"task\" is the leader's, and this instance does not lead");
+        assert_eq!(town.control(1, Control::Open(true)).unwrap_err(), "this instance is in an epoch");
+
+        // What a watcher that was there from the start was told is what a snapshot says now.
+        let told_phases: Vec<Phase> = town.watched[1]
+            .iter()
+            .filter_map(|event| match &event.change {
+                Some(Change::Epoch(change)) => Some(Phase::try_from(change.phase).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert!(told_phases.contains(&Phase::Invited) && told_phases.last() == Some(&Phase::Running), "{told_phases:?}");
+        assert!(town.watched[1].iter().any(|event| matches!(&event.change, Some(Change::Paired(paired)) if paired.name == "Embra")));
+        assert!(town.watched[1].iter().any(|event| matches!(&event.change, Some(Change::Charter(before)) if before.member == 1 && !before.leads)));
+        let seqs: Vec<u64> = town.watched[1].iter().map(|event| event.seq).collect();
+        assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "every change has the next number");
+        assert_eq!(town.snapshot(1).seq, *seqs.last().unwrap());
+    }
+
+    /// A service that is restarted takes its epoch up from its store: the
+    /// charter, the logs, what its brain acknowledged and where the
+    /// members were reached. Work the brain did not acknowledge is handed
+    /// over again; what it did is not.
+    #[test]
+    fn a_restarted_service_takes_its_epoch_up_from_its_store() {
+        let mut town = Town::formed(3);
+        town.run(4_000);
+        let first = town.send(0, frame::TASK, &[1], b"first").unwrap();
+        let second = town.send(0, frame::FINDING, &[], b"second").unwrap();
+        town.run(500);
+        let (now, wall) = (Time(town.now), town.wall());
+        let mut outs = Vec::new();
+        town.nodes[1].as_mut().unwrap().ack(second, &mut outs);
+        town.act(1, outs);
+        assert_eq!(town.node(1).owed().iter().map(|delivery| delivery.at).collect::<Vec<_>>(), [Some(first)]);
+        assert!(!town.disks[1].reach.is_empty(), "where the members are reached is kept");
+
+        town.stop(1);
+        town.delivered[1].clear();
+        town.start(1);
+        assert_eq!(town.phase(1), Phase::Running, "in its epoch from its first moment");
+        town.run(4_000);
+        assert_eq!(town.delivered[1].iter().map(|delivery| delivery.at).collect::<Vec<_>>(), [Some(first)], "owed again; the acknowledged one is not");
+        let snapshot = town.snapshot(1);
+        assert_eq!(snapshot.members.iter().filter(|row| row.link == MemberLink::Up as i32).count(), 2, "it called the members where they were reached");
+        assert!(town.node(1).member().unwrap().sealing().is_some(), "and was handed the bus's key");
+        let _ = (now, wall);
+    }
+
+    /// An epoch that ended stays, as the record, until the operator puts
+    /// it away: then the machine is in none and can form or be invited
+    /// again.
+    #[test]
+    fn an_epoch_that_ended_is_put_away_by_the_operator() {
+        let mut town = Town::formed(2);
+        town.run(4_000);
+        assert_eq!(town.control(1, Control::Dismiss(true)).unwrap_err(), "the epoch has not ended: leave it, or void it");
+        town.control(1, Control::Void("enough".into())).unwrap();
+        town.run(1_000);
+        for machine in 0..2 {
+            let snapshot = town.snapshot(machine);
+            assert_eq!(Phase::try_from(snapshot.phase), Ok(Phase::Ended));
+            let epoch = snapshot.epoch.unwrap();
+            assert_eq!((Outcome::try_from(epoch.end), epoch.reason.as_str()), (Ok(Outcome::Voided), "enough"));
+            assert!(epoch.ended_ms >= WALL0);
+            assert_eq!(snapshot.can, ["dismiss"]);
+        }
+        assert_eq!(town.control(0, Control::Dismiss(true)).unwrap().0, "The epoch is put away.");
+        assert_eq!(town.phase(0), Phase::Idle);
+        assert!(town.disks[0].sealed.is_none() && town.node(0).pins().is_empty());
+        assert_eq!(town.snapshot(0).can, ["form", "open"]);
+        // The machines know each other now: the next epoch needs no code and no open window.
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.run(BEACON_EVERY_MS);
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
+        let rows = town.snapshot(0).invitations;
+        assert_eq!((rows.len(), InviteStanding::try_from(rows[0].standing)), (1, Ok(InviteStanding::Proposed)), "paired with no code, and the charter is proposed");
+    }
+
+    /// The sealed charter names the members, the goal and what each soul
+    /// said of it: a member hands it to a machine that accepted and to no
+    /// other. A machine that calls a member of an epoch it is not in is
+    /// told that the instance is in one, and nothing else.
+    #[test]
+    fn a_machine_that_is_no_member_is_handed_nothing_of_an_epoch() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "A goal.".into(), bound: 12, frame: None, invite })).unwrap();
+        let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+        town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader.clone(), same: true })).unwrap();
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
+        for machine in 0..2 {
+            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        }
+        town.control(0, Control::Start(true)).unwrap();
+        town.run(4_000);
+        assert_eq!((town.phase(0), town.phase(2)), (Phase::Running, Phase::Idle));
+
+        // The third machine invites a member of that epoch.
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(leader)) }];
+        town.control(2, Control::Form(FormEpoch { name: "other".into(), goal: "Another goal.".into(), bound: 6, frame: None, invite })).unwrap();
+        let told: Vec<String> = town.watched[2]
+            .iter()
+            .filter_map(|event| match &event.change {
+                Some(Change::Invitation(row)) if row.standing == InviteStanding::Failed as i32 => Some(row.why.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["the other machine ended it: this instance is in an epoch"]);
+        assert_eq!(town.phase(2), Phase::Idle);
+        assert_eq!(town.snapshot(2).note, "no machine that was invited could be paired");
+        assert!(town.disks[2].sealed.is_none() && town.snapshot(2).charter.is_empty());
+    }
+
+    /// A machine that accepted and was not reached when the epoch began is
+    /// handed the sealed charter when it is back: the inviter calls it
+    /// until it is a member.
+    #[test]
+    fn a_machine_that_was_away_when_the_epoch_began_is_handed_the_charter() {
+        let mut town = Town::new(2);
+        town.run(BEACON_EVERY_MS);
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "A goal.".into(), bound: 12, frame: None, invite })).unwrap();
+        let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+        town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
+        for machine in 0..2 {
+            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        }
+        // The invited machine's service stops before the inviter starts.
+        assert!(town.disks[1].pending.is_some());
+        town.stop(1);
+        town.control(0, Control::Start(true)).unwrap();
+        assert_eq!(town.phase(0), Phase::Running);
+        town.run(5_000);
+        town.start(1);
+        assert_eq!(town.phase(1), Phase::Invited, "it kept its place, and has no charter yet");
+        town.run(HAND_EVERY_MS + 2_000);
+        assert_eq!(town.phase(1), Phase::Running, "handed the sealed charter, it is a member");
+        assert!(town.disks[1].sealed.is_some() && town.disks[1].pending.is_none());
+        town.run(3_000);
+        assert_eq!(town.snapshot(0).members[1].link, MemberLink::Up as i32);
+    }
+}
