@@ -363,7 +363,7 @@ impl Node {
         };
         let fps = read.view.fps.clone();
         let identity = Identity { member: index, start: self.start, bus, key };
-        let mut member = Member::new(read, identity, logs, acked, Box::new(self.parts.trust.clone()), (self.parts.entropy)());
+        let mut member = Member::new(read, identity, logs, acked, false, Box::new(self.parts.trust.clone()), (self.parts.entropy)());
         member.set_brain(self.brain);
         let hands: Vec<Hand> = owed.into_iter().map(|owed| Hand { owed, called_at: None, dial: None }).collect();
         for hand in &hands {
@@ -787,7 +787,8 @@ impl Node {
             | Event::LeaderHeld(_)
             | Event::Heard { .. }
             | Event::Void { .. }
-            | Event::Rebuilt => {}
+            | Event::Rebuilt
+            | Event::Recovered => {}
         }
     }
 

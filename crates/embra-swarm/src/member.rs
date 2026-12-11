@@ -115,6 +115,11 @@ pub enum Event {
     /// The epoch follows other claims than it did here: the state is the
     /// one of those, and every entry is judged again.
     Rebuilt,
+    /// A start that took its epoch back after its swarm directory was lost
+    /// holds its own log again, and its state reached the one its own last
+    /// entry was written under: it writes, pulses and hands its brain the
+    /// work from now on.
+    Recovered,
 }
 
 struct Heard {
@@ -235,6 +240,16 @@ pub struct Member {
     /// it was ever handed.
     inbox: VecDeque<EntryRef>,
     handed: HashSet<(u32, u64)>,
+    /// This start took its epoch back after its swarm directory was lost:
+    /// its own log is on its peers alone. It writes nothing, sends no
+    /// pulse, publishes none of the entries it is handed back and hands its
+    /// brain nothing until it holds that log again, on disk, as far as any
+    /// member says it goes, and its state reached the one its own last
+    /// entry was written under.
+    recovering: bool,
+    /// When a recovering start first heard a member: a pulse over a link,
+    /// not a greeting alone.
+    first_heard: Option<Time>,
     /// The work this machine answered: what an answer, a report or a
     /// decline in its own log names, as a start reads that log and as a
     /// peer hands its entries back. It is not handed to the brain again,
@@ -261,6 +276,7 @@ impl Member {
         identity: Identity,
         held: Vec<Vec<Envelope>>,
         acked: &[EntryRef],
+        recovering: bool,
         trust: Box<dyn Trust + Send>,
         entropy: Box<dyn Entropy + Send>,
     ) -> Self {
@@ -319,6 +335,8 @@ impl Member {
             inbox: VecDeque::new(),
             handed: acked.iter().map(|at| (at.author, at.seq)).collect(),
             answered: HashSet::new(),
+            recovering,
+            first_heard: None,
             bus: identity.bus,
             sealed,
         };
@@ -330,26 +348,10 @@ impl Member {
                 }
                 member.note_key(&entry);
                 member.note_answer(&entry);
+                member.note_promise(&entry);
                 member.logs[author].append(entry);
             }
             member.durable[author] = member.logs[author].head();
-        }
-        // What this machine promised before it was restarted still stands.
-        for entry in member.logs[member.me].range(1, u64::MAX) {
-            match entry.body.kind.as_str() {
-                frame::GONE => {
-                    if let Ok(gone) = Gone::decode(entry.body.payload.as_slice()) {
-                        member.promised = member.promised.max(gone.upto);
-                    }
-                }
-                frame::CLAIM => {
-                    if let Ok(claim) = Claim::decode(entry.body.payload.as_slice()) {
-                        member.promised = member.promised.max(claim.term.saturating_sub(1));
-                        member.claiming = member.claiming.max(claim.term);
-                    }
-                }
-                _ => {}
-            }
         }
         member
     }
@@ -437,6 +439,12 @@ impl Member {
         self.settled
     }
 
+    /// This start reads its own log back from the epoch's members before
+    /// it writes (a start that took its epoch back).
+    pub fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
     /// How far `member`'s wall clock is ahead of this machine's, in
     /// milliseconds (behind when below 0), by its last pulse heard here.
     /// `None`: none of its pulses told a clock.
@@ -508,6 +516,7 @@ impl Member {
             self.first_tick = Some(now);
             self.majority_heard = now;
         }
+        self.recover_when_due(now, out);
         let live = self.state.ended().is_none() && self.is_member();
         if live {
             self.write_key_when_due(now, wall_ms, out);
@@ -521,7 +530,7 @@ impl Member {
             self.keep_a_key(now, wall_ms, out);
         }
         if self.is_member() {
-            if self.last_pulse.is_none_or(|last| now.since(last) >= PULSE_EVERY_MS) {
+            if !self.recovering && self.last_pulse.is_none_or(|last| now.since(last) >= PULSE_EVERY_MS) {
                 self.last_pulse = Some(now);
                 self.pulse(now, out);
             }
@@ -538,7 +547,7 @@ impl Member {
     /// them. It waits for every member's greeting, or for a while when not
     /// all of them are in reach.
     fn write_key_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
-        if self.wrote_key || self.forked[self.me] {
+        if self.wrote_key || self.forked[self.me] || self.recovering {
             return;
         }
         let view = self.view();
@@ -1034,6 +1043,11 @@ impl Member {
         if author >= self.n() {
             return;
         }
+        // A member that asks a recovering start for its own entries knows
+        // they exist: that is how far its log goes, whoever holds the end.
+        if self.recovering && author == self.me {
+            self.want[author] = self.want[author].max(fetch.to_seq);
+        }
         let to = fetch.to_seq.min(self.durable[author]);
         let mut entries = Vec::new();
         let mut bytes = 0usize;
@@ -1130,6 +1144,8 @@ impl Member {
                     }
                     self.note_key(&entry);
                     self.note_answer(&entry);
+                    self.note_promise(&entry);
+                    self.note_stamp(&entry);
                     out.push(Out::Persist { author, seq: entry.body.seq, envelope: entry.envelope.clone() });
                     self.logs[author].append(entry);
                     next = self.ahead[author].remove(&(self.logs[author].head() + 1));
@@ -1147,7 +1163,9 @@ impl Member {
         }
         let before = self.durable[author];
         self.durable[author] = before.max(seq.min(self.logs[author].head()));
-        if author == self.me {
+        // What a recovering start was handed back of its own log is its
+        // members' already: it is not sent again.
+        if author == self.me && !self.recovering {
             for seq in before + 1..=self.durable[author] {
                 self.publish(now, seq, out);
             }
@@ -1206,6 +1224,77 @@ impl Member {
         at
     }
 
+    /// A recovering start applied, before it was lost, the state each of
+    /// its own entries was written under: that far its leader's log was
+    /// settled, and it is taken as kept (the path a start takes with what
+    /// its store kept) as each of them comes back.
+    fn note_stamp(&mut self, entry: &Entry) {
+        if self.recovering && entry.body.author as usize == self.me {
+            let under = (entry.body.term, entry.body.leader_seq);
+            self.kept = Some(self.kept.map_or(under, |kept| kept.max(under)));
+        }
+    }
+
+    /// What this machine promised in an entry of its own still stands,
+    /// wherever the entry comes from: its disk, or a peer that hands it
+    /// back to a start that lost its directory. A `gone` entry promises
+    /// that it counts for no leader of a term up to the one it names; a
+    /// claim, for none before the term it claims.
+    fn note_promise(&mut self, entry: &Entry) {
+        if entry.body.author as usize != self.me {
+            return;
+        }
+        match entry.body.kind.as_str() {
+            frame::GONE => {
+                if let Ok(gone) = Gone::decode(entry.body.payload.as_slice()) {
+                    self.promised = self.promised.max(gone.upto);
+                }
+            }
+            frame::CLAIM => {
+                if let Ok(claim) = Claim::decode(entry.body.payload.as_slice()) {
+                    self.promised = self.promised.max(claim.term.saturating_sub(1));
+                    self.claiming = self.claiming.max(claim.term);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A recovering start is back once it heard a member (a pulse over a
+    /// link: a greeting alone is the word of a machine that may have been
+    /// removed), every other member of its view greeted it or it waited
+    /// [`REJOIN_WAIT_MS`] since, it holds its own log on disk as far as any
+    /// member says it goes, and its state reached the one its own last
+    /// entry was written under ([`Self::note_stamp`]): it writes under no
+    /// earlier one. Never on a wait alone. What it held back is then
+    /// judged, and its brain handed what it did not answer.
+    fn recover_when_due(&mut self, now: Time, out: &mut Vec<Out>) {
+        if !self.recovering || self.forked[self.me] {
+            return;
+        }
+        if self.first_heard.is_none() && (0..self.n()).any(|member| member != self.me && self.hears(member, now)) {
+            self.first_heard = Some(now);
+        }
+        let Some(first) = self.first_heard else { return };
+        let view = self.view();
+        let all_greeted = (0..self.n()).filter(|member| *member != self.me && view.is_member(*member)).all(|member| self.link_to(member).is_some());
+        if !all_greeted && now.since(first) < REJOIN_WAIT_MS {
+            return;
+        }
+        let head = self.logs[self.me].head();
+        if self.want[self.me] > head || self.durable[self.me] < head {
+            return;
+        }
+        if let Some(last) = self.logs[self.me].get(head) {
+            let (term, applied) = (self.state.term(), self.state.applied());
+            if term < last.body.term || (term == last.body.term && applied < last.body.leader_seq) {
+                return;
+            }
+        }
+        self.recovering = false;
+        out.push(Out::Event(Event::Recovered));
+    }
+
     /// Notes the work an entry of this machine's own answers, as its own
     /// entries come from its disk or from a peer that hands them back.
     fn note_answer(&mut self, entry: &Entry) {
@@ -1240,6 +1329,9 @@ impl Member {
         }
         if self.forked[self.me] {
             return Some("this machine's own log has two histories (a restored backup, a cloned disk): it writes nothing more in this epoch".to_string());
+        }
+        if self.recovering {
+            return Some("this machine reads its own log back from the epoch's members before it writes; try again once it is back".to_string());
         }
         if !self.wrote_key {
             return Some("the service has just started and compares its log with its peers before it writes; try again in a moment".to_string());
@@ -1742,7 +1834,11 @@ impl Member {
                 self.settled_seen = self.settled_seen.max(kept);
                 self.apply_leader_upto(now, self.settled_seen, out)
             };
-            moved |= self.judge(out);
+            // A recovering start judges nothing: what it answered is not all
+            // in its own log yet, and its brain is handed nothing before.
+            if !self.recovering {
+                moved |= self.judge(out);
+            }
             if !moved {
                 break;
             }
@@ -1804,7 +1900,7 @@ impl Member {
                     // knowing that it was in effect, and stayed a member of
                     // an epoch whose leader it heard no more (found on
                     // three machines).
-                    let farewell = (member != self.me).then(|| self.signed_pulse_settled(now, seq));
+                    let farewell = (member != self.me && !self.recovering).then(|| self.signed_pulse_settled(now, seq));
                     for id in self.links.iter().filter(|(_, state)| state.member == member).map(|(id, _)| *id).collect::<Vec<_>>() {
                         if let Some(signed) = &farewell {
                             out.push(Out::LinkSend { link: id, frame: link(link_frame::Frame::Pulse(signed.clone())) });

@@ -89,6 +89,10 @@ pub(crate) struct Node {
     /// How far this machine's wall clock is from the world's, in
     /// milliseconds: two machines' clocks are rarely one.
     pub(crate) skew: i64,
+    /// Its swarm directory was lost: the next start takes the epoch back
+    /// and reads its own log from its peers, and so does every start until
+    /// the member says it is back.
+    pub(crate) lost: bool,
     /// How often the service was started.
     pub(crate) life: u64,
     /// Whether the brain is attached while the service runs.
@@ -114,6 +118,9 @@ pub(crate) struct World {
     /// its order.
     link_clock: HashMap<(LinkId, usize), u64>,
     sync_clock: Vec<u64>,
+    /// How long a machine's store takes to put an entry on disk, in
+    /// milliseconds: from, to.
+    pub(crate) sync: (u64, u64),
     /// `bus_reach[a][b]`: what `a` sends on the bus arrives at `b`.
     bus_reach: Vec<Vec<bool>>,
     /// `link_reach[a][b]`: `a` and `b` can hold a link.
@@ -154,6 +161,7 @@ impl World {
                     acked: Vec::new(),
                     kept: None,
                     skew: 0,
+                    lost: false,
                     life: 0,
                     brain: true,
                     acks: true,
@@ -171,6 +179,7 @@ impl World {
             next_link: 1,
             link_clock: HashMap::new(),
             sync_clock: vec![0; machines],
+            sync: (1, 3),
             bus_reach: vec![vec![true; machines]; machines],
             link_reach: vec![vec![true; machines]; machines],
             bus: true,
@@ -235,7 +244,7 @@ impl World {
         let identity = Identity { member: node, start: StartId(start), bus, key };
         let entropy = Rng(self.seed ^ start.wrapping_mul(0x5851_F42D_4C95_7F2D));
         let mut member =
-            Member::new(self.sealed.clone(), identity, self.nodes[node].disk.clone(), &self.nodes[node].acked, Box::new(FakeTrust), Box::new(entropy));
+            Member::new(self.sealed.clone(), identity, self.nodes[node].disk.clone(), &self.nodes[node].acked, self.nodes[node].lost, Box::new(FakeTrust), Box::new(entropy));
         if self.nodes[node].brain {
             member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }));
         }
@@ -264,6 +273,20 @@ impl World {
         for id in gone {
             self.drop_link(id);
         }
+    }
+
+    /// Stops a machine as a crash does, and takes its swarm directory with
+    /// it: its logs, what its brain acknowledged, what it knew settled. The
+    /// sealed charter is what its peers hand back (the node's work); the
+    /// next start reads its own log from them.
+    pub(crate) fn lose(&mut self, node: usize) {
+        self.crash(node, false);
+        let machines = self.machines();
+        let lost = &mut self.nodes[node];
+        lost.disk = vec![Vec::new(); machines];
+        lost.acked.clear();
+        lost.kept = None;
+        lost.lost = true;
     }
 
     /// Attaches or detaches a machine's brain.
@@ -421,7 +444,7 @@ impl World {
                 }
                 Out::Persist { author, seq, envelope } => {
                     self.nodes[node].unsynced.push((author, envelope.clone()));
-                    let at = (self.now + self.rng.between((1, 3))).max(self.sync_clock[node]);
+                    let at = (self.now + self.rng.between(self.sync)).max(self.sync_clock[node]);
                     self.sync_clock[node] = at;
                     let life = self.nodes[node].life;
                     self.schedule(at, What::Synced { node, life, author, seq, envelope });
@@ -434,7 +457,12 @@ impl World {
                     }
                 }
                 Out::Withdrawn(at) => self.nodes[node].withdrawn.push(at),
-                Out::Event(event) => self.nodes[node].events.push(event),
+                Out::Event(event) => {
+                    if event == Event::Recovered {
+                        self.nodes[node].lost = false;
+                    }
+                    self.nodes[node].events.push(event);
+                }
             }
         }
         // The store keeps what is settled when it rose, as the node hands
@@ -597,7 +625,7 @@ mod tests {
     use crate::frame;
     use crate::id::Generation;
     use crate::proto::{Frame, KindDecl, Outcome, Sender};
-    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, HEARD_WITHIN_MS, LEASE_MS};
+    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, HEARD_WITHIN_MS, LEASE_MS, REJOIN_WAIT_MS};
 
     const FIRST_KEY: Generation = Generation { term: 1, n: 1 };
 
@@ -702,6 +730,330 @@ mod tests {
         world.start(1);
         world.run(8_000);
         assert!(world.nodes[1].delivered.iter().any(|entry| (entry.body.author, entry.body.seq) == (poll.author, poll.seq)), "neither its own finding nor another member's answer answers it here");
+    }
+
+    // ----- a machine that lost its swarm directory
+
+    fn no_two_histories(world: &World) {
+        for node in world.up() {
+            for author in 0..world.machines() {
+                assert!(!world.member(node).is_forked(author), "machine {author} has two histories at {node}");
+            }
+        }
+    }
+
+    /// A machine whose swarm directory is gone takes its epoch back: it
+    /// reads its own log from its peers, writes nothing before (a second
+    /// entry at a place its peers hold one would stop it for good), and
+    /// writes its start's key after its old entries once it is back.
+    #[test]
+    fn a_machine_that_lost_its_directory_reads_its_own_log_from_its_peers_before_it_writes() {
+        let mut world = settled_world(36, 3);
+        world.send(1, frame::FINDING, &[], b"what the first archive holds").unwrap();
+        world.send(1, frame::FINDING, &[], b"what the second archive holds").unwrap();
+        world.run(1_000);
+        let held = world.member(0).heads()[1];
+        let old: Vec<[u8; 32]> = (1..=held).map(|seq| world.member(0).entry(1, seq).unwrap().hash).collect();
+        world.lose(1);
+        world.start(1);
+        assert!(world.member(1).is_recovering());
+        assert_eq!(world.member(1).heads()[1], 0, "nothing of its own on its disk");
+        assert!(world.send(1, frame::FINDING, &[], b"too soon").unwrap_err().contains("reads its own log back"));
+        assert!(world.run_until(REJOIN_WAIT_MS - 1_000, |world| !world.member(1).is_recovering()), "it is back before the wait: every member greeted it");
+        assert!(world.nodes[1].events.contains(&Event::Recovered));
+        assert!(world.run_until(3_000, |world| world.member(1).heads()[1] > held), "it wrote its key after its old entries");
+        for (seq, hash) in (1..=held).zip(&old) {
+            assert_eq!(world.member(1).entry(1, seq).unwrap().hash, *hash, "its own entry {seq} is the one its peers hold");
+        }
+        assert_eq!(world.member(1).entry(1, held + 1).unwrap().body.kind, frame::KEY);
+        world.send(1, frame::FINDING, &[], b"back at work").unwrap();
+        assert!(world.run_until(5_000, |world| world.agree()));
+        no_two_histories(&world);
+    }
+
+    /// A recovering start that hears no member writes nothing, however long
+    /// it waits: a wait alone never makes it whole.
+    #[test]
+    fn a_recovered_start_that_hears_nobody_writes_nothing_however_long_it_waits() {
+        let mut world = settled_world(37, 3);
+        world.lose(1);
+        world.isolate(1);
+        world.start(1);
+        world.run(60_000);
+        assert!(world.member(1).is_recovering());
+        assert_eq!(world.member(1).heads()[1], 0);
+        assert!(world.nodes[1].disk[1].is_empty(), "nothing of its own was written");
+        world.heal_all();
+        assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()));
+        assert!(world.run_until(5_000, |world| world.agree()));
+        no_two_histories(&world);
+    }
+
+    /// A machine that lost its directory and reaches a member that holds
+    /// less of its log than another waits for that other. The member it
+    /// reaches knows of the entries it lacks and asks the machine itself
+    /// for them: that ask is how far the machine's log goes. It sends no
+    /// pulse while it waits, and nobody counts it.
+    #[test]
+    fn a_recovered_start_waits_for_the_member_that_holds_more_of_its_log_than_the_one_it_hears() {
+        let mut world = settled_world(38, 3);
+        // The third machine hears the leader, and nothing of the second's newest entries reaches it.
+        world.cut_link(0, 2);
+        world.cut_link(1, 2);
+        world.cut_bus_one_way(1, 2);
+        world.send(1, frame::FINDING, &[], b"what the first archive holds").unwrap();
+        world.send(1, frame::FINDING, &[], b"what the second archive holds").unwrap();
+        world.run(2_000);
+        let (more, less) = (world.member(0).heads()[1], world.member(2).heads()[1]);
+        assert!(less < more, "the third machine lacks the newest entries: {less} of {more}");
+        // The second machine loses its directory, and comes back reaching the third alone.
+        world.lose(1);
+        world.heal(1, 2);
+        world.cut(0, 1);
+        world.start(1);
+        world.run(20_000);
+        assert!(world.member(1).is_recovering(), "it waits for its entries the third machine knows of and does not hold");
+        assert_eq!(world.member(1).heads()[1], less);
+        assert!(!world.member(2).hears(1, world.time()), "silent while it reads: no pulse");
+        world.heal_all();
+        assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()));
+        assert!(world.run_until(5_000, |world| world.agree()));
+        assert!(world.member(1).heads()[1] > more);
+        no_two_histories(&world);
+    }
+
+    /// A machine the leader removed, and that knows it, still greets a
+    /// machine that calls it, and sends no pulse: it stands for none of
+    /// the epoch's members, and a recovering start that reaches it alone
+    /// is not made whole by its word.
+    #[test]
+    fn a_machine_the_leader_removed_does_not_stand_for_the_epochs_members() {
+        let mut world = settled_world(39, 3);
+        world.with(0, |member, _, _| member.expel(2, "enough")).unwrap();
+        assert!(world.run_until(10_000, |world| !world.member(2).state().current().is_member(2)), "the third machine knows it was removed");
+        assert!(world.run_until(10_000, |world| !world.member(1).state().current().is_member(2)), "and so does the second");
+        // The second machine's last entry is written under the removal: once its log is back it applies it.
+        world.send(1, frame::FINDING, &[], b"after the removal").unwrap();
+        world.run(1_000);
+        let before = world.member(2).pulse_of(1).map(|pulse| pulse.start_id);
+        world.lose(1);
+        world.cut(0, 1);
+        world.start(1);
+        world.run(30_000);
+        assert!(world.member(1).is_recovering(), "greeted by a machine that is no member, and hearing nobody, it waits");
+        assert!(!world.member(1).state().current().is_member(2), "it applied the removal as far as its own last entry names");
+        assert_eq!(world.member(2).pulse_of(1).map(|pulse| pulse.start_id), before, "and sent the removed machine no word of it: no pulse while it reads");
+        assert_eq!(world.nodes[1].disk[1].len() as u64, world.member(1).heads()[1], "and writes nothing of its own");
+        world.heal_all();
+        assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()));
+        assert!(world.run_until(5_000, |world| world.member(0).heads() == world.member(1).heads()));
+        no_two_histories(&world);
+    }
+
+    /// While a start reads its own log back it sends no pulse: no member
+    /// takes one of its new start, and the leader counts nothing of it.
+    /// Once it is back, it is heard.
+    #[test]
+    fn a_recovered_start_sends_no_pulse_and_counts_for_no_leader_until_its_log_is_whole() {
+        let mut world = settled_world(45, 3);
+        for n in 0..40 {
+            world.send(1, frame::FINDING, &[], &vec![b'f'; 3_000 + n]).unwrap();
+        }
+        world.run(2_000);
+        let before = world.member(0).pulse_of(1).map(|pulse| pulse.start_id).expect("its pulse");
+        world.lose(1);
+        world.record = true;
+        world.start(1);
+        let mut looked = 0;
+        while world.member(1).is_recovering() {
+            assert!(world.member(0).pulse_of(1).is_none_or(|pulse| pulse.start_id == before), "no pulse of its new start while it reads");
+            assert!(world.member(2).pulse_of(1).is_none_or(|pulse| pulse.start_id == before));
+            assert!(world.datagrams.iter().all(|(node, _)| *node != 1), "nothing on the bus: no pulse, and none of the entries it is handed back");
+            looked += 1;
+            assert!(looked < 400, "it is back within the wait");
+            world.run(10);
+        }
+        assert!(world.run_until(3_000, |world| world.member(0).pulse_of(1).is_some_and(|pulse| pulse.start_id != before) && world.member(0).hears(1, world.time())), "heard once it is back");
+        assert!(world.run_until(5_000, |world| world.agree()));
+    }
+
+    /// What a machine promised in its own log (that it counts for no
+    /// leader of the terms up to one) stands after it lost its directory:
+    /// it is worked out again from the entries its peers hand back.
+    #[test]
+    fn a_recovered_start_keeps_the_promise_its_own_log_holds() {
+        let mut world = settled_world(40, 3);
+        world.crash(0, true);
+        assert!(world.run_until(60_000, |world| world.member(1).leads() && world.member(2).state().term() >= 2), "the next in the order leads");
+        let promised = world.member(2).promised();
+        assert!(promised >= 1, "it said the leader of term 1 is gone: {promised}");
+        world.lose(2);
+        world.start(2);
+        assert_eq!(world.member(2).promised(), 0, "nothing of its own is on its disk");
+        assert!(world.run_until(15_000, |world| !world.member(2).is_recovering()));
+        assert_eq!(world.member(2).promised(), promised, "what its own log promises stands");
+    }
+
+    /// A recovering start writes under no earlier state than the one its
+    /// own last entry was written under: an author's stamps never go back.
+    /// Its own log whole, it waits for the leader's log that far.
+    #[test]
+    fn a_recovered_start_writes_under_no_earlier_state_than_its_own_last_entry_names() {
+        let mut world = settled_world(41, 3);
+        // The third machine misses what the leader writes from now on, and
+        // has no link to fetch it over: what the second machine publishes
+        // reaches it on the bus alone.
+        world.cut_link(0, 2);
+        world.cut_link(1, 2);
+        world.cut_bus_one_way(0, 2);
+        for n in 0..3 {
+            world.send(0, frame::FINDING, &[], format!("the leader's finding {n}").as_bytes()).unwrap();
+        }
+        let newest = world.member(0).written(0);
+        assert!(world.run_until(10_000, |world| world.member(1).state().applied() >= newest), "the second machine takes the leader's newest");
+        world.send(1, frame::FINDING, &[], b"written under the leader's newest").unwrap();
+        world.run(1_000);
+        let head = world.member(1).heads()[1];
+        let last = world.member(1).entry(1, head).unwrap();
+        let under = (last.body.term, last.body.leader_seq);
+        assert!(world.member(2).heads()[0] < under.1, "the third machine lacks the leader's newest");
+        assert_eq!(world.member(2).heads()[1], head, "and holds the second machine's log whole");
+        world.lose(1);
+        world.heal(1, 2);
+        world.cut(0, 1);
+        world.start(1);
+        world.run(20_000);
+        assert!(world.member(1).is_recovering(), "its own log is whole, and its state is behind the one its last entry was written under");
+        assert_eq!(world.member(1).heads()[1], head, "and it wrote nothing");
+        world.heal_all();
+        assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()));
+        assert!(world.run_until(3_000, |world| world.member(1).heads()[1] > head));
+        let key = world.member(1).entry(1, head + 1).unwrap();
+        assert_eq!(key.body.kind, frame::KEY);
+        assert!((key.body.term, key.body.leader_seq) >= under, "written under {:?}, its last entry under {under:?}", (key.body.term, key.body.leader_seq));
+        no_two_histories(&world);
+    }
+
+    /// A recovering start hands its brain the work once its own log is
+    /// whole, and then what it did not answer alone: what it answered is
+    /// read from its own log, which comes back last.
+    #[test]
+    fn a_recovered_start_hands_its_brain_what_it_did_not_answer_once_its_log_is_whole() {
+        let mut world = settled_world(42, 3);
+        let answered = world.send(0, frame::TASK, &[1], b"compare the two archives").unwrap();
+        let read = world.send(0, frame::TASK, &[1], b"list the third archive").unwrap();
+        world.run(500);
+        for n in 0..200 {
+            world.send(1, frame::FINDING, &[], &vec![b'f'; 3_000 + n]).unwrap();
+        }
+        world.with(1, |member, wall, outs| member.send(wall, frame::REPORT, &[0], Some(answered), b"they differ in three places".to_vec(), outs)).unwrap();
+        world.run(3_000);
+        world.lose(1);
+        world.nodes[1].delivered.clear();
+        world.start(1);
+        while world.member(1).is_recovering() {
+            assert!(world.nodes[1].delivered.is_empty(), "nothing is handed while it reads");
+            world.run(10);
+        }
+        world.run(1_000);
+        let handed: Vec<EntryRef> = world.nodes[1].delivered.iter().map(|entry| EntryRef { author: entry.body.author, seq: entry.body.seq }).collect();
+        assert_eq!(handed, [read], "what it did not answer; not what it answered");
+    }
+
+    /// Two machines that lost their directories at once both come back
+    /// from the one that kept its own.
+    #[test]
+    fn two_machines_that_lost_their_directories_at_once_both_come_back() {
+        let mut world = settled_world(43, 3);
+        world.send(1, frame::FINDING, &[], b"one").unwrap();
+        world.send(2, frame::FINDING, &[], b"two").unwrap();
+        world.run(1_000);
+        world.lose(1);
+        world.lose(2);
+        world.start(1);
+        world.start(2);
+        assert!(world.run_until(20_000, |world| !world.member(1).is_recovering() && !world.member(2).is_recovering()));
+        assert!(world.run_until(10_000, |world| world.agree()));
+        no_two_histories(&world);
+    }
+
+    /// A recovering start is back once its own log is on its disk, not in
+    /// its memory alone: a machine stopped right after it is back starts
+    /// with that log, and writes its key after it even where it reaches
+    /// nobody. (Its own last entry here is its key, written under the
+    /// charter: the state it names asks for nothing more.)
+    #[test]
+    fn a_recovered_start_is_back_once_its_own_log_is_on_its_disk() {
+        let mut world = settled_world(53, 3);
+        assert_eq!(world.member(1).entry(1, world.member(1).heads()[1]).map(|entry| entry.body.kind.clone()).as_deref(), Some(frame::KEY));
+        // Its store is slow from now on: an entry is on disk seconds after it is written, later than the
+        // first pulse the start hears.
+        world.sync = (3_000, 4_000);
+        world.lose(1);
+        world.start(1);
+        assert!(world.run_until(20_000, |world| world.nodes[1].events.contains(&Event::Recovered)), "it is back");
+        world.crash(1, false);
+        world.isolate(1);
+        world.start(1);
+        world.run(8_000);
+        world.heal_all();
+        world.run(10_000);
+        assert!((0..3).all(|node| !world.member(node).is_forked(1)), "its key came after its own log, which it held on disk");
+        assert!(world.run_until(10_000, |world| world.agree()));
+    }
+
+    /// A recovering start takes the state its own last entry was written
+    /// under as soon as it holds the leader's log that far, without hearing
+    /// that it is settled: it applied that state before it was lost. With
+    /// the leader out of reach and the other member never told, it would
+    /// wait for a word nobody can give, and the epoch with it.
+    #[test]
+    fn a_recovered_start_takes_the_state_its_last_entry_names_without_hearing_it_settled() {
+        let mut world = settled_world(54, 3);
+        // The third machine hears the leader in no way: what it knows of the leader's log comes from the second.
+        world.cut(0, 2);
+        for n in 0..3 {
+            world.send(0, frame::FINDING, &[], format!("the leader's finding {n}").as_bytes()).unwrap();
+        }
+        let newest = world.member(0).written(0);
+        assert!(world.run_until(10_000, |world| world.member(1).state().applied() >= newest), "the second machine applies the leader's newest");
+        world.send(1, frame::FINDING, &[], b"written under the leader's newest").unwrap();
+        let own = world.member(1).written(1);
+        assert!(world.run_until(500, |world| world.member(2).heads()[1] == own && world.member(2).heads()[0] >= newest), "the third machine holds it, and the leader's log that far");
+        assert!(world.member(2).settled_known().1 < newest, "and was not told yet that the leader's log is settled that far");
+        // The leader goes out of reach, and the second machine loses its directory before its next pulse.
+        world.isolate(0);
+        world.lose(1);
+        world.start(1);
+        assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()), "it is back: its own entry says how far the leader's log is settled");
+        assert!(world.member(1).state().applied() >= newest);
+    }
+
+    /// The one case a recovering start cannot tell: its newest entry
+    /// reached a member it cannot reach, and nobody it hears knows of it.
+    /// After the wait it writes where that member holds another entry. The
+    /// first link between the two shows them the two histories, every
+    /// member finds them, and they stop that one machine and nothing else.
+    /// A restored backup meets the same.
+    #[test]
+    fn the_one_case_a_recovered_start_cannot_tell_stops_that_machine_and_no_other() {
+        let mut world = settled_world(44, 3);
+        world.cut(0, 2);
+        world.cut(1, 2);
+        world.send(1, frame::FINDING, &[], b"held by the leader alone").unwrap();
+        world.run(1_000);
+        assert!(world.member(0).heads()[1] > world.member(2).heads()[1]);
+        world.lose(1);
+        world.heal(1, 2);
+        world.cut(0, 1);
+        world.start(1);
+        assert!(world.run_until(20_000, |world| !world.member(1).is_recovering()), "it hears a member, and nobody it hears knows more of its log");
+        world.run(2_000);
+        world.heal_all();
+        assert!(world.run_until(20_000, |world| (0..3).all(|node| world.member(node).is_forked(1))), "every member finds the two histories, and the machine itself");
+        assert!(world.send(1, frame::FINDING, &[], b"no more").unwrap_err().contains("two histories"));
+        let goes_on = world.send(0, frame::FINDING, &[], b"the epoch goes on").unwrap();
+        assert!(world.run_until(5_000, |world| world.verdict(2, goes_on) == Some(None)), "and the others go on");
     }
 
     /// Only the term's leader sends a task: one from another member is
@@ -1641,6 +1993,8 @@ mod chaos {
         /// By term: how far its leader said a majority held its log.
         pub(super) settled: BTreeMap<u64, u64>,
         pub(super) at_rest: bool,
+        /// How many times a machine lost its swarm directory.
+        pub(super) lost: usize,
     }
 
     fn leaders(world: &World) -> Vec<usize> {
@@ -1674,14 +2028,49 @@ mod chaos {
         Some(next)
     }
 
-    fn act(world: &mut World, rng: &mut Rng, promotes: bool) {
+    /// A machine loses its swarm directory where a crash would have stopped
+    /// it, and comes back on a network that is whole with every machine
+    /// running: what it wrote is on a machine it reaches. (The one case
+    /// it cannot tell, its newest entry on a machine it does not reach,
+    /// has a test of its own.)
+    fn lose(world: &mut World, node: usize) {
+        world.lose(node);
+        world.heal_all();
+        let down: Vec<usize> = (0..world.machines()).filter(|other| *other != node && !world.is_up(*other)).collect();
+        for other in down {
+            world.start(other);
+        }
+        world.start(node);
+        world.run_until(60_000, |world| !world.member(node).is_recovering());
+    }
+
+    /// Stops a machine as a crash does, or, in the runs where machines
+    /// lose their swarm directory, at times that way: a member of an epoch
+    /// that is not over, the one a member hands its charter back to. A run
+    /// without draws nothing more of its seed.
+    fn stop(world: &mut World, rng: &mut Rng, loses: bool, lost: &mut usize, node: usize, synced: bool) {
+        let running = |world: &World| world.up().iter().all(|up| world.member(*up).state().ended().is_none());
+        if loses && rng.chance(300) && members(world).contains(&node) && running(world) {
+            *lost += 1;
+            lose(world, node);
+        } else {
+            world.crash(node, synced);
+        }
+    }
+
+    fn act(world: &mut World, rng: &mut Rng, promotes: bool, loses: bool, lost: &mut usize) {
         let machines = world.machines();
         let any = |rng: &mut Rng| rng.below(machines as u64) as usize;
         match rng.below(25) {
             // The machine that leads goes: cut off, or stopped.
             22..=24 => {
                 for node in leaders(world) {
-                    if rng.chance(500) { world.isolate(node) } else { world.crash(node, rng.chance(500)) }
+                    if rng.chance(500) {
+                        world.isolate(node);
+                    } else {
+                        let synced = rng.chance(500);
+                        stop(world, rng, loses, lost, node, synced);
+                    }
                 }
             }
             0 | 1 => {
@@ -1710,7 +2099,8 @@ mod chaos {
             6 | 7 => {
                 let node = any(rng);
                 if world.is_up(node) {
-                    world.crash(node, rng.chance(500));
+                    let synced = rng.chance(500);
+                    stop(world, rng, loses, lost, node, synced);
                 }
             }
             8 | 9 => {
@@ -1807,7 +2197,7 @@ mod chaos {
             && (state.ended().is_some() || (world.member(leader).leads() && !world.member(leader).is_held() && world.member(leader).settled() == world.member(leader).heads()[leader]))
     }
 
-    pub(super) fn run(seed: u64, promotes: bool) -> Run {
+    pub(super) fn run(seed: u64, promotes: bool, loses: bool) -> Run {
         let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x00C0_FFEE);
         let machines = 3 + rng.below(3) as usize;
         let mut world = World::new(seed, machines);
@@ -1815,9 +2205,10 @@ mod chaos {
         world.twice = rng.below(3) * 20;
         world.delay = (1, [5, 40, 300][rng.below(3) as usize]);
         let mut settled = BTreeMap::new();
+        let mut lost = 0;
         world.run(4_000);
         for _ in 0..22 {
-            act(&mut world, &mut rng, promotes);
+            act(&mut world, &mut rng, promotes, loses, &mut lost);
             let mut left = 300 + rng.below(9_000);
             while left > 0 {
                 let step = left.min(400);
@@ -1847,7 +2238,7 @@ mod chaos {
                 break;
             }
         }
-        Run { world, settled, at_rest: rested }
+        Run { world, settled, at_rest: rested, lost }
     }
 
     fn describe(world: &World) -> String {
@@ -1947,11 +2338,11 @@ mod chaos {
     /// to the last event of every machine.
     #[test]
     fn the_same_seed_gives_the_same_run() {
-        let first = run(7, false);
-        let second = run(7, false);
+        let first = run(7, false, false);
+        let second = run(7, false, false);
         assert_eq!(first.world.now, second.world.now);
         assert_eq!(digest(&first.world), digest(&second.world));
-        let other = run(8, false);
+        let other = run(8, false, false);
         assert_ne!(digest(&first.world), digest(&other.world), "another seed is another run");
     }
 
@@ -1964,7 +2355,7 @@ mod chaos {
     fn across_two_hundred_seeds_no_term_has_two_leaders_and_every_log_converges() {
         let (mut takeovers, mut removed, mut ended, mut settled) = (0, 0, 0, 0);
         for seed in 1..=200 {
-            let run = run(seed, false);
+            let run = run(seed, false, false);
             check(seed, &run, true);
             let members = members(&run.world);
             let state = run.world.member(members[0]).state();
@@ -1985,7 +2376,7 @@ mod chaos {
     fn with_operators_promoting_at_any_moment_the_members_still_agree() {
         let (mut promoted, mut rebuilt) = (0, 0);
         for seed in 1_001..=1_060 {
-            let run = run(seed, true);
+            let run = run(seed, true, false);
             check(seed, &run, false);
             let world = &run.world;
             let members = members(world);
@@ -1993,5 +2384,22 @@ mod chaos {
             rebuilt += world.nodes.iter().filter(|node| node.events.contains(&Event::Rebuilt)).count();
         }
         assert!(promoted >= 30 && rebuilt >= 3, "{promoted} runs with a later term, {rebuilt} machines that judged every entry again");
+    }
+
+    /// Across a hundred runs in which machines also lose their swarm
+    /// directory and come back: each reads its own log back from its
+    /// members, no log has two histories, and everything the runs without
+    /// a loss show holds as well.
+    #[test]
+    fn across_a_hundred_seeds_a_machine_that_lost_its_directory_comes_back_and_no_log_has_two_histories() {
+        let (mut lost, mut back) = (0, 0);
+        for seed in 2_001..=2_100 {
+            let run = run(seed, false, true);
+            check(seed, &run, true);
+            assert!(run.world.nodes.iter().all(|node| !node.lost), "seed {seed}: a machine still reads its own log back\n{}", describe(&run.world));
+            lost += run.lost;
+            back += run.world.nodes.iter().map(|node| node.events.iter().filter(|event| **event == Event::Recovered).count()).sum::<usize>();
+        }
+        assert!(lost >= 50 && back == lost, "{lost} directories lost, {back} starts back");
     }
 }
