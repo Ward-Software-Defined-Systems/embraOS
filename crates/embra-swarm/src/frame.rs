@@ -283,6 +283,16 @@ mod tests {
         assert_eq!(rule(&empty, "challenge"), None, "a kind the frame does not declare");
     }
 
+    /// The swarm page gives every kind of the work a number, and with it
+    /// a look. Its list is this table's kinds of the work, in this order:
+    /// a kind added here without a place there would be drawn as one the
+    /// frame does not declare.
+    #[test]
+    fn the_page_numbers_every_built_in_kind_of_the_work() {
+        let work: Vec<&str> = BUILT_IN.iter().filter(|(_, rule)| rule.class == Class::Work).map(|(name, _)| *name).collect();
+        assert_eq!(work, embra_tools_core::swarm::BUILT_IN_KINDS);
+    }
+
     /// A frame adds kinds to the built-in ones: a declared kind has the
     /// rule the frame gives it, and is of the work.
     #[test]

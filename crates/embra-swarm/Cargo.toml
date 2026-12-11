@@ -23,3 +23,5 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["std"
 [dev-dependencies]
 # The tests mint the CAs and the certificates trustd would.
 rcgen = { workspace = true }
+# The swarm page's list of the kinds of the work, held to this crate's.
+embra-tools-core = { path = "../embra-tools-core" }
