@@ -2,8 +2,9 @@
 //!
 //! The one program of the OS that talks to other embraOS instances: on the
 //! bus, a multicast group on every card, and on links, TLS between two
-//! machines. embrad keeps it only while the operator switched the swarm
-//! on, under an id of its own. The protocol is `embra-swarm`, which does no
+//! machines. embrad keeps it while the operator switched the swarm on, and
+//! while mDNS is on (`mdns`), for which it then answers alone, under an id
+//! of its own. The protocol is `embra-swarm`, which does no
 //! I/O; this program is the shell around it.
 
 mod bus;

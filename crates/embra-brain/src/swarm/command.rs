@@ -18,7 +18,7 @@ use crate::network::Reply;
 /// The command's forms, as `/swarm help` and a line that is none of them
 /// are answered.
 pub(crate) const USAGE: &str = "/swarm                      Where the swarm stands on this instance.\n\
-  /swarm on | off            Switch embraOS-Epoch-Swarm (experimental) on or off here: the swarm service runs only while it is on.\n\
+  /swarm on | off            Switch embraOS-Epoch-Swarm (experimental) on or off here: the swarm's links and bus run only while it is on.\n\
   /swarm peers               The embraOS instances heard on the network, and the machines this one was paired with.\n\
   /swarm open                Take an invitation for the next five minutes.\n\
   /swarm bound [<n>]         The swarm turns an hour each instance runs in an epoch formed here. Nothing is formed without it.\n\

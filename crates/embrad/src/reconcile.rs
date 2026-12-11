@@ -4,7 +4,7 @@
 //! answers the operator's request for a new web console token
 //! (`Supervisor::rotate_web_token`),
 //! follows the settings of the model server (`native_model::Keeper`) and
-//! the swarm's switch (`swarm::Keeper`),
+//! the swarm's and mDNS's switches (`swarm::Keeper`),
 //! reaps the orphans that reparent to PID 1 (#18), and handles the signals
 //! that stop the machine — SIGTERM and SIGINT for a restart, SIGUSR2 for a
 //! power-off (`Stop`) — during a restart's backoff and health wait as well,

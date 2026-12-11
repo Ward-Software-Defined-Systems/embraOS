@@ -1,7 +1,8 @@
 //! The brain's link to the swarm service, and the loop that keeps it.
 //!
 //! The swarm service (`embra-swarmd`) listens on loopback while the swarm
-//! is switched on. The brain is its client: it holds one stream to it for
+//! is switched on, and while mDNS is, when it refuses the swarm's calls
+//! with one sentence. The brain is its client: it holds one stream to it for
 //! as long as the service answers (`Attach`), on which it says what it is
 //! and what it does, and is told where the swarm stands and what arrived
 //! for it. Without that stream the instance is away to its peers.

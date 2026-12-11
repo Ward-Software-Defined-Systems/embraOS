@@ -2416,10 +2416,10 @@ mod web_token_tests {
                 }
             }
         }
-        let swarm = crate::swarm::swarm_args(&crate::swarm::Paths::os());
+        let swarm = crate::swarm::swarm_args(&crate::swarm::Paths::os(), true, Some("orrery.local"));
         for pair in swarm.windows(2) {
             match pair[0].as_str() {
-                "--link-port" | "--bus-port" => ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("embra-swarmd: {} {}", pair[0], pair[1]))),
+                "--link-port" | "--bus-port" | "--mdns-port" => ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("embra-swarmd: {} {}", pair[0], pair[1]))),
                 "--grpc" => ports.insert(pair[1].parse::<std::net::SocketAddr>().unwrap_or_else(|_| panic!("embra-swarmd: --grpc {}", pair[1])).port()),
                 _ => false,
             };

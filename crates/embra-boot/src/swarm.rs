@@ -3,8 +3,10 @@
 //!
 //! The service is the one program of the OS that talks to other embraOS
 //! instances: on the bus, a multicast group on every card, and on links,
-//! TLS between two members of an epoch. It runs only while the operator
-//! switched the swarm on. This module holds the ports and the group it
+//! TLS between two members of an epoch. It runs while the operator
+//! switched the swarm on, and while mDNS is on (`crate::mdns`), for which it
+//! then answers alone: with the swarm off it takes no link and joins no
+//! bus. This module holds the ports and the group it
 //! speaks on, where its files are, and two records with one strict parser
 //! each: the operator's setting, which the brain writes and embrad follows,
 //! and what embrad made of the service, which the brain and the web console

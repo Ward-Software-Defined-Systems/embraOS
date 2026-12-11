@@ -4,7 +4,7 @@ Several embraOS instances on one network work toward one goal for the life of an
 
 **Experimental.** Every surface that names the swarm says so. This is what it means:
 
-- **Off until it is switched on.** `/swarm on`, or the page's switch, starts the swarm service. Until then nothing of it runs and nothing listens. `embra.swarm=0` on the kernel line keeps it off for a boot whatever the switch says.
+- **Off until it is switched on.** `/swarm on`, or the page's switch, starts the swarm service. Until then nothing of the swarm runs and nothing of it listens: while mDNS is on (`/network mdns on`, experimental) the same service runs for mDNS alone, with no link, no bus and nothing of an epoch. `embra.swarm=0` on the kernel line keeps the service off for a boot whatever the switches say, mDNS with it.
 - **One network segment, over IPv4 or IPv6.** Instances find each other through a multicast group that no router forwards, one a family. Over IPv6 an instance speaks from the link-local address the kernel gives every card with a link, so two machines on one cable need no address. A machine on another segment is invited by its IPv4 address, and every two members reach each other on TCP port 3347: over IPv6 on link-local addresses alone.
 - **The members are fixed when the epoch starts.** A member leaves or is removed; none is added to an epoch that runs.
 - **One epoch at a time.** An instance that is in an epoch, forms one or has an invitation before it takes no other. One that holds an epoch that is over takes none until its operator puts it away (`/swarm dismiss`), and the machine that invited it is told so.
@@ -182,10 +182,10 @@ What is not taken back: an epoch whose every member lost its files; an epoch on 
 
 `embra-swarmd` is the one program of the OS that takes connections and datagrams from other machines for the swarm. The brain stays on loopback and is its client; so is the web console, for the page's feed.
 
-- **embrad keeps it** while the switch is on, as it keeps the model server of the native models: it never waits for it, starts it again when it ends, and leaves it alone after three ends before it answered, until the switch changes (`crates/embrad/src/swarm.rs`). Its failure stops neither the machine nor the conversation.
+- **embrad keeps it** while the switch is on, and while mDNS is, as it keeps the model server of the native models: it never waits for it, starts it again when it ends and when a switch or the machine's name changes, and leaves it alone after three ends before it answered, until a switch changes (`crates/embrad/src/swarm.rs`). Its failure stops neither the machine nor the conversation.
 - **It runs without privilege**, as a user and a group no other program runs as (3346), with no environment.
 - **Its identity** is a certificate `embra-trustd` mints for it at its start, under the machine's CA.
-- **Its ports**: the bus on UDP 3346, a multicast group a family, the links on TCP 3347, and a gRPC port on loopback, 50003.
-- **Its log** is `/embra/ephemeral/embra-swarmd.log`: `system_logs` with the service `embra-swarmd`. `/status` and the web console's status strip say whether it runs.
+- **Its ports**: the bus on UDP 3346, a multicast group a family, the links on TCP 3347, and a gRPC port on loopback, 50003; while mDNS is on, mDNS's on UDP 5353.
+- **Its log** is `/embra/ephemeral/embra-swarmd.log`: `system_logs` with the service `embra-swarmd`. `/status` and the web console's status strip say whether it runs for the swarm, and `/network` whether it answers for mDNS.
 
 The protocol itself is a crate with no I/O, `crates/embra-swarm`: it is handed what arrived and the time, and hands back what is to be done. The service around it is `crates/embra-swarmd`, the brain's side `crates/embra-brain/src/swarm/`, the page `crates/embra-web-ui/src/swarm/`.

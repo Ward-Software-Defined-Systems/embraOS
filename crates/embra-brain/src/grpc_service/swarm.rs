@@ -1712,7 +1712,7 @@ mod tests {
         let db = Arc::new(db);
         let sessions = Arc::new(RwLock::new(SessionManager::new((*db).clone())));
         let dir = std::env::temp_dir().join(format!("embra-brain-swarm-rpc-{}", std::process::id()));
-        let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net") };
+        let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net"), network: dir.join("network") };
         let (hub, link) = idle_hub();
         let desk = Desk { hub: &hub, db: &db, sessions: &sessions, paths: &paths };
         let form = |names: &[&str], number: u32| SwarmCommandRequest { verb: "form".into(), names: names.iter().map(|name| name.to_string()).collect(), name: "survey".into(), text: "Map the three archives.".into(), number, confirmed: false };
@@ -1895,7 +1895,7 @@ mod tests {
             let events = bus.subscribe();
             let mover = Mover { hub: hub.clone(), db: db.clone(), sessions: sessions.clone(), gate: TurnGate::new(), bus, pending_session_delete: Arc::new(tokio::sync::Mutex::new(None)), config_tz: "UTC".to_string(), retry: Duration::from_millis(20) };
             let dir = std::env::temp_dir().join(format!("embra-brain-swarm-mover-{}-{}", std::process::id(), server.address().port()));
-            let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net") };
+            let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net"), network: dir.join("network") };
             Brain { _server: server, mem, db, sessions, hub, link, mover, paths, events }
         }
 

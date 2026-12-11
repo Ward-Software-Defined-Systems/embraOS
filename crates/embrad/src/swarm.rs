@@ -1,16 +1,26 @@
 //! The swarm service's keeper (embraOS-Epoch-Swarm, experimental).
 //!
 //! The swarm service (`embra-swarmd`) is the one program of the OS that
-//! talks to other embraOS instances. It runs only while the operator
-//! switched the swarm on: the brain writes the setting on STATE
-//! (`embra_boot::swarm::SETTINGS_PATH`), and this keeper follows it at
-//! every tick of the reconcile loop. Off means no process and no socket.
+//! talks to other embraOS instances, and the one that answers for mDNS
+//! (experimental). It runs while the operator switched the swarm on, or
+//! mDNS: the brain writes the swarm's setting on STATE
+//! (`embra_boot::swarm::SETTINGS_PATH`) and mDNS's line in the network's
+//! settings (`embra_boot::net_settings`, `mdns=on`), and this keeper
+//! follows both at every tick of the reconcile loop. It tells the service
+//! which (`--swarm on|off`, and while mDNS is on the name the machine
+//! answers to), and starts it again when either switch changes or the
+//! name does. With both off there is no process and no socket.
 //!
 //! Like the model server's keeper it never waits: one tick starts the
-//! program, a later one finds it answering. It compares the setting's
-//! content, never the file's time. The service is no service of the
+//! program, a later one finds it answering. It compares the settings'
+//! content, never the files' times. The service is no service of the
 //! supervisor's list and never a reason to halt: three exits before it
-//! answered leave it alone until the setting changes.
+//! answered leave it alone until a setting changes.
+//!
+//! Two records come of it: the swarm's (`embra_boot::swarm::STATUS_PATH`),
+//! which says the swarm's state alone, and so says off while the service
+//! runs for mDNS alone; and mDNS's (`embra_boot::mdns::STATUS_PATH`), which
+//! says what the service's health check says of its responder.
 //!
 //! The program is started in one place ([`swarm_program`]): without an
 //! environment, under a user and a group of its own
@@ -20,6 +30,7 @@
 //! other process that is not root's can signal or trace it.
 
 use embra_boot::swarm::{self, ServiceState, Status, Switch};
+use embra_boot::{mdns, names, net_settings, web};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -32,6 +43,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNREADY_EXITS_MAX: u32 = 3;
 
 const SWITCHED_OFF: &str = "the swarm is switched off on the kernel line (embra.swarm=0)";
+const MDNS_SWITCHED_OFF: &str = "the swarm service, which answers for mDNS, is switched off on the kernel line (embra.swarm=0)";
 const BEFORE_THE_SERVICES: &str = "it is started once the services run";
 
 /// Where the keeper reads and writes; a test passes its own.
@@ -50,6 +62,13 @@ pub(crate) struct Paths {
     /// The loopback port the service answers the brain on, and the keeper
     /// asks.
     pub port: u16,
+    /// The network's settings: mDNS's switch and the machine's name.
+    pub network: PathBuf,
+    /// Where the trust service records its CA key's fingerprint, which
+    /// names a machine nobody named (`names::local_name`).
+    pub pki: PathBuf,
+    /// mDNS's record.
+    pub mdns_status: PathBuf,
 }
 
 impl Paths {
@@ -62,6 +81,9 @@ impl Paths {
             data_dir: PathBuf::from(swarm::DATA_DIR),
             id: service_id(),
             port: swarm::LOOPBACK_PORT,
+            network: PathBuf::from(net_settings::SETTINGS_PATH),
+            pki: PathBuf::from(names::PKI_DIR),
+            mdns_status: PathBuf::from(mdns::STATUS_PATH),
         }
     }
 }
@@ -75,11 +97,14 @@ pub(crate) fn service_id() -> Option<u32> {
 }
 
 /// What the service is told: its gRPC on loopback alone, the contract's
-/// ports for the bus and the links, trustd beside it, its directory. The
-/// links are the one listener of the OS that other machines call besides
-/// the web console; the service binds them on every interface itself.
-pub(crate) fn swarm_args(paths: &Paths) -> Vec<String> {
-    vec![
+/// ports for the bus and the links, trustd beside it, its directory,
+/// whether the swarm is on, and while mDNS is on the name the machine
+/// answers to, mDNS's port and the consoles it announces: the web console,
+/// and its swarm page while the swarm is on. The links are the one listener
+/// of the OS that other machines call besides the web console; the service
+/// binds them on every interface itself.
+pub(crate) fn swarm_args(paths: &Paths, swarm: bool, local: Option<&str>) -> Vec<String> {
+    let mut args = vec![
         "--grpc".to_string(),
         format!("127.0.0.1:{}", paths.port),
         "--link-port".to_string(),
@@ -90,7 +115,17 @@ pub(crate) fn swarm_args(paths: &Paths) -> Vec<String> {
         "http://127.0.0.1:50001".to_string(),
         "--data-dir".to_string(),
         paths.data_dir.display().to_string(),
-    ]
+        "--swarm".to_string(),
+        if swarm { "on" } else { "off" }.to_string(),
+    ];
+    if let Some(name) = local {
+        let mut consoles = format!("console:{}:{}", web::CONSOLE_PORT, web::CONSOLE_PATH);
+        if swarm {
+            consoles.push_str(&format!(",swarm page:{}:{}", web::SWARM_PORT, web::SWARM_PATH));
+        }
+        args.extend(["--mdns-name".to_string(), name.to_string(), "--mdns-port".to_string(), mdns::PORT.to_string(), "--consoles".to_string(), consoles]);
+    }
+    args
 }
 
 /// The service's program: without an environment, as the service's own
@@ -125,12 +160,63 @@ struct Service {
     ready: bool,
 }
 
-/// What the setting said at a tick.
+/// What the settings said at a tick: the swarm's switch, and mDNS's with
+/// the name it answers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Followed {
+struct Followed {
+    swarm: Swarm,
+    mdns: Mdns,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Swarm {
     Refused(String),
     Off,
     On,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mdns {
+    Off,
+    /// On, for a machine nobody named whose CA key's fingerprint is not
+    /// recorded: there is no name to answer to.
+    Nameless,
+    On(String),
+}
+
+impl Followed {
+    /// The name mDNS answers to, while it is on and has one.
+    fn local(&self) -> Option<&str> {
+        match &self.mdns {
+            Mdns::On(name) => Some(name),
+            Mdns::Off | Mdns::Nameless => None,
+        }
+    }
+
+    /// Whether the service runs: for the swarm, for mDNS, or for both.
+    fn runs(&self) -> bool {
+        self.swarm == Swarm::On || self.local().is_some()
+    }
+}
+
+fn swarm_refused(reason: &str) -> Status {
+    Status::because(ServiceState::Unavailable, format!("the setting was not taken ({reason})"))
+}
+
+/// mDNS's record.
+fn mdns_record(state: mdns::State, name: Option<&str>, reason: Option<String>) -> mdns::Status {
+    mdns::Status { state, name: name.map(str::to_string), reason }
+}
+
+/// The details of the service's health check; `None` without an answer
+/// within one look's bound.
+async fn health_details(port: u16) -> Option<std::collections::HashMap<String, String>> {
+    use embra_common::proto::swarm::swarm_service_client::SwarmServiceClient;
+    let ask = async {
+        let mut client = SwarmServiceClient::connect(format!("http://127.0.0.1:{port}")).await.ok()?;
+        Some(client.health_check(embra_common::HealthCheckRequest {}).await.ok()?.into_inner().details)
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok().flatten()
 }
 
 pub(crate) struct Keeper {
@@ -142,6 +228,7 @@ pub(crate) struct Keeper {
     unready_exits: u32,
     last_end: String,
     published: Option<Status>,
+    published_mdns: Option<mdns::Status>,
 }
 
 /// Whether something answers on the service's port. A connection that
@@ -170,7 +257,7 @@ impl Keeper {
     }
 
     pub(crate) fn with_paths(enabled: bool, paths: Paths) -> Self {
-        Keeper { enabled, paths, followed: None, service: None, unready_exits: 0, last_end: String::new(), published: None }
+        Keeper { enabled, paths, followed: None, service: None, unready_exits: 0, last_end: String::new(), published: None, published_mdns: None }
     }
 
     /// The service's process, for the reaper to leave alone.
@@ -178,63 +265,121 @@ impl Keeper {
         self.service.as_ref().and_then(|service| service.child.id()).into_iter().collect()
     }
 
-    fn settings(&self) -> Followed {
-        match swarm::read_settings(&self.paths.settings) {
-            Err(reason) => Followed::Refused(reason),
-            Ok(Switch::Off) => Followed::Off,
-            Ok(Switch::On) => Followed::On,
-        }
+    fn follow(&self) -> Followed {
+        let swarm = match swarm::read_settings(&self.paths.settings) {
+            Err(reason) => Swarm::Refused(reason),
+            Ok(Switch::Off) => Swarm::Off,
+            Ok(Switch::On) => Swarm::On,
+        };
+        // A line of the network's settings that is not taken is the
+        // network's to say (its thread logs it); mDNS is off then.
+        let (network, _) = net_settings::read(&self.paths.network);
+        let mdns = if !network.mdns {
+            Mdns::Off
+        } else {
+            match names::local_name(network.hostname.as_deref(), names::ca_id(&self.paths.pki).as_deref()) {
+                Some(name) => Mdns::On(name),
+                None => Mdns::Nameless,
+            }
+        };
+        Followed { swarm, mdns }
     }
 
-    /// The first record of a boot, written before any service starts: what
-    /// the setting asks, with nothing started. The brain starts after this
+    /// mDNS's record while there is no name to answer to.
+    fn nameless(&self) -> mdns::Status {
+        mdns_record(
+            mdns::State::Unavailable,
+            None,
+            Some(format!("this machine has no name, and its CA key's fingerprint is not recorded ({}); /network hostname <name> names it", self.paths.pki.join(names::CA_ID_FILE).display())),
+        )
+    }
+
+    /// The first records of a boot, written before any service starts: what
+    /// the settings ask, with nothing started. The brain starts after this
     /// and never takes a missing record for a machine without embrad.
     pub(crate) fn announce(&mut self) {
         if !self.enabled {
             self.publish(Status::because(ServiceState::Disabled, SWITCHED_OFF));
+            self.publish_mdns(mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())));
             return;
         }
-        match self.settings() {
-            Followed::Refused(reason) => self.publish(Status::because(ServiceState::Unavailable, format!("the setting was not taken ({reason})"))),
-            Followed::Off => self.publish(Status::of(ServiceState::Off)),
-            Followed::On => self.publish(Status::because(ServiceState::Starting, BEFORE_THE_SERVICES)),
-        }
+        let followed = self.follow();
+        self.publish(match &followed.swarm {
+            Swarm::Refused(reason) => swarm_refused(reason),
+            Swarm::Off => Status::of(ServiceState::Off),
+            Swarm::On => Status::because(ServiceState::Starting, BEFORE_THE_SERVICES),
+        });
+        let record = match &followed.mdns {
+            Mdns::Off => mdns::Status::of(mdns::State::Off),
+            Mdns::Nameless => self.nameless(),
+            Mdns::On(name) => mdns_record(mdns::State::Starting, Some(name), Some(BEFORE_THE_SERVICES.to_string())),
+        };
+        self.publish_mdns(record);
     }
 
-    /// One look at the setting and at the service. Never waits for the
+    /// One look at the settings and at the service. Never waits for the
     /// service to answer; ending it takes its grace at most.
     pub(crate) async fn tick(&mut self) {
         if !self.enabled {
             self.publish(Status::because(ServiceState::Disabled, SWITCHED_OFF));
+            self.publish_mdns(mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())));
             return;
         }
-        let followed = self.settings();
+        let followed = self.follow();
         if self.followed.as_ref() != Some(&followed) {
-            // Another setting: what ran for the one before ends, and the
-            // count begins again.
+            // Other settings, or another name: what ran for the ones before
+            // ends, and the count begins again.
             self.stop().await;
             self.unready_exits = 0;
             self.last_end.clear();
             self.followed = Some(followed.clone());
         }
-        match followed {
-            Followed::Refused(reason) => {
-                self.publish(Status::because(ServiceState::Unavailable, format!("the setting was not taken ({reason})")));
-                return;
-            }
-            Followed::Off => {
-                self.publish(Status::of(ServiceState::Off));
-                return;
-            }
-            Followed::On => {}
+        let service = if followed.runs() { Some(self.keep(&followed).await) } else { None };
+        // The swarm's record says the swarm's state, never the service's
+        // that runs for mDNS alone.
+        self.publish(match (&followed.swarm, &service) {
+            (Swarm::Refused(reason), _) => swarm_refused(reason),
+            (Swarm::On, Some(status)) => status.clone(),
+            (Swarm::On | Swarm::Off, _) => Status::of(ServiceState::Off),
+        });
+        let record = match (&followed.mdns, &service) {
+            (Mdns::Off, _) => Some(mdns::Status::of(mdns::State::Off)),
+            (Mdns::Nameless, _) => Some(self.nameless()),
+            (Mdns::On(name), Some(status)) => match status.state {
+                ServiceState::Running => self.responder_says(name).await,
+                ServiceState::Starting => Some(mdns_record(mdns::State::Starting, Some(name), status.reason.clone())),
+                _ => Some(mdns_record(mdns::State::Unavailable, Some(name), status.reason.clone())),
+            },
+            (Mdns::On(_), None) => None,
+        };
+        if let Some(record) = record {
+            self.publish_mdns(record);
         }
+    }
+
+    /// mDNS's record from what the service's health check says of its
+    /// responder. `None` when the service did not answer this look: the
+    /// record stays what it was.
+    async fn responder_says(&self, name: &str) -> Option<mdns::Status> {
+        let details = health_details(self.paths.port).await?;
+        Some(match details.get("mdns").and_then(|word| mdns::State::parse(word)) {
+            Some(state @ (mdns::State::Probing | mdns::State::Running | mdns::State::Conflict)) => mdns_record(state, Some(name), None),
+            // It has said nothing yet, or what is no state of the record
+            // (stopped, as the service ends).
+            _ => mdns_record(mdns::State::Starting, Some(name), None),
+        })
+    }
+
+    /// One look at the service, which runs for `followed`: found ended,
+    /// found answering, or started. What it came to, in the swarm's words.
+    async fn keep(&mut self, followed: &Followed) -> Status {
         self.look_at_the_service().await;
         crate::native_model::trim_log(&self.paths.log);
         let mut cannot = None;
         if self.service.is_none() && self.unready_exits < UNREADY_EXITS_MAX {
-            cannot = self.start().err();
+            cannot = self.start(followed).err();
         }
-        let status = match (&self.service, cannot) {
+        match (&self.service, cannot) {
             (Some(service), _) if service.ready => Status::of(ServiceState::Running),
             // A start after an exit says how the run before ended.
             (Some(_), _) if self.last_end.is_empty() => Status::of(ServiceState::Starting),
@@ -244,8 +389,7 @@ impl Keeper {
                 ServiceState::Halted,
                 format!("the swarm service ended {} times before it answered ({}); nothing more is tried until the setting changes", self.unready_exits, self.last_end),
             ),
-        };
-        self.publish(status);
+        }
     }
 
     async fn look_at_the_service(&mut self) {
@@ -269,8 +413,9 @@ impl Keeper {
         }
     }
 
-    /// Starts the service. The error is the sentence the status carries.
-    fn start(&mut self) -> Result<(), String> {
+    /// Starts the service for what the settings ask. The error is the
+    /// sentence the status carries.
+    fn start(&mut self, followed: &Followed) -> Result<(), String> {
         if !self.paths.program.exists() {
             return Err(format!("this image has no swarm service ({})", self.paths.program.display()));
         }
@@ -309,7 +454,7 @@ impl Keeper {
             Err(_) => (Stdio::null(), Stdio::null()),
         };
         let mut command = swarm_program(&self.paths.program, self.paths.id);
-        command.args(swarm_args(&self.paths)).stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
+        command.args(swarm_args(&self.paths, followed.swarm == Swarm::On, followed.local())).stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
         match command.spawn() {
             Ok(child) => {
                 info!("swarm: started {} (pid {})", self.paths.program.display(), child.id().map_or_else(|| "unknown".to_string(), |pid| pid.to_string()));
@@ -343,6 +488,17 @@ impl Keeper {
             warn!("swarm: the status could not be written to {} ({e})", self.paths.status.display());
         }
         self.published = Some(status);
+    }
+
+    /// Writes mDNS's record when it is not what was written last.
+    fn publish_mdns(&mut self, status: mdns::Status) {
+        if self.published_mdns.as_ref() == Some(&status) {
+            return;
+        }
+        if let Err(e) = mdns::write_status(&self.paths.mdns_status, &status) {
+            warn!("swarm: mDNS's record could not be written to {} ({e})", self.paths.mdns_status.display());
+        }
+        self.published_mdns = Some(status);
     }
 }
 
@@ -417,13 +573,23 @@ mod tests {
     }
 
     /// The service's arguments: its gRPC on loopback alone, the contract's
-    /// ports, the trust service beside it, its directory on DATA. No flag
-    /// names an address for the gRPC but loopback.
+    /// ports, the trust service beside it, its directory on DATA, whether
+    /// the swarm is on, and while mDNS is on its name, its port and the
+    /// consoles it announces, the swarm page only while the swarm is on. No
+    /// flag names an address for the gRPC but loopback.
     #[test]
     fn the_swarm_service_is_told_to_serve_this_machine_on_loopback_alone() {
+        let common = ["--grpc", "127.0.0.1:50003", "--link-port", "3347", "--bus-port", "3346", "--trustd-url", "http://127.0.0.1:50001", "--data-dir", "/embra/data/swarm"];
+        let args = |swarm: bool, local: Option<&str>| {
+            let args = swarm_args(&Paths::os(), swarm, local);
+            assert_eq!(args[..10], common);
+            args[10..].to_vec()
+        };
+        assert_eq!(args(true, None), ["--swarm", "on"]);
+        assert_eq!(args(false, Some("orrery.local")), ["--swarm", "off", "--mdns-name", "orrery.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS"]);
         assert_eq!(
-            swarm_args(&Paths::os()),
-            ["--grpc", "127.0.0.1:50003", "--link-port", "3347", "--bus-port", "3346", "--trustd-url", "http://127.0.0.1:50001", "--data-dir", "/embra/data/swarm"]
+            args(true, Some("orrery.local")),
+            ["--swarm", "on", "--mdns-name", "orrery.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm"]
         );
     }
 
@@ -452,6 +618,9 @@ mod tests {
                 data_dir: dir.join("data/swarm"),
                 id: None,
                 port,
+                network: dir.join("state/network/settings"),
+                pki: dir.join("state/pki"),
+                mdns_status: dir.join("run/mdns-status"),
             };
             // DATA is there, as on the OS: the keeper makes the service's directory in it.
             std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -477,6 +646,28 @@ mod tests {
 
         fn status(&self) -> Status {
             swarm::read_status(&self.paths.status).unwrap().expect("a status was written")
+        }
+
+        /// The network's settings: mDNS's switch and the machine's name.
+        fn network(&self, mdns: bool, hostname: Option<&str>) {
+            let settings = net_settings::Settings { hostname: hostname.map(str::to_string), mdns, ..Default::default() };
+            std::fs::create_dir_all(self.paths.network.parent().unwrap()).unwrap();
+            std::fs::write(&self.paths.network, settings.to_text()).unwrap();
+        }
+
+        /// The trust service's record of its CA key's fingerprint.
+        fn ca_id(&self, id: &str) {
+            std::fs::create_dir_all(&self.paths.pki).unwrap();
+            std::fs::write(self.paths.pki.join(names::CA_ID_FILE), format!("{id}\n")).unwrap();
+        }
+
+        fn mdns_status(&self) -> mdns::Status {
+            mdns::read_status(&self.paths.mdns_status).unwrap().expect("mDNS's record was written")
+        }
+
+        /// What the stand-in was started with, the last time.
+        fn args(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("args")).unwrap().lines().map(str::to_string).collect()
         }
 
         fn starts(&self) -> usize {
@@ -562,7 +753,7 @@ mod tests {
         rig.started(1).await;
         unsafe { std::env::remove_var("EMBRA_SWARM_TEST_SECRET") };
         assert_eq!(rig.status(), Status::of(ServiceState::Starting));
-        assert_eq!(std::fs::read_to_string(rig.dir.join("args")).unwrap().lines().collect::<Vec<_>>(), swarm_args(&rig.paths));
+        assert_eq!(rig.args(), swarm_args(&rig.paths, true, None));
         let env = std::fs::read_to_string(rig.dir.join("env")).unwrap();
         assert!(!env.contains("EMBRA_SWARM_TEST_SECRET") && !env.contains("sk-never"), "{env}");
         assert!(!env.lines().any(|line| line.starts_with("HOME=") || line.starts_with("PATH=/")), "nothing is handed on: {env}");
@@ -704,5 +895,170 @@ mod tests {
         let main = include_str!("main.rs");
         let (announce, start) = (main.find("supervisor.announce_swarm();").expect("the announce"), main.find("supervisor.start_all()").expect("the services' start"));
         assert!(announce < start, "the swarm's first record comes before the services");
+    }
+
+    /// A stand-in for the service's loopback gRPC on the rig's port: its
+    /// health check says of mDNS what the test sets, and nothing else is
+    /// answered.
+    #[derive(Clone, Default)]
+    struct Health(std::sync::Arc<std::sync::Mutex<Option<&'static str>>>);
+
+    impl Health {
+        async fn serve(port: u16) -> Health {
+            use embra_common::proto::swarm::swarm_service_server::SwarmServiceServer;
+            use embra_common::tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+            let health = Health::default();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let served = SwarmServiceServer::new(health.clone());
+            tokio::spawn(embra_common::tonic::transport::Server::builder().add_service(served).serve_with_incoming(TcpListenerStream::new(listener)));
+            health
+        }
+
+        fn says(&self, word: Option<&'static str>) {
+            *self.0.lock().unwrap() = word;
+        }
+    }
+
+    #[embra_common::tonic::async_trait]
+    impl embra_common::proto::swarm::swarm_service_server::SwarmService for Health {
+        type AttachStream = embra_common::tonic::codegen::BoxStream<embra_common::proto::swarm::BrainDown>;
+        type WatchStream = embra_common::tonic::codegen::BoxStream<embra_common::proto::swarm::WatchFrame>;
+
+        async fn attach(&self, _: Request<embra_common::tonic::Streaming<embra_common::proto::swarm::BrainUp>>) -> Reply<Self::AttachStream> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
+        async fn send(&self, _: Request<embra_common::proto::swarm::SendRequest>) -> Reply<embra_common::proto::swarm::SendReply> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
+        async fn control(&self, _: Request<embra_common::proto::swarm::ControlRequest>) -> Reply<embra_common::proto::swarm::ControlReply> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
+        async fn read(&self, _: Request<embra_common::proto::swarm::ReadRequest>) -> Reply<embra_common::proto::swarm::ReadReply> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
+        async fn status(&self, _: Request<embra_common::proto::swarm::StatusRequest>) -> Reply<embra_common::proto::swarm::Snapshot> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
+        async fn watch(&self, _: Request<embra_common::proto::swarm::WatchRequest>) -> Reply<Self::WatchStream> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
+        async fn health_check(&self, _: Request<embra_common::HealthCheckRequest>) -> Reply<embra_common::HealthCheckResponse> {
+            let mut details = std::collections::HashMap::from([("phase".to_string(), "off".to_string())]);
+            if let Some(word) = *self.0.lock().unwrap() {
+                details.insert("mdns".to_string(), word.to_string());
+                details.insert("mdns_name".to_string(), "orrery.local".to_string());
+            }
+            Ok(embra_common::tonic::Response::new(embra_common::HealthCheckResponse { details, ..Default::default() }))
+        }
+    }
+
+    use embra_common::tonic::{Request, Status as GrpcStatus};
+    type Reply<T> = Result<embra_common::tonic::Response<T>, GrpcStatus>;
+
+    /// The service runs while the swarm or mDNS is on, and is told which:
+    /// mDNS's name is the operator's for the machine, or for a machine
+    /// nobody named `embraos-` and four digits of its CA key's fingerprint,
+    /// and without either there is no name and nothing starts for mDNS. A
+    /// change of either switch or of the name starts the service again with
+    /// what it is to do; both off end it.
+    #[tokio::test]
+    async fn the_service_runs_while_the_swarm_or_mdns_is_on_and_is_told_which() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("which", "exec sleep 30");
+        let mut keeper = rig.keeper();
+        // mDNS on, the swarm off, a machine nobody named, and no fingerprint yet.
+        rig.network(true, None);
+        keeper.tick().await;
+        assert_eq!(rig.starts(), 0, "no name to answer to");
+        let record = rig.mdns_status();
+        assert_eq!((record.state, record.name.as_deref()), (mdns::State::Unavailable, None));
+        assert!(record.reason.as_deref().is_some_and(|why| why.contains("ca.id") && why.contains("/network hostname <name>")), "{record:?}");
+        assert_eq!(rig.status(), Status::of(ServiceState::Off));
+        // The fingerprint names it.
+        rig.ca_id(&"1a2b3c4d".repeat(8));
+        keeper.tick().await;
+        rig.started(1).await;
+        assert_eq!(rig.args(), swarm_args(&rig.paths, false, Some("embraos-1a2b.local")));
+        assert_eq!(rig.args()[10..], ["--swarm", "off", "--mdns-name", "embraos-1a2b.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS"]);
+        // The same settings again start nothing.
+        keeper.tick().await;
+        assert_eq!(rig.starts(), 1);
+        // The swarm switched on as well: started again, told both, and its page announced.
+        rig.switch(Switch::On);
+        keeper.tick().await;
+        rig.started(2).await;
+        assert_eq!(
+            rig.args()[10..],
+            ["--swarm", "on", "--mdns-name", "embraos-1a2b.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm"]
+        );
+        // The operator names the machine: started again, answering to the name.
+        rig.network(true, Some("orrery"));
+        keeper.tick().await;
+        rig.started(3).await;
+        assert_eq!(rig.args()[12..14], ["--mdns-name", "orrery.local"]);
+        // mDNS off: the swarm's alone.
+        rig.network(false, Some("orrery"));
+        keeper.tick().await;
+        rig.started(4).await;
+        assert_eq!(rig.args()[10..], ["--swarm", "on"]);
+        assert_eq!(rig.mdns_status(), mdns::Status::of(mdns::State::Off));
+        // Both off: ended, and nothing more is started.
+        rig.switch(Switch::Off);
+        keeper.tick().await;
+        assert!(keeper.pids().is_empty(), "the service was ended");
+        assert_eq!((rig.starts(), rig.status()), (4, Status::of(ServiceState::Off)));
+    }
+
+    /// While the service runs for mDNS alone the swarm's record says off: it
+    /// says the swarm's state, never the service's. mDNS's record says what
+    /// the service's health check says of the responder once it answers.
+    #[tokio::test]
+    async fn the_swarms_record_says_off_while_the_service_runs_for_mdns_alone() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("alone", "exec sleep 30");
+        rig.network(true, Some("orrery"));
+        let mut keeper = rig.keeper();
+        keeper.announce();
+        assert_eq!(rig.status(), Status::of(ServiceState::Off));
+        assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Starting, Some("orrery.local"), Some(BEFORE_THE_SERVICES.to_string())));
+        keeper.tick().await;
+        rig.started(1).await;
+        assert_eq!(rig.status(), Status::of(ServiceState::Off), "the swarm is off");
+        assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Starting, Some("orrery.local"), None));
+        // The service answers; its health says what the responder does.
+        let health = Health::serve(rig.paths.port).await;
+        for (word, state) in [(Some("probing"), mdns::State::Probing), (Some("running"), mdns::State::Running), (Some("conflict"), mdns::State::Conflict), (None, mdns::State::Starting)] {
+            health.says(word);
+            rig.ticked_until(&mut keeper, "mDNS's record did not follow the service's health", |rig, _| rig.mdns_status().state == state).await;
+            assert_eq!(rig.mdns_status(), mdns_record(state, Some("orrery.local"), None), "{word:?}");
+            assert_eq!(rig.status(), Status::of(ServiceState::Off), "the swarm's record says the swarm's state alone");
+        }
+        // A service that cannot start: mDNS's record says why.
+        keeper.stop().await;
+        std::fs::remove_file(&rig.paths.program).unwrap();
+        keeper.tick().await;
+        let record = rig.mdns_status();
+        assert_eq!((record.state, record.name.as_deref()), (mdns::State::Unavailable, Some("orrery.local")));
+        assert_eq!(record.reason, Some(format!("this image has no swarm service ({})", rig.paths.program.display())));
+        assert_eq!(rig.status(), Status::of(ServiceState::Off));
+    }
+
+    /// `embra.swarm=0` holds mDNS off with the swarm: the responder is part
+    /// of the service, which does not start for either, and mDNS's record
+    /// says why from the first record of the boot on.
+    #[tokio::test]
+    async fn embra_swarm_0_starts_no_service_and_the_responders_record_says_so() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("held", "exec sleep 30");
+        rig.network(true, Some("orrery"));
+        rig.switch(Switch::On);
+        let mut keeper = Keeper::with_paths(false, rig.paths.clone());
+        keeper.tick().await;
+        assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())));
+        assert_eq!((rig.status().state, rig.starts()), (ServiceState::Disabled, 0));
+        std::fs::remove_file(&rig.paths.mdns_status).unwrap();
+        Keeper::with_paths(false, rig.paths.clone()).announce();
+        assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())), "from the first record of the boot on");
+        assert_eq!(rig.starts(), 0);
     }
 }

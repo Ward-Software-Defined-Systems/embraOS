@@ -34,6 +34,9 @@ pub(crate) struct Paths {
     /// Where the kernel lists the machine's network interfaces: a
     /// link-local address names a card of them.
     pub net: PathBuf,
+    /// The network's settings: while mDNS is on the swarm service runs for
+    /// it with the swarm off.
+    pub network: PathBuf,
 }
 
 impl Paths {
@@ -42,6 +45,7 @@ impl Paths {
             settings: PathBuf::from(embra_boot::swarm::SETTINGS_PATH),
             known: PathBuf::from(embra_boot::swarm::KNOWN_PATH),
             net: PathBuf::from(embra_boot::net::SYS_CLASS_NET),
+            network: PathBuf::from(embra_boot::net_settings::SETTINGS_PATH),
         }
     }
 
@@ -637,11 +641,13 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
                 return Done::Said(Reply::refusal(format!("The setting could not be written to {} ({e}). Nothing changed.", deps.paths.settings.display())));
             }
             let kernel_line = matches!(hub.standing(), Standing::Off(Off::KernelLine));
+            let mdns = embra_boot::net_settings::read(&deps.paths.network).0.mdns;
             said(match (on, was == Some(switch)) {
                 (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
                 (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",
                 (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and none can invite it until you open it (/swarm open) or invite them (/swarm form). /swarm shows where it stands.",
                 (false, true) => "embraOS-Epoch-Swarm (experimental) is off already.",
+                (false, false) if mdns => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
                 (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
             })
         }
@@ -828,7 +834,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let server = wiremock::MockServer::start().await;
-            Rig { paths: Paths { settings: dir.join("state/swarm/settings"), known: dir.join("state/swarm/known"), net: dir.join("sys/class/net") }, db: WardsonDbClient::from_url(&server.uri()), dir, _server: server }
+            Rig { paths: Paths { settings: dir.join("state/swarm/settings"), known: dir.join("state/swarm/known"), net: dir.join("sys/class/net"), network: dir.join("state/network/settings") }, db: WardsonDbClient::from_url(&server.uri()), dir, _server: server }
         }
 
         /// Runs `/swarm <line>` on `hub` as an instance whose soul is
@@ -889,6 +895,13 @@ mod tests {
         assert!(off.text.starts_with("embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds"), "{}", off.text);
         assert_eq!(embra_boot::swarm::read_settings(&rig.paths.settings), Ok(embra_boot::swarm::Switch::Off));
         assert_eq!(rig.run(&hub, "off").await.text, "embraOS-Epoch-Swarm (experimental) is off already.");
+        // While mDNS is on, the service goes on for it.
+        std::fs::create_dir_all(rig.paths.network.parent().unwrap()).unwrap();
+        std::fs::write(&rig.paths.network, embra_boot::net_settings::Settings { mdns: true, ..Default::default() }.to_text()).unwrap();
+        rig.run(&hub, "on").await;
+        let off = rig.run(&hub, "off").await;
+        assert!(off.text.contains("Within a few seconds its links and its bus close") && off.text.contains("its service goes on answering for mDNS"), "{}", off.text);
+        assert!(!off.text.contains("Its service stops"), "{}", off.text);
 
         hub.set_status(Some(embra_boot::swarm::Status::because(embra_boot::swarm::ServiceState::Disabled, "the kernel line")));
         assert!(rig.run(&hub, "on").await.text.contains("off on the kernel line for this boot (embra.swarm=0)"));

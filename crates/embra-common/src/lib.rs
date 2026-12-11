@@ -32,6 +32,11 @@ pub mod proto {
 // Re-export commonly used types at the crate root for convenience
 pub use proto::common::{HealthCheckRequest, HealthCheckResponse, HealthStatus, SoulStatus, Timestamp};
 
+/// The tonic these types were generated with: a crate that has no tonic of
+/// its own names it here (embrad's tests serve a stand-in of the swarm
+/// service's health with it).
+pub use tonic;
+
 /// tonic decode ceiling for the media RPCs (`PutMedia` requests carry up
 /// to `MEDIA_UPLOAD_MAX` = 12 MiB raw; `GetMedia` responses stay under
 /// it). tonic's default is 4 MiB; every hop that RECEIVES media bytes —
