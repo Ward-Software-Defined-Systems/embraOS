@@ -215,6 +215,9 @@ impl EmbraApi for Gateway {
     async fn stop_turn(&self, _: Request<StopTurnRequest>) -> Result<Response<StopTurnResponse>, Status> {
         Err(not_here())
     }
+    async fn swarm_command(&self, _: Request<SwarmCommandRequest>) -> Result<Response<SwarmCommandResponse>, Status> {
+        Err(not_here())
+    }
     async fn put_media(&self, _: Request<PutMediaRequest>) -> Result<Response<PutMediaResponse>, Status> {
         Err(not_here())
     }

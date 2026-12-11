@@ -963,7 +963,7 @@ fn provider_state_key(cfg: &SystemConfig) -> String {
 const NO_CHECK_ON_A_NATIVE_MODEL: &str = "the replicant check is not run on a native model (experimental): judging a tool against the soul needs a larger model. Switch to another provider with /provider";
 
 /// Whether the model of the stored provider is asked for the verdict.
-fn judges_tools(provider: &str) -> bool {
+pub(crate) fn judges_tools(provider: &str) -> bool {
     use crate::provider::ProviderKind;
     match ProviderKind::from_str(provider) {
         Some(ProviderKind::Native) => false,

@@ -1,0 +1,926 @@
+//! `/swarm`, carried out: what a planned step does.
+//!
+//! `command::plan` says what an action comes to; this module does it. What
+//! shows is read from the hub, what sets is written to the configuration
+//! or to the operator's switch on STATE, and what the swarm service
+//! decides is asked of it, whose sentence is then the answer. Two steps
+//! are the caller's, because each runs a turn of the intelligence first:
+//! an epoch that is formed (the frame is drafted) and a charter that is
+//! accepted (the soul is asked). They are handed back.
+
+use std::path::PathBuf;
+
+use embra_common::proto::swarm as wire;
+use embra_common::proto::swarm::control_request::Control;
+
+use super::charter::CharterView;
+use super::command::{Accept, Invites, Planned, Show, Step, USAGE};
+use super::hub::Hub;
+use super::texts::shown;
+use super::{Off, Pause, Role, Standing, ToolPolicy, epoch_id, known};
+use crate::db::WardsonDbClient;
+use crate::network::Reply;
+
+/// Where the operator's own records of the swarm are. The machine's is
+/// [`Paths::in_force`]; a test names its own.
+#[derive(Debug, Clone)]
+pub(crate) struct Paths {
+    /// The switch embrad follows.
+    pub settings: PathBuf,
+    /// The machines this instance was paired with.
+    pub known: PathBuf,
+}
+
+impl Paths {
+    pub(crate) fn in_force() -> Self {
+        Paths { settings: PathBuf::from(embra_boot::swarm::SETTINGS_PATH), known: PathBuf::from(embra_boot::swarm::KNOWN_PATH) }
+    }
+}
+
+pub(crate) struct Deps<'a> {
+    pub hub: &'a Hub,
+    pub db: &'a WardsonDbClient,
+    pub paths: &'a Paths,
+}
+
+/// What a step came to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Done {
+    Said(Reply),
+    /// An epoch is to be formed: the caller has the frame drafted, then
+    /// calls [`form`].
+    Form { name: String, goal: String, bound: u32 },
+    /// The charter before this instance is to be answered: the caller asks
+    /// the soul.
+    Accept(Accept),
+}
+
+fn said(text: impl Into<String>) -> Done {
+    Done::Said(Reply::said(text))
+}
+
+fn not_run(form: &str, why: impl AsRef<str>) -> Done {
+    Done::Said(Reply::refusal(format!("Not run: /swarm {form}. {}", sentence(why.as_ref()))))
+}
+
+/// A fragment of the service's as a sentence: its first letter a capital,
+/// a full stop at its end.
+pub(crate) fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return String::new() };
+    let mut out: String = first.to_uppercase().chain(chars).collect();
+    if !out.ends_with(['.', '!', '?', ':']) {
+        out.push('.');
+    }
+    out
+}
+
+/// The first eight hex digits of a machine's id: what an operator reads.
+fn short_id(id: &[u8]) -> String {
+    hex::encode(id).chars().take(8).collect()
+}
+
+fn address(reach: Option<&wire::Endpoint>) -> String {
+    match reach {
+        Some(reach) if reach.ip.len() == 4 => format!("{}.{}.{}.{}:{}", reach.ip[0], reach.ip[1], reach.ip[2], reach.ip[3], reach.port),
+        Some(reach) if reach.ip.len() == 16 => {
+            let bytes: [u8; 16] = reach.ip.as_slice().try_into().unwrap_or([0; 16]);
+            format!("[{}]:{}", std::net::Ipv6Addr::from(bytes), reach.port)
+        }
+        _ => "no address".to_string(),
+    }
+}
+
+/// An address as the operator writes one: `a.b.c.d` or `a.b.c.d:port`.
+fn endpoint_of(text: &str) -> Option<wire::Endpoint> {
+    let (ip, port) = match text.rsplit_once(':') {
+        Some((ip, port)) => (ip, port.parse::<u16>().ok().filter(|port| *port != 0)?),
+        None => (text, embra_boot::swarm::LINK_PORT),
+    };
+    let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+    Some(wire::Endpoint { ip: ip.octets().to_vec(), scope: 0, port: u32::from(port) })
+}
+
+/// A machine as the operator names one for an invitation: an address, the
+/// name an instance heard on the network gives itself, or the first digits
+/// of its id.
+fn invite_ok(text: &str) -> bool {
+    endpoint_of(text).is_some() || embra_swarm::charter::instance_name_ok(text)
+}
+
+fn verdict_words(clearance: Option<&wire::Clearance>) -> Option<String> {
+    let clearance = clearance?;
+    let word = match clearance.verdict() {
+        wire::Verdict::Unspecified => return None,
+        wire::Verdict::Allow => "its soul allows it",
+        wire::Verdict::Escalate => "its soul was unsure, and its operator decides",
+        wire::Verdict::Refuse => "its soul refuses it",
+        wire::Verdict::Unjudged => "no model judged it: its operator decides",
+    };
+    Some(if clearance.rationale.trim().is_empty() { word.to_string() } else { format!("{word} ({})", shown(&clearance.rationale, 300)) })
+}
+
+fn invitation_line(row: &wire::InvitationRow) -> String {
+    let who = if row.name.is_empty() { address(row.reach.as_ref()) } else { format!("{} at {}", shown(&row.name, 64), address(row.reach.as_ref())) };
+    let standing = match row.standing() {
+        wire::InviteStanding::Calling => "is being called".to_string(),
+        wire::InviteStanding::Pairing if row.asks_code => format!(
+            "shows the code {}: when its page shows the same six digits, /swarm code confirm{}; when it shows others, /swarm code reject",
+            shown(&row.code, 12),
+            if row.name.is_empty() { String::new() } else { format!(" {}", shown(&row.name, 64)) }
+        ),
+        wire::InviteStanding::Pairing => "is being paired: its operator compares the code".to_string(),
+        wire::InviteStanding::Paired => "is paired".to_string(),
+        wire::InviteStanding::Proposed => "has the charter before it".to_string(),
+        wire::InviteStanding::Accepted => "accepted".to_string(),
+        wire::InviteStanding::Declined => "declined".to_string(),
+        wire::InviteStanding::Failed => format!("is out ({})", shown(&row.why, 200)),
+    };
+    match verdict_words(row.clearance.as_ref()) {
+        Some(verdict) => format!("- {who} {standing}; {verdict}"),
+        None => format!("- {who} {standing}"),
+    }
+}
+
+/// Where the swarm stands on this instance, for its operator.
+pub(crate) fn standing_text(hub: &Hub) -> String {
+    const WHAT: &str = "embraOS-Epoch-Swarm (experimental)";
+    let standing = hub.standing();
+    let now = std::time::Instant::now();
+    match &standing {
+        Standing::Off(Off::Switched) => format!(
+            "{WHAT} is off on this instance. /swarm on switches it on: the swarm service then runs, and other embraOS instances on the network can find this one and invite it. /swarm help lists the command's forms."
+        ),
+        Standing::Off(Off::KernelLine) => format!("{WHAT} is switched off on the kernel line for this boot (embra.swarm=0)."),
+        Standing::Off(Off::Away(why)) => format!("{WHAT} is switched on, and its service does not answer: {}", sentence(why)),
+        Standing::Idle => hub
+            .with_view(|view| {
+                let heard = view.peers.len();
+                let mut text = format!(
+                    "{WHAT} is on. This instance is called {} to the others and is in no epoch. {heard} other {} heard on the network (/swarm peers).",
+                    shown(&view.this.name, 64),
+                    if heard == 1 { "instance is" } else { "instances are" }
+                );
+                if view.this.open {
+                    text.push_str(" It takes an invitation now.");
+                } else {
+                    text.push_str(" /swarm open takes an invitation for five minutes; /swarm invite and /swarm form form an epoch here.");
+                }
+                if !view.note.is_empty() {
+                    text.push_str(&format!(" What was last formed here ended: {}", sentence(&view.note)));
+                }
+                text
+            })
+            .unwrap_or_default(),
+        Standing::Forming => hub
+            .with_view(|view| {
+                let mut text = "This instance forms an epoch:".to_string();
+                for row in &view.invitations {
+                    text.push('\n');
+                    text.push_str(&invitation_line(row));
+                }
+                if view.charter.is_empty() {
+                    text.push_str("\nIts charter is written once every machine is paired or out.");
+                } else if view.can.iter().any(|can| can == "accept") {
+                    text.push_str("\nIts charter is written (/swarm charter), and this instance's own soul is asked about it: /swarm accept.");
+                } else if view.can.iter().any(|can| can == "start") {
+                    text.push_str("\n/swarm start begins the epoch with the machines that accepted.");
+                } else {
+                    text.push_str("\nIts charter is written (/swarm charter) and waits for the machines' answers.");
+                }
+                text.push_str(" /swarm void ends what is being formed.");
+                text
+            })
+            .unwrap_or_default(),
+        Standing::Invited => hub
+            .with_view(|view| {
+                let mut text = "Another instance invites this one to an epoch:".to_string();
+                for row in &view.invitations {
+                    text.push('\n');
+                    text.push_str(&invitation_line(row));
+                }
+                if view.charter.is_empty() {
+                    text.push_str("\nIts charter comes once every machine it invited is paired. /swarm decline ends the invitation here.");
+                } else if view.can.iter().any(|can| can == "accept") {
+                    text.push_str("\nIts charter is before this instance (/swarm charter). /swarm accept asks this instance's soul and joins when it allows; /swarm decline declines.");
+                } else {
+                    text.push_str("\nThis instance answered its charter (/swarm charter), and the epoch begins when its leader starts it.");
+                }
+                text
+            })
+            .unwrap_or_default(),
+        Standing::Running(place) | Standing::Paused(place, _) | Standing::Ended(place) => {
+            let (used, bound) = hub.turns(now);
+            hub.with_view(|view| {
+                let Some(epoch) = &view.epoch else { return String::new() };
+                let members: Vec<String> = view
+                    .members
+                    .iter()
+                    .map(|row| {
+                        let mut words = Vec::new();
+                        if row.leads {
+                            words.push("leads");
+                        }
+                        match row.link() {
+                            wire::MemberLink::Own => words.push("this instance"),
+                            wire::MemberLink::Lost => words.push("not heard"),
+                            wire::MemberLink::Out => words.push("out"),
+                            wire::MemberLink::Up => {}
+                        }
+                        if row.paused && row.link() != wire::MemberLink::Out {
+                            words.push("paused by its operator");
+                        }
+                        if words.is_empty() { shown(&row.name, 64) } else { format!("{} ({})", shown(&row.name, 64), words.join(", ")) }
+                    })
+                    .collect();
+                let role = match place.role {
+                    Role::Leader => "leads",
+                    Role::Member => "is a member of",
+                };
+                let mut text = format!(
+                    "This instance {role} epoch {} \"{}\". Goal: {}\nMembers: {}.\nSwarm turns here in the last hour: {used} of {bound}. The frame is at version {}.",
+                    place.epoch,
+                    shown(&epoch.name, 64),
+                    shown(&epoch.goal, super::texts::GOAL_SHOWN),
+                    members.join(", "),
+                    view.frame.version
+                );
+                match &standing {
+                    Standing::Paused(_, Pause::Epoch) => text.push_str("\nThe leader paused the epoch's work."),
+                    Standing::Paused(_, Pause::Here) => text.push_str("\nThis instance's swarm turns are paused by its operator: /swarm resume takes them up again."),
+                    Standing::Ended(_) => {
+                        let how = match epoch.end() {
+                            wire::Outcome::Satisfied => "its leader declared the goal satisfied",
+                            wire::Outcome::Broken => "its leader declared it broken",
+                            wire::Outcome::Voided => "an operator voided it",
+                            wire::Outcome::Unspecified => "this instance is no member of it any more",
+                        };
+                        text.push_str(&format!("\nThe epoch is over: {how}."));
+                        if !epoch.reason.is_empty() {
+                            text.push_str(&format!(" {}", sentence(&shown(&epoch.reason, 400))));
+                        }
+                        text.push_str(" /swarm dismiss puts it away.");
+                    }
+                    _ => {}
+                }
+                if view.this.held {
+                    text.push_str("\nThis instance leads and hears no majority of the members: it writes nothing a leader alone may write until it does.");
+                }
+                text
+            })
+            .unwrap_or_default()
+        }
+    }
+}
+
+fn peers_text(deps: &Deps) -> String {
+    let known = known::read(&deps.paths.known).unwrap_or_default();
+    let found = deps.hub.with_view(|view| view.peers.clone()).unwrap_or_default();
+    let mut text = String::new();
+    if found.is_empty() {
+        text.push_str(match deps.hub.standing() {
+            Standing::Off(_) => "No instance is heard: the swarm is off on this one.",
+            _ => "No other embraOS instance is heard on the network. An instance is heard while its swarm is switched on, on a network that carries multicast between the two; one that is not heard is invited by its address.",
+        });
+    } else {
+        text.push_str("Heard on the network (what an instance says of itself is its claim until it is paired):");
+        for peer in &found {
+            let mut words = Vec::new();
+            if peer.open {
+                words.push("takes an invitation now");
+            }
+            if peer.busy {
+                words.push("in an epoch");
+            }
+            if peer.known {
+                words.push("paired with this one before");
+            }
+            text.push_str(&format!(
+                "\n- {}  {}  {}{}",
+                shown(&peer.name, 64),
+                short_id(&peer.id),
+                address(peer.reach.as_ref()),
+                if words.is_empty() { String::new() } else { format!("  ({})", words.join("; ")) }
+            ));
+        }
+    }
+    let unheard: Vec<&known::Known> = known.iter().filter(|known| !found.iter().any(|peer| hex::encode(&peer.id) == known.id)).collect();
+    if !unheard.is_empty() {
+        text.push_str("\nPaired with this instance before, and not heard now:");
+        for known in unheard {
+            text.push_str(&format!("\n- {}  {}", known.name, &known.id[..8]));
+        }
+    }
+    text
+}
+
+fn charter_text(hub: &Hub) -> String {
+    let Some((bytes, me)) = hub.with_view(|view| (view.charter.clone(), view.this.member)).filter(|(bytes, _)| !bytes.is_empty()) else {
+        return "No charter is before this instance, and it is in no epoch.".to_string();
+    };
+    match CharterView::read(&bytes) {
+        Ok(view) => {
+            let names: Vec<String> = view.members.iter().map(|name| shown(name, 64)).collect();
+            format!(
+                "Epoch \"{}\" ({})\nGoal: {}\nLeader: {}\nMembers, in the order the lead passes in: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nThis instance: {}\nCharter sha256: {}\n{}",
+                shown(&view.name, 64),
+                view.epoch,
+                shown(&view.goal, super::texts::GOAL_SHOWN),
+                shown(view.name_of(view.leader()), 64),
+                names.join(", "),
+                view.bound,
+                shown(view.name_of(me), 64),
+                view.sha256,
+                frame_lines(&view.frame)
+            )
+        }
+        Err(why) => format!("The charter does not read: {}", sentence(&why)),
+    }
+}
+
+/// A frame for the operator: its version, terms and kinds, one a line.
+fn frame_lines(frame: &wire::Frame) -> String {
+    let mut text = format!("Frame, version {}:", frame.version);
+    if frame.terms.is_empty() && frame.kinds.is_empty() {
+        text.push_str(" no shared term and no kind of message beyond the built-in ones.");
+        return text;
+    }
+    for term in &frame.terms {
+        text.push_str(&format!("\n- term {}: {}", shown(&term.term, 64), shown(&term.meaning, 512)));
+    }
+    for kind in &frame.kinds {
+        text.push_str(&format!(
+            "\n- kind {} (from {}; {}; at most {} bytes): {}",
+            shown(&kind.name, 32),
+            if kind.may_send == wire::Sender::Leader as i32 { "the leader" } else { "anyone" },
+            if kind.expects_answer { "answered" } else { "not answered" },
+            kind.max_bytes,
+            shown(&kind.meaning, 512)
+        ));
+    }
+    text
+}
+
+async fn settings_of(db: &WardsonDbClient) -> Result<crate::config::SystemConfig, Done> {
+    crate::config::load_config(db).await.map_err(|e| Done::Said(Reply::refusal(format!("The stored configuration could not be read ({e}). Nothing changed."))))
+}
+
+async fn store(db: &WardsonDbClient, cfg: &crate::config::SystemConfig, done: String) -> Done {
+    match crate::config::save_config(db, cfg).await {
+        Ok(()) => said(done),
+        Err(e) => Done::Said(Reply::refusal(format!("The setting could not be stored ({e}). Nothing changed."))),
+    }
+}
+
+/// Asks the service one thing; its sentence is the answer.
+async fn ask(hub: &Hub, form: &str, control: Control) -> Done {
+    let Some(link) = hub.link() else { return not_run(form, "the swarm service does not answer") };
+    match link.control(wire::ControlRequest { control: Some(control) }).await {
+        Ok(reply) if reply.ok => said(sentence(&reply.message)),
+        Ok(reply) => not_run(form, reply.message),
+        Err(why) => not_run(form, why),
+    }
+}
+
+/// Resolves the machines named for an epoch against what is heard.
+fn invited(hub: &Hub) -> Result<Vec<wire::InviteWhom>, String> {
+    let found = hub.with_view(|view| view.peers.clone()).unwrap_or_default();
+    let mut whom = Vec::new();
+    for name in hub.invites() {
+        if let Some(reach) = endpoint_of(&name) {
+            whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Address(reach)) });
+            continue;
+        }
+        let by_name: Vec<&wire::FoundPeer> = found.iter().filter(|peer| peer.name.eq_ignore_ascii_case(&name)).collect();
+        let by_id: Vec<&wire::FoundPeer> = found.iter().filter(|peer| name.len() >= 6 && hex::encode(&peer.id).starts_with(&name.to_ascii_lowercase())).collect();
+        let machine = match (by_name.as_slice(), by_id.as_slice()) {
+            ([one], _) => one,
+            ([], [one]) => one,
+            ([], []) => return Err(format!("no instance heard on the network is called {name}. /swarm peers lists the ones that are; a machine that is not heard is named by its address")),
+            _ => return Err(format!("several instances heard are called {name}. Name the one meant by the first digits of its id, which /swarm peers shows")),
+        };
+        whom.push(wire::InviteWhom { whom: Some(wire::invite_whom::Whom::Machine(machine.id.clone())) });
+    }
+    Ok(whom)
+}
+
+/// Forms the epoch at the service: the machines named are called. `frame`
+/// is the one the intelligence drafted, when it drafted one.
+pub(crate) async fn form(deps: &Deps<'_>, name: &str, goal: &str, bound: u32, frame: Option<wire::Frame>) -> Reply {
+    let invite = match invited(deps.hub) {
+        Ok(invite) => invite,
+        Err(why) => return Reply::refusal(format!("Not run: /swarm form. {}", sentence(&why))),
+    };
+    let count = invite.len();
+    let control = Control::Form(wire::FormEpoch { name: name.to_string(), goal: goal.to_string(), bound, frame, invite });
+    match ask(deps.hub, "form", control).await {
+        Done::Said(reply) if !reply.refused => {
+            deps.hub.set_invites(Vec::new());
+            Reply::said(format!(
+                "The epoch \"{}\" is being formed: {count} {} called. A machine this one was not paired with before shows a six-digit code, and so does this one (/swarm): compare the two. /swarm shows where each machine stands.",
+                shown(name, 64),
+                if count == 1 { "machine is" } else { "machines are" }
+            ))
+        }
+        Done::Said(reply) => reply,
+        Done::Form { .. } | Done::Accept(_) => Reply::refusal("Not run: /swarm form."),
+    }
+}
+
+/// Carries a planned step out. `form` is the command's word, for the
+/// sentences.
+pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
+    let hub = deps.hub;
+    // An epoch that is over is put away before a new one is formed or an
+    // invitation taken: the operator's word that it is done with.
+    if planned.dismiss_first
+        && let Done::Said(reply) = ask(hub, form, Control::Dismiss(true)).await
+        && reply.refused
+    {
+        return Done::Said(reply);
+    }
+    match planned.step {
+        Step::Show(Show::Standing) => said(standing_text(hub)),
+        Step::Show(Show::Usage) => said(USAGE),
+        Step::Show(Show::Peers) => said(peers_text(deps)),
+        Step::Show(Show::Charter) => said(charter_text(hub)),
+        Step::Show(Show::Frame) => match hub.with_view(|view| view.epoch.is_some().then(|| frame_lines(&view.frame))).flatten() {
+            Some(lines) => said(lines),
+            None => said("This instance is in no epoch: a frame is an epoch's. The frame an epoch starts with is in its charter (/swarm charter)."),
+        },
+        Step::Show(Show::Bound) => match settings_of(deps.db).await {
+            Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.bound) {
+                Some(bound) => format!(
+                    "An epoch formed here bounds each instance to {bound} swarm {} an hour; work past the bound waits for the next free slot. /swarm bound <n> sets another number.",
+                    if bound == 1 { "turn" } else { "turns" }
+                ),
+                None => "No bound is set. An epoch bounds the swarm turns each of its instances runs in an hour, and the number is yours to give: /swarm bound <n>. Nothing is formed here without it.".to_string(),
+            }),
+            Err(done) => done,
+        },
+        Step::Show(Show::Tools) => match settings_of(deps.db).await {
+            Ok(cfg) => said(match cfg.swarm.unwrap_or_default().tool_policy() {
+                ToolPolicy::All => "A swarm turn on this instance runs every tool, as your own turns do. /swarm tools read-only keeps a swarm turn from every tool that changes something.",
+                ToolPolicy::ReadOnly => "A swarm turn on this instance runs no tool that changes something: it reads, and says in its answer what it would have changed. /swarm tools all lifts that.",
+            }),
+            Err(done) => done,
+        },
+        Step::Show(Show::Judge) => match settings_of(deps.db).await {
+            Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.judge) {
+                Some(judge) => format!("When the active provider cannot judge a charter against this instance's soul, {judge} does. /swarm judge none names no provider any more."),
+                None => "No provider is named to judge a charter when the active one cannot (a native model does not judge). Without one, such an instance joins an epoch on its operator's word alone: /swarm accept unjudged. /swarm judge <provider> names one; the soul is then sent to that provider for the judgment.".to_string(),
+            }),
+            Err(done) => done,
+        },
+        Step::Show(Show::Invites) | Step::Invites(Invites::List) => {
+            let invites = hub.invites();
+            said(if invites.is_empty() {
+                "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by address[:port].".to_string()
+            } else {
+                format!("Named for the epoch formed next, in the order the lead passes in after this instance: {}. /swarm invite clear forgets them.", invites.join(", "))
+            })
+        }
+        Step::Say(text) => said(text),
+        Step::Switch(on) => {
+            let switch = if on { embra_boot::swarm::Switch::On } else { embra_boot::swarm::Switch::Off };
+            let was = embra_boot::swarm::read_settings(&deps.paths.settings).ok();
+            if let Err(e) = embra_boot::swarm::write_settings(&deps.paths.settings, switch) {
+                return Done::Said(Reply::refusal(format!("The setting could not be written to {} ({e}). Nothing changed.", deps.paths.settings.display())));
+            }
+            let kernel_line = matches!(hub.standing(), Standing::Off(Off::KernelLine));
+            said(match (on, was == Some(switch)) {
+                (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
+                (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",
+                (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and none can invite it until you open it (/swarm open) or invite them (/swarm form). /swarm shows where it stands.",
+                (false, true) => "embraOS-Epoch-Swarm (experimental) is off already.",
+                (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
+            })
+        }
+        Step::SetBound(bound) => match settings_of(deps.db).await {
+            Ok(mut cfg) => {
+                cfg.swarm.get_or_insert_with(Default::default).bound = Some(bound);
+                let in_epoch = hub.standing().place().is_some();
+                store(
+                    deps.db,
+                    &cfg,
+                    format!(
+                        "An epoch formed here bounds each instance to {bound} swarm {} an hour.{}",
+                        if bound == 1 { "turn" } else { "turns" },
+                        if in_epoch { " The epoch this instance is in keeps the bound of its own charter." } else { "" }
+                    ),
+                )
+                .await
+            }
+            Err(done) => done,
+        },
+        Step::SetTools(policy) => match settings_of(deps.db).await {
+            Ok(mut cfg) => {
+                cfg.swarm.get_or_insert_with(Default::default).tools = Some(policy);
+                store(
+                    deps.db,
+                    &cfg,
+                    match policy {
+                        ToolPolicy::ReadOnly => "From its next swarm turn on, a swarm turn on this instance runs no tool that changes something.".to_string(),
+                        ToolPolicy::All => "From its next swarm turn on, a swarm turn on this instance runs every tool.".to_string(),
+                    },
+                )
+                .await
+            }
+            Err(done) => done,
+        },
+        Step::SetJudge(judge) => {
+            if let Some(name) = &judge {
+                let kinds: Vec<&str> = crate::provider::ProviderKind::ALL.iter().map(|kind| kind.as_str()).filter(|kind| crate::guardian::judges_tools(kind)).collect();
+                if !kinds.contains(&name.as_str()) {
+                    return not_run("judge", format!("a provider that judges is one of {}, and {} is none of them. A native model does not judge", kinds.join(", "), shown(name, 40)));
+                }
+            }
+            match settings_of(deps.db).await {
+                Ok(mut cfg) => {
+                    cfg.swarm.get_or_insert_with(Default::default).judge.clone_from(&judge);
+                    store(
+                        deps.db,
+                        &cfg,
+                        match judge {
+                            Some(name) => format!("When the active provider cannot judge a charter, {name} does: this instance's soul is sent to it for that judgment, and for nothing else."),
+                            None => "No provider is named to judge a charter when the active one cannot.".to_string(),
+                        },
+                    )
+                    .await
+                }
+                Err(done) => done,
+            }
+        }
+        Step::Invites(Invites::Clear) => {
+            hub.set_invites(Vec::new());
+            said("No machine is named for the epoch formed next.")
+        }
+        Step::Invites(Invites::Add(names)) => {
+            let mut invites = hub.invites();
+            for name in names {
+                if !invite_ok(&name) {
+                    return not_run("invite", format!("a machine is named as /swarm peers shows it, or by its address[:port], like 10.33.46.12:3347: {} is neither", shown(&name, 64)));
+                }
+                if invites.iter().any(|held| held.eq_ignore_ascii_case(&name)) {
+                    return not_run("invite", format!("a machine is named once, and {name} is named already"));
+                }
+                invites.push(name);
+            }
+            if invites.len() >= embra_swarm::MAX_MEMBERS {
+                return not_run("invite", format!("an epoch has {} members at most, this instance among them", embra_swarm::MAX_MEMBERS));
+            }
+            let text = format!("Named for the epoch formed next, in the order the lead passes in after this instance: {}. /swarm form <name> <goal> forms it.", invites.join(", "));
+            hub.set_invites(invites);
+            said(text)
+        }
+        Step::Form { name, goal, bound } => Done::Form { name, goal, bound },
+        Step::Accept(how) => Done::Accept(how),
+        Step::Ask(control) => ask(hub, form, control).await,
+        Step::Code { same, machine } => {
+            let waiting: Vec<wire::InvitationRow> = hub.with_view(|view| view.invitations.iter().filter(|row| row.asks_code).cloned().collect()).unwrap_or_default();
+            let row = match (&machine, waiting.as_slice()) {
+                (_, []) => return not_run("code", "no code waits to be compared here"),
+                (None, [one]) => one.clone(),
+                (None, _) => {
+                    let names: Vec<String> = waiting.iter().map(|row| shown(&row.name, 64)).collect();
+                    return not_run("code", format!("codes wait for {}: name the machine, /swarm code confirm <machine>", names.join(", ")));
+                }
+                (Some(name), rows) => match rows.iter().find(|row| row.name.eq_ignore_ascii_case(name) || (name.len() >= 6 && hex::encode(&row.peer).starts_with(&name.to_ascii_lowercase()))) {
+                    Some(row) => row.clone(),
+                    None => return not_run("code", format!("no code waits to be compared with {}", shown(name, 64))),
+                },
+            };
+            ask(hub, "code", Control::Confirm(wire::ConfirmCode { peer: row.peer, same })).await
+        }
+        Step::Expel { member, reason } => {
+            let found = hub.with_view(|view| (view.member_named(&member), view.me(), view.names()));
+            match found {
+                Some((Some(number), me, _)) if number != me => ask(hub, "expel", Control::Expel(wire::ExpelMember { member: number, reason })).await,
+                Some((Some(_), _, _)) => not_run("expel", "the leader does not remove itself: /swarm void confirm ends the epoch"),
+                Some((None, _, names)) => not_run("expel", format!("no member of the epoch is called {}. Its members are {}", shown(&member, 64), names.join(", "))),
+                None => not_run("expel", "the swarm service does not answer"),
+            }
+        }
+        Step::PauseHere(paused) => {
+            hub.set_paused_here(paused);
+            let epoch = hub.with_view(|view| view.epoch.as_ref().map(|epoch| epoch_id(&epoch.id))).flatten().unwrap_or_default();
+            said(if paused {
+                format!("This instance's swarm turns are paused: it stays a member of epoch {epoch} and takes no work until /swarm resume. The others are told.")
+            } else {
+                format!("This instance takes up the work of epoch {epoch} again.")
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm::command::{Facts, parse, plan};
+    use crate::swarm::hub::test_support::{FakeLink, event, hub_in_epoch};
+    use crate::swarm::view::test_support::running;
+    use crate::swarm::SwarmSettings;
+    use std::sync::Arc;
+    use wire::watch_event::Change;
+
+    struct Rig {
+        dir: PathBuf,
+        paths: Paths,
+        db: WardsonDbClient,
+        _server: wiremock::MockServer,
+    }
+
+    impl Rig {
+        async fn new(tag: &str) -> Rig {
+            let dir = std::env::temp_dir().join(format!("embra-brain-swarm-act-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let server = wiremock::MockServer::start().await;
+            Rig { paths: Paths { settings: dir.join("state/swarm/settings"), known: dir.join("state/swarm/known") }, db: WardsonDbClient::from_url(&server.uri()), dir, _server: server }
+        }
+
+        /// Runs `/swarm <line>` on `hub` as an instance whose soul is
+        /// sealed, with these settings.
+        async fn run_with(&self, hub: &Hub, line: &str, settings: &SwarmSettings) -> Done {
+            let action = parse(line).unwrap_or_else(|why| panic!("/swarm {line}: {}", why.0));
+            let standing = hub.standing();
+            let invites = hub.invites();
+            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites };
+            match plan(&action, &facts) {
+                Ok(planned) => carry_out(planned, action.word(), &Deps { hub, db: &self.db, paths: &self.paths }).await,
+                Err(reply) => Done::Said(reply),
+            }
+        }
+
+        async fn run(&self, hub: &Hub, line: &str) -> Reply {
+            match self.run_with(hub, line, &SwarmSettings { bound: Some(20), ..Default::default() }).await {
+                Done::Said(reply) => reply,
+                other => panic!("/swarm {line}: {other:?}"),
+            }
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn idle_hub() -> (Arc<Hub>, Arc<FakeLink>) {
+        let hub = Hub::new();
+        let link = FakeLink::new(0);
+        hub.up(link.clone());
+        let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), ..Default::default() };
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 1, phase: wire::Phase::Idle as i32, this: Some(this), can: vec!["form".into(), "open".into()], ..Default::default() })) });
+        (hub, link)
+    }
+
+    fn peer(id: u8, name: &str, last: u8) -> wire::FoundPeer {
+        wire::FoundPeer { id: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![10, 33, 46, last], scope: 0, port: 3347 }), open: true, ..Default::default() }
+    }
+
+    /// The switch is the operator's record on STATE, which embrad follows:
+    /// on and off write it, say what follows, and say so when nothing
+    /// changed.
+    #[tokio::test]
+    async fn the_switch_is_written_to_state_and_says_what_follows() {
+        let rig = Rig::new("switch").await;
+        let hub = Hub::new();
+        hub.set_status(Some(embra_boot::swarm::Status::of(embra_boot::swarm::ServiceState::Off)));
+        assert!(rig.run(&hub, "").await.text.starts_with("embraOS-Epoch-Swarm (experimental) is off on this instance. /swarm on switches it on"));
+        let on = rig.run(&hub, "on").await;
+        assert!(!on.refused && on.text.starts_with("embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds"), "{}", on.text);
+        assert_eq!(embra_boot::swarm::read_settings(&rig.paths.settings), Ok(embra_boot::swarm::Switch::On));
+        assert_eq!(rig.run(&hub, "on").await.text, "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.");
+        let off = rig.run(&hub, "off").await;
+        assert!(off.text.starts_with("embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds"), "{}", off.text);
+        assert_eq!(embra_boot::swarm::read_settings(&rig.paths.settings), Ok(embra_boot::swarm::Switch::Off));
+        assert_eq!(rig.run(&hub, "off").await.text, "embraOS-Epoch-Swarm (experimental) is off already.");
+
+        hub.set_status(Some(embra_boot::swarm::Status::because(embra_boot::swarm::ServiceState::Disabled, "the kernel line")));
+        assert!(rig.run(&hub, "on").await.text.contains("off on the kernel line for this boot (embra.swarm=0)"));
+        assert_eq!(rig.run(&hub, "").await.text, "embraOS-Epoch-Swarm (experimental) is switched off on the kernel line for this boot (embra.swarm=0).");
+        hub.set_status(Some(embra_boot::swarm::Status::because(embra_boot::swarm::ServiceState::Halted, "the swarm service ended 3 times before it answered")));
+        assert_eq!(rig.run(&hub, "").await.text, "embraOS-Epoch-Swarm (experimental) is switched on, and its service does not answer: The swarm service ended 3 times before it answered.");
+    }
+
+    /// Forming an epoch from the console: the machines are named first, by
+    /// the name an instance heard on the network gives itself, by the
+    /// first digits of its id or by address, and `form` hands them to the
+    /// service in that order with the name, the goal and the bound. A name
+    /// nobody heard has, and a name two instances have, is said before the
+    /// service is asked.
+    #[tokio::test]
+    async fn an_epoch_is_formed_with_the_machines_named_in_their_order() {
+        let rig = Rig::new("form").await;
+        let (hub, link) = idle_hub();
+        for (seq, found) in [(2, peer(7, "boreas", 11)), (3, peer(8, "Embra", 12)), (4, peer(9, "Embra", 13))] {
+            hub.told(event(seq, Change::Peer(found)));
+        }
+        let idle = rig.run(&hub, "").await.text;
+        assert!(idle.starts_with("embraOS-Epoch-Swarm (experimental) is on. This instance is called atlas to the others and is in no epoch. 3 other instances are heard on the network (/swarm peers)."), "{idle}");
+        let peers = rig.run(&hub, "peers").await.text;
+        assert!(peers.contains("\n- boreas  07070707  10.33.46.11:3347  (takes an invitation now)") && peers.contains("\n- Embra  09090909  10.33.46.13:3347"), "{peers}");
+
+        assert_eq!(rig.run(&hub, "invite").await.text, "No machine is named for the epoch formed next. /swarm invite <machine>… names them, by the name /swarm peers shows or by address[:port].");
+        let named = rig.run(&hub, "invite boreas 10.33.46.20:3447").await;
+        assert_eq!(named.text, "Named for the epoch formed next, in the order the lead passes in after this instance: boreas, 10.33.46.20:3447. /swarm form <name> <goal> forms it.");
+        assert_eq!(rig.run(&hub, "invite BOREAS").await.text, "Not run: /swarm invite. A machine is named once, and BOREAS is named already.");
+        assert_eq!(rig.run(&hub, "invite two^words").await.text, "Not run: /swarm invite. A machine is named as /swarm peers shows it, or by its address[:port], like 10.33.46.12:3347: two^words is neither.");
+        rig.run(&hub, "invite 090909").await;
+
+        let Done::Form { name, goal, bound } = rig.run_with(&hub, "form survey Map the three archives.", &SwarmSettings { bound: Some(20), ..Default::default() }).await else { panic!("the plan hands the forming back") };
+        let deps = Deps { hub: &hub, db: &rig.db, paths: &rig.paths };
+        let formed = form(&deps, &name, &goal, bound, None).await;
+        assert!(!formed.refused && formed.text.starts_with("The epoch \"survey\" is being formed: 3 machines are called."), "{}", formed.text);
+        let controls = link.controls.lock().unwrap().clone();
+        let Some(Control::Form(sent)) = controls[0].control.clone() else { panic!("{controls:?}") };
+        assert_eq!((sent.name.as_str(), sent.goal.as_str(), sent.bound, sent.frame), ("survey", "Map the three archives.", 20, None));
+        assert_eq!(
+            sent.invite.iter().map(|whom| whom.whom.clone().unwrap()).collect::<Vec<_>>(),
+            [
+                wire::invite_whom::Whom::Machine(vec![7; 32]),
+                wire::invite_whom::Whom::Address(wire::Endpoint { ip: vec![10, 33, 46, 20], scope: 0, port: 3447 }),
+                wire::invite_whom::Whom::Machine(vec![9; 32]),
+            ]
+        );
+        assert!(hub.invites().is_empty(), "the machines named went with the epoch that was formed");
+
+        // A name nobody heard has, and one that two have.
+        rig.run(&hub, "invite zephyr").await;
+        assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. No instance heard on the network is called zephyr. /swarm peers lists the ones that are; a machine that is not heard is named by its address.");
+        rig.run(&hub, "invite clear").await;
+        rig.run(&hub, "invite embra").await;
+        assert_eq!(form(&deps, "survey", "g", 20, None).await.text, "Not run: /swarm form. Several instances heard are called embra. Name the one meant by the first digits of its id, which /swarm peers shows.");
+        assert_eq!(link.controls.lock().unwrap().len(), 1, "the service was not asked for an epoch that cannot be formed");
+        // What the service refuses is the service's sentence.
+        rig.run(&hub, "invite clear").await;
+        rig.run(&hub, "invite boreas").await;
+        *link.refuse.lock().unwrap() = Some("a machine that was named is not heard on the network any more".into());
+        let drafted = wire::Frame { terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], ..Default::default() };
+        assert_eq!(form(&deps, "survey", "g", 20, Some(drafted.clone())).await.text, "Not run: /swarm form. A machine that was named is not heard on the network any more.");
+        assert_eq!(hub.invites(), ["boreas"], "kept for the next try");
+        // The frame the intelligence drafted goes with the epoch.
+        assert!(!form(&deps, "survey", "g", 20, Some(drafted.clone())).await.refused);
+        let Some(Control::Form(sent)) = link.controls.lock().unwrap().last().and_then(|request| request.control.clone()) else { panic!("the epoch was formed") };
+        assert_eq!(sent.frame, Some(drafted));
+    }
+
+    /// The operator's three settings are stored in the configuration, each
+    /// shown as it stands and unset until it is set; a provider named to
+    /// judge is one that judges.
+    #[tokio::test]
+    async fn the_three_settings_are_stored_and_shown_as_they_stand() {
+        use wiremock::matchers::{method, path};
+        let rig = Rig::new("settings").await;
+        let stored = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "phase2", "created_at": "", "version": "test",
+            "kg_temporal_window_secs": 1800, "kg_max_traversal_depth": 3, "kg_traversal_depth_ceiling": 5, "kg_edge_candidate_limit": 50, "api_provider": "native"
+        })));
+        let read = stored.clone();
+        wiremock::Mock::given(method("GET")).and(path("/config.system/docs/config")).respond_with(move |_: &wiremock::Request| wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "meta": {}, "data": *read.lock().unwrap()}))).mount(&rig._server).await;
+        wiremock::Mock::given(method("GET")).and(path("/config.system")).respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "meta": {}, "data": {}}))).mount(&rig._server).await;
+        let written = stored.clone();
+        wiremock::Mock::given(method("POST"))
+            .and(path("/config.system/docs"))
+            .respond_with(move |request: &wiremock::Request| {
+                *written.lock().unwrap() = serde_json::from_slice(&request.body).unwrap();
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "meta": {}, "data": {"_id": "config"}}))
+            })
+            .mount(&rig._server)
+            .await;
+        let hub = Hub::new();
+
+        assert!(rig.run(&hub, "bound").await.text.starts_with("No bound is set."));
+        assert_eq!(rig.run(&hub, "bound 20").await.text, "An epoch formed here bounds each instance to 20 swarm turns an hour.");
+        assert_eq!(rig.run(&hub, "bound 1").await.text, "An epoch formed here bounds each instance to 1 swarm turn an hour.");
+        assert!(rig.run(&hub, "bound").await.text.starts_with("An epoch formed here bounds each instance to 1 swarm turn an hour; work past the bound waits"));
+        assert!(rig.run(&hub, "tools").await.text.starts_with("A swarm turn on this instance runs every tool"));
+        assert_eq!(rig.run(&hub, "tools read-only").await.text, "From its next swarm turn on, a swarm turn on this instance runs no tool that changes something.");
+        assert!(rig.run(&hub, "tools").await.text.starts_with("A swarm turn on this instance runs no tool that changes something"));
+        assert!(rig.run(&hub, "judge").await.text.starts_with("No provider is named to judge a charter"));
+        assert_eq!(rig.run(&hub, "judge native").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, ollama, lm_studio, and native is none of them. A native model does not judge.");
+        assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, ollama, lm_studio, and claude is none of them. A native model does not judge.");
+        assert_eq!(rig.run(&hub, "judge anthropic").await.text, "When the active provider cannot judge a charter, anthropic does: this instance's soul is sent to it for that judgment, and for nothing else.");
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "judge": "anthropic", "bound": 1}));
+        assert_eq!(rig.run(&hub, "judge none").await.text, "No provider is named to judge a charter when the active one cannot.");
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1}));
+    }
+
+    /// The charter and the frame as the operator reads them.
+    #[tokio::test]
+    async fn the_charter_and_the_frame_are_shown_to_the_operator() {
+        use prost::Message as _;
+        let rig = Rig::new("charter").await;
+        let (hub, _link) = hub_in_epoch(1);
+        assert_eq!(rig.run(&hub, "charter").await.text, "No charter is before this instance, and it is in no epoch.");
+        assert_eq!(rig.run(&hub, "frame").await.text, "Frame, version 0: no shared term and no kind of message beyond the built-in ones.");
+        let member = |name: &str| wire::Member { instance: name.into(), ca_key_sha256: vec![7; 32], ca_certificate: vec![1], soul_sha256: vec![9; 32] };
+        let frame = wire::Frame {
+            version: 2,
+            terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }],
+            kinds: vec![wire::KindDecl { name: "challenge".into(), may_send: wire::Sender::Any as i32, expects_answer: true, max_bytes: 2048, meaning: "A member disputes a finding.".into(), ordinal: 1, by: 2 }],
+        };
+        let charter = wire::Charter {
+            epoch_id: vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            name: "survey".into(),
+            goal: "Map the three archives.".into(),
+            members: vec![member("atlas"), member("boreas"), member("cirrus")],
+            order: vec![0, 1, 2],
+            turn_bound: 20,
+            frame: Some(wire::Frame::default()),
+            formed_wall_ms: 0,
+        };
+        let mut snapshot = running(1);
+        snapshot.seq = 60;
+        snapshot.charter = charter.encode_to_vec();
+        snapshot.frame = Some(frame);
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) });
+        let shown = rig.run(&hub, "charter").await.text;
+        assert!(shown.starts_with("Epoch \"survey\" (3f9a1c2e77b0)\nGoal: Map the three archives.\nLeader: atlas\nMembers, in the order the lead passes in: atlas, boreas, cirrus\nBound: 20 swarm turns an hour for each instance; work past it waits\nThis instance: boreas\nCharter sha256: "), "{shown}");
+        assert!(shown.ends_with("\nFrame, version 0: no shared term and no kind of message beyond the built-in ones."), "{shown}");
+        assert_eq!(rig.run(&hub, "frame").await.text, "Frame, version 2:\n- term K7: The seventh archive.\n- kind challenge (from anyone; answered; at most 2048 bytes): A member disputes a finding.");
+        let off = Hub::new();
+        assert_eq!(rig.run(&off, "frame").await.text, "This instance is in no epoch: a frame is an epoch's. The frame an epoch starts with is in its charter (/swarm charter).");
+    }
+
+    /// A pairing code is confirmed with the machine it is shared with: the
+    /// one machine when one code waits, the machine named when several do.
+    #[tokio::test]
+    async fn a_code_is_confirmed_with_the_machine_it_is_shared_with() {
+        let rig = Rig::new("code").await;
+        let (hub, link) = idle_hub();
+        let row = |id: u8, name: &str, code: &str, asks: bool| wire::InvitationRow { peer: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![10, 33, 46, id], scope: 0, port: 3347 }), code: code.into(), asks_code: asks, standing: wire::InviteStanding::Pairing as i32, ..Default::default() };
+        hub.told(event(2, Change::Epoch(wire::EpochChange { phase: wire::Phase::Forming as i32, this: Some(wire::ThisMachine { name: "atlas".into(), ..Default::default() }), ..Default::default() })));
+        assert_eq!(rig.run(&hub, "code confirm").await.text, "Not run: /swarm code. No code waits to be compared here.");
+        hub.told(event(3, Change::Invitation(row(7, "boreas", "482913", true))));
+        let shown = rig.run(&hub, "").await.text;
+        assert!(shown.starts_with("This instance forms an epoch:\n- boreas at 10.33.46.7:3347 shows the code 482913: when its page shows the same six digits, /swarm code confirm boreas; when it shows others, /swarm code reject"), "{shown}");
+        assert!(shown.ends_with("\nIts charter is written once every machine is paired or out. /swarm void ends what is being formed."), "{shown}");
+        assert_eq!(rig.run(&hub, "code confirm").await.text, "Done.");
+        hub.told(event(4, Change::Invitation(row(8, "cirrus", "771204", true))));
+        assert_eq!(rig.run(&hub, "code confirm").await.text, "Not run: /swarm code. Codes wait for boreas, cirrus: name the machine, /swarm code confirm <machine>.");
+        assert_eq!(rig.run(&hub, "code reject cirrus").await.text, "Done.");
+        assert_eq!(rig.run(&hub, "code confirm zephyr").await.text, "Not run: /swarm code. No code waits to be compared with zephyr.");
+        let sent: Vec<Control> = link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();
+        assert_eq!(sent, [Control::Confirm(wire::ConfirmCode { peer: vec![7; 32], same: true }), Control::Confirm(wire::ConfirmCode { peer: vec![8; 32], same: false })]);
+    }
+
+    /// In an epoch: what the standing says, the leader's removal of a
+    /// member by its name, a member's own pause, and the service's own
+    /// refusal as the answer.
+    #[tokio::test]
+    async fn in_an_epoch_the_standing_is_said_and_the_acts_reach_the_service() {
+        let rig = Rig::new("epoch").await;
+        let (hub, link) = hub_in_epoch(0);
+        let standing = rig.run(&hub, "").await.text;
+        assert_eq!(
+            standing,
+            "This instance leads epoch 3f9a1c2e77b0 \"survey\". Goal: Map the three archives and say where they disagree.\nMembers: atlas (leads, this instance), boreas, cirrus.\nSwarm turns here in the last hour: 0 of 20. The frame is at version 0."
+        );
+        assert_eq!(rig.run(&hub, "expel cirrus confirm it answers nothing").await.text, "Done.");
+        assert_eq!(rig.run(&hub, "expel zephyr confirm").await.text, "Not run: /swarm expel. No member of the epoch is called zephyr. Its members are atlas, boreas, cirrus.");
+        assert_eq!(rig.run(&hub, "expel atlas confirm").await.text, "Not run: /swarm expel. The leader does not remove itself: /swarm void confirm ends the epoch.");
+        *link.refuse.lock().unwrap() = Some("this instance leads and counts no majority".into());
+        assert_eq!(rig.run(&hub, "pause").await.text, "Not run: /swarm pause. This instance leads and counts no majority.");
+        assert_eq!(rig.run(&hub, "pause").await.text, "Done.");
+        let sent: Vec<Control> = link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();
+        assert_eq!(sent, [Control::Expel(wire::ExpelMember { member: 2, reason: "it answers nothing".into() }), Control::Pause(true)]);
+
+        // A member's own pause is the brain's, and the service is told by the brain's report.
+        let (member, member_link) = hub_in_epoch(1);
+        let paused = rig.run(&member, "pause").await;
+        assert_eq!(paused.text, "This instance's swarm turns are paused: it stays a member of epoch 3f9a1c2e77b0 and takes no work until /swarm resume. The others are told.");
+        assert!(member.paused_here() && member_link.controls.lock().unwrap().is_empty());
+        assert!(rig.run(&member, "").await.text.ends_with("\nThis instance's swarm turns are paused by its operator: /swarm resume takes them up again."));
+        assert_eq!(rig.run(&member, "resume").await.text, "This instance takes up the work of epoch 3f9a1c2e77b0 again.");
+        assert!(!member.paused_here());
+
+        // Over: said with how, and put away before a new one is formed.
+        let mut over = running(1);
+        over.seq = 50;
+        over.phase = wire::Phase::Ended as i32;
+        over.epoch.as_mut().unwrap().end = wire::Outcome::Satisfied as i32;
+        over.epoch.as_mut().unwrap().reason = "the map is whole".into();
+        member.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(over)) });
+        assert!(rig.run(&member, "").await.text.ends_with("\nThe epoch is over: its leader declared the goal satisfied. The map is whole. /swarm dismiss puts it away."));
+        assert_eq!(rig.run(&member, "open").await.text, "Done.");
+        let sent: Vec<Control> = member_link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();
+        assert_eq!(sent, [Control::Dismiss(true), Control::Open(true)], "the epoch that is over is put away first");
+    }
+
+    /// A fragment of the service's is said as a sentence.
+    #[test]
+    fn a_fragment_is_said_as_a_sentence() {
+        assert_eq!(sentence("this instance forms an epoch already"), "This instance forms an epoch already.");
+        assert_eq!(sentence("  The epoch began. "), "The epoch began.");
+        assert_eq!(sentence("leave it, or void it:"), "Leave it, or void it:");
+        assert_eq!(sentence(""), "");
+        assert_eq!(endpoint_of("10.33.46.12"), Some(wire::Endpoint { ip: vec![10, 33, 46, 12], scope: 0, port: 3347 }));
+        assert_eq!(endpoint_of("10.33.46.12:3447").map(|reach| reach.port), Some(3447));
+        for bad in ["boreas", "10.33.46", "10.33.46.12:0", "10.33.46.12:port", "10.33.46.300"] {
+            assert_eq!(endpoint_of(bad), None, "{bad}");
+        }
+    }
+}

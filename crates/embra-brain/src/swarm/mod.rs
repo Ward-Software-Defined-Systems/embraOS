@@ -24,6 +24,7 @@
 // unfulfilled then, and the lint says so.
 #![cfg_attr(not(test), expect(dead_code, reason = "the swarm's turns, tools and command arrive in the commits after this one; until then the tests alone call most of this"))]
 
+pub(crate) mod act;
 pub(crate) mod budget;
 pub(crate) mod charter;
 pub(crate) mod command;

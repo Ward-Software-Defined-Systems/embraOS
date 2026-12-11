@@ -175,6 +175,19 @@ impl EmbraApi for EmbraApiImpl {
         .await
     }
 
+    /// The swarm page's controls, unary pass-through: the request and the
+    /// response are the brain's messages, serialized.
+    async fn swarm_command(&self, request: Request<SwarmCommandRequest>) -> Result<Response<SwarmCommandResponse>, Status> {
+        let inner = brain::SwarmCommandRequest::decode(request.into_inner().payload.as_slice())
+            .map_err(|e| Status::invalid_argument(format!("SwarmCommandRequest payload: {e}")))?;
+        self.proxy_brain(
+            inner,
+            |mut c, r| async move { c.swarm_command(r).await },
+            |payload| SwarmCommandResponse { payload },
+        )
+        .await
+    }
+
     // --- Activity feed pass-through ---
 
     type WatchActivityStream = Pin<Box<dyn Stream<Item = Result<ActivityFrame, Status>> + Send>>;

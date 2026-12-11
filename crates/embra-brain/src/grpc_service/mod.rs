@@ -12,6 +12,7 @@ mod native;
 mod network;
 mod provider_setup;
 mod slash;
+mod swarm;
 mod turn;
 mod turn_gate;
 mod theme;
@@ -587,6 +588,11 @@ impl BrainService for BrainGrpcService {
     async fn stop_turn(&self, _request: Request<StopTurnRequest>) -> Result<Response<StopTurnResponse>, Status> {
         let was_in_turn = raise_stop(&self.in_turn, &self.stop_generation);
         Ok(Response::new(StopTurnResponse { was_in_turn }))
+    }
+
+    /// The swarm page's controls: `/swarm` in fields (`swarm.rs`).
+    async fn swarm_command(&self, request: Request<SwarmCommandRequest>) -> Result<Response<SwarmCommandResponse>, Status> {
+        Ok(Response::new(swarm::swarm_command(request.into_inner(), &self.db).await))
     }
 
     // --- Media store ---

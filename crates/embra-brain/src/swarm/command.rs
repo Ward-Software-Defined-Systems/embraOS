@@ -1,12 +1,19 @@
-//! `/swarm`: what the operator asks, read into one type.
+//! `/swarm`: what the operator asks, read into one type, and what it comes
+//! to where the swarm stands.
 //!
 //! The console's line and the swarm page's controls both become an
-//! [`Action`]; what an action does where the swarm stands is decided in
-//! one place after that (`grpc_service/swarm.rs`). Reading the line is
-//! pure: a word that is no form of the command is answered with the usage
-//! and nothing is done.
+//! [`Action`] ([`parse`], [`from_request`]); [`plan`] then says what an
+//! action comes to on this instance now: a [`Step`] for
+//! `grpc_service/swarm.rs` to carry out, or the sentence that says why it
+//! is not run and what to do instead. Both are pure. What the swarm
+//! service itself refuses (a machine that cannot be reached, a code that
+//! was confirmed already) is the service's to say: the plan passes the act
+//! on and the service's sentence is the answer.
 
-use super::ToolPolicy;
+use embra_common::proto::swarm::control_request::Control;
+
+use super::{Off, Pause, Role, Standing, SwarmSettings, ToolPolicy};
+use crate::network::Reply;
 
 /// The command's forms, as `/swarm help` and a line that is none of them
 /// are answered.
@@ -203,6 +210,360 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
     }
 }
 
+/// What a request of the swarm page's asks: `/swarm` in fields
+/// (`embra.brain.SwarmCommandRequest`). The page's form for an epoch gives
+/// its bound and its machines with it; the caller sets those first, as the
+/// forms of their own that they are.
+pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandRequest) -> Result<Action, NotAForm> {
+    let text = request.text.trim();
+    let one = || request.names.iter().map(|name| name.trim()).find(|name| !name.is_empty()).map(str::to_string);
+    match request.verb.trim() {
+        "" | "show" => Ok(Action::Show),
+        "help" => Ok(Action::Help),
+        "on" => Ok(Action::Switch { on: true, confirmed: false }),
+        "off" => Ok(Action::Switch { on: false, confirmed: request.confirmed }),
+        "peers" => Ok(Action::Peers),
+        "open" => Ok(Action::Open),
+        "bound" => Ok(Action::Bound((request.number > 0).then_some(request.number))),
+        "tools" if text.is_empty() => Ok(Action::Tools(None)),
+        "tools" => ToolPolicy::parse(text).map(|policy| Action::Tools(Some(policy))).ok_or_else(|| NotAForm("/swarm tools takes read-only or all".to_string())),
+        "judge" => Ok(Action::Judge(match text {
+            "" => Judge::Show,
+            "none" => Judge::Clear,
+            name => Judge::Name(name.to_string()),
+        })),
+        "invite" => {
+            let names: Vec<String> = request.names.iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect();
+            if names.iter().any(|name| name.contains(char::is_whitespace)) {
+                return not("a machine is named by one word: its name, the first digits of its id, or address[:port]");
+            }
+            Ok(Action::Invite(match (names.is_empty(), text) {
+                (true, "clear") => Invites::Clear,
+                (true, _) => Invites::List,
+                (false, _) => Invites::Add(names),
+            }))
+        }
+        "form" => {
+            let name = request.name.trim();
+            if name.is_empty() || name.contains(char::is_whitespace) || text.is_empty() {
+                return not("an epoch is formed with a name of one word and a goal");
+            }
+            Ok(Action::Form { name: name.to_string(), goal: text.to_string() })
+        }
+        "code" => Ok(Action::Code { same: request.confirmed, machine: one() }),
+        "charter" => Ok(Action::Charter),
+        "frame" => Ok(Action::Frame),
+        "accept" => match text {
+            "" => Ok(Action::Accept(Accept::Judged)),
+            "confirm" => Ok(Action::Accept(Accept::Confirm)),
+            "unjudged" => Ok(Action::Accept(Accept::Unjudged)),
+            _ => not("/swarm accept takes confirm or unjudged after it, or nothing"),
+        },
+        "decline" => Ok(Action::Decline(text.to_string())),
+        "start" => Ok(Action::Start),
+        "pause" => Ok(Action::Pause),
+        "resume" => Ok(Action::Resume),
+        "leave" => Ok(Action::Leave(text.to_string())),
+        "promote" => Ok(Action::Promote { confirmed: request.confirmed }),
+        "expel" => match one() {
+            Some(member) => Ok(Action::Expel { member, confirmed: request.confirmed, reason: text.to_string() }),
+            None => not("/swarm expel takes the member's name"),
+        },
+        "void" => Ok(Action::Void { confirmed: request.confirmed, note: text.to_string() }),
+        "dismiss" => Ok(Action::Dismiss),
+        other => not(format!("/swarm has no form \"{}\"", super::texts::shown(other, 40))),
+    }
+}
+
+/// What the plan rests on: where the swarm stands here and what the
+/// operator has set.
+pub(crate) struct Facts<'a> {
+    pub standing: &'a Standing,
+    /// This instance's soul is sealed.
+    pub sealed: bool,
+    /// The operator's own pause of this instance's swarm turns.
+    pub paused_here: bool,
+    pub settings: &'a SwarmSettings,
+    /// The machines named for the epoch that is formed next.
+    pub invites: &'a [String],
+}
+
+/// What is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Show {
+    Standing,
+    Usage,
+    Peers,
+    Charter,
+    Frame,
+    Bound,
+    Tools,
+    Judge,
+    Invites,
+}
+
+/// What an action comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Step {
+    Show(Show),
+    /// A sentence, and nothing done.
+    Say(String),
+    /// The operator's switch on STATE, which embrad follows.
+    Switch(bool),
+    SetBound(u32),
+    SetTools(ToolPolicy),
+    /// The provider that judges a charter when the active one cannot;
+    /// `None` names none any more.
+    SetJudge(Option<String>),
+    Invites(Invites),
+    /// An epoch is formed here: the machines named are called.
+    Form { name: String, goal: String, bound: u32 },
+    /// The charter before this instance is answered: the soul first.
+    Accept(Accept),
+    /// The swarm service is asked, and its sentence is the answer.
+    Ask(Control),
+    /// The pairing code with a machine is the same on both pages, or not.
+    Code { same: bool, machine: Option<String> },
+    /// The leader removes a member, by its name.
+    Expel { member: String, reason: String },
+    /// This instance's own swarm turns pause, or go on.
+    PauseHere(bool),
+}
+
+/// A step, and whether an epoch that is over is put away before it: an
+/// instance is in one epoch at a time, and forming a new one or opening to
+/// an invitation is its operator's word that the last one is done with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Planned {
+    pub step: Step,
+    pub dismiss_first: bool,
+}
+
+fn not_run(form: &str, why: impl AsRef<str>) -> Reply {
+    Reply::refusal(format!("Not run: /swarm {form}. {}", why.as_ref()))
+}
+
+/// Why nothing of the swarm is run while it is off, by why it is off.
+fn while_off(form: &str, off: &Off) -> Reply {
+    match off {
+        Off::Switched => not_run(form, "embraOS-Epoch-Swarm is switched off on this instance: /swarm on switches it on."),
+        Off::KernelLine => not_run(form, "The swarm is switched off on the kernel line for this boot (embra.swarm=0): it runs from a boot without that knob."),
+        Off::Away(why) => not_run(form, format!("The swarm service does not answer ({why}).")),
+    }
+}
+
+fn epoch_words(standing: &Standing) -> String {
+    standing.place().map_or_else(|| "an epoch".to_string(), |place| format!("epoch {}", place.epoch))
+}
+
+/// What `action` comes to where the swarm stands: the step to carry out,
+/// or the sentence that says why not and what to do instead.
+pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
+    use Standing::{Ended, Forming, Idle, Invited, Paused, Running};
+    let standing = facts.standing;
+    let now = |step: Step| Ok(Planned { step, dismiss_first: false });
+    let after_dismissal = |step: Step| Ok(Planned { step, dismiss_first: true });
+    let ask = |control: Control| now(Step::Ask(control));
+    let in_epoch = || format!("This instance is in {}, and an instance is in one epoch at a time.", epoch_words(standing));
+    // What asks the service is not run while there is none to ask.
+    if let Standing::Off(off) = standing
+        && action.asks_the_service()
+    {
+        return Err(while_off(action.word(), off));
+    }
+    match action {
+        // What is shown and what is set needs no service.
+        Action::Show => now(Step::Show(Show::Standing)),
+        Action::Help => now(Step::Show(Show::Usage)),
+        Action::Peers => now(Step::Show(Show::Peers)),
+        Action::Charter => now(Step::Show(Show::Charter)),
+        Action::Frame => now(Step::Show(Show::Frame)),
+        Action::Bound(None) => now(Step::Show(Show::Bound)),
+        Action::Bound(Some(bound)) => now(Step::SetBound(*bound)),
+        Action::Tools(None) => now(Step::Show(Show::Tools)),
+        Action::Tools(Some(policy)) => now(Step::SetTools(*policy)),
+        Action::Judge(Judge::Show) => now(Step::Show(Show::Judge)),
+        Action::Judge(Judge::Clear) => now(Step::SetJudge(None)),
+        Action::Judge(Judge::Name(name)) => now(Step::SetJudge(Some(name.clone()))),
+        Action::Invite(Invites::List) => now(Step::Show(Show::Invites)),
+        Action::Invite(edit) => now(Step::Invites(edit.clone())),
+
+        Action::Switch { on: true, .. } => now(Step::Switch(true)),
+        Action::Switch { on: false, confirmed } => match standing {
+            Forming | Invited | Running(_) | Paused(..) if !confirmed => {
+                let what = match standing {
+                    Forming => "forms an epoch".to_string(),
+                    Invited => "has an invitation before it".to_string(),
+                    _ => format!("is in {}", epoch_words(standing)),
+                };
+                Err(not_run(
+                    "off",
+                    format!("This instance {what}. Switching the swarm off stops its service: the instance is away to the others until it is switched on again, and takes up where it was then. /swarm off confirm does it."),
+                ))
+            }
+            _ => now(Step::Switch(false)),
+        },
+
+        // Everything below asks the service, and there is one to ask.
+        Action::Open => match standing {
+            Idle => ask(Control::Open(true)),
+            Ended(_) => after_dismissal(Step::Ask(Control::Open(true))),
+            Forming => Err(not_run("open", "This instance forms an epoch: it takes no invitation meanwhile. /swarm void ends what is being formed.")),
+            Invited => Err(not_run("open", "An invitation is before this instance already: /swarm shows it.")),
+            _ => Err(not_run("open", in_epoch())),
+        },
+        Action::Form { name, goal } => {
+            match standing {
+                Idle | Ended(_) => {}
+                Forming => return Err(not_run("form", "This instance forms an epoch already: /swarm shows it, /swarm void ends it.")),
+                Invited => return Err(not_run("form", "An invitation is before this instance: answer it first (/swarm accept, /swarm decline).")),
+                _ => return Err(not_run("form", in_epoch())),
+            }
+            if !facts.sealed {
+                return Err(not_run("form", "An epoch is formed by an instance whose soul is sealed."));
+            }
+            let Some(bound) = facts.settings.bound else {
+                return Err(not_run("form", "An epoch bounds the swarm turns each instance runs in an hour, and the number is yours to give: /swarm bound <n> first."));
+            };
+            if facts.invites.is_empty() {
+                return Err(not_run("form", "Name the machines for it first: /swarm invite <machine>… (/swarm peers lists the instances heard on the network)."));
+            }
+            if name.len() > embra_swarm::charter::NAME_MAX_BYTES {
+                return Err(not_run("form", format!("An epoch's name is {} bytes at most.", embra_swarm::charter::NAME_MAX_BYTES)));
+            }
+            if goal.len() > embra_swarm::charter::GOAL_MAX_BYTES {
+                return Err(not_run("form", format!("An epoch's goal is {} bytes at most; this one is {}.", embra_swarm::charter::GOAL_MAX_BYTES, goal.len())));
+            }
+            let step = Step::Form { name: name.clone(), goal: goal.clone(), bound };
+            if matches!(standing, Ended(_)) { after_dismissal(step) } else { now(step) }
+        }
+        Action::Code { same, machine } => match standing {
+            Forming | Invited => now(Step::Code { same: *same, machine: machine.clone() }),
+            _ => Err(not_run("code", "No pairing code waits to be compared: a code is shown while an epoch is being formed with a machine this one was not paired with before.")),
+        },
+        Action::Accept(how) => match standing {
+            Forming | Invited if !facts.sealed => Err(not_run("accept", "A charter is answered by an instance whose soul is sealed.")),
+            Forming | Invited => now(Step::Accept(*how)),
+            _ => Err(not_run("accept", "No charter is before this instance.")),
+        },
+        Action::Decline(reason) => match standing {
+            Invited => ask(Control::Void(reason.clone())),
+            Forming => Err(not_run("decline", "This instance forms the epoch: /swarm void ends what is being formed.")),
+            _ => Err(not_run("decline", "No invitation is before this instance.")),
+        },
+        Action::Start => match standing {
+            Forming => ask(Control::Start(true)),
+            _ => Err(not_run("start", "An epoch is begun by the instance that forms it, once machines have accepted its charter.")),
+        },
+        Action::Pause => match standing {
+            Running(place) if place.role == Role::Leader => ask(Control::Pause(true)),
+            Running(_) => now(Step::PauseHere(true)),
+            Paused(_, Pause::Here) => now(Step::Say("This instance's swarm turns are paused already: /swarm resume takes them up again.".to_string())),
+            Paused(place, Pause::Epoch) if place.role == Role::Leader => now(Step::Say("The epoch's work is paused already: /swarm resume takes it up again.".to_string())),
+            Paused(_, Pause::Epoch) if facts.paused_here => now(Step::Say("This instance's swarm turns are paused already, and so is the epoch's work by its leader.".to_string())),
+            Paused(_, Pause::Epoch) => now(Step::PauseHere(true)),
+            _ => Err(not_run("pause", "This instance is in no epoch whose work goes on.")),
+        },
+        Action::Resume => match standing {
+            Paused(place, Pause::Epoch) if place.role == Role::Leader => ask(Control::Pause(false)),
+            Paused(_, Pause::Here) => now(Step::PauseHere(false)),
+            Paused(_, Pause::Epoch) if facts.paused_here => now(Step::PauseHere(false)),
+            Paused(_, Pause::Epoch) => Err(not_run("resume", "The epoch's leader paused its work: it is resumed at the leader's console.")),
+            Running(_) => now(Step::Say("The epoch's work goes on here: nothing is paused.".to_string())),
+            _ => Err(not_run("resume", "This instance is in no epoch that is paused.")),
+        },
+        Action::Leave(reason) => match standing {
+            Running(place) | Paused(place, _) if place.role == Role::Member => ask(Control::Leave(reason.clone())),
+            Running(_) | Paused(..) => Err(not_run("leave", "The leader does not leave its epoch. At the member that is to lead, /swarm promote confirm; or /swarm void confirm ends the epoch for every member.")),
+            Ended(_) => Err(not_run("leave", "The epoch is over: /swarm dismiss puts it away.")),
+            _ => Err(not_run("leave", "This instance is in no epoch.")),
+        },
+        Action::Promote { confirmed } => match standing {
+            Running(place) | Paused(place, _) if place.role == Role::Leader => Err(not_run("promote", format!("This instance leads {} already.", epoch_words(standing)))),
+            Running(_) | Paused(..) if *confirmed => ask(Control::Promote(true)),
+            Running(_) | Paused(..) => Err(not_run(
+                "promote",
+                "It makes this instance the epoch's leader on your word, whatever the other members hold: it is for a leader that is gone for good. /swarm promote confirm does it.",
+            )),
+            _ => Err(not_run("promote", "This instance is a member of no epoch that goes on.")),
+        },
+        Action::Expel { member, confirmed, reason } => match standing {
+            Running(place) | Paused(place, _) if place.role == Role::Member => Err(not_run("expel", "The epoch's leader removes a member; this instance is a member.")),
+            Running(_) | Paused(..) if *confirmed => now(Step::Expel { member: member.clone(), reason: reason.clone() }),
+            Running(_) | Paused(..) => Err(not_run(
+                "expel",
+                format!("It removes {} from the epoch for good: what that instance sends afterwards counts for nothing. /swarm expel {} confirm does it.", super::texts::shown(member, 64), super::texts::shown(member, 64)),
+            )),
+            _ => Err(not_run("expel", "This instance leads no epoch that goes on.")),
+        },
+        Action::Void { confirmed, note } => match standing {
+            Forming | Invited => ask(Control::Void(note.clone())),
+            Running(_) | Paused(..) if *confirmed => ask(Control::Void(note.clone())),
+            Running(_) | Paused(..) => Err(not_run("void", format!("It ends {} for every member, at once and for good. /swarm void confirm does it.", epoch_words(standing)))),
+            Ended(_) => Err(not_run("void", "The epoch is over already: /swarm dismiss puts it away.")),
+            _ => Err(not_run("void", "Nothing is being formed here, and this instance is in no epoch.")),
+        },
+        Action::Dismiss => match standing {
+            Ended(_) => ask(Control::Dismiss(true)),
+            Running(_) | Paused(..) => Err(not_run("dismiss", "An epoch is put away once it is over: /swarm leave leaves it, /swarm void confirm ends it.")),
+            _ => Err(not_run("dismiss", "No epoch that is over waits to be put away.")),
+        },
+    }
+}
+
+impl Action {
+    /// Whether the form asks the swarm service something: what shows and
+    /// what sets does not, and neither does the switch.
+    fn asks_the_service(&self) -> bool {
+        match self {
+            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Judge(_) | Action::Invite(_) | Action::Charter | Action::Frame => false,
+            Action::Open
+            | Action::Form { .. }
+            | Action::Code { .. }
+            | Action::Accept(_)
+            | Action::Decline(_)
+            | Action::Start
+            | Action::Pause
+            | Action::Resume
+            | Action::Leave(_)
+            | Action::Promote { .. }
+            | Action::Expel { .. }
+            | Action::Void { .. }
+            | Action::Dismiss => true,
+        }
+    }
+
+    /// The form's word, as a refusal names it.
+    pub(crate) fn word(&self) -> &'static str {
+        match self {
+            Action::Show => "",
+            Action::Help => "help",
+            Action::Switch { on: true, .. } => "on",
+            Action::Switch { on: false, .. } => "off",
+            Action::Peers => "peers",
+            Action::Open => "open",
+            Action::Bound(_) => "bound",
+            Action::Tools(_) => "tools",
+            Action::Judge(_) => "judge",
+            Action::Invite(_) => "invite",
+            Action::Form { .. } => "form",
+            Action::Code { .. } => "code",
+            Action::Charter => "charter",
+            Action::Frame => "frame",
+            Action::Accept(_) => "accept",
+            Action::Decline(_) => "decline",
+            Action::Start => "start",
+            Action::Pause => "pause",
+            Action::Resume => "resume",
+            Action::Leave(_) => "leave",
+            Action::Promote { .. } => "promote",
+            Action::Expel { .. } => "expel",
+            Action::Void { .. } => "void",
+            Action::Dismiss => "dismiss",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +657,274 @@ mod tests {
         }
         // A word that is no form is shown as one line, whatever it holds.
         assert_eq!(parse("x\u{202e}y</swarm_work>"), Err(NotAForm("/swarm has no form \"xy< /swarm_work>\"".to_string())));
+    }
+
+    fn place(role: Role) -> crate::swarm::Place {
+        crate::swarm::Place { epoch: "3f9a1c2e77b0".to_string(), role }
+    }
+
+    /// What `/swarm <line>` comes to in `standing`, for an instance whose
+    /// soul is sealed, with a bound of 20 and one machine named.
+    fn planned(line: &str, standing: &Standing) -> Result<Planned, Reply> {
+        planned_with(line, standing, true, false, Some(20), &["boreas"])
+    }
+
+    fn planned_with(line: &str, standing: &Standing, sealed: bool, paused_here: bool, bound: Option<u32>, invites: &[&str]) -> Result<Planned, Reply> {
+        let settings = SwarmSettings { bound, ..Default::default() };
+        let invites: Vec<String> = invites.iter().map(|name| name.to_string()).collect();
+        plan(&parse(line).unwrap(), &Facts { standing, sealed, paused_here, settings: &settings, invites: &invites })
+    }
+
+    fn step(line: &str, standing: &Standing) -> Step {
+        let planned = planned(line, standing).unwrap_or_else(|reply| panic!("/swarm {line}: {}", reply.text));
+        assert!(!planned.dismiss_first, "/swarm {line}");
+        planned.step
+    }
+
+    fn refusal(line: &str, standing: &Standing) -> String {
+        match planned(line, standing) {
+            Err(reply) => {
+                assert!(reply.refused, "/swarm {line}");
+                reply.text
+            }
+            Ok(planned) => panic!("/swarm {line} is run: {planned:?}"),
+        }
+    }
+
+    /// What shows and what sets is run wherever the swarm stands, off
+    /// included; and the switch itself is. Everything that asks the service
+    /// is refused while there is none, with why there is none.
+    #[test]
+    fn what_shows_and_sets_runs_while_the_swarm_is_off_and_nothing_else_does() {
+        let offs = [
+            (Standing::Off(Off::Switched), "embraOS-Epoch-Swarm is switched off on this instance: /swarm on switches it on."),
+            (Standing::Off(Off::KernelLine), "The swarm is switched off on the kernel line for this boot (embra.swarm=0): it runs from a boot without that knob."),
+            (Standing::Off(Off::Away("it ended 3 times before it answered".into())), "The swarm service does not answer (it ended 3 times before it answered)."),
+        ];
+        for (off, why) in &offs {
+            for (line, want) in [
+                ("", Step::Show(Show::Standing)),
+                ("help", Step::Show(Show::Usage)),
+                ("peers", Step::Show(Show::Peers)),
+                ("charter", Step::Show(Show::Charter)),
+                ("frame", Step::Show(Show::Frame)),
+                ("bound", Step::Show(Show::Bound)),
+                ("bound 30", Step::SetBound(30)),
+                ("tools", Step::Show(Show::Tools)),
+                ("tools read-only", Step::SetTools(ToolPolicy::ReadOnly)),
+                ("judge", Step::Show(Show::Judge)),
+                ("judge none", Step::SetJudge(None)),
+                ("judge gemini", Step::SetJudge(Some("gemini".into()))),
+                ("invite", Step::Show(Show::Invites)),
+                ("invite boreas cirrus", Step::Invites(Invites::Add(vec!["boreas".into(), "cirrus".into()]))),
+                ("invite clear", Step::Invites(Invites::Clear)),
+                ("on", Step::Switch(true)),
+                ("off", Step::Switch(false)),
+            ] {
+                assert_eq!(step(line, off), want, "/swarm {line} while {off:?}");
+            }
+            for line in ["open", "form survey Map the archives", "code confirm", "accept", "decline", "start", "pause", "resume", "leave", "promote confirm", "expel boreas confirm", "void confirm", "dismiss"] {
+                let word = line.split(' ').next().unwrap();
+                assert_eq!(refusal(line, off), format!("Not run: /swarm {word}. {why}"), "/swarm {line} while {off:?}");
+            }
+        }
+    }
+
+    /// The plan, form by form, where the swarm is on.
+    #[test]
+    fn each_form_comes_to_its_step_where_it_can_be_run_and_says_why_where_it_cannot() {
+        let (leader, member) = (place(Role::Leader), place(Role::Member));
+        let idle = Standing::Idle;
+        let forming = Standing::Forming;
+        let invited = Standing::Invited;
+        let leads = Standing::Running(leader.clone());
+        let works = Standing::Running(member.clone());
+        let epoch_paused_leader = Standing::Paused(leader.clone(), Pause::Epoch);
+        let epoch_paused_member = Standing::Paused(member.clone(), Pause::Epoch);
+        let paused_here = Standing::Paused(member.clone(), Pause::Here);
+        let ended = Standing::Ended(member.clone());
+        let ask = |control| Step::Ask(control);
+
+        // open
+        assert_eq!(step("open", &idle), ask(Control::Open(true)));
+        assert_eq!(planned("open", &ended), Ok(Planned { step: ask(Control::Open(true)), dismiss_first: true }), "an epoch that is over is put away first");
+        assert!(refusal("open", &forming).starts_with("Not run: /swarm open. This instance forms an epoch"));
+        assert!(refusal("open", &invited).starts_with("Not run: /swarm open. An invitation is before this instance already"));
+        assert_eq!(refusal("open", &works), "Not run: /swarm open. This instance is in epoch 3f9a1c2e77b0, and an instance is in one epoch at a time.");
+
+        // form
+        let form = "form survey Map the three archives.";
+        assert_eq!(step(form, &idle), Step::Form { name: "survey".into(), goal: "Map the three archives.".into(), bound: 20 });
+        assert_eq!(planned(form, &ended).map(|planned| planned.dismiss_first), Ok(true));
+        assert!(refusal(form, &forming).starts_with("Not run: /swarm form. This instance forms an epoch already"));
+        assert!(refusal(form, &invited).starts_with("Not run: /swarm form. An invitation is before this instance: answer it first"));
+        assert!(refusal(form, &leads).contains("an instance is in one epoch at a time"));
+        let said = |sealed, bound, invites: &[&str]| planned_with(form, &idle, sealed, false, bound, invites).unwrap_err().text;
+        assert_eq!(said(false, Some(20), &["boreas"]), "Not run: /swarm form. An epoch is formed by an instance whose soul is sealed.");
+        assert_eq!(said(true, None, &["boreas"]), "Not run: /swarm form. An epoch bounds the swarm turns each instance runs in an hour, and the number is yours to give: /swarm bound <n> first.");
+        assert_eq!(said(true, Some(20), &[]), "Not run: /swarm form. Name the machines for it first: /swarm invite <machine>… (/swarm peers lists the instances heard on the network).");
+        let long_name = format!("form {} a goal", "n".repeat(65));
+        assert_eq!(refusal(&long_name, &idle), "Not run: /swarm form. An epoch's name is 64 bytes at most.");
+        let long_goal = format!("form survey {}", "g".repeat((8 << 10) + 1));
+        assert_eq!(refusal(&long_goal, &idle), "Not run: /swarm form. An epoch's goal is 8192 bytes at most; this one is 8193.");
+
+        // the pairing code, the charter's answer, the start
+        for standing in [&forming, &invited] {
+            assert_eq!(step("code confirm boreas", standing), Step::Code { same: true, machine: Some("boreas".into()) });
+            assert_eq!(step("accept", standing), Step::Accept(Accept::Judged));
+            assert_eq!(step("accept unjudged", standing), Step::Accept(Accept::Unjudged));
+            assert_eq!(planned_with("accept", standing, false, false, Some(20), &[]).unwrap_err().text, "Not run: /swarm accept. A charter is answered by an instance whose soul is sealed.");
+        }
+        assert!(refusal("code reject", &idle).starts_with("Not run: /swarm code. No pairing code waits to be compared"));
+        assert_eq!(refusal("accept confirm", &works), "Not run: /swarm accept. No charter is before this instance.");
+        assert_eq!(step("decline its goal is not mine", &invited), ask(Control::Void("its goal is not mine".into())));
+        assert!(refusal("decline", &forming).starts_with("Not run: /swarm decline. This instance forms the epoch"));
+        assert_eq!(refusal("decline", &idle), "Not run: /swarm decline. No invitation is before this instance.");
+        assert_eq!(step("start", &forming), ask(Control::Start(true)));
+        assert!(refusal("start", &invited).starts_with("Not run: /swarm start. An epoch is begun by the instance that forms it"));
+
+        // pause and resume: the leader's is the epoch's, a member's is its own
+        assert_eq!(step("pause", &leads), ask(Control::Pause(true)));
+        assert_eq!(step("pause", &works), Step::PauseHere(true));
+        assert_eq!(step("pause", &epoch_paused_member), Step::PauseHere(true), "a member may hold its own turns while the epoch is paused too");
+        assert!(matches!(step("pause", &paused_here), Step::Say(text) if text.starts_with("This instance's swarm turns are paused already")));
+        assert!(matches!(step("pause", &epoch_paused_leader), Step::Say(text) if text.starts_with("The epoch's work is paused already")));
+        assert_eq!(refusal("pause", &idle), "Not run: /swarm pause. This instance is in no epoch whose work goes on.");
+        assert_eq!(step("resume", &epoch_paused_leader), ask(Control::Pause(false)));
+        assert_eq!(step("resume", &paused_here), Step::PauseHere(false));
+        assert_eq!(refusal("resume", &epoch_paused_member), "Not run: /swarm resume. The epoch's leader paused its work: it is resumed at the leader's console.");
+        assert_eq!(planned_with("resume", &epoch_paused_member, true, true, None, &[]).map(|planned| planned.step), Ok(Step::PauseHere(false)), "its own pause is its own to lift");
+        assert!(matches!(step("resume", &works), Step::Say(text) if text == "The epoch's work goes on here: nothing is paused."));
+        assert_eq!(refusal("resume", &ended), "Not run: /swarm resume. This instance is in no epoch that is paused.");
+
+        // leave, promote, expel: by the role
+        for standing in [&works, &epoch_paused_member, &paused_here] {
+            assert_eq!(step("leave needed elsewhere", standing), ask(Control::Leave("needed elsewhere".into())));
+            assert_eq!(step("promote confirm", standing), ask(Control::Promote(true)));
+            assert!(refusal("promote", standing).ends_with("/swarm promote confirm does it."));
+            assert_eq!(refusal("expel cirrus confirm", standing), "Not run: /swarm expel. The epoch's leader removes a member; this instance is a member.");
+        }
+        for standing in [&leads, &epoch_paused_leader] {
+            assert!(refusal("leave", standing).starts_with("Not run: /swarm leave. The leader does not leave its epoch."));
+            assert_eq!(refusal("promote confirm", standing), "Not run: /swarm promote. This instance leads epoch 3f9a1c2e77b0 already.");
+            assert_eq!(step("expel cirrus confirm it answers nothing", standing), Step::Expel { member: "cirrus".into(), reason: "it answers nothing".into() });
+            assert_eq!(refusal("expel cirrus", standing), "Not run: /swarm expel. It removes cirrus from the epoch for good: what that instance sends afterwards counts for nothing. /swarm expel cirrus confirm does it.");
+        }
+        assert_eq!(refusal("leave", &ended), "Not run: /swarm leave. The epoch is over: /swarm dismiss puts it away.");
+        assert_eq!(refusal("leave", &idle), "Not run: /swarm leave. This instance is in no epoch.");
+        assert_eq!(refusal("promote confirm", &idle), "Not run: /swarm promote. This instance is a member of no epoch that goes on.");
+        assert_eq!(refusal("expel cirrus confirm", &forming), "Not run: /swarm expel. This instance leads no epoch that goes on.");
+
+        // void and dismiss
+        for standing in [&forming, &invited] {
+            assert_eq!(step("void", standing), ask(Control::Void(String::new())), "what is being formed is ended without a second word");
+        }
+        for standing in [&leads, &works, &paused_here] {
+            assert_eq!(step("void confirm the goal changed", standing), ask(Control::Void("the goal changed".into())));
+            assert_eq!(refusal("void", standing), "Not run: /swarm void. It ends epoch 3f9a1c2e77b0 for every member, at once and for good. /swarm void confirm does it.");
+            assert!(refusal("dismiss", standing).starts_with("Not run: /swarm dismiss. An epoch is put away once it is over"));
+        }
+        assert_eq!(refusal("void confirm", &ended), "Not run: /swarm void. The epoch is over already: /swarm dismiss puts it away.");
+        assert_eq!(refusal("void confirm", &idle), "Not run: /swarm void. Nothing is being formed here, and this instance is in no epoch.");
+        assert_eq!(step("dismiss", &ended), ask(Control::Dismiss(true)));
+        assert_eq!(refusal("dismiss", &idle), "Not run: /swarm dismiss. No epoch that is over waits to be put away.");
+
+        // The switch: off takes a second word where something would be left behind.
+        for standing in [&forming, &invited, &leads, &works, &paused_here] {
+            let why = refusal("off", standing);
+            assert!(why.starts_with("Not run: /swarm off. This instance ") && why.ends_with("/swarm off confirm does it."), "{why}");
+            assert_eq!(step("off confirm", standing), Step::Switch(false));
+        }
+        for standing in [&idle, &ended] {
+            assert_eq!(step("off", standing), Step::Switch(false));
+        }
+        assert_eq!(step("on", &works), Step::Switch(true));
+    }
+
+    /// Every form has a word, and the usage is how the words are told
+    /// apart: what asks the service is every form but the ones that show,
+    /// set or switch.
+    #[test]
+    fn every_form_that_asks_the_service_is_refused_without_one() {
+        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "judge", "invite", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
+        let off = Standing::Off(Off::Switched);
+        let mut asks = Vec::new();
+        for line in lines {
+            let action = parse(line).unwrap();
+            assert_eq!(action.word(), line.split(' ').next().unwrap(), "/swarm {line}");
+            if planned(line, &off).is_err() {
+                assert!(action.asks_the_service(), "/swarm {line}");
+                asks.push(action.word());
+            }
+        }
+        assert_eq!(asks, ["open", "form", "code", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss"]);
+    }
+
+    /// The swarm page's request is `/swarm` in fields: each form read from
+    /// its fields is the action the console's line gives, and a goal or a
+    /// note is whatever was typed, a word like `confirm` included.
+    #[test]
+    fn the_pages_request_is_the_command_in_fields() {
+        use embra_common::proto::brain::SwarmCommandRequest as Request;
+        let request = |verb: &str| Request { verb: verb.into(), ..Default::default() };
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let same: Vec<(Request, &str)> = vec![
+            (request(""), ""),
+            (request("show"), ""),
+            (request("help"), "help"),
+            (request("on"), "on"),
+            (request("off"), "off"),
+            (Request { confirmed: true, ..request("off") }, "off confirm"),
+            (request("peers"), "peers"),
+            (request("open"), "open"),
+            (request("bound"), "bound"),
+            (Request { number: 20, ..request("bound") }, "bound 20"),
+            (request("tools"), "tools"),
+            (Request { text: "read-only".into(), ..request("tools") }, "tools read-only"),
+            (request("judge"), "judge"),
+            (Request { text: "none".into(), ..request("judge") }, "judge none"),
+            (Request { text: "gemini".into(), ..request("judge") }, "judge gemini"),
+            (request("invite"), "invite"),
+            (Request { text: "clear".into(), ..request("invite") }, "invite clear"),
+            (Request { names: names(&["boreas", " 10.33.46.12:3347 ", ""]), ..request("invite") }, "invite boreas 10.33.46.12:3347"),
+            (Request { name: "survey".into(), text: "Map the three archives.".into(), ..request("form") }, "form survey Map the three archives."),
+            (Request { confirmed: true, ..request("code") }, "code confirm"),
+            (Request { names: names(&["boreas"]), ..request("code") }, "code reject boreas"),
+            (request("charter"), "charter"),
+            (request("frame"), "frame"),
+            (request("accept"), "accept"),
+            (Request { text: "confirm".into(), ..request("accept") }, "accept confirm"),
+            (Request { text: "unjudged".into(), ..request("accept") }, "accept unjudged"),
+            (Request { text: "its goal is not mine".into(), ..request("decline") }, "decline its goal is not mine"),
+            (request("start"), "start"),
+            (request("pause"), "pause"),
+            (request("resume"), "resume"),
+            (Request { text: "needed elsewhere".into(), ..request("leave") }, "leave needed elsewhere"),
+            (request("promote"), "promote"),
+            (Request { confirmed: true, ..request("promote") }, "promote confirm"),
+            (Request { names: names(&["boreas"]), confirmed: true, text: "it answers nothing".into(), ..request("expel") }, "expel boreas confirm it answers nothing"),
+            (Request { names: names(&["boreas"]), ..request("expel") }, "expel boreas"),
+            (Request { confirmed: true, text: "the goal changed".into(), ..request("void") }, "void confirm the goal changed"),
+            (request("void"), "void"),
+            (request("dismiss"), "dismiss"),
+        ];
+        for (request, line) in same {
+            assert_eq!(from_request(&request), parse(line), "{request:?} and /swarm {line}");
+        }
+        // What a line cannot say and fields can: a note that begins with the second word.
+        assert_eq!(from_request(&Request { text: "confirm that the goal changed".into(), ..request("void") }), Ok(Action::Void { confirmed: false, note: "confirm that the goal changed".into() }));
+        assert_eq!(from_request(&Request { name: "survey".into(), text: "Line one\nline two".into(), ..request("form") }), Ok(Action::Form { name: "survey".into(), goal: "Line one\nline two".into() }));
+        for (request, why) in [
+            (request("status"), "/swarm has no form \"status\""),
+            (Request { text: "some".into(), ..request("tools") }, "/swarm tools takes read-only or all"),
+            (Request { names: names(&["two words"]), ..request("invite") }, "a machine is named by one word: its name, the first digits of its id, or address[:port]"),
+            (Request { name: "survey".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
+            (Request { name: "two words".into(), text: "g".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
+            (Request { text: "anyway".into(), ..request("accept") }, "/swarm accept takes confirm or unjudged after it, or nothing"),
+            (request("expel"), "/swarm expel takes the member's name"),
+        ] {
+            assert_eq!(from_request(&request), Err(NotAForm(why.to_string())), "{request:?}");
+        }
     }
 
     /// The usage names every form the reader takes, once, and nothing it

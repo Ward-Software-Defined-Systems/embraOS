@@ -116,6 +116,10 @@ System:
                                  (the time servers the clock is checked against), wifi [join <name> --key <passphrase>|
                                  join <name> --open|forget <name>|country <CC>] (blank: the card, its network and the
                                  ones in range; the passphrase is masked while typed); applied within a few seconds
+  /swarm                         embraOS-Epoch-Swarm (experimental): where the swarm stands here; on | off; peers; open;
+                                 bound <n>, invite <machine>…, form <name> <goal>; code confirm|reject [<machine>];
+                                 charter, frame, accept, decline, start; pause, resume, leave; promote confirm,
+                                 expel <member> confirm, void confirm, dismiss; tools [read-only|all], judge [<provider>|none]
   /update                        Check the published release; apply, status, rollback, source [<url>|reset];
                                  --tag <v…> names one release, apply --allow-downgrade takes an older one;
                                  auto [on|off] is the check the brain runs by itself once a day

@@ -31,6 +31,11 @@ service BrainService {
   // anything sent on the stream parks behind the running turn.
   rpc StopTurn(StopTurnRequest) returns (StopTurnResponse);
 
+  // embraOS-Epoch-Swarm (experimental): what the operator asks of the swarm
+  // from the swarm page, which has no console of its own. It is `/swarm`
+  // in fields: the same forms, planned and carried out by the same code.
+  rpc SwarmCommand(SwarmCommandRequest) returns (SwarmCommandResponse);
+
   // Activity feed — what the brain is doing, as names and numbers, for the
   // web console's top-bar strip. A snapshot opens the stream and recurs
   // every ten seconds; a tick carries what happened since the last frame
@@ -271,6 +276,32 @@ message StopTurnResponse {
   // True when a turn was in flight and the stop signal was raised;
   // false = nothing to stop (the request was a no-op).
   bool was_in_turn = 1;
+}
+
+// --- The swarm's command ---
+
+// One form of `/swarm`, in fields: a form's parts are never joined into a
+// line and read apart again, so a goal or a note is whatever the operator
+// typed. Which fields a form reads: `names` for `invite` (the machines) and
+// for `code` and `expel` (the one machine or member); `name` and `text` for
+// `form` (the epoch's name, its goal); `text` for a reason or a note, and
+// for `tools` (read-only, all), `judge` (a provider, or none) and `accept`
+// (confirm, unjudged); `number` for `bound`; `confirmed` for the forms
+// that take a second word (`off`, `promote`, `expel`, `void`) and for
+// `code` (the two pages show one code).
+message SwarmCommandRequest {
+  string verb = 1;              // the form's word; empty shows where the swarm stands
+  repeated string names = 2;
+  string name = 3;
+  string text = 4;
+  uint32 number = 5;
+  bool confirmed = 6;
+}
+
+message SwarmCommandResponse {
+  string text = 1;              // the sentence the operator is shown
+  bool refused = 2;             // the form was not run
+  bool started = 3;             // a turn of the intelligence was started for it; the sentence says what follows
 }
 
 // --- Activity feed ---

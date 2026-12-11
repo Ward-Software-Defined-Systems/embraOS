@@ -583,6 +583,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("/backup", "snapshots of STATE and DATA: create, list, restore, delete, upload"),
         ("/ca", "certificate authorities: list, import <url|uploads/file> [sha256:…], remove"),
         ("/network", "network cards, the machine's name, the clock and Wi-Fi: static <card> <address>/<prefix> [gateway], dhcp <card>, hostname <name>, time <server>, wifi [join <name> --key <passphrase>]"),
+        ("/swarm", "embraOS-Epoch-Swarm (experimental): where the swarm stands; on, off, peers, open, bound <n>, invite <machine>, form <name> <goal>, code confirm|reject, charter, frame, accept, decline, start, pause, resume, leave, promote, expel <member>, void, dismiss, tools, judge"),
         ("/update", "check the published release; apply, status, rollback, source, auto"),
         ("/web-token", "the web console's access token (/web-token rotate makes a new one and signs every browser out)"),
         ("/theme", "the look of the web console, this page and the display: pick one for the whole machine"),

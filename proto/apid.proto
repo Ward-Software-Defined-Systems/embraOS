@@ -13,6 +13,8 @@ service EmbraAPI {
   rpc GetExpression(GetExpressionRequest) returns (ExpressionState);
   // Out-of-band operator interrupt for a stuck in-flight turn (pass-through).
   rpc StopTurn(StopTurnRequest) returns (StopTurnResponse);
+  // The swarm page's controls (embraOS-Epoch-Swarm, experimental).
+  rpc SwarmCommand(SwarmCommandRequest) returns (SwarmCommandResponse);
   // The brain's activity feed, pass-through (see brain.proto).
   rpc WatchActivity(WatchActivityRequest) returns (stream ActivityFrame);
   // The brain's tool-call feed and its record read-back, pass-through.
@@ -64,6 +66,8 @@ message CloseSessionRequest {}
 message CloseSessionResponse { bytes payload = 1; }
 message StopTurnRequest {}
 message StopTurnResponse { bytes payload = 1; }  // Serialized embra.brain.StopTurnResponse
+message SwarmCommandRequest { bytes payload = 1; }   // Serialized embra.brain.SwarmCommandRequest
+message SwarmCommandResponse { bytes payload = 1; }  // Serialized embra.brain.SwarmCommandResponse
 message WatchActivityRequest {}
 message ActivityFrame { bytes payload = 1; }  // Serialized embra.brain.ActivityFrame
 message WatchToolCallsRequest {}
