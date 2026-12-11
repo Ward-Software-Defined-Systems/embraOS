@@ -73,7 +73,7 @@ The page shows one of these, by where the swarm stands on the instance:
 
 **The conversation's pane** shows the epoch's session. On the leader it is a console like any other, under the one-writer rule: it writes, or observes while another console writes. On a member it reads: it shows every swarm turn as it runs and sends nothing.
 
-**The picture** draws the members as a constellation, the leader in its middle, with a pulse along a line for each message that passes and a ring where one arrives. It moves in a browser, steps on the display console, and stands still where the browser asks for reduced motion. Every fact the picture shows is also text on the page: the member cards, the wire, the tasks.
+**The picture** draws the members as a constellation, the leader in its middle, with a pulse along a line for each message that passes and a ring where one arrives. It moves in a browser, steps on the display console, and stands still where the browser asks for reduced motion. Every fact the picture shows is also text on the page: the member cards, the wire, the tasks. A click on a member's node gives its card the focus.
 
 **Text from other machines** (a name, a goal, a charter, a message) is shown as text, cut to a bound and stripped of control and direction-changing characters. The page builds no link and no markup from it.
 

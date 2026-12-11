@@ -1439,6 +1439,8 @@ body.kiosk .chat-app.pane .ci-attach { display: none; }
 .sw-member.leads { border-color: var(--accent-line); }
 .sw-member.bad { border-color: var(--bad-line); }
 .sw-member.out { border-style: dashed; }
+/* A card a click on its node gave the focus: the ring :focus-visible draws for a keyboard. */
+.sw-member:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
 .sw-member-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline;
   margin-bottom: 8px; }
 .sw-peer-name { overflow-wrap: anywhere; min-width: 0; }

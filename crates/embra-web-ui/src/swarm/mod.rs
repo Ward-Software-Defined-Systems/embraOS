@@ -186,6 +186,12 @@ pub fn url_from_console(status: &crate::status::StatusData) -> Option<String> {
 
 /// A button for one control. One that asks twice shows what it will do
 /// after the first press, with a way back beside it.
+/// The id of member `n`'s card: what a click on its node in the picture
+/// moves the focus to.
+pub(super) fn card_id(n: u32) -> String {
+    format!("sw-member-{n}")
+}
+
 #[component]
 pub fn Act(control: Control, #[prop(optional, into)] row: String) -> impl IntoView {
     let page = expect_context::<Page>();

@@ -61,7 +61,7 @@ fn member_card(member: Member, this: &This, bound: u32, can: &[String], page: Pa
     let (lost, seen_ms) = (member.link == Link::Lost, member.seen_ms);
     let seen = move || lost.then(|| span(page.now_ms(), seen_ms)).flatten().map(|seen| format!(", last heard {seen} ago"));
     view! {
-        <li class="sw-card sw-member" class:bad=bad class:out={member.link == Link::Out} class:leads={member.role == Role::Leader}>
+        <li class="sw-card sw-member" id=super::card_id(member.n) tabindex="-1" class:bad=bad class:out={member.link == Link::Out} class:leads={member.role == Role::Leader}>
             <div class="sw-member-head">
                 <b class="sw-peer-name">{member.name.clone()}</b>
                 <span class="sw-state">{role_word(member.role)}</span>

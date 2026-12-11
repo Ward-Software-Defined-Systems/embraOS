@@ -107,6 +107,32 @@ fn the_swarm_page_writes_what_other_machines_sent_as_text() {
     assert_eq!(code(&page).matches("other_door(").count(), 3, "its definition, the console's page and the swarm page's own");
 }
 
+/// Whatever can be clicked on the picture has a focusable twin: a node's
+/// click gives its member's card the focus, and goes nowhere. The handler
+/// is on the picture's box (the canvas stays as it is pinned), it finds the
+/// member with the scene's own placement in the picture's space, and the
+/// card has the id it looks for, a focus it can be given and a ring of its
+/// own: a focus a script gives after a click is no `:focus-visible`.
+#[test]
+fn a_click_on_the_picture_focuses_a_members_card_and_goes_nowhere() {
+    let stage = stage();
+    assert!(stage.contains("<div class=\"sw-stage\" on:click=on_click>"));
+    assert!(stage.contains("let s = Letters::from_page().scale;"));
+    assert!(stage.contains("node_at(&nodes_of(&feed.state), w, h, x, y)"));
+    let handler = &stage[stage.find("let on_click = ").expect("the handler")..stage.find("view! {").expect("the view")];
+    assert!(handler.contains("focus_card(n);"));
+    for going in ["location", "navigate", "href", "open(", "history"] {
+        assert!(!handler.contains(going), "the click goes nowhere: {going}");
+    }
+    let focus = &stage[stage.find("fn focus_card(").expect("the focus")..];
+    assert!(focus.contains("document.get_element_by_id(&super::card_id(n))") && focus.contains("card.focus()"));
+    let epoch = sources().into_iter().find(|(name, _)| name == "swarm/epoch.rs").expect("the epoch's view").1;
+    assert!(code(&epoch).contains("<li class=\"sw-card sw-member\" id=super::card_id(member.n) tabindex=\"-1\""));
+    let page = sources().into_iter().find(|(name, _)| name == "swarm/mod.rs").expect("the page").1;
+    assert!(code(&page).contains("format!(\"sw-member-{n}\")"));
+    assert!(crate::theme_contract::CSS.contains(".sw-member:focus { outline: 2px solid var(--focus); outline-offset: 2px; }"));
+}
+
 /// The display console draws no list or picker a control opens (its
 /// launcher has none), so the page is made of buttons and plain fields.
 #[test]

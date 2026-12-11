@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use embra_tools_core::swarm::{Doing, KIND_SLOTS, KIND_UNDECLARED, Link, Mark, Phase, look};
 use embra_tools_core::swarm_page::{doing_word, link_word, phase_word};
 use embra_tools_core::swarm_scene::{
-    Edge, Fidelity, LIT_MS, Node, RING_MS, STAGE_MIN_H, STAGE_MIN_W, Scene, Spot, Tone, along, bend, label, place, progress, stars, words_above,
+    Edge, Fidelity, LIT_MS, Node, RING_MS, STAGE_MIN_H, STAGE_MIN_W, Scene, Spot, Tone, along, bend, label, node_at, nodes_of, place, progress, stars, words_above,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -614,10 +614,34 @@ pub fn Stage() -> impl IntoView {
     }
     on_cleanup(move || gone.store(true, Ordering::SeqCst));
 
+    // A node that is clicked: its member's card takes the focus. The card
+    // is the node's twin, which a keyboard reaches by itself; the click
+    // goes nowhere. The point is read in the picture's own space, as the
+    // frames draw it (the page's scale), against the members the feed has.
+    let on_click = move |event: leptos::ev::MouseEvent| {
+        let Some(canvas) = canvas_ref.get_untracked() else { return };
+        let rect = canvas.get_bounding_client_rect();
+        let s = Letters::from_page().scale;
+        let (w, h) = (rect.width() / s, rect.height() / s);
+        let (x, y) = ((f64::from(event.client_x()) - rect.left()) / s, (f64::from(event.client_y()) - rect.top()) / s);
+        let hit = page.feed.with_untracked(|feed| feed.as_ref().and_then(|feed| node_at(&nodes_of(&feed.state), w, h, x, y)));
+        if let Some(n) = hit {
+            focus_card(n);
+        }
+    };
+
     view! {
-        <div class="sw-stage">
+        <div class="sw-stage" on:click=on_click>
             <canvas node_ref=canvas_ref class="sw-canvas" role="img" aria-label=move || said.get()></canvas>
         </div>
+    }
+}
+
+/// Moves the focus to the card of member `n`, as the page has it.
+fn focus_card(n: u32) {
+    let Some(card) = web_sys::window().and_then(|window| window.document()).and_then(|document| document.get_element_by_id(&super::card_id(n))) else { return };
+    if let Ok(card) = card.dyn_into::<web_sys::HtmlElement>() {
+        let _ = card.focus();
     }
 }
 

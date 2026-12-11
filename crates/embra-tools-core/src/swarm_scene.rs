@@ -159,21 +159,7 @@ impl Scene {
         let before = std::mem::take(&mut self.nodes);
         self.phase = state.phase;
         self.epoch = state.epoch.as_ref().map(|epoch| epoch.name.clone()).unwrap_or_default();
-        self.nodes = state
-            .members
-            .iter()
-            .filter(|member| member.link != Link::Out)
-            .map(|member| Node {
-                n: member.n,
-                name: member.name.clone(),
-                leads: member.role == Role::Leader,
-                own: member.link == Link::Own,
-                link: member.link,
-                doing: member.doing,
-                paused: member.paused,
-                forked: member.forked,
-            })
-            .collect();
+        self.nodes = nodes_of(state);
         let here: Vec<u32> = self.nodes.iter().map(|node| node.n).collect();
         self.edges.retain(|edge| here.contains(&edge.a) && here.contains(&edge.b));
         self.pulses.retain(|pulse| here.contains(&pulse.from) && here.contains(&pulse.to));
@@ -322,6 +308,42 @@ impl Scene {
             carried
         )
     }
+}
+
+/// The picture's nodes of a state: each member that is in the epoch, in
+/// the order of their numbers.
+pub fn nodes_of(state: &Snapshot) -> Vec<Node> {
+    state
+        .members
+        .iter()
+        .filter(|member| member.link != Link::Out)
+        .map(|member| Node {
+            n: member.n,
+            name: member.name.clone(),
+            leads: member.role == Role::Leader,
+            own: member.link == Link::Own,
+            link: member.link,
+            doing: member.doing,
+            paused: member.paused,
+            forked: member.forked,
+        })
+        .collect()
+}
+
+/// The member whose node is at `(x, y)` in a stage of `width` by
+/// `height`, where [`place`] draws it: the nearest node whose circle holds
+/// the point. A stage under [`STAGE_MIN_W`] by [`STAGE_MIN_H`] draws no
+/// node, and has none to be at a point.
+pub fn node_at(nodes: &[Node], width: f64, height: f64, x: f64, y: f64) -> Option<u32> {
+    if width < STAGE_MIN_W || height < STAGE_MIN_H {
+        return None;
+    }
+    place(nodes, width, height)
+        .into_iter()
+        .map(|spot| (spot.n, (spot.x - x).hypot(spot.y - y), spot.r))
+        .filter(|(_, distance, r)| distance <= r)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(n, _, _)| n)
 }
 
 /// Where a node is drawn.
@@ -617,6 +639,37 @@ mod tests {
         let mut paused = working;
         paused.phase = Phase::Paused;
         assert!(!scene_of(&paused).animating(1_000.0, Fidelity::Full), "a paused epoch's picture rests");
+    }
+
+    /// A point on a node is that node's member, wherever the node is
+    /// placed and however large the epoch; a point beside every node, the
+    /// middle of an epoch nobody leads and a stage too small to draw in
+    /// are no member's. The nodes are the ones the scene draws.
+    #[test]
+    fn a_point_on_a_node_is_that_node_and_a_point_beside_them_is_none() {
+        for (width, height) in [(STAGE_MIN_W, STAGE_MIN_H), (520.0, 360.0), (1200.0, 700.0)] {
+            for count in 1..=16u32 {
+                let state = state((0..count).map(|n| member(n, &format!("m{n}"), Link::Up, Doing::Idle)).collect());
+                let nodes = nodes_of(&state);
+                assert_eq!(nodes, scene_of(&state).nodes, "the nodes are the scene's");
+                for spot in place(&nodes, width, height) {
+                    assert_eq!(node_at(&nodes, width, height, spot.x, spot.y), Some(spot.n), "{count} in {width}x{height}: the middle of {}", spot.n);
+                    assert_eq!(node_at(&nodes, width, height, spot.x + spot.r * 0.7, spot.y - spot.r * 0.7), Some(spot.n), "inside its circle");
+                    assert_ne!(node_at(&nodes, width, height, spot.x + spot.r + 1.0, spot.y), Some(spot.n), "beside it: {count} in {width}x{height}");
+                    assert_ne!(node_at(&nodes, width, height, spot.x, spot.y - spot.r - 1.0), Some(spot.n), "above it: {count} in {width}x{height}");
+                }
+                assert_eq!(node_at(&nodes, width, height, 0.0, 0.0), None, "a corner of {width}x{height}");
+            }
+        }
+        let nodes = nodes_of(&three());
+        for (width, height) in [(STAGE_MIN_W - 1.0, STAGE_MIN_H), (STAGE_MIN_W, STAGE_MIN_H - 1.0)] {
+            let spots = place(&nodes, width, height);
+            assert!(spots.iter().all(|spot| node_at(&nodes, width, height, spot.x, spot.y).is_none()), "a stage too small draws nothing: {width}x{height}");
+        }
+        let mut nobody_leads = three();
+        nobody_leads.members[0].role = Role::Member;
+        let nodes = nodes_of(&nobody_leads);
+        assert_eq!(node_at(&nodes, 600.0, 400.0, 300.0, 200.0), None, "the middle of an epoch nobody leads");
     }
 
     /// A page that was hidden draws the present when it is shown again.
