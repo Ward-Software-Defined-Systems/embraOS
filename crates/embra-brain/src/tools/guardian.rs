@@ -664,6 +664,7 @@ mod tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let args = serde_json::json!({"action": "invoke", "tool": PROBE, "input": input});
         let out = crate::tools::registry::dispatch("guardian_call", args, ctx).await?;
@@ -702,6 +703,7 @@ mod tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let args = serde_json::json!({"action": "invoke", "tool": WEBSOCKET, "input": input});
         let out = crate::tools::registry::dispatch("guardian_call", args, ctx).await?;

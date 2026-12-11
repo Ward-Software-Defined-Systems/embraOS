@@ -306,7 +306,8 @@ const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider
 /// The places the model's readers do not reach, by canonical path: the
 /// process tables (a service's command line and environment carry keys),
 /// STATE except the operator's drop-ins and four plain files, the
-/// database's own files, the backups on DATA (each a copy of STATE), and
+/// database's own files, the backups on DATA (each a copy of STATE), the
+/// swarm service's files on DATA (what other instances wrote, raw), and
 /// the workspace SSH key, the Wi-Fi passphrases as the supplicant is given
 /// them, and the display console's log and profile, which carry the web
 /// console's access token. `Some` names the rule.
@@ -319,6 +320,13 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     }
     if canonical.starts_with("/embra/data/backups") {
         return Some("the backups on DATA (they carry the operator's STATE)");
+    }
+    // The epoch's charter and logs, as the swarm service keeps them: what
+    // other instances wrote, raw. The intelligence reads an epoch through
+    // swarm_status and the blocks of a swarm turn, where another
+    // instance's text is shown as such.
+    if canonical.starts_with(embra_boot::swarm::DATA_DIR) {
+        return Some("the swarm service's own files (swarm_status shows the epoch)");
     }
     if canonical == Path::new("/embra/workspace/.ssh/id_ed25519") {
         return Some("the workspace SSH key");
@@ -647,6 +655,8 @@ mod read_tests {
             ("/embra/data/wardsondb/fjall/journal", "the database files"),
             ("/embra/data/backups", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/backups/2026-11-05_101200_manual/backup.tar.gz", "the backups on DATA (they carry the operator's STATE)"),
+            ("/embra/data/swarm", "the swarm service's own files (swarm_status shows the epoch)"),
+            ("/embra/data/swarm/3f9a1c2e77b00102030405060708090a/log/1.log", "the swarm service's own files (swarm_status shows the epoch)"),
             ("/embra/workspace/.ssh/id_ed25519", "the workspace SSH key"),
             ("/embra/state/network/wifi", "the operator's STATE partition"),
             ("/embra/state/web-console", "the operator's STATE partition"),

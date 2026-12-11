@@ -1136,6 +1136,7 @@ async fn run_request(
                                 // The memorize turn of a guided delete: what
                                 // it saves comes from the session it deletes.
                                 deleting_session: delete_exec.as_ref().map(|d| d.name.as_str()),
+                                swarm_turn: None,
                             };
                             // Operator-facing tool-execution indicator — rides
                             // on the existing Thinking signal via `current_tool`.

@@ -1587,6 +1587,7 @@ mod native_args_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let out = SshRemoteAdminArgs {
             target: "root@192.168.1.10 -oProxyCommand=id".into(),
@@ -1629,6 +1630,7 @@ mod native_args_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let out = SshRemoteAdminArgs { target: "root@gitlab.ops.wsds".into(), command: "true".into() }
             .run(ctx())

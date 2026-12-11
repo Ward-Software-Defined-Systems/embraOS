@@ -915,6 +915,7 @@ mod remember_tests {
                 trace: &trace,
                 turn_index: 0,
                 deleting_session: deleting,
+                swarm_turn: None,
             };
             let out = registry::dispatch("remember", json!({"content": "the cert refresh works #certs"}), ctx).await;
             assert!(out.is_ok(), "{out:?}");

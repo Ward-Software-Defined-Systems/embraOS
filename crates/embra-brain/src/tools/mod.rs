@@ -31,6 +31,7 @@ pub mod reminders;
 pub mod security;
 pub mod sessions;
 pub mod status;
+pub mod swarm;
 
 pub(crate) use memory::{remember_record, untag, Recorded};
 pub use reminders::{check_reminders, FiredReminder};

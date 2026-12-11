@@ -905,7 +905,7 @@ const KERNEL_LOG: &str = "kernel";
 /// `/embra/ephemeral/<name>.log`; embrad's own post-UI redirect writes
 /// `embrad.log`), and the kernel's log. The tool validates against this
 /// list and NEVER takes a path, so the carve-out below cannot traverse.
-const SYSTEM_LOG_SERVICES: [&str; 8] = [
+const SYSTEM_LOG_SERVICES: [&str; 9] = [
     "embra-brain",
     "embrad",
     "wardsondb",
@@ -913,6 +913,10 @@ const SYSTEM_LOG_SERVICES: [&str; 8] = [
     "embra-apid",
     "embra-web",
     "embra-console",
+    // The swarm service's (embraOS-Epoch-Swarm, experimental): embrad
+    // opens its log under the same name as a service's
+    // (`embra_boot::swarm::LOG_PATH`).
+    embra_boot::swarm::SERVICE_NAME,
     KERNEL_LOG,
 ];
 
@@ -1133,7 +1137,7 @@ async fn system_logs(service: Option<&str>, lines: Option<u32>, filter: Option<&
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_logs",
-    description = "Read the tail of a service's log from the ephemeral tmpfs (/embra/ephemeral/<service>.log), or of the kernel's own log — the OS's own journals, for self-diagnostics. service: embra-brain (default) | embrad | wardsondb | embra-trustd | embra-apid | embra-web | embra-console | kernel. lines: tail count, default 200, max 2000. filter: case-insensitive substring applied per line before the tail cut. The brain log carries the auto-enrichment funnel lines (candidates_*), kg::traversal saturation lines, knowledge_seed heals, and wardsondb slow-query warns. kernel is the kernel's ring buffer as dmesg shows it (the boot, the drivers and their firmware, USB and disk events, the microcode revision), which no console shows since the machine boots quiet; a line of level warning or worse carries its level after the timestamp (warn:, err:, crit:, alert:, emerg:). Logs reset at boot and at service restarts; on very large files only the final 512 KiB window is scanned."
+    description = "Read the tail of a service's log from the ephemeral tmpfs (/embra/ephemeral/<service>.log), or of the kernel's own log — the OS's own journals, for self-diagnostics. service: embra-brain (default) | embrad | wardsondb | embra-trustd | embra-apid | embra-web | embra-console | embra-swarmd | kernel. lines: tail count, default 200, max 2000. filter: case-insensitive substring applied per line before the tail cut. The brain log carries the auto-enrichment funnel lines (candidates_*), kg::traversal saturation lines, knowledge_seed heals, and wardsondb slow-query warns. kernel is the kernel's ring buffer as dmesg shows it (the boot, the drivers and their firmware, USB and disk events, the microcode revision), which no console shows since the machine boots quiet; a line of level warning or worse carries its level after the timestamp (warn:, err:, crit:, alert:, emerg:). Logs reset at boot and at service restarts; on very large files only the final 512 KiB window is scanned."
 )]
 pub struct SystemLogsArgs {
     /// Service log to read, or kernel for the kernel's log. Default embra-brain.

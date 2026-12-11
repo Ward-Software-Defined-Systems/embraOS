@@ -577,6 +577,7 @@ pub async fn check_crons(db: &WardsonDbClient, config_tz: &str) -> Vec<CronFired
             trace: &cron_trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let seq = crate::tool_calls::next_seq();
         let started = std::time::Instant::now();

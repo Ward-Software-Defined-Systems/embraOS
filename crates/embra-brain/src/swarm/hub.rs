@@ -1,0 +1,1001 @@
+//! The hub: the one place in the brain that holds the swarm's state.
+//!
+//! The loop that talks to the swarm service folds what it is told into the
+//! hub; the tools, the runner and `/swarm` read it and ask the service
+//! through it. The hub's own state is under one lock that is never held
+//! across an await; what waits (a swarm turn for work, `swarm_await` for
+//! an answer) waits on the hub's stir and looks again.
+//!
+//! One hub a brain, installed once ([`install`]); a brain without one (a
+//! test, a development run before the loop starts) has no swarm, and every
+//! tool says so.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use embra_boot::swarm::Status;
+use embra_common::proto::swarm as wire;
+use embra_swarm::frame as rules;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+
+use super::budget::HourlyBudget;
+use super::view::{Asked, View};
+use super::{MsgId, Off, Pause, Role, Standing, frame, standing_of};
+use embra_tools_core::swarm as page;
+
+/// The swarm service, as the brain asks it. The loop's implementation is
+/// the gRPC client on loopback; a test has its own.
+#[async_trait::async_trait]
+pub(crate) trait Link: Send + Sync {
+    /// One message of the work.
+    async fn send(&self, request: wire::SendRequest) -> Result<wire::SendReply, String>;
+    /// An act of the operator's, or of the leader's intelligence.
+    async fn control(&self, request: wire::ControlRequest) -> Result<wire::ControlReply, String>;
+    /// Entries of the epoch's logs, whole.
+    async fn read(&self, request: wire::ReadRequest) -> Result<wire::ReadReply, String>;
+    /// Says something on the brain's stream to the service: what it is,
+    /// what it does, what it took. `false` when the stream is down.
+    fn tell(&self, up: wire::BrainUp) -> bool;
+}
+
+/// One message of the work that the service handed over for this instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Arrival {
+    pub id: MsgId,
+    pub kind: String,
+    pub from: u32,
+    pub from_name: String,
+    pub to: Vec<u32>,
+    pub re: Option<MsgId>,
+    pub body: String,
+    /// The frame it was written under.
+    pub frame_version: u32,
+}
+
+impl Arrival {
+    pub(crate) fn of(delivery: wire::Delivery) -> Option<Self> {
+        let at = delivery.at?;
+        let body = delivery.body?;
+        Some(Arrival {
+            id: MsgId::of(&at),
+            kind: body.kind,
+            from: body.author,
+            from_name: delivery.author,
+            to: body.to,
+            re: body.re.as_ref().map(MsgId::of),
+            body: String::from_utf8_lossy(&body.payload).into_owned(),
+            frame_version: body.frame_version,
+        })
+    }
+}
+
+/// How many acknowledged arrivals are kept for an answer that is waited
+/// for after it came.
+const KEPT_MAX: usize = 64;
+
+/// What `swarm_status` shows of one message at most, in characters; the
+/// whole text is read by its id.
+pub(crate) const LISTED_SHOWN: usize = 2048;
+/// One message read whole: what a tool result holds of it at most.
+pub(crate) const WHOLE_SHOWN: usize = 256 << 10;
+
+struct Inner {
+    /// embrad's record of the service; `None` on a machine without embrad.
+    status: Option<Status>,
+    /// What the service last said; `None` while the brain's stream is down.
+    view: Option<View>,
+    link: Option<Arc<dyn Link>>,
+    /// This instance's operator paused its swarm turns.
+    paused_here: bool,
+    /// Handed over and not acknowledged, oldest first.
+    owed: Vec<Arrival>,
+    /// Read by the running turn through `swarm_await`: acknowledged when
+    /// that turn is saved.
+    read: BTreeSet<MsgId>,
+    /// The newest arrivals that were acknowledged.
+    kept: VecDeque<Arrival>,
+    budget: HourlyBudget,
+    /// The machines named for the epoch that is formed next.
+    invites: Vec<String>,
+    /// The frame the intelligence drafted for the epoch that is being
+    /// formed here; `Some` only while a draft is taken.
+    drafted: Option<Option<wire::Frame>>,
+    /// What this instance's intelligence sent in the running turn, with
+    /// what each answers.
+    sent: Vec<(MsgId, Option<MsgId>)>,
+}
+
+pub(crate) struct Hub {
+    inner: Mutex<Inner>,
+    standing: watch::Sender<Standing>,
+    /// Stirred when something arrived or the standing moved.
+    stir: Notify,
+}
+
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+
+/// The brain's hub, once the swarm's loop was started.
+pub(crate) fn hub() -> Option<Arc<Hub>> {
+    HUB.get().cloned()
+}
+
+/// Makes `hub` the brain's. A second call keeps the first.
+#[cfg_attr(test, expect(dead_code, reason = "the swarm's loop installs the brain's hub; a test hands its own hub to what it tests, and installs none for the tests beside it"))]
+pub(crate) fn install(hub: Arc<Hub>) {
+    let _ = HUB.set(hub);
+}
+
+/// What a wait for answers came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waited {
+    pub arrived: Vec<Arrival>,
+    pub waiting_for: Vec<MsgId>,
+    pub timed_out: bool,
+}
+
+impl Hub {
+    pub(crate) fn new() -> Arc<Self> {
+        let (standing, _) = watch::channel(Standing::Off(Off::Away("the swarm service does not answer".to_string())));
+        Arc::new(Hub {
+            inner: Mutex::new(Inner {
+                status: None,
+                view: None,
+                link: None,
+                paused_here: false,
+                owed: Vec::new(),
+                read: BTreeSet::new(),
+                kept: VecDeque::new(),
+                budget: HourlyBudget::new(0),
+                invites: Vec::new(),
+                drafted: None,
+                sent: Vec::new(),
+            }),
+            standing,
+            stir: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Says the standing again after something it rests on moved, and
+    /// stirs whoever waits.
+    fn moved(&self, inner: &mut Inner) {
+        let standing = standing_of(inner.status.as_ref(), inner.view.as_ref().map(View::said), inner.paused_here);
+        if let Some(epoch) = inner.view.as_ref().and_then(|view| view.epoch.as_ref()) {
+            inner.budget.set_max(epoch.bound);
+        }
+        self.standing.send_if_modified(|held| {
+            let changed = *held != standing;
+            if changed {
+                *held = standing;
+            }
+            changed
+        });
+        self.stir.notify_waiters();
+    }
+
+    pub(crate) fn standing(&self) -> Standing {
+        self.standing.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Standing> {
+        self.standing.subscribe()
+    }
+
+    /// Waits until the hub is stirred. Whoever waits looks first, then
+    /// waits, then looks again: a stir between the look and the wait is
+    /// not lost, since the waiter is registered before it looks
+    /// ([`Self::stirred`]).
+    pub(crate) fn stirred(&self) -> tokio::sync::futures::Notified<'_> {
+        self.stir.notified()
+    }
+
+    // ----- what embrad and the service say
+
+    /// embrad's record of the service, as the loop last read it.
+    pub(crate) fn set_status(&self, status: Option<Status>) {
+        let mut inner = self.lock();
+        if inner.status != status {
+            inner.status = status;
+            self.moved(&mut inner);
+        }
+    }
+
+    /// The operator's own pause of this instance's swarm turns.
+    pub(crate) fn set_paused_here(&self, paused: bool) {
+        let mut inner = self.lock();
+        if inner.paused_here != paused {
+            inner.paused_here = paused;
+            self.moved(&mut inner);
+        }
+    }
+
+    pub(crate) fn paused_here(&self) -> bool {
+        self.lock().paused_here
+    }
+
+    /// The brain's stream to the service is up.
+    pub(crate) fn up(&self, link: Arc<dyn Link>) {
+        let mut inner = self.lock();
+        inner.link = Some(link);
+    }
+
+    /// The stream is down: nothing the service said holds any more, and
+    /// what it handed over will be handed over again.
+    pub(crate) fn down(&self) {
+        let mut inner = self.lock();
+        inner.link = None;
+        inner.view = None;
+        inner.owed.clear();
+        inner.read.clear();
+        self.moved(&mut inner);
+    }
+
+    /// One message of the service's on the brain's stream. What it asks of
+    /// the brain beyond the hub's own state is handed back.
+    pub(crate) fn told(&self, down: wire::BrainDown) -> Option<Asked> {
+        let mut inner = self.lock();
+        let asked = match down.down? {
+            wire::brain_down::Down::Snapshot(snapshot) => {
+                inner.view = Some(View::of(snapshot));
+                None
+            }
+            wire::brain_down::Down::Event(event) => inner.view.as_mut().and_then(|view| view.apply(event)),
+            wire::brain_down::Down::Delivery(delivery) => {
+                if let Some(arrival) = Arrival::of(delivery)
+                    && !inner.owed.iter().any(|held| held.id == arrival.id)
+                {
+                    inner.owed.push(arrival);
+                }
+                None
+            }
+            wire::brain_down::Down::Withdrawn(at) => {
+                let id = MsgId::of(&at);
+                inner.owed.retain(|held| held.id != id);
+                inner.read.remove(&id);
+                None
+            }
+        };
+        self.moved(&mut inner);
+        asked
+    }
+
+    /// The service's word, read under the lock.
+    pub(crate) fn with_view<R>(&self, read: impl FnOnce(&View) -> R) -> Option<R> {
+        self.lock().view.as_ref().map(read)
+    }
+
+    pub(crate) fn link(&self) -> Option<Arc<dyn Link>> {
+        self.lock().link.clone()
+    }
+
+    // ----- the bound
+
+    /// The swarm turns counted within the last hour, and the bound.
+    pub(crate) fn turns(&self, now: Instant) -> (u32, u32) {
+        let mut inner = self.lock();
+        (inner.budget.used(now), inner.budget.max())
+    }
+
+    /// Counts a swarm turn that starts now, when the hour has room.
+    pub(crate) fn take_turn(&self, now: Instant) -> bool {
+        self.lock().budget.take(now)
+    }
+
+    /// When the next swarm turn may start; `None` when one may now.
+    pub(crate) fn next_slot(&self, now: Instant) -> Option<Instant> {
+        self.lock().budget.next_free(now)
+    }
+
+    // ----- what arrived
+
+    /// What was handed over and is not acknowledged, oldest first.
+    pub(crate) fn owed(&self) -> Vec<Arrival> {
+        self.lock().owed.clone()
+    }
+
+    /// The brain took these: the service is told, and they are owed no
+    /// more. The newest stay at hand for an answer that is asked about
+    /// after it came.
+    pub(crate) fn ack(&self, ids: &[MsgId]) {
+        let mut inner = self.lock();
+        let link = inner.link.clone();
+        for id in ids {
+            let Some(at) = inner.owed.iter().position(|held| held.id == *id) else { continue };
+            let arrival = inner.owed.remove(at);
+            inner.read.remove(id);
+            inner.kept.push_back(arrival);
+            if inner.kept.len() > KEPT_MAX {
+                inner.kept.pop_front();
+            }
+            if let Some(link) = &link {
+                link.tell(wire::BrainUp { up: Some(wire::brain_up::Up::Ack(id.to_ref())) });
+            }
+        }
+    }
+
+    /// A turn is over. What it read through `swarm_await` is acknowledged
+    /// when it was saved, and is read again by a later turn when it was
+    /// not; what it sent is forgotten either way.
+    pub(crate) fn turn_over(&self, saved: bool) {
+        let read: Vec<MsgId> = {
+            let mut inner = self.lock();
+            inner.sent.clear();
+            std::mem::take(&mut inner.read).into_iter().collect()
+        };
+        if saved {
+            self.ack(&read);
+        }
+    }
+
+    /// What this instance's intelligence sent in the running turn, with
+    /// what each answers.
+    pub(crate) fn sent_in_turn(&self) -> Vec<(MsgId, Option<MsgId>)> {
+        self.lock().sent.clone()
+    }
+
+    pub(crate) fn note_sent(&self, id: MsgId, re: Option<MsgId>) {
+        self.lock().sent.push((id, re));
+    }
+
+    // ----- forming
+
+    /// The machines named for the epoch that is formed next.
+    pub(crate) fn invites(&self) -> Vec<String> {
+        self.lock().invites.clone()
+    }
+
+    pub(crate) fn set_invites(&self, invites: Vec<String>) {
+        self.lock().invites = invites;
+    }
+
+    /// A draft of the epoch's first frame is taken from now on: the
+    /// kickoff turn of an epoch that is being formed here runs.
+    pub(crate) fn begin_draft(&self) {
+        self.lock().drafted = Some(None);
+    }
+
+    /// The frame that was drafted, and no draft is taken any more.
+    pub(crate) fn end_draft(&self) -> Option<wire::Frame> {
+        self.lock().drafted.take().flatten()
+    }
+
+    /// Takes `frame` as the draft, when one is taken.
+    pub(crate) fn draft(&self, frame: wire::Frame) -> bool {
+        let mut inner = self.lock();
+        match &mut inner.drafted {
+            Some(held) => {
+                *held = Some(frame);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn drafting(&self) -> bool {
+        self.lock().drafted.is_some()
+    }
+
+    // ----- what the tools read
+
+    /// The epoch as `swarm_status` shows it: all of it, or one section.
+    /// The error names the sections.
+    pub(crate) fn status(&self, section: Option<&str>, limit: usize, now: Instant) -> Result<Option<Value>, String> {
+        const SECTIONS: [&str; 6] = ["epoch", "members", "tasks", "frame", "messages", "findings"];
+        if let Some(section) = section
+            && !SECTIONS.contains(&section)
+        {
+            return Err(format!("section is one of {}; \"{}\" is none of them", SECTIONS.join(", "), super::texts::shown(section, 40)));
+        }
+        let standing = self.standing();
+        let mut inner = self.lock();
+        let used = inner.budget.used(now);
+        let Some(view) = inner.view.as_ref().filter(|view| view.epoch.is_some()) else { return Ok(None) };
+        let all = status_of(view, &standing, used, limit);
+        Ok(Some(match section {
+            Some(section) => json!({ section: all[section] }),
+            None => all,
+        }))
+    }
+
+    /// Answers to `ids`, each a message of another member's that names
+    /// one of them, as far as they are here: an arrival with its whole
+    /// text, or an entry of the log with the start of it.
+    fn answers(inner: &mut Inner, ids: &[MsgId]) -> (Vec<Arrival>, Vec<MsgId>) {
+        let (mut found, mut missing) = (Vec::new(), Vec::new());
+        for id in ids {
+            let arrived = inner.owed.iter().chain(inner.kept.iter()).find(|arrival| arrival.re == Some(*id) && !expects_answer(inner.view.as_ref(), &arrival.kind)).cloned();
+            let answer = arrived.or_else(|| {
+                let view = inner.view.as_ref()?;
+                let entry = view.answer_to(*id)?;
+                (!expects_answer(Some(view), &entry.kind)).then(|| listed_as_arrival(view, entry))?
+            });
+            match answer {
+                Some(answer) => {
+                    if inner.owed.iter().any(|held| held.id == answer.id) {
+                        inner.read.insert(answer.id);
+                    }
+                    found.push(answer);
+                }
+                None => missing.push(*id),
+            }
+        }
+        (found, missing)
+    }
+
+    /// The oldest arrival nobody read that answers a message of this
+    /// instance's or is a finding.
+    fn next_unread(inner: &mut Inner) -> Option<Arrival> {
+        let me = inner.view.as_ref()?.me();
+        let view = inner.view.as_ref();
+        let next = inner
+            .owed
+            .iter()
+            .find(|arrival| !inner.read.contains(&arrival.id) && !expects_answer(view, &arrival.kind) && (arrival.re.is_some_and(|re| re.author == me) || arrival.kind == rules::FINDING))
+            .cloned()?;
+        inner.read.insert(next.id);
+        Some(next)
+    }
+
+    /// Waits for answers to `ids`, or without ids for the next message
+    /// that answers one of this instance's or is a finding, until
+    /// `deadline`. Work that starts a turn of its own is never returned.
+    /// `None`: this instance is in no epoch that runs.
+    pub(crate) async fn wait(&self, ids: &[MsgId], deadline: tokio::time::Instant) -> Option<Waited> {
+        loop {
+            // Registered before the look, so that a stir between the look
+            // and the wait wakes this.
+            let stirred = self.stirred();
+            tokio::pin!(stirred);
+            stirred.as_mut().enable();
+            {
+                self.standing().running()?;
+                let mut inner = self.lock();
+                if ids.is_empty() {
+                    if let Some(next) = Self::next_unread(&mut inner) {
+                        return Some(Waited { arrived: vec![next], waiting_for: Vec::new(), timed_out: false });
+                    }
+                } else {
+                    let (arrived, waiting_for) = Self::answers(&mut inner, ids);
+                    if waiting_for.is_empty() {
+                        return Some(Waited { arrived, waiting_for, timed_out: false });
+                    }
+                }
+            }
+            if tokio::time::timeout_at(deadline, stirred).await.is_err() {
+                let mut inner = self.lock();
+                let (arrived, waiting_for) = if ids.is_empty() { (Vec::new(), Vec::new()) } else { Self::answers(&mut inner, ids) };
+                return Some(Waited { arrived, waiting_for, timed_out: true });
+            }
+        }
+    }
+}
+
+/// How long `swarm_await` waits when the call names no time, and at most:
+/// the dispatcher's limit for one tool call, less the time to say what ran
+/// out.
+pub(crate) const AWAIT_DEFAULT: Duration = Duration::from_secs(300);
+pub(crate) const AWAIT_LIMIT: Duration = crate::tools::registry::MAX_TOOL_DURATION.saturating_sub(Duration::from_secs(30));
+
+fn expects_answer(view: Option<&View>, kind: &str) -> bool {
+    let empty = wire::Frame::default();
+    rules::rule(view.map_or(&empty, |view| &view.frame), kind).is_some_and(|rule| rule.expects_answer)
+}
+
+/// An entry of the log as an arrival: the start of its text.
+fn listed_as_arrival(view: &View, entry: &wire::WireEntry) -> Option<Arrival> {
+    let at = entry.at.as_ref()?;
+    let mut body = String::from_utf8_lossy(&entry.preview).into_owned();
+    if entry.bytes as usize > entry.preview.len() {
+        body.push_str(&format!("\n[cut here: the message is {} bytes; swarm_status with id \"{}\" shows it whole]", entry.bytes, MsgId::of(at)));
+    }
+    Some(Arrival { id: MsgId::of(at), kind: entry.kind.clone(), from: at.author, from_name: view.name_of(at.author), to: entry.to.clone(), re: entry.re.as_ref().map(MsgId::of), body, frame_version: view.frame.version })
+}
+
+/// One entry of the log as `swarm_status` lists it.
+fn listed(view: &View, entry: &wire::WireEntry) -> Value {
+    let at = entry.at.as_ref().map(MsgId::of);
+    let text = page::shown_block(&String::from_utf8_lossy(&entry.preview), LISTED_SHOWN);
+    let mut row = json!({
+        "id": at.map(|id| id.to_string()),
+        "kind": entry.kind,
+        "from": at.map(|id| view.name_of(id.author)),
+        "to": view.to_of(&entry.to),
+        "body": text.text,
+    });
+    if let Some(re) = entry.re.as_ref().map(MsgId::of) {
+        row["in_reply_to"] = json!(re.to_string());
+    }
+    if text.cut || entry.bytes > entry.preview.len() as u64 {
+        row["cut"] = json!(format!("the message is {} bytes: swarm_status with this id shows it whole", entry.bytes));
+    }
+    row
+}
+
+/// A task the leader gave out, and what became of it.
+pub(crate) struct TaskRow {
+    pub id: MsgId,
+    pub to: Vec<u32>,
+    /// `waiting`, `reported` or `declined`.
+    pub state: &'static str,
+    pub answer: Option<MsgId>,
+}
+
+/// The tasks among the entries kept, oldest first.
+pub(crate) fn tasks_of(view: &View) -> Vec<TaskRow> {
+    view.work()
+        .filter(|entry| entry.kind == rules::TASK)
+        .filter_map(|task| {
+            let id = MsgId::of(task.at.as_ref()?);
+            let answer = view.work().find(|entry| entry.re.as_ref().map(MsgId::of) == Some(id) && (entry.kind == rules::REPORT || entry.kind == rules::DECLINE));
+            let state = match answer.map(|entry| entry.kind.as_str()) {
+                Some(rules::REPORT) => "reported",
+                Some(_) => "declined",
+                None => "waiting",
+            };
+            Some(TaskRow { id, to: task.to.clone(), state, answer: answer.and_then(|entry| entry.at.as_ref()).map(MsgId::of) })
+        })
+        .collect()
+}
+
+/// The epoch's state in a few words.
+fn state_words(view: &View, standing: &Standing) -> String {
+    let epoch = view.epoch.as_ref();
+    match standing {
+        Standing::Running(_) => "running".to_string(),
+        Standing::Paused(_, Pause::Epoch) => "paused by the leader".to_string(),
+        Standing::Paused(_, Pause::Here) => "running; this instance's swarm turns are paused by its operator".to_string(),
+        Standing::Ended(_) => match epoch {
+            Some(epoch) if epoch.left && epoch.end() == wire::Outcome::Unspecified => "this instance is no member of it any more".to_string(),
+            Some(epoch) => {
+                let how = match epoch.end() {
+                    wire::Outcome::Satisfied => "ended: satisfied",
+                    wire::Outcome::Broken => "ended: broken",
+                    wire::Outcome::Voided => "ended: voided by an operator",
+                    wire::Outcome::Unspecified => "ended",
+                };
+                if epoch.reason.is_empty() { how.to_string() } else { format!("{how} ({})", page::shown(&epoch.reason, 400).text) }
+            }
+            None => "ended".to_string(),
+        },
+        Standing::Off(_) | Standing::Idle | Standing::Forming | Standing::Invited => "none".to_string(),
+    }
+}
+
+fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value {
+    let Some(epoch) = view.epoch.as_ref() else { return Value::Null };
+    let role = |leads: bool| if leads { Role::Leader } else { Role::Member };
+    let members: Vec<Value> = view
+        .members
+        .iter()
+        .map(|row| {
+            let state = match row.link() {
+                wire::MemberLink::Own => "this instance",
+                wire::MemberLink::Up => "up",
+                wire::MemberLink::Lost => "not heard",
+                wire::MemberLink::Out => "out",
+            };
+            let brain = match row.brain() {
+                wire::BrainState::Away => "away",
+                wire::BrainState::Idle => "idle",
+                wire::BrainState::Turn | wire::BrainState::Tool => "in a turn",
+            };
+            let mut member = json!({ "name": row.name, "role": role(row.leads), "state": state });
+            if row.link() != wire::MemberLink::Out {
+                member["intelligence"] = json!(if row.paused { "paused by its operator" } else { brain });
+            }
+            member
+        })
+        .collect();
+    let tasks: Vec<Value> = tasks_of(view)
+        .into_iter()
+        .map(|task| {
+            let mut row = json!({ "id": task.id.to_string(), "to": view.to_of(&task.to), "state": task.state });
+            if let Some(answer) = task.answer {
+                row["answer"] = json!(answer.to_string());
+            }
+            row
+        })
+        .collect();
+    let newest = |findings: bool| -> Vec<Value> {
+        let mut rows: Vec<Value> = view.work().rev().filter(|entry| (entry.kind == rules::FINDING) == findings).take(limit).map(|entry| listed(view, entry)).collect();
+        rows.reverse();
+        rows
+    };
+    json!({
+        "epoch": {
+            "id": super::epoch_id(&epoch.id),
+            "name": epoch.name,
+            "goal": epoch.goal,
+            "state": state_words(view, standing),
+            "role": view.role(),
+            "leader": view.name_of(epoch.leader),
+            "bound": epoch.bound,
+            "turns_this_hour": used,
+        },
+        "members": members,
+        "tasks": tasks,
+        "frame": frame::as_json(&view.frame),
+        "messages": newest(false),
+        "findings": newest(true),
+    })
+}
+
+/// One message read whole from the service, as `swarm_status` shows it.
+pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
+    let body = read.body.as_ref()?;
+    let id = MsgId { author: body.author, seq: body.seq };
+    let text = page::shown_block(&String::from_utf8_lossy(&body.payload), WHOLE_SHOWN);
+    let mut row = json!({
+        "id": id.to_string(),
+        "kind": body.kind,
+        "from": view.name_of(body.author),
+        "to": view.to_of(&body.to),
+        "body": text.text,
+    });
+    if let Some(re) = body.re.as_ref().map(MsgId::of) {
+        row["in_reply_to"] = json!(re.to_string());
+    }
+    if text.cut {
+        row["cut"] = json!(format!("the message is {} bytes; its first {WHOLE_SHOWN} characters are shown", text.bytes));
+    }
+    if !read.refused.is_empty() {
+        row["not_in_effect"] = json!(read.refused);
+    } else if !read.judged {
+        row["not_in_effect"] = json!("it is not judged yet");
+    }
+    Some(row)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A stand-in for the service: it records what it is asked and
+    /// answers what the test says.
+    #[derive(Default)]
+    pub(crate) struct FakeLink {
+        pub sent: Mutex<Vec<wire::SendRequest>>,
+        pub controls: Mutex<Vec<wire::ControlRequest>>,
+        pub told: Mutex<Vec<wire::BrainUp>>,
+        /// What the next `send` is refused with, when it is.
+        pub refuse: Mutex<Option<String>>,
+        /// The entries `read` answers with.
+        pub entries: Mutex<Vec<wire::ReadEntry>>,
+        /// The service does not answer.
+        pub away: Mutex<bool>,
+        pub next_seq: Mutex<u64>,
+        pub me: u32,
+    }
+
+    impl FakeLink {
+        pub(crate) fn new(me: u32) -> Arc<Self> {
+            Arc::new(FakeLink { me, next_seq: Mutex::new(100), ..Default::default() })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Link for FakeLink {
+        async fn send(&self, request: wire::SendRequest) -> Result<wire::SendReply, String> {
+            if *self.away.lock().unwrap() {
+                return Err("the swarm service does not answer".to_string());
+            }
+            if let Some(refused) = self.refuse.lock().unwrap().take() {
+                return Ok(wire::SendReply { at: None, refused });
+            }
+            self.sent.lock().unwrap().push(request);
+            let mut seq = self.next_seq.lock().unwrap();
+            *seq += 1;
+            Ok(wire::SendReply { at: Some(wire::EntryRef { author: self.me, seq: *seq }), refused: String::new() })
+        }
+
+        async fn control(&self, request: wire::ControlRequest) -> Result<wire::ControlReply, String> {
+            if *self.away.lock().unwrap() {
+                return Err("the swarm service does not answer".to_string());
+            }
+            if let Some(refused) = self.refuse.lock().unwrap().take() {
+                return Ok(wire::ControlReply { ok: false, message: refused, at: None });
+            }
+            self.controls.lock().unwrap().push(request);
+            let mut seq = self.next_seq.lock().unwrap();
+            *seq += 1;
+            Ok(wire::ControlReply { ok: true, message: "done".to_string(), at: Some(wire::EntryRef { author: self.me, seq: *seq }) })
+        }
+
+        async fn read(&self, request: wire::ReadRequest) -> Result<wire::ReadReply, String> {
+            let entries = self.entries.lock().unwrap().iter().filter(|entry| entry.body.as_ref().is_some_and(|body| body.author == request.author && body.seq >= request.from_seq && body.seq <= request.to_seq)).cloned().collect();
+            Ok(wire::ReadReply { entries, head: 0 })
+        }
+
+        fn tell(&self, up: wire::BrainUp) -> bool {
+            self.told.lock().unwrap().push(up);
+            true
+        }
+    }
+
+    /// A hub in the epoch of `view::test_support::running`, as member `me`.
+    pub(crate) fn hub_in_epoch(me: u32) -> (Arc<Hub>, Arc<FakeLink>) {
+        let hub = Hub::new();
+        let link = FakeLink::new(me);
+        hub.up(link.clone());
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(crate::swarm::view::test_support::running(me))) });
+        (hub, link)
+    }
+
+    pub(crate) fn delivery(author: u32, seq: u64, name: &str, kind: &str, to: &[u32], re: Option<(u32, u64)>, text: &str) -> wire::BrainDown {
+        wire::BrainDown {
+            down: Some(wire::brain_down::Down::Delivery(wire::Delivery {
+                at: Some(wire::EntryRef { author, seq }),
+                body: Some(wire::EnvelopeBody { author, seq, kind: kind.into(), to: to.to_vec(), re: re.map(|(author, seq)| wire::EntryRef { author, seq }), payload: text.as_bytes().to_vec(), ..Default::default() }),
+                author: name.into(),
+            })),
+        }
+    }
+
+    pub(crate) fn event(seq: u64, change: wire::watch_event::Change) -> wire::BrainDown {
+        wire::BrainDown { down: Some(wire::brain_down::Down::Event(crate::swarm::view::test_support::event(seq, change))) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::swarm::view::test_support::{entry, running};
+    use crate::swarm::Place;
+    use embra_boot::swarm::ServiceState;
+    use wire::watch_event::Change;
+
+    fn place(role: Role) -> Place {
+        Place { epoch: "3f9a1c2e77b0".to_string(), role }
+    }
+
+    /// The hub's standing is off until the service's stream is up, follows
+    /// what the service then says, the operator's own pause and embrad's
+    /// record, and is off again when the stream goes down: with it goes
+    /// everything the service said, and what it had handed over, which it
+    /// hands over again.
+    #[tokio::test]
+    async fn the_hubs_standing_follows_the_stream_and_what_it_carries() {
+        let hub = Hub::new();
+        let mut seen = hub.subscribe();
+        assert_eq!(hub.standing(), Standing::Off(Off::Away("the swarm service does not answer".to_string())));
+        assert!(hub.status(None, 20, Instant::now()).unwrap().is_none() && hub.link().is_none());
+
+        hub.set_status(Some(Status::of(ServiceState::Running)));
+        assert_eq!(hub.standing(), Standing::Off(Off::Away("the swarm service is starting".to_string())));
+        let link = FakeLink::new(1);
+        hub.up(link.clone());
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(1))) });
+        assert_eq!(hub.standing(), Standing::Running(place(Role::Member)));
+        assert!(seen.has_changed().unwrap());
+        seen.mark_unchanged();
+        assert_eq!(hub.turns(Instant::now()), (0, 20), "the bound is the epoch's");
+
+        hub.set_paused_here(true);
+        assert_eq!(hub.standing(), Standing::Paused(place(Role::Member), Pause::Here));
+        hub.set_paused_here(true);
+        assert!(hub.paused_here());
+        hub.set_paused_here(false);
+        assert!(!hub.paused_here());
+        hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Read K7."));
+        assert_eq!(hub.owed().len(), 1);
+        hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Read K7."));
+        assert_eq!(hub.owed().len(), 1, "handed over twice, owed once");
+
+        hub.set_status(Some(Status::of(ServiceState::Off)));
+        assert_eq!(hub.standing(), Standing::Off(Off::Switched), "embrad's word comes first");
+        hub.set_status(Some(Status::of(ServiceState::Running)));
+        hub.down();
+        assert_eq!(hub.standing(), Standing::Off(Off::Away("the swarm service is starting".to_string())));
+        assert!(hub.owed().is_empty() && hub.link().is_none() && hub.with_view(|_| ()).is_none());
+    }
+
+    /// What the service hands over is owed until the brain says it took
+    /// it; the service is told then, once for each, and what was withdrawn
+    /// is owed no more without a word.
+    #[tokio::test]
+    async fn an_arrival_is_owed_until_it_is_acknowledged_and_the_service_is_told() {
+        let (hub, link) = hub_in_epoch(1);
+        hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Read K7."));
+        hub.told(delivery(2, 3, "cirrus", "finding", &[], None, "The cold shelf has no index."));
+        hub.told(delivery(0, 8, "atlas", "task", &[1], None, "Then K8."));
+        let owed = hub.owed();
+        assert_eq!(owed.iter().map(|a| a.id.to_string()).collect::<Vec<_>>(), ["0.7", "2.3", "0.8"]);
+        assert_eq!((owed[0].from_name.as_str(), owed[0].kind.as_str(), owed[0].body.as_str(), owed[0].to.as_slice(), owed[0].re), ("atlas", "task", "Read K7.", &[1u32][..], None));
+
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Withdrawn(wire::EntryRef { author: 0, seq: 8 })) });
+        assert_eq!(hub.owed().len(), 2, "an entry that is not in effect after all");
+        hub.ack(&[MsgId { author: 0, seq: 7 }, MsgId { author: 9, seq: 9 }]);
+        assert_eq!(hub.owed().iter().map(|a| a.id.to_string()).collect::<Vec<_>>(), ["2.3"]);
+        let told = link.told.lock().unwrap().clone();
+        assert_eq!(told, [wire::BrainUp { up: Some(wire::brain_up::Up::Ack(wire::EntryRef { author: 0, seq: 7 })) }], "the one that was owed, and no other");
+    }
+
+    /// `swarm_status`'s picture of the epoch: the epoch with its state and
+    /// the bound's use, the members, the tasks with what became of each,
+    /// the frame, and the newest messages and findings apart. A section is
+    /// one of the six.
+    #[tokio::test]
+    async fn the_status_shows_the_epoch_its_members_its_tasks_and_the_newest_messages() {
+        let (hub, _link) = hub_in_epoch(0);
+        for (seq, change) in [
+            (11, entry(0, 3, "task", &[1], None, "Read K7 and list its gaps.")),
+            (12, entry(0, 4, "task", &[2], None, "Read K8.")),
+            (13, entry(1, 2, "report", &[0], Some((0, 3)), "K7 has two gaps.")),
+            (14, entry(2, 1, "finding", &[], None, "The cold shelf has no index.")),
+            (15, entry(0, 5, "task", &[1], None, "Read K9.")),
+            (16, entry(1, 3, "decline", &[0], Some((0, 5)), "My soul keeps K9 closed.")),
+        ] {
+            hub.told(event(seq, Change::Entry(change)));
+        }
+        let now = Instant::now();
+        assert!(hub.take_turn(now));
+        assert_eq!(hub.next_slot(now), None, "one of twenty turns is used: the next may start now");
+        let all = hub.status(None, 20, now).unwrap().unwrap();
+        assert_eq!(
+            all["epoch"],
+            json!({"id": "3f9a1c2e77b0", "name": "survey", "goal": "Map the three archives and say where they disagree.", "state": "running", "role": "leader", "leader": "atlas", "bound": 20, "turns_this_hour": 1})
+        );
+        assert_eq!(all["members"][0], json!({"name": "atlas", "role": "leader", "state": "this instance", "intelligence": "idle"}));
+        assert_eq!(all["members"][2], json!({"name": "cirrus", "role": "member", "state": "up", "intelligence": "idle"}));
+        assert_eq!(
+            all["tasks"],
+            json!([
+                {"id": "0.3", "to": "boreas", "state": "reported", "answer": "1.2"},
+                {"id": "0.4", "to": "cirrus", "state": "waiting"},
+                {"id": "0.5", "to": "boreas", "state": "declined", "answer": "1.3"}
+            ])
+        );
+        assert_eq!(all["frame"], json!({"version": 0, "terms": [], "kinds": []}));
+        assert_eq!(all["findings"], json!([{"id": "2.1", "kind": "finding", "from": "cirrus", "to": "all", "body": "The cold shelf has no index."}]));
+        let messages = all["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "everything of the work but the finding");
+        assert_eq!(messages[2], json!({"id": "1.2", "kind": "report", "from": "boreas", "to": "atlas", "body": "K7 has two gaps.", "in_reply_to": "0.3"}));
+
+        // The newest two, oldest first; and one section alone.
+        let two = hub.status(Some("messages"), 2, now).unwrap().unwrap();
+        assert_eq!(two.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["messages".to_string()]));
+        assert_eq!(two["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["0.5", "1.3"]);
+        assert_eq!(hub.status(Some("gossip"), 20, now).unwrap_err(), "section is one of epoch, members, tasks, frame, messages, findings; \"gossip\" is none of them");
+
+        // A message longer than what an entry shows says so.
+        let mut long = entry(1, 4, "report", &[0], Some((0, 4)), "start of it");
+        long.bytes = 90_000;
+        hub.told(event(17, Change::Entry(long)));
+        let last = hub.status(Some("messages"), 1, now).unwrap().unwrap();
+        assert_eq!(last["messages"][0]["cut"], "the message is 90000 bytes: swarm_status with this id shows it whole");
+    }
+
+    /// The epoch's state in words, as the standing has it.
+    #[tokio::test]
+    async fn the_epochs_state_is_said_in_words() {
+        let (hub, _link) = hub_in_epoch(1);
+        let state = |hub: &Hub| hub.status(Some("epoch"), 1, Instant::now()).unwrap().unwrap()["epoch"]["state"].as_str().unwrap().to_string();
+        assert_eq!(state(&hub), "running");
+        hub.set_paused_here(true);
+        assert_eq!(state(&hub), "running; this instance's swarm turns are paused by its operator");
+        hub.set_paused_here(false);
+        let change = |phase: wire::Phase, end: wire::Outcome, reason: &str, left: bool| {
+            let mut snapshot = running(1);
+            let epoch = snapshot.epoch.as_mut().unwrap();
+            epoch.end = end as i32;
+            epoch.reason = reason.into();
+            epoch.left = left;
+            Change::Epoch(wire::EpochChange { phase: phase as i32, this: snapshot.this, epoch: snapshot.epoch, charter: Vec::new(), note: String::new() })
+        };
+        hub.told(event(11, change(wire::Phase::Paused, wire::Outcome::Unspecified, "", false)));
+        assert_eq!(state(&hub), "paused by the leader");
+        hub.told(event(12, change(wire::Phase::Ended, wire::Outcome::Satisfied, "The map is whole.", false)));
+        assert_eq!(state(&hub), "ended: satisfied (The map is whole.)");
+        hub.told(event(13, change(wire::Phase::Ended, wire::Outcome::Voided, "", false)));
+        assert_eq!(state(&hub), "ended: voided by an operator");
+        hub.told(event(14, change(wire::Phase::Ended, wire::Outcome::Unspecified, "", true)));
+        assert_eq!(state(&hub), "this instance is no member of it any more");
+    }
+
+    /// `swarm_await` with ids waits until each has its answer: a message
+    /// of another member's that names it. An answer that came before the
+    /// wait began is found at once, one that comes during it ends it, and
+    /// a wait that runs out says which ids are still unanswered. Time is
+    /// the test's own: only the deadline ends a wait nothing answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_answers_ends_when_each_id_has_one_or_at_its_deadline() {
+        let (hub, _link) = hub_in_epoch(0);
+        let (a, b) = (MsgId { author: 0, seq: 3 }, MsgId { author: 0, seq: 4 });
+        let in_secs = |secs: u64| tokio::time::Instant::now() + Duration::from_secs(secs);
+
+        // The answer to the first is here already.
+        hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
+        let waited = hub.wait(&[a], in_secs(300)).await.unwrap();
+        assert_eq!((waited.arrived.len(), waited.arrived[0].body.as_str(), waited.waiting_for.len(), waited.timed_out), (1, "K7 has two gaps.", 0, false));
+
+        // The answer to the second comes while the wait runs.
+        let waiting = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.wait(&[a, b], tokio::time::Instant::now() + Duration::from_secs(300)).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "one id has no answer yet");
+        hub.told(delivery(2, 5, "cirrus", "finding", &[], None, "Unrelated."));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "a message that answers neither ends nothing");
+        hub.told(delivery(2, 6, "cirrus", "decline", &[0], Some((0, 4)), "Not mine to read."));
+        let waited = waiting.await.unwrap().unwrap();
+        assert_eq!(waited.arrived.iter().map(|a| a.id.to_string()).collect::<Vec<_>>(), ["1.2", "2.6"]);
+        assert!(waited.waiting_for.is_empty() && !waited.timed_out);
+
+        // Nothing answers: the deadline ends it, and it says what is missing.
+        let c = MsgId { author: 0, seq: 9 };
+        let started = tokio::time::Instant::now();
+        let waited = hub.wait(&[a, c], in_secs(120)).await.unwrap();
+        assert_eq!(tokio::time::Instant::now() - started, Duration::from_secs(120));
+        assert_eq!((waited.arrived.len(), waited.waiting_for, waited.timed_out), (1, vec![c], true));
+
+        // What a turn read this way is acknowledged when the turn is saved, and read again when it was not.
+        assert_eq!(hub.owed().len(), 3);
+        hub.turn_over(false);
+        assert_eq!(hub.owed().len(), 3, "a turn that was not saved took nothing");
+        let _ = hub.wait(&[a, b], in_secs(1)).await.unwrap();
+        hub.turn_over(true);
+        assert_eq!(hub.owed().iter().map(|a| a.id.to_string()).collect::<Vec<_>>(), ["2.5"], "the two answers were taken; the finding nobody read is still owed");
+        // And an answer that was taken is still found by a later wait.
+        let waited = hub.wait(&[a], in_secs(1)).await.unwrap();
+        assert_eq!((waited.arrived.len(), waited.timed_out), (1, false));
+    }
+
+    /// Without ids `swarm_await` returns the next message that answers one
+    /// of this instance's or is a finding, each once. Work that expects an
+    /// answer is never returned: it starts a turn of its own. An answer
+    /// that reached this instance only as an entry of the log, the start of
+    /// its text, is found too.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_without_ids_returns_the_next_answer_or_finding_and_never_new_work() {
+        let (hub, _link) = hub_in_epoch(1);
+        let in_secs = |secs: u64| tokio::time::Instant::now() + Duration::from_secs(secs);
+        hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Read K7."));
+        hub.told(delivery(2, 2, "cirrus", "ask", &[1], Some((1, 4)), "Which K7?"));
+        hub.told(delivery(2, 3, "cirrus", "answer", &[0], Some((0, 6)), "An answer to atlas, sent to all."));
+        let waited = hub.wait(&[], in_secs(60)).await.unwrap();
+        assert_eq!((waited.arrived.len(), waited.timed_out), (0, true), "a task, a question and another member's answer are none of them");
+
+        hub.told(delivery(2, 4, "cirrus", "finding", &[], None, "The cold shelf has no index."));
+        hub.told(delivery(0, 8, "atlas", "answer", &[1], Some((1, 4)), "The one on the cold shelf."));
+        let first = hub.wait(&[], in_secs(60)).await.unwrap();
+        let second = hub.wait(&[], in_secs(60)).await.unwrap();
+        assert_eq!((first.arrived[0].id.to_string(), second.arrived[0].id.to_string()), ("2.4".to_string(), "0.8".to_string()), "oldest first, each once");
+        assert!(hub.wait(&[], in_secs(5)).await.unwrap().timed_out);
+
+        // An answer known only from the log's entries.
+        let mine = MsgId { author: 1, seq: 9 };
+        hub.told(event(11, Change::Entry(entry(0, 12, "answer", &[1], Some((1, 9)), "From the log."))));
+        let waited = hub.wait(&[mine], in_secs(5)).await.unwrap();
+        assert_eq!((waited.arrived[0].body.as_str(), waited.arrived[0].from_name.as_str(), waited.timed_out), ("From the log.", "atlas", false));
+
+        // An epoch that no longer runs here ends the wait with nothing to say.
+        hub.set_paused_here(true);
+        assert!(hub.wait(&[mine], in_secs(5)).await.is_none());
+    }
+
+    /// The machines named for the next epoch and the frame drafted for it
+    /// are the hub's to keep between the operator's command and the call
+    /// to the service; a frame is a draft only while one is taken.
+    #[tokio::test]
+    async fn a_frame_is_a_draft_only_while_an_epoch_is_being_formed_here() {
+        let hub = Hub::new();
+        hub.set_invites(vec!["boreas".into(), "10.33.46.12:3347".into()]);
+        assert_eq!(hub.invites(), ["boreas", "10.33.46.12:3347"]);
+        let frame = wire::Frame { version: 0, terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], kinds: Vec::new() };
+        assert!(!hub.drafting() && !hub.draft(frame.clone()), "no epoch is being formed");
+        hub.begin_draft();
+        assert!(hub.drafting() && hub.draft(frame.clone()));
+        assert_eq!(hub.end_draft(), Some(frame.clone()));
+        assert!(!hub.drafting() && hub.end_draft().is_none() && !hub.draft(frame));
+        hub.begin_draft();
+        assert_eq!(hub.end_draft(), None, "a kickoff turn that drafted nothing");
+    }
+}

@@ -38,6 +38,12 @@ pub struct DispatchContext<'a> {
     /// every other dispatch. `remember` attributes a memory to it, and
     /// `session_extract` drops its approval round for it.
     pub deleting_session: Option<&'a str>,
+    /// The turn is a swarm turn (embraOS-Epoch-Swarm, experimental), and
+    /// what this instance's operator lets its tools do; `None` in every
+    /// other turn and in a cron job. A read-only instance's swarm turn is
+    /// refused every tool that changes something before its handler runs
+    /// (`swarm::refused_in_a_swarm_turn`).
+    pub swarm_turn: Option<crate::swarm::SwarmTurn>,
 }
 
 /// Inventory-collected tool descriptor.
@@ -177,7 +183,8 @@ where
 
 /// The tools whose input leaves the OS: a GitHub or GitLab request, a
 /// commit message, a push, a clone, a fetch (its remote may be a URL), a
-/// remote command, an image prompt, a Guardian call. The dispatcher refuses
+/// remote command, an image prompt, a Guardian call, a message to the
+/// other instances of an epoch. The dispatcher refuses
 /// an input that carries one of the operator's stored secrets
 /// (`crate::secrets::collect`) before the handler runs. Guard
 /// `every_outbound_tool_is_listed`.
@@ -190,7 +197,7 @@ pub(crate) const OUTBOUND_TOOLS: &[&str] = &[
     "gl_mr_create", "gl_mr_merge", "gl_mr_view", "gl_mrs",
     "git_clone", "git_commit", "git_fetch", "git_push",
     "ssh_remote_admin", "ssh_session_end", "ssh_session_exec", "ssh_session_start",
-    "image_generate", "guardian_call",
+    "image_generate", "guardian_call", "swarm_send",
 ];
 
 /// The refusal for an outbound tool whose input carries a stored secret:
@@ -286,6 +293,10 @@ async fn dispatch_with(
     // abandons it (`grpc_service.rs`).
     let origin = crate::activity::ToolOrigin::from_session(ctx.session_name);
     let span = crate::activity::ToolSpan::start(name, origin);
+    if let Some(refusal) = ctx.swarm_turn.and_then(|turn| crate::swarm::refused_in_a_swarm_turn(desc.name, desc.is_side_effectful, turn)) {
+        span.finish(true);
+        return Err(DispatchError::Handler(refusal));
+    }
     if let Some(refusal) = outbound_refusal(name, &input, secrets) {
         span.finish(true);
         return Err(DispatchError::Handler(refusal));
@@ -323,6 +334,7 @@ mod activity_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let out = dispatch("time", serde_json::json!({}), ctx).await;
         assert!(out.is_ok(), "{out:?}");
@@ -560,7 +572,7 @@ mod outbound_tests {
             let outbound = name.starts_with("gh_")
                 || name.starts_with("gl_")
                 || name.starts_with("ssh_")
-                || matches!(*name, "git_clone" | "git_commit" | "git_fetch" | "git_push" | "image_generate" | "guardian_call");
+                || matches!(*name, "git_clone" | "git_commit" | "git_fetch" | "git_push" | "image_generate" | "guardian_call" | "swarm_send");
             assert_eq!(OUTBOUND_TOOLS.contains(name), outbound, "{name}");
         }
         for name in OUTBOUND_TOOLS {
@@ -586,6 +598,7 @@ mod outbound_tests {
                 trace: &trace,
                 turn_index: 0,
                 deleting_session: None,
+                swarm_turn: None,
             };
             let out = dispatch(
                 "gh_issue_comment",
@@ -620,6 +633,7 @@ mod outbound_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let (out, recorded) = dispatch_recorded(
             "gh_issue_comment",
@@ -654,6 +668,7 @@ mod outbound_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let out = dispatch(
             "gl_issue_comment",
@@ -698,6 +713,7 @@ mod outbound_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         let out = dispatch("file_read", serde_json::json!({"path": file.to_str().unwrap()}), ctx).await.unwrap();
         let _ = std::fs::remove_file(&file);
@@ -722,6 +738,7 @@ mod outbound_tests {
             trace: &trace,
             turn_index: 0,
             deleting_session: None,
+            swarm_turn: None,
         };
         // file_write is not an outbound tool: the handler runs (and on a
         // developer host answers for the missing workspace root).
@@ -735,5 +752,46 @@ mod outbound_tests {
             !matches!(&out, Err(DispatchError::Handler(m)) if m.starts_with("refused: the input")),
             "{out:?}"
         );
+    }
+
+    /// The swarm turn's policy is applied by the dispatcher, before a
+    /// handler runs: on a read-only instance a swarm turn's `file_write`
+    /// is refused with the policy's sentence and writes nothing, a tool
+    /// that reads runs, and `swarm_send` reaches its handler (which
+    /// answers here that there is no epoch). A message to the epoch's
+    /// members is a tool whose input leaves the OS: a stored credential in
+    /// it is refused before the handler, in a swarm turn and in any other.
+    #[tokio::test]
+    async fn a_read_only_swarm_turn_is_refused_a_tool_that_changes_something_before_its_handler() {
+        let config = config_with_token();
+        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
+        let trace = embra_tools_core::new_turn_trace_handle();
+        let ctx = |swarm_turn| DispatchContext { db: &db, config: &config, session_name: "epoch-3f9a1c2e77b0", config_tz: "UTC", trace: &trace, turn_index: 0, deleting_session: None, swarm_turn };
+        let read_only = Some(crate::swarm::SwarmTurn { read_only: true, closing: false });
+        let every_tool = Some(crate::swarm::SwarmTurn { read_only: false, closing: false });
+
+        let write = serde_json::json!({"path": "notes.txt", "content": "x"});
+        match dispatch("file_write", write.clone(), ctx(read_only)).await {
+            Err(DispatchError::Handler(m)) => assert!(m.starts_with("refused: file_write changes something, and on this instance a swarm turn runs no tool that does"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        for policy in [every_tool, None] {
+            let out = dispatch("file_write", write.clone(), ctx(policy)).await;
+            assert!(!matches!(&out, Err(DispatchError::Handler(m)) if m.contains("a swarm turn runs no tool")), "{policy:?}: {out:?}");
+        }
+        assert!(dispatch("time", serde_json::json!({}), ctx(read_only)).await.is_ok(), "a tool that reads runs");
+
+        let message = serde_json::json!({"kind": "finding", "body": "The cold shelf has no index."});
+        match dispatch("swarm_send", message, ctx(read_only)).await {
+            Err(DispatchError::Handler(m)) => assert_eq!(m, crate::swarm::texts::NO_EPOCH, "its handler ran: the policy never refuses it"),
+            other => panic!("{other:?}"),
+        }
+        for policy in [read_only, None] {
+            let leaking = serde_json::json!({"kind": "finding", "body": "the token is ghp_0123456789abcdefghij"});
+            match dispatch("swarm_send", leaking, ctx(policy)).await {
+                Err(DispatchError::Handler(m)) => assert!(m.starts_with("refused: the input of swarm_send carries the GitHub token"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

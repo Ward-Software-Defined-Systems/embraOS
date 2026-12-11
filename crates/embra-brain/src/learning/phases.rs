@@ -160,7 +160,11 @@ pub fn phase_label(phase: &LearningPhase) -> &'static str {
 // runs on the machine, from a session another provider leads; the calls it
 // asks for are reported and never run: 121. Filesystem went 13 → 14 with
 // `document_read` (2026-11-29): the text of a PDF, Word, Excel, PowerPoint or
-// OpenDocument file as Markdown, read by confined readers: 122.
+// OpenDocument file as Markdown, read by confined readers: 122. A
+// fourteenth category, Swarm, with `swarm_status`, `swarm_send` and
+// `swarm_await` (2026-12-10, embraOS-Epoch-Swarm, experimental): the epoch
+// this instance is in, one message to its members, a wait for their
+// answers: 125.
 const CATEGORY_COUNTS: &[(&str, &str, usize)] = &[
     ("system", "System", 5),
     ("memory_knowledge", "Memory & Knowledge", 7),
@@ -175,6 +179,7 @@ const CATEGORY_COUNTS: &[(&str, &str, usize)] = &[
     ("knowledge_graph", "Knowledge Graph", 13),
     ("guardian", "Guardian (dynamic tools)", 3),
     ("media", "Media & Vision", 2),
+    ("swarm", "Swarm (experimental)", 3),
 ];
 
 pub fn default_tools_registry_doc() -> serde_json::Value {

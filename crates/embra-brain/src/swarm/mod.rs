@@ -14,7 +14,10 @@
 //! - `texts`: every block a swarm turn carries, every row it leaves in the
 //!   session, and the operator's sentences;
 //! - `budget`: the bound, in swarm turns an hour;
-//! - `command`: `/swarm`, read into one type.
+//! - `command`: `/swarm`, read into one type;
+//! - `view`: what the service last said, folded;
+//! - `hub`: the one place that holds the swarm's state, which the tools,
+//!   the runner and the command read and ask the service through.
 
 // The turns, the tools and the command that use this module arrive in the
 // commits after it. The expectation goes when the last of them has: it is
@@ -25,8 +28,10 @@ pub(crate) mod budget;
 pub(crate) mod charter;
 pub(crate) mod command;
 pub(crate) mod frame;
+pub(crate) mod hub;
 pub(crate) mod kinds;
 pub(crate) mod texts;
+pub(crate) mod view;
 
 use embra_common::proto::swarm as wire;
 use serde::{Deserialize, Serialize};
@@ -88,6 +93,39 @@ impl SwarmSettings {
     pub(crate) fn tool_policy(&self) -> ToolPolicy {
         self.tools.unwrap_or(DEFAULT_TOOL_POLICY)
     }
+}
+
+/// A swarm turn, as the tool dispatcher is told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmTurn {
+    /// This instance's swarm turns run no tool that changes something
+    /// ([`ToolPolicy::ReadOnly`]).
+    pub read_only: bool,
+    /// The one turn an instance runs when its epoch is over: it keeps what
+    /// is worth keeping, so `remember` runs in it whatever the policy.
+    pub closing: bool,
+}
+
+/// The tools a read-only instance's swarm turn is refused although the
+/// registry does not mark them as changing something. That mark exists for
+/// another purpose (a silent turn after a tool that changed something is
+/// worth a diagnostic) and misses these: `countdown` plants a later turn
+/// of the intelligence's own, `port_scan` and `ssh_session_end` act on
+/// other machines, `session_summary_save` writes a summary, `file_offer`
+/// hands the operator a file.
+pub(crate) const ALSO_REFUSED: [&str; 5] = ["countdown", "port_scan", "ssh_session_end", "session_summary_save", "file_offer"];
+
+/// Why `tool` is not run in this swarm turn, when it is not: the sentence
+/// the intelligence is told. A read-only instance's swarm turn runs no
+/// tool that changes something, with two exceptions: `swarm_send`, which
+/// is how the turn answers at all, and `remember` in the closing turn.
+pub(crate) fn refused_in_a_swarm_turn(tool: &str, side_effectful: bool, turn: SwarmTurn) -> Option<String> {
+    if !turn.read_only || tool == "swarm_send" || (tool == "remember" && turn.closing) {
+        return None;
+    }
+    (side_effectful || ALSO_REFUSED.contains(&tool)).then(|| {
+        format!("refused: {tool} changes something, and on this instance a swarm turn runs no tool that does (the operator's setting; /swarm tools shows it). Say in your answer what you would have changed.")
+    })
 }
 
 /// What this instance is in an epoch.
@@ -308,6 +346,69 @@ mod tests {
             assert_eq!(ToolPolicy::parse(policy.as_str()), Some(policy));
         }
         assert_eq!(ToolPolicy::parse("some"), None);
+    }
+
+    /// Every tool of the registry is classified for a swarm turn on an
+    /// instance whose operator set its tools to read-only: refused, or
+    /// run. The refused are written out here, so that whoever adds a tool
+    /// puts it on one side or the other: the registry's own mark of a tool
+    /// that changes something exists for another purpose and is not
+    /// trusted alone ([`ALSO_REFUSED`]). What is left reads: this
+    /// machine's files, memory and sessions, its status and logs, GitHub
+    /// and GitLab, the native model.
+    #[test]
+    fn every_tool_is_classified_for_a_swarm_turn() {
+        #[rustfmt::skip]
+        const REFUSED: &[&str] = &[
+            "countdown", "cron_add", "cron_remove", "define", "dir_delete", "draft", "express", "file_append", "file_copy", "file_delete", "file_move",
+            "file_offer", "file_patch", "file_rename", "file_symlink", "file_write", "forget", "gh_issue_close", "gh_issue_comment", "gh_issue_create",
+            "gh_issue_reopen", "gh_pr_close", "gh_pr_comment", "gh_pr_create", "gh_pr_merge", "git_add", "git_branch", "git_checkout", "git_clone", "git_commit",
+            "git_fetch", "git_merge", "git_mv", "git_pull", "git_push", "git_rm", "gl_issue_close", "gl_issue_comment", "gl_issue_create", "gl_issue_reopen",
+            "gl_mr_close", "gl_mr_comment", "gl_mr_create", "gl_mr_merge", "guardian_call", "guardian_propose", "image_generate", "knowledge_dump",
+            "knowledge_link", "knowledge_merge", "knowledge_promote", "knowledge_restore", "knowledge_sweep_orphans", "knowledge_unlink_edge",
+            "knowledge_unlink_node", "knowledge_update", "mkdir", "plan", "plan_delete", "port_scan", "remember", "rmdir", "session_summary_save", "set_name",
+            "ssh_remote_admin", "ssh_session_end", "ssh_session_exec", "ssh_session_start", "task_add", "task_delete", "task_done",
+        ];
+        let read_only = SwarmTurn { read_only: true, closing: false };
+        let all: Vec<&crate::tools::registry::ToolDescriptor> = crate::tools::registry::all_descriptors().collect();
+        let mut refused: Vec<&str> = all.iter().filter(|tool| refused_in_a_swarm_turn(tool.name, tool.is_side_effectful, read_only).is_some()).map(|tool| tool.name).collect();
+        refused.sort_unstable();
+        assert_eq!(refused, REFUSED, "the tools a read-only instance's swarm turn does not run");
+        assert_eq!(all.len() - refused.len(), 54, "and the ones it runs: a new tool is put on one side by whoever adds it");
+        for also in ALSO_REFUSED {
+            let tool = all.iter().find(|tool| tool.name == also).unwrap_or_else(|| panic!("{also} is a tool"));
+            assert!(!tool.is_side_effectful && REFUSED.contains(&also), "{also}: refused by this list alone");
+        }
+        // Where the operator set nothing, or every tool, nothing is refused.
+        let every = SwarmTurn { read_only: false, closing: false };
+        assert!(all.iter().all(|tool| refused_in_a_swarm_turn(tool.name, tool.is_side_effectful, every).is_none()));
+    }
+
+    /// A read-only instance's swarm turn is refused a tool that changes
+    /// something, in a sentence that says whose setting it is, and is
+    /// never refused `swarm_send`, which is how it answers at all. The one
+    /// turn an instance runs when its epoch is over keeps what is worth
+    /// keeping: `remember` runs in it, and nothing else that changes
+    /// something does.
+    #[test]
+    fn a_read_only_member_refuses_a_tool_that_changes_something_and_never_swarm_send() {
+        let turn = SwarmTurn { read_only: true, closing: false };
+        let closing = SwarmTurn { read_only: true, closing: true };
+        assert_eq!(
+            refused_in_a_swarm_turn("file_write", true, turn).as_deref(),
+            Some("refused: file_write changes something, and on this instance a swarm turn runs no tool that does (the operator's setting; /swarm tools shows it). Say in your answer what you would have changed.")
+        );
+        let send = crate::tools::registry::all_descriptors().find(|tool| tool.name == "swarm_send").expect("swarm_send is a tool");
+        assert!(send.is_side_effectful, "it changes something: a message leaves the machine");
+        for policy in [turn, closing] {
+            assert_eq!(refused_in_a_swarm_turn("swarm_send", send.is_side_effectful, policy), None);
+            assert_eq!(refused_in_a_swarm_turn("file_read", false, policy), None);
+            assert!(refused_in_a_swarm_turn("countdown", false, policy).is_some(), "refused by the list, though the registry does not mark it");
+            assert!(refused_in_a_swarm_turn("git_push", true, policy).is_some());
+        }
+        assert!(refused_in_a_swarm_turn("remember", true, turn).is_some());
+        assert_eq!(refused_in_a_swarm_turn("remember", true, closing), None);
+        assert!(refused_in_a_swarm_turn("forget", true, closing).is_some(), "the closing turn keeps; it forgets nothing");
     }
 
     /// The standing follows what embrad and the service say, and is off

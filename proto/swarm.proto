@@ -402,8 +402,10 @@ message Pending {
 // has no authentication of its own. Three groups keep a later rule per
 // caller simple: the brain's (`Attach`, `Send`, `Read`), the operator's
 // commands, which the brain passes on (`Control`), and the watchers'
-// (`Status`, `Watch`, `HealthCheck`). Nothing under `Control` is a tool of
-// the model.
+// (`Status`, `Watch`, `HealthCheck`). Of `Control` the intelligence reaches
+// two acts, both the leader's, through its tool `swarm_send`: `ratify` (the
+// kind it writes as `frame`) and `declare`. Every other act is the
+// operator's alone.
 
 service SwarmService {
   // The brain's presence: its state up, what is owed to it down. Without
