@@ -390,6 +390,12 @@ pub(crate) async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
     }
 }
 
+/// How many machines are named for the epoch formed next, when each is
+/// one that can be called: the error is the sentence `form` refuses with.
+pub(crate) fn machines_named(hub: &Hub) -> Result<usize, String> {
+    invited(hub).map(|whom| whom.len())
+}
+
 /// Resolves the machines named for an epoch against what is heard.
 fn invited(hub: &Hub) -> Result<Vec<wire::InviteWhom>, String> {
     let found = hub.with_view(|view| view.peers.clone()).unwrap_or_default();

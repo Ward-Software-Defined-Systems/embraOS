@@ -108,6 +108,17 @@ impl Script {
         self.answers.lock().unwrap().push_back(Some(answer));
         self
     }
+
+    /// The model server takes its next call and does not answer it.
+    pub(super) fn then_holds(&self) -> &Self {
+        self.answers.lock().unwrap().push_back(None);
+        self
+    }
+
+    /// Returns once a call that is held has arrived.
+    pub(super) async fn held(&self) {
+        self.held.notified().await;
+    }
 }
 
 impl Respond for Script {

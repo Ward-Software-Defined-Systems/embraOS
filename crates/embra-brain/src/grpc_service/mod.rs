@@ -247,7 +247,7 @@ impl BrainGrpcService {
                 mirror: Arc::new(bus.outlet()),
                 swarm: mover.hub.clone(),
             };
-            swarm::Runner::new(mover.clone(), ctx, api_key.clone(), std::path::PathBuf::from(learning::SOUL_HASH_PATH)).run()
+            swarm::Runner::new(mover.clone(), ctx, api_key.clone(), std::path::PathBuf::from(learning::SOUL_HASH_PATH), crate::swarm::act::Paths::in_force()).run()
         });
     }
 }

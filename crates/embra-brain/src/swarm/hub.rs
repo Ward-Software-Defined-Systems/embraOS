@@ -82,6 +82,15 @@ pub(crate) struct Seat {
     pub session: String,
 }
 
+/// An epoch its operator asked to form here. Its frame is drafted first,
+/// in a turn of the intelligence's; the machines are called after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Kickoff {
+    pub name: String,
+    pub goal: String,
+    pub bound: u32,
+}
+
 /// One message this instance's intelligence sent in the running turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sent {
@@ -133,6 +142,8 @@ struct Inner {
     drafted: Option<Option<wire::Frame>>,
     /// What this instance's intelligence sent in the running turn.
     sent: Vec<Sent>,
+    /// An epoch that is to be formed here, whose frame is not drafted yet.
+    kickoff: Option<Kickoff>,
     /// A charter that is before this instance's soul, and not judged yet.
     to_judge: Option<wire::CharterBefore>,
     /// The soul's judgment of the charter before this instance: the
@@ -186,6 +197,7 @@ impl Hub {
                 invites: Vec::new(),
                 drafted: None,
                 sent: Vec::new(),
+                kickoff: None,
                 to_judge: None,
                 clearance: None,
             }),
@@ -451,6 +463,24 @@ impl Hub {
 
     pub(crate) fn set_invites(&self, invites: Vec<String>) {
         self.lock().invites = invites;
+    }
+
+    /// An epoch is to be formed here: whoever runs the brain's own turns
+    /// has its frame drafted, then forms it. `false`: one is being drafted
+    /// already, and this one is not taken.
+    pub(crate) fn kick_off(&self, kickoff: Kickoff) -> bool {
+        let mut inner = self.lock();
+        if inner.kickoff.is_some() || inner.drafted.is_some() {
+            return false;
+        }
+        inner.kickoff = Some(kickoff);
+        self.stir.notify_waiters();
+        true
+    }
+
+    /// The epoch to form, taken by whoever has its frame drafted.
+    pub(crate) fn take_kickoff(&self) -> Option<Kickoff> {
+        self.lock().kickoff.take()
     }
 
     /// A draft of the epoch's first frame is taken from now on: the

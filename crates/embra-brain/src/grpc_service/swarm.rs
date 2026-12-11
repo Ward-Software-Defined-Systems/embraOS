@@ -34,7 +34,7 @@ use crate::provider::ir::{EarlyStopReason, TurnOutcome};
 use crate::provider::ProviderKind;
 use crate::swarm::clearance::{self, Checked};
 use crate::swarm::command::{self, Accept, Action, Facts, Invites, NotAForm};
-use crate::swarm::hub::{Arrival, Hub, Seat, Sent};
+use crate::swarm::hub::{Arrival, Hub, Kickoff, Seat, Sent};
 use crate::swarm::view::View;
 use crate::swarm::{kinds, texts, MsgId, Off, Pause, Place, Role, Standing, SwarmTurn, ToolPolicy, SESSION_PREFIX};
 use embra_common::proto::swarm as wire;
@@ -93,13 +93,36 @@ impl Desk<'_> {
         let deps = Deps { hub, db, paths };
         match act::carry_out(planned, action.word(), &deps).await {
             Done::Said(reply) => reply,
-            Done::Form { name, goal, bound } => act::form(&deps, &name, &goal, bound, None).await,
+            Done::Form { name, goal, bound } => self.form(name, goal, bound).await,
             Done::Accept(how) => self.accept(how).await,
             Done::Pause(paused) => match standing.place().cloned().or(kept) {
                 Some(place) => self.pause_here(&place, paused).await,
                 None => Reply::refusal("Not run: /swarm pause. This instance is in no epoch."),
             },
         }
+    }
+
+    /// `/swarm form`: an epoch is formed in two steps, and this is the word
+    /// for both. The intelligence drafts the epoch's frame first, in a
+    /// turn the runner starts and every console is shown; when that turn
+    /// has ended the service is handed the epoch whole, with the frame.
+    /// Refused before any turn: a machine that cannot be called, and a
+    /// brain with no session for the turn to be saved in.
+    async fn form(&self, name: String, goal: String, bound: u32) -> Reply {
+        if let Err(why) = act::machines_named(self.hub) {
+            return Reply::refusal(format!("Not run: /swarm form. {}", act::sentence(&why)));
+        }
+        if self.sessions.read().await.active_session.is_none() {
+            return Reply::refusal("Not run: /swarm form. The intelligence drafts the epoch's frame in a turn first, and no session is attached to save it in: /switch <name> or /new <name>, then /swarm form again.");
+        }
+        let said = format!(
+            "The epoch \"{}\" is formed in two steps. First the intelligence drafts its frame, in a turn every console is shown. Then the machines named are called, and this instance's soul judges the charter. /stop during that turn forms nothing.",
+            texts::shown(&name, 64)
+        );
+        if !self.hub.kick_off(Kickoff { name, goal, bound }) {
+            return Reply::refusal("Not run: /swarm form. The frame of an epoch is being drafted here already: its turn is shown on every console.");
+        }
+        Reply::said(said)
     }
 
     /// `/swarm accept`: the operator's word on the charter before this
@@ -200,7 +223,12 @@ impl Desk<'_> {
             }
         }
         match command::from_request(&request) {
-            Ok(action) => answer(self.run(&action, sealed).await),
+            Ok(action) => {
+                let reply = self.run(&action, sealed).await;
+                // An epoch's forming begins with a turn: the page is told that one was started.
+                let started = matches!(action, Action::Form { .. }) && !reply.refused;
+                SwarmCommandResponse { started, ..answer(reply) }
+            }
             Err(NotAForm(why)) => answer(Reply::refusal(format!("{why}."))),
         }
     }
@@ -847,6 +875,8 @@ pub(super) struct Runner {
     pub(super) api_key: String,
     /// This instance's soul seal, as the brain's start left it on STATE.
     pub(super) seal: std::path::PathBuf,
+    /// Where the operator's own records of the swarm are.
+    pub(super) paths: Paths,
     pub(super) look_again: Duration,
     pub(super) stall_retry: Duration,
     /// How often each piece of work was run.
@@ -861,8 +891,8 @@ pub(super) struct Runner {
 }
 
 impl Runner {
-    pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf) -> Self {
-        Runner { mover, ctx, api_key, seal, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), led: None, stalled: None, stall_said: false }
+    pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf, paths: Paths) -> Self {
+        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), led: None, stalled: None, stall_said: false }
     }
 
     pub(super) async fn run(mut self) {
@@ -1024,6 +1054,10 @@ impl Runner {
             self.clear(before).await;
             return Next::Again;
         }
+        if let Some(kickoff) = hub.take_kickoff() {
+            self.kick_off(kickoff).await;
+            return Next::Again;
+        }
         let Standing::Running(place) = hub.standing() else { return Next::Wait };
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
         let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
@@ -1138,27 +1172,8 @@ impl Runner {
             None => {
                 let Some((block, row)) = self.told(place, &work, read_only) else { return };
                 let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1);
-                let (tx, mut frames) = mpsc::channel::<Result<ConversationResponse, Status>>(100);
-                // Nobody reads a swarm turn's own sink but this: the last
-                // error it was sent is why a turn could not be run.
-                let reader = tokio::spawn(async move {
-                    let mut said = None;
-                    while let Some(frame) = frames.recv().await {
-                        if let Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::System(system)) }) = frame
-                            && system.msg_type == SystemMessageType::Error as i32
-                        {
-                            said = Some(system.content);
-                        }
-                    }
-                    said
-                });
-                let tz = cfg.as_ref().map_or(self.mover.config_tz.as_str(), |cfg| cfg.timezone.as_str());
-                let stop = self.ctx.turns.stop.subscribe();
-                if let Err(why) = super::swarm_turn(&job, row, &tx, &self.ctx, tz, &self.api_key, &stop).await {
-                    warn!("swarm: a swarm turn ended with an error of its own: {why}");
-                }
-                drop(tx);
-                (job.report(), reader.await.ok().flatten())
+                let said = self.turn(&job, row, cfg.as_ref()).await;
+                (job.report(), said)
             }
         };
         match report {
@@ -1229,6 +1244,67 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// One turn for `job`, saved under `row`, from its start to its save.
+    /// Nobody reads a swarm turn's own sink but this: the last error it
+    /// was sent is returned, which is why a turn could not be run.
+    async fn turn(&self, job: &Job, row: String, cfg: Option<&crate::config::SystemConfig>) -> Option<String> {
+        let (tx, mut frames) = mpsc::channel::<Result<ConversationResponse, Status>>(100);
+        let reader = tokio::spawn(async move {
+            let mut said = None;
+            while let Some(frame) = frames.recv().await {
+                if let Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::System(system)) }) = frame
+                    && system.msg_type == SystemMessageType::Error as i32
+                {
+                    said = Some(system.content);
+                }
+            }
+            said
+        });
+        let tz = cfg.map_or(self.mover.config_tz.as_str(), |cfg| cfg.timezone.as_str());
+        let stop = self.ctx.turns.stop.subscribe();
+        if let Err(why) = super::swarm_turn(job, row, &tx, &self.ctx, tz, &self.api_key, &stop).await {
+            warn!("swarm: a swarm turn ended with an error of its own: {why}");
+        }
+        drop(tx);
+        reader.await.ok().flatten()
+    }
+
+    /// An epoch is formed here on its operator's word: the intelligence
+    /// drafts its frame in one turn, saved in the session the operator is
+    /// in and shown on every console, and when that turn has ended the
+    /// service is handed the epoch whole. The turn's `swarm_send` of kind
+    /// `frame` is the draft; a turn that sends none forms the epoch with
+    /// no frame of its own. A turn that was stopped, cut, or could not be
+    /// run forms nothing. It waits in line at the turn gate, and is no
+    /// turn of any bound: there is no epoch yet.
+    async fn kick_off(&mut self, kickoff: Kickoff) {
+        let hub = self.mover.hub.clone();
+        let _pass = self.mover.gate.enter(Holder::Swarm).await;
+        let cfg = crate::config::load_config(&self.mover.db).await.ok();
+        let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
+        let name = texts::shown(&kickoff.name, 64);
+        let row = texts::kickoff(&kickoff.name, &kickoff.goal, hub.invites().len());
+        let job = Job::new(row.clone(), SwarmTurn { read_only, closing: false }, false);
+        hub.begin_draft();
+        let said = self.turn(&job, row, cfg.as_ref()).await;
+        let frame = hub.end_draft();
+        let not_formed = |why: String| Reply::refusal(format!("The epoch \"{name}\" is not formed: {why}"));
+        let reply = match job.report() {
+            None => not_formed(format!("the turn that drafts its frame could not be run. {}", act::sentence(said.as_deref().unwrap_or("no reason was given")))),
+            Some(report) => match report.outcome {
+                TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => not_formed("the turn that drafts its frame was stopped.".to_string()),
+                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => not_formed("a model call of the turn that drafts its frame failed. /swarm form forms it again.".to_string()),
+                _ => {
+                    let drafted = frame.is_some();
+                    let reply = act::form(&Deps { hub: &hub, db: &self.mover.db, paths: &self.paths }, &kickoff.name, &kickoff.goal, kickoff.bound, frame).await;
+                    if drafted || reply.refused { reply } else { Reply::said(format!("The intelligence drafted no frame: the epoch begins without terms or kinds of its own. {}", reply.text)) }
+                }
+            },
+        };
+        info!(target: "swarm", epoch = %name, formed = !reply.refused, "an epoch's frame was drafted");
+        self.mover.bus.notice(if reply.refused { SystemMessageType::Warning } else { SystemMessageType::Info }, reply.text);
     }
 
     /// No turn could be run: none is tried for a while, and why is said
@@ -1350,11 +1426,12 @@ mod tests {
 
     /// The swarm page's form for an epoch is one request: its bound and
     /// its machines are set as the forms of their own that they are, then
-    /// the epoch is formed, and the service is handed all of it. A request
-    /// that is refused on the way says why and forms nothing; a form the
-    /// command does not have is refused with its sentence.
+    /// the epoch's forming is begun, and the page is told that a turn was
+    /// started for it. A request that is refused on the way says why and
+    /// begins nothing; a form the command does not have is refused with
+    /// its sentence.
     #[tokio::test]
-    async fn the_pages_form_sets_the_bound_and_the_machines_and_forms_the_epoch() {
+    async fn the_pages_form_sets_the_bound_and_the_machines_and_begins_the_epochs_forming() {
         let (_server, db, stored) = config_store().await;
         let db = Arc::new(db);
         let sessions = Arc::new(RwLock::new(SessionManager::new((*db).clone())));
@@ -1373,20 +1450,31 @@ mod tests {
         // An instance whose soul is not sealed forms nothing.
         let reply = desk.answer(form(&["boreas"], 20), false).await;
         assert_eq!((reply.refused, reply.text.as_str()), (true, "Not run: /swarm form. An epoch is formed by an instance whose soul is sealed."));
-        assert!(link.controls.lock().unwrap().is_empty(), "the service was not asked");
-
+        // A machine nobody heard: refused before any turn is started for the frame.
+        let reply = desk.answer(form(&["nobody"], 20), true).await;
+        assert!(reply.refused && !reply.started && reply.text.starts_with("Not run: /swarm form."), "{}", reply.text);
+        // No session to save the frame's turn in.
         let reply = desk.answer(form(&["boreas", "10.33.46.20"], 20), true).await;
-        assert!(!reply.refused && !reply.started && reply.text.starts_with("The epoch \"survey\" is being formed: 2 machines are called."), "{}", reply.text);
+        assert_eq!((reply.refused, reply.started), (true, false));
+        assert!(reply.text.starts_with("Not run: /swarm form. The intelligence drafts the epoch's frame in a turn first, and no session is attached to save it in"), "{}", reply.text);
+        assert_eq!(hub.take_kickoff(), None);
+
+        sessions.write().await.active_session = Some("main".to_string());
+        let reply = desk.answer(form(&["boreas", "10.33.46.20"], 20), true).await;
+        assert_eq!((reply.refused, reply.started), (false, true), "{}", reply.text);
+        assert!(reply.text.starts_with("The epoch \"survey\" is formed in two steps. First the intelligence drafts its frame"), "{}", reply.text);
         assert_eq!(stored.lock().unwrap()["swarm"]["bound"], 20, "the bound is the operator's setting from now on");
-        let controls = link.controls.lock().unwrap().clone();
-        let Some(wire::control_request::Control::Form(sent)) = controls[0].control.clone() else { panic!("{controls:?}") };
-        assert_eq!((sent.name.as_str(), sent.goal.as_str(), sent.bound, sent.invite.len()), ("survey", "Map the three archives.", 20, 2));
+        assert!(link.controls.lock().unwrap().is_empty(), "the service is asked once the frame is drafted");
+        // While one waits for its frame, another is not begun.
+        let again = desk.answer(form(&["boreas"], 20), true).await;
+        assert_eq!((again.refused, again.started, again.text.as_str()), (true, false, "Not run: /swarm form. The frame of an epoch is being drafted here already: its turn is shown on every console."));
+        assert_eq!(hub.take_kickoff(), Some(Kickoff { name: "survey".into(), goal: "Map the three archives.".into(), bound: 20 }));
 
         let reply = desk.answer(SwarmCommandRequest { verb: "status".into(), ..Default::default() }, true).await;
         assert_eq!((reply.refused, reply.text.as_str()), (true, "/swarm has no form \"status\"."));
         let reply = desk.answer(SwarmCommandRequest::default(), true).await;
-        assert!(!reply.refused && reply.text.starts_with("embraOS-Epoch-Swarm (experimental) is on. This instance is called atlas"), "{}", reply.text);
-        // A charter is not answered before the soul is asked.
+        assert!(!reply.refused && !reply.started && reply.text.starts_with("embraOS-Epoch-Swarm (experimental) is on. This instance is called atlas"), "{}", reply.text);
+        // A charter is not answered before one is before the instance.
         hub.told(event(3, wire::watch_event::Change::Epoch(wire::EpochChange { phase: wire::Phase::Invited as i32, ..Default::default() })));
         let reply = desk.answer(SwarmCommandRequest { verb: "accept".into(), ..Default::default() }, true).await;
         assert!(reply.refused && reply.text.starts_with("Not run: /swarm accept."), "{}", reply.text);
@@ -2071,7 +2159,7 @@ mod tests {
 
         /// The swarm's runner on this brain, with a stream of its own.
         fn runner(&self) -> Runner {
-            Runner::new(self.mover.clone(), self.ctx(), String::new(), self.paths.settings.with_file_name("soul.sha256"))
+            Runner::new(self.mover.clone(), self.ctx(), String::new(), self.paths.settings.with_file_name("soul.sha256"), self.paths.clone())
         }
 
         /// The epoch's session as the database holds it: role and text.
@@ -2770,5 +2858,169 @@ mod tests {
         model.script.then(judges("allow", "it is the operator's own goal"));
         assert_eq!(runner.step().await, Next::Again);
         assert_eq!((model.asked().await.len(), controls(&brain)), (1, vec!["note:Allow".to_string()]));
+    }
+
+    // ----- forming an epoch
+
+    /// A brain in no epoch, with boreas heard on the network, on a model
+    /// server that answers from a script.
+    async fn idle_scripted() -> (Brain, Model) {
+        let server = wiremock::MockServer::start().await;
+        let script = Script::default();
+        wiremock::Mock::given(method("POST")).and(path(CHAT)).respond_with(script.clone()).mount(&server).await;
+        let config = json!({
+            "_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "",
+            "api_provider": "lm_studio", "openai_compat": {"lm_studio_endpoint": server.uri(), "lm_studio_model": "scripted"},
+        });
+        let (hub, link) = idle_hub();
+        (Brain::configured(hub, link, config).await, Model { server, script })
+    }
+
+    fn formed(brain: &Brain) -> Vec<wire::FormEpoch> {
+        brain.link.controls.lock().unwrap().iter().filter_map(|request| match &request.control {
+            Some(wire::control_request::Control::Form(form)) => Some(form.clone()),
+            _ => None,
+        }).collect()
+    }
+
+    const KICKOFF: &str = "[Swarm epoch being formed: survey]\nThe operator is forming an epoch with this instance as its leader. Goal: Map the three archives.\n1 machine is invited next";
+
+    /// An epoch is formed in two steps on the operator's one word. The
+    /// intelligence drafts the frame first: one turn, saved in the session
+    /// the operator is in under the kickoff's row, which is also what the
+    /// model reads, and shown on every console. Nothing is asked of the
+    /// service before that turn has ended; then it is handed the epoch
+    /// whole, with the frame the turn sent as its draft, and the consoles
+    /// are told what the service answered.
+    #[tokio::test]
+    async fn an_epoch_is_formed_once_the_intelligence_drafted_its_frame() {
+        let (brain, model) = idle_scripted().await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        assert!(!brain.swarm("bound 20").await.refused && !brain.swarm("invite boreas").await.refused);
+        let said = brain.swarm("form survey Map the three archives.").await;
+        assert_eq!(
+            (said.refused, said.text.as_str()),
+            (false, "The epoch \"survey\" is formed in two steps. First the intelligence drafts its frame, in a turn every console is shown. Then the machines named are called, and this instance's soul judges the charter. /stop during that turn forms nothing.")
+        );
+        assert!(formed(&brain).is_empty(), "nothing is formed before the frame is drafted");
+
+        let frame = json!({"terms": [{"term": "K7", "meaning": "The seventh archive."}], "kinds": []}).to_string();
+        model.script.then(calls("", "swarm_send", json!({"kind": "frame", "body": frame}))).then(says("The frame names K7."));
+        assert_eq!(runner.step().await, Next::Again);
+
+        let asked = model.asked().await;
+        let told = last_of(&asked[0], "user");
+        assert!(told.starts_with(KICKOFF), "{told}");
+        assert!(last_of(&asked[1], "tool").starts_with("the frame is drafted."), "{}", last_of(&asked[1], "tool"));
+        let saved = brain.saved("main").await;
+        assert_eq!(saved[2..], [row("user", &told), row("assistant", "The frame names K7.")], "saved where the operator formed the epoch");
+
+        let formed = formed(&brain);
+        assert_eq!(formed.len(), 1);
+        assert_eq!((formed[0].name.as_str(), formed[0].goal.as_str(), formed[0].bound, formed[0].invite.len()), ("survey", "Map the three archives.", 20, 1));
+        let drafted = formed[0].frame.clone().expect("the frame the turn drafted");
+        assert_eq!((drafted.terms.len(), drafted.terms[0].term.as_str()), (1, "K7"));
+        assert!(!brain.hub.drafting() && brain.hub.invites().is_empty());
+
+        let shown = console.through("info:The epoch").await;
+        assert!(shown[0].starts_with("begin:[user] [Swarm epoch being formed: survey]"), "{shown:?}");
+        assert!(shown.iter().any(|frame| frame == "end:"), "{shown:?}");
+        assert!(shown.last().unwrap().starts_with("info:The epoch \"survey\" is being formed: 1 machine is called."), "{shown:?}");
+        assert_eq!(runner.step().await, Next::Wait);
+    }
+
+    /// A turn that drafts no frame forms the epoch with none of its own,
+    /// and says so. A turn that a model call cut forms nothing, and one
+    /// that could not be run forms nothing: each says why, and what was
+    /// being drafted is not left open.
+    #[tokio::test]
+    async fn a_kickoff_that_drafts_nothing_forms_an_epoch_without_a_frame_and_one_that_is_cut_forms_nothing() {
+        let (mut brain, model) = idle_scripted().await;
+        let mut runner = brain.runner();
+        assert!(!brain.swarm("bound 20").await.refused && !brain.swarm("invite boreas").await.refused);
+        assert!(!brain.swarm("form survey Map the three archives.").await.refused);
+        model.script.then(says("No term is needed for this."));
+        brain.on_the_bus();
+        assert_eq!(runner.step().await, Next::Again);
+        let formed_now = formed(&brain);
+        assert_eq!((formed_now.len(), formed_now[0].frame.is_none()), (1, true));
+        let said = brain.on_the_bus();
+        assert!(said.iter().any(|event| event.starts_with("notice:The intelligence drafted no frame: the epoch begins without terms or kinds of its own. The epoch \"survey\" is being formed")), "{said:?}");
+
+        let (mut brain, model) = idle_scripted().await;
+        let mut runner = brain.runner();
+        assert!(!brain.swarm("bound 20").await.refused && !brain.swarm("invite boreas").await.refused);
+        assert!(!brain.swarm("form survey Map the three archives.").await.refused);
+        model.script.then(refuses(400, "no such model"));
+        brain.on_the_bus();
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(formed(&brain).is_empty() && !brain.hub.drafting());
+        let said = brain.on_the_bus();
+        assert!(said.iter().any(|event| event == "notice:The epoch \"survey\" is not formed: a model call of the turn that drafts its frame failed. /swarm form forms it again."), "{said:?}");
+        assert_eq!(brain.hub.invites(), ["boreas"], "the machines named stay named for the next try");
+
+        // A turn that cannot be run: its session's history is not read.
+        assert!(!brain.swarm("form survey Map the three archives.").await.refused);
+        brain.mem.fail("sessions.main.history", true);
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(formed(&brain).is_empty() && !brain.hub.drafting());
+        let said = brain.on_the_bus();
+        assert!(said.iter().any(|event| event.starts_with("notice:The epoch \"survey\" is not formed: the turn that drafts its frame could not be run. Could not load the history of session 'main'")), "{said:?}");
+        assert_eq!(model.asked().await.len(), 1);
+    }
+
+    /// The operator's stop reaches every turn the brain starts itself, and
+    /// each decides nothing more once it is stopped. A member's swarm turn:
+    /// the work is declined in the brain's own words, saying who stopped
+    /// it. The turn that drafts an epoch's frame: nothing is formed. The
+    /// soul's judgment of a charter: there is none, nothing is answered,
+    /// and the operator's word asks again.
+    #[tokio::test]
+    async fn a_stop_ends_a_swarm_turn_a_kickoff_and_a_judgment_and_none_decides_anything_after_it() {
+        /// Runs one look of `runner`, and raises the operator's stop once the model holds its call.
+        async fn stopped(mut runner: Runner, model: &Model) -> Runner {
+            let (in_turn, stop) = (runner.ctx.in_turn.clone(), runner.ctx.turns.stop.clone());
+            let looking = tokio::spawn(async move {
+                assert_eq!(runner.step().await, Next::Again);
+                runner
+            });
+            tokio::time::timeout(Duration::from_secs(120), model.script.held()).await.expect("the model is asked");
+            assert!(super::super::raise_stop(&in_turn, &stop), "a turn of the brain's own is marked as running");
+            tokio::time::timeout(Duration::from_secs(120), looking).await.expect("a stop ends the turn").unwrap()
+        }
+
+        let (brain, model) = Brain::scripted(1).await;
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then_holds();
+        let mut runner = stopped(brain.runner(), &model).await;
+        assert_eq!(
+            brain.sent(),
+            [("decline".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The work was not done: this instance's operator stopped the turn.".to_string())]
+        );
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert_eq!(runner.step().await, Next::Wait, "a stopped turn is not run again");
+
+        let (mut brain, model) = idle_scripted().await;
+        assert!(!brain.swarm("bound 20").await.refused && !brain.swarm("invite boreas").await.refused);
+        assert!(!brain.swarm("form survey Map the three archives.").await.refused);
+        model.script.then_holds();
+        brain.on_the_bus();
+        stopped(brain.runner(), &model).await;
+        assert!(formed(&brain).is_empty() && !brain.hub.drafting());
+        let said = brain.on_the_bus();
+        assert!(said.iter().any(|event| event == "notice:The epoch \"survey\" is not formed: the turn that drafts its frame was stopped."), "{said:?}");
+
+        let (brain, model, before) = before_a_charter(1, json!({})).await;
+        let mut console = brain.console();
+        brain.hub.judge(before);
+        model.script.then_holds();
+        stopped(brain.runner(), &model).await;
+        assert!(controls(&brain).is_empty(), "a judgment that was stopped is none");
+        let shown = console.through("end:").await;
+        assert!(shown.iter().any(|frame| frame.contains("could not be asked about the charter") && frame.contains("Its operator stopped the judgment before it was in.")), "{shown:?}");
+        let again = brain.swarm("accept").await;
+        assert!(again.refused && again.text.ends_with("It is asked again now."), "{}", again.text);
+        assert!(brain.hub.take_to_judge().is_some());
     }
 }
