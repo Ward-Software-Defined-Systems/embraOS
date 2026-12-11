@@ -81,7 +81,9 @@ pub enum Input {
     /// A link is up: TLS said who is at the other end. `dialled` is the
     /// call it answers, when this machine made it.
     LinkUp { stream: Box<Stream>, peer: Peer, from: Endpoint, dialled: Option<DialTo> },
-    DialFailed(DialTo),
+    /// A call came to nothing; the first place where the connection was
+    /// made and the handshake failed, when one was.
+    DialFailed(DialTo, Option<Endpoint>),
     Persisted { author: usize, seq: u64 },
     StoreFailed(String),
     /// This start's certificate, and when it ends.
@@ -262,6 +264,7 @@ impl Driver {
         seed.fill(0);
         match made {
             Ok((mut node, outs)) => {
+                node.hand_back_after(self.config.handed_back_after_ms);
                 if let Some(hello) = &self.hello {
                     node.known(hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect());
                 }
@@ -383,6 +386,7 @@ impl Driver {
         }
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
+            let mut answered = None;
             for place in reach {
                 let Some(address) = address_of(&place) else { continue };
                 let Ok(Ok(tcp)) = tokio::time::timeout(CALL_WITHIN, TcpStream::connect(address)).await else { continue };
@@ -399,11 +403,14 @@ impl Driver {
                         let _ = inputs.send(Input::LinkUp { stream: Box::new(stream), peer, from: place, dialled: Some(to) }).await;
                         return;
                     }
-                    Ok(Err(e)) => tracing::debug!(%address, error = %format!("{e:#}"), "a call was answered and no link came of it"),
+                    Ok(Err(e)) => {
+                        tracing::debug!(%address, error = %format!("{e:#}"), "a call was answered and no link came of it");
+                        answered.get_or_insert(place);
+                    }
                     Err(_) => tracing::debug!(%address, "a call's handshake took too long"),
                 }
             }
-            let _ = inputs.send(Input::DialFailed(to)).await;
+            let _ = inputs.send(Input::DialFailed(to, answered)).await;
         });
     }
 
@@ -569,9 +576,9 @@ impl Driver {
                 self.with_node(|node, now, wall, outs| node.datagram(now, wall, &from, &bytes, outs));
             }
             Input::LinkUp { stream, peer, from, dialled } => self.link_up(*stream, peer, from, dialled),
-            Input::DialFailed(to) => {
+            Input::DialFailed(to, answered) => {
                 self.calling.remove(&call_key(to));
-                self.with_node(|node, _, _, _| node.dial_failed(to));
+                self.with_node(|node, _, _, _| node.dial_failed(to, answered));
             }
             Input::Persisted { author, seq } => {
                 self.with_node(|node, now, wall, outs| node.persisted(now, wall, author, seq, outs));

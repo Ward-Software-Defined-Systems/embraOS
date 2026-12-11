@@ -112,12 +112,28 @@ mod tests {
         }
 
         async fn start_in(dir: PathBuf, name: &str, ca: &Ca) -> Self {
+            Self::start_with(dir, name, ca, 0, Vec::new()).await
+        }
+
+        /// A service whose links are taken on `link_port` (any free port for
+        /// 0), and whose brain says its open session goes on in the epoch
+        /// `epoch_open` names (none when empty).
+        async fn start_with(dir: PathBuf, name: &str, ca: &Ca, link_port: u16, epoch_open: Vec<u8>) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let leaf = Arc::new(ca.peer());
             let data_dir = dir.clone();
             // The sockets are the service's runtime's: bound on it.
             let bound = runtime.spawn(async move {
-                let links = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                // A port that was the service's a moment ago is free again soon.
+                let mut links = TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await;
+                for _ in 0..100 {
+                    if links.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    links = TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await;
+                }
+                let links = links.unwrap();
                 let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
                 let (link_port, grpc_at) = (links.local_addr().unwrap().port(), grpc.local_addr().unwrap());
                 let config = Config {
@@ -129,6 +145,8 @@ mod tests {
                     bus: BusCards::Off,
                     bus_group: embra_boot::swarm::BUS_GROUP_V4,
                     bus_port: embra_boot::swarm::BUS_PORT,
+                    // A member whose call is refused is handed its charter back after two seconds here.
+                    handed_back_after_ms: 2_000,
                 };
                 tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf)));
                 (link_port, grpc_at)
@@ -137,7 +155,7 @@ mod tests {
             let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");
             // The brain attaches: its instance's name and its soul's seal.
             let (up, ups) = mpsc::channel(64);
-            let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new(), epoch_open: Vec::new() };
+            let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new(), epoch_open };
             up.send(BrainUp { up: Some(brain_up::Up::Hello(hello)) }).await.unwrap();
             let down = client.attach(tokio_stream::wrappers::ReceiverStream::new(ups)).await.expect("the brain attaches").into_inner();
             Self { client, link_port, up, down, dir, runtime: Some(runtime) }
@@ -312,6 +330,89 @@ mod tests {
         assert_eq!(delivery, task, "what the brain did not acknowledge is handed over again");
         again.until("it is in its epoch and linked", |s| s.phase == Phase::Running as i32 && s.members.iter().any(|row| row.link == MemberLink::Up as i32)).await;
         machines[0].until("the leader hears it again", |s| s.members[1].link == MemberLink::Up as i32).await;
+    }
+
+    /// The third machine's service stops and its swarm directory is gone.
+    /// It starts again on its port with nothing, and its brain names the
+    /// epoch its session goes on in (or names it only later): the others'
+    /// calls are refused, they hand it the sealed charter once it has been
+    /// absent the absence time, and it takes the epoch back.
+    /// How the lost machine's brain comes to name the epoch.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Named {
+        /// In the greeting it attaches with.
+        AtOnce,
+        /// In a greeting it sends again once attached.
+        Later,
+        /// In the greeting of a brain that attaches again.
+        Reattached,
+    }
+
+    async fn lose_the_third(tag: &str, named: Named) {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen"), Ca::new("Cerulean")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen", "Cerulean"].iter().zip(&cas) {
+            machines.push(Machine::start(tag, name, ca).await);
+        }
+        form(&mut machines).await;
+        let epoch = machines[2].snapshot().await.epoch.unwrap().id;
+        let port = machines[2].link_port;
+        let dir = machines.pop().unwrap().stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+        machines[0].until("the leader hears it no longer", |s| s.members[2].link == MemberLink::Lost as i32).await;
+        let open = epoch[..6].to_vec();
+        let mut again = Machine::start_with(dir, "Cerulean", &cas[2], port, if named == Named::AtOnce { open.clone() } else { Vec::new() }).await;
+        if named != Named::AtOnce {
+            again.until("in no epoch, and nothing lost that its brain names", |s| s.phase == Phase::Idle as i32 && s.this.as_ref().is_some_and(|this| this.lost_epoch.is_empty())).await;
+            let hello = BrainHello { instance: "Cerulean".to_string(), soul_sha256: vec![8; 32], release: "0.33.0".to_string(), known: Vec::new(), epoch_open: open.clone() };
+            if named == Named::Later {
+                again.up.send(BrainUp { up: Some(brain_up::Up::Hello(hello)) }).await.unwrap();
+            } else {
+                let (up, ups) = mpsc::channel(64);
+                up.send(BrainUp { up: Some(brain_up::Up::Hello(hello)) }).await.unwrap();
+                again.down = again.client.attach(tokio_stream::wrappers::ReceiverStream::new(ups)).await.expect("the brain attaches again").into_inner();
+                again.up = up;
+            }
+        }
+        let back = again.until("it took its epoch back and read its log back", |s| s.epoch.as_ref().and_then(|epoch| epoch.taken_back).is_some_and(|taken| taken.whole)).await;
+        let taken = back.epoch.as_ref().and_then(|epoch| epoch.taken_back).unwrap();
+        assert!(taken.from < 2, "a member handed it: {taken:?}");
+        assert_eq!(back.epoch.unwrap().id, epoch);
+        // The store's thread writes behind the loop: the epoch is this machine's on its disk in a moment.
+        let (current, taking_back) = (again.dir.join("current"), again.dir.join("taking-back"));
+        tokio::time::timeout(WITHIN, async {
+            while !current.exists() || taking_back.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the store names the epoch taken back as this machine's, and no longer as one taken back");
+        again.until("it is in its epoch, linked", |s| s.phase == Phase::Running as i32 && s.members.iter().filter(|row| row.link == MemberLink::Up as i32).count() == 2).await;
+        machines[0].until("the leader hears it again", |s| s.members[2].link == MemberLink::Up as i32).await;
+        let sent = machines[0].client.send(SendRequest { kind: "task".to_string(), to: vec![2], re: None, payload: b"Map the third archive again.".to_vec() }).await.unwrap().into_inner();
+        let task = sent.at.unwrap();
+        let delivery = again.handed("the task", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at.filter(|at| *at == task) } else { None }).await;
+        assert_eq!(delivery, task);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_whose_directory_is_gone_takes_its_epoch_back_from_its_members() {
+        lose_the_third("back", Named::AtOnce).await;
+    }
+
+    /// The brain names the epoch only after it attached (its greeting is
+    /// sent again when its open session changes): the service takes the
+    /// epoch back then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_whose_brain_names_the_epoch_after_it_attached_takes_it_back_then() {
+        lose_the_third("named-later", Named::Later).await;
+    }
+
+    /// A brain that attaches again names the epoch: the service takes it
+    /// back then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_whose_brain_attaches_again_naming_the_epoch_takes_it_back_then() {
+        lose_the_third("reattached", Named::Reattached).await;
     }
 
     /// An epoch that was over is over when the service starts again, with

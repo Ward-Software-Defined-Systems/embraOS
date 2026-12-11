@@ -395,6 +395,21 @@ impl Member {
         self.heard.get(member).and_then(Option::as_ref).map(|heard| &heard.pulse)
     }
 
+    /// How long `member` has not been heard here: since its last pulse,
+    /// or since this start's first tick when it was not heard in this
+    /// start.
+    pub fn unheard_for(&self, member: usize, now: Time) -> u64 {
+        now.since(self.heard_at(member).or(self.first_tick).unwrap_or(now))
+    }
+
+    /// Whether a member heard here names `member` able in its pulse: heard
+    /// by it, with its brain answering.
+    pub fn named_able(&self, member: usize, now: Time) -> bool {
+        (0..self.n()).any(|other| {
+            other != self.me && other != member && self.hears(other, now) && self.pulse_of(other).is_some_and(|pulse| member < 32 && pulse.able & (1 << member) != 0)
+        })
+    }
+
     /// When `member` was last heard.
     pub fn heard_at(&self, member: usize) -> Option<Time> {
         self.heard.get(member).and_then(Option::as_ref).filter(|heard| heard.counts).map(|heard| heard.at)

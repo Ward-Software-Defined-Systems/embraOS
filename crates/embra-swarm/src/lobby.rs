@@ -1275,9 +1275,13 @@ impl Lobby {
         }
         let Some(invited) = &self.invited else { return };
         let (Some(view), Some(own)) = (&invited.charter, &invited.own) else { return };
-        if invited.inviter.link != Some(link) || invited.inviter.standing != Standing::Accepted {
+        if invited.inviter.standing != Standing::Accepted {
             return;
         }
+        // It is taken on any link, not the inviter's alone: the inviter may
+        // have started again since and forgotten whom it owed, and another
+        // member hands it. The charter is the one accepted here, with this
+        // machine's own answer in it, whoever brings it.
         let holds = Sealed::read(&sealed, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0).and_then(|read| {
             if read.view.sha256 != view.sha256 {
                 Err("it is of another charter than the one this machine accepted".to_string())

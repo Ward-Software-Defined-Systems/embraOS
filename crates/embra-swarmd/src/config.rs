@@ -31,6 +31,10 @@ pub struct Config {
     pub bus: BusCards,
     pub bus_group: Ipv4Addr,
     pub bus_port: u16,
+    /// How long a member of an epoch is absent before it is handed its
+    /// charter back: the protocol's own time, by no flag; the service's
+    /// tests give a shorter one.
+    pub handed_back_after_ms: u64,
 }
 
 impl Config {
@@ -60,6 +64,7 @@ impl Config {
             bus,
             bus_group: flags.value("--bus-group").map_or(swarm::BUS_GROUP_V4, |v| v.parse().expect("--bus-group is an IPv4 group")),
             bus_port: flags.value("--bus-port").map_or(swarm::BUS_PORT, |v| v.parse().expect("--bus-port is a port")),
+            handed_back_after_ms: embra_swarm::time::HANDED_BACK_AFTER_MS,
         }
     }
 }
@@ -84,6 +89,7 @@ mod tests {
         assert_eq!(config.grpc.to_string(), "127.0.0.1:50003");
         assert!(config.grpc.ip().is_loopback());
         assert_eq!((config.bus, config.bus_group.to_string().as_str(), config.bus_port), (BusCards::Leased, "239.255.33.46", 3346));
+        assert_eq!(config.handed_back_after_ms, 300_000, "the protocol's own absence time: no flag changes it");
     }
 
     #[test]

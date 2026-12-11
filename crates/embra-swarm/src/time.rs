@@ -47,6 +47,12 @@ pub const PAIRING_WINDOW_MS: u64 = 300_000;
 /// A peer not heard on the bus for this long is sent small entries on its
 /// link too.
 pub const BUS_QUIET_MS: u64 = 3_000;
+/// A member hands a machine of its epoch the sealed charter back (its swarm
+/// directory was lost: its call is answered and refused) once that machine
+/// has been unheard for this long, here and by every member heard here. A
+/// copy of a machine is handed nothing while the machine itself starts
+/// again; a machine that was rebuilt has been away longer.
+pub const HANDED_BACK_AFTER_MS: u64 = 300_000;
 
 // The timings hold each other. A leader that is cut off stops before the
 // next one may start; three pulses may be lost before a member counts as
@@ -57,6 +63,9 @@ const _: () = assert!(LEASE_MS < FAILOVER_AFTER_MS);
 const _: () = assert!(HEARD_WITHIN_MS > 3 * PULSE_EVERY_MS && HEARD_WITHIN_MS < 4 * PULSE_EVERY_MS);
 const _: () = assert!(HEARD_WITHIN_MS < LEASE_MS);
 const _: () = assert!(FAILOVER_STEP_MS > HEARD_WITHIN_MS);
+// A machine is handed its charter back after a whole round of the failover:
+// every member of the largest epoch has had its turn to take over by then.
+const _: () = assert!(HANDED_BACK_AFTER_MS > FAILOVER_AFTER_MS + crate::MAX_MEMBERS as u64 * FAILOVER_STEP_MS);
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +88,7 @@ mod tests {
             KEY_GRACE_MS,
             PAIRING_WINDOW_MS,
             BUS_QUIET_MS,
+            HANDED_BACK_AFTER_MS,
         ] {
             assert!(wait >= 10 * TICK_MS, "{wait}");
             assert_eq!(wait % TICK_MS, 0, "{wait}");

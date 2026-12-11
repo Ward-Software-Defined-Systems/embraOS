@@ -24,7 +24,7 @@ use crate::proto::{
     Role, SealedCharter, SendRequest, Snapshot, TakenBack, ThisMachine, WatchEvent, WireEntry, control_request::Control, invite_whom, link_frame, watch_event::Change,
 };
 use crate::state::Verdict;
-use crate::time::{BEACON_EVERY_MS, Time};
+use crate::time::{BEACON_EVERY_MS, HANDED_BACK_AFTER_MS, Time};
 use crate::wire::{self, Datagram};
 
 /// How many entries the watchers' backlog holds, and how much of a
@@ -145,6 +145,19 @@ struct Hand {
     dial: Option<u64>,
 }
 
+/// A member whose call on the members' protocol was answered and refused in
+/// the handshake, at `place`: a machine in no epoch answers so, one whose
+/// swarm directory was lost among them. It is handed the charter back once
+/// it has been absent long enough ([`Node::hand_back`]).
+struct Return {
+    place: Endpoint,
+    dial: Option<u64>,
+    last: Option<Time>,
+    /// How long after the last hand the next one is made: it doubles, up to
+    /// the absence time.
+    every: u64,
+}
+
 struct Run {
     member: Member,
     sealed: SealedCharter,
@@ -159,6 +172,8 @@ struct Run {
     /// The member that handed this machine the epoch back, when it took
     /// it back after its swarm directory was lost.
     taken_back: Option<u32>,
+    /// The members whose calls were answered and refused, by member.
+    returns: BTreeMap<usize, Return>,
 }
 
 /// What the watchers were last told.
@@ -199,6 +214,9 @@ pub struct Node {
     /// An epoch the brain named that this machine held nothing of, and that
     /// its operator let go (`/swarm dismiss`): it is not taken back.
     let_go: Vec<u8>,
+    /// How long a member is absent before it is handed its charter back
+    /// ([`HANDED_BACK_AFTER_MS`]; shorter in the service's own tests).
+    handed_back_after_ms: u64,
 }
 
 impl Drop for Node {
@@ -306,6 +324,7 @@ impl Node {
             named: Vec::new(),
             put_away: stored.put_away.iter().cloned().collect(),
             let_go: Vec::new(),
+            handed_back_after_ms: HANDED_BACK_AFTER_MS,
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
@@ -407,7 +426,19 @@ impl Node {
                 self.reached(&fp, reach);
             }
         }
-        self.run = Some(Box::new(Run { member, sealed, fps, hands, wire: VecDeque::new(), wire_dropped: 0, ended_ms: 0, reason: String::new(), kept: (0, 0), taken_back: None }));
+        self.run = Some(Box::new(Run {
+            member,
+            sealed,
+            fps,
+            hands,
+            wire: VecDeque::new(),
+            wire_dropped: 0,
+            ended_ms: 0,
+            reason: String::new(),
+            kept: (0, 0),
+            taken_back: None,
+            returns: BTreeMap::new(),
+        }));
         Ok(())
     }
 
@@ -456,6 +487,11 @@ impl Node {
         read.view.index_of(fp).filter(|from| read.is_member(*from))
     }
 
+    /// How long a member is absent before it is handed its charter back.
+    pub fn hand_back_after(&mut self, ms: u64) {
+        self.handed_back_after_ms = ms;
+    }
+
     /// The brain's greeting named the epoch its open session goes on in:
     /// the first six bytes of its id, or nothing.
     pub fn brain_names(&mut self, epoch_open: &[u8], now: Time, wall_ms: u64, out: &mut Vec<Do>) {
@@ -488,6 +524,7 @@ impl Node {
             }
             self.member_did(outs, now, wall_ms, out);
             self.hand_the_charter(now, out);
+            self.hand_back(now, out);
         } else {
             let mut outs = Vec::new();
             self.lobby.tick(now, wall_ms, &mut outs);
@@ -513,6 +550,37 @@ impl Node {
             hand.dial = Some(next_token);
             hand.called_at = Some(now);
             out.push(Do::Dial { to: DialTo::Candidate(next_token), reach: vec![reach.clone()] });
+        }
+        self.next_token = next_token;
+    }
+
+    /// A member whose call was answered and refused is handed the sealed
+    /// charter back on the candidates' protocol (its swarm directory was
+    /// lost), while the epoch runs and both are members, once it has been
+    /// unheard here that long and no member heard here names it able. Any
+    /// member hands, the inviter or not.
+    /// A machine that holds the epoch refuses no call of a member; one that
+    /// is no member is never called.
+    fn hand_back(&mut self, now: Time, out: &mut Vec<Do>) {
+        let after = self.handed_back_after_ms;
+        let mut next_token = self.next_token;
+        let Some(run) = &mut self.run else { return };
+        let member = &run.member;
+        let view = member.state().current();
+        let handing = member.state().ended().is_none() && view.is_member(member.me()) && !member.is_recovering();
+        for (absent, back) in &mut run.returns {
+            // Unheard that long here is not linked and not heard here.
+            let away = view.is_member(*absent) && !member.named_able(*absent, now) && member.unheard_for(*absent, now) >= after;
+            if !handing || !away || back.last.is_some_and(|last| now.since(last) < back.every) {
+                continue;
+            }
+            if back.last.is_some() {
+                back.every = back.every.saturating_mul(2).min(after);
+            }
+            next_token += 1;
+            back.dial = Some(next_token);
+            back.last = Some(now);
+            out.push(Do::Dial { to: DialTo::Candidate(next_token), reach: vec![back.place.clone()] });
         }
         self.next_token = next_token;
     }
@@ -605,6 +673,22 @@ impl Node {
             self.links.insert(link, Linked::Handing(fp));
             return;
         };
+        if let Some((absent, back)) = run.returns.iter_mut().find(|(_, back)| back.dial == Some(token)) {
+            back.dial = None;
+            let absent = *absent;
+            let reason = if run.fps.get(absent) != Some(&fp) {
+                "another machine answers where it was reached"
+            } else if run.member.is_linked(absent) || run.member.hears(absent, now) {
+                "the member is heard again"
+            } else {
+                // The bare charter: a greeting would open an invitation on a
+                // machine that knows this one.
+                out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
+                "the sealed charter was handed back"
+            };
+            out.push(Do::LinkClose { link, reason: reason.to_string() });
+            return;
+        }
         let Some(hand) = run.hands.iter_mut().find(|hand| hand.dial == Some(token)) else {
             out.push(Do::LinkClose { link, reason: "nothing waits for this call any more".to_string() });
             return;
@@ -627,14 +711,34 @@ impl Node {
         out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
     }
 
-    /// A call did not come about.
-    pub fn dial_failed(&mut self, to: DialTo) {
-        let DialTo::Candidate(token) = to else { return };
-        self.lobby.dial_failed(token);
-        if let Some(run) = &mut self.run {
-            for hand in &mut run.hands {
-                if hand.dial == Some(token) {
-                    hand.dial = None;
+    /// A call did not come about. `answered` is the first place where the
+    /// connection was made and the handshake failed: a time that ran out is
+    /// no refusal.
+    pub fn dial_failed(&mut self, to: DialTo, answered: Option<Endpoint>) {
+        match to {
+            DialTo::Candidate(token) => {
+                self.lobby.dial_failed(token);
+                if let Some(run) = &mut self.run {
+                    for hand in &mut run.hands {
+                        if hand.dial == Some(token) {
+                            hand.dial = None;
+                        }
+                    }
+                    for back in run.returns.values_mut() {
+                        if back.dial == Some(token) {
+                            back.dial = None;
+                        }
+                    }
+                }
+            }
+            DialTo::Member(member) => {
+                if let (Some(place), Some(run)) = (answered, &mut self.run) {
+                    match run.returns.get_mut(&member) {
+                        Some(back) => back.place = place,
+                        None => {
+                            run.returns.insert(member, Return { place, dial: None, last: None, every: HAND_EVERY_MS });
+                        }
+                    }
                 }
             }
         }
@@ -684,7 +788,10 @@ impl Node {
                 // stands, as any machine that is no member is. Handed this
                 // epoch's charter it would call again and again, and its
                 // operator would be told nothing.
-                let accepted = !hello.leads && sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member));
+                // A machine that is linked or heard holds the epoch already:
+                // one that asks in its name is a copy of it.
+                let absent = |member: usize| !run.member.is_linked(member) && !run.member.hears(member, now);
+                let accepted = !hello.leads && sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member) && absent(member));
                 if accepted {
                     out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
                     out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
@@ -1362,6 +1469,9 @@ mod tests {
     /// once and in order.
     struct Town {
         nodes: Vec<Option<Node>>,
+        /// Whose identity (name, CA, certificate) each slot runs: its own,
+        /// or another machine's, as a copy of that machine does.
+        identities: Vec<usize>,
         disks: Vec<Disk>,
         starts: Vec<u64>,
         watched: Vec<Vec<WatchEvent>>,
@@ -1372,15 +1482,27 @@ mod tests {
         trust_told: Vec<u32>,
         /// How far each machine's wall clock is from the Town's.
         skews: Vec<i64>,
+        /// The calls on the candidates' protocol that reached a machine:
+        /// from, to, when.
+        candidate_calls: Vec<(usize, usize, u64)>,
+        /// `(a, b)`: nothing `a` sends on the bus reaches `b`, and neither
+        /// reaches the other on a link.
+        deaf: Vec<(usize, usize)>,
+        /// Sealed charters sent on a link: from, to, when.
+        charters_sent: Vec<(usize, usize, u64)>,
+        /// Calls on the candidates' protocol are held here while set, and
+        /// made by [`Town::release_calls`].
+        hold_calls: bool,
+        held_calls: Vec<(usize, Do)>,
     }
 
     impl Town {
-        fn node_of(machine: usize, start: u64, disk: &Disk) -> (Node, Vec<Do>) {
-            let me = Machine { instance: NAMES[machine].to_string(), ca_certificate: fake::ca(NAMES[machine]), soul_sha256: vec![machine as u8 + 7; 32], release: "0.33.0".to_string(), link_port: 3347 };
+        fn node_of(machine: usize, identity: usize, start: u64, disk: &Disk) -> (Node, Vec<Do>) {
+            let me = Machine { instance: NAMES[identity].to_string(), ca_certificate: fake::ca(NAMES[identity]), soul_sha256: vec![identity as u8 + 7; 32], release: "0.33.0".to_string(), link_port: 3347 };
             let mut stream = machine as u64 * 1_000 + start * 10;
             let parts = Parts {
                 trust: Arc::new(FakeTrust),
-                leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[machine], start))),
+                leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[identity], start))),
                 entropy: Box::new(move || {
                     stream += 1;
                     Box::new(Rng(stream))
@@ -1405,6 +1527,7 @@ mod tests {
         fn new(machines: usize) -> Self {
             let mut town = Self {
                 nodes: (0..machines).map(|_| None).collect(),
+                identities: (0..machines).collect(),
                 disks: vec![Disk::default(); machines],
                 starts: vec![0; machines],
                 watched: vec![Vec::new(); machines],
@@ -1414,6 +1537,11 @@ mod tests {
                 now: 0,
                 trust_told: vec![0; machines],
                 skews: vec![0; machines],
+                candidate_calls: Vec::new(),
+                deaf: Vec::new(),
+                charters_sent: Vec::new(),
+                hold_calls: false,
+                held_calls: Vec::new(),
             };
             for machine in 0..machines {
                 town.start(machine);
@@ -1423,7 +1551,7 @@ mod tests {
 
         fn start(&mut self, machine: usize) {
             self.starts[machine] += 1;
-            let (mut node, outs) = Self::node_of(machine, self.starts[machine], &self.disks[machine]);
+            let (mut node, outs) = Self::node_of(machine, self.identities[machine], self.starts[machine], &self.disks[machine]);
             let mut more = Vec::new();
             node.brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }), Time(self.now), self.wall(), &mut more);
             self.nodes[machine] = Some(node);
@@ -1472,7 +1600,7 @@ mod tests {
                 let mut at = machine;
                 match done {
                     Do::Datagram(bytes) => {
-                        for to in (0..self.nodes.len()).filter(|to| *to != machine) {
+                        for to in (0..self.nodes.len()).filter(|to| *to != machine && !self.deaf.contains(&(machine, *to))) {
                             let mut outs = Vec::new();
                             if let Some(node) = self.nodes[to].as_mut() {
                                 node.datagram(now, wall, &reach_of(machine), &bytes, &mut outs);
@@ -1480,29 +1608,55 @@ mod tests {
                             todo.extend(outs.into_iter().map(|out| (to, out)).rev());
                         }
                     }
+                    Do::Dial { to: DialTo::Candidate(token), reach } if self.hold_calls => {
+                        self.held_calls.push((machine, Do::Dial { to: DialTo::Candidate(token), reach }));
+                    }
                     Do::Dial { to, reach } => {
-                        let target = self.machine_at(&reach).filter(|target| self.nodes[*target].is_some());
+                        let deaf = self.deaf.clone();
+                        let target = self.machine_at(&reach).filter(|target| self.nodes[*target].is_some() && !deaf.contains(&(machine, *target)) && !deaf.contains(&(*target, machine)));
                         let linked = |a: usize, b: usize| self.links.values().any(|ends| ((ends.0, ends.1) == (a, b) || (ends.0, ends.1) == (b, a)) && ends.2);
                         match (to, target) {
-                            (DialTo::Member(member), Some(target)) if member == target && !linked(machine, target) => {
-                                // The other end takes a member's link only when it holds the dialler's key.
-                                let admits = self.node(target).pins().iter().any(|(pinned, _)| *pinned == machine);
-                                if admits {
+                            (DialTo::Member(member), _) => {
+                                // The places in their order. The other end takes a member's link only when it
+                                // is that member and holds the dialler's key; any other refuses in the handshake.
+                                let mut answered = None;
+                                let mut made = false;
+                                for place in &reach {
+                                    let reachable = |slot: usize| self.nodes[slot].is_some() && !deaf.contains(&(machine, slot)) && !deaf.contains(&(slot, machine));
+                                    let Some(target) = (0..self.nodes.len()).find(|slot| reach_of(*slot) == *place && reachable(*slot)) else { continue };
+                                    if linked(machine, target) {
+                                        made = true;
+                                        break;
+                                    }
+                                    let me = self.identities[machine];
+                                    let admits = self.identities[target] == member && self.node(target).pins().iter().any(|(pinned, _)| *pinned == me);
+                                    if !admits {
+                                        answered.get_or_insert(place.clone());
+                                        continue;
+                                    }
                                     let link = self.next_link;
                                     self.next_link += 1;
                                     self.links.insert(link, (machine, target, true));
                                     for (end, peer) in [(machine, target), (target, machine)] {
                                         let mut outs = Vec::new();
-                                        self.nodes[end].as_mut().unwrap().member_link_up(now, wall, link, peer, &reach_of(peer), &mut outs);
+                                        let index = self.identities[peer];
+                                        self.nodes[end].as_mut().unwrap().member_link_up(now, wall, link, index, &reach_of(peer), &mut outs);
                                         todo.extend(outs.into_iter().map(|out| (end, out)).rev());
                                     }
+                                    made = true;
+                                    break;
+                                }
+                                if !made && let Some(node) = self.nodes[machine].as_mut() {
+                                    node.dial_failed(to, answered);
                                 }
                             }
                             (DialTo::Candidate(token), Some(target)) => {
+                                self.candidate_calls.push((machine, target, self.now));
                                 let link = self.next_link;
                                 self.next_link += 1;
                                 self.links.insert(link, (machine, target, false));
-                                let shown = |of: usize, start: u64| Shown { leaf: fake::leaf(NAMES[of], start), ca_certificate: fake::ca(NAMES[of]), exporter: vec![link as u8; 32], from: reach_of(of) };
+                                let identities = self.identities.clone();
+                                let shown = |of: usize, start: u64| Shown { leaf: fake::leaf(NAMES[identities[of]], start), ca_certificate: fake::ca(NAMES[identities[of]]), exporter: vec![link as u8; 32], from: reach_of(of) };
                                 for (end, peer, dialled) in [(machine, target, Some(token)), (target, machine, None)] {
                                     let mut outs = Vec::new();
                                     let shown = shown(peer, self.starts[peer]);
@@ -1512,7 +1666,7 @@ mod tests {
                             }
                             (to, _) => {
                                 if let Some(node) = self.nodes[machine].as_mut() {
-                                    node.dial_failed(to);
+                                    node.dial_failed(to, None);
                                 }
                             }
                         }
@@ -1520,6 +1674,9 @@ mod tests {
                     Do::LinkSend { link, frame } => {
                         if let Some((a, b, _)) = self.links.get(&link).copied() {
                             at = if a == machine { b } else { a };
+                            if matches!(frame.frame, Some(link_frame::Frame::SealedCharter(_))) {
+                                self.charters_sent.push((machine, at, self.now));
+                            }
                             if let Some(node) = self.nodes[at].as_mut() {
                                 node.link_frame(now, wall, link, frame, &mut made);
                             }
@@ -1616,6 +1773,23 @@ mod tests {
             self.start(machine);
         }
 
+        /// Makes the calls that were held.
+        fn release_calls(&mut self) {
+            self.hold_calls = false;
+            for (machine, call) in std::mem::take(&mut self.held_calls) {
+                self.act(machine, vec![call]);
+            }
+        }
+
+        /// The slot runs as a copy of machine `of`: its name, its CA and its
+        /// certificate, on a disk of its own that holds nothing.
+        fn make_copy(&mut self, slot: usize, of: usize) {
+            self.stop(slot);
+            self.identities[slot] = of;
+            self.disks[slot] = Disk::default();
+            self.start(slot);
+        }
+
         /// The machine's brain names the epoch its open session goes on in.
         fn name_epoch(&mut self, machine: usize, epoch_open: &[u8]) {
             let (now, wall) = (Time(self.now), self.wall());
@@ -1637,7 +1811,8 @@ mod tests {
             let link = self.next_link;
             self.next_link += 1;
             self.links.insert(link, (from, to, false));
-            let shown = Shown { leaf: fake::leaf(NAMES[from], self.starts[from]), ca_certificate: fake::ca(NAMES[from]), exporter: vec![link as u8; 32], from: reach_of(from) };
+            let identity = NAMES[self.identities[from]];
+            let shown = Shown { leaf: fake::leaf(identity, self.starts[from]), ca_certificate: fake::ca(identity), exporter: vec![link as u8; 32], from: reach_of(from) };
             let mut outs = Vec::new();
             self.nodes[to].as_mut().unwrap().candidate_link_up(now, wall, link, shown, None, &mut outs);
             self.nodes[to].as_mut().unwrap().link_frame(now, wall, link, frame_of(link_frame::Frame::SealedCharter(sealed)), &mut outs);
@@ -1930,6 +2105,301 @@ mod tests {
         town.run(20_000);
         assert!(town.node(2).member().is_some_and(|member| !member.is_recovering()));
         assert_eq!(town.disks[2].taking_back, None);
+    }
+
+    // ----- a member hands a machine that lost its files its charter
+
+    /// The machine a member's calls are refused by, and that has been
+    /// absent long enough, is handed the sealed charter back by a member:
+    /// it takes its epoch back, reads its own log back, and its brain is
+    /// handed work again.
+    #[test]
+    fn a_member_that_lost_its_directory_is_handed_its_charter_and_takes_its_epoch_back() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(HANDED_BACK_AFTER_MS + 10_000);
+        let taken = town.snapshot(2).epoch.and_then(|epoch| epoch.taken_back).expect("a member handed it the charter");
+        assert!(taken.from < 2);
+        town.run(15_000);
+        assert!(town.node(2).member().is_some_and(|member| !member.is_recovering()));
+        assert_eq!(town.disks[2].taking_back, None);
+        let task = town.send(0, frame::TASK, &[2], b"Compare the two archives.").unwrap();
+        town.run(1_000);
+        assert!(town.delivered[2].iter().any(|delivery| delivery.at == Some(task)));
+    }
+
+    /// Any member hands the charter back, and not the inviter alone.
+    #[test]
+    fn any_member_hands_the_charter_and_not_the_inviter_alone() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.stop(0);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(HANDED_BACK_AFTER_MS + 10_000);
+        assert_eq!(town.snapshot(2).epoch.and_then(|epoch| epoch.taken_back).map(|taken| taken.from), Some(1), "the inviter is away: the other member hands it");
+        town.run(20_000);
+        assert!(town.node(2).member().is_some_and(|member| !member.is_recovering()), "it reads its log back from that member");
+    }
+
+    /// A machine is not handed its charter until it has been absent the
+    /// whole absence time: the original starting again is never mistaken
+    /// for a machine that lost its files.
+    #[test]
+    fn a_member_that_was_heard_a_moment_ago_is_not_handed_its_charter_yet() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        let lost_at = town.now;
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(HANDED_BACK_AFTER_MS - 20_000);
+        assert!(town.node(2).member().is_none(), "absent for less than the absence time");
+        assert!(!town.candidate_calls.iter().any(|(_, to, at)| *to == 2 && *at > lost_at), "and nobody called it to hand it anything");
+        town.run(30_000);
+        assert!(town.node(2).member().is_some());
+    }
+
+    /// A copy of a machine (its identity on another disk) is handed
+    /// nothing while the machine itself is heard, wherever the copy
+    /// answers a member's call.
+    #[test]
+    fn a_copy_of_a_machine_is_handed_nothing_while_the_machine_is_heard() {
+        let mut town = Town::formed_among(4, 3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.make_copy(3, 2);
+        town.name_epoch(3, &open);
+        for _ in 0..12 {
+            // The links to the machine drop now and then: the members call it again, at whichever place answers.
+            let links: Vec<LinkId> = town.links.iter().filter(|(_, ends)| (ends.0 == 2 || ends.1 == 2) && ends.2).map(|(link, _)| *link).collect();
+            for link in links {
+                town.drop_link(link);
+            }
+            town.run(30_000);
+        }
+        assert!(town.node(3).member().is_none(), "the copy is handed nothing");
+        assert!(town.node(2).member().is_some_and(|member| !member.is_recovering()), "and the machine itself is a member as it was");
+    }
+
+    /// An epoch that is over hands nothing back, and nobody hands a
+    /// machine that was removed its charter.
+    #[test]
+    fn an_epoch_that_is_over_and_a_machine_that_was_removed_are_handed_nothing() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.control(0, Control::Void("enough".into())).unwrap();
+        town.run(2_000);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(HANDED_BACK_AFTER_MS + 30_000);
+        assert!(town.node(2).member().is_none(), "the epoch is over");
+
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.control(2, Control::Leave("done here".into())).unwrap();
+        town.run(5_000);
+        assert!(!town.node(0).member().unwrap().state().current().is_member(2), "it was removed");
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(HANDED_BACK_AFTER_MS + 30_000);
+        assert!(town.node(2).member().is_none(), "a machine that was removed is handed nothing");
+    }
+
+    /// A machine that reads its own log back hands nobody a charter: its
+    /// view of the epoch is not whole yet.
+    #[test]
+    fn a_machine_that_reads_its_own_log_back_hands_no_charter() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let (open, sealed) = (town.epoch_open(1), sealed_of(&town, 0));
+        town.lose(1);
+        town.name_epoch(1, &open);
+        town.hand(0, 1, Some(sealed));
+        town.stop(0);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(HANDED_BACK_AFTER_MS + 30_000);
+        assert!(town.node(1).member().is_some_and(Member::is_recovering), "the second machine reaches nobody it can read its log from");
+        assert!(town.node(2).member().is_none(), "and hands the third nothing");
+    }
+
+    /// A copy of a machine is handed nothing while another member hears
+    /// the machine, even by a member that does not: that member names it
+    /// able in its pulse.
+    #[test]
+    fn a_copy_of_a_machine_is_handed_nothing_while_another_member_hears_the_machine() {
+        let mut town = Town::formed_among(4, 3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        // The leader and the third machine do not reach each other; the second hears both.
+        town.deaf.extend([(0, 2), (2, 0)]);
+        let links: Vec<LinkId> = town.links.iter().filter(|(_, ends)| ((ends.0, ends.1) == (0, 2) || (ends.0, ends.1) == (2, 0)) && ends.2).map(|(link, _)| *link).collect();
+        for link in links {
+            town.drop_link(link);
+        }
+        town.make_copy(3, 2);
+        town.name_epoch(3, &open);
+        town.run(HANDED_BACK_AFTER_MS + 60_000);
+        assert!(town.node(3).member().is_none(), "the copy is handed nothing");
+        assert!(!town.charters_sent.iter().any(|(_, to, _)| *to == 3));
+    }
+
+    /// The charter goes back to the member alone: another machine that
+    /// answers where the member was reached is handed nothing.
+    #[test]
+    fn a_charter_is_handed_back_to_the_member_alone_and_not_to_another_machine_at_its_place() {
+        let mut town = Town::formed_among(4, 3);
+        town.run(5_000);
+        let since = town.now;
+        // Where the third machine was reached, the fourth machine answers from now on.
+        town.make_copy(2, 3);
+        town.run(HANDED_BACK_AFTER_MS + 60_000);
+        assert!(town.candidate_calls.iter().any(|(_, to, at)| *to == 2 && *at > since), "it is called");
+        assert!(!town.charters_sent.iter().any(|(_, to, at)| *to == 2 && *at > since), "and handed no charter: it is another machine");
+    }
+
+    /// A machine heard again while the call that hands it the charter is
+    /// made is handed nothing: what answers may be a copy of it.
+    #[test]
+    fn a_machine_heard_again_while_the_hand_is_made_is_handed_nothing() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        let disk = town.disks[2].clone();
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.hold_calls = true;
+        town.run(HANDED_BACK_AFTER_MS + 10_000);
+        assert!(!town.held_calls.is_empty(), "a member calls it to hand it the charter");
+        // Before the call is made the machine is back, with its own directory.
+        town.stop(2);
+        town.disks[2] = disk;
+        town.start(2);
+        town.run(5_000);
+        assert!(town.node(0).member().is_some_and(|member| member.hears(2, Time(town.now))), "it is heard again");
+        let before = town.now;
+        town.release_calls();
+        assert!(!town.charters_sent.iter().any(|(_, to, at)| *to == 2 && *at >= before), "the call is made, and no charter is handed");
+    }
+
+    /// A machine that was removed, and knows it, hands nobody a charter,
+    /// though a call of its was refused while it was a member.
+    #[test]
+    fn a_machine_that_was_removed_hands_no_charter() {
+        let mut town = Town::formed_among(4, 4);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(30_000);
+        town.control(3, Control::Leave("done here".into())).unwrap();
+        town.run(5_000);
+        assert!(!town.node(3).member().unwrap().state().current().is_member(3), "the fourth machine knows it was removed");
+        town.stop(0);
+        town.stop(1);
+        town.run(HANDED_BACK_AFTER_MS + 60_000);
+        assert!(town.node(2).member().is_none(), "only the removed machine is left to hand it, and it hands nothing");
+    }
+
+    /// A member removed after its call was refused is handed nothing.
+    #[test]
+    fn a_member_removed_after_its_call_was_refused_is_handed_nothing() {
+        let mut town = Town::formed_among(4, 4);
+        town.run(5_000);
+        let open = town.epoch_open(2);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        town.run(30_000);
+        town.control(0, Control::Expel(ExpelMember { member: 2, reason: "its operator's word".into() })).unwrap();
+        town.run(10_000);
+        assert!(!town.node(0).member().unwrap().state().current().is_member(2), "it was removed");
+        town.run(HANDED_BACK_AFTER_MS + 60_000);
+        assert!(town.node(2).member().is_none(), "and is handed nothing");
+    }
+
+    /// A machine that asks a member for the charter in the name of a
+    /// member that is linked or heard is a copy of it: it is told that the
+    /// instance is in an epoch, and handed nothing.
+    #[test]
+    fn a_member_that_asks_for_the_charter_while_it_is_heard_is_refused() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let ask = |town: &mut Town| {
+            let (now, wall) = (Time(town.now), town.wall());
+            let link = town.next_link;
+            town.next_link += 1;
+            let shown = Shown { leaf: fake::leaf(NAMES[2], 99), ca_certificate: fake::ca(NAMES[2]), exporter: vec![7; 32], from: reach_of(3) };
+            let hello = PairHello { invite_id: Vec::new(), instance: NAMES[2].into(), soul_sha256: vec![9; 32], epoch_name: "atlas".into(), leads: false, link_port: 3347 };
+            let mut outs = Vec::new();
+            let node = town.nodes[0].as_mut().unwrap();
+            node.candidate_link_up(now, wall, link, shown, None, &mut outs);
+            node.link_frame(now, wall, link, frame_of(link_frame::Frame::PairHello(hello)), &mut outs);
+            outs.iter().any(|out| matches!(out, Do::LinkSend { frame: LinkFrame { frame: Some(link_frame::Frame::SealedCharter(_)) }, .. }))
+        };
+        assert!(!ask(&mut town), "the third machine is heard: what asks in its name is handed nothing");
+        town.stop(2);
+        town.run(10_000);
+        assert!(ask(&mut town), "once it is heard no longer, a machine that accepted is handed the charter it asks for");
+    }
+
+    /// A machine that accepted and was not reached when the epoch began is
+    /// handed the charter by another member while its inviter is away.
+    #[test]
+    fn a_machine_that_accepted_is_handed_the_charter_by_another_member_while_its_inviter_is_away() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        for machine in 1..3 {
+            town.control(machine, Control::Open(true)).unwrap();
+        }
+        let invite = (1..3).map(|machine| InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(machine).me().0.to_vec())) }).collect();
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        for machine in 1..3 {
+            let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(machine).me().0.to_vec());
+            town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+            town.control(machine, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        }
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        for machine in 0..3 {
+            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        }
+        // The third machine accepted and stops before the epoch begins; then the inviter goes away.
+        town.stop(2);
+        assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
+        town.run(5_000);
+        town.stop(0);
+        town.start(2);
+        assert_eq!(town.phase(2), Phase::Invited, "it waits for the charter it accepted");
+        town.run(HANDED_BACK_AFTER_MS + 30_000);
+        assert!(town.node(2).member().is_some_and(|member| !member.is_recovering()), "the second machine handed it the charter");
+        assert!(town.snapshot(2).epoch.is_some_and(|epoch| epoch.taken_back.is_none()), "an epoch it begins, not one it takes back");
+    }
+
+    /// A member hands a charter back again at intervals that double, up
+    /// to the absence time: a machine that does not take it (a release
+    /// before this one, a brain that names no epoch) is not called every
+    /// few seconds for good.
+    #[test]
+    fn a_charter_that_is_not_taken_is_handed_again_at_intervals_that_double() {
+        let mut town = Town::formed(2);
+        town.run(5_000);
+        let lost_at = town.now;
+        town.lose(1);
+        town.run(HANDED_BACK_AFTER_MS + 800_000);
+        let calls: Vec<u64> = town.candidate_calls.iter().filter(|(from, to, at)| *from == 0 && *to == 1 && *at > lost_at).map(|(_, _, at)| *at).collect();
+        let waits: Vec<u64> = calls.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert_eq!(waits.first(), Some(&HAND_EVERY_MS), "{waits:?}");
+        for pair in waits.windows(2) {
+            assert_eq!(pair[1], (2 * pair[0]).min(HANDED_BACK_AFTER_MS), "each wait twice the one before, up to the absence time: {waits:?}");
+        }
+        assert_eq!(waits.last(), Some(&HANDED_BACK_AFTER_MS), "the absence time is reached: {waits:?}");
+        assert!(town.node(1).member().is_none(), "its brain names no epoch: it takes none");
     }
 
     /// The whole way through one node: machines find each other on the
