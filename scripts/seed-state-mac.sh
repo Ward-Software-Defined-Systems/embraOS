@@ -163,43 +163,11 @@ abspath_dir()  { (cd "$1" && pwd -P); }
 abspath_file() { echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 
 # --- Host-side VM guard -------------------------------------------------
-# Must live here as well as in seed-state.sh: a container cannot see host
-# processes, so the in-script check is a no-op on this path. Same image-aware
-# comparison — a VM running a different image does not block this seed — and
-# the same fail-closed fallback when a QEMU's image can't be determined.
-
-resolve_path() {
-    readlink -f "$1" 2>/dev/null || abspath_file "$1"
-}
-
-check_no_vm_using_image() {
-    local target pid cmd tok path unknown=0
-    # The pattern matches ANY command line that holds both words, a shell
-    # that runs a script mentioning them included. A test of this check that names
-    # both words goes into a file, not onto a command line.
-    pgrep -f "qemu.*embraos" >/dev/null 2>&1 || return 0
-    target=$(resolve_path "$IMAGE")
-
-    for pid in $(pgrep -f "qemu.*embraos" 2>/dev/null); do
-        cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
-        tok=""
-        [ -n "$cmd" ] && tok=$(echo "$cmd" | tr ' ,' '\n\n' | grep '^file=' | head -1 || true)
-        if [ -z "$tok" ]; then unknown=1; continue; fi
-
-        path="${tok#file=}"
-        case "$path" in /*) ;; *) path="${EMBRAOS_ROOT}/${path}" ;; esac
-
-        if [ "$(resolve_path "$path")" = "$target" ]; then
-            die "QEMU (pid $pid) is running with this image
-  $target
-  Stop the VM before seeding to avoid corrupting it
-  Run: Ctrl-A X in the QEMU console, or kill the QEMU process"
-        fi
-    done
-
-    [ "$unknown" -eq 0 ] || die "a QEMU process is running but its disk image could not be determined
-  Refusing to seed rather than risk corrupting a live image"
-}
+# seed-state.sh's own check (scripts/lib/vm-guard.sh), run here as well: a
+# container cannot see host processes, so the in-script check is a no-op on
+# this path. A VM running a different image does not block this seed; a
+# QEMU whose image can't be determined does.
+source "$SCRIPT_DIR/lib/vm-guard.sh"
 
 check_no_vm_using_image
 

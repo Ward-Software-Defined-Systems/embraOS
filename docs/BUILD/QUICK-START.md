@@ -303,7 +303,7 @@ With no image argument, `seed-state.sh` resolves the same one `run-qemu.sh` boot
 (`$EMBRAOS_IMAGE`, then `buildroot-src/output/images/`, then `output/images/`), so you
 cannot seed one image and boot another. Pass a path — positional or `--image <path>` — to
 override. The VM must be stopped — seeding an image QEMU has open corrupts it, and the
-script refuses. `./scripts/seed-state.sh --help` lists every flag. Beyond `--ca-dir`,
+script refuses, for an instance's overlay of the image (`EMBRA_INSTANCE`) too. `./scripts/seed-state.sh --help` lists every flag. Beyond `--ca-dir`,
 `--seed-dir` (your own knowledge packs — the OS's are in the image, and a copy in STATE is ignored), `--import-dir` (intelligence graphs) and `--wipe`:
 `--phase0-data <dir>` copies `<dir>/wardsondb/` onto DATA (size-checked first; its `.engine`
 marker must match the image's `--storage-engine`), `--soul-hash <hash>` writes STATE's

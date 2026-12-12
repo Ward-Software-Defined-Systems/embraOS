@@ -1955,6 +1955,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The seed scripts' check of a running VM (scripts/lib/vm-guard.sh),
+    /// with stand-ins on `PATH` for `pgrep`, `ps` and `qemu-img`. A QEMU runs
+    /// the image when any drive of its command line is the image, the first
+    /// often being the firmware's flash (run-qemu.sh's UEFI path), or an
+    /// overlay with the image in its chain (an `EMBRA_INSTANCE` disk); a
+    /// QEMU running another image does not stop the seed; one whose drives
+    /// cannot be told does. Both scripts run this check and no copy of it.
+    #[cfg(unix)]
+    #[test]
+    fn the_seed_scripts_see_a_vm_that_runs_the_image_whichever_drive_holds_it() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for script in ["scripts/seed-state.sh", "scripts/seed-state-mac.sh"] {
+            let text = std::fs::read_to_string(repo.join(script)).unwrap();
+            assert!(text.contains("source \"$SCRIPT_DIR/lib/vm-guard.sh\"\n\ncheck_no_vm_using_image\n"), "{script} runs the shared check");
+            assert!(!text.contains("check_no_vm_using_image() {"), "{script} keeps no copy of its own");
+        }
+        let root = std::env::temp_dir().join(format!("embra-vm-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stand_in = |name: &str, text: &str| {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // pgrep names the pids of $STANDIN_PIDS, and fails without one; ps
+        // prints the command line kept for the pid; qemu-img prints the
+        // chain kept beside the file, and fails without one.
+        stand_in("pgrep", "#!/bin/sh\n[ -n \"$STANDIN_PIDS\" ] || exit 1\nfor p in $STANDIN_PIDS; do echo \"$p\"; done\n");
+        stand_in("ps", "#!/bin/sh\ncat \"$STANDIN_DIR/args-$4\"\n");
+        stand_in("qemu-img", "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"info -U --backing-chain --output=json\" ] || exit 2\ncat \"$5.chain\" 2>/dev/null\n");
+        let image = root.join("output/images/embraos.img");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        for file in [&image, &root.join("other.img"), &root.join("code.fd"), &root.join("vars.fd")] {
+            std::fs::write(file, b"\xeb\x63\x90 raw").unwrap();
+        }
+        let overlay = |name: &str, under: &Path| {
+            let file = root.join(name);
+            std::fs::write(&file, b"QFI\xfb\0\0\0\x03").unwrap();
+            let chain = format!("[\n    {{\n        \"full-backing-filename\": \"{}\",\n        \"filename\": \"{}\"\n    }}\n]\n", under.display(), file.display());
+            std::fs::write(root.join(format!("{name}.chain")), chain).unwrap();
+            file
+        };
+        let ours = overlay("embraos-instance-1.qcow2", &image);
+        let theirs = overlay("embraos-instance-2.qcow2", &root.join("other.img"));
+        let unread = root.join("embraos-instance-3.qcow2");
+        std::fs::write(&unread, b"QFI\xfb\0\0\0\x03").unwrap();
+        let firmware = format!("-drive if=pflash,format=raw,readonly=on,file={} -drive if=pflash,format=raw,file={}", root.join("code.fd").display(), root.join("vars.fd").display());
+        let lib = repo.join("scripts/lib/vm-guard.sh");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        // The QEMUs of the host, by pid: what the check says of them.
+        let check = |qemus: &[&str]| -> (Option<i32>, String) {
+            let mut pids = Vec::new();
+            for (i, args) in qemus.iter().enumerate() {
+                let pid = 4200 + i;
+                std::fs::write(root.join(format!("args-{pid}")), format!("{args}\n")).unwrap();
+                pids.push(pid.to_string());
+            }
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(r#". "$1"; die() { echo "ERROR: $*" >&2; exit 1; }; IMAGE="$2"; EMBRAOS_ROOT="$3"; check_no_vm_using_image; echo clear"#)
+                .arg("check")
+                .arg(&lib)
+                .arg(&image)
+                .arg(&root)
+                .env("PATH", &path)
+                .env("STANDIN_PIDS", pids.join(" "))
+                .env("STANDIN_DIR", &root)
+                .output()
+                .unwrap();
+            (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        let refused = |qemus: &[&str], why: &str| {
+            let (code, said) = check(qemus);
+            assert_eq!(code, Some(1), "{qemus:?}: {said}");
+            assert!(said.starts_with("ERROR: ") && said.contains(why), "{qemus:?}: {said}");
+        };
+        let clear = |qemus: &[&str]| assert_eq!(check(qemus), (Some(0), "clear\n".to_string()), "{qemus:?}");
+
+        clear(&[]);
+        // The image after the firmware's two files, as run-qemu.sh's UEFI
+        // path has it; named from the repository's root, as the launcher does.
+        refused(&[&format!("qemu-system-x86_64 -m 4G {firmware} -drive file={},format=raw,if=virtio", image.display())], "is running with this image");
+        refused(&[&format!("qemu-system-x86_64 {firmware} -drive file=output/images/embraos.img,format=raw,if=none,id=target")], "is running with this image");
+        clear(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=raw,if=virtio", root.join("other.img").display())]);
+        // An instance's overlay: the image in its chain, or another one.
+        refused(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2,if=virtio", ours.display())], "under an overlay");
+        clear(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2,if=virtio", theirs.display())]);
+        // Two QEMUs, the second on the image.
+        refused(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2", theirs.display()), &format!("qemu-system-aarch64 -drive file={},format=raw", image.display())], "is running with this image");
+        // Drives that cannot be told: an overlay whose chain is not had, no file= at all.
+        refused(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2", unread.display())], "could not be determined");
+        refused(&["qemu-system-x86_64 -nographic -kernel bzImage embraos"], "could not be determined");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The two launchers with stand-ins on `PATH` for QEMU and for
     /// `qemu-img` (scripts/lib/instances.sh). Without the two options a
     /// launch is what it was and two forwards more: the swarm page and the

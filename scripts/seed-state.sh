@@ -164,51 +164,15 @@ echo "  (resolved from: $IMAGE_SOURCE)"
 
 # --- Safety: refuse to seed an image a running VM has open ---------------
 # Seeding an image QEMU has open corrupts it. Unlike embraos-backup.sh's bare
-# pgrep, this compares each running QEMU's `-drive file=` against the resolved
-# target, so a VM running a DIFFERENT image does not block seeding this one —
-# with multiple builds around, a coarse check blocks legitimate work. It stays
-# fail-closed: a QEMU whose image cannot be determined refuses the seed.
+# pgrep, this compares every drive of each running QEMU, and the chain under
+# an overlay, against the resolved target, so a VM running a DIFFERENT image
+# does not block seeding this one — with multiple builds around, a coarse
+# check blocks legitimate work. It stays fail-closed: a QEMU whose image
+# cannot be determined refuses the seed (scripts/lib/vm-guard.sh).
 #
 # Inside the Docker wrapper this is a no-op (a container cannot see host
-# processes) — seed-state-mac.sh runs its own copy of the check on the host.
-
-resolve_path() {
-    readlink -f "$1" 2>/dev/null || echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
-}
-
-check_no_vm_using_image() {
-    local target pid cmd tok path unknown=0
-    # The pattern matches ANY command line that holds both words, a shell
-    # that runs a script mentioning them included. A test of this check that names
-    # both words goes into a file, not onto a command line.
-    pgrep -f "qemu.*embraos" >/dev/null 2>&1 || return 0
-    target=$(resolve_path "$IMAGE")
-
-    for pid in $(pgrep -f "qemu.*embraos" 2>/dev/null); do
-        cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
-        tok=""
-        [ -n "$cmd" ] && tok=$(echo "$cmd" | tr ' ,' '\n\n' | grep '^file=' | head -1 || true)
-        if [ -z "$tok" ]; then unknown=1; continue; fi
-
-        path="${tok#file=}"
-        # run-qemu.sh passes a repo-relative path; anchor it the same way.
-        case "$path" in /*) ;; *) path="${EMBRAOS_ROOT}/${path}" ;; esac
-
-        if [ "$(resolve_path "$path")" = "$target" ]; then
-            echo "ERROR: QEMU (pid $pid) is running with this image" >&2
-            echo "  $target" >&2
-            echo "  Stop the VM before seeding to avoid corrupting it" >&2
-            echo "  Run: Ctrl-A X in the QEMU console, or kill the QEMU process" >&2
-            exit 1
-        fi
-    done
-
-    if [ "$unknown" -eq 1 ]; then
-        echo "ERROR: a QEMU process is running but its disk image could not be determined" >&2
-        echo "  Refusing to seed rather than risk corrupting a live image" >&2
-        exit 1
-    fi
-}
+# processes) — seed-state-mac.sh runs the same check on the host.
+source "$SCRIPT_DIR/lib/vm-guard.sh"
 
 check_no_vm_using_image
 
