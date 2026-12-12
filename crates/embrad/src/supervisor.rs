@@ -128,6 +128,10 @@ pub struct Supervisor {
     /// A request for a new token failed in this boot. It is not tried again
     /// every few seconds; the request stays on STATE for the next boot.
     web_token_rotation_failed: bool,
+    /// Where the services' tokens for the trust service and the copy of its
+    /// CA certificate are written (`embra_common::tls::TOKENS_DIR`; a test
+    /// passes its own).
+    trust_dir: PathBuf,
     /// The stdio of the boot, kept before the log redirect for the serial
     /// console's restarts (`keep_boot_stdio`, #29).
     boot_stdio: Option<(std::fs::File, std::fs::File)>,
@@ -187,6 +191,7 @@ impl Supervisor {
             web_token_stored: false,
             web_token_dir: web_token_dir(),
             web_token_rotation_failed: false,
+            trust_dir: trust_dir(),
             boot_stdio: None,
             services: Vec::new(),
             model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()).drafting(cmdline.native_draft()),
@@ -316,7 +321,7 @@ impl Supervisor {
                 "--grpc-port".to_string(), "50000".to_string(),
                 "--rest-port".to_string(), "8443".to_string(),
                 "--brain-addr".to_string(), "http://127.0.0.1:50002".to_string(),
-                "--trust-addr".to_string(), "http://127.0.0.1:50001".to_string(),
+                "--trust-addr".to_string(), embra_common::tls::TRUST_ADDRESS.to_string(),
             ],
             env: vec![],
             health_check: HealthCheck::Grpc {
@@ -435,7 +440,7 @@ impl Supervisor {
                     // waited for.
                     "--swarm-port".to_string(), "3346".to_string(),
                     "--apid-addr".to_string(), "http://127.0.0.1:50000".to_string(),
-                    "--trust-addr".to_string(), "http://127.0.0.1:50001".to_string(),
+                    "--trust-addr".to_string(), embra_common::tls::TRUST_ADDRESS.to_string(),
                     "--console-bin".to_string(), "/usr/bin/embra-console".to_string(),
                 ],
                 env: vec![("EMBRA_WEB_TOKEN".to_string(), token.clone())],
@@ -601,9 +606,15 @@ impl Supervisor {
         });
     }
 
-    /// Start all services in registration order.
-    /// After embra-trustd starts, verifies the soul. HALTs if verification fails.
+    /// Start all services in registration order, each service's token for
+    /// the trust service written first. After embra-trustd starts, its CA
+    /// certificate is copied for its clients and the soul is verified.
+    /// HALTs if verification fails.
     pub async fn start_all(&mut self) -> Result<()> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        crate::credentials::make_tokens(&self.trust_dir, as_root)
+            .map_err(|e| anyhow::anyhow!("the services' tokens for embra-trustd could not be written in {} ({e})", self.trust_dir.display()))?;
         for i in 0..self.services.len() {
             let name = self.services[i].def.name.clone();
             let essential = self.services[i].def.essential;
@@ -707,8 +718,12 @@ impl Supervisor {
                 crate::console::end_boot_phase();
             }
 
-            // After embra-trustd is up, verify the soul
+            // After embra-trustd is up: its CA certificate where its clients
+            // read it, then the soul.
             if name == "embra-trustd" {
+                let ca = Path::new(embra_boot::names::PKI_DIR).join("ca.crt");
+                crate::credentials::copy_authority(&ca, &self.trust_dir, as_root)
+                    .map_err(|e| anyhow::anyhow!("the CA certificate {} could not be copied for the services ({e})", ca.display()))?;
                 self.verify_soul().await?;
             }
         }
@@ -911,13 +926,16 @@ impl Supervisor {
     async fn verify_soul(&self) -> Result<()> {
         info!("Verifying soul via embra-trustd...");
 
-        // Connect to embra-trustd and call VerifySoul
+        // Over TLS, the trust service's own name verified under the copy of
+        // its CA certificate: the connection and its handshake take
+        // `tls::HANDSHAKE_WITHIN` at most, the verdict `SOUL_VERDICT_WITHIN`.
         use embra_common::proto::trust::trust_service_client::TrustServiceClient;
         use embra_common::proto::trust::VerifySoulRequest;
+        use embra_common::tls;
 
-        let mut client = TrustServiceClient::connect("http://127.0.0.1:50001")
-            .await
+        let channel = tls::trust_channel(&self.trust_dir.join(tls::CA_FILE), tls::TRUST_ADDRESS, Some(SOUL_VERDICT_WITHIN))
             .map_err(|e| anyhow::anyhow!("Failed to connect to embra-trustd: {}", e))?;
+        let mut client = TrustServiceClient::new(channel);
 
         let response = client.verify_soul(VerifySoulRequest {
             expected_hash: String::new(),
@@ -1715,6 +1733,23 @@ fn web_token_dir() -> PathBuf {
 fn web_token_dir() -> PathBuf {
     PathBuf::from("/dev/null/embrad-test-web-token")
 }
+
+/// Where the services' tokens are written: `/run/embra/trust`. A test
+/// build's default is a place nothing can be written in, as the web
+/// console's token's is.
+#[cfg(not(test))]
+fn trust_dir() -> PathBuf {
+    PathBuf::from(embra_common::tls::TOKENS_DIR)
+}
+
+#[cfg(test)]
+fn trust_dir() -> PathBuf {
+    PathBuf::from("/dev/null/embrad-test-trust")
+}
+
+/// How long the trust service's verdict on the soul may take: it reads the
+/// soul from the database, whose client waits thirty seconds at most.
+const SOUL_VERDICT_WITHIN: Duration = Duration::from_secs(60);
 
 /// The banner's line under the console's URLs: what the token in them is,
 /// The banner's line on disk encryption (`embra_boot::luks::encryption_word`):
@@ -3120,6 +3155,43 @@ mod launch_argument_tests {
         assert_eq!(brain[1], "http://127.0.0.1:50002", "the gateway dials the brain on loopback");
     }
 
+    /// The trust service's clients are told where it answers as an address:
+    /// each dials it and verifies its own name over TLS
+    /// (`embra_common::tls::trust_channel`).
+    #[test]
+    fn the_trust_services_clients_are_told_its_address() {
+        let mut supervisor = Supervisor::new();
+        supervisor.register_services();
+        for service in ["embra-apid", "embra-web"] {
+            let Some(args) = supervisor.service_args(service) else { continue };
+            let trust = args.windows(2).find(|w| w[0] == "--trust-addr").unwrap_or_else(|| panic!("{service} is told where trustd is"));
+            assert_eq!(trust[1], "127.0.0.1:50001", "{service}");
+        }
+    }
+
+    /// Every service's token is written before the first service starts;
+    /// once the trust service answers, and before any of its clients
+    /// starts, its CA certificate is copied where they read it, and the
+    /// soul is verified over TLS under the trust service's own name and
+    /// that copy.
+    #[test]
+    fn the_cas_certificate_is_copied_for_the_clients_before_the_soul_is_verified_over_tls() {
+        let code = include_str!("supervisor.rs");
+        let start = code.find("pub async fn start_all").expect("start_all");
+        let body = &code[start..start + code[start..].find("\n    async fn start_service").expect("its end")];
+        let tokens = body.find("crate::credentials::make_tokens(&self.trust_dir, as_root)").expect("the tokens");
+        assert!(tokens < body.find("for i in 0..self.services.len()").unwrap(), "the tokens before the first service");
+        let trust = body.find("if name == \"embra-trustd\" {").expect("the trust service's step");
+        let copy = body[trust..].find("crate::credentials::copy_authority(&ca, &self.trust_dir, as_root)").expect("the copy");
+        let verdict = body[trust..].find("self.verify_soul().await?;").expect("the verdict");
+        assert!(copy < verdict, "the copy, then the verdict that reads it");
+        assert!(body[trust..].contains("let ca = Path::new(embra_boot::names::PKI_DIR).join(\"ca.crt\");"), "the trust service's own certificate, on STATE");
+        let soul = &code[code.find("async fn verify_soul").expect("verify_soul")..];
+        let soul = &soul[..soul.find("\n    }\n").unwrap()];
+        assert!(soul.contains("tls::trust_channel(&self.trust_dir.join(tls::CA_FILE), tls::TRUST_ADDRESS, Some(SOUL_VERDICT_WITHIN))"), "over TLS, bounded");
+        assert!(!soul.contains("TrustServiceClient::connect("), "never in plain text");
+    }
+
     /// The brain listens to the machine alone: embra-apid beside it is its
     /// one client.
     #[test]
@@ -3887,7 +3959,10 @@ mod display_console_tests {
             restart_policy: RestartPolicy::default(),
             essential,
         };
+        // The services' tokens in a directory of the test's own.
+        let trust = std::env::temp_dir().join(format!("embrad-display-console-trust-{}", std::process::id()));
         let mut sup = Supervisor::new();
+        sup.trust_dir = trust.clone();
         sup.add_service(def("stays", "sleep 30", true));
         sup.add_service(def("embra-kiosk", "exit 1", false));
         assert!(sup.start_all().await.is_ok(), "the boot continues past the inessential failure");
@@ -3896,7 +3971,31 @@ mod display_console_tests {
         sup.stop_all().await;
 
         let mut sup = Supervisor::new();
+        sup.trust_dir = trust.clone();
         sup.add_service(def("essential", "exit 1", true));
         assert!(sup.start_all().await.is_err(), "an essential failure is the boot's error");
+        let _ = std::fs::remove_dir_all(&trust);
+    }
+
+    /// No service starts before every service's token is written: where
+    /// they cannot be, the boot stops there and names the directory.
+    #[tokio::test]
+    async fn no_service_starts_before_the_services_tokens_are_written() {
+        let _children = test_support::CHILDREN.lock().await;
+        let marker = std::env::temp_dir().join(format!("embrad-before-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let mut sup = Supervisor::new();
+        sup.add_service(ServiceDef {
+            name: "first".into(),
+            binary: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("touch {}; sleep 30", marker.display())],
+            env: vec![],
+            health_check: HealthCheck::ProcessAlive,
+            restart_policy: RestartPolicy::default(),
+            essential: true,
+        });
+        let refused = sup.start_all().await.expect_err("the test build's directory can hold nothing");
+        assert!(refused.to_string().contains("tokens for embra-trustd could not be written in /dev/null/embrad-test-trust"), "{refused}");
+        assert!(!marker.exists() && sup.services[0].child.is_none(), "no service was started");
     }
 }

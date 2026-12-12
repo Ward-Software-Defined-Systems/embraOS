@@ -88,9 +88,10 @@ async fn main() -> anyhow::Result<()> {
     // Serving cert from trustd (retries through its warm-up window). It
     // names this machine, so it is asked for again when the machine's name
     // or addresses change, after the clock was set and before it ends.
-    let (server_config, leaf, asked) = tls::acquire(&cfg.trust_addr).await?;
+    let trust = tls::TrustLink::at(cfg.trust_addr);
+    let (server_config, leaf, asked) = tls::acquire(&trust).await?;
     tracing::info!("obtained serving cert from embra-trustd");
-    tokio::spawn(tls::keep_current(cfg.trust_addr.clone(), leaf, asked));
+    tokio::spawn(tls::keep_current(trust.clone(), leaf, asked));
 
     // The access token (`access.rs`): embrad's, or one of our own on the
     // host. In the OS it is never logged; the boot banner shows it.
@@ -130,7 +131,7 @@ async fn main() -> anyhow::Result<()> {
         models_root: Arc::from(std::path::Path::new(models::MODELS_ROOT)),
         model_terms: Arc::from(std::path::Path::new(models::MODEL_TERMS)),
         model_upload: Arc::new(tokio::sync::Mutex::new(())),
-        trust_addr: cfg.trust_addr.clone(),
+        trust,
         // The console login (`login.rs`): its record on STATE and the lock
         // stamp on `/run`, read at each request; its keeper looks once a
         // second.

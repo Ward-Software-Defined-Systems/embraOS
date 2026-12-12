@@ -17,6 +17,8 @@ serde_json = { workspace = true }
 tokio-stream = "0.1"
 
 [dev-dependencies]
+# A stand-in trust service over TLS (`embra_common::tls::test_support`).
+embra-common = { workspace = true, features = ["test-support"] }
 # The REST routes' tests send requests through the router with a peer
 # (`ServiceExt::oneshot`). In the tree already (axum's): an edge, no package.
 tower = { version = "0.5", features = ["util"] }

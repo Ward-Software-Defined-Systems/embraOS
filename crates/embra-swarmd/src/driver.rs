@@ -119,7 +119,7 @@ struct Brain {
 
 /// Where this start's certificate comes from.
 pub enum LeafFrom {
-    Trustd(String),
+    Trustd(trust::Link),
     /// One that is there already: a test's.
     #[cfg_attr(not(test), expect(dead_code, reason = "the tests hand the service a certificate they minted"))]
     Given(Arc<Leaf>),
@@ -740,10 +740,10 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         LeafFrom::Given(leaf) => {
             let _ = inputs.send(Input::Leaf(leaf, None)).await;
         }
-        LeafFrom::Trustd(url) => {
+        LeafFrom::Trustd(link) => {
             let inputs = inputs.clone();
             tokio::spawn(async move {
-                let (leaf, ends) = trust::ask_until_answered(&url).await;
+                let (leaf, ends) = trust::ask_until_answered(&link).await;
                 let _ = inputs.send(Input::Leaf(Arc::new(leaf), ends)).await;
             });
         }

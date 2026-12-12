@@ -14,25 +14,39 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-/// The common names the OS mints certificates for (#10): embra-web's, for
-/// its listeners (`crates/embra-web/src/tls.rs`), and the swarm service's,
-/// for its links to the other machines of an epoch. Each is minted for one
-/// role and no other (`main.rs::SERVICE_ROLES`): the web console's is a
-/// server's alone, so it is no swarm identity, which is a certificate good
-/// for both ends of a link. The names and the addresses on a certificate
-/// are this machine's own (`embra_boot::names::leaf_names`): the RPC fills
-/// them in, refuses a listed one the machine does not hold
-/// (`main.rs::requested`), and the Root CA's name constraints
-/// ([`ca_params`]) keep its key from signing for a name or an address
-/// outside `localhost`, the machine's name and the private ranges, whoever
-/// holds the key.
-pub const SERVICE_COMMON_NAMES: &[&str] = &["embra-web", "embra-swarmd"];
+// What the OS mints, for which service and role, is one table
+// (`embra_common::tls::IDENTITIES`): a certificate between the services on
+// loopback names the service under `localhost` and holds at any clock, and
+// the two a browser or another machine verifies (the web console's, the
+// swarm service's links) name this machine (`embra_boot::names::leaf_names`):
+// the RPC fills them in, refuses a listed one the machine does not hold
+// (`main.rs::requested`), and the Root CA's name constraints ([`ca_params`])
+// keep its key from signing for a name or an address outside `localhost`,
+// the machine's name and the private ranges, whoever holds the key.
 
 /// How far before the clock's reading a certificate begins: a browser whose
 /// clock is a little behind this machine's does not find it "not valid yet".
 const DATED_BACK: time::Duration = time::Duration::hours(1);
 const CA_VALID: time::Duration = time::Duration::days(3650);
 const LEAF_VALID: time::Duration = time::Duration::days(365);
+
+/// How long a certificate holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validity {
+    /// From an hour before the clock's reading to a year after it: what a
+    /// browser or another machine verifies by its own clock.
+    Year,
+    /// From 1970-01-01 to 9999-12-31: a certificate between the OS's
+    /// services on loopback, which a clock that is wrong at boot must not
+    /// stop. A year before 1970 is refused by rustls-webpki.
+    Always,
+}
+
+/// The two ends of [`Validity::Always`].
+fn always() -> (time::OffsetDateTime, time::OffsetDateTime) {
+    let until = time::OffsetDateTime::from_unix_timestamp(253_402_300_799).expect("9999-12-31T23:59:59Z is a time");
+    (time::OffsetDateTime::UNIX_EPOCH, until)
+}
 
 /// The Root CA's parameters, one definition for a fresh install
 /// (`generate_ca`), for every reboot (`load_ca`, which signs the issuer
@@ -334,12 +348,21 @@ impl PKIManager {
         Ok(true)
     }
 
-    /// Generate a service certificate signed by the CA, with the names
-    /// given. The names are this machine's own by the RPC's gate
-    /// (`main.rs::requested`) and, under a constrained CA, by its name
-    /// constraints; this function signs what it is given. The certificate
-    /// begins an hour before the clock's reading and ends a year after it.
+    /// A certificate of a year, as the tests mint one.
+    #[cfg(test)]
     pub fn generate_service_cert(&self, common_name: &str, san_dns: &[String], san_ip: &[IpAddr], is_server: bool, is_client: bool) -> Result<Minted> {
+        self.mint(common_name, san_dns, san_ip, is_server, is_client, Validity::Year)
+    }
+
+    /// Generate a service certificate signed by the CA, with the names
+    /// given. The names are the RPC's (`main.rs`): the service's own name
+    /// under `localhost`, or this machine's own by its gate
+    /// (`main.rs::requested`) and, under a constrained CA, by its name
+    /// constraints; this function signs what it is given. A certificate of
+    /// a year begins an hour before the clock's reading and ends a year
+    /// after it; one between the services runs from 1970 to 9999
+    /// ([`Validity`]).
+    pub fn mint(&self, common_name: &str, san_dns: &[String], san_ip: &[IpAddr], is_server: bool, is_client: bool, validity: Validity) -> Result<Minted> {
         let ca_key = self.ca_key.as_ref().ok_or_else(|| anyhow::anyhow!("CA not initialized"))?;
         let ca_cert = self.ca_cert.as_ref().ok_or_else(|| anyhow::anyhow!("CA cert not available"))?;
 
@@ -370,8 +393,11 @@ impl PKIManager {
 
         let service_key = KeyPair::generate()?;
         let now = time::OffsetDateTime::now_utc();
-        let not_after = now + LEAF_VALID;
-        params.not_before = now - DATED_BACK;
+        let (not_before, not_after) = match validity {
+            Validity::Year => (now - DATED_BACK, now + LEAF_VALID),
+            Validity::Always => always(),
+        };
+        params.not_before = not_before;
         params.not_after = not_after;
         let (serial, number) = serial_for(&service_key.public_key_der(), now);
         params.serial_number = Some(number);

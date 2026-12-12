@@ -17,17 +17,27 @@ use crate::config::SystemConfig;
 
 /// Every stored secret the OS holds, in the forms it could take on the wire.
 pub(crate) fn collect(cfg: Option<&SystemConfig>) -> SecretSet {
-    collect_with(cfg, crate::provider::image::stored_image_keys(), crate::native_model::Env::in_force().key())
+    collect_with(cfg, crate::provider::image::stored_image_keys(), crate::native_model::Env::in_force().key(), service_tokens(std::path::Path::new(embra_common::tls::TOKENS_DIR)))
+}
+
+/// Every service's token for the trust service that is in `dir`, as embrad
+/// wrote it at this boot (`embra_common::tls::token_holders`).
+fn service_tokens(dir: &std::path::Path) -> Vec<String> {
+    embra_common::tls::token_holders().into_iter().filter_map(|service| embra_common::tls::read_token(&embra_common::tls::token_path(dir, service))).collect()
 }
 
 /// `collect` with the image keys given: every image key of either provider,
 /// whichever is selected, and the secret half of a Higgsfield key on its
-/// own (`provider::image::image_key_values`); and the model server's key,
-/// which embrad makes at every start of the server.
-fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_server_key: Option<String>) -> SecretSet {
+/// own (`provider::image::image_key_values`); the model server's key, which
+/// embrad makes at every start of the server; and the services' tokens for
+/// the trust service, which embrad makes at every boot.
+fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_server_key: Option<String>, service_tokens: Vec<String>) -> SecretSet {
     let mut set = SecretSet::new();
     if let Some(key) = &model_server_key {
         set.add("the model server's key", key);
+    }
+    for token in &service_tokens {
+        set.add("a service's token", token);
     }
     if let Some(cfg) = cfg {
         set.add("the provider API key", &cfg.api_key);
@@ -116,11 +126,32 @@ mod tests {
     /// input that carries it is refused.
     #[test]
     fn the_model_servers_key_is_a_secret_while_there_is_one() {
-        let set = super::collect_with(None, Vec::new(), Some("stand-in-model-server-key".to_string()));
+        let set = super::collect_with(None, Vec::new(), Some("stand-in-model-server-key".to_string()), Vec::new());
         assert_eq!(set.found_in("Authorization: Bearer stand-in-model-server-key"), Some("the model server's key"));
-        assert_eq!(super::collect_with(None, Vec::new(), None).found_in("stand-in-model-server-key"), None);
-        let code = include_str!("secrets.rs");
-        assert!(code.contains("crate::native_model::Env::in_force().key())"), "the machine's key is collected");
+        assert_eq!(super::collect_with(None, Vec::new(), None, Vec::new()).found_in("stand-in-model-server-key"), None);
+        // The code before its tests, which name the same words.
+        let code = include_str!("secrets.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("crate::native_model::Env::in_force().key(), service_tokens("), "the machine's key is collected");
+    }
+
+    /// Every service's token for the trust service is in the set while
+    /// embrad's file holds it: a tool's input that carries one is refused.
+    #[test]
+    fn the_services_tokens_are_secrets_while_their_files_hold_them() {
+        let dir = std::env::temp_dir().join(format!("embra-brain-service-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let web = "0123456789abcdef0123456789abcdef";
+        std::fs::write(embra_common::tls::token_path(&dir, "embra-web"), format!("{web}\n")).unwrap();
+        std::fs::write(embra_common::tls::token_path(&dir, "embra-elsewhere"), "fedcba9876543210fedcba9876543210\n").unwrap();
+        let tokens = super::service_tokens(&dir);
+        assert_eq!(tokens, [web], "the services of the table alone, and only the ones that hold a token");
+        let set = super::collect_with(None, Vec::new(), None, tokens);
+        assert_eq!(set.found_in(&format!("authorization: Bearer {web}")), Some("a service's token"));
+        assert_eq!(super::collect_with(None, Vec::new(), None, Vec::new()).found_in(web), None);
+        let code = include_str!("secrets.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("service_tokens(std::path::Path::new(embra_common::tls::TOKENS_DIR)))"), "the boot's tokens are collected");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The image keys are in the set whichever provider is selected, and a
@@ -129,10 +160,10 @@ mod tests {
     fn every_image_key_and_a_higgsfield_secret_alone_are_found() {
         let read = |path: &str| (path == crate::provider::image::IMAGE_KEY_PATH_HIGGSFIELD).then(|| "hf-id-0123:hf-secret-0123456789".to_string());
         let keys = crate::provider::image::image_key_values(&read, &|_| None);
-        let set = super::collect_with(None, keys, None);
+        let set = super::collect_with(None, keys, None, Vec::new());
         assert_eq!(set.found_in("Key hf-id-0123:hf-secret-0123456789"), Some("the image key"));
         assert_eq!(set.found_in("secret=hf-secret-0123456789"), Some("the image key"), "the secret half alone");
-        assert_eq!(super::collect_with(None, Vec::new(), None).found_in("hf-secret-0123456789"), None);
+        assert_eq!(super::collect_with(None, Vec::new(), None, Vec::new()).found_in("hf-secret-0123456789"), None);
     }
 
     #[test]

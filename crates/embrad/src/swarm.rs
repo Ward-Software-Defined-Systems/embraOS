@@ -111,8 +111,8 @@ pub(crate) fn swarm_args(paths: &Paths, swarm: bool, local: Option<&str>) -> Vec
         swarm::LINK_PORT.to_string(),
         "--bus-port".to_string(),
         swarm::BUS_PORT.to_string(),
-        "--trustd-url".to_string(),
-        "http://127.0.0.1:50001".to_string(),
+        "--trust-addr".to_string(),
+        embra_common::tls::TRUST_ADDRESS.to_string(),
         "--data-dir".to_string(),
         paths.data_dir.display().to_string(),
         "--swarm".to_string(),
@@ -591,7 +591,7 @@ mod tests {
     /// flag names an address for the gRPC but loopback.
     #[test]
     fn the_swarm_service_is_told_to_serve_this_machine_on_loopback_alone() {
-        let common = ["--grpc", "127.0.0.1:50003", "--link-port", "3347", "--bus-port", "3346", "--trustd-url", "http://127.0.0.1:50001", "--data-dir", "/embra/data/swarm"];
+        let common = ["--grpc", "127.0.0.1:50003", "--link-port", "3347", "--bus-port", "3346", "--trust-addr", "127.0.0.1:50001", "--data-dir", "/embra/data/swarm"];
         let args = |swarm: bool, local: Option<&str>| {
             let args = swarm_args(&Paths::os(), swarm, local);
             assert_eq!(args[..10], common);

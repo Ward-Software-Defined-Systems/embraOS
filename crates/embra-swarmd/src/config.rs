@@ -62,7 +62,8 @@ pub struct Config {
     pub mdns: Option<Mdns>,
     /// Where the service keeps an epoch's charter and logs.
     pub data_dir: PathBuf,
-    pub trustd_url: String,
+    /// The trust service, reached over TLS under its own name.
+    pub trust_addr: SocketAddr,
     /// Where links are taken (`::`: both families, over IPv6 on a
     /// link-local address alone), and the port other machines are told.
     pub link_bind: IpAddr,
@@ -90,7 +91,7 @@ impl Config {
     /// flag without its value, or with one that does not read, is a
     /// configuration error, and the service stops there rather than guess.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I) -> Self {
-        let known = ["--data-dir", "--trustd-url", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles"];
+        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles"];
         let flags = Flags::parse(args.into_iter().skip(1), &known).unwrap_or_else(|e| panic!("{e}"));
         let bus = match flags.value("--bus") {
             None | Some("cards") => BusCards::Leased,
@@ -114,7 +115,7 @@ impl Config {
             swarm,
             mdns,
             data_dir: flags.value("--data-dir").map_or_else(|| PathBuf::from(swarm::DATA_DIR), PathBuf::from),
-            trustd_url: flags.value("--trustd-url").unwrap_or("http://127.0.0.1:50001").to_string(),
+            trust_addr: flags.value("--trust-addr").map_or(embra_common::tls::TRUST_ADDRESS, |v| v.parse().expect("--trust-addr is an address and a port")),
             link_bind: flags.value("--link-bind").map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |v| v.parse().expect("--link-bind is an address")),
             link_port: flags.value("--link-port").map_or(swarm::LINK_PORT, |v| v.parse().expect("--link-port is a port")),
             grpc: flags.value("--grpc").map_or(SocketAddr::from((Ipv4Addr::LOCALHOST, swarm::LOOPBACK_PORT)), |v| v.parse().expect("--grpc is an address and a port")),
@@ -142,7 +143,7 @@ mod tests {
     fn the_defaults_are_the_contract() {
         let config = parse(&[]);
         assert_eq!(config.data_dir, PathBuf::from("/embra/data/swarm"));
-        assert_eq!(config.trustd_url, "http://127.0.0.1:50001");
+        assert_eq!(config.trust_addr.to_string(), "127.0.0.1:50001");
         assert_eq!((config.link_bind.to_string().as_str(), config.link_port), ("::", 3347));
         assert_eq!(config.grpc.to_string(), "127.0.0.1:50003");
         assert!(config.grpc.ip().is_loopback());
@@ -172,10 +173,10 @@ mod tests {
     #[test]
     fn every_flag_overrides_its_default() {
         let config = parse(&[
-            "--data-dir", "/x", "--trustd-url", "http://t:1", "--link-bind", "127.0.0.1", "--link-port", "4000", "--grpc", "127.0.0.1:4001", "--bus", "off", "--bus-port", "4002",
+            "--data-dir", "/x", "--trust-addr", "127.0.0.2:1", "--link-bind", "127.0.0.1", "--link-port", "4000", "--grpc", "127.0.0.1:4001", "--bus", "off", "--bus-port", "4002",
             "--bus-group", "239.1.2.3", "--bus-group-v6", "ff12::8000:4002",
         ]);
-        assert_eq!((config.data_dir, config.trustd_url.as_str()), (PathBuf::from("/x"), "http://t:1"));
+        assert_eq!((config.data_dir, config.trust_addr.to_string().as_str()), (PathBuf::from("/x"), "127.0.0.2:1"));
         assert_eq!((config.link_bind.to_string().as_str(), config.link_port, config.grpc.port()), ("127.0.0.1", 4000, 4001));
         assert_eq!((config.bus, config.bus_port, config.bus_group.to_string().as_str()), (BusCards::Off, 4002, "239.1.2.3"));
         assert_eq!(config.bus_group_v6.to_string(), "ff12::8000:4002");

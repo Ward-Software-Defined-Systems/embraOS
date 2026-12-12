@@ -31,6 +31,8 @@ socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 
 [dev-dependencies]
+# A stand-in trust service over TLS (`embra_common::tls::test_support`).
+embra-common = { workspace = true, features = ["test-support"] }
 # The tests mint the CAs and the certificates trustd would.
 rcgen = { workspace = true }
 # A wait in a test runs on tokio's paused clock. tokio's own feature: no package.

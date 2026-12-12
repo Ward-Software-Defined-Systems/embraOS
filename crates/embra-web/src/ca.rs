@@ -23,7 +23,7 @@ use crate::state::AppState;
 pub(crate) const AWAY: &str = "The trust service did not answer: the CA certificate cannot be handed out now. Try again in a moment.\n";
 
 pub async fn api_ca_cert(State(st): State<AppState>) -> Response {
-    match crate::tls::ca_certificate(&st.trust_addr).await {
+    match crate::tls::ca_certificate(&st.trust).await {
         Ok(pem) => attachment(pem),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "the CA certificate could not be had from embra-trustd");

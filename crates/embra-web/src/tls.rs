@@ -10,13 +10,18 @@
 //! from that time), and thirty days before it ends ([`keep_current`]). The
 //! certificate is held in memory only. The supervisor starts `embra-web`
 //! after trustd, but the first request still retries to cover the warm-up
-//! window.
+//! window. trustd is reached over TLS under its own name, and the
+//! certificate is asked for with the web console's token
+//! (`embra_common::tls`, [`TrustLink`]).
 
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use embra_boot::names::{self, CaSet, LeafNames};
+use embra_common::proto::common::HealthCheckRequest;
 use embra_common::proto::trust::trust_service_client::TrustServiceClient;
 use embra_common::proto::trust::{CertRole, GenerateCertRequest, GetCaRequest};
 use rustls::ServerConfig;
@@ -131,16 +136,45 @@ fn due(view: &LeafNames, wall: i64, steady_elapsed: Duration, last: &Asked) -> O
     None
 }
 
-/// Connect to trustd with bounded retry/backoff (same shape as the
-/// embra-console connect loop and the apid proxy).
-async fn connect_trust(trust_addr: &str) -> anyhow::Result<TrustServiceClient<Channel>> {
+/// Where trustd answers and what the web console shows it: its address,
+/// the copy of the machine's CA certificate its name is verified under, and
+/// the web console's token for it, which embrad writes at every boot.
+#[derive(Clone, Debug)]
+pub struct TrustLink {
+    pub address: SocketAddr,
+    pub ca: PathBuf,
+    pub token: PathBuf,
+}
+
+impl TrustLink {
+    /// trustd at `address`, with the copy of the CA certificate and the
+    /// token where embrad writes them.
+    pub fn at(address: SocketAddr) -> TrustLink {
+        TrustLink {
+            address,
+            ca: PathBuf::from(embra_common::tls::CA_PATH),
+            token: embra_common::tls::token_path(Path::new(embra_common::tls::TOKENS_DIR), "embra-web"),
+        }
+    }
+
+    /// A client over TLS that connects at its first call; each request
+    /// takes `request_within` at most.
+    fn client(&self, request_within: Option<Duration>) -> anyhow::Result<TrustServiceClient<Channel>> {
+        Ok(TrustServiceClient::new(embra_common::tls::trust_channel(&self.ca, self.address, request_within)?))
+    }
+}
+
+/// A client of trustd once it answers, with bounded retry/backoff (same
+/// shape as the embra-console connect loop and the apid proxy).
+async fn connect_trust(trust: &TrustLink) -> anyhow::Result<TrustServiceClient<Channel>> {
+    let mut client = trust.client(None)?;
     let mut delay = Duration::from_millis(500);
     let mut last_err = None;
     for attempt in 1..=20u32 {
-        match Channel::from_shared(trust_addr.to_string())?.connect().await {
-            Ok(channel) => {
+        match client.health_check(HealthCheckRequest {}).await {
+            Ok(_) => {
                 tracing::info!(attempt, "connected to embra-trustd");
-                return Ok(TrustServiceClient::new(channel));
+                return Ok(client);
             }
             Err(e) => {
                 tracing::warn!(attempt, error = %e, "trustd not ready; retrying");
@@ -151,45 +185,42 @@ async fn connect_trust(trust_addr: &str) -> anyhow::Result<TrustServiceClient<Ch
         }
     }
     Err(anyhow::anyhow!(
-        "could not reach embra-trustd at {trust_addr} after 20 attempts: {last_err:?}"
+        "could not reach embra-trustd at {} after 20 attempts: {last_err:?}", trust.address
     ))
 }
 
-/// One connection attempt, for a request while the service runs: a trustd
-/// that is away is tried again a minute later, not twenty times now.
-async fn connect_once(trust_addr: &str) -> anyhow::Result<TrustServiceClient<Channel>> {
-    let channel = Channel::from_shared(trust_addr.to_string())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .connect()
-        .await
-        .with_context(|| format!("embra-trustd at {trust_addr} did not answer"))?;
-    Ok(TrustServiceClient::new(channel))
+/// A client for a request while the service runs: a trustd that is away is
+/// tried again a minute later, not twenty times now.
+fn connect_once(trust: &TrustLink) -> anyhow::Result<TrustServiceClient<Channel>> {
+    trust.client(Some(Duration::from_secs(15)))
 }
 
-/// A certificate for this machine's names. The lists are left empty:
-/// trustd fills in the names the machine has and the CA may sign, so the
-/// two processes cannot disagree about a name that changed between two
-/// readings (a request that lists a name the machine no longer holds is
-/// refused, and embra-web is a service the boot cannot do without).
-async fn ask(client: &mut TrustServiceClient<Channel>) -> anyhow::Result<(CertifiedKey, Option<i64>)> {
+/// A certificate for this machine's names, asked for with the web
+/// console's token. The lists are left empty: trustd fills in the names the
+/// machine has and the CA may sign, so the two processes cannot disagree
+/// about a name that changed between two readings (a request that lists a
+/// name the machine no longer holds is refused, and embra-web is a service
+/// the boot cannot do without).
+async fn ask(client: &mut TrustServiceClient<Channel>, trust: &TrustLink) -> anyhow::Result<(CertifiedKey, Option<i64>)> {
+    let token = embra_common::tls::read_token(&trust.token)
+        .with_context(|| format!("the web console's token for embra-trustd could not be read at {}", trust.token.display()))?;
     let req = GenerateCertRequest {
         common_name: "embra-web".to_string(),
         san_dns: Vec::new(),
         san_ip: Vec::new(),
         role: CertRole::Server as i32,
     };
-    let resp = client.generate_certificate(req).await.context("trustd GenerateCertificate failed")?.into_inner();
+    let resp = client.generate_certificate(embra_common::tls::with_token(req, &token)).await.context("trustd GenerateCertificate failed")?.into_inner();
     Ok((certified_key(&resp.cert_pem, &resp.key_pem)?, resp.expires_at.parse().ok()))
 }
 
 /// The serving certificate from trustd, the rustls `ServerConfig` that
 /// serves whatever certificate is current, and what [`keep_current`] needs
 /// to keep it so.
-pub async fn acquire(trust_addr: &str) -> anyhow::Result<(ServerConfig, Arc<Leaf>, Asked)> {
-    let mut client = connect_trust(trust_addr).await?;
+pub async fn acquire(trust: &TrustLink) -> anyhow::Result<(ServerConfig, Arc<Leaf>, Asked)> {
+    let mut client = connect_trust(trust).await?;
     let view = look_at_this_machine().await.context("the machine's names could not be read")?;
-    let (key, expires_at) = ask(&mut client).await?;
+    let (key, expires_at) = ask(&mut client, trust).await?;
     let leaf = Leaf::new(key);
     Ok((server_config(leaf.clone())?, leaf, Asked::at(view, expires_at)))
 }
@@ -199,7 +230,7 @@ pub async fn acquire(trust_addr: &str) -> anyhow::Result<(ServerConfig, Arc<Leaf
 /// certificate swapped in for the next handshake. A request that fails
 /// leaves the certificate in use where it is and is made again after
 /// [`RETRY_AFTER`]; nothing here ends the process.
-pub async fn keep_current(trust_addr: String, leaf: Arc<Leaf>, mut last: Asked) {
+pub async fn keep_current(trust: TrustLink, leaf: Arc<Leaf>, mut last: Asked) {
     let mut wait_until: Option<Instant> = None;
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
@@ -208,7 +239,7 @@ pub async fn keep_current(trust_addr: String, leaf: Arc<Leaf>, mut last: Asked) 
         if wait_until.is_some_and(|t| Instant::now() < t) {
             continue;
         }
-        match renew(&trust_addr, &leaf).await {
+        match renew(&trust, &leaf).await {
             Ok(expires_at) => {
                 tracing::info!(why, names = %view.listed().join(" "), "a new certificate from embra-trustd serves the next connection");
                 last = Asked::at(view, expires_at);
@@ -223,17 +254,17 @@ pub async fn keep_current(trust_addr: String, leaf: Arc<Leaf>, mut last: Asked) 
 }
 
 /// One request for a new certificate, swapped in when it came.
-async fn renew(trust_addr: &str, leaf: &Leaf) -> anyhow::Result<Option<i64>> {
-    let mut client = connect_once(trust_addr).await?;
-    let (key, expires_at) = ask(&mut client).await?;
+async fn renew(trust: &TrustLink, leaf: &Leaf) -> anyhow::Result<Option<i64>> {
+    let mut client = connect_once(trust)?;
+    let (key, expires_at) = ask(&mut client, trust).await?;
     leaf.replace(key);
     Ok(expires_at)
 }
 
 /// The CA certificate as trustd distributes it, for `GET /api/ca.crt`: the
 /// file a browser imports once to trust this console.
-pub async fn ca_certificate(trust_addr: &str) -> anyhow::Result<Vec<u8>> {
-    let mut client = connect_once(trust_addr).await?;
+pub async fn ca_certificate(trust: &TrustLink) -> anyhow::Result<Vec<u8>> {
+    let mut client = connect_once(trust)?;
     let resp = client.get_ca_certificate(GetCaRequest {}).await.context("trustd GetCACertificate failed")?.into_inner();
     anyhow::ensure!(!resp.ca_cert_pem.is_empty(), "trustd returned no CA certificate");
     Ok(resp.ca_cert_pem)
@@ -434,18 +465,64 @@ mod tests {
         assert_eq!(shown_to_a_client(&config, &second_ca), der(&second_pem));
     }
 
+    /// The web console asks trustd over TLS, under trustd's own name, for
+    /// the certificate a browser verifies: a server's, naming nothing (trustd
+    /// fills in the machine's names), with the web console's token; the new
+    /// certificate serves the next connection, and the CA's certificate is
+    /// had the same way. A token that is not the one trustd holds gets
+    /// nothing, and the certificate in use stays.
+    #[tokio::test]
+    async fn the_web_console_asks_trustd_over_tls_with_its_token() {
+        use embra_common::tls::test_support::{StandInTrust, TestCa, TrustAsked};
+        let dir = std::env::temp_dir().join(format!("embra-web-trust-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let trust = StandInTrust::start(TestCa::new(), &dir, &[("embra-web", token)]).await;
+        std::fs::write(dir.join("embra-web.token"), format!("{token}\n")).unwrap();
+        let link = TrustLink { address: trust.address, ca: trust.ca_file.clone(), token: dir.join("embra-web.token") };
+        let (pem, ca, key) = mint();
+        let leaf = Leaf::new(certified_key(pem.as_bytes(), key.as_bytes()).unwrap());
+        let config = Arc::new(server_config(leaf.clone()).unwrap());
+        assert!(connect_trust(&link).await.is_ok(), "trustd answers its health");
+        assert_eq!(renew(&link, &leaf).await.expect("minted"), Some(253_402_300_799));
+        assert_eq!(trust.asked(), [TrustAsked { service: "embra-web".into(), role: CertRole::Server, dns: vec![], ips: vec![], token: Some(token.into()) }]);
+        assert_ne!(shown_to_a_client(&config, &trust.ca_pem), CertificateDer::from_pem_slice(pem.as_bytes()).unwrap(), "the new certificate serves the next connection");
+        assert_eq!(ca_certificate(&link).await.unwrap(), trust.ca_pem.as_bytes());
+        // Another token: refused, and the certificate in use stays.
+        leaf.replace(certified_key(pem.as_bytes(), key.as_bytes()).unwrap());
+        std::fs::write(dir.join("embra-web.token"), "fedcba9876543210fedcba9876543210\n").unwrap();
+        assert!(renew(&link, &leaf).await.is_err());
+        assert_eq!(shown_to_a_client(&config, &ca), CertificateDer::from_pem_slice(pem.as_bytes()).unwrap());
+        // No token at all: refused before anything is asked.
+        std::fs::remove_file(dir.join("embra-web.token")).unwrap();
+        let err = renew(&link, &leaf).await.expect_err("no token");
+        assert!(format!("{err:#}").contains("the web console's token for embra-trustd could not be read"), "{err:#}");
+        assert_eq!(trust.asked().len(), 2, "the request without a token was never sent");
+        let at = TrustLink::at(embra_common::tls::TRUST_ADDRESS);
+        assert_eq!((at.ca, at.token), (PathBuf::from("/run/embra/trust/ca.crt"), PathBuf::from("/run/embra/trust/embra-web.token")), "where embrad writes them");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_failed_request_keeps_the_old_leaf() {
         let (pem, ca, key) = mint();
         let leaf = Leaf::new(certified_key(pem.as_bytes(), key.as_bytes()).unwrap());
         let config = Arc::new(server_config(leaf.clone()).unwrap());
         // Nothing listens there: the request fails, and at once.
+        let dir = std::env::temp_dir().join(format!("embra-web-trust-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ca.crt"), &ca).unwrap();
+        std::fs::write(dir.join("embra-web.token"), "0123456789abcdef0123456789abcdef\n").unwrap();
+        let away = TrustLink { address: "127.0.0.1:1".parse().unwrap(), ca: dir.join("ca.crt"), token: dir.join("embra-web.token") };
         let started = Instant::now();
-        let err = renew("http://127.0.0.1:1", &leaf).await.expect_err("no trustd");
-        assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
+        let err = renew(&away, &leaf).await.expect_err("no trustd");
+        assert!(format!("{err:#}").contains("trustd GenerateCertificate failed"), "{err:#}");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(shown_to_a_client(&config, &ca), CertificateDer::from_pem_slice(pem.as_bytes()).unwrap());
-        assert!(ca_certificate("http://127.0.0.1:1").await.is_err());
+        assert!(ca_certificate(&away).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The operator switching mDNS on, or off, changes the names the

@@ -36,6 +36,7 @@ mod boot;
 mod ca_bundle;
 mod clock;
 mod console;
+mod credentials;
 mod display;
 mod gpu;
 mod modes;

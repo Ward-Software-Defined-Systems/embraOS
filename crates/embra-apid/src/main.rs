@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
 
     let backends = BackendConnections::new(
         config.brain_addr.clone(),
-        config.trust_addr.clone(),
+        config.trust_addr,
     );
 
     // gRPC server: loopback unless `--grpc-bind` says otherwise

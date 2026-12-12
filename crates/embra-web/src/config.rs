@@ -16,8 +16,9 @@ pub struct WebConfig {
     /// embra-apid gRPC address — passed through to the PTY-hosted
     /// `embra-console` so it reaches the brain via the existing proxy.
     pub apid_addr: String,
-    /// embra-trustd gRPC address — used at boot to obtain the serving cert.
-    pub trust_addr: String,
+    /// embra-trustd's address, reached over TLS under its own name: the
+    /// serving certificate and the CA's for `/api/ca.crt`.
+    pub trust_addr: std::net::SocketAddr,
     /// The swarm service's loopback address (embraOS-Epoch-Swarm,
     /// experimental): the swarm page's feed is its watch stream.
     pub swarmd_addr: String,
@@ -36,7 +37,7 @@ impl Default for WebConfig {
             port: embra_boot::web::CONSOLE_PORT,
             swarm_port: embra_boot::web::SWARM_PORT,
             apid_addr: "http://127.0.0.1:50000".to_string(),
-            trust_addr: "http://127.0.0.1:50001".to_string(),
+            trust_addr: embra_common::tls::TRUST_ADDRESS,
             swarmd_addr: embra_boot::swarm::loopback_url(),
             console_bin: "/usr/bin/embra-console".to_string(),
             token: None,
@@ -69,7 +70,7 @@ impl WebConfig {
             cfg.apid_addr = addr.to_string();
         }
         if let Some(addr) = flags.value("--trust-addr") {
-            cfg.trust_addr = addr.to_string();
+            cfg.trust_addr = addr.parse().expect("Invalid --trust-addr");
         }
         if let Some(addr) = flags.value("--swarmd-addr") {
             cfg.swarmd_addr = addr.to_string();
@@ -95,12 +96,12 @@ mod tests {
         assert_eq!(cfg.port, 3345);
         assert_eq!(cfg.swarm_port, 3346);
         assert_eq!(cfg.apid_addr, "http://127.0.0.1:50000");
-        assert_eq!(cfg.trust_addr, "http://127.0.0.1:50001");
+        assert_eq!(cfg.trust_addr.to_string(), "127.0.0.1:50001");
         assert_eq!(cfg.swarmd_addr, "http://127.0.0.1:50003", "the swarm service's loopback port, by the shared contract");
         assert_eq!(cfg.console_bin, "/usr/bin/embra-console");
         assert_eq!(cfg.token.as_deref(), Some("tok"), "the token comes from the environment, never a flag");
-        let cfg = parse(&["--console-bin", "/x/console", "--port", "4", "--swarm-port", "5", "--trust-addr", "http://t:1", "--apid-addr", "http://a:2", "--swarmd-addr", "http://s:3"]);
-        assert_eq!((cfg.port, cfg.swarm_port, cfg.apid_addr.as_str(), cfg.trust_addr.as_str(), cfg.console_bin.as_str()), (4, 5, "http://a:2", "http://t:1", "/x/console"));
+        let cfg = parse(&["--console-bin", "/x/console", "--port", "4", "--swarm-port", "5", "--trust-addr", "127.0.0.2:1", "--apid-addr", "http://a:2", "--swarmd-addr", "http://s:3"]);
+        assert_eq!((cfg.port, cfg.swarm_port, cfg.apid_addr.as_str(), cfg.trust_addr.to_string().as_str(), cfg.console_bin.as_str()), (4, 5, "http://a:2", "127.0.0.2:1", "/x/console"));
         assert_eq!(cfg.swarmd_addr, "http://s:3");
     }
 

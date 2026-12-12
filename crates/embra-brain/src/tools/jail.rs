@@ -307,7 +307,8 @@ const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider
 /// process tables (a service's command line and environment carry keys),
 /// STATE except the operator's drop-ins and four plain files, the
 /// database's own files, the backups on DATA (each a copy of STATE), the
-/// swarm service's files on DATA (what other instances wrote, raw), and
+/// swarm service's files on DATA (what other instances wrote, raw), the
+/// services' keys and their tokens for the trust service on the tmpfs, and
 /// the workspace SSH key, the Wi-Fi passphrases as the supplicant is given
 /// them, and the display console's log and profile, which carry the web
 /// console's access token. `Some` names the rule.
@@ -321,6 +322,11 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     // The services' keys on the tmpfs, the model server's among them.
     if canonical.starts_with(embra_boot::native_model::KEYS_DIR) {
         return Some("the services' keys");
+    }
+    // The services' tokens for the trust service, which mints a
+    // certificate for the holder of a service's token.
+    if canonical.starts_with(embra_common::tls::TOKENS_DIR) {
+        return Some("the services' tokens");
     }
     if canonical.starts_with("/embra/data/backups") {
         return Some("the backups on DATA (they carry the operator's STATE)");
@@ -659,6 +665,9 @@ mod read_tests {
             ("/embra/data/wardsondb/fjall/journal", "the database files"),
             ("/run/embra/keys", "the services' keys"),
             ("/run/embra/keys/model-server.key", "the services' keys"),
+            ("/run/embra/trust", "the services' tokens"),
+            ("/run/embra/trust/embra-web.token", "the services' tokens"),
+            ("/run/embra/trust/ca.crt", "the services' tokens"),
             ("/embra/data/backups", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/backups/2026-11-05_101200_manual/backup.tar.gz", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/swarm", "the swarm service's own files (swarm_status shows the epoch)"),

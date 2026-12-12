@@ -129,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_args();
     info!(swarm = config.swarm, mdns = %config.mdns.as_ref().map_or("off", |mdns| mdns.name.as_str()), grpc = %config.grpc, "embra-swarmd starting");
     let grpc = TcpListener::bind(config.grpc).await?;
-    let leaf = LeafFrom::Trustd(config.trustd_url.clone());
+    let leaf = LeafFrom::Trustd(trust::Link::at(config.trust_addr));
     // embrad's stop is SIGTERM: the responder's records are taken back first.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     run(config, grpc, leaf, async move {
@@ -226,7 +226,7 @@ mod tests {
                     swarm: true,
                     mdns: None,
                     data_dir,
-                    trustd_url: String::new(),
+                    trust_addr: embra_common::tls::TRUST_ADDRESS,
                     link_bind: bind,
                     link_port,
                     grpc: grpc_at,
@@ -663,7 +663,7 @@ mod tests {
             swarm: false,
             mdns: None,
             data_dir: dir.clone(),
-            trustd_url: "http://127.0.0.1:1".to_string(),
+            trust_addr: "127.0.0.1:1".parse().unwrap(),
             link_bind: Ipv4Addr::LOCALHOST.into(),
             link_port,
             grpc: grpc_at,
@@ -674,7 +674,7 @@ mod tests {
             handed_back_after_ms: 2_000,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd("http://127.0.0.1:1".to_string()), async move {
+        let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd(trust::Link::at("127.0.0.1:1".parse().unwrap())), async move {
             let _ = stopped.await;
         }));
         let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");

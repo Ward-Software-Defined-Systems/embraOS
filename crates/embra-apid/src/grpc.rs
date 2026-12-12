@@ -391,7 +391,7 @@ mod tests {
     async fn the_version_reply_names_the_running_kernel() {
         let backends = BackendConnections::new(
             "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
         let reply = api.get_version(Request::new(GetVersionRequest {})).await.unwrap().into_inner();
@@ -408,7 +408,7 @@ mod tests {
     async fn an_unreachable_brain_fails_the_watch_with_unavailable() {
         let backends = BackendConnections::new(
             "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
         let err = api
@@ -423,7 +423,7 @@ mod tests {
     async fn an_unreachable_brain_fails_the_tool_call_watch_with_unavailable() {
         let backends = BackendConnections::new(
             "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
         let err = api
@@ -438,7 +438,7 @@ mod tests {
     async fn an_unreachable_brain_fails_the_tool_call_list_with_unavailable() {
         let backends = BackendConnections::new(
             "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
         let payload = embra_common::proto::brain::ListToolCallsRequest {

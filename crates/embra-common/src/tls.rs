@@ -10,7 +10,10 @@
 //! ([`Caller`]).
 //!
 //! The loopback certificates run from 1970 to 9999: a machine whose clock
-//! is wrong at boot starts every service. A trust anchor's own dates are
+//! is wrong at boot starts every service. What the trust service mints, and
+//! for whom, is one table ([`IDENTITIES`]); a service asks with its token,
+//! which embrad makes at every boot ([`TOKENS_DIR`]), and every service
+//! reads the machine's CA certificate where embrad copies it ([`CA_PATH`]). A trust anchor's own dates are
 //! not checked (rustls-webpki), and its name limits are (`localhost` admits
 //! `<service>.localhost`).
 //!
@@ -38,13 +41,91 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::transport::{Channel, Endpoint};
 
+use crate::proto::trust::{CertRole, GenerateCertRequest};
+
 /// How long a handshake may take before the connection is closed: one
 /// that stalls holds up no other caller, each running by itself.
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Where embrad keeps each service's token for the trust service, a file a
-/// service (`<service>.token`), each its service's user's alone to read.
+/// service (`<service>.token`), each its service's user's alone to read,
+/// and the copy of the machine's CA certificate ([`CA_PATH`]). A directory
+/// of root's that anyone may enter, made by embrad before any process of
+/// another user runs.
 pub const TOKENS_DIR: &str = "/run/embra/trust";
+
+/// The machine's CA certificate as every service reads it: embrad's copy of
+/// the trust service's (`/embra/state/pki/ca.crt`), made once the trust
+/// service answers and before any of its clients starts, so that a service
+/// that reads nothing on STATE (the swarm service) reads it too. A copy
+/// made before the certificate was issued again for another name still
+/// verifies: the certificate keeps its key and its subject, and every
+/// service's name is under `localhost`, which every issue admits.
+pub const CA_PATH: &str = "/run/embra/trust/ca.crt";
+
+/// The copy's name in [`TOKENS_DIR`].
+pub const CA_FILE: &str = "ca.crt";
+
+/// The trust service: its name, and where it answers.
+pub const TRUST_SERVICE: &str = "embra-trustd";
+pub const TRUST_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50001));
+
+/// Where a certificate is used, which decides what it names and when it
+/// holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Between the OS's services on loopback: the service's own name under
+    /// `localhost` alone ([`name_of`]), from 1970 to 9999.
+    Loopback,
+    /// Where browsers and other machines reach this one: the machine's own
+    /// names (`embra_boot::names::leaf_names`), for a year.
+    Machine,
+}
+
+/// Every certificate the trust service mints: the service, its role, and
+/// where it is used. A service's token is good for each of its rows. The
+/// first row is the trust service's own, made in its own process and never
+/// asked for. One row alone is good for both ends of a connection, the
+/// swarm service's link certificate: another machine takes a certificate of
+/// both usages under this machine's CA for this machine's swarm identity,
+/// whatever it names (`embra_swarm::chain`), so no other certificate of the
+/// machine may be one.
+pub const IDENTITIES: &[(&str, CertRole, Reach)] = &[
+    (TRUST_SERVICE, CertRole::Server, Reach::Loopback),
+    ("wardsondb", CertRole::Server, Reach::Loopback),
+    ("embra-apid", CertRole::Server, Reach::Loopback),
+    ("embra-apid", CertRole::Client, Reach::Loopback),
+    ("embra-brain", CertRole::Server, Reach::Loopback),
+    ("embra-brain", CertRole::Client, Reach::Loopback),
+    ("embra-web", CertRole::Server, Reach::Machine),
+    ("embra-web", CertRole::Client, Reach::Loopback),
+    ("embra-console", CertRole::Client, Reach::Loopback),
+    ("embra-swarmd", CertRole::Server, Reach::Loopback),
+    ("embra-swarmd", CertRole::Peer, Reach::Machine),
+];
+
+/// Where a service's certificate in a role is used: its row of
+/// [`IDENTITIES`], none for a service or a role the table does not hold.
+pub fn reach_of(service: &str, role: CertRole) -> Option<Reach> {
+    IDENTITIES.iter().find(|(name, held, _)| *name == service && *held == role).map(|(_, _, reach)| *reach)
+}
+
+/// The roles a service's certificates are minted for, in the table's order.
+pub fn roles_of(service: &str) -> Vec<CertRole> {
+    IDENTITIES.iter().filter(|(name, _, _)| *name == service).map(|(_, role, _)| *role).collect()
+}
+
+/// The services that hold a token: every name of [`IDENTITIES`] but the
+/// trust service's own, once each, in the table's order.
+pub fn token_holders() -> Vec<&'static str> {
+    let mut holders: Vec<&'static str> = Vec::new();
+    for (name, _, _) in IDENTITIES {
+        if *name != TRUST_SERVICE && !holders.contains(name) {
+            holders.push(name);
+        }
+    }
+    holders
+}
 
 /// The provider every config of the OS's services is built with.
 pub fn provider() -> Arc<CryptoProvider> {
@@ -80,6 +161,12 @@ pub struct Authority {
 }
 
 impl Authority {
+    /// Of the CA's certificate in a file ([`CA_PATH`]).
+    pub fn from_file(path: &Path) -> Result<Self, TlsError> {
+        let pem = std::fs::read(path).map_err(|e| error(format!("the machine's CA certificate could not be read at {} ({e})", path.display())))?;
+        Self::from_pem(&pem)
+    }
+
     /// Of the CA's certificate in PEM, as the trust service hands it.
     pub fn from_pem(ca_pem: &[u8]) -> Result<Self, TlsError> {
         let ca = CertificateDer::from_pem_slice(ca_pem).map_err(|e| error(format!("the CA certificate does not read ({e})")))?;
@@ -312,15 +399,18 @@ pub fn incoming(listener: TcpListener, config: Arc<ServerConfig>, callers: Calle
 }
 
 /// A TLS connection to `service` at `address`, which must show its name
-/// under `localhost` and speak the protocol the config offers.
+/// under `localhost` and speak the protocol the config offers. The
+/// connection and the handshake together take [`HANDSHAKE_WITHIN`] at most.
 pub async fn connect(config: Arc<ClientConfig>, address: SocketAddr, service: &str) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect(address).await?;
-    let _ = tcp.set_nodelay(true);
     let name = ServerName::try_from(name_of(service)).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let wanted = config.alpn_protocols.first().cloned();
-    let stream = tokio::time::timeout(HANDSHAKE_WITHIN, tokio_rustls::TlsConnector::from(config).connect(name, tcp))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{service}'s handshake took too long")))??;
+    let stream = tokio::time::timeout(HANDSHAKE_WITHIN, async move {
+        let tcp = TcpStream::connect(address).await?;
+        let _ = tcp.set_nodelay(true);
+        tokio_rustls::TlsConnector::from(config).connect(name, tcp).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{service} did not answer in time")))??;
     if stream.get_ref().1.alpn_protocol() != wanted.as_deref() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{service} did not take the protocol asked for")));
     }
@@ -328,17 +418,30 @@ pub async fn connect(config: Arc<ClientConfig>, address: SocketAddr, service: &s
 }
 
 /// A gRPC channel to `service` at `address`, over TLS that verifies the
-/// service's own name; it connects at its first call. The channel's URI
-/// names the service; the connector dials the address.
-pub fn channel(config: Arc<ClientConfig>, address: SocketAddr, service: &str) -> Channel {
+/// service's own name; it connects at its first call, and again after a
+/// connection is lost. The channel's URI names the service; the connector
+/// dials the address. `request_within` bounds each request (a stream's
+/// first answer for a stream).
+pub fn channel(config: Arc<ClientConfig>, address: SocketAddr, service: &str, request_within: Option<Duration>) -> Channel {
     let service_name = service.to_string();
     let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
         let (config, service_name) = (config.clone(), service_name.clone());
         async move { connect(config, address, &service_name).await.map(hyper_util::rt::TokioIo::new) }
     });
-    Endpoint::from_shared(format!("http://{}", name_of(service)))
-        .expect("a service's URI")
-        .connect_with_connector_lazy(connector)
+    let mut endpoint = Endpoint::from_shared(format!("http://{}", name_of(service))).expect("a service's URI");
+    if let Some(within) = request_within {
+        endpoint = endpoint.timeout(within);
+    }
+    endpoint.connect_with_connector_lazy(connector)
+}
+
+/// A channel to the trust service at `address`, whose own name is verified
+/// under the machine's CA read from `ca` ([`CA_PATH`]). It shows no
+/// certificate: the trust service asks for none, and its minting asks for a
+/// token ([`with_token`]).
+pub fn trust_channel(ca: &Path, address: SocketAddr, request_within: Option<Duration>) -> Result<Channel, TlsError> {
+    let config = client_config(&Authority::from_file(ca)?, None, ALPN_H2)?;
+    Ok(channel(config, address, TRUST_SERVICE, request_within))
 }
 
 /// One plain HTTP request over a verified link (the database's health and
@@ -374,28 +477,53 @@ pub fn read_token(path: &Path) -> Option<String> {
     (token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| token.to_string())
 }
 
-/// What a service asks the trust service for its own identity: its name
-/// under `localhost`, the role, and its token in the request's metadata
-/// (`authorization`), never in a field a log could print.
-pub fn identity_request(service: &str, role: crate::proto::trust::CertRole, token: &str) -> tonic::Request<crate::proto::trust::GenerateCertRequest> {
-    let mut request = tonic::Request::new(crate::proto::trust::GenerateCertRequest {
-        common_name: service.to_string(),
-        san_dns: vec![name_of(service)],
-        san_ip: Vec::new(),
-        role: role as i32,
-    });
-    if let Ok(value) = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}")) {
+/// Whether two tokens are the same, in a time that does not depend on where
+/// they differ.
+pub fn same_token(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut differ = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        differ |= std::hint::black_box(x ^ y);
+    }
+    differ == 0
+}
+
+/// A request that carries a service's token, in its metadata
+/// (`authorization: Bearer <token>`, marked sensitive) and never in a field
+/// a log could print.
+pub fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    if let Ok(mut value) = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}")) {
+        value.set_sensitive(true);
         request.metadata_mut().insert("authorization", value);
     }
     request
 }
 
+/// The token a request carries, as [`with_token`] puts it.
+pub fn token_of<T>(request: &tonic::Request<T>) -> Option<&str> {
+    request.metadata().get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+/// The request for a service's certificate on loopback: its own name under
+/// `localhost`, no address, and the role.
+pub fn loopback_request(service: &str, role: CertRole) -> GenerateCertRequest {
+    GenerateCertRequest { common_name: service.to_string(), san_dns: vec![name_of(service)], san_ip: Vec::new(), role: role as i32 }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     //! A CA of a test's own, which issues the services' certificates as the
-    //! trust service does.
+    //! trust service does, and a stand-in trust service that mints them over
+    //! TLS for a service's token.
 
     use super::*;
+    use crate::proto::common::{HealthCheckRequest, HealthCheckResponse, HealthStatus};
+    use crate::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
+    use crate::proto::trust::{GenerateCertResponse, GetCaRequest, GetCaResponse, GetSoulStatusRequest, GetSoulStatusResponse, VerifySoulRequest, VerifySoulResponse};
 
     pub struct TestCa {
         cert: rcgen::Certificate,
@@ -436,6 +564,12 @@ pub mod test_support {
         /// A certificate for these DNS names and addresses, valid from
         /// `from` to `until` (years), for `usage`.
         pub fn issue(&self, dns: &[&str], ips: &[std::net::IpAddr], usage: Usage, from: i32, until: i32) -> Identity {
+            let (cert, key) = self.issue_pem(dns, ips, usage, from, until);
+            Identity::from_pem(cert.as_bytes(), key.as_bytes()).expect("its identity")
+        }
+
+        /// The same, as the certificate's PEM and its key's.
+        pub fn issue_pem(&self, dns: &[&str], ips: &[std::net::IpAddr], usage: Usage, from: i32, until: i32) -> (String, String) {
             let key = rcgen::KeyPair::generate().expect("a key");
             let mut params = rcgen::CertificateParams::new(dns.iter().map(|d| d.to_string()).collect::<Vec<_>>()).expect("the params");
             params.subject_alt_names.extend(ips.iter().map(|ip| rcgen::SanType::IpAddress(*ip)));
@@ -448,7 +582,7 @@ pub mod test_support {
                 Usage::Both => vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth, rcgen::ExtendedKeyUsagePurpose::ClientAuth],
             };
             let cert = params.signed_by(&key, &self.cert, &self.key).expect("the certificate");
-            Identity::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes()).expect("its identity")
+            (cert.pem(), key.serialize_pem())
         }
 
         /// A service's own certificate: its name under `localhost`, from
@@ -461,6 +595,102 @@ pub mod test_support {
     impl Default for TestCa {
         fn default() -> Self {
             Self::new()
+        }
+    }
+
+    /// What a request for a certificate asked a [`StandInTrust`], and with
+    /// which token.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TrustAsked {
+        pub service: String,
+        pub role: CertRole,
+        pub dns: Vec<String>,
+        pub ips: Vec<String>,
+        pub token: Option<String>,
+    }
+
+    /// A trust service of a test's own on loopback: it serves over TLS
+    /// under the trust service's name with a certificate of its CA, answers
+    /// its CA's certificate and its health to anyone, and mints a
+    /// certificate of its CA for a request that carries its service's token
+    /// (the service's name under `localhost` on loopback, `localhost` for a
+    /// certificate a browser or another machine verifies), refusing any
+    /// other. Every request for a certificate is kept ([`TrustAsked`]).
+    pub struct StandInTrust {
+        pub address: SocketAddr,
+        /// The CA's certificate in a file, as embrad copies it.
+        pub ca_file: PathBuf,
+        pub ca_pem: String,
+        pub asked: Arc<std::sync::Mutex<Vec<TrustAsked>>>,
+    }
+
+    struct StandIn {
+        ca: Arc<TestCa>,
+        tokens: Vec<(String, String)>,
+        asked: Arc<std::sync::Mutex<Vec<TrustAsked>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TrustService for StandIn {
+        async fn verify_soul(&self, _: tonic::Request<VerifySoulRequest>) -> Result<tonic::Response<VerifySoulResponse>, tonic::Status> {
+            Ok(tonic::Response::new(VerifySoulResponse { valid: true, ..Default::default() }))
+        }
+
+        async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
+            Ok(tonic::Response::new(GetSoulStatusResponse::default()))
+        }
+
+        async fn generate_certificate(&self, request: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {
+            let token = token_of(&request).map(str::to_string);
+            let req = request.into_inner();
+            self.asked.lock().unwrap().push(TrustAsked { service: req.common_name.clone(), role: req.role(), dns: req.san_dns.clone(), ips: req.san_ip.clone(), token: token.clone() });
+            let held = self.tokens.iter().find(|(service, _)| *service == req.common_name).map(|(_, token)| token.clone());
+            if !matches!((held, &token), (Some(held), Some(shown)) if same_token(&held, shown)) {
+                return Err(tonic::Status::unauthenticated(format!("a certificate for {} is minted for the holder of its token alone", req.common_name)));
+            }
+            let usage = match req.role() {
+                CertRole::Server => Usage::Server,
+                CertRole::Client => Usage::Client,
+                CertRole::Peer | CertRole::Unspecified => Usage::Both,
+            };
+            let names = match (req.san_dns.is_empty(), reach_of(&req.common_name, req.role())) {
+                (false, _) => req.san_dns.clone(),
+                (true, Some(Reach::Loopback)) => vec![name_of(&req.common_name)],
+                (true, _) => vec!["localhost".to_string()],
+            };
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let (cert, key) = self.ca.issue_pem(&names, &[], usage, 1970, 9999);
+            Ok(tonic::Response::new(GenerateCertResponse { cert_pem: cert.into_bytes(), key_pem: key.into_bytes(), expires_at: "253402300799".to_string(), ..Default::default() }))
+        }
+
+        async fn get_ca_certificate(&self, _: tonic::Request<GetCaRequest>) -> Result<tonic::Response<GetCaResponse>, tonic::Status> {
+            Ok(tonic::Response::new(GetCaResponse { ca_cert_pem: self.ca.pem.clone().into_bytes() }))
+        }
+
+        async fn health_check(&self, _: tonic::Request<HealthCheckRequest>) -> Result<tonic::Response<HealthCheckResponse>, tonic::Status> {
+            Ok(tonic::Response::new(HealthCheckResponse { status: HealthStatus::Healthy as i32, service_name: TRUST_SERVICE.to_string(), ..Default::default() }))
+        }
+    }
+
+    impl StandInTrust {
+        /// Started on a port of its own, with `tokens` (a service, its
+        /// token) and the CA's certificate written into `dir`.
+        pub async fn start(ca: TestCa, dir: &Path, tokens: &[(&str, &str)]) -> StandInTrust {
+            let ca = Arc::new(ca);
+            let ca_file = dir.join(CA_FILE);
+            std::fs::write(&ca_file, &ca.pem).expect("the CA's certificate in the test's directory");
+            let config = server_config(&ca.authority(), &ca.service(TRUST_SERVICE, Usage::Server), &Callers::Anyone, ALPN_H2).expect("the stand-in's TLS");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port of its own");
+            let address = listener.local_addr().expect("its address");
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let service = StandIn { ca: ca.clone(), tokens: tokens.iter().map(|(service, token)| (service.to_string(), token.to_string())).collect(), asked: asked.clone() };
+            tokio::spawn(tonic::transport::Server::builder().add_service(TrustServiceServer::new(service)).serve_with_incoming(incoming(listener, config, Callers::Anyone)));
+            StandInTrust { address, ca_file, ca_pem: ca.pem.clone(), asked }
+        }
+
+        /// What was asked so far.
+        pub fn asked(&self) -> Vec<TrustAsked> {
+            self.asked.lock().unwrap().clone()
         }
     }
 }
@@ -659,6 +889,46 @@ mod tests {
         held
     }
 
+    /// A request that is not answered ends at the bound its channel was
+    /// given, and a service that never answers the handshake is given up at
+    /// [`HANDSHAKE_WITHIN`].
+    #[tokio::test]
+    async fn a_request_ends_at_its_bound_and_a_silent_service_at_the_handshakes() {
+        struct Silent;
+        #[tonic::async_trait]
+        impl TrustService for Silent {
+            async fn verify_soul(&self, _: tonic::Request<VerifySoulRequest>) -> Result<tonic::Response<VerifySoulResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn generate_certificate(&self, _: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn get_ca_certificate(&self, _: tonic::Request<GetCaRequest>) -> Result<tonic::Response<GetCaResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn health_check(&self, _: tonic::Request<HealthCheckRequest>) -> Result<tonic::Response<HealthCheckResponse>, tonic::Status> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(tonic::Response::new(HealthCheckResponse::default()))
+            }
+        }
+        let ca = TestCa::new();
+        let (silent, address) = listener().await;
+        let config = server_config(&ca.authority(), &ca.service("embra-trustd", Usage::Server), &Callers::Anyone, ALPN_H2).unwrap();
+        tokio::spawn(tonic::transport::Server::builder().add_service(TrustServiceServer::new(Silent)).serve_with_incoming(incoming(silent, config, Callers::Anyone)));
+        let client_config = client_config(&ca.authority(), None, ALPN_H2).unwrap();
+        let mut bounded = TrustServiceClient::new(channel(client_config.clone(), address, "embra-trustd", Some(Duration::from_millis(300))));
+        assert!(bounded.health_check(HealthCheckRequest {}).await.is_err(), "ended at its bound, not answered");
+        // A port that takes the connection and never says a word.
+        let (mute, mute_at) = listener().await;
+        let refused = connect(client_config, mute_at, "embra-trustd").await.expect_err("given up");
+        assert_eq!(refused.kind(), io::ErrorKind::TimedOut, "{refused}");
+        assert!(refused.to_string().contains("did not answer in time"), "{refused}");
+        drop(mute);
+    }
+
     /// A gRPC handler is told which service called, through tonic's
     /// connection info, over a channel that verified the server's name.
     #[tokio::test]
@@ -692,14 +962,14 @@ mod tests {
         let caller_of = |identity: Option<Identity>| {
             let config = client_config(&ca.authority(), identity.as_ref(), ALPN_H2).unwrap();
             async move {
-                let mut client = TrustServiceClient::new(channel(config, address, "embra-trustd"));
+                let mut client = TrustServiceClient::new(channel(config, address, "embra-trustd", None));
                 client.health_check(HealthCheckRequest {}).await.map(|r| r.into_inner().details["caller"].clone())
             }
         };
         assert_eq!(caller_of(Some(ca.service("embra-web", Usage::Client))).await.unwrap(), "embra-web");
         assert_eq!(caller_of(None).await.unwrap(), "nobody");
         let wrong_name = client_config(&ca.authority(), None, ALPN_H2).unwrap();
-        let mut client = TrustServiceClient::new(channel(wrong_name, address, "embra-brain"));
+        let mut client = TrustServiceClient::new(channel(wrong_name, address, "embra-brain", None));
         assert!(client.health_check(HealthCheckRequest {}).await.is_err(), "a channel that names another service fails");
     }
 
@@ -783,10 +1053,46 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert_eq!(read_token(&path).as_deref(), read);
         }
-        let request = identity_request("embra-apid", CertRole::Peer, token);
-        assert_eq!(request.metadata().get("authorization").and_then(|v| v.to_str().ok()), Some(format!("Bearer {token}").as_str()));
+        let request = with_token(loopback_request("embra-apid", CertRole::Client), token);
+        assert_eq!(token_of(&request), Some(token));
+        assert!(request.metadata().get("authorization").unwrap().is_sensitive());
         assert_eq!((request.get_ref().common_name.as_str(), request.get_ref().san_dns.clone()), ("embra-apid", vec!["embra-apid.localhost".to_string()]));
+        assert!(request.get_ref().san_ip.is_empty() && request.get_ref().role == CertRole::Client as i32);
         assert!(!format!("{:?}", request.get_ref()).contains(token), "no field carries it");
+        assert_eq!(token_of(&tonic::Request::new(())), None, "a request without one");
+        let mut other = tonic::Request::new(());
+        other.metadata_mut().insert("authorization", format!("Basic {token}").parse().unwrap());
+        assert_eq!(token_of(&other), None, "another scheme is no token");
+        assert!(same_token(token, token) && !same_token(token, &token.replace('0', "1")) && !same_token(token, &token[1..]) && !same_token(token, &token[..31]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The table: every service but the trust service holds a token, the
+    /// trust service's own row is a server's on loopback, and the copy of
+    /// the CA certificate is in the tokens' directory.
+    #[test]
+    fn every_service_but_the_trust_service_holds_a_token_and_the_cas_copy_is_beside_them() {
+        assert_eq!(token_holders(), ["wardsondb", "embra-apid", "embra-brain", "embra-web", "embra-console", "embra-swarmd"]);
+        assert_eq!(IDENTITIES[0], (TRUST_SERVICE, CertRole::Server, Reach::Loopback));
+        assert_eq!(Path::new(TOKENS_DIR).join(CA_FILE), Path::new(CA_PATH));
+        assert_eq!(TRUST_ADDRESS.to_string(), "127.0.0.1:50001");
+        assert_eq!(reach_of("embra-web", CertRole::Server), Some(Reach::Machine));
+        assert_eq!(reach_of("embra-web", CertRole::Client), Some(Reach::Loopback));
+        assert_eq!(reach_of("embra-web", CertRole::Peer), None);
+        assert_eq!(reach_of("embra-elsewhere", CertRole::Server), None);
+        assert_eq!(roles_of("embra-swarmd"), [CertRole::Server, CertRole::Peer]);
+    }
+
+    /// One row of the table alone is good for both ends of a connection:
+    /// the swarm service's link certificate, which another machine takes
+    /// for this machine's swarm identity whatever it names. Every other row
+    /// is one usage, and no row is the wire's zero value.
+    #[test]
+    fn only_the_swarm_services_link_certificate_is_good_for_both_ends() {
+        let both: Vec<_> = IDENTITIES.iter().filter(|(_, role, _)| matches!(role, CertRole::Peer | CertRole::Unspecified)).collect();
+        assert_eq!(both, [&("embra-swarmd", CertRole::Peer, Reach::Machine)]);
+        for (name, role, _) in IDENTITIES {
+            assert_eq!(IDENTITIES.iter().filter(|(n, r, _)| n == name && r == role).count(), 1, "{name} {role:?} once");
+        }
     }
 }

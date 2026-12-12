@@ -6,15 +6,18 @@ mod pki;
 
 use crate::config::TrustdConfig;
 use crate::soul::SoulVerifier;
-use crate::pki::PKIManager;
+use crate::pki::{PKIManager, Validity};
 
 use embra_common::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
 use embra_common::proto::trust::*;
 use embra_common::proto::common;
 
 use embra_boot::names::{self, LeafNames};
+use embra_common::tls::{self, Reach};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tonic::{transport::Server, Request, Response, Status};
 use tracing::info;
@@ -50,6 +53,9 @@ struct TrustServiceImpl {
     start_time: std::time::Instant,
     /// The machine as it is at a request: [`Seen::now`], or a test's own.
     seen: Arc<dyn Fn() -> Seen + Send + Sync>,
+    /// Where embrad keeps each service's token (`tls::TOKENS_DIR`), or a
+    /// test's own.
+    tokens: PathBuf,
 }
 
 #[tonic::async_trait]
@@ -87,26 +93,44 @@ impl TrustService for TrustServiceImpl {
         &self,
         request: Request<GenerateCertRequest>,
     ) -> Result<Response<GenerateCertResponse>, Status> {
+        // The table first, before a path is built from the name; then the
+        // service's token, before anything of the machine is read or the CA
+        // is issued again.
+        let reach = reach_asked(request.get_ref()).map_err(Status::invalid_argument)?;
+        admitted(&self.tokens, &request.get_ref().common_name, &request)?;
         let req = request.into_inner();
-        // On the blocking pool: the machine's addresses are read under the
-        // kernel's network lock, which a card's starting driver holds for
-        // seconds, and this is one of the runtime's own threads.
-        let look = self.seen.clone();
-        let seen = tokio::task::spawn_blocking(move || look()).await.map_err(|e| Status::internal(format!("The machine's names could not be read: {e}")))?;
-        let mut pki = self.pki.write().await;
-        // The operator's name for the machine, and its name under `.local`
-        // while mDNS is on, are names the CA signs from here on: its
-        // certificate is issued again when it does not admit them.
-        pki.admit(seen.operator.as_deref(), seen.mdns)
-            .map_err(|e| Status::internal(format!("The CA certificate could not be issued again: {e}")))?;
-        let local = seen.mdns.then(|| names::local_name(seen.operator.as_deref(), pki.ca_id().as_deref())).flatten();
-        let own = names::leaf_names(pki.set(), seen.hostname.as_deref(), local.as_deref(), &seen.addresses);
-        let (dns, ips) = requested(&req, &own).map_err(Status::invalid_argument)?;
-
         let (is_server, is_client) = usages_for(req.role());
+        let (dns, ips, validity, pki) = match reach {
+            // Between the services: the service's own name under
+            // `localhost`, nothing of the machine read, no date that a
+            // clock can make wrong.
+            Reach::Loopback => {
+                let dns = loopback_names(&req).map_err(Status::invalid_argument)?;
+                (dns, Vec::new(), Validity::Always, self.pki.read().await)
+            }
+            Reach::Machine => {
+                // On the blocking pool: the machine's addresses are read
+                // under the kernel's network lock, which a card's starting
+                // driver holds for seconds, and this is one of the runtime's
+                // own threads.
+                let look = self.seen.clone();
+                let seen = tokio::task::spawn_blocking(move || look()).await.map_err(|e| Status::internal(format!("The machine's names could not be read: {e}")))?;
+                let mut pki = self.pki.write().await;
+                // The operator's name for the machine, and its name under
+                // `.local` while mDNS is on, are names the CA signs from
+                // here on: its certificate is issued again when it does not
+                // admit them.
+                pki.admit(seen.operator.as_deref(), seen.mdns)
+                    .map_err(|e| Status::internal(format!("The CA certificate could not be issued again: {e}")))?;
+                let local = seen.mdns.then(|| names::local_name(seen.operator.as_deref(), pki.ca_id().as_deref())).flatten();
+                let own = names::leaf_names(pki.set(), seen.hostname.as_deref(), local.as_deref(), &seen.addresses);
+                let (dns, ips) = requested(&req, &own).map_err(Status::invalid_argument)?;
+                (dns, ips, Validity::Year, pki.downgrade())
+            }
+        };
 
         let minted = pki
-            .generate_service_cert(&req.common_name, &dns, &ips, is_server, is_client)
+            .mint(&req.common_name, &dns, &ips, is_server, is_client, validity)
             .map_err(|e| Status::internal(format!("Certificate generation failed: {}", e)))?;
         info!(
             "A certificate for {}: {}",
@@ -216,16 +240,33 @@ async fn main() -> anyhow::Result<()> {
         pki,
         start_time: std::time::Instant::now(),
         seen: Arc::new(Seen::now),
+        tokens: config.tokens_dir.clone(),
     };
 
-    let addr = format!("{}:{}", config.bind, config.port).parse()?;
-    info!("embra-trustd listening on {}", addr);
+    let addr: std::net::SocketAddr = format!("{}:{}", config.bind, config.port).parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    info!("embra-trustd listening on {} over TLS, as {}", addr, tls::name_of(tls::TRUST_SERVICE));
+    serve(listener, service).await
+}
 
+/// The service over TLS on `listener`. Its own certificate is minted here,
+/// in its own process, for its name under `localhost` and from 1970 to 9999
+/// (`tls::IDENTITIES`' first row), and no certificate is asked of a caller:
+/// the questions anyone may ask (the soul's verdict and status, the CA's
+/// certificate, the health) are answered to anyone, and a certificate is
+/// minted for the holder of its service's token alone ([`admitted`]).
+async fn serve(listener: TcpListener, service: TrustServiceImpl) -> anyhow::Result<()> {
+    let (authority, identity) = {
+        let pki = service.pki.read().await;
+        let ca = pki.ca_cert_pem()?;
+        let own = pki.mint(tls::TRUST_SERVICE, &[tls::name_of(tls::TRUST_SERVICE)], &[], true, false, Validity::Always)?;
+        (tls::Authority::from_pem(&ca)?, tls::Identity::from_pem(&own.cert_pem, &own.key_pem)?)
+    };
+    let config = tls::server_config(&authority, &identity, &tls::Callers::Anyone, tls::ALPN_H2)?;
     Server::builder()
         .add_service(TrustServiceServer::new(service))
-        .serve(addr)
+        .serve_with_incoming(tls::incoming(listener, config, tls::Callers::Anyone))
         .await?;
-
     Ok(())
 }
 
@@ -277,15 +318,6 @@ mod role_tests {
         assert_eq!(usages_for(CertRole::try_from(0).unwrap()), (true, true), "the wire's zero value");
     }
 }
-/// The one role each service identity is minted for. The web console's
-/// certificate is a server's: a request for it with another role, the
-/// wire's zero value among them (which is both usages, `usages_for`), is
-/// refused, so nothing holds a certificate of that name that is good for
-/// a client. The swarm service's is a peer's, good for both ends of a
-/// link: that pair of usages is what tells a swarm identity from the web
-/// console's certificate under the same CA (`embra_swarm::chain::verify`).
-const SERVICE_ROLES: &[(&str, CertRole)] = &[("embra-web", CertRole::Server), ("embra-swarmd", CertRole::Peer)];
-
 fn role_word(role: CertRole) -> &'static str {
     match role {
         CertRole::Server => "server",
@@ -295,27 +327,71 @@ fn role_word(role: CertRole) -> &'static str {
     }
 }
 
-/// The gate of `GenerateCertificate` (#10): a certificate is minted for the
-/// OS's own service identities (`pki::SERVICE_COMMON_NAMES`), each for its
-/// one role ([`SERVICE_ROLES`]), and carries this machine's own names
-/// (`own`: `localhost`, its name when the CA admits it, the loopback
-/// addresses and the private addresses its cards hold). A request without
-/// names gets them all, which is what the services send: the list is then
-/// read in one place, and a name that changed between two readings cannot
-/// fail the request of a service the boot cannot do without. A request
-/// that lists names gets those, and the first one the machine does not
-/// hold is named in the refusal. The port is unauthenticated by the
-/// Phase-1 posture, so the request's list is never the list of what the CA
+/// The roles a service's certificates are minted for, said.
+fn roles_said(roles: &[CertRole]) -> String {
+    match roles {
+        [one] => format!("the {} role", role_word(*one)),
+        _ => format!("the {} roles", roles.iter().map(|role| role_word(*role)).collect::<Vec<_>>().join(" and ")),
+    }
+}
+
+/// The first gate of `GenerateCertificate` (#10): a certificate is minted
+/// for a row of the table alone (`tls::IDENTITIES`: a service and a role),
+/// and the trust service's own row never over the RPC. Another role, the
+/// wire's zero value among them (which is both usages, `usages_for`), is
+/// refused naming the roles there are: nothing of this machine but the
+/// swarm service's link certificate is good for both ends of a connection,
+/// which is what tells a swarm identity under this CA (`embra_swarm::chain`).
+/// The row says where the certificate is used.
+fn reach_asked(req: &GenerateCertRequest) -> Result<Reach, String> {
+    let cn = req.common_name.as_str();
+    let roles = tls::roles_of(cn);
+    if roles.is_empty() {
+        return Err(format!("common name {cn:?} is not a service identity of this OS"));
+    }
+    if cn == tls::TRUST_SERVICE {
+        return Err(format!("common name {cn:?} is the trust service's own, made in its own process and never asked for"));
+    }
+    tls::reach_of(cn, req.role()).ok_or_else(|| format!("common name {cn:?} is minted for {} alone; the request asks for {} role", roles_said(&roles), role_word(req.role())))
+}
+
+/// The token gate: a certificate is minted for the holder of its service's
+/// token alone, the one embrad made for this boot and wrote where that
+/// service's user alone reads it (`tls::TOKENS_DIR`). A token file that is
+/// missing, empty or cut admits nobody, and two tokens are compared in a
+/// time that does not depend on where they differ.
+fn admitted<T>(dir: &Path, service: &str, request: &Request<T>) -> Result<(), Status> {
+    match (tls::read_token(&tls::token_path(dir, service)), tls::token_of(request)) {
+        (Some(held), Some(shown)) if tls::same_token(&held, shown) => Ok(()),
+        _ => Err(Status::unauthenticated(format!("a certificate for {service} is minted for the holder of its token alone"))),
+    }
+}
+
+/// What a certificate between the services names: the service's own name
+/// under `localhost`, and no address. A request lists that name or nothing;
+/// another name or an address is refused, naming it.
+fn loopback_names(req: &GenerateCertRequest) -> Result<Vec<String>, String> {
+    let own = tls::name_of(&req.common_name);
+    if let Some(dns) = req.san_dns.iter().find(|dns| !dns.eq_ignore_ascii_case(&own)) {
+        return Err(format!("DNS name {dns:?} is not {}'s name on loopback, {own}", req.common_name));
+    }
+    if let Some(address) = req.san_ip.first() {
+        return Err(format!("address {address:?} is on no certificate between the services"));
+    }
+    Ok(vec![own])
+}
+
+/// The names of a certificate a browser or another machine verifies (the
+/// web console's, the swarm service's links): this machine's own (`own`:
+/// `localhost`, its name when the CA admits it, the loopback addresses and
+/// the private addresses its cards hold). A request without names gets
+/// them all, which is what the services send: the list is then read in one
+/// place, and a name that changed between two readings cannot fail the
+/// request of a service the boot cannot do without. A request that lists
+/// names gets those, and the first one the machine does not hold is named
+/// in the refusal: the request's list is never the list of what the CA
 /// signs.
 fn requested(req: &GenerateCertRequest, own: &LeafNames) -> Result<(Vec<String>, Vec<IpAddr>), String> {
-    let cn = req.common_name.as_str();
-    let role = SERVICE_ROLES.iter().find(|(name, _)| *name == cn).map(|(_, role)| *role);
-    let Some(role) = role.filter(|_| pki::SERVICE_COMMON_NAMES.contains(&cn)) else {
-        return Err(format!("common name {cn:?} is not a service identity of this OS"));
-    };
-    if req.role() != role {
-        return Err(format!("common name {cn:?} is minted for the {} role alone; the request asks for {} role", role_word(role), role_word(req.role())));
-    }
     if req.san_dns.is_empty() && req.san_ip.is_empty() {
         return Ok((own.dns.clone(), own.ips.clone()));
     }
@@ -362,58 +438,80 @@ mod minting_gate_tests {
         clients.verify_client_cert(&CertificateDer::from_pem_slice(leaf_pem).unwrap(), &[], UnixTime::now()).is_ok()
     }
 
-    /// Every service identity has its one role, and the list of the names
-    /// is the list of the roles.
+    /// The gate takes every row of the table but the trust service's own,
+    /// and refuses every other role of a service, naming the roles there
+    /// are, and every name the table does not hold.
     #[test]
-    fn every_service_identity_has_its_one_role() {
-        assert_eq!(SERVICE_ROLES.iter().map(|(name, _)| *name).collect::<Vec<_>>(), pki::SERVICE_COMMON_NAMES);
-        assert_eq!(SERVICE_ROLES, [("embra-web", CertRole::Server), ("embra-swarmd", CertRole::Peer)]);
+    fn the_gate_mints_the_tables_rows_and_no_other_role() {
+        let roles = [CertRole::Server, CertRole::Client, CertRole::Peer, CertRole::Unspecified];
+        for (name, _, _) in tls::IDENTITIES {
+            for role in roles {
+                let gate = reach_asked(&request_as(name, role));
+                match (*name == tls::TRUST_SERVICE, tls::reach_of(name, role)) {
+                    (true, _) => assert!(gate.as_ref().is_err_and(|e| e.contains("never asked for")), "{name} {role:?}: {gate:?}"),
+                    (false, Some(reach)) => assert_eq!(gate, Ok(reach), "{name} {role:?}"),
+                    (false, None) => assert!(gate.as_ref().is_err_and(|e| e.contains(" alone; the request asks for ")), "{name} {role:?}: {gate:?}"),
+                }
+            }
+        }
+        assert_eq!(reach_asked(&request_as("embra-web", CertRole::Peer)), Err("common name \"embra-web\" is minted for the server and client roles alone; the request asks for peer role".to_string()));
+        assert_eq!(reach_asked(&request_as("embra-console", CertRole::Server)), Err("common name \"embra-console\" is minted for the client role alone; the request asks for server role".to_string()));
+        assert_eq!(reach_asked(&request_as("embra-elsewhere", CertRole::Server)), Err("common name \"embra-elsewhere\" is not a service identity of this OS".to_string()));
     }
 
-    /// The swarm service is minted a certificate that is good for both
-    /// ends of a link, and no other: a request for its name as a server
-    /// alone, as a client alone or with no role is refused, naming the
-    /// role, on the gate and through the RPC.
+    /// The swarm service is minted two certificates and no other: its links'
+    /// own, good for both ends of a link and naming the machine, and its own
+    /// on loopback, a server's naming it under `localhost`. A request for
+    /// its name as a client alone or with no role is refused, naming the
+    /// roles, on the gate and through the RPC.
     #[tokio::test]
-    async fn the_swarm_service_is_minted_a_peer_certificate_and_no_other() {
+    async fn the_swarm_service_is_minted_its_links_certificate_and_its_own_on_loopback_and_no_other() {
         let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &["10.0.2.15".parse().unwrap()]);
-        assert_eq!(requested(&request_as("embra-swarmd", CertRole::Peer), &own), Ok((own.dns.clone(), own.ips.clone())));
-        for (role, asked) in [(CertRole::Server, "server"), (CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
+        assert_eq!(gate(&request_as("embra-swarmd", CertRole::Peer), &own), Ok((own.dns.clone(), own.ips.clone())));
+        assert_eq!(gate(&request_as("embra-swarmd", CertRole::Server), &own), Ok((vec!["embra-swarmd.localhost".to_string()], Vec::new())));
+        for (role, asked) in [(CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
             assert_eq!(
-                requested(&request_as("embra-swarmd", role), &own),
-                Err(format!("common name \"embra-swarmd\" is minted for the peer role alone; the request asks for {asked} role"))
+                gate(&request_as("embra-swarmd", role), &own),
+                Err(format!("common name \"embra-swarmd\" is minted for the server and peer roles alone; the request asks for {asked} role"))
             );
         }
 
         let (service, dir) = service_on("swarm-peer", seen(Some("embraos"), None, &["10.0.2.15"]));
-        let minted = service.generate_certificate(Request::new(request_as("embra-swarmd", CertRole::Peer))).await.expect("the swarm service's request is minted").into_inner();
+        let minted = service.generate_certificate(asked(request_as("embra-swarmd", CertRole::Peer))).await.expect("the swarm service's request is minted").into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
         assert!(verifies(&ca, &minted.cert_pem, "localhost") && verifies(&ca, &minted.cert_pem, "10.0.2.15"), "good for a server");
         assert!(is_a_clients(&ca, &minted.cert_pem), "and for a client");
-        let refused = service.generate_certificate(Request::new(request_as("embra-swarmd", CertRole::Server))).await.expect_err("a server's alone");
+        let loopback = service.generate_certificate(asked(tls::loopback_request("embra-swarmd", CertRole::Server))).await.expect("its own on loopback").into_inner();
+        assert!(verifies(&ca, &loopback.cert_pem, "embra-swarmd.localhost") && !verifies(&ca, &loopback.cert_pem, "localhost"));
+        assert!(!is_a_clients(&ca, &loopback.cert_pem), "a server's alone");
+        let refused = service.generate_certificate(asked(request_as("embra-swarmd", CertRole::Client))).await.expect_err("a client's alone");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-        assert!(refused.message().contains("the peer role alone"), "{}", refused.message());
+        assert!(refused.message().contains("the server and peer roles alone"), "{}", refused.message());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The web console is minted a server's certificate, and no other: a
-    /// request for its name with no role, which is both usages on the
-    /// wire, got a certificate good for a client before this gate.
+    /// The web console is minted two certificates and no other: the one a
+    /// browser verifies, a server's naming the machine, and its own on
+    /// loopback, a client's naming it under `localhost`. A request for its
+    /// name with no role, which is both usages on the wire, got a
+    /// certificate good for both ends before this gate.
     #[tokio::test]
-    async fn the_web_console_is_minted_a_server_certificate_and_no_other() {
+    async fn the_web_console_is_minted_its_browsers_certificate_and_a_clients_on_loopback_and_no_other() {
         let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &[]);
-        for (role, asked) in [(CertRole::Peer, "peer"), (CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
+        for (role, asked) in [(CertRole::Peer, "peer"), (CertRole::Unspecified, "no")] {
             assert_eq!(
-                requested(&request_as("embra-web", role), &own),
-                Err(format!("common name \"embra-web\" is minted for the server role alone; the request asks for {asked} role"))
+                gate(&request_as("embra-web", role), &own),
+                Err(format!("common name \"embra-web\" is minted for the server and client roles alone; the request asks for {asked} role"))
             );
         }
         let (service, dir) = service_on("web-server", seen(Some("embraos"), None, &[]));
-        let minted = service.generate_certificate(Request::new(request_as("embra-web", CertRole::Server))).await.unwrap().into_inner();
+        let minted = service.generate_certificate(asked(request_as("embra-web", CertRole::Server))).await.unwrap().into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
         assert!(verifies(&ca, &minted.cert_pem, "localhost"));
         assert!(!is_a_clients(&ca, &minted.cert_pem), "a server's certificate is no client's");
-        let refused = service.generate_certificate(Request::new(request_as("embra-web", CertRole::Unspecified))).await.expect_err("no role");
+        let client = service.generate_certificate(asked(tls::loopback_request("embra-web", CertRole::Client))).await.unwrap().into_inner();
+        assert!(is_a_clients(&ca, &client.cert_pem) && !verifies(&ca, &client.cert_pem, "embra-web.localhost"), "a client's alone");
+        let refused = service.generate_certificate(asked(request_as("embra-web", CertRole::Unspecified))).await.expect_err("no role");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -422,30 +520,221 @@ mod minting_gate_tests {
         Seen { hostname: hostname.map(str::to_string), operator: operator.map(str::to_string), addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(), mdns: false }
     }
 
+    /// A token of the test's own for a service: 32 hexadecimal digits made
+    /// from its name.
+    fn token_for(service: &str) -> String {
+        service.bytes().cycle().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A request with its service's token, as the service sends it.
+    fn asked(req: GenerateCertRequest) -> Request<GenerateCertRequest> {
+        let token = token_for(&req.common_name);
+        tls::with_token(req, &token)
+    }
+
+    /// Both gates of the RPC, as it runs them: the table, then the names.
+    fn gate(req: &GenerateCertRequest, own: &LeafNames) -> Result<(Vec<String>, Vec<IpAddr>), String> {
+        match reach_asked(req)? {
+            Reach::Machine => requested(req, own),
+            Reach::Loopback => loopback_names(req).map(|dns| (dns, Vec::new())),
+        }
+    }
+
     /// The service over a fresh CA in a directory of the test's own, on a
-    /// machine that is what `machine` says.
+    /// machine that is what `machine` says, with a token for every service
+    /// in the directory's `tokens` ([`token_for`]).
     fn service_on(tag: &str, machine: Seen) -> (TrustServiceImpl, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("embra-trustd-gate-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut pki = PKIManager::new(dir.clone());
         pki.init(None, false).expect("a fresh CA");
+        let tokens = dir.join("tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        for service in tls::token_holders() {
+            std::fs::write(tls::token_path(&tokens, service), format!("{}\n", token_for(service))).unwrap();
+        }
         let service = TrustServiceImpl {
             verifier: Arc::new(SoulVerifier::new("http://127.0.0.1:1".to_string(), dir.join("soul.sha256"))),
             pki: Arc::new(RwLock::new(pki)),
             start_time: std::time::Instant::now(),
             seen: Arc::new(move || machine.clone()),
+            tokens,
         };
         (service, dir)
     }
 
     /// Whether `name` verifies on `leaf` for a browser that imported `ca`.
     fn verifies(ca_pem: &[u8], leaf_pem: &[u8], name: &str) -> bool {
+        verifies_at(ca_pem, leaf_pem, name, UnixTime::now())
+    }
+
+    /// The same at the clock's reading `now`.
+    fn verifies_at(ca_pem: &[u8], leaf_pem: &[u8], name: &str, now: UnixTime) -> bool {
+        verifies_der_at(ca_pem, &CertificateDer::from_pem_slice(leaf_pem).unwrap(), name, now)
+    }
+
+    /// The same for a certificate as a handshake shows it.
+    fn verifies_der_at(ca_pem: &[u8], leaf: &CertificateDer<'_>, name: &str, now: UnixTime) -> bool {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(ca_pem).unwrap()).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let browser = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap();
-        let leaf = CertificateDer::from_pem_slice(leaf_pem).unwrap();
-        browser.verify_server_cert(&leaf, &[], &ServerName::try_from(name.to_string()).unwrap(), &[], UnixTime::now()).is_ok()
+        browser.verify_server_cert(leaf, &[], &ServerName::try_from(name.to_string()).unwrap(), &[], now).is_ok()
+    }
+
+    /// A service's own certificate on loopback names it under `localhost`
+    /// and nothing else, holds from the epoch to the year 9998 and says it
+    /// ends in 9999, and is minted with nothing of the machine read and
+    /// nothing issued again: this test's machine cannot be read, and its
+    /// operator named it a name the CA does not admit.
+    #[tokio::test]
+    async fn a_services_own_certificate_names_it_under_localhost_alone_and_holds_at_any_clock() {
+        let (mut service, dir) = service_on("loopback", seen(Some("orrery"), Some("orrery"), &["127.0.0.1", "10.0.2.15"]));
+        service.seen = Arc::new(|| panic!("a certificate on loopback reads nothing of the machine"));
+        let ca = service.pki.read().await.ca_cert_pem().unwrap();
+        let minted = service.generate_certificate(asked(tls::loopback_request("embra-apid", CertRole::Server))).await.expect("minted").into_inner();
+        assert_eq!(service.pki.read().await.ca_cert_pem().unwrap(), ca, "nothing issued again");
+        assert_eq!(minted.expires_at, "253402300799", "9999-12-31T23:59:59Z");
+        let year_9998 = UnixTime::since_unix_epoch(std::time::Duration::from_secs(253_370_764_800));
+        for now in [UnixTime::since_unix_epoch(std::time::Duration::from_secs(1)), UnixTime::now(), year_9998] {
+            assert!(verifies_at(&ca, &minted.cert_pem, "embra-apid.localhost", now), "{now:?}");
+        }
+        for other in ["localhost", "127.0.0.1", "orrery", "embra-brain.localhost"] {
+            assert!(!verifies(&ca, &minted.cert_pem, other), "{other}");
+        }
+        assert!(!is_a_clients(&ca, &minted.cert_pem), "a server's alone");
+        // A request that lists no name is given the service's own.
+        let bare = service.generate_certificate(asked(request_as("embra-brain", CertRole::Client))).await.expect("minted").into_inner();
+        assert!(is_a_clients(&ca, &bare.cert_pem) && !verifies(&ca, &bare.cert_pem, "embra-brain.localhost"), "a client's alone");
+        assert_eq!(bare.expires_at, "253402300799");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No certificate of this machine but the swarm service's link one is
+    /// what another machine takes for this machine's swarm identity: every
+    /// row of the table is minted through the RPC and handed to the swarm's
+    /// own check, under the pin of this CA's key.
+    #[tokio::test]
+    async fn no_services_own_certificate_is_a_swarm_identity() {
+        use embra_swarm::chain::{Pin, verify};
+        let (service, dir) = service_on("swarm-identity", seen(Some("embraos"), None, &["10.0.2.15"]));
+        let ca = service.pki.read().await.ca_cert_pem().unwrap();
+        let pin = Pin::of(CertificateDer::from_pem_slice(&ca).unwrap().as_ref()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for (name, role, reach) in tls::IDENTITIES.iter().filter(|(name, _, _)| *name != tls::TRUST_SERVICE) {
+            let req = match reach {
+                Reach::Loopback => tls::loopback_request(name, *role),
+                Reach::Machine => request_as(name, *role),
+            };
+            let minted = service.generate_certificate(asked(req)).await.unwrap_or_else(|e| panic!("{name} {role:?}: {e}")).into_inner();
+            let leaf = CertificateDer::from_pem_slice(&minted.cert_pem).unwrap();
+            assert_eq!(verify(leaf.as_ref(), &[], std::slice::from_ref(&pin), now).is_ok(), *role == CertRole::Peer, "{name} {role:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A token file that is missing, empty or cut admits nobody, whatever
+    /// the request carries: no token, an empty one, the cut one, or the
+    /// whole one the file was cut from.
+    #[tokio::test]
+    async fn a_token_file_that_is_missing_empty_or_cut_admits_nobody() {
+        let (service, dir) = service_on("token-files", seen(Some("embraos"), None, &[]));
+        let path = tls::token_path(&service.tokens, "embra-console");
+        let whole = token_for("embra-console");
+        let ask = |token: &str| tls::with_token(tls::loopback_request("embra-console", CertRole::Client), token);
+        assert!(service.generate_certificate(ask(&whole)).await.is_ok(), "the file as embrad writes it");
+        let cut = whole[..20].to_string();
+        let cases = [(None, whole.clone()), (None, String::new()), (Some(String::new()), String::new()), (Some("\n".to_string()), String::new()), (Some(cut.clone()), cut.clone()), (Some(cut), whole.clone()), (Some(whole.to_uppercase()), whole.to_uppercase())];
+        for (file, shown) in cases {
+            match &file {
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Some(text) => std::fs::write(&path, text).unwrap(),
+            }
+            let refused = service.generate_certificate(ask(&shown)).await.expect_err("refused");
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{file:?} {shown:?}");
+        }
+        std::fs::write(&path, format!("{whole}\n")).unwrap();
+        let none = service.generate_certificate(Request::new(tls::loopback_request("embra-console", CertRole::Client))).await.expect_err("no token at all");
+        assert_eq!(none.code(), tonic::Code::Unauthenticated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The service served over its own TLS on a port of the test's, and the
+    /// CA's certificate in a file, as embrad copies it for the clients.
+    async fn served(tag: &str, machine: Seen) -> (std::net::SocketAddr, std::path::PathBuf, std::path::PathBuf) {
+        let (service, dir) = service_on(tag, machine);
+        let ca = dir.join("ca-copy.crt");
+        std::fs::write(&ca, service.pki.read().await.ca_cert_pem().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, service));
+        (address, ca, dir)
+    }
+
+    /// Over the service's own TLS, a certificate is minted for the holder
+    /// of its service's token alone: without one, with another service's
+    /// (the swarm service's, for the web console's name) or with one of the
+    /// right shape that is no service's, the request is refused before the
+    /// machine is read, and the CA is not issued again for the operator's
+    /// name; with its own, it is minted.
+    #[tokio::test]
+    async fn a_certificate_is_minted_for_the_holder_of_its_services_token_and_for_no_other_caller() {
+        use embra_common::proto::trust::trust_service_client::TrustServiceClient;
+        let (address, ca, dir) = served("holder", seen(Some("orrery"), Some("orrery"), &["127.0.0.1"])).await;
+        let mut client = TrustServiceClient::new(tls::trust_channel(&ca, address, Some(std::time::Duration::from_secs(20))).unwrap());
+        let web = || request_as("embra-web", CertRole::Server);
+        for (shown, said) in [(None, "none"), (Some(token_for("embra-swarmd")), "the swarm service's"), (Some("0".repeat(32)), "no service's")] {
+            let req = match &shown {
+                None => Request::new(web()),
+                Some(token) => tls::with_token(web(), token),
+            };
+            let refused = client.generate_certificate(req).await.expect_err(said);
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{said}");
+            assert_eq!(refused.message(), "a certificate for embra-web is minted for the holder of its token alone");
+        }
+        assert_eq!(CaSet::read(&dir), Some(CaSet::Private { hostname: None, local: None }), "nothing was issued again for a caller without the token");
+        let minted = client.generate_certificate(asked(web())).await.expect("its own token").into_inner();
+        let ca_now = client.get_ca_certificate(GetCaRequest {}).await.unwrap().into_inner().ca_cert_pem;
+        assert!(verifies(&ca_now, &minted.cert_pem, "orrery"), "the operator's name, under the CA issued again for it");
+        let swarm = client.generate_certificate(asked(tls::loopback_request("embra-swarmd", CertRole::Server))).await.expect("the swarm service's own, with its token").into_inner();
+        assert!(verifies(&ca_now, &swarm.cert_pem, "embra-swarmd.localhost"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The questions anyone may ask are answered over TLS to a caller that
+    /// shows no certificate and no token: the health, the CA's certificate,
+    /// the soul's verdict and its status. The service is reached under its
+    /// own name and under no other, not in plain text, and the certificate
+    /// it shows is no swarm identity.
+    #[tokio::test]
+    async fn the_open_questions_are_answered_without_a_token() {
+        use embra_common::proto::trust::trust_service_client::TrustServiceClient;
+        use embra_swarm::chain::{Pin, verify};
+        let (address, ca, dir) = served("open", seen(Some("embraos"), None, &[])).await;
+        let mut client = TrustServiceClient::new(tls::trust_channel(&ca, address, Some(std::time::Duration::from_secs(20))).unwrap());
+        assert_eq!(client.health_check(common::HealthCheckRequest {}).await.unwrap().into_inner().service_name, "embra-trustd");
+        assert_eq!(client.get_ca_certificate(GetCaRequest {}).await.unwrap().into_inner().ca_cert_pem, std::fs::read(&ca).unwrap());
+        let verdict = client.verify_soul(VerifySoulRequest { expected_hash: String::new() }).await.expect("answered").into_inner();
+        assert!(!verdict.valid && !verdict.error.is_empty(), "the test's database answers nothing, and the verdict says so");
+        assert!(client.get_soul_status(GetSoulStatusRequest {}).await.is_ok());
+
+        let config = tls::client_config(&tls::Authority::from_file(&ca).unwrap(), None, tls::ALPN_H2).unwrap();
+        let stream = tls::connect(config.clone(), address, tls::TRUST_SERVICE).await.expect("its own name");
+        let shown = stream.get_ref().1.peer_certificates().unwrap()[0].clone();
+        let pin = Pin::of(CertificateDer::from_pem_slice(&std::fs::read(&ca).unwrap()).unwrap().as_ref()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(verify(shown.as_ref(), &[], &[pin], now).is_err(), "no swarm identity");
+        // Its own certificate holds at any clock a machine can read at boot.
+        let ca_pem = std::fs::read(&ca).unwrap();
+        for at in [1, 253_370_764_800] {
+            assert!(verifies_der_at(&ca_pem, &shown, "embra-trustd.localhost", UnixTime::since_unix_epoch(std::time::Duration::from_secs(at))), "{at}");
+        }
+        assert!(tls::connect(config, address, "embra-brain").await.is_err(), "not under another service's name");
+        let plain = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap().connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(5)).connect_lazy();
+        assert!(TrustServiceClient::new(plain).health_check(common::HealthCheckRequest {}).await.is_err(), "not in plain text");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// embra-web's request names nothing: trustd reads the machine and the
@@ -457,7 +746,7 @@ mod minting_gate_tests {
     async fn this_machines_names_are_filled_in_by_trustd() {
         let (service, dir) = service_on("filled", seen(Some("orrery"), Some("orrery"), &["127.0.0.1", "169.254.10.42", "203.0.113.7", "fe80::5054:ff:fe12:3456"]));
         let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.expect("the web console's request is minted").into_inner();
+        let minted = service.generate_certificate(asked(request("embra-web", &[], &[]))).await.expect("the web console's request is minted").into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
         for held in ["localhost", "orrery", "127.0.0.1", "::1", "169.254.10.42"] {
             assert!(verifies(&ca, &minted.cert_pem, held), "{held}");
@@ -478,7 +767,7 @@ mod minting_gate_tests {
         // again for a name that changes with the network.
         let (service, dir) = service_on("assigned", seen(Some("node-7"), None, &["169.254.10.15"]));
         let first_ca = service.pki.read().await.ca_cert_pem().unwrap();
-        let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.unwrap().into_inner();
+        let minted = service.generate_certificate(asked(request("embra-web", &[], &[]))).await.unwrap().into_inner();
         assert_eq!(service.pki.read().await.ca_cert_pem().unwrap(), first_ca, "the CA stays as it is");
         assert!(verifies(&first_ca, &minted.cert_pem, "localhost") && verifies(&first_ca, &minted.cert_pem, "169.254.10.15"));
         assert!(!verifies(&first_ca, &minted.cert_pem, "node-7"));
@@ -486,7 +775,7 @@ mod minting_gate_tests {
 
         // The default name is admitted by every CA made here.
         let (service, dir) = service_on("default", seen(Some("embraos"), None, &[]));
-        let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.unwrap().into_inner();
+        let minted = service.generate_certificate(asked(request("embra-web", &[], &[]))).await.unwrap().into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
         assert!(verifies(&ca, &minted.cert_pem, "embraos") && verifies(&ca, &minted.cert_pem, "127.0.0.1"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -516,14 +805,14 @@ mod minting_gate_tests {
     #[tokio::test]
     async fn the_certificate_names_the_local_name_while_mdns_is_on_and_verifies_under_the_ca_issued_for_it() {
         let (service, dir) = service_on("mdns", Seen { mdns: true, ..seen(Some("orrery"), Some("orrery"), &["127.0.0.1"]) });
-        let minted = service.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.expect("minted").into_inner();
+        let minted = service.generate_certificate(asked(request("embra-web", &[], &[]))).await.expect("minted").into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
         for held in ["localhost", "orrery", "orrery.local", "127.0.0.1"] {
             assert!(verifies(&ca, &minted.cert_pem, held), "{held}");
         }
         assert_eq!(CaSet::read(&dir), Some(CaSet::Private { hostname: Some("orrery".into()), local: Some("orrery.local".into()) }));
         let (off, dir_off) = service_on("mdns-off", seen(Some("orrery"), Some("orrery"), &["127.0.0.1"]));
-        let minted = off.generate_certificate(Request::new(request("embra-web", &[], &[]))).await.expect("minted").into_inner();
+        let minted = off.generate_certificate(asked(request("embra-web", &[], &[]))).await.expect("minted").into_inner();
         let ca = off.pki.read().await.ca_cert_pem().unwrap();
         assert!(!verifies(&ca, &minted.cert_pem, "orrery.local"), "mDNS off: not named");
         let _ = std::fs::remove_dir_all(&dir);
@@ -533,15 +822,19 @@ mod minting_gate_tests {
     #[tokio::test]
     async fn a_listed_name_the_machine_does_not_hold_is_refused() {
         let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &["10.0.2.15".parse().unwrap()]);
-        let listed = requested(&request("embra-web", &["localhost", "EmbraOS"], &["127.0.0.1", "10.0.2.15"]), &own).expect("names the machine holds");
+        let listed = gate(&request("embra-web", &["localhost", "EmbraOS"], &["127.0.0.1", "10.0.2.15"]), &own).expect("names the machine holds");
         assert_eq!(listed.0, ["localhost", "EmbraOS"]);
         assert_eq!(listed.1, ["127.0.0.1".parse::<IpAddr>().unwrap(), "10.0.2.15".parse().unwrap()]);
-        assert_eq!(requested(&request("embra-web", &[], &[]), &own), Ok((own.dns.clone(), own.ips.clone())), "no list: the machine's own");
+        assert_eq!(gate(&request("embra-web", &[], &[]), &own), Ok((own.dns.clone(), own.ips.clone())), "no list: the machine's own");
+        assert_eq!(gate(&request("embra-apid", &["Embra-Apid.localhost"], &[]), &own), Ok((vec!["embra-apid.localhost".to_string()], Vec::new())), "its own name on loopback, in any case");
         let cases = [
             (request("evil.example", &["localhost"], &[]), "common name \"evil.example\""),
             (request("localhost", &[], &[]), "common name \"localhost\""),
-            (request("embra-apid", &[], &[]), "common name \"embra-apid\""),
-            (request("embra-swarmd", &["localhost"], &[]), "common name \"embra-swarmd\" is minted for the peer role alone"),
+            (request_as("embra-apid", CertRole::Peer), "common name \"embra-apid\" is minted for the server and client roles alone"),
+            (request("embra-trustd", &[], &[]), "common name \"embra-trustd\" is the trust service's own"),
+            (request("embra-swarmd", &["localhost"], &[]), "DNS name \"localhost\" is not embra-swarmd's name on loopback, embra-swarmd.localhost"),
+            (request("embra-apid", &["embra-brain.localhost"], &[]), "DNS name \"embra-brain.localhost\" is not embra-apid's name"),
+            (request("embra-apid", &[], &["127.0.0.1"]), "address \"127.0.0.1\" is on no certificate between the services"),
             (request_as("embra-swarm", CertRole::Peer), "common name \"embra-swarm\""),
             (request("embra-web", &["localhost", "evil.example"], &[]), "DNS name \"evil.example\""),
             (request("embra-web", &["buildroot"], &[]), "DNS name \"buildroot\""),
@@ -550,15 +843,15 @@ mod minting_gate_tests {
             (request("embra-web", &["sub.localhost"], &[]), "DNS name \"sub.localhost\""),
         ];
         for (req, named) in cases {
-            let err = requested(&req, &own).expect_err(named);
+            let err = gate(&req, &own).expect_err(named);
             assert!(err.starts_with(named), "{err}");
         }
 
         let (service, dir) = service_on("refused", seen(Some("embraos"), None, &["10.0.2.15"]));
-        let refused = service.generate_certificate(Request::new(request("embra-web", &["evil.example"], &[]))).await.expect_err("a name outside the machine's own");
+        let refused = service.generate_certificate(asked(request("embra-web", &["evil.example"], &[]))).await.expect_err("a name outside the machine's own");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert!(refused.message().contains("\"evil.example\""), "{}", refused.message());
-        let held = service.generate_certificate(Request::new(request("embra-web", &["localhost"], &["10.0.2.15"]))).await.expect("names the machine holds").into_inner();
+        let held = service.generate_certificate(asked(request("embra-web", &["localhost"], &["10.0.2.15"]))).await.expect("names the machine holds").into_inner();
         assert!(String::from_utf8_lossy(&held.cert_pem).contains("BEGIN CERTIFICATE"));
         let _ = std::fs::remove_dir_all(&dir);
     }

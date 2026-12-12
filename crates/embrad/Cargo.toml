@@ -14,3 +14,7 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 nix = { version = "0.29", features = ["mount", "fs", "process", "signal"] }
 libc = "0.2"
+
+[dev-dependencies]
+# A CA of a test's own, copied as the trust service's (credentials.rs).
+embra-common = { workspace = true, features = ["test-support"] }

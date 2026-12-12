@@ -83,9 +83,9 @@ pub struct AppState {
     pub model_terms: Arc<std::path::Path>,
     /// Held by the one model upload that runs.
     pub model_upload: Arc<tokio::sync::Mutex<()>>,
-    /// The trust service's gRPC endpoint: `GET /api/ca.crt` asks it for
-    /// the CA certificate (`ca.rs`). Nothing listens there in a test.
-    pub trust_addr: String,
+    /// The trust service, over TLS: `GET /api/ca.crt` asks it for the CA
+    /// certificate (`ca.rs`). Nothing listens there in a test.
+    pub trust: crate::tls::TrustLink,
     /// The file that names the machine's theme (`embra_tools_core::theme`).
     pub theme_file: Arc<std::path::Path>,
     /// The file that names the machine's font and size
@@ -149,7 +149,7 @@ impl AppState {
             models_root: Arc::from(std::env::temp_dir().as_path()),
             model_terms: Arc::from(std::path::Path::new("/nonexistent/embra-web-model-terms")),
             model_upload: Arc::new(tokio::sync::Mutex::new(())),
-            trust_addr: "http://127.0.0.1:1".to_string(),
+            trust: crate::tls::TrustLink::at("127.0.0.1:1".parse().unwrap()),
             font_file: Arc::from(theme_file.with_file_name("font").as_path()),
             // No record in the test's directory: no passphrase, every request
             // passes. A test of the login writes one there.

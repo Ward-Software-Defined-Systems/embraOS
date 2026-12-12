@@ -32,6 +32,8 @@ rust-embed = "8"
 libc = "0.2"
 
 [dev-dependencies]
+# A stand-in trust service over TLS (`embra_common::tls::test_support`).
+embra-common = { workspace = true, features = ["test-support"] }
 # tls.rs tests mint a certificate the way embra-trustd does.
 rcgen = { workspace = true }
 # font_contract.rs holds the bundled fonts to the sha256 of their list
