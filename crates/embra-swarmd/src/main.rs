@@ -22,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use embra_swarm::proto::swarm_service_server::SwarmServiceServer;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::transport::Server;
 use tracing::info;
 
@@ -72,7 +72,7 @@ type Loopback = tokio_stream::wrappers::ReceiverStream<std::io::Result<embra_com
 
 /// Runs the service on these two: links on the socket, the loopback gRPC on
 /// its connections.
-async fn serve(config: Config, links: TcpListener, grpc: Loopback, leaf: LeafFrom, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
+async fn serve(config: Config, links: TcpListener, grpc: Loopback, leaf: LeafFrom, mdns: watch::Receiver<Option<mdns::sockets::Says>>, written: oneshot::Sender<()>) -> anyhow::Result<()> {
     let inputs = mpsc::channel(1024);
     let service = service::Service::new(inputs.0.clone(), mdns);
     tokio::spawn(async move {
@@ -80,7 +80,7 @@ async fn serve(config: Config, links: TcpListener, grpc: Loopback, leaf: LeafFro
             tracing::error!(error = %e, "the loopback service ended");
         }
     });
-    driver::run(Sources { config, links, leaf, inputs }).await
+    driver::run(Sources { config, links, leaf, inputs, written }).await
 }
 
 /// The service with the swarm off: its loopback gRPC alone, for mDNS's
@@ -91,11 +91,38 @@ async fn serve_mdns_alone(grpc: Loopback, mdns: watch::Receiver<Option<mdns::soc
     Ok(())
 }
 
+/// How long the service's end waits for its store to write what it was
+/// handed. embrad ends the service with SIGTERM and SIGKILL five seconds
+/// after (`STOP_GRACE`); the responder's goodbye is waited for beside it.
+const STORE_WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The end of the service, once its work ended or was dropped: the
+/// responder's records taken back, and what the store was handed written
+/// (`driver::spawn_store`). A settled mark the store had not written yet
+/// would be lost, and an epoch that was over would run again at the next
+/// start. Each wait has its bound.
+async fn wind_down<R>(stop: watch::Sender<bool>, responder: Option<tokio::task::JoinHandle<R>>, store_written: oneshot::Receiver<()>, within: std::time::Duration) {
+    let _ = stop.send(true);
+    let responder = async {
+        if let Some(responder) = responder {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), responder).await;
+        }
+    };
+    let store = async {
+        if tokio::time::timeout(within, store_written).await.is_err() {
+            tracing::warn!("the swarm's store was still writing when the service ended");
+        }
+    };
+    tokio::join!(responder, store);
+}
+
 /// The service as its flags say: the swarm's (links, bus, store) when it is
 /// on, the loopback gRPC alone when it is off, and mDNS's responder beside
-/// either while it has a name. A stop takes the responder's records back.
+/// either while it has a name. A stop takes the responder's records back,
+/// and what the store was handed is written before the end.
 async fn run(config: Config, grpc: Loopback, leaf: LeafFrom, stopping: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
     let (says, mdns_says) = watch::channel(None);
+    let (written, store_written) = oneshot::channel();
     let (stop, stopped) = watch::channel(false);
     let responder = config.mdns.clone().map(|mdns| {
         let mut seed = [0u8; 8];
@@ -106,7 +133,7 @@ async fn run(config: Config, grpc: Loopback, leaf: LeafFrom, stopping: impl std:
         if config.swarm {
             info!(links = %format!("{}:{}", config.link_bind, config.link_port), "the swarm's links");
             let links = links_listener(config.link_bind, config.link_port)?;
-            serve(config, links, grpc, leaf, mdns_says).await
+            serve(config, links, grpc, leaf, mdns_says, written).await
         } else {
             info!("the swarm is off: the service answers for mDNS alone");
             serve_mdns_alone(grpc, mdns_says).await
@@ -116,10 +143,7 @@ async fn run(config: Config, grpc: Loopback, leaf: LeafFrom, stopping: impl std:
         ended = served => ended,
         () = stopping => Ok(()),
     };
-    let _ = stop.send(true);
-    if let Some(responder) = responder {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), responder).await;
-    }
+    wind_down(stop, responder, store_written, STORE_WRITTEN_WITHIN).await;
     ended
 }
 
@@ -174,6 +198,38 @@ mod tests {
     /// has failed. Nothing here is timed.
     const WITHIN: Duration = Duration::from_secs(60);
 
+    /// The service's end waits until its store says it has written what it
+    /// was handed, and no longer than the bound it is given; the responder
+    /// is told at once. A settled mark still in the store's queue at a stop
+    /// is on the disk at the next start.
+    #[tokio::test]
+    async fn the_services_end_waits_until_its_store_has_written_what_it_was_handed() {
+        let (stop, stopped) = watch::channel(false);
+        let (written, store_written) = oneshot::channel::<()>();
+        let mut end = std::pin::pin!(wind_down::<()>(stop, None, store_written, WITHIN));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(end.as_mut().poll(&mut cx).is_pending(), "the end waits while the store writes");
+        assert!(*stopped.borrow(), "the responder is told at once");
+        written.send(()).unwrap();
+        tokio::time::timeout(WITHIN, end).await.expect("the end follows the store's word");
+
+        let (stop, _stopped) = watch::channel(false);
+        let (_written, store_written) = oneshot::channel::<()>();
+        tokio::time::timeout(WITHIN, wind_down::<()>(stop, None, store_written, Duration::from_millis(10)))
+            .await
+            .expect("a store that never says so holds the end no longer than its bound");
+    }
+
+    /// `run` ends through `wind_down` once its work ended or was dropped,
+    /// so that the service's stop waits for its store as a test's does.
+    #[test]
+    fn the_service_ends_through_its_wind_down() {
+        let code = include_str!("main.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let selected = code.find("let ended = tokio::select! {").expect("run selects its work against the stop");
+        let wound = code.find("wind_down(stop, responder, store_written, STORE_WRITTEN_WITHIN).await;").expect("run winds down");
+        assert!(selected < wound, "the end waits after the work ended or was dropped");
+    }
+
     /// One service, on a runtime of its own: stopping the runtime closes
     /// every socket of the service, as its process ending does.
     struct Machine {
@@ -182,6 +238,8 @@ mod tests {
         up: mpsc::Sender<BrainUp>,
         down: tonic::Streaming<BrainDown>,
         dir: PathBuf,
+        /// Sent once the service's store has written what it was handed.
+        written: Option<oneshot::Receiver<()>>,
         runtime: Option<tokio::runtime::Runtime>,
     }
 
@@ -224,6 +282,7 @@ mod tests {
             // the brain.
             let loopback = embra_common::tls::test_support::TestCa::new();
             let (authority, served_as) = (loopback.authority(), loopback.service("embra-swarmd", embra_common::tls::test_support::Usage::Server));
+            let (written, store_written) = oneshot::channel();
             // The sockets are the service's runtime's: bound on it.
             let bound = runtime.spawn(async move {
                 // A port that was the service's a moment ago is free again soon.
@@ -254,7 +313,7 @@ mod tests {
                     // A member whose call is refused is handed its charter back after two seconds here.
                     handed_back_after_ms: 2_000,
                 };
-                tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf), watch::channel(None).1));
+                tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf), watch::channel(None).1, written));
                 (link_port, grpc_at)
             });
             let (link_port, grpc_at): (u16, SocketAddr) = bound.await.unwrap();
@@ -265,11 +324,20 @@ mod tests {
             let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new(), epoch_open };
             up.send(BrainUp { up: Some(brain_up::Up::Hello(hello)) }).await.unwrap();
             let down = client.attach(tokio_stream::wrappers::ReceiverStream::new(ups)).await.expect("the brain attaches").into_inner();
-            Self { client, link_port, up, down, dir, runtime: Some(runtime) }
+            Self { client, link_port, up, down, dir, written: Some(store_written), runtime: Some(runtime) }
         }
 
-        /// Stops the service; its directory stays.
-        fn stop(mut self) -> PathBuf {
+        /// Stops the service as its process's end does: its work is
+        /// dropped with its runtime, and this returns once its store has
+        /// written what it was handed (`wind_down` waits for the same). Its
+        /// directory stays.
+        async fn stop(mut self) -> PathBuf {
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+            if let Some(written) = self.written.take() {
+                let _ = tokio::time::timeout(WITHIN, written).await.expect("the store's thread ends with its service");
+            }
             std::mem::take(&mut self.dir)
         }
 
@@ -430,7 +498,7 @@ mod tests {
         machines[1].handed("the task", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
 
         // The second machine's service stops; its directory stays.
-        let dir = machines.pop().unwrap().stop();
+        let dir = machines.pop().unwrap().stop().await;
         machines[0].until("the leader hears it no longer", |s| s.members[1].link == MemberLink::Lost as i32).await;
         let mut again = Machine::start_in(dir, "Aspen", &cas[1]).await;
         let delivery = again.handed("the task, again", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
@@ -464,7 +532,7 @@ mod tests {
         form(&mut machines).await;
         let epoch = machines[2].snapshot().await.epoch.unwrap().id;
         let port = machines[2].link_port;
-        let dir = machines.pop().unwrap().stop();
+        let dir = machines.pop().unwrap().stop().await;
         std::fs::remove_dir_all(&dir).unwrap();
         machines[0].until("the leader hears it no longer", |s| s.members[2].link == MemberLink::Lost as i32).await;
         let open = epoch[..6].to_vec();
@@ -536,7 +604,7 @@ mod tests {
         form(&mut machines).await;
         assert!(!machines[0].snapshot().await.members[1].dates_refused);
         let port = machines[1].link_port;
-        let dir = machines.pop().unwrap().stop();
+        let dir = machines.pop().unwrap().stop().await;
         machines[0].until("the leader hears it no longer", |s| s.members[1].link == MemberLink::Lost as i32).await;
         let _again = Machine::start_leaf(dir, "Aspen", cas[1].peer_dated((2099, 1, 1), (2100, 1, 1)), port, Vec::new(), Ipv4Addr::LOCALHOST.into()).await;
         machines[0].until("its row says its certificate is not good by this machine's clock", |s| s.members[1].dates_refused).await;
@@ -574,7 +642,7 @@ mod tests {
         assert!(matches!(words[..], [1, mark] if mark > 0), "the term and the mark: {words:?}");
 
         // Both services stop, the leader's for good. The member's starts again, alone.
-        let dir = machines.pop().unwrap().stop();
+        let dir = machines.pop().unwrap().stop().await;
         drop(machines);
         let mut again = Machine::start_in(dir, "Aspen", &cas[1]).await;
         let first = again.snapshot().await;
