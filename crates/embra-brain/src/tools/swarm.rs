@@ -45,10 +45,10 @@ fn id_of(text: &str, field: &str) -> Result<MsgId, DispatchError> {
 #[serde(deny_unknown_fields)]
 #[embra_tool(
     name = "swarm_status",
-    description = "Show the epoch this instance is part of (embraOS-Epoch-Swarm, experimental): a bounded collaboration of embraOS instances on one network under one operator, one of them the leader. Returns JSON: `epoch` (id, name, goal, state, this instance's role, the leader, the bound in swarm turns an hour and how many this instance used), `members` (name, role, state, and what its intelligence is doing), `tasks` (id, to, state: waiting, reported or declined, and the id of the answer), `frame` (its version, the shared terms and the message kinds it declares) and the most recent `messages` and `findings` (id, kind, from, to, in_reply_to, body). `section` narrows it to one of those; `limit` is how many messages and findings, default 20, at most 200. A long message is listed by its start; `id` shows one message whole. Read-only. Without an epoch it says so: the operator forms or joins one with /swarm."
+    description = "Show the epoch this instance is part of (embraOS-Epoch-Swarm, experimental): a bounded collaboration of embraOS instances on one network under one operator, one of them the leader. Returns JSON: `epoch` (id, name, goal, state, this instance's role, the leader, the bound in swarm turns an hour and how many this instance used), `members` (name, role, state, and what its intelligence is doing), `tasks` (id, to, state: waiting, reported or declined, and the id of the answer), `frame` (its version, the shared terms and the message kinds it declares), `built_in_kinds` (the kinds every epoch has: who may send each, whether it is answered, and its size in bytes) and the most recent `messages` and `findings` (id, kind, from, to, in_reply_to, body). `section` narrows it to one of epoch, members, tasks, frame, messages and findings; `epoch` comes with `members`, and `frame` with `built_in_kinds`. `limit` is how many messages and findings, default 20, at most 200. A long message is listed by its start; `id` shows one message whole. Read-only. Without an epoch it says so: the operator forms or joins one with /swarm."
 )]
 pub struct SwarmStatusArgs {
-    /// One part alone: epoch, members, tasks, frame, messages or findings. Without it, all of them.
+    /// One part alone: epoch (with members), members, tasks, frame (with the built-in kinds), messages or findings. Without it, all of them.
     #[serde(default)]
     pub section: Option<String>,
     /// How many of the most recent messages and findings: default 20, at most 200.
@@ -467,7 +467,8 @@ mod tests {
         let all: serde_json::Value = serde_json::from_str(&said(status(Some(&hub), SwarmStatusArgs { section: None, limit: None, id: None }).await)).unwrap();
         assert_eq!((all["epoch"]["role"].as_str(), all["tasks"][0]["id"].as_str(), all["messages"].as_array().map(Vec::len)), (Some("member"), Some("0.7"), Some(1)));
         let frame_alone: serde_json::Value = serde_json::from_str(&said(status(Some(&hub), SwarmStatusArgs { section: Some(" frame ".into()), limit: Some(0), id: None }).await)).unwrap();
-        assert_eq!(frame_alone, json!({"frame": {"version": 0, "terms": [], "kinds": []}}));
+        assert_eq!(frame_alone["frame"], json!({"version": 0, "terms": [], "kinds": []}));
+        assert_eq!(frame_alone["built_in_kinds"][4]["name"], "report", "the frame comes with the kinds every epoch has");
         assert!(said(status(Some(&hub), SwarmStatusArgs { section: Some("gossip".into()), limit: None, id: None }).await).starts_with("ERR section is one of epoch, members, tasks, frame, messages, findings"));
 
         let long = "y".repeat(5000);

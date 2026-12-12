@@ -1282,12 +1282,14 @@ impl Runner {
     }
 
     /// The block and the row of a turn for `work`, read off what the
-    /// service last said. `None`: the service says nothing of the epoch.
+    /// service last said; the hub keeps the frame the block shows for the
+    /// turn (`Hub::turn_told`). `None`: the service says nothing of the
+    /// epoch.
     fn told(&self, place: &Place, work: &Work, read_only: bool) -> Option<(String, String)> {
-        self.mover.hub.with_view(|view| {
+        let (told, frame) = self.mover.hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
             let frame = crate::swarm::frame::render(&view.frame);
-            Some(match work {
+            let told = match work {
                 Work::Task { arrival, .. } => {
                     let before = recent(view, Some(arrival.id));
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
@@ -1328,8 +1330,11 @@ impl Runner {
                     let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
                     (block, texts::lead_row(&place.epoch, took_over))
                 }
-            })
-        })?
+            };
+            Some((told, view.frame.clone()))
+        })??;
+        self.mover.hub.turn_told(frame);
+        Some(told)
     }
 
     /// One swarm turn for `work`, and what it comes to. The caller holds
@@ -1342,14 +1347,15 @@ impl Runner {
         let attempt = self.tries.get(&work.key()).copied().unwrap_or(0) + 1;
         self.tries.insert(work.key(), attempt);
 
-        // The turn, unless this instance runs none for this epoch.
-        let (report, said) = match self.another_soul() {
-            Some(why) => (None, Some(why)),
+        // The turn, unless this instance runs none for this epoch, and
+        // whether the frame moved on after what the turn was told last.
+        let (report, said, untold) = match self.another_soul() {
+            Some(why) => (None, Some(why), None),
             None => {
                 let Some((block, row)) = self.told(place, &work, read_only) else { return };
                 let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1);
                 let said = self.turn(&job, row, cfg.as_ref()).await;
-                (job.report(), said)
+                (job.report(), said, hub.turn_untold())
             }
         };
         match report {
@@ -1371,7 +1377,19 @@ impl Runner {
                 let done = match verdict {
                     Verdict::Again | Verdict::RollOver => false,
                     Verdict::Answered => true,
-                    Verdict::Answer(text) => self.answer(&arrival, kinds::reply_kind(&arrival.kind), text, cfg.as_ref()).await || attempt > 1,
+                    Verdict::Answer(text) => {
+                        // An answer written without the frame the epoch had
+                        // by the turn's end says so first, in the brain's
+                        // own words, where no cut reaches it.
+                        let text = match untold {
+                            Some((was, now)) => {
+                                let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
+                                format!("{}\n\n{text}", texts::brains_own(&me, &texts::frame_moved_note(was, now)))
+                            }
+                            None => text,
+                        };
+                        self.answer(&arrival, kinds::reply_kind(&arrival.kind), text, cfg.as_ref()).await || attempt > 1
+                    }
                     Verdict::Silent(text) => {
                         let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
                         self.answer(&arrival, kinds::reply_kind(&arrival.kind), texts::brains_own(&me, &text), cfg.as_ref()).await || attempt > 1
@@ -2518,6 +2536,54 @@ mod tests {
         assert!(shown.iter().any(|frame| frame.contains("Mapped: three rooms")), "{shown:?}");
         assert_eq!(runner.step().await, Next::Wait, "the work is done");
         assert_eq!(model.asked().await.len(), 1);
+    }
+
+    /// The leader's next version of the frame, as the service tells it.
+    fn ratified(seq: u64, version: u32) -> wire::BrainDown {
+        let terms = vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }];
+        crate::swarm::hub::test_support::event(seq, wire::watch_event::Change::Frame(wire::Frame { version, terms, kinds: Vec::new() }))
+    }
+
+    /// A frame the leader ratifies while a member's turn runs reaches the
+    /// turn at its next tool result, whatever the tool, before the tool's
+    /// own text; the answer the turn then writes goes out as it was written.
+    /// (Embra's review of an epoch, 2026-12-12: a member worked a round
+    /// against a frame that was no longer the epoch's, and nothing told it.)
+    #[tokio::test]
+    async fn a_frame_ratified_during_a_members_turn_reaches_it_at_its_next_tool_result() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let hub = brain.hub.clone();
+        model.script.then_after(move || {
+            hub.told(ratified(11, 1));
+        }, calls("", "calculate", json!({"expression": "6*7"}))).then(says("Mapped: three rooms."));
+        assert_eq!(runner.step().await, Next::Again);
+
+        let asked = model.asked().await;
+        assert_eq!(asked.len(), 2);
+        assert!(last_of(&asked[0], "user").contains("<swarm_frame version=\"0\">"), "the turn began under version 0");
+        let result = last_of(&asked[1], "tool");
+        assert!(result.starts_with("[The epoch's frame changed while this turn ran: it is version 1 now, and this turn knew version 0. Terms added: K7. swarm_status with section frame shows it whole: do the work and write its answer under it.]\n\n"), "{result}");
+        assert!(result.contains("42"), "the tool's own text follows: {result}");
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), "Mapped: three rooms.".to_string())]);
+    }
+
+    /// An answer written in a turn that never heard of the frame the epoch
+    /// had by the turn's end says so first, in the brain's own words, so
+    /// that the leader reads it under the frame it was written for.
+    #[tokio::test]
+    async fn an_answer_written_without_the_frame_the_epoch_had_at_the_turns_end_says_so_first() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let hub = brain.hub.clone();
+        model.script.then_after(move || {
+            hub.told(ratified(11, 1));
+        }, says("Mapped: three rooms."));
+        assert_eq!(runner.step().await, Next::Again);
+        let note = "[Written by boreas's embraOS, not by its intelligence] This answer was written in a turn that knew the frame's version 0; the epoch's frame is version 1 now.";
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), format!("{note}\n\nMapped: three rooms."))]);
     }
 
     /// A turn that ends with nothing said answers its work all the same:

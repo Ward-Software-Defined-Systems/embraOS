@@ -100,12 +100,29 @@ impl Respond for Held {
 pub(super) struct Script {
     answers: Arc<StdMutex<VecDeque<Option<ResponseTemplate>>>>,
     held: Arc<tokio::sync::Notify>,
+    /// The calls that came, and what runs when a call of a number comes,
+    /// before it is answered (`then_after`).
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    before: Arc<StdMutex<std::collections::HashMap<usize, Meanwhile>>>,
 }
+
+/// What runs while the model writes: see `Script::then_after`.
+type Meanwhile = Box<dyn FnOnce() + Send>;
 
 impl Script {
     /// What the model answers to its next call that has no answer yet.
     pub(super) fn then(&self, answer: ResponseTemplate) -> &Self {
         self.answers.lock().unwrap().push_back(Some(answer));
+        self
+    }
+
+    /// The same, and `meanwhile` runs when that call has come, before its
+    /// answer: something that happens while the model writes.
+    pub(super) fn then_after(&self, meanwhile: impl FnOnce() + Send + 'static, answer: ResponseTemplate) -> &Self {
+        let mut answers = self.answers.lock().unwrap();
+        let call = self.calls.load(std::sync::atomic::Ordering::SeqCst) + answers.len();
+        self.before.lock().unwrap().insert(call, Box::new(meanwhile));
+        answers.push_back(Some(answer));
         self
     }
 
@@ -123,6 +140,11 @@ impl Script {
 
 impl Respond for Script {
     fn respond(&self, _: &Request) -> ResponseTemplate {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let meanwhile = self.before.lock().unwrap().remove(&call);
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
         match self.answers.lock().unwrap().pop_front() {
             Some(Some(answer)) => answer,
             Some(None) => {

@@ -306,8 +306,21 @@ async fn dispatch_with(
         span.finish(true);
         return Err(DispatchError::Handler(refusal));
     }
+    let hub = ctx.swarm_turn.and(ctx.swarm);
     let raw = enforce_timeout((desc.handler)(input, ctx), name, MAX_TOOL_DURATION).await;
     span.finish(raw.is_err());
+    // A member's swarm turn hears of a frame that moved on since it began
+    // at its next tool result, whatever the tool (`Hub::frame_news`): first
+    // in the text, so that no cap takes it.
+    let raw = match (raw, hub) {
+        (Ok(mut output), Some(hub)) => {
+            if let Some(news) = hub.frame_news() {
+                output.text = format!("{news}\n\n{}", output.text);
+            }
+            Ok(output)
+        }
+        (raw, _) => raw,
+    };
     Ok(apply_caps(scrub_output(name, raw, secrets)?))
 }
 
@@ -804,5 +817,29 @@ mod outbound_tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// A member's swarm turn hears of a frame that moved on since its block
+    /// at its next tool result, whatever the tool: first in the text, once.
+    /// A turn that is no swarm turn hears nothing of it.
+    #[tokio::test]
+    async fn a_members_swarm_turn_hears_of_a_new_frame_at_its_next_tool_result_whatever_the_tool() {
+        use crate::swarm::hub::test_support::{event, hub_in_epoch};
+        use embra_common::proto::swarm as wire;
+        let config = config_with_token();
+        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
+        let trace = embra_tools_core::new_turn_trace_handle();
+        let (hub, _link) = hub_in_epoch(1);
+        hub.turn_told(hub.with_view(|view| view.frame.clone()).unwrap());
+        hub.told(event(11, wire::watch_event::Change::Frame(wire::Frame { version: 1, ..Default::default() })));
+        let ctx = |swarm_turn| DispatchContext { db: &db, config: &config, session_name: "epoch-3f9a1c2e77b0", config_tz: "UTC", trace: &trace, turn_index: 0, deleting_session: None, swarm_turn, swarm: Some(&hub) };
+        let turn = Some(crate::swarm::SwarmTurn { read_only: false, closing: false });
+        let sum = || serde_json::json!({"expression": "6*7"});
+
+        let plain = dispatch("calculate", sum(), ctx(None)).await.unwrap().text;
+        assert!(plain.contains("42") && !plain.contains("frame"), "{plain}");
+        let first = dispatch("calculate", sum(), ctx(turn)).await.unwrap().text;
+        assert_eq!(first, format!("[The epoch's frame changed while this turn ran: it is version 1 now, and this turn knew version 0. swarm_status with section frame shows it whole: do the work and write its answer under it.]\n\n{plain}"));
+        assert_eq!(dispatch("calculate", sum(), ctx(turn)).await.unwrap().text, plain, "once");
     }
 }

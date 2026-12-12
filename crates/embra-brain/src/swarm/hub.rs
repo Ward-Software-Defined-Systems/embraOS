@@ -146,6 +146,10 @@ struct Inner {
     drafted: Option<Option<wire::Frame>>,
     /// What this instance's intelligence sent in the running turn.
     sent: Vec<Sent>,
+    /// The frame the running swarm turn was told: the one its block showed,
+    /// or the one a notice told it since (`frame_news`). Set where the
+    /// runner writes the block, taken when the turn is over.
+    turn_frame: Option<wire::Frame>,
     /// An epoch that is to be formed here, whose frame is not drafted yet.
     kickoff: Option<Kickoff>,
     /// A charter that is before this instance's soul, and not judged yet.
@@ -209,6 +213,7 @@ impl Hub {
                 invites: Vec::new(),
                 drafted: None,
                 sent: Vec::new(),
+                turn_frame: None,
                 kickoff: None,
                 to_judge: None,
                 clearance: None,
@@ -540,6 +545,39 @@ impl Hub {
         self.lock().sent.push(Sent { id, re, kind: kind.to_string() });
     }
 
+    /// A swarm turn begins, told `frame` in its block.
+    pub(crate) fn turn_told(&self, frame: wire::Frame) {
+        self.lock().turn_frame = Some(frame);
+    }
+
+    /// What a member's running swarm turn is told when the epoch's frame
+    /// moved on since its block or its last notice: what changed, once a
+    /// version. The tool dispatcher adds it to the turn's next tool result,
+    /// whatever the tool. `None` on the leader, which writes the frame.
+    pub(crate) fn frame_news(&self) -> Option<String> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let told = inner.turn_frame.as_ref()?;
+        let view = inner.view.as_ref()?;
+        if view.epoch.as_ref()?.leader == view.me() || view.frame.version <= told.version {
+            return None;
+        }
+        let news = super::texts::frame_moved(told, &view.frame);
+        inner.turn_frame = Some(view.frame.clone());
+        Some(news)
+    }
+
+    /// The swarm turn is over and its frame forgotten: the version it was
+    /// told last and the frame's version now, when the frame moved on after
+    /// that on a member. Its answer then says so.
+    pub(crate) fn turn_untold(&self) -> Option<(u32, u32)> {
+        let mut inner = self.lock();
+        let told = inner.turn_frame.take()?;
+        let view = inner.view.as_ref()?;
+        let now = view.frame.version;
+        (view.epoch.as_ref()?.leader != view.me() && now > told.version).then_some((told.version, now))
+    }
+
     /// The line the leader's intelligence reads at the head of its
     /// operator's own turn in the epoch's session: where the epoch stands.
     /// `None` on a member, and where no epoch's work goes on.
@@ -656,7 +694,13 @@ impl Hub {
         let Some(view) = inner.view.as_ref().filter(|view| view.epoch.is_some()) else { return Ok(None) };
         let all = status_of(view, &standing, used, limit);
         Ok(Some(match section {
-            Some(section) => json!({ section: all[section] }),
+            Some(section) => {
+                let mut one = json!({ section: all[section] });
+                if let Some(with) = comes_with(section) {
+                    one[with] = all[with].clone();
+                }
+                one
+            }
             None => all,
         }))
     }
@@ -879,9 +923,40 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
         "members": members,
         "tasks": tasks,
         "frame": frame::as_json(&view.frame),
+        "built_in_kinds": built_in_kinds(),
         "messages": newest(false),
         "findings": newest(true),
     })
+}
+
+/// What a section of `swarm_status` comes with: the part a model reads as
+/// belonging to it (three members asked the epoch for its members).
+fn comes_with(section: &str) -> Option<&'static str> {
+    match section {
+        "epoch" => Some("members"),
+        "frame" => Some("built_in_kinds"),
+        _ => None,
+    }
+}
+
+/// The kinds of message every epoch has that the intelligence sends, with
+/// who may send each, whether it is answered and its size: the service
+/// holds them to these as it holds the frame's own kinds to theirs. Beside
+/// the frame and not in it, so that a frame copied from `swarm_status`
+/// reads as one.
+fn built_in_kinds() -> Vec<Value> {
+    rules::BUILT_IN
+        .iter()
+        .filter(|(_, rule)| rule.class == rules::Class::Work)
+        .map(|(name, rule)| {
+            json!({
+                "name": name,
+                "from": if rule.may_send == rules::Who::Leader { "leader" } else { "any" },
+                "expects_answer": rule.expects_answer,
+                "max_bytes": rule.max_bytes,
+            })
+        })
+        .collect()
 }
 
 /// One message read whole from the service, as `swarm_status` shows it.
@@ -1407,5 +1482,84 @@ mod tests {
         assert!(!hub.drafting() && hub.end_draft().is_none() && !hub.draft(frame));
         hub.begin_draft();
         assert_eq!(hub.end_draft(), None, "a kickoff turn that drafted nothing");
+    }
+
+    fn ratified(seq: u64, version: u32) -> wire::BrainDown {
+        let terms = vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }];
+        event(seq, Change::Frame(wire::Frame { version, terms, kinds: Vec::new() }))
+    }
+
+    /// A member's swarm turn hears of a frame that moved on since its block
+    /// once a version, and then knows it; the leader, which writes the
+    /// frame, hears nothing; outside a swarm turn nothing is said. (Embra's
+    /// review of an epoch, 2026-12-12: a member worked a round against a
+    /// frame that was no longer the epoch's, and nothing told it.)
+    #[test]
+    fn a_members_turn_hears_once_of_a_frame_that_moved_on_and_the_leader_never() {
+        let (hub, _link) = hub_in_epoch(1);
+        assert_eq!(hub.frame_news(), None, "no swarm turn runs");
+        hub.turn_told(hub.with_view(|view| view.frame.clone()).unwrap());
+        assert_eq!(hub.frame_news(), None, "the frame is the one the turn was told");
+        hub.told(ratified(11, 1));
+        let news = hub.frame_news().expect("the turn hears of it");
+        assert!(news.starts_with("[The epoch's frame changed while this turn ran: it is version 1 now, and this turn knew version 0. Terms added: K7."), "{news}");
+        assert_eq!(hub.frame_news(), None, "once a version");
+        assert_eq!(hub.turn_untold(), None, "the turn knew the frame its answer goes under");
+        assert_eq!(hub.frame_news(), None, "the turn's frame went with it");
+
+        let (leader, _link) = hub_in_epoch(0);
+        leader.turn_told(wire::Frame::default());
+        leader.told(ratified(11, 1));
+        assert_eq!((leader.frame_news(), leader.turn_untold()), (None, None));
+    }
+
+    /// A member's turn that never heard of the frame the epoch had by its
+    /// end gives the versions for its answer: the one it knew and the one
+    /// now.
+    #[test]
+    fn a_turn_that_never_heard_of_the_frame_the_epoch_had_at_its_end_gives_both_versions() {
+        let (hub, _link) = hub_in_epoch(2);
+        hub.turn_told(wire::Frame::default());
+        hub.told(ratified(11, 1));
+        hub.told(ratified(12, 2));
+        assert_eq!(hub.turn_untold(), Some((0, 2)));
+        assert_eq!(hub.turn_untold(), None, "taken once");
+    }
+
+    /// A section of `swarm_status` comes with the part a model reads as
+    /// belonging to it: the epoch with its members (three members asked the
+    /// epoch for them, Embra's review of 2026-12-12), and the frame with the
+    /// kinds every epoch has, each with its size, beside the frame so that a
+    /// frame copied from it reads as one. The other sections come alone.
+    #[test]
+    fn a_section_comes_with_the_part_a_model_reads_as_belonging_to_it() {
+        let (hub, _link) = hub_in_epoch(1);
+        let now = std::time::Instant::now();
+        let epoch = hub.status(Some("epoch"), 20, now).unwrap().unwrap();
+        let keys = |value: &Value| value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&epoch), ["epoch", "members"]);
+        assert_eq!(epoch["members"].as_array().unwrap().iter().map(|member| member["name"].as_str().unwrap()).collect::<Vec<_>>(), ["atlas", "boreas", "cirrus"]);
+        let frame = hub.status(Some("frame"), 20, now).unwrap().unwrap();
+        assert_eq!(keys(&frame), ["built_in_kinds", "frame"]);
+        assert_eq!(frame["frame"], json!({"version": 0, "terms": [], "kinds": []}));
+        let kind = |name: &str, from: &str, expects_answer: bool, max_bytes: usize| json!({"name": name, "from": from, "expects_answer": expects_answer, "max_bytes": max_bytes});
+        assert_eq!(
+            frame["built_in_kinds"],
+            json!([
+                kind("task", "leader", true, 64 << 10),
+                kind("ask", "any", true, 64 << 10),
+                kind("poll", "any", true, 64 << 10),
+                kind("answer", "any", false, 256 << 10),
+                kind("report", "any", false, 256 << 10),
+                kind("decline", "any", false, 16 << 10),
+                kind("finding", "any", false, 64 << 10),
+                kind("propose", "any", false, 8 << 10),
+            ])
+        );
+        for alone in ["members", "tasks", "messages", "findings"] {
+            assert_eq!(keys(&hub.status(Some(alone), 20, now).unwrap().unwrap()), [alone]);
+        }
+        let all = hub.status(None, 20, now).unwrap().unwrap();
+        assert_eq!(keys(&all), ["built_in_kinds", "epoch", "findings", "frame", "members", "messages", "tasks"]);
     }
 }
