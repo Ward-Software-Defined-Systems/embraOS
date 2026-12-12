@@ -343,9 +343,14 @@ impl OpenAICompatProvider {
             // (`native_model::no_answer`).
             OpenAiCompatPreset::Native => {
                 crate::native_model::until_followed(&self.native_env, &self.model_id, self.model_wait).await?;
-                let attempt = self.post_once(url, body).await;
+                // Every send asks first who listens on the server's port.
+                let send = || async {
+                    self.native_env.may_send(url).map_err(ProviderError::Connect)?;
+                    self.post_once(url, body).await
+                };
+                let attempt = send().await;
                 let records = || crate::native_model::no_answer(&self.native_env, &self.model_id);
-                native::until_loaded(self.model_wait, attempt, || self.post_once(url, body), records)
+                native::until_loaded(self.model_wait, attempt, send, records)
                     .await
                     .map_err(native::in_the_brains_words)
             }
@@ -369,7 +374,13 @@ impl OpenAICompatProvider {
             .post(url)
             .header("content-type", "application/json")
             .json(body);
-        if let Some(token) = self.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+        // A native model's server takes the key embrad made at its start,
+        // read at every send: a server started again has another.
+        let token = match self.preset {
+            OpenAiCompatPreset::Native => self.native_env.key(),
+            OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => self.bearer_token.clone(),
+        };
+        if let Some(token) = token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(token);
         }
         // The whole exchange under the model wait: the request and its
@@ -539,6 +550,16 @@ pub(crate) fn bearer_env_var(preset: OpenAiCompatPreset) -> Option<&'static str>
 /// variable is unset or empty, and none for a preset that takes no token.
 pub(crate) fn bearer_from_env(preset: OpenAiCompatPreset) -> Option<String> {
     bearer_env_var(preset).and_then(|name| std::env::var(name).ok()).filter(|token| !token.is_empty())
+}
+
+/// The bearer a preset's server takes: the environment's for Ollama and LM
+/// Studio, and for a native model the key embrad made for its server, while
+/// a request may go to its port (`native_model::Env::may_send`).
+pub(crate) fn bearer_for(preset: OpenAiCompatPreset) -> Option<String> {
+    match preset {
+        OpenAiCompatPreset::Native => crate::native_model::Env::in_force().bearer(),
+        OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => bearer_from_env(preset),
+    }
 }
 
 /// The Ollama Cloud models whose levels are `low|high|max` (ollama.com's
@@ -1868,6 +1889,49 @@ mod tests {
             reasoning_effort_for_model("deepseek-v4-flash:cloud"),
             None
         );
+    }
+
+    /// The model server takes its key: a native model's request carries it,
+    /// read from embrad's file at the send, and so do the two probes, the
+    /// models' list and the window (`/props`).
+    #[tokio::test]
+    async fn a_native_request_and_both_probes_carry_the_model_servers_key() {
+        let server = MockServer::start().await;
+        let body = sse_body(&[r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#]);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body).insert_header("content-type", "text/event-stream"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": "qwen3.5-4b", "object": "model"}]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"default_generation_settings": {"n_ctx": 65536}})))
+            .mount(&server)
+            .await;
+        let (root, env) = crate::native_model::test_support::machine("server-key");
+        std::fs::create_dir_all(env.key.parent().unwrap()).unwrap();
+        std::fs::write(&env.key, "stand-in-key\n").unwrap();
+        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let turn = [ApiMessage::User { content: vec![Block::Text("hello".into())] }];
+        let manifest = ToolManifest { wire_json: json!([]) };
+        let _ = collect_events(native.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions::default()).await.unwrap()).await;
+        let target = crate::provider::health::ProbeTarget { kind: ProviderKind::Native, model: "qwen3.5-4b".into(), key: "stand-in-key".into(), endpoint: server.uri() };
+        let probed = crate::provider::health::probe(Some(&target)).await;
+        assert!(matches!(probed.context_window, Some(crate::provider::health::ContextWindow::Loaded { tokens: 65536, .. })), "{probed:?}");
+        let requests = server.received_requests().await.unwrap();
+        let mut paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths, ["/props", "/v1/chat/completions", "/v1/models"]);
+        for request in &requests {
+            assert_eq!(request.headers.get("authorization").and_then(|v| v.to_str().ok()), Some("Bearer stand-in-key"), "{} {}", request.method, request.url.path());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A native model's request as its server gets it: thinking switched,

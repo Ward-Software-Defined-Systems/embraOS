@@ -46,12 +46,28 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The address the model server listens on: loopback alone. The brain is
-/// its one client, and it takes no key.
+/// its one client, and it sends the server's key ([`KEY_PATH`]).
 pub const HOST: &str = "127.0.0.1";
 /// Its port, beside the database's 8090.
 pub const PORT: u16 = 8091;
 /// The base the brain's requests are built on.
 pub const BASE_URL: &str = "http://127.0.0.1:8091";
+/// Where the services' keys are kept while the machine runs: root's alone
+/// (0700), on the tmpfs, made by embrad.
+pub const KEYS_DIR: &str = "/run/embra/keys";
+/// The model server's API key (llama.cpp's `--api-key-file`): embrad makes
+/// a new one at every start of the server, the server reads it by its path
+/// and the brain sends it; no other user reads it, and no argument carries
+/// it.
+pub const KEY_PATH: &str = "/run/embra/keys/model-server.key";
+
+/// The key in a key file: its one line, when it is one; `None` without a
+/// file or with an empty one.
+pub fn read_key(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let key = text.trim();
+    (!key.is_empty() && !key.contains(char::is_whitespace)).then(|| key.to_string())
+}
 
 /// The model server, a build of llama.cpp's `llama-server`.
 pub const SERVER_PATH: &str = "/usr/bin/llama-server";

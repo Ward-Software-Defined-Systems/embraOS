@@ -318,6 +318,10 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     if canonical.starts_with("/embra/data/wardsondb") {
         return Some("the database files");
     }
+    // The services' keys on the tmpfs, the model server's among them.
+    if canonical.starts_with(embra_boot::native_model::KEYS_DIR) {
+        return Some("the services' keys");
+    }
     if canonical.starts_with("/embra/data/backups") {
         return Some("the backups on DATA (they carry the operator's STATE)");
     }
@@ -653,6 +657,8 @@ mod read_tests {
             ("/embra/state/halt_reason/x", "the operator's STATE partition"),
             ("/embra/data/wardsondb", "the database files"),
             ("/embra/data/wardsondb/fjall/journal", "the database files"),
+            ("/run/embra/keys", "the services' keys"),
+            ("/run/embra/keys/model-server.key", "the services' keys"),
             ("/embra/data/backups", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/backups/2026-11-05_101200_manual/backup.tar.gz", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/swarm", "the swarm service's own files (swarm_status shows the epoch)"),

@@ -182,7 +182,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
         .and_then(provider::openai_compat::OpenAiCompatPreset::of);
     if api_key.is_empty() {
         if let Some(preset) = preset {
-            let bearer_present = provider::openai_compat::bearer_from_env(preset).is_some();
+            let bearer_present = provider::openai_compat::bearer_for(preset).is_some();
             info!(
                 "OpenAI-compat provider '{}' configured (bearer {})",
                 active_provider,

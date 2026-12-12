@@ -618,7 +618,7 @@ pub(super) fn build_openai_compat_provider(
         .openai_compat
         .for_preset_routed(preset, config.provider_gateway.as_ref())
         .map_err(|reason| format!("Cannot start a turn — {reason}"))?;
-    let bearer = crate::provider::openai_compat::bearer_from_env(preset);
+    let bearer = crate::provider::openai_compat::bearer_for(preset);
     let provider = OpenAICompatProvider::new(preset, base, bearer, model.to_string());
     // `/effort` override for this preset, sent verbatim when set; `None`
     // keeps the per-model auto-map (byte-identical default). The model
@@ -669,7 +669,7 @@ pub(crate) fn provider_probe_target(
                 .openai_compat
                 .for_preset_routed(preset, cfg.provider_gateway.as_ref())
                 .ok()?;
-            let bearer = crate::provider::openai_compat::bearer_from_env(preset).unwrap_or_default();
+            let bearer = crate::provider::openai_compat::bearer_for(preset).unwrap_or_default();
             Some(ProbeTarget {
                 kind,
                 model: model.to_string(),
@@ -779,7 +779,7 @@ pub(super) async fn enter_openai_compat_setup(
             (non_empty(endpoint), non_empty(model))
         })
         .unwrap_or((None, None));
-    let current_bearer = crate::provider::openai_compat::bearer_from_env(preset);
+    let current_bearer = crate::provider::openai_compat::bearer_for(preset);
 
     // The gateway while it is on: the models are listed through it, and
     // the endpoint typed is the direct path for when it is off.
@@ -2177,7 +2177,7 @@ pub(super) async fn handle_local_model_command(
         let (endpoint, model) = cfg.openai_compat.fields(preset);
         (endpoint.to_string(), non_empty(model))
     };
-    let bearer = crate::provider::openai_compat::bearer_from_env(preset);
+    let bearer = crate::provider::openai_compat::bearer_for(preset);
     // The list comes from where the next turn goes: the stored endpoint, or
     // the provider gateway's prefixed base while it is on. The stored
     // endpoint itself, blank for a preset set up through the gateway, is

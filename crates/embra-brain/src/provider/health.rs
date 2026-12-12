@@ -467,7 +467,12 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
 async fn read_native_window(t: &ProbeTarget) -> Option<ContextWindow> {
     let url = format!("{}/props", t.endpoint.trim_end_matches('/'));
     let client = crate::net::builder().timeout(PROBE_TIMEOUT).build().ok()?;
-    let resp = client.get(&url).send().await.ok()?;
+    // The server's key: `/props` answers nothing without it.
+    let mut request = client.get(&url);
+    if !t.key.is_empty() {
+        request = request.bearer_auth(&t.key);
+    }
+    let resp = request.send().await.ok()?;
     let status = resp.status();
     if status.is_client_error() {
         return Some(ContextWindow::Unavailable {

@@ -57,8 +57,12 @@ pub(crate) struct Env {
     /// a stand-in needs before a command's own.
     pub(crate) updater: Vec<OsString>,
     /// The kernel's records of the machine and its processes: the brain
-    /// reads the machine's memory there, and what the model server holds.
+    /// reads the machine's memory there, what the model server holds, and
+    /// who listens on its port.
     pub(crate) proc: PathBuf,
+    /// The model server's key, which embrad makes at every start of the
+    /// server (`contract::KEY_PATH`).
+    pub(crate) key: PathBuf,
 }
 
 impl Env {
@@ -69,6 +73,42 @@ impl Env {
             models: PathBuf::from(contract::MODELS_DIR),
             updater: vec![OsString::from(crate::grpc_service::UPDATER)],
             proc: PathBuf::from("/proc"),
+            key: PathBuf::from(contract::KEY_PATH),
+        }
+    }
+
+    /// The model server's key, as embrad wrote it for the server that runs
+    /// now; none without the file. Read at every request: a server started
+    /// again has a new one.
+    pub(crate) fn key(&self) -> Option<String> {
+        contract::read_key(&self.key)
+    }
+
+    /// The key a request to the model server carries: the key file's, while
+    /// a request may go to the server's own address ([`Env::may_send`]).
+    pub(crate) fn bearer(&self) -> Option<String> {
+        self.may_send(contract::BASE_URL).ok().and_then(|()| self.key())
+    }
+
+    /// Whether a request may go to `url`. To the model server's own address
+    /// it goes only while nobody listens on the server's port (the
+    /// connection then fails, and the request waits as embrad's records
+    /// say) or root does, as embrad's server: a process of another user
+    /// that took the port while the server loads is sent neither the key
+    /// nor a turn. Another address (a development host's) is not asked
+    /// about. The error is the sentence the operator reads.
+    pub(crate) fn may_send(&self, url: &str) -> Result<(), String> {
+        let own = format!("http://{}:{}", contract::HOST, contract::PORT);
+        if !(url == own || url.starts_with(&format!("{own}/"))) {
+            return Ok(());
+        }
+        let tables: Vec<String> = ["net/tcp", "net/tcp6"].iter().filter_map(|table| std::fs::read_to_string(self.proc.join(table)).ok()).collect();
+        match listener_owner(&tables, contract::PORT) {
+            None | Some(0) => Ok(()),
+            Some(uid) => Err(format!(
+                "The model server's port {} is held by a process that is not the model server's (its user is {uid}): nothing was sent to it. embrad starts the server again; /native shows it.",
+                contract::PORT
+            )),
         }
     }
 
@@ -98,6 +138,20 @@ impl Env {
     pub(crate) fn reads_images(&self, model: &str) -> bool {
         self.records().1.is_some_and(|status| status.images && status.state.runs() && status.model.is_some_and(|m| m.id == model))
     }
+}
+
+/// The user of the process that listens on `port`, from the kernel's
+/// tables of TCP sockets (`/proc/net/tcp`, `/proc/net/tcp6`: a line a
+/// socket, its local address and port in hexadecimal, its state, `0A` for
+/// one that listens, and its user's id); `None` when nobody listens there.
+pub(crate) fn listener_owner(tables: &[String], port: u16) -> Option<u32> {
+    let wanted = format!("{port:04X}");
+    tables.iter().flat_map(|table| table.lines().skip(1)).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (local, state, uid) = (fields.get(1)?, fields.get(3)?, fields.get(7)?);
+        let (_, local_port) = local.rsplit_once(':')?;
+        (local_port.eq_ignore_ascii_case(&wanted) && *state == "0A").then(|| uid.parse().ok()).flatten()
+    })
 }
 
 /// A size as the updater's lines say it.
@@ -868,6 +922,7 @@ pub(crate) mod test_support {
             // No record of the machine's memory: nothing is said of it
             // unless a test writes one (`memory`).
             proc: root.join("proc"),
+            key: root.join("run").join("keys").join("model-server.key"),
         };
         (root, env)
     }
@@ -917,6 +972,41 @@ mod tests {
     use super::test_support::{install, machine, memory, status};
     use super::*;
     use embra_boot::native_model::by_id;
+
+    /// A request and the key go to the model server's port only while
+    /// nobody listens there or root does, as embrad's server: a process of
+    /// another user that took the port is sent neither. The kernel's tables
+    /// say who listens: a line a socket, the local address and port in
+    /// hexadecimal, the state (`0A` listens), the user's id.
+    #[test]
+    fn the_key_is_sent_to_a_listener_that_is_roots_and_to_no_other() {
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+        let line = |local: &str, state: &str, uid: u32| format!("   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 {uid:>5}        0 4242 1 0000000000000000 100 0 0 10 0");
+        let table = |lines: &[String]| format!("{header}\n{}\n", lines.join("\n"));
+        assert_eq!(listener_owner(&[table(&[line("0100007F:1F9B", "0A", 0)])], 8091), Some(0));
+        assert_eq!(listener_owner(&[table(&[line("0100007F:1F9B", "0A", 65534)])], 8091), Some(65534));
+        assert_eq!(listener_owner(&[table(&[line("0100007F:1F9B", "01", 65534), line("0100007F:1F9A", "0A", 65534)])], 8091), None, "a connection is no listener, nor another port's");
+        let v6 = table(&[line("00000000000000000000000000000000:1F9B", "0A", 3346)]);
+        assert_eq!(listener_owner(&[table(&[]), v6], 8091), Some(3346), "over IPv6, on any address");
+
+        let (root, env) = test_support::machine("listener");
+        std::fs::create_dir_all(env.proc.join("net")).unwrap();
+        std::fs::create_dir_all(env.key.parent().unwrap()).unwrap();
+        std::fs::write(&env.key, "stand-in-key\n").unwrap();
+        let own = format!("{}/v1/chat/completions", contract::BASE_URL);
+        assert_eq!(env.may_send(&own), Ok(()), "nobody listens: the connection fails, and the request waits as embrad's records say");
+        std::fs::write(env.proc.join("net/tcp"), table(&[line("0100007F:1F9B", "0A", 0)])).unwrap();
+        assert_eq!((env.may_send(&own), env.bearer().as_deref()), (Ok(()), Some("stand-in-key")), "root's: embrad's server, and its key");
+        std::fs::write(env.proc.join("net/tcp"), table(&[line("0100007F:1F9B", "0A", 65534)])).unwrap();
+        let refused = env.may_send(&own).unwrap_err();
+        assert!(refused.starts_with("The model server's port 8091 is held by a process that is not the model server's (its user is 65534): nothing was sent to it."), "{refused}");
+        assert_eq!(env.bearer(), None, "and no key");
+        assert_eq!(env.may_send(contract::BASE_URL), Err(refused));
+        assert_eq!(env.may_send("http://127.0.0.1:49152/v1/chat/completions"), Ok(()), "another address is not asked about");
+        let code = include_str!("../provider/openai_compat/mod.rs");
+        assert!(code.contains("self.native_env.may_send(url).map_err(ProviderError::Connect)?;\n                    self.post_once(url, body).await"), "every native send asks first");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn four() -> Wanted {
         Wanted::new(by_id("qwen3.5-4b").unwrap())

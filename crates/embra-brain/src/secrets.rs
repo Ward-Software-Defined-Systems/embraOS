@@ -17,14 +17,18 @@ use crate::config::SystemConfig;
 
 /// Every stored secret the OS holds, in the forms it could take on the wire.
 pub(crate) fn collect(cfg: Option<&SystemConfig>) -> SecretSet {
-    collect_with(cfg, crate::provider::image::stored_image_keys())
+    collect_with(cfg, crate::provider::image::stored_image_keys(), crate::native_model::Env::in_force().key())
 }
 
 /// `collect` with the image keys given: every image key of either provider,
 /// whichever is selected, and the secret half of a Higgsfield key on its
-/// own (`provider::image::image_key_values`).
-fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>) -> SecretSet {
+/// own (`provider::image::image_key_values`); and the model server's key,
+/// which embrad makes at every start of the server.
+fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_server_key: Option<String>) -> SecretSet {
     let mut set = SecretSet::new();
+    if let Some(key) = &model_server_key {
+        set.add("the model server's key", key);
+    }
     if let Some(cfg) = cfg {
         set.add("the provider API key", &cfg.api_key);
         for key in [&cfg.anthropic_api_key, &cfg.gemini_api_key].into_iter().flatten() {
@@ -108,16 +112,27 @@ mod tests {
         assert_eq!(set.found_in("an ordinary comment"), None);
     }
 
+    /// The model server's key is in the set while there is one: a tool's
+    /// input that carries it is refused.
+    #[test]
+    fn the_model_servers_key_is_a_secret_while_there_is_one() {
+        let set = super::collect_with(None, Vec::new(), Some("stand-in-model-server-key".to_string()));
+        assert_eq!(set.found_in("Authorization: Bearer stand-in-model-server-key"), Some("the model server's key"));
+        assert_eq!(super::collect_with(None, Vec::new(), None).found_in("stand-in-model-server-key"), None);
+        let code = include_str!("secrets.rs");
+        assert!(code.contains("crate::native_model::Env::in_force().key())"), "the machine's key is collected");
+    }
+
     /// The image keys are in the set whichever provider is selected, and a
     /// Higgsfield key's secret half is found alone.
     #[test]
     fn every_image_key_and_a_higgsfield_secret_alone_are_found() {
         let read = |path: &str| (path == crate::provider::image::IMAGE_KEY_PATH_HIGGSFIELD).then(|| "hf-id-0123:hf-secret-0123456789".to_string());
         let keys = crate::provider::image::image_key_values(&read, &|_| None);
-        let set = super::collect_with(None, keys);
+        let set = super::collect_with(None, keys, None);
         assert_eq!(set.found_in("Key hf-id-0123:hf-secret-0123456789"), Some("the image key"));
         assert_eq!(set.found_in("secret=hf-secret-0123456789"), Some("the image key"), "the secret half alone");
-        assert_eq!(super::collect_with(None, Vec::new()).found_in("hf-secret-0123456789"), None);
+        assert_eq!(super::collect_with(None, Vec::new(), None).found_in("hf-secret-0123456789"), None);
     }
 
     #[test]

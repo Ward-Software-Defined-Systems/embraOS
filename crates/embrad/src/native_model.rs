@@ -152,6 +152,9 @@ pub(crate) struct Paths {
     /// Where the server listens and the keeper asks.
     pub host: String,
     pub port: u16,
+    /// The server's key ([`native::KEY_PATH`]): made anew at every start,
+    /// handed to the server by its path.
+    pub key: PathBuf,
 }
 
 impl Paths {
@@ -171,6 +174,7 @@ impl Paths {
             ask_card: virtual_gpu::ask,
             host: native::HOST.to_string(),
             port: native::PORT,
+            key: PathBuf::from(native::KEY_PATH),
         }
     }
 }
@@ -446,6 +450,7 @@ pub(crate) struct Keeper {
 /// so that no default of a later llama.cpp moves the server.
 pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool, device: Option<&native::Device>) -> Vec<String> {
     let fit_target = native::FIT_TARGET_MIB.to_string();
+    let key = paths.key.to_string_lossy();
     [
         "--host",
         paths.host.as_str(),
@@ -478,6 +483,9 @@ pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool, device: 
         "on",
         "--fit-target",
         &fit_target,
+        // The key by its path: an argument is read by any process.
+        "--api-key-file",
+        &key,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -591,6 +599,49 @@ fn to_publish(last: Option<&Status>, mut status: Status, now: u64) -> Option<Sta
         status.since = now;
     }
     Some(status)
+}
+
+/// A new key for the server: its file under a directory that is root's
+/// alone (made 0700, a link in its place refused), written whole (a file
+/// beside it, 0600, renamed over the one before).
+fn make_key(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("the key's path names no directory"))?;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other(format!("{} is no directory", dir.display())));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let key = embra_boot::web_token::mint()?;
+    let fresh = path.with_extension("new");
+    let _ = std::fs::remove_file(&fresh);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
+    file.write_all(key.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&fresh, path)
+}
+
+/// Whether the server refuses a request that carries no key: `GET /props`,
+/// which llama.cpp answers only with the key once the model is loaded.
+/// `Some(true)` for 401, `Some(false)` for an answer, `None` without one.
+async fn refuses_without_key(host: &str, port: u16) -> Option<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ask = async {
+        let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;
+        let request = format!("GET /props HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut buf = vec![0u8; 1024];
+        let n = stream.read(&mut buf).await.ok()?;
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let code = head.lines().next()?.split_whitespace().nth(1)?.to_string();
+        Some(code == "401")
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok().flatten()
 }
 
 /// One question to the server's health: whether it answers 200. Loading, it
@@ -849,6 +900,24 @@ impl Keeper {
             }
             Ok(None) => {
                 if !server.ready && answers(&self.paths.host, self.paths.port).await {
+                    // Its key in force: a request without it is refused. A
+                    // server that answers one is ended, and the next start
+                    // has a new key; one that does not say yet is asked at
+                    // the next look.
+                    match refuses_without_key(&self.paths.host, self.paths.port).await {
+                        Some(true) => {}
+                        None => return,
+                        Some(false) => {
+                            let reason = "the model server answered a request without its key, and was ended".to_string();
+                            warn!("native model: {reason}");
+                            self.last_how = "it answered without its key".to_string();
+                            self.last_end = reason;
+                            self.exits += 1;
+                            self.unready_exits += 1;
+                            self.stop().await;
+                            return;
+                        }
+                    }
                     server.ready = true;
                     self.unready_exits = 0;
                     self.last_end.clear();
@@ -992,6 +1061,15 @@ impl Keeper {
                 warn!("native model: {} cannot keep what the GPU's driver compiles ({e}); it compiles it again at the next start", dir.display());
             }
         }
+        // The key first: a server is not started without one.
+        if let Err(e) = make_key(&self.paths.key) {
+            self.last_how = format!("its key could not be written ({}: {e})", self.paths.key.display());
+            self.last_end = format!("the model server's key could not be written ({}: {e}); it is not started", self.paths.key.display());
+            warn!("native model: {}", self.last_end);
+            self.exits += 1;
+            self.unready_exits += 1;
+            return;
+        }
         let mut command = server_program(&self.paths.server);
         command
             .envs(cache)
@@ -1133,7 +1211,9 @@ mod tests {
                 ask_card: card_of_the_rig,
                 host: "127.0.0.1".to_string(),
                 port,
+                key: dir.join("run/keys/model-server.key"),
             };
+            std::fs::create_dir_all(dir.join("run")).unwrap();
             let rig = Rig { dir, paths };
             rig.install();
             rig.server_does(behaviour);
@@ -1296,8 +1376,15 @@ mod tests {
         }
 
         /// A health endpoint on the rig's port: it answers every request
-        /// with the status line it was last given.
+        /// with the status line it was last given, but `/props` without a
+        /// key, which it refuses as the server with its key does.
         fn health(&self, status_line: &'static str) -> Health {
+            self.health_with(status_line, false)
+        }
+
+        /// The same, answering `/props` without a key when `open`: a
+        /// server whose key is not in force.
+        fn health_with(&self, status_line: &'static str, open: bool) -> Health {
             use std::io::{Read, Write};
             let listener = std::net::TcpListener::bind(("127.0.0.1", self.paths.port)).unwrap();
             let line = std::sync::Arc::new(std::sync::Mutex::new(status_line));
@@ -1306,8 +1393,10 @@ mod tests {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { return };
                     let mut request = [0u8; 512];
-                    let _ = stream.read(&mut request);
-                    let status_line = *answering.lock().unwrap();
+                    let n = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+                    let keyless_props = request.starts_with("get /props") && !request.contains("authorization:");
+                    let status_line = if keyless_props && !open { "HTTP/1.1 401 Unauthorized" } else { *answering.lock().unwrap() };
                     let _ = stream.write_all(format!("{status_line}\r\ncontent-length: 2\r\n\r\n{{}}").as_bytes());
                 }
             });
@@ -1350,6 +1439,7 @@ mod tests {
                 "--device", "none",
                 "--fit", "on",
                 "--fit-target", "1024",
+                "--api-key-file", "/run/embra/keys/model-server.key",
             ]
         );
         // On a GPU: its name, the rest the same.
@@ -1703,6 +1793,77 @@ mod tests {
         rig.started(2).await;
         assert_eq!(rig.status().state, ServiceState::Loading);
         keeper.stop().await;
+    }
+
+    /// The server is handed its key by the file's path, never by the key:
+    /// a new key at every start, in a file its owner's alone (0600) under a
+    /// directory root's alone (0700).
+    #[tokio::test]
+    async fn the_model_server_is_handed_its_key_as_a_file_and_never_as_an_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("key", "exec sleep 30");
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.keeper();
+        keeper.tick().await;
+        rig.started(1).await;
+        let args = rig.args();
+        let at = args.iter().position(|a| a == "--api-key-file").expect("the key's file is named");
+        assert_eq!(Path::new(&args[at + 1]), rig.paths.key);
+        let key = native::read_key(&rig.paths.key).expect("a key");
+        assert_eq!((key.len(), key.chars().all(|c| c.is_ascii_hexdigit())), (32, true));
+        assert!(!args.iter().any(|a| a.contains(&key)), "no argument carries the key");
+        assert!(!args.iter().any(|a| a == "--api-key"));
+        assert_eq!(std::fs::metadata(&rig.paths.key).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(rig.paths.key.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        // Started again: another key.
+        keeper.stop().await;
+        keeper.tick().await;
+        rig.started(2).await;
+        assert_ne!(native::read_key(&rig.paths.key).as_deref(), Some(key.as_str()));
+        keeper.stop().await;
+    }
+
+    /// A key that cannot be written starts no server, and the status says
+    /// why: a link where the keys' directory is to be is refused.
+    #[tokio::test]
+    async fn a_model_server_whose_key_cannot_be_written_is_not_started() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("nokey", "exec sleep 30");
+        let elsewhere = rig.dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, rig.paths.key.parent().unwrap()).unwrap();
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.keeper();
+        keeper.tick().await;
+        assert_eq!(rig.starts(), 0, "no start without a key");
+        let status = rig.status();
+        assert_eq!(status.state, ServiceState::Unavailable);
+        assert!(status.reason.starts_with("the model server's key could not be written (") && status.reason.ends_with("it is not started"), "{}", status.reason);
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written where the link leads");
+    }
+
+    /// A server that answers a request without its key is ended, the status
+    /// says so, and it is never taken for ready: each start has a new key,
+    /// and after the keeper's starts it is left, as one that ends before it
+    /// answers is.
+    #[tokio::test]
+    async fn a_model_server_that_answers_without_its_key_is_ended_and_said() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("open", "exec sleep 30");
+        rig.want(Some(&Wanted::new(MODEL)));
+        let mut keeper = rig.keeper();
+        let _open = rig.health_with("HTTP/1.1 200 OK", true);
+        for start in 1..=3 {
+            keeper.tick().await;
+            rig.started(start).await;
+            assert_ne!(rig.status().state, ServiceState::Ready, "start {start}");
+        }
+        keeper.tick().await;
+        let status = rig.status();
+        assert_eq!((status.state, rig.starts()), (ServiceState::Halted, 3));
+        assert!(keeper.server.is_none(), "it was ended");
+        assert!(status.reason.contains("it answered without its key"), "{}", status.reason);
     }
 
     #[tokio::test]
