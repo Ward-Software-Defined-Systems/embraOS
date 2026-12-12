@@ -336,49 +336,28 @@ impl Supervisor {
             .unwrap_or_default()
             .trim().to_string();
 
-        // API key: prefer the per-provider STATE file (D2). Falls
-        // back to the legacy /embra/state/api_key (mirrors active),
-        // then to {ANTHROPIC,GEMINI}_API_KEY env.
-        // A provider without a key gets none (`key_sources`); a preset's
-        // bearer is read separately below and threaded via EMBRA_*_BEARER
-        // env vars.
-        let api_key = match key_sources(&api_provider) {
-            None => String::new(),
-            Some((per_provider_path, env_key_name)) => std::fs::read_to_string(per_provider_path)
-                .or_else(|_| std::fs::read_to_string("/embra/state/api_key"))
-                .or_else(|_| std::env::var(env_key_name))
-                .unwrap_or_default()
-                .trim().to_string(),
-        };
         // Loopback alone: embra-apid beside it is the brain's one client.
         let mut brain_args = vec![
             "--bind".to_string(), "127.0.0.1".to_string(),
             "--port".to_string(), "50002".to_string(),
             "--wardsondb-url".to_string(), "http://127.0.0.1:8090".to_string(),
         ];
-        if !api_key.is_empty() {
-            brain_args.push("--api-key".to_string());
-            brain_args.push(api_key);
-        }
         if !api_provider.is_empty() {
             brain_args.push("--api-provider".to_string());
             brain_args.push(api_provider.clone());
         }
-        // GitHub token: read from STATE partition for boot propagation
-        let github_token = std::fs::read_to_string("/embra/state/github_token")
-            .unwrap_or_default()
-            .trim().to_string();
-        if !github_token.is_empty() {
-            brain_args.push("--github-token".to_string());
-            brain_args.push(github_token);
-        }
+
+        // The provider's key and the GitHub token travel in the brain's
+        // environment, never in its arguments (`brain_secrets`). A token
+        // stored before with the default mode is narrowed to root's.
+        keep_private(Path::new(GITHUB_TOKEN_PATH));
+        let mut brain_env: Vec<(String, String)> = brain_secrets(&api_provider, |path| std::fs::read_to_string(path).ok(), |name| std::env::var(name).ok());
 
         // Sprint 5: read OpenAI-compat bearers from STATE files (preferred)
         // or env-var fallback, thread to brain via EMBRA_*_BEARER env vars.
         // STATE wins over env per Locked Decision #8 precedence rules.
         // Read for BOTH presets unconditionally so post-`/provider`-swap
         // turns find the bearer they need without a brain restart.
-        let mut brain_env: Vec<(String, String)> = Vec::new();
         let ollama_bearer = std::fs::read_to_string("/embra/state/bearer_ollama")
             .or_else(|_| std::env::var("EMBRA_OLLAMA_BEARER"))
             .unwrap_or_default()
@@ -1299,6 +1278,45 @@ pub(crate) const KEYLESS_PROVIDERS: [&str; 3] = ["ollama", "lm_studio", "native"
 /// the environment variable that stands in for it. `None` for a provider
 /// that has no key. A name that is no provider, and no name, read as
 /// Anthropic, as they do in the brain.
+/// The GitHub token `/github-token` stores on STATE.
+const GITHUB_TOKEN_PATH: &str = "/embra/state/github_token";
+
+/// What the brain is handed through its environment and never through its
+/// arguments, which any process of the machine reads in `/proc`; a
+/// process's environment is its user's to read, and the brain's user is
+/// root: the active provider's key, `EMBRA_API_KEY` (its per-provider file
+/// on STATE, then the legacy `api_key`, then embrad's own variable, as
+/// `key_sources` names them; none for a provider without a key), which the
+/// brain takes and removes before it starts anything, and the GitHub token,
+/// `GITHUB_TOKEN`, which its tools read. `read` reads a file, `env` a
+/// variable of embrad's.
+pub(crate) fn brain_secrets(api_provider: &str, read: impl Fn(&str) -> Option<String>, env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut secrets = Vec::new();
+    if let Some((per_provider_path, env_key_name)) = key_sources(api_provider) {
+        let key = read(per_provider_path).or_else(|| read("/embra/state/api_key")).or_else(|| env(env_key_name)).unwrap_or_default();
+        if !key.trim().is_empty() {
+            secrets.push(("EMBRA_API_KEY".to_string(), key.trim().to_string()));
+        }
+    }
+    let token = read(GITHUB_TOKEN_PATH).unwrap_or_default();
+    if !token.trim().is_empty() {
+        secrets.push(("GITHUB_TOKEN".to_string(), token.trim().to_string()));
+    }
+    secrets
+}
+
+/// Narrows a credential file on STATE to its owner (0600) when it is a
+/// file: a release from before wrote the GitHub token with the default
+/// mode. A link there is left alone.
+fn keep_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o077 != 0)
+        && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    {
+        warn!("{} could not be made its owner's alone ({e})", path.display());
+    }
+}
+
 pub(crate) fn key_sources(api_provider: &str) -> Option<(&'static str, &'static str)> {
     if KEYLESS_PROVIDERS.contains(&api_provider) {
         return None;
@@ -2455,6 +2473,62 @@ mod web_token_tests {
     fn env_of(sup: &Supervisor, service: &str, key: &str) -> Option<String> {
         let svc = sup.services.iter().find(|s| s.def.name == service)?;
         svc.def.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// The provider's key and the GitHub token reach the brain through its
+    /// environment and never through its arguments, which any process
+    /// reads in `/proc`: the key from its provider's file, then the legacy
+    /// one, then embrad's own variable, none for a provider without a key;
+    /// the token from its file.
+    #[test]
+    fn the_brains_key_and_its_github_token_travel_in_its_environment_and_never_in_its_arguments() {
+        let files = std::collections::HashMap::from([
+            ("/embra/state/api_key_anthropic", "stand-in-key\n"),
+            ("/embra/state/api_key", "stand-in-legacy"),
+            ("/embra/state/github_token", "stand-in-token\n"),
+        ]);
+        let read = |path: &str| files.get(path).map(|text| text.to_string());
+        let pairs = |list: Vec<(String, String)>| list.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        assert_eq!(pairs(brain_secrets("anthropic", read, |_| None)), ["EMBRA_API_KEY=stand-in-key", "GITHUB_TOKEN=stand-in-token"]);
+        assert_eq!(pairs(brain_secrets("gemini", read, |_| None)), ["EMBRA_API_KEY=stand-in-legacy", "GITHUB_TOKEN=stand-in-token"], "the legacy file");
+        let env = |name: &str| (name == "GEMINI_API_KEY").then(|| "stand-in-env".to_string());
+        assert_eq!(pairs(brain_secrets("gemini", |_| None, env)), ["EMBRA_API_KEY=stand-in-env"], "embrad's own variable, last");
+        assert_eq!(pairs(brain_secrets("ollama", read, |_| None)), ["GITHUB_TOKEN=stand-in-token"], "no key for a provider without one");
+        assert_eq!(pairs(brain_secrets("anthropic", |path| (path == "/embra/state/api_key_anthropic").then(|| " \n".to_string()), |_| None)), Vec::<String>::new(), "an empty file is no key");
+        // The registered brain carries neither in its arguments.
+        let mut sup = web_mode("brain-secrets");
+        sup.register_services_with(true, false, Path::new("/nonexistent/embrad-test/drm"));
+        let args = sup.service_args("embra-brain").expect("the brain is registered");
+        assert!(!args.iter().any(|a| a == "--api-key" || a == "--github-token"), "{args:?}");
+        let code = include_str!("supervisor.rs");
+        let code = code.split("\nmod web_token_tests {").next().unwrap();
+        assert!(!code.contains("brain_args.push(\"--api-key\"") && !code.contains("brain_args.push(\"--github-token\""));
+        assert!(code.contains("let mut brain_env: Vec<(String, String)> = brain_secrets(&api_provider,"), "the brain's environment starts with its secrets");
+        let _ = std::fs::remove_dir_all(&sup.web_token_dir);
+    }
+
+    /// A GitHub token a release from before stored with the default mode is
+    /// narrowed to its owner at boot; a link in its place is left alone.
+    #[test]
+    fn a_github_token_stored_before_is_narrowed_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embrad-github-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("github_token");
+        std::fs::write(&token, "stand-in-token").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        keep_private(&token);
+        assert_eq!(std::fs::metadata(&token).unwrap().permissions().mode() & 0o777, 0o600);
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "x").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        keep_private(&link);
+        assert_eq!(std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, 0o644, "what a link leads to is left as it was");
+        keep_private(&dir.join("absent"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The token is made once and kept: a second boot over the same STATE

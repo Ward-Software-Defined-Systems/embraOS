@@ -567,13 +567,24 @@ impl std::fmt::Display for PresetNotReady {
 /// applies permissions. Returns the file's final mode on success for
 /// caller-side telemetry / assertion in tests.
 pub(crate) fn write_credential_state(path: &str, contents: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = std::path::Path::new(path).parent() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = std::path::Path::new(path);
+    if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(path, contents)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    // A new file beside it, its owner's alone from the moment it is made,
+    // renamed over the one before: no other user reads the secret at any
+    // moment, and a descriptor another process opened on the file before,
+    // while it had a wider mode, never sees it.
+    let mut fresh = path.as_os_str().to_owned();
+    fresh.push(".new");
+    let fresh = std::path::PathBuf::from(fresh);
+    let _ = std::fs::remove_file(&fresh);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&fresh, path)
 }
 
 impl SystemConfig {

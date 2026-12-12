@@ -731,12 +731,9 @@ pub(super) async fn handle_slash_command(
                         return None;
                     }
                 }
-                // Persist to STATE partition for boot propagation
-                let path = "/embra/state/github_token";
-                if let Some(parent) = std::path::Path::new(path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, &token);
+                // Persist to STATE partition for boot propagation, its
+                // owner's alone (0600) from the moment the file is made.
+                let _ = config::write_credential_state("/embra/state/github_token", &token);
                 // Set env var for immediate availability
                 // SAFETY: single-threaded access to env at this point in the slash command handler
                 unsafe { std::env::set_var("GITHUB_TOKEN", &token); }

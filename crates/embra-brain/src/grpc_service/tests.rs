@@ -892,6 +892,38 @@ mod native_loop_tests {
         let _ = std::fs::remove_dir(&tmpdir);
     }
 
+    /// A credential on STATE is its owner's alone at every moment: written
+    /// into a new file made 0600, which replaces the one before, so that a
+    /// descriptor opened on that one while its mode was wider never sees
+    /// the new secret. `/github-token` stores its token this way.
+    #[test]
+    fn the_github_token_is_stored_private() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embra-test-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = dir.join("github_token");
+        std::fs::write(&before, "an older token, longer than the new one").unwrap();
+        std::fs::set_permissions(&before, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut held = std::fs::File::open(&before).unwrap();
+        config::write_credential_state(before.to_str().unwrap(), "stand-in-token").unwrap();
+        assert_eq!(std::fs::metadata(&before).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&before).unwrap(), "stand-in-token", "the file holds the new token alone");
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "an older token, longer than the new one", "a descriptor opened before sees the old file, never the new secret");
+        assert!(!dir.join("github_token.new").exists());
+        let fresh = dir.join("fresh");
+        config::write_credential_state(fresh.to_str().unwrap(), "stand-in-token").unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        let code = include_str!("slash.rs");
+        let arm = code.split("\"/github-token\" => {").nth(1).unwrap().split("\"/git-token\" => {").next().unwrap();
+        assert!(arm.contains("config::write_credential_state(\"/embra/state/github_token\", &token)"), "the token is stored through it");
+        assert!(!arm.contains("std::fs::write("));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn write_credential_state_creates_parent_dirs() {
         let tmpdir = std::env::temp_dir().join(format!(

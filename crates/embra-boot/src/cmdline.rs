@@ -1115,7 +1115,7 @@ mod boot_environment_tests {
         }
         // The loader's variables, glibc's and musl's, are among the rest.
         for dropped in [
-            "EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra",
+            "EMBRA_PROVIDER", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "EMBRA_API_KEY", "GITHUB_TOKEN", "EMBRA_OLLAMA_BEARER", "EMBRA_CA_DIR", "EMBRA_WEB_TOKEN", "RUST_LOG", "embra",
             "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_BIND_NOW", "LD_DEBUG", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "PATH", "path", "HOME ", "=a", "",
         ] {
             assert!(!kept_at_boot(dropped), "{dropped} never reaches a service from the boot line");

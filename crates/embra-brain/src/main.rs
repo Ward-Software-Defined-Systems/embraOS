@@ -116,6 +116,20 @@ fn listen_addr(bind: Option<&str>, port: u16) -> String {
     format!("{}:{}", bind.unwrap_or("127.0.0.1"), port)
 }
 
+/// The variable embrad hands the active provider's key in (`brain_secrets`
+/// in embrad): never an argument, which any process reads in `/proc`.
+const BOOT_KEY_ENV: &str = "EMBRA_API_KEY";
+
+/// Takes a secret out of this process's environment: its value, and the
+/// variable removed, so that no child the brain starts inherits it.
+fn take_secret(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    // SAFETY: called from `main` before the runtime is built, when this
+    // process has one thread; the tests name a variable nothing else reads.
+    unsafe { std::env::remove_var(name) };
+    value
+}
+
 fn main() -> anyhow::Result<()> {
     // The brain's binary is also its own document reader, started as a
     // confined child (media/documents/child.rs): it answers before any part
@@ -124,25 +138,26 @@ fn main() -> anyhow::Result<()> {
     if args.get(1).is_some_and(|a| a == media::documents::child::ARG) {
         std::process::exit(media::documents::child::main(&args));
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve())
+    // The provider's key leaves the environment before any thread exists.
+    let boot_key = take_secret(BOOT_KEY_ENV);
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(boot_key))
 }
 
 /// The service: what `main` runs unless the binary was started as the
-/// document reader.
-async fn serve() -> anyhow::Result<()> {
+/// document reader. `boot_key` is the provider's key embrad handed it.
+async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     init_tracing();
 
     // Parse service args through the one flag parser of the services
     // (`embra_common::args`, #41); a flag without its value stops the brain.
     let flags = embra_common::args::Flags::parse(
         std::env::args().skip(1),
-        &["--bind", "--port", "--wardsondb-url", "--api-key", "--api-provider", "--github-token", "--swarmd-addr"],
+        &["--bind", "--port", "--wardsondb-url", "--api-provider", "--swarmd-addr"],
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let port: u16 = flags.value("--port").map_or(50002, |v| v.parse().expect("Invalid port"));
     let listen = listen_addr(flags.value("--bind"), port);
     let wardsondb_url = flags.value("--wardsondb-url").unwrap_or("http://127.0.0.1:8090").to_string();
-    let api_key: Option<String> = flags.value("--api-key").map(str::to_string);
     if let Some(provider) = flags.value("--api-provider") {
         // Sprint 4: persist provider selection to a process
         // env var so handle_request / run_learning_loop can
@@ -151,17 +166,15 @@ async fn serve() -> anyhow::Result<()> {
         unsafe { std::env::set_var("EMBRA_PROVIDER", provider); }
         info!("API provider configured: {}", provider);
     }
-    if let Some(token) = flags.value("--github-token") {
-        // SAFETY: called once at startup before tokio runtime is multi-threaded
-        unsafe { std::env::set_var("GITHUB_TOKEN", token); }
-        info!("GitHub token configured from --github-token");
-    }
+    // The GitHub token, when one is stored, is in the environment embrad
+    // gave the brain (`GITHUB_TOKEN`), where its tools read it.
 
-    // API key: --api-key flag > ANTHROPIC_API_KEY env var > WardSONDB config.
+    // API key: embrad's EMBRA_API_KEY (taken out of the environment in
+    // `main`) > ANTHROPIC_API_KEY (a development host's) > WardSONDB config.
     // OpenAI-compat presets (Ollama / LM Studio) don't use api_key — bearer
     // is plumbed via EMBRA_OLLAMA_BEARER / EMBRA_LM_STUDIO_BEARER env vars
     // set by the supervisor at boot. Skip the missing-key warning for those.
-    let mut api_key = api_key
+    let mut api_key = boot_key
         .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
         .unwrap_or_default();
     let active_provider = std::env::var("EMBRA_PROVIDER").unwrap_or_default();
@@ -176,7 +189,7 @@ async fn serve() -> anyhow::Result<()> {
                 if bearer_present { "present" } else { "absent" }
             );
         } else {
-            warn!("No API key provided (--api-key or ANTHROPIC_API_KEY). Brain calls will fail until config wizard runs.");
+            warn!("No API key provided (EMBRA_API_KEY or ANTHROPIC_API_KEY). Brain calls will fail until config wizard runs.");
         }
     } else {
         info!("API key configured ({} characters)", api_key.chars().count());
@@ -338,6 +351,35 @@ mod listen_tests {
         assert_eq!(listen_addr(None, 50002), "127.0.0.1:50002");
         assert!(listen_addr(None, 50002).parse::<std::net::SocketAddr>().expect("a socket address").ip().is_loopback());
         assert_eq!(listen_addr(Some("0.0.0.0"), 7), "0.0.0.0:7");
+    }
+}
+
+#[cfg(test)]
+mod boot_key_tests {
+    use super::*;
+
+    /// The provider's key embrad hands over leaves this process's
+    /// environment before anything starts, so that no child inherits it:
+    /// `main` takes it before the runtime is built, and with it any
+    /// thread.
+    #[test]
+    fn the_boot_key_leaves_the_brains_environment_before_the_runtime_is_built() {
+        const NAME: &str = "EMBRA_TEST_BOOT_KEY_TAKEN";
+        // SAFETY: a variable no other test reads or writes.
+        unsafe { std::env::set_var(NAME, "stand-in-key") };
+        assert_eq!(take_secret(NAME).as_deref(), Some("stand-in-key"));
+        assert!(std::env::var_os(NAME).is_none(), "taken out of the environment");
+        assert_eq!(take_secret(NAME), None, "and gone");
+        // SAFETY: as above.
+        unsafe { std::env::set_var(NAME, "  ") };
+        assert_eq!(take_secret(NAME), None, "a blank one is no key");
+        assert!(std::env::var_os(NAME).is_none());
+        let code = include_str!("main.rs");
+        let main = code.split("\nfn main() -> anyhow::Result<()> {\n").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let (taken, built) = (main.find("take_secret(BOOT_KEY_ENV)").expect("main takes the key"), main.find("Builder::new_multi_thread").expect("the runtime"));
+        assert!(taken < built, "before the runtime is built");
+        assert_eq!(BOOT_KEY_ENV, "EMBRA_API_KEY");
+        assert!(!code.split("#[cfg(test)]").next().unwrap().contains("\"--api-key\""), "no flag carries the key");
     }
 }
 

@@ -344,7 +344,7 @@ mod tests {
     /// embrad starts the brain with the stored provider's key, and with
     /// none for a provider that has none: its list of those is the presets'
     /// stored names. A preset missing from it is started with Anthropic's
-    /// key in its arguments.
+    /// key in its environment.
     #[test]
     fn embrads_keyless_providers_are_the_presets() {
         let supervisor = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../embrad/src/supervisor.rs");

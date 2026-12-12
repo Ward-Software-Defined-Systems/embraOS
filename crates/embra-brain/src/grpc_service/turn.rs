@@ -278,12 +278,12 @@ async fn run_request(
             };
             let tx = tee.sender();
 
-            // Load config — api_key comes from --api-key flag or env, not WardSONDB
+            // Load config — api_key is the boot key embrad handed the brain (EMBRA_API_KEY) or a development host's env, not WardSONDB
             let loaded_config = config::load_config(db).await.unwrap_or_else(|_| config::SystemConfig::boot_fallback(api_key.to_string(), config_tz.to_string()));
             let config_name = loaded_config.name.clone();
 
             // Provider-aware credential precheck. For Anthropic/Gemini,
-            // require a key (either boot-time --api-key or the resolved
+            // require a key (either the boot key or the resolved
             // per-provider field). For OpenAI-compat presets, no api_key
             // is expected — endpoint+model presence is the relevant
             // configuration check, handled per-call in
