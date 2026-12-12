@@ -31,6 +31,8 @@ service EmbraAPI {
 
   // --- System management ---
   rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
+  // The brain's status (its GetSystemStatus), for the web console's strip.
+  rpc GetSystemStatus(GetSystemStatusRequest) returns (GetSystemStatusResponse);
 
   // --- Gateway health ---
   rpc HealthCheck(embra.common.HealthCheckRequest) returns (embra.common.HealthCheckResponse);
@@ -74,6 +76,8 @@ message WatchToolCallsRequest {}
 message ToolCallRecord { bytes payload = 1; }  // Serialized embra.brain.ToolCallRecord
 message ListToolCallsRequest { bytes payload = 1; }  // Serialized embra.brain.ListToolCallsRequest
 message ListToolCallsResponse { bytes payload = 1; }  // Serialized embra.brain.ListToolCallsResponse
+message GetSystemStatusRequest {}
+message GetSystemStatusResponse { bytes payload = 1; }  // Serialized embra.brain.GetSystemStatusResponse
 
 message PutMediaRequest {
   string session_name = 1;

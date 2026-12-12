@@ -15,7 +15,6 @@ use embra_common::proto::brain;
 use prost::Message as ProstMessage;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tonic::transport::Channel;
 
 use crate::state::AppState;
 use crate::tool_bridge::{ToolCall, record_to_call};
@@ -37,7 +36,7 @@ pub async fn api_tools_list(
     State(st): State<AppState>,
     Query(q): Query<ToolsQuery>,
 ) -> (StatusCode, Json<Value>) {
-    match fetch_calls(&st.apid_addr, &q).await {
+    match fetch_calls(&st.gateway, &q).await {
         Ok(calls) => (StatusCode::OK, Json(listing_json(calls))),
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -46,10 +45,8 @@ pub async fn api_tools_list(
     }
 }
 
-async fn fetch_calls(apid_addr: &str, q: &ToolsQuery) -> Result<Vec<ToolCall>, String> {
-    let endpoint = Channel::from_shared(apid_addr.to_string())
-        .map_err(|e| format!("invalid apid endpoint: {e}"))?;
-    let mut client = EmbraApiClient::new(endpoint.connect_lazy())
+async fn fetch_calls(gateway: &crate::gateway::Gateway, q: &ToolsQuery) -> Result<Vec<ToolCall>, String> {
+    let mut client = EmbraApiClient::new(gateway.channel(None)?)
         .max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
     let payload = brain::ListToolCallsRequest {
         limit: q.limit.min(PAGE_MAX),

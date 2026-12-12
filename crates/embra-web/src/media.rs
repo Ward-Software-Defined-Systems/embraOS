@@ -48,10 +48,8 @@ const NAME_MAX: usize = 120;
 /// One of the hops that receive image bytes. Each of them raises tonic's
 /// 4 MiB default to `GRPC_MAX_MESSAGE_BYTES`; left at the default, an image
 /// above it fails on its way back to the browser.
-pub(crate) fn client(apid_addr: &str) -> Result<EmbraApiClient<Channel>, String> {
-    let endpoint = Channel::from_shared(apid_addr.to_string())
-        .map_err(|e| format!("invalid apid endpoint: {e}"))?;
-    Ok(EmbraApiClient::new(endpoint.connect_lazy())
+pub(crate) fn client(gateway: &crate::gateway::Gateway) -> Result<EmbraApiClient<Channel>, String> {
+    Ok(EmbraApiClient::new(gateway.channel(None)?)
         .max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES))
 }
 
@@ -180,7 +178,7 @@ pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body:
         .collect();
     let session = header_str(&headers, "x-embra-session").to_string();
     let media_type_hint = header_str(&headers, "content-type").to_string();
-    let mut client = match client(&st.apid_addr) {
+    let mut client = match client(&st.gateway) {
         Ok(c) => c,
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
     };
@@ -209,7 +207,7 @@ pub async fn api_media_get(State(st): State<AppState>, Path(id): Path<String>) -
     if !valid_media_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid media id '{id}'"));
     }
-    let mut client = match client(&st.apid_addr) {
+    let mut client = match client(&st.gateway) {
         Ok(c) => c,
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
     };

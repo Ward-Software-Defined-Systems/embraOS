@@ -9,14 +9,17 @@
 //!
 //! One row is not a localhost probe: `provider` — the active LLM
 //! provider's endpoint health as the brain last measured it (5-minute
-//! probe + after provider changes), read through apid's REST `/status`
-//! (which proxies the brain's `GetSystemStatus`). It is omitted, not
-//! shown red, when nothing is configured yet or apid cannot reach the
-//! brain — a missing pill means "unknown", a red one means "down".
+//! probe + after provider changes), read through the gateway's gRPC
+//! (`GetSystemStatus`, the brain's own, asked as the web console itself).
+//! It is omitted, not shown red, when nothing is configured yet or apid
+//! cannot reach the brain — a missing pill means "unknown", a red one
+//! means "down". The version comes the same way (`GetVersion`).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::Json;
+use prost::Message as _;
 use axum::extract::State;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -86,37 +89,31 @@ fn svc_state(name: &str, state: &str, detail: &str) -> Value {
 /// The active LLM provider as apid's `/status` reports it: a `provider`
 /// pill when the brain has probed one (`up`/`down`), `None` for
 /// unknown/unconfigured or a non-200 answer.
-fn parse_provider_pill(resp: &str) -> Option<Value> {
-    let body = resp.split("\r\n\r\n").nth(1)?;
-    let v: Value = serde_json::from_str(body.trim()).ok()?;
-    let services = v.get("data")?.get("services")?;
-    let state = services.get("llm-provider")?.as_str()?;
+fn provider_pill(services: &HashMap<String, String>) -> Option<Value> {
+    let state = services.get("llm-provider")?.as_str();
     if state != "up" && state != "down" {
         return None;
     }
     let detail = services
         .get("llm-provider.detail")
-        .and_then(Value::as_str)
+        .map(String::as_str)
         .unwrap_or("LLM provider");
     Some(svc("provider", state == "up", detail))
 }
 
-/// The provider gateway as the brain's `/status` reports it from the
+/// The provider gateway as the brain's status reports it from the
 /// configuration: a `local-ai-gateway` pill, `up` while every provider
 /// request goes through it and `off` while it is stored and off; `None`
-/// when none is stored or the answer is not a 200.
-fn parse_gateway_pill(resp: &str) -> Option<Value> {
-    let body = resp.split("\r\n\r\n").nth(1)?;
-    let v: Value = serde_json::from_str(body.trim()).ok()?;
-    let services = v.get("data")?.get("services")?;
-    let state = match services.get("local-ai-gateway")?.as_str()? {
+/// when none is stored.
+fn gateway_pill(services: &HashMap<String, String>) -> Option<Value> {
+    let state = match services.get("local-ai-gateway")?.as_str() {
         "on" => "up",
         "off" => "off",
         _ => return None,
     };
     let detail = services
         .get("local-ai-gateway.detail")
-        .and_then(Value::as_str)
+        .map(String::as_str)
         .unwrap_or("WSDS Local AI Gateway");
     Some(svc_state("local-ai-gateway", state, detail))
 }
@@ -176,27 +173,39 @@ fn mdns_pill(status: Option<&embra_boot::mdns::Status>) -> Option<Value> {
     Some(svc_state("mdns", state, &detail))
 }
 
-/// Pull `data.embraos_version` out of apid's `/version` HTTP response.
-fn parse_version(resp: &str) -> Option<String> {
-    let body = resp.split("\r\n\r\n").nth(1)?;
-    let v: Value = serde_json::from_str(body.trim()).ok()?;
-    v.get("data")?
-        .get("embraos_version")?
-        .as_str()
-        .map(str::to_owned)
+/// The gateway's word on the version and on the brain's status, over its
+/// gRPC, asked as the web console itself (`GetVersion`, `GetSystemStatus`):
+/// each `None` when it did not come within the probe's bound.
+async fn from_the_gateway(gateway: &crate::gateway::Gateway) -> (Option<String>, Option<HashMap<String, String>>) {
+    use embra_common::proto::apid::embra_api_client::EmbraApiClient;
+    use embra_common::proto::apid::{GetSystemStatusRequest, GetVersionRequest};
+    let Ok(channel) = gateway.channel(Some(PROBE_TIMEOUT)) else {
+        return (None, None);
+    };
+    let asked = async {
+        let mut client = EmbraApiClient::new(channel);
+        let version = client.get_version(GetVersionRequest {}).await.ok().map(|reply| reply.into_inner().embraos_version).filter(|version| !version.is_empty());
+        let services = client
+            .get_system_status(GetSystemStatusRequest {})
+            .await
+            .ok()
+            .and_then(|reply| embra_common::proto::brain::GetSystemStatusResponse::decode(reply.into_inner().payload.as_slice()).ok())
+            .map(|status| status.services);
+        (version, services)
+    };
+    tokio::time::timeout(PROBE_TIMEOUT * 2, asked).await.unwrap_or((None, None))
 }
 
 pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     // Every probe at once, each bounded by PROBE_TIMEOUT: with apid down,
     // the whole call takes one timeout, not two in a row (#40).
-    let (wardson, trustd, apid_grpc, apid_http, brain, version_resp, brain_status_resp) = tokio::join!(
+    let (wardson, trustd, apid_grpc, apid_http, brain, (version, brain_services)) = tokio::join!(
         database_up(std::path::Path::new(embra_common::tls::CA_PATH), embra_common::tls::DATABASE_ADDRESS),
         tcp_ok("127.0.0.1:50001"),
         tcp_ok("127.0.0.1:50000"),
         http_get("127.0.0.1:8443", "/health"),
         tcp_ok("127.0.0.1:50002"),
-        http_get("127.0.0.1:8443", "/version"),
-        http_get("127.0.0.1:8443", "/status"),
+        from_the_gateway(&state.gateway),
     );
 
     let apid_up = apid_grpc && apid_http.is_some();
@@ -207,10 +216,10 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         svc("embra-brain", brain, "gRPC :50002"),
         svc("embra-web", true, "HTTPS :3345 (self)"),
     ];
-    if let Some(provider) = brain_status_resp.as_deref().and_then(parse_provider_pill) {
+    if let Some(provider) = brain_services.as_ref().and_then(provider_pill) {
         services.push(provider);
     }
-    if let Some(gateway) = brain_status_resp.as_deref().and_then(parse_gateway_pill) {
+    if let Some(gateway) = brain_services.as_ref().and_then(gateway_pill) {
         services.push(gateway);
     }
     if let Some(swarm) = swarm_pill(embra_boot::swarm::read_status(&state.swarm_status).ok().flatten().as_ref()) {
@@ -220,11 +229,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         services.push(mdns);
     }
 
-    let version = version_resp
-        .as_deref()
-        .and_then(parse_version)
-        .map(Value::from)
-        .unwrap_or(Value::Null);
+    let version = version.map(Value::from).unwrap_or(Value::Null);
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -354,10 +359,6 @@ mod database_probe_tests {
 mod tests {
     use super::*;
 
-    fn http_200(body: &str) -> String {
-        format!("HTTP/1.0 200 OK\r\ncontent-type: application/json\r\n\r\n{body}")
-    }
-
     #[test]
     fn only_the_status_line_says_whether_a_probe_passed() {
         assert!(is_http_200("HTTP/1.0 200 OK\r\n\r\n"));
@@ -446,58 +447,150 @@ mod tests {
         assert_eq!(mdns_pill(Some(&unavailable)).unwrap()["detail"], "mDNS (experimental): unavailable: this image has no swarm service");
     }
 
-    #[test]
-    fn parse_version_reads_the_apid_payload() {
-        let resp = http_200(r#"{"ok":true,"data":{"embraos_version":"0.14.0-phase1","service":"embra-apid"}}"#);
-        assert_eq!(parse_version(&resp).as_deref(), Some("0.14.0-phase1"));
-        assert_eq!(parse_version("HTTP/1.0 200 OK\r\n\r\nnot json"), None);
+    fn services(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
     }
 
     #[test]
     fn the_gateway_pill_is_up_while_on_off_while_stored_and_absent_otherwise() {
-        let on = http_200(
-            r#"{"ok":true,"data":{"services":{"local-ai-gateway":"on","local-ai-gateway.detail":"every provider request goes through http://gateway.example.com:4000"}}}"#,
-        );
-        let pill = parse_gateway_pill(&on).expect("pill");
+        let on = services(&[("local-ai-gateway", "on"), ("local-ai-gateway.detail", "every provider request goes through http://gateway.example.com:4000")]);
+        let pill = gateway_pill(&on).expect("pill");
         assert_eq!(pill["name"], "local-ai-gateway");
         assert_eq!(pill["state"], "up");
         assert!(pill["detail"].as_str().unwrap().contains("gateway.example.com"));
 
-        let off = http_200(
-            r#"{"ok":true,"data":{"services":{"local-ai-gateway":"off","local-ai-gateway.detail":"off; http://gateway.example.com:4000 kept"}}}"#,
-        );
-        assert_eq!(parse_gateway_pill(&off).unwrap()["state"], "off");
+        let off = services(&[("local-ai-gateway", "off"), ("local-ai-gateway.detail", "off; http://gateway.example.com:4000 kept")]);
+        assert_eq!(gateway_pill(&off).unwrap()["state"], "off");
 
-        // No gateway stored, an unknown state, or a 503 body → no pill.
-        assert!(parse_gateway_pill(&http_200(r#"{"ok":true,"data":{"services":{"llm-provider":"up"}}}"#)).is_none());
-        assert!(parse_gateway_pill(&http_200(r#"{"ok":true,"data":{"services":{"local-ai-gateway":"maybe"}}}"#)).is_none());
-        let unavailable = "HTTP/1.0 503 Service Unavailable\r\ncontent-type: application/json\r\n\r\n\
-                           {\"ok\":false,\"error\":\"brain unreachable\"}";
-        assert!(parse_gateway_pill(unavailable).is_none());
+        // No gateway stored, or an unknown state → no pill.
+        assert!(gateway_pill(&services(&[("llm-provider", "up")])).is_none());
+        assert!(gateway_pill(&services(&[("local-ai-gateway", "maybe")])).is_none());
     }
 
     #[test]
     fn provider_pill_follows_the_brain_probe_state() {
-        let up = http_200(
-            r#"{"ok":true,"data":{"version":"x","services":{"llm-provider":"up","llm-provider.detail":"lm_studio · qwen/qwen3.8-27b · http://mac:1234 · model present · 12 ms · checked 3 s ago"}}}"#,
-        );
-        let pill = parse_provider_pill(&up).expect("pill");
+        let up = services(&[("llm-provider", "up"), ("llm-provider.detail", "lm_studio · qwen/qwen3.8-27b · http://mac:1234 · model present · 12 ms · checked 3 s ago")]);
+        let pill = provider_pill(&up).expect("pill");
         assert_eq!(pill["name"], "provider");
         assert_eq!(pill["state"], "up");
         assert!(pill["detail"].as_str().unwrap().contains("qwen3.8"));
 
-        let down = http_200(r#"{"ok":true,"data":{"services":{"llm-provider":"down","llm-provider.detail":"anthropic · claude-opus-5 · api.anthropic.com · unreachable · checked 9 s ago · timeout"}}}"#);
-        assert_eq!(parse_provider_pill(&down).unwrap()["state"], "down");
+        let down = services(&[("llm-provider", "down"), ("llm-provider.detail", "anthropic · claude-opus-5 · api.anthropic.com · unreachable · checked 9 s ago · timeout")]);
+        assert_eq!(provider_pill(&down).unwrap()["state"], "down");
 
-        // Unknown (nothing configured), no entry, or a 503 body → no pill.
-        let unknown = http_200(r#"{"ok":true,"data":{"services":{"llm-provider":"unknown","llm-provider.detail":"no LLM provider configured yet"}}}"#);
-        assert!(parse_provider_pill(&unknown).is_none());
-        assert!(parse_provider_pill(&http_200(r#"{"ok":true,"data":{"services":{}}}"#)).is_none());
-        // With real line breaks: in a raw string `\r\n` is four characters,
-        // the split finds no body and the answer is `None` whatever follows.
-        let unavailable = "HTTP/1.0 503 Service Unavailable\r\ncontent-type: application/json\r\n\r\n\
-                           {\"ok\":false,\"error\":\"brain unreachable\"}";
-        assert!(unavailable.contains("\r\n\r\n{"));
-        assert!(parse_provider_pill(unavailable).is_none());
+        // Unknown (nothing configured), or no entry → no pill.
+        assert!(provider_pill(&services(&[("llm-provider", "unknown"), ("llm-provider.detail", "no LLM provider configured yet")])).is_none());
+        assert!(provider_pill(&services(&[])).is_none());
+    }
+
+    /// The version and the brain's status come over the gateway's gRPC, as
+    /// the web console itself: a gateway that takes the web console answers
+    /// both, one that takes it not gives neither, and nothing is asked
+    /// without a certificate.
+    #[tokio::test]
+    async fn the_version_and_the_brains_status_come_over_the_gateways_grpc() {
+        use embra_common::tls::test_support::{TestCa, Usage};
+        use embra_common::tls::{self, Callers};
+        let ca = TestCa::new();
+        let gateway_at = |callers: Callers| {
+            let ca = &ca;
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let connections = tls::serving(listener, &ca.authority(), &ca.service("embra-apid", Usage::Server), callers).unwrap();
+                tokio::spawn(tonic::transport::Server::builder().add_service(embra_common::proto::apid::embra_api_server::EmbraApiServer::new(stand_in::Gateway)).serve_with_incoming(connections));
+                address
+            }
+        };
+        let web = tls::client_config(&ca.authority(), Some(&ca.service("embra-web", Usage::Client)), tls::ALPN_H2).unwrap();
+        let takes_web = gateway_at(Callers::Only(vec!["embra-web".into()])).await;
+        let (version, services) = from_the_gateway(&crate::gateway::Gateway::with(takes_web, web.clone())).await;
+        assert_eq!(version.as_deref(), Some("0.0.0-stand-in"));
+        assert_eq!(services.and_then(|services| services.get("llm-provider").cloned()).as_deref(), Some("up"));
+        let takes_console = gateway_at(Callers::Only(vec!["embra-console".into()])).await;
+        assert_eq!(from_the_gateway(&crate::gateway::Gateway::with(takes_console, web)).await, (None, None));
+        assert_eq!(from_the_gateway(&crate::gateway::Gateway::unreachable(takes_web)).await, (None, None));
+    }
+
+    mod stand_in {
+        //! The gateway as far as the status strip asks it.
+        use embra_common::proto::apid::embra_api_server::EmbraApi;
+        use embra_common::proto::apid::*;
+        use embra_common::proto::common;
+        use prost::Message as _;
+        use std::pin::Pin;
+        use tokio_stream::Stream;
+        use tonic::{Request, Response, Status, Streaming};
+
+        pub struct Gateway;
+
+        fn not_here() -> Status {
+            Status::unimplemented("stand-in gateway")
+        }
+
+        #[tonic::async_trait]
+        impl EmbraApi for Gateway {
+            type ConverseStream = Pin<Box<dyn Stream<Item = Result<ConversationResponse, Status>> + Send>>;
+            async fn converse(&self, _: Request<Streaming<ConversationRequest>>) -> Result<Response<Self::ConverseStream>, Status> {
+                Err(not_here())
+            }
+            async fn list_sessions(&self, _: Request<ListSessionsRequest>) -> Result<Response<ListSessionsResponse>, Status> {
+                Err(not_here())
+            }
+            async fn create_session(&self, _: Request<CreateSessionRequest>) -> Result<Response<CreateSessionResponse>, Status> {
+                Err(not_here())
+            }
+            async fn switch_session(&self, _: Request<SwitchSessionRequest>) -> Result<Response<SwitchSessionResponse>, Status> {
+                Err(not_here())
+            }
+            async fn close_session(&self, _: Request<CloseSessionRequest>) -> Result<Response<CloseSessionResponse>, Status> {
+                Err(not_here())
+            }
+            async fn get_expression(&self, _: Request<GetExpressionRequest>) -> Result<Response<ExpressionState>, Status> {
+                Err(not_here())
+            }
+            type WatchActivityStream = Pin<Box<dyn Stream<Item = Result<ActivityFrame, Status>> + Send>>;
+            async fn watch_activity(&self, _: Request<WatchActivityRequest>) -> Result<Response<Self::WatchActivityStream>, Status> {
+                Err(not_here())
+            }
+            type WatchToolCallsStream = Pin<Box<dyn Stream<Item = Result<ToolCallRecord, Status>> + Send>>;
+            async fn watch_tool_calls(&self, _: Request<WatchToolCallsRequest>) -> Result<Response<Self::WatchToolCallsStream>, Status> {
+                Err(not_here())
+            }
+            async fn list_tool_calls(&self, _: Request<ListToolCallsRequest>) -> Result<Response<ListToolCallsResponse>, Status> {
+                Err(not_here())
+            }
+            async fn stop_turn(&self, _: Request<StopTurnRequest>) -> Result<Response<StopTurnResponse>, Status> {
+                Err(not_here())
+            }
+            async fn swarm_command(&self, _: Request<SwarmCommandRequest>) -> Result<Response<SwarmCommandResponse>, Status> {
+                Err(not_here())
+            }
+            async fn put_media(&self, _: Request<PutMediaRequest>) -> Result<Response<PutMediaResponse>, Status> {
+                Err(not_here())
+            }
+            async fn get_media(&self, _: Request<GetMediaRequest>) -> Result<Response<GetMediaResponse>, Status> {
+                Err(not_here())
+            }
+            async fn get_file(&self, _: Request<GetFileRequest>) -> Result<Response<GetFileResponse>, Status> {
+                Err(not_here())
+            }
+            async fn verify_soul(&self, _: Request<VerifySoulRequest>) -> Result<Response<VerifySoulResponse>, Status> {
+                Err(not_here())
+            }
+            async fn get_soul_status(&self, _: Request<GetSoulStatusRequest>) -> Result<Response<GetSoulStatusResponse>, Status> {
+                Err(not_here())
+            }
+            async fn get_version(&self, _: Request<GetVersionRequest>) -> Result<Response<GetVersionResponse>, Status> {
+                Ok(Response::new(GetVersionResponse { embraos_version: "0.0.0-stand-in".into(), ..Default::default() }))
+            }
+            async fn get_system_status(&self, _: Request<GetSystemStatusRequest>) -> Result<Response<GetSystemStatusResponse>, Status> {
+                let status = embra_common::proto::brain::GetSystemStatusResponse { services: [("llm-provider".to_string(), "up".to_string())].into(), ..Default::default() };
+                Ok(Response::new(GetSystemStatusResponse { payload: status.encode_to_vec() }))
+            }
+            async fn health_check(&self, _: Request<common::HealthCheckRequest>) -> Result<Response<common::HealthCheckResponse>, Status> {
+                Err(not_here())
+            }
+        }
     }
 }

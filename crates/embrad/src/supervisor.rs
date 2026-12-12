@@ -455,7 +455,7 @@ impl Supervisor {
                     // same process; the console's is the one that is
                     // waited for.
                     "--swarm-port".to_string(), "3346".to_string(),
-                    "--apid-addr".to_string(), "http://127.0.0.1:50000".to_string(),
+                    "--apid-addr".to_string(), "127.0.0.1:50000".to_string(),
                     "--trust-addr".to_string(), embra_common::tls::TRUST_ADDRESS.to_string(),
                     "--console-bin".to_string(), "/usr/bin/embra-console".to_string(),
                 ],
@@ -598,7 +598,7 @@ impl Supervisor {
                 name: "embra-console".to_string(),
                 binary: "/usr/bin/embra-console".to_string(),
                 args: vec![
-                    "--apid-addr".to_string(), "http://127.0.0.1:50000".to_string(),
+                    "--apid-addr".to_string(), "127.0.0.1:50000".to_string(),
                     "--device".to_string(), "/dev/ttyS0".to_string(),
                     "--columns".to_string(), term_cols.to_string(),
                     "--rows".to_string(), term_rows.to_string(),
@@ -3201,6 +3201,19 @@ mod launch_argument_tests {
             let Some(args) = supervisor.service_args(service) else { continue };
             let trust = args.windows(2).find(|w| w[0] == "--trust-addr").unwrap_or_else(|| panic!("{service} is told where trustd is"));
             assert_eq!(trust[1], "127.0.0.1:50001", "{service}");
+        }
+    }
+
+    /// The two consoles are told where the gateway answers as an address:
+    /// each reaches it over TLS under its own name, with its own certificate.
+    #[test]
+    fn the_consoles_are_told_the_gateways_address() {
+        for (line, service) in [("embra.web=1", "embra-web"), ("embra.tui=1", "embra-console")] {
+            let mut supervisor = Supervisor::with_cmdline(Cmdline::parse(line));
+            supervisor.register_services_with(false, false, Path::new("/nonexistent/embrad-test/drm"));
+            let args = supervisor.service_args(service).unwrap_or_else(|| panic!("{service} is registered under {line}"));
+            let gateway = args.windows(2).find(|w| w[0] == "--apid-addr").unwrap_or_else(|| panic!("{service} is told where the gateway is"));
+            assert_eq!(gateway[1], "127.0.0.1:50000", "{service}");
         }
     }
 

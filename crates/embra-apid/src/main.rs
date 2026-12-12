@@ -32,6 +32,14 @@ fn log_filter_from(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_DIRECTIVE))
 }
 
+/// The callers the gateway takes, by their certificates, in the handshake:
+/// the web console and the console.
+pub(crate) const CALLERS: &[&str] = &["embra-web", "embra-console"];
+
+fn gateway_callers() -> embra_common::tls::Callers {
+    embra_common::tls::Callers::Only(CALLERS.iter().map(|service| service.to_string()).collect())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // The subscriber never prints its own complaint: that is an eprintln!, a
@@ -47,34 +55,42 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // gRPC server: loopback unless `--grpc-bind` says otherwise
-    // (`ApidConfig::grpc_bind`).
-    let grpc_addr = config.grpc_listen().parse()?;
+    // (`ApidConfig::grpc_bind`), over TLS with the certificate the trust
+    // service mints for this service's name under `localhost`, and to the
+    // web console and the console alone (`CALLERS`): a caller that shows
+    // another certificate, or none, is refused in the handshake.
+    let grpc_addr: std::net::SocketAddr = config.grpc_listen().parse()?;
     let grpc_service = EmbraApiImpl::new(backends.clone());
+    let trust = embra_common::tls::Trust { address: config.trust_addr, ..embra_common::tls::Trust::os() };
+    let identity = embra_common::tls::own_identity(&trust, "embra-apid", embra_common::proto::trust::CertRole::Server)
+        .await
+        .map_err(|e| anyhow::anyhow!("the gateway has no certificate to serve with: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(grpc_addr).await?;
+    let connections = embra_common::tls::serving(listener, &trust.authority()?, &identity, gateway_callers())?;
 
     let grpc_handle = tokio::spawn(async move {
-        info!("gRPC server listening on {}", grpc_addr);
+        info!("gRPC server listening on {} over TLS, to {}", grpc_addr, CALLERS.join(" "));
         TonicServer::builder()
             .add_service(
                 // PutMedia requests from embra-web carry raw image bytes.
                 EmbraApiServer::new(grpc_service)
                     .max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES),
             )
-            .serve(grpc_addr)
+            .serve_with_incoming(connections)
             .await
             .expect("gRPC server failed");
     });
 
     // REST server: every interface, so that the build guides can check a
     // boot from the host through QEMU's forward of this port with
-    // `/health`. `/version` and `/status` answer this machine alone
-    // (`rest.rs`): the router is served with each connection's peer.
+    // `/health`, which is all it answers (`rest.rs`).
     let rest_addr: std::net::SocketAddr = format!("0.0.0.0:{}", config.rest_port).parse()?;
-    let rest_router = rest::build_router(backends.clone());
+    let rest_router = rest::build_router();
 
     let rest_handle = tokio::spawn(async move {
         info!("REST server listening on {}", rest_addr);
         let listener = tokio::net::TcpListener::bind(rest_addr).await.expect("REST bind failed");
-        axum::serve(listener, rest_router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        axum::serve(listener, rest_router)
             .await
             .expect("REST server failed");
     });
@@ -86,6 +102,40 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use embra_common::tls::test_support::{TestCa, Usage, caller_through, stand_in_service};
+    use embra_common::tls::{self, Identity};
+
+    /// The gateway takes the web console's certificate and the console's,
+    /// and no other caller's: the brain's, the swarm service's, its own, a
+    /// client with none, or the web console's under another CA. And the
+    /// gateway serves over TLS with these callers.
+    #[tokio::test]
+    async fn the_gateway_answers_the_web_console_and_the_console_and_no_other_caller() {
+        assert_eq!(super::CALLERS, ["embra-web", "embra-console"]);
+        let ca = TestCa::new();
+        let gateway = stand_in_service(&ca, "embra-apid", super::gateway_callers()).await;
+        let through = |identity: Option<Identity>| {
+            let config = tls::client_config(&ca.authority(), identity.as_ref(), tls::ALPN_H2).unwrap();
+            caller_through(tls::channel(config, gateway, "embra-apid", Some(std::time::Duration::from_secs(10))))
+        };
+        for caller in ["embra-web", "embra-console"] {
+            assert_eq!(through(Some(ca.service(caller, Usage::Client))).await.unwrap(), caller);
+        }
+        for other in ["embra-brain", "embra-swarmd", "embra-apid"] {
+            assert!(through(Some(ca.service(other, Usage::Client))).await.is_err(), "{other}");
+        }
+        assert!(through(None).await.is_err(), "no certificate");
+        assert!(through(Some(TestCa::new().service("embra-web", Usage::Client))).await.is_err(), "another CA's");
+        let code = include_str!("main.rs");
+        let code = code.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        assert!(code.contains("embra_common::tls::serving(listener, &trust.authority()?, &identity, gateway_callers())?;") && code.contains(".serve_with_incoming(connections)"), "main serves over TLS with the list");
+        assert!(code.contains("embra_common::tls::own_identity(&trust, \"embra-apid\", embra_common::proto::trust::CertRole::Server)"), "as itself, a server");
+        assert!(!code.contains(".serve(grpc_addr)"), "never in plain text");
+    }
 }
 
 #[cfg(test)]

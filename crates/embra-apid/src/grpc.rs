@@ -112,11 +112,12 @@ impl EmbraApi for EmbraApiImpl {
         &self,
         request: Request<Streaming<ConversationRequest>>,
     ) -> Result<Response<Self::ConverseStream>, Status> {
-        // The stream's open and close, with the peer (Embra #21): the
-        // console's exit code 3 is this close seen from its side.
-        let peer = request.remote_addr();
+        // The stream's open and close, with the service that opened it, as
+        // its certificate names it (Embra #21): the console's exit code 3
+        // is this close seen from its side.
+        let peer = embra_common::tls::Caller::of(&request).and_then(|caller| caller.service.clone());
         info!(peer = ?peer, "Converse stream opened");
-        struct CloseLog(Option<std::net::SocketAddr>);
+        struct CloseLog(Option<String>);
         impl Drop for CloseLog {
             fn drop(&mut self) {
                 info!(peer = ?self.0, "Converse stream closed");
@@ -238,6 +239,20 @@ impl EmbraApi for EmbraApiImpl {
             inner,
             |mut c, r| async move { c.list_tool_calls(r).await },
             |payload| ListToolCallsResponse { payload },
+        )
+        .await
+    }
+
+    /// The brain's status, carried as the brain's own message: the web
+    /// console's strip reads it here, as the service it is.
+    async fn get_system_status(
+        &self,
+        _request: Request<GetSystemStatusRequest>,
+    ) -> Result<Response<GetSystemStatusResponse>, Status> {
+        self.proxy_brain(
+            brain::GetSystemStatusRequest {},
+            |mut c, r| async move { c.get_system_status(r).await },
+            |payload| GetSystemStatusResponse { payload },
         )
         .await
     }
@@ -452,6 +467,19 @@ mod tests {
             .await
             .expect_err("no brain, no page");
         assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
+    /// The brain's status is the brain's, asked of it: with no brain the
+    /// gateway says the brain is away, and nothing else.
+    #[tokio::test]
+    async fn an_unreachable_brain_fails_the_status_with_unavailable() {
+        let backends = BackendConnections::new("127.0.0.1:1".parse().unwrap(), "127.0.0.1:1".parse().unwrap());
+        let err = EmbraApiImpl::new(backends)
+            .get_system_status(Request::new(GetSystemStatusRequest {}))
+            .await
+            .expect_err("no brain, no status");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err.message().starts_with("Brain service unavailable"), "{}", err.message());
     }
 }
 

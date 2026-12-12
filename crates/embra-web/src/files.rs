@@ -37,7 +37,7 @@ pub async fn api_file_get(State(st): State<AppState>, Path(path): Path<String>) 
     if !valid_offer_path(&path) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid file path '{path}'"));
     }
-    let mut client = match client(&st.apid_addr) {
+    let mut client = match client(&st.gateway) {
         Ok(c) => c,
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
     };

@@ -42,14 +42,15 @@ pub struct AppState {
     /// — handler returns `cpu_pct: null` then. `std::sync::Mutex` is safe:
     /// the critical section is parse+swap, never spans `.await`.
     pub cpu_snap: Arc<Mutex<Option<CpuSnapshot>>>,
-    /// Apid gRPC endpoint (e.g. `http://127.0.0.1:50000`). Each
-    /// `/ws/chat` connection opens its own tonic Channel against this
-    /// address — see `ws_chat::handle_chat_socket`.
+    /// The gateway (apid), reached over TLS under its own name as the web
+    /// console itself (`gateway.rs`). Each `/ws/chat` connection opens its
+    /// own channel to it — see `ws_chat::handle_chat_socket`.
     ///
-    /// apid is embra-web's only door to the brain: chat, sessions, stop and
-    /// media all go through it. The status pills look at other services
-    /// directly, to see whether they are up, and ask nothing of them.
-    pub apid_addr: String,
+    /// apid is embra-web's only door to the brain: chat, sessions, stop,
+    /// media, the version and the brain's status all go through it. The
+    /// status pills look at other services directly, to see whether they
+    /// are up, and ask nothing of them.
+    pub gateway: crate::gateway::Gateway,
     /// The brain's activity feed, subscribed once through apid and fanned
     /// out to every `/ws/activity` socket (`activity_feed.rs`).
     pub activity: ActivityFeed,
@@ -138,7 +139,14 @@ impl AppState {
             bridge,
             arbiter: Arbiter::new(),
             cpu_snap: Arc::new(Mutex::new(None)),
-            apid_addr: "http://127.0.0.1:1".to_string(),
+            // A certificate of a test CA, and nothing listening: every call
+            // to the gateway fails as one to an apid that is away does.
+            gateway: {
+                use embra_common::tls::test_support::{TestCa, Usage};
+                let ca = TestCa::new();
+                let config = embra_common::tls::client_config(&ca.authority(), Some(&ca.service("embra-web", Usage::Client)), embra_common::tls::ALPN_H2).unwrap();
+                crate::gateway::Gateway::with("127.0.0.1:1".parse().unwrap(), config)
+            },
             activity: ActivityFeed::new(),
             tools: ToolFeed::new(),
             gpus: crate::gpu_meter::GpuMeter::default(),

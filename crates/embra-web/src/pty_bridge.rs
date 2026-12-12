@@ -113,6 +113,7 @@ fn describe_exit(code: u32, signal: Option<&str>) -> String {
         2 => "code 2: embra-apid could not be reached".to_string(),
         3 => "code 3: the gateway ended the conversation stream".to_string(),
         4 => "code 4: the conversation stream failed".to_string(),
+        5 => "code 5: the console has no certificate of its own (embra-trustd gave it none)".to_string(),
         n => format!("code {n}"),
     }
 }
@@ -128,6 +129,7 @@ mod exit_line_tests {
         assert_eq!(describe_exit(2, None), "code 2: embra-apid could not be reached");
         assert_eq!(describe_exit(3, None), "code 3: the gateway ended the conversation stream");
         assert_eq!(describe_exit(4, None), "code 4: the conversation stream failed");
+        assert_eq!(describe_exit(5, None), "code 5: the console has no certificate of its own (embra-trustd gave it none)");
         assert!(describe_exit(1, None).starts_with("code 1: "));
         assert!(describe_exit(0, None).starts_with("code 0: "));
         assert_eq!(describe_exit(7, None), "code 7");
@@ -474,9 +476,9 @@ mod tests {
 
     #[test]
     fn console_command_carries_the_web_pty_environment() {
-        let cmd = console_command("/usr/bin/embra-console", "http://127.0.0.1:50000");
+        let cmd = console_command("/usr/bin/embra-console", "127.0.0.1:50000");
         let argv: Vec<_> = cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(argv, ["/usr/bin/embra-console", "--apid-addr", "http://127.0.0.1:50000"]);
+        assert_eq!(argv, ["/usr/bin/embra-console", "--apid-addr", "127.0.0.1:50000"]);
         let env = |k: &str| cmd.get_env(k).map(|v| v.to_string_lossy().into_owned());
         // The console's PTY-only behavior, its sixel pane and its color
         // depth all hang off these three.
@@ -489,7 +491,7 @@ mod tests {
     fn the_console_child_gets_no_access_token() {
         // Whatever embra-web's own environment holds, the child's has no
         // token: the builder is told to drop it.
-        let cmd = console_command("/usr/bin/embra-console", "http://127.0.0.1:50000");
+        let cmd = console_command("/usr/bin/embra-console", "127.0.0.1:50000");
         assert!(cmd.get_env(crate::access::TOKEN_ENV).is_none());
     }
 

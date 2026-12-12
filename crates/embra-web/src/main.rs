@@ -19,6 +19,7 @@ mod backups;
 mod ca;
 mod chat_bridge;
 mod files;
+mod gateway;
 mod gpu_meter;
 mod media;
 mod models;
@@ -92,6 +93,11 @@ async fn main() -> anyhow::Result<()> {
     let (server_config, leaf, asked) = tls::acquire(&trust).await?;
     tracing::info!("obtained serving cert from embra-trustd");
     tokio::spawn(tls::keep_current(trust.clone(), leaf, asked));
+    // The gateway, as the web console itself: the client certificate the
+    // trust service mints for the web console's token.
+    let gateway = gateway::Gateway::reach(cfg.apid_addr, &embra_common::tls::Trust { address: cfg.trust_addr, ..embra_common::tls::Trust::os() })
+        .await
+        .map_err(|e| anyhow::anyhow!("the web console has no certificate for the gateway: {e}"))?;
 
     // The access token (`access.rs`): embrad's, or one of our own on the
     // host. In the OS it is never logged; the boot banner shows it.
@@ -108,18 +114,18 @@ async fn main() -> anyhow::Result<()> {
 
     // One shared PTY + one embra-console child for the process lifetime;
     // arbiter governs which connected browser may type.
-    let bridge = PtyBridge::spawn(cfg.console_bin.clone(), cfg.apid_addr.clone());
+    let bridge = PtyBridge::spawn(cfg.console_bin.clone(), cfg.apid_addr.to_string());
     let state = AppState {
         bridge,
         arbiter: Arbiter::new(),
         cpu_snap: Arc::new(Mutex::new(None)),
-        apid_addr: cfg.apid_addr.clone(),
+        gateway: gateway.clone(),
         // One subscription to the brain's activity feed per process,
         // fanned out to every `/ws/activity` socket.
-        activity: ActivityFeed::spawn(cfg.apid_addr.clone()),
+        activity: ActivityFeed::spawn(gateway.clone()),
         // One subscription to the brain's tool-call feed per process, kept
         // as a backlog and fanned out to every `/ws/tools` socket.
-        tools: ToolFeed::spawn(cfg.apid_addr.clone()),
+        tools: ToolFeed::spawn(gateway),
         // The GPUs' readings for the status strip, every five seconds.
         gpus: gpu_meter::GpuMeter::spawn(),
         token,

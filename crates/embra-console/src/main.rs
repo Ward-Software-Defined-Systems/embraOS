@@ -75,6 +75,10 @@ mod exit_code {
     pub const CONVERSATION_ENDED: i32 = 3;
     /// The conversation stream failed with a status.
     pub const CONVERSATION_FAILED: i32 = 4;
+    /// The console has no certificate of its own: the trust service gave it
+    /// none for its token, or its token, the CA's copy or the trust service
+    /// could not be had. The gateway takes no console without one.
+    pub const NO_IDENTITY: i32 = 5;
 }
 
 /// Say why, and exit. The supervisor starts the console again. The reason
@@ -88,6 +92,13 @@ fn fail(code: i32, why: std::fmt::Arguments) -> ! {
     std::process::exit(code)
 }
 
+/// The console's own client configuration: the certificate the trust
+/// service mints for its token, under the machine's CA.
+async fn own_config(trust: &embra_common::tls::Trust) -> Result<std::sync::Arc<embra_common::tls::ClientTls>, embra_common::tls::TlsError> {
+    let identity = embra_common::tls::own_identity(trust, "embra-console", embra_common::proto::trust::CertRole::Client).await?;
+    embra_common::tls::client_config(&trust.authority()?, Some(&identity), embra_common::tls::ALPN_H2)
+}
+
 #[tokio::main]
 async fn main() {
     install_log();
@@ -95,15 +106,29 @@ async fn main() {
 
     // The flags come through the one parser of the services
     // (`embra_common::args`, #41); a flag without its value stops the console.
-    let flags = embra_common::args::Flags::parse(std::env::args().skip(1), &["--apid-addr", "--device", "--columns", "--rows"])
+    let flags = embra_common::args::Flags::parse(std::env::args().skip(1), &["--apid-addr", "--device", "--columns", "--rows", "--trust-addr", "--ca-cert", "--tokens-dir"])
         .unwrap_or_else(|e| panic!("{e}"));
-    let apid_addr = flags.value("--apid-addr").unwrap_or("http://127.0.0.1:50000").to_string();
+    let apid_addr: std::net::SocketAddr = flags.value("--apid-addr").map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 50000)), |v| v.parse().expect("Invalid --apid-addr"));
+    // Where the console asks for its own certificate: the OS's, as embrad
+    // writes it, in both of its lives (started by embrad, or as the web
+    // console's PTY child); the flags are for a test, and name paths alone.
+    let os = embra_common::tls::Trust::os();
+    let trust = embra_common::tls::Trust {
+        address: flags.value("--trust-addr").map_or(os.address, |v| v.parse().expect("Invalid --trust-addr")),
+        ca: flags.value("--ca-cert").map_or(os.ca.clone(), std::path::PathBuf::from),
+        tokens: flags.value("--tokens-dir").map_or(os.tokens.clone(), std::path::PathBuf::from),
+    };
     let device = flags.value("--device").map(str::to_string);
     let columns: Option<u16> = flags.value("--columns").and_then(|v| v.parse().ok());
     let rows: Option<u16> = flags.value("--rows").and_then(|v| v.parse().ok());
 
+    let config = match own_config(&trust).await {
+        Ok(config) => config,
+        Err(e) => fail(exit_code::NO_IDENTITY, format_args!("FATAL: the console has no certificate of its own: {e}")),
+    };
+
     say!("[embra-console]", "connecting to {}", apid_addr);
-    let client = match BrainClient::connect(&apid_addr).await {
+    let client = match BrainClient::connect(apid_addr, config.clone()).await {
         Ok(c) => {
             say!("[embra-console]", "connected");
             c
@@ -111,7 +136,7 @@ async fn main() {
         Err(e) => {
             say!("[embra-console]", "connect failed: {}, retrying...", e);
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            match BrainClient::connect(&apid_addr).await {
+            match BrainClient::connect(apid_addr, config.clone()).await {
                 Ok(c) => c,
                 Err(e2) => fail(exit_code::NO_GATEWAY, format_args!("FATAL: {e2}")),
             }

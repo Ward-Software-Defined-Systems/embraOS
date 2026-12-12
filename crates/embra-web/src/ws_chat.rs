@@ -40,7 +40,6 @@ use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Channel;
 
 use crate::arbiter::{Arbiter, ClientId};
 use crate::chat_bridge::{ChatAction, ClientMsg, Seat, ServerMsg, brain_to_server_msg, chat_action, role_msg};
@@ -108,23 +107,20 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
     let (mut sender, mut receiver) = socket.split();
     let mut ended = admission.clone();
 
-    // Parse the apid address into a tonic Endpoint up-front. Address
-    // shape is validated by the operator at boot, so a failure here
-    // means a misconfigured embrad — surface it as a single error frame.
-    let endpoint = match Channel::from_shared(st.apid_addr.clone()) {
-        Ok(e) => e,
+    // The channel to the gateway connects at its first call, which is the
+    // very next: `converse`. One that cannot be made is said as a single
+    // error frame.
+    let channel = match st.gateway.channel(None) {
+        Ok(channel) => channel,
         Err(e) => {
             let _ = sender
                 .send(Message::Text(
-                    json_err(&format!("invalid apid endpoint: {e}")).into(),
+                    json_err(&format!("no channel to the gateway: {e}")).into(),
                 ))
                 .await;
             return;
         }
     };
-    // `connect_lazy` defers the TCP handshake to the first RPC — fine
-    // here because the very next call is `converse`.
-    let channel = endpoint.connect_lazy();
     // Every hop that receives brain payloads takes the shared limit
     // (`media.rs` does the same): a `ToolExecution` carries a result of up
     // to 2 MiB and an uncapped input, and tonic's default is 4 MiB.

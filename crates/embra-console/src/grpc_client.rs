@@ -72,10 +72,10 @@ pub enum ConsoleEvent {
 }
 
 impl BrainClient {
-    pub async fn connect(addr: &str) -> anyhow::Result<Self> {
-        let channel = Channel::from_shared(addr.to_string())?
-            .connect()
-            .await?;
+    /// The gateway at `addr`, reached now over TLS under its own name,
+    /// with the client certificate `config` carries (the console's own).
+    pub async fn connect(addr: std::net::SocketAddr, config: std::sync::Arc<embra_common::tls::ClientTls>) -> anyhow::Result<Self> {
+        let channel = embra_common::tls::channel_now(config, addr, "embra-apid").await?;
         info!("Connected to embra-apid at {}", addr);
         Ok(Self {
             // GetMedia responses carry stored image bytes (≤ 12 MiB);

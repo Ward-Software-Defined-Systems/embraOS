@@ -23,22 +23,18 @@ use embra_common::proto::apid::embra_api_client::EmbraApiClient;
 use embra_common::proto::brain;
 use prost::Message as ProstMessage;
 use serde_json::{Value, json};
-use tonic::transport::Channel;
 
 use crate::state::AppState;
 
 pub async fn api_sessions_list(State(st): State<AppState>) -> Json<Value> {
-    match fetch_sessions(&st.apid_addr).await {
+    match fetch_sessions(&st.gateway).await {
         Ok(sessions) => Json(json!({ "sessions": sessions })),
         Err(e) => Json(json!({ "sessions": [], "error": e })),
     }
 }
 
-async fn fetch_sessions(apid_addr: &str) -> Result<Vec<Value>, String> {
-    let endpoint = Channel::from_shared(apid_addr.to_string())
-        .map_err(|e| format!("invalid apid endpoint: {e}"))?;
-    let channel = endpoint.connect_lazy();
-    let mut client = EmbraApiClient::new(channel);
+async fn fetch_sessions(gateway: &crate::gateway::Gateway) -> Result<Vec<Value>, String> {
+    let mut client = EmbraApiClient::new(gateway.channel(None)?);
 
     let response = client
         .list_sessions(ListSessionsRequest {})

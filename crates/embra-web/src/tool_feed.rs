@@ -14,7 +14,6 @@ use embra_common::proto::brain;
 use prost::Message as ProstMessage;
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
-use tonic::transport::Channel;
 
 use crate::activity_feed::{BACKOFF_BASE, next_backoff};
 use crate::tool_bridge::{ToolCall, ToolMsg, record_to_call};
@@ -59,10 +58,10 @@ impl Backlog {
 
 impl ToolFeed {
     /// Start the subscription task against apid and hand out the fan-out.
-    pub fn spawn(apid_addr: String) -> Self {
+    pub fn spawn(gateway: crate::gateway::Gateway) -> Self {
         let feed = Self::new();
         let runner = feed.clone();
-        tokio::spawn(async move { runner.run_forever(apid_addr).await });
+        tokio::spawn(async move { runner.run_forever(gateway).await });
         feed
     }
 
@@ -131,10 +130,10 @@ impl ToolFeed {
         }
     }
 
-    async fn run_forever(self, apid_addr: String) {
+    async fn run_forever(self, gateway: crate::gateway::Gateway) {
         let mut backoff = BACKOFF_BASE;
         loop {
-            let delivered = self.run_once(&apid_addr).await;
+            let delivered = self.run_once(&gateway).await;
             backoff = self.after_run(delivered, backoff);
             tokio::time::sleep(backoff).await;
         }
@@ -142,17 +141,17 @@ impl ToolFeed {
 
     /// One connection, until its stream ends. `true` when the RPC opened:
     /// the stream can stay silent for hours between calls.
-    async fn run_once(&self, apid_addr: &str) -> bool {
-        let endpoint = match Channel::from_shared(apid_addr.to_string()) {
-            Ok(e) => e,
+    async fn run_once(&self, gateway: &crate::gateway::Gateway) -> bool {
+        let channel = match gateway.channel(None) {
+            Ok(channel) => channel,
             Err(e) => {
-                tracing::error!(error = %e, "tool feed: invalid apid endpoint");
+                tracing::error!(error = %e, "tool feed: no channel to the gateway");
                 return false;
             }
         };
         // Every hop that receives brain payloads takes the shared limit;
         // a record is at most two 64 KiB sides, but the rule is uniform.
-        let mut client = EmbraApiClient::new(endpoint.connect_lazy())
+        let mut client = EmbraApiClient::new(channel)
             .max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
         let mut records = match client.watch_tool_calls(WatchToolCallsRequest {}).await {
             Ok(r) => r.into_inner(),

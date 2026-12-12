@@ -16,22 +16,18 @@ use embra_common::proto::apid::embra_api_client::EmbraApiClient;
 use embra_common::proto::brain;
 use prost::Message as ProstMessage;
 use serde_json::{Value, json};
-use tonic::transport::Channel;
 
 use crate::state::AppState;
 
 pub async fn api_stop(State(st): State<AppState>) -> Json<Value> {
-    match send_stop(&st.apid_addr).await {
+    match send_stop(&st.gateway).await {
         Ok(was_in_turn) => Json(json!({ "was_in_turn": was_in_turn })),
         Err(e) => Json(json!({ "was_in_turn": false, "error": e })),
     }
 }
 
-async fn send_stop(apid_addr: &str) -> Result<bool, String> {
-    let endpoint = Channel::from_shared(apid_addr.to_string())
-        .map_err(|e| format!("invalid apid endpoint: {e}"))?;
-    let channel = endpoint.connect_lazy();
-    let mut client = EmbraApiClient::new(channel);
+async fn send_stop(gateway: &crate::gateway::Gateway) -> Result<bool, String> {
+    let mut client = EmbraApiClient::new(gateway.channel(None)?);
 
     let response = client
         .stop_turn(StopTurnRequest {})

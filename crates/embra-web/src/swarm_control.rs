@@ -31,7 +31,6 @@ use embra_common::proto::apid::embra_api_client::EmbraApiClient;
 use embra_common::proto::brain;
 use embra_tools_core::swarm_page::{Answer, Ask};
 use prost::Message as _;
-use tonic::transport::Channel;
 
 use crate::state::AppState;
 
@@ -81,7 +80,7 @@ pub async fn api_swarm(State(st): State<AppState>, Json(ask): Json<Ask>) -> Resp
         tracing::info!(form = %form, "swarm request refused: another is being carried out");
         return answer(StatusCode::TOO_MANY_REQUESTS, false, BUSY, false);
     };
-    let asked = ask_brain(&st.apid_addr, into_proto(ask), CONTROL_TIMEOUT).await;
+    let asked = ask_brain(&st.gateway, into_proto(ask), CONTROL_TIMEOUT).await;
     match &asked {
         Ok(reply) => tracing::info!(form = %form, refused = reply.refused, started = reply.started, "swarm request answered"),
         Err(why) => tracing::warn!(form = %form, error = %why, "swarm request not answered"),
@@ -91,9 +90,9 @@ pub async fn api_swarm(State(st): State<AppState>, Json(ask): Json<Ask>) -> Resp
 
 /// The request to the brain, through apid. `Err` is the sentence the page
 /// shows when the brain could not be asked.
-async fn ask_brain(apid_addr: &str, request: brain::SwarmCommandRequest, within: Duration) -> Result<brain::SwarmCommandResponse, String> {
-    let endpoint = Channel::from_shared(apid_addr.to_string()).map_err(|e| format!("The web console's gateway address does not read ({e}). Nothing was asked."))?;
-    let mut client = EmbraApiClient::new(endpoint.connect_lazy());
+async fn ask_brain(gateway: &crate::gateway::Gateway, request: brain::SwarmCommandRequest, within: Duration) -> Result<brain::SwarmCommandResponse, String> {
+    let channel = gateway.channel(None).map_err(|e| format!("The web console cannot reach its gateway ({e}). Nothing was asked."))?;
+    let mut client = EmbraApiClient::new(channel);
     let call = client.swarm_command(apid::SwarmCommandRequest { payload: request.encode_to_vec() });
     let response = match tokio::time::timeout(within, call).await {
         Err(_) => return Err(format!("The intelligence did not answer within {} seconds. What was asked may still be carried out: the page shows where the swarm stands.", within.as_secs())),

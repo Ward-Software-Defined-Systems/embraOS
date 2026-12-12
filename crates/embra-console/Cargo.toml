@@ -36,3 +36,5 @@ libc = "0.2"
 [dev-dependencies]
 # `tests/exits_on_failure.rs` alone.
 futures = "0.3"
+# A stand-in trust service and the gateway's TLS (`embra_common::tls::test_support`).
+embra-common = { workspace = true, features = ["test-support"] }

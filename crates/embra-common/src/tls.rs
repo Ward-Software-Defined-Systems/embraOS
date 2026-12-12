@@ -43,6 +43,10 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::proto::trust::{CertRole, GenerateCertRequest};
 
+/// A client's configuration, as [`client_config`] makes it: the one type of
+/// rustls a service names when it holds one.
+pub use rustls::ClientConfig as ClientTls;
+
 /// How long a handshake may take before the connection is closed: one
 /// that stalls holds up no other caller, each running by itself.
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
@@ -474,16 +478,50 @@ pub async fn connect(config: Arc<ClientConfig>, address: SocketAddr, service: &s
 /// dials the address. `request_within` bounds each request (a stream's
 /// first answer for a stream).
 pub fn channel(config: Arc<ClientConfig>, address: SocketAddr, service: &str, request_within: Option<Duration>) -> Channel {
-    let service_name = service.to_string();
-    let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
-        let (config, service_name) = (config.clone(), service_name.clone());
-        async move { connect(config, address, &service_name).await.map(hyper_util::rt::TokioIo::new) }
-    });
+    let (endpoint, connector) = endpoint_to(config, address, service, request_within);
+    endpoint.connect_with_connector_lazy(connector)
+}
+
+/// [`channel`], connected now: a service that cannot be reached, or whose
+/// handshake fails on this side, is an error here rather than at the first
+/// call. (A server that refuses this side's certificate says so at the
+/// first call: in TLS 1.3 it judges it after the client has finished.)
+pub async fn channel_now(config: Arc<ClientConfig>, address: SocketAddr, service: &str) -> Result<Channel, tonic::transport::Error> {
+    let (endpoint, connector) = endpoint_to(config, address, service, None);
+    endpoint.connect_with_connector(connector).await
+}
+
+/// The connector of a channel: it dials `address` and verifies the
+/// service's own name ([`connect`]).
+#[derive(Clone)]
+struct Dial {
+    config: Arc<ClientConfig>,
+    address: SocketAddr,
+    service: Arc<str>,
+}
+
+impl tower::Service<tonic::codegen::http::Uri> for Dial {
+    type Response = hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<TcpStream>>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn std::future::Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: tonic::codegen::http::Uri) -> Self::Future {
+        let (config, address, service) = (self.config.clone(), self.address, self.service.clone());
+        Box::pin(async move { connect(config, address, &service).await.map(hyper_util::rt::TokioIo::new) })
+    }
+}
+
+/// The endpoint that names `service`, and its connector.
+fn endpoint_to(config: Arc<ClientConfig>, address: SocketAddr, service: &str, request_within: Option<Duration>) -> (Endpoint, Dial) {
     let mut endpoint = Endpoint::from_shared(format!("http://{}", name_of(service))).expect("a service's URI");
     if let Some(within) = request_within {
         endpoint = endpoint.timeout(within);
     }
-    endpoint.connect_with_connector_lazy(connector)
+    (endpoint, Dial { config, address, service: Arc::from(service) })
 }
 
 /// A channel to the trust service at `address`, whose own name is verified
