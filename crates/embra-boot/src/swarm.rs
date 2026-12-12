@@ -12,7 +12,7 @@
 //! and what embrad made of the service, which the brain and the web console
 //! read.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use crate::net::Card;
@@ -75,10 +75,9 @@ pub const LOOPBACK_PORT: u16 = 50003;
 /// The members an epoch has at most.
 pub const MAX_MEMBERS: usize = 16;
 
-/// The service's loopback address as a client dials it.
-pub fn loopback_url() -> String {
-    format!("http://127.0.0.1:{LOOPBACK_PORT}")
-}
+/// The service's loopback address as a client dials it, over TLS under the
+/// service's own name (`embra_common::tls`).
+pub const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, LOOPBACK_PORT));
 
 /// An address as the swarm's messages carry it: four bytes or sixteen.
 pub fn ip_of(bytes: &[u8]) -> Option<IpAddr> {
@@ -511,7 +510,7 @@ mod tests {
         assert_eq!(BUS_GROUP_V4.to_string(), "239.255.33.46");
         assert!(BUS_GROUP_V4.is_multicast() && BUS_GROUP_V4.octets()[..2] == [239, 255], "the IPv4 Local Scope");
         assert_eq!(BUS_GROUP_V6.to_string(), "ff12::8000:3346");
-        assert_eq!(loopback_url(), "http://127.0.0.1:50003");
+        assert_eq!(LOOPBACK.to_string(), "127.0.0.1:50003");
         assert_eq!(SERVICE_ID, 3346);
     }
 

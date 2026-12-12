@@ -66,14 +66,17 @@ fn bound_or_on_ipv4<T>(bind: IpAddr, port: u16, listen: impl Fn(SocketAddr) -> s
     }
 }
 
-/// Runs the service on these two sockets: links on the first, the
-/// loopback gRPC on the second.
-async fn serve(config: Config, links: TcpListener, grpc: TcpListener, leaf: LeafFrom, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
+/// The loopback gRPC's connections, each over TLS and naming its caller
+/// (`embra_common::tls::serving`).
+type Loopback = tokio_stream::wrappers::ReceiverStream<std::io::Result<embra_common::tls::Accepted>>;
+
+/// Runs the service on these two: links on the socket, the loopback gRPC on
+/// its connections.
+async fn serve(config: Config, links: TcpListener, grpc: Loopback, leaf: LeafFrom, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
     let inputs = mpsc::channel(1024);
     let service = service::Service::new(inputs.0.clone(), mdns);
     tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc);
-        if let Err(e) = Server::builder().add_service(SwarmServiceServer::new(service)).serve_with_incoming(incoming).await {
+        if let Err(e) = Server::builder().add_service(SwarmServiceServer::new(service)).serve_with_incoming(grpc).await {
             tracing::error!(error = %e, "the loopback service ended");
         }
     });
@@ -82,17 +85,16 @@ async fn serve(config: Config, links: TcpListener, grpc: TcpListener, leaf: Leaf
 
 /// The service with the swarm off: its loopback gRPC alone, for mDNS's
 /// word in its health. No link is taken, no bus is joined, nothing is
-/// stored and no certificate is asked for.
-async fn serve_mdns_alone(grpc: TcpListener, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc);
-    Server::builder().add_service(SwarmServiceServer::new(service::Service::mdns_alone(mdns))).serve_with_incoming(incoming).await?;
+/// stored and no certificate for the links is asked for.
+async fn serve_mdns_alone(grpc: Loopback, mdns: watch::Receiver<Option<mdns::sockets::Says>>) -> anyhow::Result<()> {
+    Server::builder().add_service(SwarmServiceServer::new(service::Service::mdns_alone(mdns))).serve_with_incoming(grpc).await?;
     Ok(())
 }
 
 /// The service as its flags say: the swarm's (links, bus, store) when it is
 /// on, the loopback gRPC alone when it is off, and mDNS's responder beside
 /// either while it has a name. A stop takes the responder's records back.
-async fn run(config: Config, grpc: TcpListener, leaf: LeafFrom, stopping: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
+async fn run(config: Config, grpc: Loopback, leaf: LeafFrom, stopping: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
     let (says, mdns_says) = watch::channel(None);
     let (stop, stopped) = watch::channel(false);
     let responder = config.mdns.clone().map(|mdns| {
@@ -129,6 +131,16 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_args();
     info!(swarm = config.swarm, mdns = %config.mdns.as_ref().map_or("off", |mdns| mdns.name.as_str()), grpc = %config.grpc, "embra-swarmd starting");
     let grpc = TcpListener::bind(config.grpc).await?;
+    // The loopback over TLS, with the certificate the trust service mints
+    // for this service's name under `localhost` for its token: to the brain
+    // and the web console by their certificates, and to a caller without
+    // one for the service's health alone (`service::may_ask`). Asked first,
+    // the swarm on or off: no connection is taken before it is held.
+    let trust = embra_common::tls::Trust { address: config.trust_addr, ..embra_common::tls::Trust::os() };
+    let identity = embra_common::tls::own_identity(&trust, embra_boot::swarm::SERVICE_NAME, embra_common::proto::trust::CertRole::Server)
+        .await
+        .map_err(|e| anyhow::anyhow!("the swarm service has no certificate for its loopback: {e}"))?;
+    let grpc = embra_common::tls::serving(grpc, &trust.authority()?, &identity, service::loopback_callers())?;
     let leaf = LeafFrom::Trustd(trust::Link::at(config.trust_addr));
     // embrad's stop is SIGTERM: the responder's records are taken back first.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -208,6 +220,10 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let leaf = Arc::new(leaf);
             let data_dir = dir.clone();
+            // The loopback over TLS under a CA of the test's own; the test is
+            // the brain.
+            let loopback = embra_common::tls::test_support::TestCa::new();
+            let (authority, served_as) = (loopback.authority(), loopback.service("embra-swarmd", embra_common::tls::test_support::Usage::Server));
             // The sockets are the service's runtime's: bound on it.
             let bound = runtime.spawn(async move {
                 // A port that was the service's a moment ago is free again soon.
@@ -222,6 +238,7 @@ mod tests {
                 let links = links.unwrap();
                 let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
                 let (link_port, grpc_at) = (links.local_addr().unwrap().port(), grpc.local_addr().unwrap());
+                let grpc = embra_common::tls::serving(grpc, &authority, &served_as, crate::service::loopback_callers()).unwrap();
                 let config = Config {
                     swarm: true,
                     mdns: None,
@@ -241,7 +258,8 @@ mod tests {
                 (link_port, grpc_at)
             });
             let (link_port, grpc_at): (u16, SocketAddr) = bound.await.unwrap();
-            let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");
+            let brain = embra_common::tls::client_config(&loopback.authority(), Some(&loopback.service("embra-brain", embra_common::tls::test_support::Usage::Client)), embra_common::tls::ALPN_H2).unwrap();
+            let mut client = SwarmServiceClient::new(embra_common::tls::channel_now(brain, grpc_at, "embra-swarmd").await.expect("the loopback service answers"));
             // The brain attaches: its instance's name and its soul's seal.
             let (up, ups) = mpsc::channel(64);
             let hello = BrainHello { instance: name.to_string(), soul_sha256: vec![name.len() as u8; 32], release: "0.33.0".to_string(), known: Vec::new(), epoch_open };
@@ -645,6 +663,20 @@ mod tests {
         assert_eq!((after.phase, after.invitations.len()), (Phase::Idle as i32, 0), "nothing is formed");
     }
 
+    /// The service's own start serves its loopback over TLS to its callers,
+    /// with the certificate the trust service mints for its name under
+    /// `localhost`, asked before anything is run: the swarm on or off.
+    #[test]
+    fn the_loopback_port_is_served_over_tls_to_its_callers_once_its_certificate_is_held() {
+        let code = include_str!("main.rs");
+        let main = &code[code.find("async fn main()").unwrap()..];
+        let main = &main[..main.find("\n}\n").unwrap()];
+        let identity = main.find("embra_common::tls::own_identity(&trust, embra_boot::swarm::SERVICE_NAME, embra_common::proto::trust::CertRole::Server)").expect("its own certificate, a server's");
+        let served = main.find("let grpc = embra_common::tls::serving(grpc, &trust.authority()?, &identity, service::loopback_callers())?;").expect("over TLS, to its callers");
+        let run = main.find("run(config, grpc, leaf").expect("the service");
+        assert!(identity < served && served < run);
+    }
+
     /// With the swarm off the service answers for mDNS alone: it takes no
     /// link (the links' port stays free), stores nothing (no directory is
     /// made), joins no bus and asks for no certificate (the swarm's loop,
@@ -659,6 +691,8 @@ mod tests {
         drop(free);
         let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let grpc_at = grpc.local_addr().unwrap();
+        let loopback = embra_common::tls::test_support::TestCa::new();
+        let grpc = embra_common::tls::serving(grpc, &loopback.authority(), &loopback.service("embra-swarmd", embra_common::tls::test_support::Usage::Server), crate::service::loopback_callers()).unwrap();
         let config = Config {
             swarm: false,
             mdns: None,
@@ -677,13 +711,32 @@ mod tests {
         let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd(trust::Link::at("127.0.0.1:1".parse().unwrap())), async move {
             let _ = stopped.await;
         }));
-        let mut client = SwarmServiceClient::connect(format!("http://{grpc_at}")).await.expect("the loopback service answers");
+        let as_service = |service: Option<&str>| {
+            let identity = service.map(|service| loopback.service(service, embra_common::tls::test_support::Usage::Client));
+            let config = embra_common::tls::client_config(&loopback.authority(), identity.as_ref(), embra_common::tls::ALPN_H2).unwrap();
+            SwarmServiceClient::new(embra_common::tls::channel(config, grpc_at, "embra-swarmd", Some(WITHIN)))
+        };
+        let mut client = as_service(Some("embra-brain"));
         let refused = client.status(StatusRequest {}).await.unwrap_err();
         assert_eq!((refused.code(), refused.message()), (tonic::Code::FailedPrecondition, crate::service::SWARM_OFF));
         assert_eq!(client.control(ControlRequest { control: Some(Control::Open(true)) }).await.unwrap_err().message(), crate::service::SWARM_OFF);
         let health = client.health_check(embra_common::proto::common::HealthCheckRequest {}).await.unwrap().into_inner();
         assert_eq!(health.details.get("phase").map(String::as_str), Some("off"));
         assert!(!health.details.contains_key("mdns"), "no responder: no word of it");
+        // Over its TLS, by the caller's certificate: the web console watches
+        // and asks its health, a caller without one (embrad) its health
+        // alone, and another service is refused in the handshake.
+        let mut web = as_service(Some("embra-web"));
+        assert_eq!(web.status(StatusRequest {}).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(web.control(ControlRequest { control: Some(Control::Open(true)) }).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(web.watch(WatchRequest {}).await.err().map(|refused| refused.message().to_string()).as_deref(), Some(crate::service::SWARM_OFF), "past the rule, the swarm is off");
+        assert!(web.health_check(embra_common::proto::common::HealthCheckRequest {}).await.is_ok());
+        let mut embrad = as_service(None);
+        assert!(embrad.health_check(embra_common::proto::common::HealthCheckRequest {}).await.is_ok(), "embrad's look");
+        assert_eq!(embrad.status(StatusRequest {}).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(embrad.watch(WatchRequest {}).await.err().map(|refused| refused.code()), Some(tonic::Code::PermissionDenied));
+        let mut console = as_service(Some("embra-console"));
+        assert!(console.health_check(embra_common::proto::common::HealthCheckRequest {}).await.is_err(), "not on the list: refused in the handshake");
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await.is_ok(), "no link was taken on its port");
         assert!(!dir.exists(), "nothing was stored");
         stop.send(()).unwrap();

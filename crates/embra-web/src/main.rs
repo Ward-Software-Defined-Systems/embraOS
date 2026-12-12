@@ -93,11 +93,13 @@ async fn main() -> anyhow::Result<()> {
     let (server_config, leaf, asked) = tls::acquire(&trust).await?;
     tracing::info!("obtained serving cert from embra-trustd");
     tokio::spawn(tls::keep_current(trust.clone(), leaf, asked));
-    // The gateway, as the web console itself: the client certificate the
-    // trust service mints for the web console's token.
-    let gateway = gateway::Gateway::reach(cfg.apid_addr, &embra_common::tls::Trust { address: cfg.trust_addr, ..embra_common::tls::Trust::os() })
+    // The gateway and the swarm service's loopback, as the web console
+    // itself: the client certificate the trust service mints for the web
+    // console's token.
+    let web_tls = gateway::web_tls(&embra_common::tls::Trust { address: cfg.trust_addr, ..embra_common::tls::Trust::os() })
         .await
-        .map_err(|e| anyhow::anyhow!("the web console has no certificate for the gateway: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("the web console has no certificate of its own for the services: {e}"))?;
+    let gateway = gateway::Gateway::with(cfg.apid_addr, web_tls.clone());
 
     // The access token (`access.rs`): embrad's, or one of our own on the
     // host. In the OS it is never logged; the boot banner shows it.
@@ -148,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         // One subscription to the swarm service's watch stream per
         // process, folded and fanned out to every `/ws/swarm` socket. It
         // dials nothing while embrad's record says the swarm is off.
-        swarm: swarm_feed::SwarmFeed::spawn(cfg.swarmd_addr.clone(), Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH))),
+        swarm: swarm_feed::SwarmFeed::spawn(swarm_feed::SwarmdAt { addr: cfg.swarmd_addr, tls: web_tls }, Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH))),
         swarm_control: Arc::new(tokio::sync::Mutex::new(())),
     };
     tokio::spawn(login::keep(state.login.clone()));

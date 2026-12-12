@@ -87,8 +87,12 @@ pub(crate) type WhoAmI = Arc<dyn Fn() -> futures::future::BoxFuture<'static, Opt
 /// test names its own.
 #[derive(Clone)]
 pub(crate) struct Env {
-    /// The service's loopback address, as a client dials it.
-    pub addr: String,
+    /// The service's loopback address, which a client dials over TLS under
+    /// the service's own name.
+    pub addr: std::net::SocketAddr,
+    /// Where the brain asks the trust service for its own client
+    /// certificate, which the service's loopback asks of it.
+    pub trust: embra_common::tls::Trust,
     /// embrad's record of the service.
     pub status: PathBuf,
     /// The machines this instance was paired with, on STATE.
@@ -101,7 +105,8 @@ pub(crate) struct Env {
 impl Env {
     pub(crate) fn in_force(addr: Option<&str>, me: WhoAmI) -> Self {
         Env {
-            addr: addr.map_or_else(embra_boot::swarm::loopback_url, str::to_string),
+            addr: addr.map_or(embra_boot::swarm::LOOPBACK, |addr| addr.parse().expect("--swarmd-addr is an address and a port")),
+            trust: embra_common::tls::Trust::os(),
             status: PathBuf::from(embra_boot::swarm::STATUS_PATH),
             known: PathBuf::from(embra_boot::swarm::KNOWN_PATH),
             rest: Duration::from_secs(2),
@@ -137,11 +142,18 @@ fn report(hub: &Hub) -> wire::BrainReport {
     wire::BrainReport { state: if hub.in_turn() { wire::BrainState::Turn } else { wire::BrainState::Idle } as i32, paused: hub.paused_here(), turns_this_hour: used }
 }
 
+/// The brain's own client configuration for the swarm service's loopback:
+/// the certificate the trust service mints for the brain's token.
+async fn own_tls(trust: &embra_common::tls::Trust) -> Result<Arc<embra_common::tls::ClientTls>, embra_common::tls::TlsError> {
+    let identity = embra_common::tls::own_identity(trust, "embra-brain", embra_common::proto::trust::CertRole::Client).await?;
+    embra_common::tls::client_config(&trust.authority()?, Some(&identity), embra_common::tls::ALPN_H2)
+}
+
 /// One stream to the service, from its dial to its end. `Ok`: it was up
 /// and ended; `Err`: it never came up, and why.
-async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
-    let endpoint = tonic::transport::Endpoint::from_shared(env.addr.clone()).map_err(|e| format!("{}: {e}", env.addr))?.connect_timeout(DIAL_TIMEOUT);
-    let channel = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect()).await.map_err(|_| "it does not answer".to_string())?.map_err(|e| format!("{e}"))?;
+async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me, tls: Arc<embra_common::tls::ClientTls>) -> Result<(), String> {
+    let dialled = embra_common::tls::channel_now(tls, env.addr, embra_boot::swarm::SERVICE_NAME);
+    let channel = tokio::time::timeout(DIAL_TIMEOUT, dialled).await.map_err(|_| "it does not answer".to_string())?.map_err(|e| format!("{e}"))?;
     let client = SwarmServiceClient::new(channel).max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
     let (up, up_rx) = mpsc::channel(UP_QUEUE);
     // The greeting is the stream's first message.
@@ -218,6 +230,8 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me) -> Result<(), String> {
 pub(crate) async fn keep(hub: Arc<Hub>, env: Env) {
     // The first failed dial of a run of them is said, and the recovery once.
     let mut failing = false;
+    // The brain's own client certificate, asked once and kept.
+    let mut tls: Option<Arc<embra_common::tls::ClientTls>> = None;
     loop {
         let status = match embra_boot::swarm::read_status(&env.status) {
             Ok(status) => status,
@@ -226,7 +240,14 @@ pub(crate) async fn keep(hub: Arc<Hub>, env: Env) {
         let coming = status.as_ref().is_none_or(|status| status.state.is_coming());
         hub.set_status(status);
         if coming && let Some(me) = (env.me)().await {
-            match stream(&hub, &env, &me).await {
+            if tls.is_none() {
+                tls = own_tls(&env.trust).await.inspect_err(|why| warn!("swarm: the brain has no certificate for the swarm service ({why}); it is asked again")).ok();
+            }
+            let streamed = match &tls {
+                Some(tls) => stream(&hub, &env, &me, tls.clone()).await,
+                None => Err("the brain has no certificate for it".to_string()),
+            };
+            match streamed {
                 Ok(()) => {
                     if failing {
                         info!("swarm: the swarm service answers again");
@@ -377,15 +398,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let status_path = dir.join("swarm-status");
+        // The brain's certificate from a trust service of the test's, for the
+        // token written here; the stand-in serves over TLS under its CA and
+        // takes the brain.
+        let token = "0123456789abcdef0123456789abcdef";
+        let trust = embra_common::tls::test_support::StandInTrust::start(embra_common::tls::test_support::TestCa::new(), &dir, &[("embra-brain", token)]).await;
+        std::fs::write(dir.join("embra-brain.token"), format!("{token}\n")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let connections = embra_common::tls::serving(listener, &trust.ca.authority(), &trust.ca.service("embra-swarmd", embra_common::tls::test_support::Usage::Server), embra_common::tls::Callers::OneOfOrNone(vec!["embra-brain".into(), "embra-web".into()])).unwrap();
         let service = Arc::new(Service::default());
-        let server = tokio::spawn(tonic::transport::Server::builder().add_service(SwarmServiceServer::new(Served(service.clone()))).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        let server = tokio::spawn(tonic::transport::Server::builder().add_service(SwarmServiceServer::new(Served(service.clone()))).serve_with_incoming(connections));
 
         let sealed = Arc::new(Mutex::new(None::<Me>));
         let who = sealed.clone();
         let env = Env {
-            addr: format!("http://{addr}"),
+            addr,
+            trust: trust.trust(&dir),
             status: status_path.clone(),
             known: dir.join("state/swarm/known"),
             rest: Duration::from_millis(20),
@@ -466,6 +495,11 @@ mod tests {
         embra_boot::swarm::write_status(&status_path, &Status::of(ServiceState::Off)).unwrap();
         until(&hub, &service, "the standing says switched off", || hub.standing() == Standing::Off(Off::Switched)).await;
 
+        // The brain asked for its client certificate once, with its token, and
+        // kept it across the break.
+        let asked = trust.asked();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!((asked[0].service.as_str(), asked[0].role, asked[0].token.as_deref()), ("embra-brain", embra_common::proto::trust::CertRole::Client, Some(token)));
         kept.abort();
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -482,7 +516,8 @@ mod tests {
         let dialled = Arc::new(Mutex::new(0u32));
         let count = dialled.clone();
         let env = Env {
-            addr: "http://127.0.0.1:9".into(),
+            addr: "127.0.0.1:9".parse().unwrap(),
+            trust: embra_common::tls::Trust::os(),
             status: dir.join("swarm-status"),
             known: dir.join("known"),
             rest: Duration::from_millis(10),
@@ -502,6 +537,12 @@ mod tests {
         .await
         .expect("the standing says why");
         assert_eq!(*dialled.lock().unwrap(), 0, "nobody is asked who this instance is, and nobody is dialled");
+        // The machine's: the contract's loopback address unless the brain is
+        // told another, and the trust service where embrad writes it.
+        let me: WhoAmI = Arc::new(|| Box::pin(async { None }));
+        let os = Env::in_force(None, me.clone());
+        assert_eq!((os.addr, os.trust.ca), (embra_boot::swarm::LOOPBACK, std::path::PathBuf::from(embra_common::tls::CA_PATH)));
+        assert_eq!(Env::in_force(Some("127.0.0.5:7"), me).addr.to_string(), "127.0.0.5:7");
         kept.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

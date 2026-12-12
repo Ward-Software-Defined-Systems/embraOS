@@ -24,7 +24,6 @@ use embra_common::proto::swarm::swarm_service_client::SwarmServiceClient;
 use embra_tools_core::swarm::{Feed, REASON_MAX, SwarmMsg, shown};
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
-use tonic::transport::Channel;
 
 use crate::activity_feed::{BACKOFF_BASE, FEED_CAPACITY, FIRST_SNAPSHOT_WINDOW, next_backoff};
 use crate::swarm_bridge::{Here, frame_to_msg};
@@ -63,13 +62,22 @@ fn switched_off(says: &SwarmMsg) -> bool {
     matches!(says, SwarmMsg::Offline { service, .. } if matches!(service.as_str(), "off" | "disabled"))
 }
 
+/// Where the swarm service answers, and what the web console shows it: its
+/// loopback address, dialled over TLS under the service's own name, and
+/// the web console's own client certificate, which it asks of a caller.
+#[derive(Clone)]
+pub struct SwarmdAt {
+    pub addr: std::net::SocketAddr,
+    pub tls: Arc<embra_common::tls::ClientTls>,
+}
+
 impl SwarmFeed {
     /// Start the subscription task against the swarm service and hand
     /// out the fan-out.
-    pub fn spawn(swarmd_addr: String, status: Arc<Path>) -> Self {
+    pub fn spawn(swarmd: SwarmdAt, status: Arc<Path>) -> Self {
         let feed = Self::new(Here::machine);
         let runner = feed.clone();
-        tokio::spawn(async move { runner.run_forever(swarmd_addr, status).await });
+        tokio::spawn(async move { runner.run_forever(swarmd, status).await });
         feed
     }
 
@@ -121,10 +129,10 @@ impl SwarmFeed {
         }
     }
 
-    async fn run_forever(self, swarmd_addr: String, status: Arc<Path>) {
+    async fn run_forever(self, swarmd: SwarmdAt, status: Arc<Path>) {
         let mut wait = BACKOFF_BASE;
         loop {
-            wait = self.step(&swarmd_addr, &status, wait).await;
+            wait = self.step(&swarmd, &status, wait).await;
             tokio::time::sleep(wait).await;
         }
     }
@@ -137,31 +145,25 @@ impl SwarmFeed {
     /// is run to its end, and what the machine says then is said: after
     /// one that delivered a snapshot the next comes soon, after one that
     /// did not the wait doubles.
-    async fn step(&self, swarmd_addr: &str, status: &Path, waited: Duration) -> Duration {
+    async fn step(&self, swarmd: &SwarmdAt, status: &Path, waited: Duration) -> Duration {
         let says = machine_says(status);
         if switched_off(&says) {
             self.publish(says);
             return BACKOFF_BASE;
         }
-        let delivered = self.run_once(swarmd_addr).await;
+        let delivered = self.run_once(swarmd).await;
         self.publish(machine_says(status));
         if delivered { BACKOFF_BASE } else { next_backoff(waited) }
     }
 
     /// One connection, until its stream ends. `true` when it delivered a
     /// snapshot.
-    async fn run_once(&self, swarmd_addr: &str) -> bool {
-        let endpoint = match Channel::from_shared(swarmd_addr.to_string()) {
-            Ok(endpoint) => endpoint,
-            Err(e) => {
-                tracing::error!(error = %e, "swarm feed: invalid swarm service endpoint");
-                return false;
-            }
-        };
+    async fn run_once(&self, swarmd: &SwarmdAt) -> bool {
+        let channel = embra_common::tls::channel(swarmd.tls.clone(), swarmd.addr, embra_boot::swarm::SERVICE_NAME, None);
         // The limit the brain's client of the same service takes: a
         // snapshot holds the charter with its members' certificates and
         // the first bytes of the newest entries.
-        let mut client = SwarmServiceClient::new(endpoint.connect_lazy()).max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
+        let mut client = SwarmServiceClient::new(channel).max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
         let frames = match client.watch(wire::WatchRequest {}).await {
             Ok(response) => response.into_inner(),
             Err(e) => {
@@ -420,20 +422,25 @@ mod tests {
         let status = scratch("step");
         let served = Watched::default();
         *served.frames.lock().unwrap() = vec![snapshot_frame(41), can_frame(42, "resume")];
+        // Over TLS under a CA of the test's own, the web console showing its
+        // own certificate, as the swarm service's loopback asks of it.
+        let ca = embra_common::tls::test_support::TestCa::new();
+        let tls = embra_common::tls::client_config(&ca.authority(), Some(&ca.service("embra-web", embra_common::tls::test_support::Usage::Client)), embra_common::tls::ALPN_H2).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let addr = SwarmdAt { addr: listener.local_addr().unwrap(), tls: tls.clone() };
+        let connections = embra_common::tls::serving(listener, &ca.authority(), &ca.service("embra-swarmd", embra_common::tls::test_support::Usage::Server), embra_common::tls::Callers::OneOfOrNone(vec!["embra-brain".into(), "embra-web".into()])).unwrap();
         let service = wire::swarm_service_server::SwarmServiceServer::new(served.clone());
-        let server = tokio::spawn(tonic::transport::Server::builder().add_service(service).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        let server = tokio::spawn(tonic::transport::Server::builder().add_service(service).serve_with_incoming(connections));
         // A port nothing listens on: taken once, and given back.
         let nobody = {
             let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            format!("http://{}", taken.local_addr().unwrap())
+            SwarmdAt { addr: taken.local_addr().unwrap(), tls }
         };
         let asked = || served.asked.load(std::sync::atomic::Ordering::SeqCst);
         let feed = SwarmFeed::new(one_lease);
         let (_first, mut rx) = feed.subscribe();
         let mut sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|text| json(&text)).collect::<Vec<_>>();
-        let step = |addr: String, waited: Duration| {
+        let step = |addr: SwarmdAt, waited: Duration| {
             let (feed, status) = (feed.clone(), status.clone());
             async move { tokio::time::timeout(Duration::from_secs(120), feed.step(&addr, &status, waited)).await.expect("one look ends") }
         };

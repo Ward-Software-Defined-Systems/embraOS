@@ -69,6 +69,9 @@ pub(crate) struct Paths {
     pub pki: PathBuf,
     /// mDNS's record.
     pub mdns_status: PathBuf,
+    /// The copy of the machine's CA certificate the service's loopback is
+    /// verified under (`embra_common::tls::CA_PATH`).
+    pub ca: PathBuf,
 }
 
 impl Paths {
@@ -84,6 +87,7 @@ impl Paths {
             network: PathBuf::from(net_settings::SETTINGS_PATH),
             pki: PathBuf::from(names::PKI_DIR),
             mdns_status: PathBuf::from(mdns::STATUS_PATH),
+            ca: PathBuf::from(embra_common::tls::CA_PATH),
         }
     }
 }
@@ -209,11 +213,16 @@ fn mdns_record(state: mdns::State, name: Option<&str>, reason: Option<String>) -
 }
 
 /// The details of the service's health check; `None` without an answer
-/// within one look's bound.
-async fn health_details(port: u16) -> Option<std::collections::HashMap<String, String>> {
+/// within one look's bound. Over TLS, the service's own name verified
+/// under the copy of the machine's CA (`ca`); embrad shows no certificate,
+/// and the service answers a caller without one its health alone.
+async fn health_details(port: u16, ca: &Path) -> Option<std::collections::HashMap<String, String>> {
     use embra_common::proto::swarm::swarm_service_client::SwarmServiceClient;
+    use embra_common::tls;
+    let config = tls::Authority::from_file(ca).and_then(|authority| tls::client_config(&authority, None, tls::ALPN_H2)).ok()?;
     let ask = async {
-        let mut client = SwarmServiceClient::connect(format!("http://127.0.0.1:{port}")).await.ok()?;
+        let channel = tls::channel(config, std::net::SocketAddr::from(([127, 0, 0, 1], port)), swarm::SERVICE_NAME, Some(PROBE_TIMEOUT));
+        let mut client = SwarmServiceClient::new(channel);
         Some(client.health_check(embra_common::HealthCheckRequest {}).await.ok()?.into_inner().details)
     };
     tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok().flatten()
@@ -373,7 +382,7 @@ impl Keeper {
     /// responder. `None` when the service did not answer this look: the
     /// record stays what it was.
     async fn responder_says(&self, name: &str) -> Option<mdns::Status> {
-        let details = health_details(self.paths.port).await?;
+        let details = health_details(self.paths.port, &self.paths.ca).await?;
         Some(match details.get("mdns").and_then(|word| mdns::State::parse(word)) {
             Some(state @ (mdns::State::Probing | mdns::State::Running | mdns::State::Conflict)) => mdns_record(state, Some(name), None),
             // It has said nothing yet, or what is no state of the record
@@ -633,6 +642,7 @@ mod tests {
                 network: dir.join("state/network/settings"),
                 pki: dir.join("state/pki"),
                 mdns_status: dir.join("run/mdns-status"),
+                ca: dir.join("run/trust/ca.crt"),
             };
             // DATA is there, as on the OS: the keeper makes the service's directory in it.
             std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -916,13 +926,22 @@ mod tests {
     struct Health(std::sync::Arc<std::sync::Mutex<Option<&'static str>>>);
 
     impl Health {
-        async fn serve(port: u16) -> Health {
+        /// Served over TLS under a CA of the test's own, whose certificate is
+        /// written where the rig's keeper reads the machine's CA; the
+        /// service takes the brain, the web console, and a caller without a
+        /// certificate, as the swarm service does.
+        async fn serve(port: u16, ca_at: &Path) -> Health {
             use embra_common::proto::swarm::swarm_service_server::SwarmServiceServer;
-            use embra_common::tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+            use embra_common::tls::test_support::{TestCa, Usage};
+            let ca = TestCa::new();
+            std::fs::create_dir_all(ca_at.parent().unwrap()).unwrap();
+            std::fs::write(ca_at, &ca.pem).unwrap();
             let health = Health::default();
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
             let served = SwarmServiceServer::new(health.clone());
-            tokio::spawn(embra_common::tonic::transport::Server::builder().add_service(served).serve_with_incoming(TcpListenerStream::new(listener)));
+            let callers = embra_common::tls::Callers::OneOfOrNone(vec!["embra-brain".into(), "embra-web".into()]);
+            let connections = embra_common::tls::serving(listener, &ca.authority(), &ca.service("embra-swarmd", Usage::Server), callers).unwrap();
+            tokio::spawn(embra_common::tonic::transport::Server::builder().add_service(served).serve_with_incoming(connections));
             health
         }
 
@@ -1038,7 +1057,7 @@ mod tests {
         assert_eq!(rig.status(), Status::of(ServiceState::Off), "the swarm is off");
         assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Starting, Some("orrery.local"), None));
         // The service answers; its health says what the responder does.
-        let health = Health::serve(rig.paths.port).await;
+        let health = Health::serve(rig.paths.port, &rig.paths.ca).await;
         for (word, state) in [(Some("probing"), mdns::State::Probing), (Some("running"), mdns::State::Running), (Some("conflict"), mdns::State::Conflict), (None, mdns::State::Starting)] {
             health.says(word);
             rig.ticked_until(&mut keeper, "mDNS's record did not follow the service's health", |rig, _| rig.mdns_status().state == state).await;

@@ -58,11 +58,49 @@ impl Service {
 
 type Down<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
+/// The callers the loopback port takes, by the certificates they show in
+/// the handshake: the brain and the web console, and a caller with none,
+/// which embrad is (it asks the service's health alone).
+pub(crate) const CALLERS: &[&str] = &["embra-brain", "embra-web"];
+
+pub(crate) fn loopback_callers() -> embra_common::tls::Callers {
+    embra_common::tls::Callers::OneOfOrNone(CALLERS.iter().map(|service| service.to_string()).collect())
+}
+
+/// What a caller asks of the loopback port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// The brain's own: its stream, its messages, its controls, its reads
+    /// and the epoch's state.
+    Brains,
+    /// The swarm's feed.
+    Watch,
+    /// The service's health.
+    Health,
+}
+
+/// Who may ask what, by the certificate the caller showed: the brain
+/// anything, the web console the swarm's feed alone, and a caller without a
+/// certificate (embrad) the service's health alone.
+pub(crate) fn may_ask(caller: Option<&str>, asked: Asked) -> bool {
+    matches!((caller, asked), (Some("embra-brain"), _) | (Some("embra-web"), Asked::Watch) | (_, Asked::Health))
+}
+
+/// [`may_ask`] for a request, refused with the caller named.
+fn admitted<T>(request: &Request<T>, asked: Asked) -> Result<(), Status> {
+    let caller = embra_common::tls::Caller::of(request).and_then(|caller| caller.service.as_deref());
+    if may_ask(caller, asked) {
+        return Ok(());
+    }
+    Err(Status::permission_denied(format!("{} may not ask this of the swarm service", caller.unwrap_or("a caller without a certificate"))))
+}
+
 #[tonic::async_trait]
 impl SwarmService for Service {
     type AttachStream = Down<BrainDown>;
 
     async fn attach(&self, request: Request<Streaming<BrainUp>>) -> Result<Response<Self::AttachStream>, Status> {
+        admitted(&request, Asked::Brains)?;
         let inputs = self.inputs()?.clone();
         let mut up = request.into_inner();
         let Some(brain_up::Up::Hello(hello)) = up.message().await?.and_then(|first| first.up) else {
@@ -86,21 +124,25 @@ impl SwarmService for Service {
     }
 
     async fn send(&self, request: Request<SendRequest>) -> Result<Response<SendReply>, Status> {
+        admitted(&request, Asked::Brains)?;
         let request = request.into_inner();
         Ok(Response::new(self.ask(|reply| Ask::Send { request, reply }).await?))
     }
 
     async fn control(&self, request: Request<ControlRequest>) -> Result<Response<ControlReply>, Status> {
+        admitted(&request, Asked::Brains)?;
         let request = request.into_inner();
         Ok(Response::new(self.ask(|reply| Ask::Control { request, reply }).await?))
     }
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<ReadReply>, Status> {
+        admitted(&request, Asked::Brains)?;
         let request = request.into_inner();
         Ok(Response::new(self.ask(|reply| Ask::Read { request, reply }).await?))
     }
 
-    async fn status(&self, _request: Request<StatusRequest>) -> Result<Response<Snapshot>, Status> {
+    async fn status(&self, request: Request<StatusRequest>) -> Result<Response<Snapshot>, Status> {
+        admitted(&request, Asked::Brains)?;
         Ok(Response::new(self.ask(|reply| Ask::Status { reply }).await?))
     }
 
@@ -108,7 +150,8 @@ impl SwarmService for Service {
 
     /// A snapshot, then every change. A watcher that falls behind is sent
     /// the snapshot again: the changes it missed are in it.
-    async fn watch(&self, _request: Request<WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
+    async fn watch(&self, request: Request<WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
+        admitted(&request, Asked::Watch)?;
         let (snapshot, mut changes) = self.ask(|reply| Ask::Watch { reply }).await?;
         let inputs = self.inputs()?.clone();
         let (frames, out) = mpsc::channel(256);
@@ -142,7 +185,8 @@ impl SwarmService for Service {
     /// The service's health: the swarm's phase (`off` while the swarm is
     /// switched off), and while mDNS's responder runs what it says of
     /// itself (`mdns`: probing, running, conflict, stopped) and its name.
-    async fn health_check(&self, _request: Request<HealthCheckRequest>) -> Result<Response<HealthCheckResponse>, Status> {
+    async fn health_check(&self, request: Request<HealthCheckRequest>) -> Result<Response<HealthCheckResponse>, Status> {
+        admitted(&request, Asked::Health)?;
         let mut details = std::collections::HashMap::new();
         if self.inputs.is_some() {
             let snapshot = self.ask(|reply| Ask::Status { reply }).await?;
@@ -165,5 +209,34 @@ impl SwarmService for Service {
             uptime_seconds: self.started.elapsed().as_secs(),
             details,
         }))
+    }
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::{Asked, may_ask};
+
+    /// The brain asks anything of the loopback port; the web console the
+    /// swarm's feed and the health alone; a caller without a certificate
+    /// (embrad) the health alone; and any other service nothing (the
+    /// handshake refuses it before this, by the list).
+    #[test]
+    fn the_web_console_watches_and_asks_nothing_else_of_the_service() {
+        assert_eq!(super::CALLERS, ["embra-brain", "embra-web"]);
+        for asked in [Asked::Brains, Asked::Watch, Asked::Health] {
+            assert!(may_ask(Some("embra-brain"), asked), "{asked:?}");
+        }
+        assert_eq!([Asked::Brains, Asked::Watch, Asked::Health].map(|asked| may_ask(Some("embra-web"), asked)), [false, true, true]);
+        assert_eq!([Asked::Brains, Asked::Watch, Asked::Health].map(|asked| may_ask(None, asked)), [false, false, true]);
+        assert_eq!([Asked::Brains, Asked::Watch].map(|asked| may_ask(Some("embra-console"), asked)), [false, false]);
+        let code = include_str!("service.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        for (method, asked) in [("attach", "Brains"), ("send", "Brains"), ("control", "Brains"), ("read", "Brains"), ("status", "Brains"), ("watch", "Watch"), ("health_check", "Health")] {
+            let at = code.find(&format!("    async fn {method}(")).unwrap_or_else(|| panic!("{method}"));
+            let first = code[at..].lines().nth(1).unwrap_or_default().trim();
+            assert_eq!(first, format!("admitted(&request, Asked::{asked})?;"), "{method} asks the rule first");
+        }
+        let web = include_str!("../../embra-web/src/swarm_feed.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let asked: Vec<&str> = ["attach(", "send(", "control(", "read(", "status(", "watch(", "health_check("].into_iter().filter(|call| web.contains(&format!("client.{call}"))).collect();
+        assert_eq!(asked, ["watch("], "the web console's feed watches and asks nothing else");
     }
 }

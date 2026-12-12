@@ -18,17 +18,17 @@ pub struct Gateway {
     config: Option<Arc<tls::ClientTls>>,
 }
 
-impl Gateway {
-    /// The gateway at `address`, with the web console's own certificate,
-    /// asked of the trust service for the web console's token.
-    pub async fn reach(address: SocketAddr, trust: &tls::Trust) -> Result<Gateway, tls::TlsError> {
-        let identity = tls::own_identity(trust, "embra-web", CertRole::Client).await?;
-        let config = tls::client_config(&trust.authority()?, Some(&identity), tls::ALPN_H2)?;
-        Ok(Gateway { address, config: Some(config) })
-    }
+/// The web console's own client configuration: the certificate the trust
+/// service mints for its token, which the gateway and the swarm service's
+/// loopback ask of it.
+pub async fn web_tls(trust: &tls::Trust) -> Result<Arc<tls::ClientTls>, tls::TlsError> {
+    let identity = tls::own_identity(trust, "embra-web", CertRole::Client).await?;
+    tls::client_config(&trust.authority()?, Some(&identity), tls::ALPN_H2)
+}
 
-    /// A gateway with a client configuration of the caller's: a test's.
-    #[cfg(test)]
+impl Gateway {
+    /// The gateway at `address`, reached with `config`: the web console's
+    /// own ([`web_tls`]).
     pub fn with(address: SocketAddr, config: Arc<tls::ClientTls>) -> Gateway {
         Gateway { address, config: Some(config) }
     }
@@ -81,7 +81,7 @@ mod tests {
         let trust = StandInTrust::start(TestCa::new(), &dir, &[("embra-web", token)]).await;
         std::fs::write(dir.join("embra-web.token"), format!("{token}\n")).unwrap();
         let apid = stand_in_service(&trust.ca, "embra-apid", Callers::Only(vec!["embra-web".into()])).await;
-        let gateway = Gateway::reach(apid, &trust.trust(&dir)).await.expect("a certificate");
+        let gateway = Gateway::with(apid, super::web_tls(&trust.trust(&dir)).await.expect("a certificate"));
         assert_eq!(caller_through(gateway.channel(None).unwrap()).await.unwrap(), "embra-web");
         assert_eq!(trust.asked(), [TrustAsked { service: "embra-web".into(), role: CertRole::Client, dns: vec!["embra-web.localhost".into()], ips: vec![], token: Some(token.into()) }]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -96,15 +96,20 @@ mod tests {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.extension().is_none_or(|e| e != "rs") || name == "gateway.rs" || name == "swarm_feed.rs" {
+            if path.extension().is_none_or(|e| e != "rs") || name == "gateway.rs" {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
             let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
-            for maker in ["Channel::from_shared(", "Endpoint::from_shared(", "tls::channel(", "EmbraApiClient::connect("] {
+            for maker in ["Channel::from_shared(", "Endpoint::from_shared(", "EmbraApiClient::connect(", "SwarmServiceClient::connect("] {
                 if code.contains(maker) {
                     makers.push(format!("{name}: {maker}"));
                 }
+            }
+            // A channel over TLS is made here for the gateway, and in the
+            // swarm feed for the swarm service, by its own name.
+            if name != "swarm_feed.rs" && code.contains("tls::channel(") {
+                makers.push(format!("{name}: tls::channel("));
             }
         }
         assert!(makers.is_empty(), "{makers:#?}");

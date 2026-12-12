@@ -184,8 +184,8 @@ What is not taken back: an epoch whose every member lost its files; an epoch on 
 
 - **embrad keeps it** while the switch is on, and while mDNS is, as it keeps the model server of the native models: it never waits for it, starts it again when it ends and when a switch or the machine's name changes, and leaves it alone after three ends before it answered, until a switch changes (`crates/embrad/src/swarm.rs`). Its failure stops neither the machine nor the conversation.
 - **It runs without privilege**, as a user and a group no other program runs as (3346), with no environment.
-- **Its identity** is a certificate `embra-trustd` mints for it at its start, under the machine's CA.
-- **Its ports**: the bus on UDP 3346, a multicast group a family, the links on TCP 3347, and a gRPC port on loopback, 50003; while mDNS is on, mDNS's on UDP 5353.
+- **Its identity** is two certificates `embra-trustd` mints for it at its start, under the machine's CA, for the service's token: its links', and its loopback's, for its own name under `localhost`.
+- **Its ports**: the bus on UDP 3346, a multicast group a family, the links on TCP 3347, and a gRPC port on loopback, 50003, over TLS: the brain's, the web console's for the swarm's feed alone, and embrad's for the service's health alone; while mDNS is on, mDNS's on UDP 5353.
 - **Its log** is `/embra/ephemeral/embra-swarmd.log`: `system_logs` with the service `embra-swarmd`. `/status` and the web console's status strip say whether it runs for the swarm, and `/network` whether it answers for mDNS.
 
 The protocol itself is a crate with no I/O, `crates/embra-swarm`: it is handed what arrived and the time, and hands back what is to be done. The service around it is `crates/embra-swarmd`, the brain's side `crates/embra-brain/src/swarm/`, the page `crates/embra-web-ui/src/swarm/`.
