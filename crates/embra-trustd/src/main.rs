@@ -227,13 +227,13 @@ async fn main() -> anyhow::Result<()> {
     let mut pki = PKIManager::new(config.pki_dir());
     let seen = Seen::now();
     pki.init(seen.operator.as_deref(), seen.mdns)?;
-    let pki = Arc::new(RwLock::new(pki));
 
-    // Initialize soul verifier
-    let verifier = Arc::new(SoulVerifier::new(
-        config.wardsondb_url.clone(),
-        config.soul_hash_path(),
-    ));
+    // The soul's reader: over TLS to the database under its own name,
+    // verified under this service's own CA, with the database's key; over
+    // plain HTTP to a development run's.
+    let authority = || Ok(tls::Authority::from_pem(&pki.ca_cert_pem()?)?);
+    let verifier = Arc::new(SoulVerifier::for_url(config.wardsondb_url.clone(), config.soul_hash_path(), authority, tls::DATABASE_ADDRESS.ip(), PathBuf::from(tls::DATABASE_API_KEY))?);
+    let pki = Arc::new(RwLock::new(pki));
 
     let service = TrustServiceImpl {
         verifier,

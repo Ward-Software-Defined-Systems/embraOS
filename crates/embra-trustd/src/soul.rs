@@ -43,16 +43,44 @@ pub struct SoulVerifier {
     /// and `GetSoulStatus` used to build its own, pool and TLS state
     /// included, and kept no connection warm.
     client: reqwest::Client,
+    /// The database's key, read from embrad's file at each request: embrad
+    /// makes it after this service has started, before the database. None
+    /// for a plain URL, a development run's.
+    api_key: Option<std::path::PathBuf>,
 }
 
 impl SoulVerifier {
+    /// Over plain HTTP, without a key: a development run's database.
     pub fn new(wardsondb_url: String, hash_path: std::path::PathBuf) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(DB_CONNECT_TIMEOUT)
             .timeout(DB_REQUEST_TIMEOUT)
             .build()
             .expect("a client with timeouts builds");
-        Self { wardsondb_url, hash_path, client }
+        Self { wardsondb_url, hash_path, client, api_key: None }
+    }
+
+    /// The reader for `wardsondb_url`: over TLS ([`secured`](Self::secured))
+    /// for an `https://` URL, the OS's, and over plain HTTP for any other,
+    /// a development run's.
+    pub fn for_url(wardsondb_url: String, hash_path: std::path::PathBuf, authority: impl FnOnce() -> Result<embra_common::tls::Authority>, address: std::net::IpAddr, api_key: std::path::PathBuf) -> Result<Self> {
+        if wardsondb_url.starts_with("https://") {
+            Self::secured(wardsondb_url, hash_path, &authority()?, address, api_key)
+        } else {
+            Ok(Self::new(wardsondb_url, hash_path))
+        }
+    }
+
+    /// Over TLS, the OS's: the database at its own name under `localhost`,
+    /// resolved to `address` and verified under `authority` (the machine's
+    /// CA, this service's own), and its key from `api_key` on every request.
+    pub fn secured(wardsondb_url: String, hash_path: std::path::PathBuf, authority: &embra_common::tls::Authority, address: std::net::IpAddr, api_key: std::path::PathBuf) -> Result<Self> {
+        let client = embra_common::tls::database_client(authority, address, None)?
+            .connect_timeout(DB_CONNECT_TIMEOUT)
+            .timeout(DB_REQUEST_TIMEOUT)
+            .build()
+            .context("the database's client does not build")?;
+        Ok(Self { wardsondb_url, hash_path, client, api_key: Some(api_key) })
     }
 
     /// Verify the soul.
@@ -113,7 +141,12 @@ impl SoulVerifier {
     async fn read_soul_from_db(&self) -> Result<Option<serde_json::Value>> {
         let url = format!("{}/soul.invariant/docs/soul", self.wardsondb_url);
 
-        let response = self.client.get(&url).send().await
+        let mut request = self.client.get(&url);
+        if let Some(path) = &self.api_key {
+            let key = embra_common::tls::read_token(path).with_context(|| format!("the database's key could not be read at {}", path.display()))?;
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await
             .context("Failed to connect to WardSONDB")?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -316,6 +349,103 @@ mod tests {
             assert!(err.starts_with(SEALED_HASH_WITHOUT_SOUL_ERROR), "an unreadable hash file is present: {err}");
             let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database that refuses the request for want of its key answers as
+    /// the database's middleware does (401, `Valid API key required`): the
+    /// verdict names that refusal, never a first run, whether a hash is
+    /// stored or not.
+    #[tokio::test]
+    async fn a_database_that_refuses_the_key_never_reads_as_a_first_run() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let refusal = serde_json::json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "Valid API key required"}, "meta": {}});
+        Mock::given(method("GET"))
+            .and(path("/soul.invariant/docs/soul"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(refusal))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("embra-trustd-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for hash in [dir.join("absent.sha256"), dir.join("soul.sha256")] {
+            if hash.ends_with("soul.sha256") {
+                std::fs::write(&hash, "abc123\n").unwrap();
+            }
+            let (valid, _, _, err) = SoulVerifier::new(server.uri(), hash.clone()).verify().await;
+            assert!(!valid);
+            assert_eq!(err, "WardSONDB error: Valid API key required", "{hash:?}");
+            assert_ne!(err, NO_SOUL_ERROR);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The soul's reader over TLS reaches the database at its own name
+    /// under `localhost`, verified under the machine's CA alone, with the
+    /// database's key on the request, read from embrad's file at the
+    /// request: a database under another name or of another CA is reached
+    /// by nothing, a plain URL is refused, and without its key file nothing
+    /// is asked. The client the brain builds carries the key the same way.
+    #[tokio::test]
+    async fn the_database_client_trusts_the_machines_ca_alone_names_the_database_and_sends_its_key() {
+        use embra_common::tls::test_support::{StandInDatabase, TestCa};
+        let dir = std::env::temp_dir().join(format!("embra-trustd-database-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "0123456789abcdef0123456789abcdef";
+        let key_file = dir.join("wardsondb-api.key");
+        std::fs::write(&key_file, format!("{key}\n")).unwrap();
+        let ca = TestCa::new();
+        let answer = |path: &str, key: Option<&str>| match (path, key) {
+            ("/soul.invariant/docs/soul", Some("0123456789abcdef0123456789abcdef")) => (404, String::new()),
+            _ => (401, r#"{"ok":false,"error":{"code":"UNAUTHORIZED","message":"Valid API key required"},"meta":{}}"#.to_string()),
+        };
+        let database = StandInDatabase::start(&ca, "wardsondb.localhost", answer).await;
+        let url = |port: u16| format!("https://wardsondb.localhost:{port}");
+        let verifier = |url: String, authority: &embra_common::tls::Authority| SoulVerifier::secured(url, dir.join("absent.sha256"), authority, database.address.ip(), key_file.clone()).unwrap();
+
+        let (_, _, _, err) = verifier(url(database.address.port()), &ca.authority()).verify().await;
+        assert_eq!(err, NO_SOUL_ERROR, "the request reached the database with its key");
+        assert_eq!(database.seen(), [("/soul.invariant/docs/soul".to_string(), Some(key.to_string()))]);
+
+        // Another name, another CA, a plain URL: nothing is read.
+        let elsewhere = StandInDatabase::start(&ca, "localhost", answer).await;
+        let (_, _, _, err) = verifier(url(elsewhere.address.port()), &ca.authority()).verify().await;
+        assert!(err.contains("Failed to connect to WardSONDB"), "{err}");
+        let (_, _, _, err) = verifier(url(database.address.port()), &TestCa::new().authority()).verify().await;
+        assert!(err.contains("Failed to connect to WardSONDB"), "{err}");
+        let (_, _, _, err) = verifier(format!("http://wardsondb.localhost:{}", database.address.port()), &ca.authority()).verify().await;
+        assert!(err.contains("Failed to connect to WardSONDB"), "{err}");
+        assert!(elsewhere.seen().is_empty() && database.seen().len() == 1, "none of them asked anything");
+        // Nor a plain server that would answer: HTTPS alone.
+        let plain = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any()).respond_with(wiremock::ResponseTemplate::new(404)).mount(&plain).await;
+        let (_, _, _, err) = verifier(plain.uri(), &ca.authority()).verify().await;
+        assert_ne!(err, NO_SOUL_ERROR, "a plain server is not asked");
+        assert!(plain.received_requests().await.unwrap().is_empty());
+        // A redirect is not followed: a database that sends the request
+        // elsewhere has answered nothing, and is never a first run.
+        let moving = StandInDatabase::start(&ca, "wardsondb.localhost", |path, _| if path == "/moved" { (404, String::new()) } else { (302, String::new()) }).await;
+        let (_, _, _, err) = verifier(url(moving.address.port()), &ca.authority()).verify().await;
+        assert_ne!(err, NO_SOUL_ERROR, "{err}");
+        assert_eq!(moving.seen().len(), 1, "/moved was never asked");
+        // The URL decides: an https one is read over TLS, any other plain.
+        assert!(SoulVerifier::for_url(url(database.address.port()), dir.join("h"), || Ok(ca.authority()), database.address.ip(), key_file.clone()).unwrap().api_key.is_some());
+        assert!(SoulVerifier::for_url(plain.uri(), dir.join("h"), || anyhow::bail!("no authority is asked for a plain URL"), database.address.ip(), key_file.clone()).unwrap().api_key.is_none());
+
+        // Without its key file nothing is asked.
+        std::fs::remove_file(&key_file).unwrap();
+        let (_, _, _, err) = verifier(url(database.address.port()), &ca.authority()).verify().await;
+        assert!(err.contains("the database's key could not be read"), "{err}");
+        assert_eq!(database.seen().len(), 1);
+
+        // The brain's client: the key on every request, in a header marked sensitive.
+        let client = embra_common::tls::database_client(&ca.authority(), database.address.ip(), Some(key)).unwrap().build().unwrap();
+        let answered = client.get(format!("{}/soul.invariant/docs/soul", url(database.address.port()))).send().await.unwrap();
+        assert_eq!(answered.status(), 404);
+        assert_eq!(database.seen().last().unwrap().1.as_deref(), Some(key));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

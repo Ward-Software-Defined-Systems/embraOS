@@ -255,6 +255,30 @@ impl WardsonDbClient {
         }
     }
 
+    /// The client for `url`: over TLS ([`secured`](Self::secured)) for an
+    /// `https://` URL, the OS's, and over plain HTTP for any other, a
+    /// development run's.
+    pub fn for_url(url: &str, ca: &std::path::Path, api_key: &std::path::Path) -> std::result::Result<Self, String> {
+        if url.starts_with("https://") { Self::secured(url, ca, api_key) } else { Ok(Self::from_url(url)) }
+    }
+
+    /// The OS's client: the database at its own name under `localhost`
+    /// (the URL's), resolved to loopback, over TLS verified under the
+    /// machine's CA (`ca`) alone, with the database's key (`api_key`, the
+    /// file embrad writes) on every request; no redirect is followed. A CA
+    /// or a key that cannot be read is said, and no client is made.
+    pub fn secured(url: &str, ca: &std::path::Path, api_key: &std::path::Path) -> std::result::Result<Self, String> {
+        let authority = embra_common::tls::Authority::from_file(ca).map_err(|e| e.to_string())?;
+        let key = embra_common::tls::read_token(api_key).ok_or_else(|| format!("the database's key could not be read at {}", api_key.display()))?;
+        let http_client = embra_common::tls::database_client(&authority, embra_common::tls::DATABASE_ADDRESS.ip(), Some(&key))
+            .map_err(|e| e.to_string())?
+            .connect_timeout(DB_CONNECT_TIMEOUT)
+            .read_timeout(DB_READ_IDLE_TIMEOUT)
+            .build()
+            .map_err(|e| format!("the database's client does not build ({e})"))?;
+        Ok(Self { base_url: url.trim_end_matches('/').to_string(), http_client })
+    }
+
     /// The URL of a route: every caller's name checked by [`segment_ok`]
     /// before it is joined, so a request is never built from a name the
     /// `url` crate would rewrite.
@@ -753,6 +777,45 @@ impl WardsonDbClient {
         let resp = ensure_ok(resp).await?;
         let envelope: WardsonEnvelope<Vec<serde_json::Value>> = resp.json().await?;
         Ok(envelope.data)
+    }
+}
+
+#[cfg(test)]
+mod secured_client_tests {
+    use super::WardsonDbClient;
+    use embra_common::tls::test_support::{StandInDatabase, TestCa};
+
+    /// The brain's client reads the machine's CA and the database's key
+    /// from embrad's files and sends the key on every request to the
+    /// database at its own name; a file it cannot read is said, and no
+    /// client is made.
+    #[tokio::test]
+    async fn the_brains_database_client_reads_embrads_files_and_sends_the_key_to_the_database_alone() {
+        let dir = std::env::temp_dir().join(format!("embra-brain-secured-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = TestCa::new();
+        std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+        let key = "0123456789abcdef0123456789abcdef";
+        std::fs::write(dir.join("wardsondb-api.key"), format!("{key}\n")).unwrap();
+        let database = StandInDatabase::start(&ca, "wardsondb.localhost", |_, _| (200, r#"{"ok":true}"#.to_string())).await;
+        let url = format!("https://wardsondb.localhost:{}", database.address.port());
+        let db = WardsonDbClient::secured(&url, &dir.join("ca.crt"), &dir.join("wardsondb-api.key")).expect("a client");
+        assert!(db.health().await.unwrap());
+        assert_eq!(database.seen(), [("/_health".to_string(), Some(key.to_string()))]);
+        let elsewhere = StandInDatabase::start(&ca, "embra-brain.localhost", |_, _| (200, String::new())).await;
+        let wrong = WardsonDbClient::secured(&format!("https://wardsondb.localhost:{}", elsewhere.address.port()), &dir.join("ca.crt"), &dir.join("wardsondb-api.key")).unwrap();
+        assert!(!wrong.health().await.unwrap(), "a server under another name is no database");
+        assert!(elsewhere.seen().is_empty());
+        let no_key = WardsonDbClient::secured(&url, &dir.join("ca.crt"), &dir.join("absent.key")).err().unwrap();
+        assert!(no_key.contains("the database's key could not be read at"), "{no_key}");
+        assert!(WardsonDbClient::secured(&url, &dir.join("absent.crt"), &dir.join("wardsondb-api.key")).is_err());
+        // The URL decides: an https one over TLS with embrad's files, any other plain.
+        assert!(WardsonDbClient::for_url(&url, &dir.join("absent.crt"), &dir.join("wardsondb-api.key")).is_err(), "an https URL is read over TLS alone");
+        assert!(WardsonDbClient::for_url("http://127.0.0.1:1", &dir.join("absent.crt"), &dir.join("absent.key")).is_ok(), "a plain one needs no file");
+        assert_eq!(crate::database_url(None), "https://wardsondb.localhost:8090", "by default the OS's");
+        assert_eq!(crate::database_url(Some("http://127.0.0.1:8099")), "http://127.0.0.1:8099");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(set.found_in("Authorization: Bearer stand-in-model-server-key"), Some("the model server's key"));
         assert_eq!(super::collect_with(None, Vec::new(), None, Vec::new()).found_in("stand-in-model-server-key"), None);
         // The code before its tests, which name the same words.
-        let code = include_str!("secrets.rs").split("#[cfg(test)]").next().unwrap();
+        let code = include_str!("secrets.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(code.contains("crate::native_model::Env::in_force().key(), service_tokens("), "the machine's key is collected");
     }
 
@@ -149,7 +149,7 @@ mod tests {
         let set = super::collect_with(None, Vec::new(), None, tokens);
         assert_eq!(set.found_in(&format!("authorization: Bearer {web}")), Some("a service's token"));
         assert_eq!(super::collect_with(None, Vec::new(), None, Vec::new()).found_in(web), None);
-        let code = include_str!("secrets.rs").split("#[cfg(test)]").next().unwrap();
+        let code = include_str!("secrets.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(code.contains("service_tokens(std::path::Path::new(embra_common::tls::TOKENS_DIR)))"), "the boot's tokens are collected");
         std::fs::remove_dir_all(&dir).unwrap();
     }

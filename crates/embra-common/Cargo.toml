@@ -21,16 +21,24 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }
 rcgen = { workspace = true, optional = true }
+# The database's client (`tls::database_client`), for the services that read
+# the database: the trust service and the brain.
+reqwest = { workspace = true, optional = true }
 
 [features]
 # A test CA that issues the services' certificates, for the tests of the
 # crates that use `tls.rs`.
 test-support = ["dep:rcgen"]
+database-client = ["dep:reqwest"]
 
 [dev-dependencies]
 rcgen = { workspace = true }
 # TLS 1.2, for the test that a client of it is refused.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[[test]]
+name = "database_client_ignores_proxies"
+required-features = ["database-client", "test-support"]
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

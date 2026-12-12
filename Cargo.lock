@@ -1549,6 +1549,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rcgen",
+ "reqwest",
  "rustls",
  "rustls-webpki",
  "serde",

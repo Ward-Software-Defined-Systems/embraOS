@@ -8,12 +8,18 @@
 //! the swarm service, whose own user holds its token). The trust service
 //! mints a certificate for the holder of its service's token alone. Once the
 //! trust service answers, embrad copies its CA certificate beside the tokens
-//! (`tls::CA_PATH`), before any of its clients starts.
+//! (`tls::CA_PATH`), before any of its clients starts, and makes what the
+//! database is started with: its API key, and its certificate with that
+//! certificate's key, which the trust service mints for the database's
+//! token. The model server's key is made here too, before each of its
+//! starts.
 
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use embra_common::proto::trust::CertRole;
+use embra_common::proto::trust::trust_service_client::TrustServiceClient;
 use embra_common::tls;
 
 /// The user and group a service runs as where embrad is root: the swarm
@@ -55,6 +61,74 @@ fn write_whole(path: &Path, bytes: &[u8], mode: u32, owner: Option<u32>) -> io::
     file.write_all(bytes)?;
     drop(file);
     std::fs::rename(&new, path)
+}
+
+/// A new key in a file under a directory that is root's alone (made 0700,
+/// a link in its place refused), written whole (a file beside it, 0600,
+/// renamed over the one before): the model server's and the database's.
+pub(crate) fn make_key(path: &Path) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::other("the key's path names no directory"))?;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(format!("{} is no directory", dir.display())));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let key = embra_boot::web_token::mint()?;
+    let fresh = path.with_extension("new");
+    let _ = std::fs::remove_file(&fresh);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
+    file.write_all(key.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&fresh, path)
+}
+
+/// Where the database's files are made: its API key, its certificate and
+/// that certificate's key.
+#[derive(Clone, Debug)]
+pub(crate) struct DatabaseFiles {
+    pub api_key: PathBuf,
+    pub cert: PathBuf,
+    pub cert_key: PathBuf,
+}
+
+impl DatabaseFiles {
+    /// The contract's (`tls::DATABASE_*`), in the keys' directory.
+    pub(crate) fn os() -> DatabaseFiles {
+        DatabaseFiles { api_key: PathBuf::from(tls::DATABASE_API_KEY), cert: PathBuf::from(tls::DATABASE_CERT), cert_key: PathBuf::from(tls::DATABASE_CERT_KEY) }
+    }
+
+    /// The same names in another directory: a test's.
+    #[cfg(test)]
+    pub(crate) fn under(dir: &Path) -> DatabaseFiles {
+        let name = |path: &str| dir.join(Path::new(path).file_name().expect("a file's name"));
+        DatabaseFiles { api_key: name(tls::DATABASE_API_KEY), cert: name(tls::DATABASE_CERT), cert_key: name(tls::DATABASE_CERT_KEY) }
+    }
+}
+
+/// What the database is started with, made before it starts: a new API key
+/// (`--api-key-file`), and its certificate with that certificate's key
+/// (`--tls-cert`, `--tls-key`), which the trust service at `trust` mints for
+/// its name under `localhost` with the database's token; all three root's
+/// alone, under the keys' directory. The database reads each by its path:
+/// no secret is an argument. Its certificate holds at any clock, so it is
+/// made once a boot and serves every start of the database.
+pub(crate) async fn prepare_database(trust_dir: &Path, trust: std::net::SocketAddr, files: &DatabaseFiles) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    make_key(&files.api_key).with_context(|| format!("its key could not be written at {}", files.api_key.display()))?;
+    let token = tls::read_token(&tls::token_path(trust_dir, tls::DATABASE_SERVICE)).context("its token for embra-trustd could not be read")?;
+    let channel = tls::trust_channel(&trust_dir.join(tls::CA_FILE), trust, Some(std::time::Duration::from_secs(30)))?;
+    let minted = TrustServiceClient::new(channel)
+        .generate_certificate(tls::with_token(tls::loopback_request(tls::DATABASE_SERVICE, CertRole::Server), &token))
+        .await
+        .context("embra-trustd minted no certificate for it")?
+        .into_inner();
+    write_whole(&files.cert, &minted.cert_pem, 0o600, None)?;
+    write_whole(&files.cert_key, &minted.key_pem, 0o600, None)?;
+    Ok(())
 }
 
 /// Every service's token for this boot, made new and written where that
@@ -119,7 +193,7 @@ mod tests {
         assert_eq!((owner_of("embra-swarmd"), owner_of("embra-web"), owner_of("wardsondb")), (embra_boot::swarm::SERVICE_ID, 0, 0));
         assert_eq!(embra_boot::swarm::SERVICE_NAME, "embra-swarmd", "the table's name for the swarm service");
         // The code before its tests, which name the same words.
-        let code = include_str!("credentials.rs").split("#[cfg(test)]").next().unwrap();
+        let code = include_str!("credentials.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(code.contains("write_whole(&tls::token_path(dir, service), format!(\"{token}\\n\").as_bytes(), 0o400, as_root.then(|| owner_of(service)))?;"), "root's embrad gives each file to its user");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -145,6 +219,42 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         make_tokens(&dir, false).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o755);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The database's files are made before it starts: its API key, and the
+    /// certificate the trust service mints for its name under `localhost`
+    /// with the database's token, with that certificate's key, each root's
+    /// alone under a directory that is root's alone. Without its token
+    /// nothing is asked, and nothing is made.
+    #[tokio::test]
+    async fn the_databases_files_are_made_from_the_trust_service_with_its_token() {
+        use embra_common::tls::test_support::{StandInTrust, TestCa, TrustAsked};
+        let root = scratch("database");
+        let trust_dir = root.join("trust");
+        std::fs::create_dir(&trust_dir).unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let trust = StandInTrust::start(TestCa::new(), &trust_dir, &[("wardsondb", token)]).await;
+        std::fs::write(tls::token_path(&trust_dir, "wardsondb"), format!("{token}\n")).unwrap();
+        let files = DatabaseFiles::under(&root.join("keys"));
+        prepare_database(&trust_dir, trust.address, &files).await.expect("made");
+        assert_eq!(trust.asked(), [TrustAsked { service: "wardsondb".into(), role: CertRole::Server, dns: vec!["wardsondb.localhost".into()], ips: vec![], token: Some(token.into()) }]);
+        assert_eq!(std::fs::metadata(root.join("keys")).unwrap().mode() & 0o7777, 0o700);
+        for file in [&files.api_key, &files.cert, &files.cert_key] {
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o600, "{}", file.display());
+        }
+        assert!(tls::read_token(&files.api_key).is_some(), "a key the database and its clients read");
+        let identity = tls::Identity::from_pem(&std::fs::read(&files.cert).unwrap(), &std::fs::read(&files.cert_key).unwrap());
+        assert!(identity.is_ok(), "the certificate with its key");
+        assert_eq!((files.cert.file_name().unwrap(), files.cert_key.file_name().unwrap(), files.api_key.file_name().unwrap()), ("wardsondb.crt".as_ref(), "wardsondb.key".as_ref(), "wardsondb-api.key".as_ref()));
+        // Without its token: nothing asked.
+        std::fs::remove_file(tls::token_path(&trust_dir, "wardsondb")).unwrap();
+        let refused = prepare_database(&trust_dir, trust.address, &DatabaseFiles::under(&root.join("other"))).await.expect_err("no token");
+        assert!(format!("{refused:#}").contains("its token for embra-trustd could not be read"), "{refused:#}");
+        assert_eq!(trust.asked().len(), 1);
+        assert!(!root.join("other").join("wardsondb.crt").exists());
+        let os = DatabaseFiles::os();
+        assert_eq!((os.api_key.parent(), os.cert.parent(), os.cert_key.parent()), (Some(Path::new(embra_boot::native_model::KEYS_DIR)), Some(Path::new(embra_boot::native_model::KEYS_DIR)), Some(Path::new(embra_boot::native_model::KEYS_DIR))), "the keys' directory, the model server's");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

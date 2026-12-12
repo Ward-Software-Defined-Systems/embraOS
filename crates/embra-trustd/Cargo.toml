@@ -5,7 +5,8 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
-embra-common = { workspace = true }
+# The database's client over TLS (`tls::database_client`).
+embra-common = { workspace = true, features = ["database-client"] }
 embra-boot = { path = "../embra-boot" }
 tokio = { workspace = true }
 tonic = { workspace = true }
@@ -23,6 +24,8 @@ time = "0.3"
 
 [dev-dependencies]
 wiremock = "0.6"
+# A stand-in database over TLS (`embra_common::tls::test_support`).
+embra-common = { workspace = true, features = ["database-client", "test-support"] }
 # pki.rs verifies what it mints the way a client does (#31, #52): the chain
 # to the CA, the names, the usages. Already in the tree through reqwest.
 rustls = { workspace = true }

@@ -7,7 +7,8 @@ license-file.workspace = true
 [dependencies]
 # The boot status embrad publishes (the A/B slots) for system_status.
 embra-boot = { path = "../embra-boot" }
-embra-common = { workspace = true }
+# The database's client over TLS (`tls::database_client`).
+embra-common = { workspace = true, features = ["database-client"] }
 embra-tool-macro = { path = "../embra-tool-macro" }
 # `login`: the console passphrase is checked here (embra_tools_core::login).
 embra-tools-core = { path = "../embra-tools-core", features = ["login"] }
@@ -85,6 +86,8 @@ cfb = "0.16"
 
 [dev-dependencies]
 wiremock = "0.6"
+# A stand-in database over TLS (`embra_common::tls::test_support`).
+embra-common = { workspace = true, features = ["database-client", "test-support"] }
 # Tests of a wait run under tokio's paused clock (`start_paused`), so that
 # none of them is bound by the wall clock. A feature of a package the tree
 # has (`rt`, `sync` and `time`, all on already): no package and no edge in

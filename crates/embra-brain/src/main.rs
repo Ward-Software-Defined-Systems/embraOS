@@ -130,6 +130,12 @@ fn take_secret(name: &str) -> Option<String> {
     value
 }
 
+/// Where the database is: `--wardsondb-url`, else the OS's, its own name
+/// under `localhost` over TLS (`embra_common::tls::DATABASE_URL`).
+pub(crate) fn database_url(flag: Option<&str>) -> String {
+    flag.unwrap_or(embra_common::tls::DATABASE_URL).to_string()
+}
+
 fn main() -> anyhow::Result<()> {
     // The brain's binary is also its own document reader, started as a
     // confined child (media/documents/child.rs): it answers before any part
@@ -157,7 +163,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     .unwrap_or_else(|e| panic!("{e}"));
     let port: u16 = flags.value("--port").map_or(50002, |v| v.parse().expect("Invalid port"));
     let listen = listen_addr(flags.value("--bind"), port);
-    let wardsondb_url = flags.value("--wardsondb-url").unwrap_or("http://127.0.0.1:8090").to_string();
+    let wardsondb_url = database_url(flags.value("--wardsondb-url"));
     if let Some(provider) = flags.value("--api-provider") {
         // Sprint 4: persist provider selection to a process
         // env var so handle_request / run_learning_loop can
@@ -200,8 +206,11 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     // Initialize start time for uptime tracking
     tools::init_start_time();
 
-    // Initialize WardSONDB client
-    let db = db::WardsonDbClient::from_url(&wardsondb_url);
+    // The database's client: over TLS to its own name under `localhost`,
+    // verified under the machine's CA, with its key, both where embrad
+    // writes them; over plain HTTP to a development run's.
+    let db = db::WardsonDbClient::for_url(&wardsondb_url, std::path::Path::new(embra_common::tls::CA_PATH), std::path::Path::new(embra_common::tls::DATABASE_API_KEY))
+        .map_err(|e| anyhow::anyhow!("the database cannot be reached: {e}"))?;
 
     // Wait for WardSONDB to be ready
     info!("Waiting for WardSONDB...");

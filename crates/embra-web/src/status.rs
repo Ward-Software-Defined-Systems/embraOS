@@ -1,7 +1,8 @@
 //! `GET /api/status` — service-health dashboard feed.
 //!
-//! Re-runs the *same* probes the supervisor defines (raw TCP / raw
-//! HTTP/1.0, no reqwest), independently. **Zero changes to PID-1 embrad**:
+//! Re-runs the *same* probes the supervisor defines (raw TCP, and the
+//! database's health over TLS under its own name; no reqwest),
+//! independently. **Zero changes to PID-1 embrad**:
 //! the supervisor's health logic is in-process and unexposed, so we just
 //! observe the well-known localhost endpoints it manages. Frontend polls
 //! this every 5 s.
@@ -34,8 +35,19 @@ async fn tcp_ok(addr: &str) -> bool {
     )
 }
 
-/// Raw HTTP/1.0 GET (what the supervisor's `Http` health does). Returns
-/// the full response text if the status line carried 200.
+/// The database's health over TLS, as the supervisor asks it: its own name
+/// under `localhost` verified under the copy of the machine's CA (`ca`),
+/// `/_health` answered 200. No key: the health answers without one.
+async fn database_up(ca: &std::path::Path, address: std::net::SocketAddr) -> bool {
+    use embra_common::tls;
+    let Ok(config) = tls::Authority::from_file(ca).and_then(|authority| tls::client_config(&authority, None, tls::ALPN_HTTP11)) else {
+        return false;
+    };
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, tls::http_get(config, address, tls::DATABASE_SERVICE, "/_health", &[])).await, Ok(Ok((200, _))))
+}
+
+/// Raw HTTP/1.0 GET. Returns the full response text if the status line
+/// carried 200.
 async fn http_get(addr: &str, path: &str) -> Option<String> {
     let fut = async {
         let mut stream = TcpStream::connect(addr).await.ok()?;
@@ -178,7 +190,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     // Every probe at once, each bounded by PROBE_TIMEOUT: with apid down,
     // the whole call takes one timeout, not two in a row (#40).
     let (wardson, trustd, apid_grpc, apid_http, brain, version_resp, brain_status_resp) = tokio::join!(
-        http_get("127.0.0.1:8090", "/_health"),
+        database_up(std::path::Path::new(embra_common::tls::CA_PATH), embra_common::tls::DATABASE_ADDRESS),
         tcp_ok("127.0.0.1:50001"),
         tcp_ok("127.0.0.1:50000"),
         http_get("127.0.0.1:8443", "/health"),
@@ -189,7 +201,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
 
     let apid_up = apid_grpc && apid_http.is_some();
     let mut services = vec![
-        svc("wardsondb", wardson.is_some(), "HTTP /_health :8090"),
+        svc("wardsondb", wardson, "HTTPS /_health :8090"),
         svc("embra-trustd", trustd, "gRPC :50001"),
         svc("embra-apid", apid_up, "gRPC :50000 + REST :8443"),
         svc("embra-brain", brain, "gRPC :50002"),
@@ -309,6 +321,33 @@ fn collect_system_metrics(state: &AppState) -> Value {
         // without one, a virtual machine's among them.
         "gpus": state.gpus.readings(),
     })
+}
+
+#[cfg(test)]
+mod database_probe_tests {
+    use super::database_up;
+    use embra_common::tls::test_support::{StandInDatabase, TestCa};
+
+    /// The status strip asks the database over TLS under its own name, as
+    /// the supervisor does: up when it answers its health, down under
+    /// another name, under another CA, or without the CA's copy.
+    #[tokio::test]
+    async fn the_database_is_asked_over_tls_under_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("embra-web-database-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = TestCa::new();
+        std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+        std::fs::write(dir.join("other.crt"), TestCa::new().pem).unwrap();
+        let database = StandInDatabase::start(&ca, "wardsondb.localhost", |_, _| (200, "{}".into())).await;
+        assert!(database_up(&dir.join("ca.crt"), database.address).await);
+        assert_eq!(database.seen(), [("/_health".to_string(), None)]);
+        let elsewhere = StandInDatabase::start(&ca, "localhost", |_, _| (200, "{}".into())).await;
+        assert!(!database_up(&dir.join("ca.crt"), elsewhere.address).await, "another name");
+        assert!(!database_up(&dir.join("other.crt"), database.address).await, "another CA");
+        assert!(!database_up(&dir.join("absent.crt"), database.address).await, "no CA's copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

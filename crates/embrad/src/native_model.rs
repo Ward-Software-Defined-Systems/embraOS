@@ -601,31 +601,6 @@ fn to_publish(last: Option<&Status>, mut status: Status, now: u64) -> Option<Sta
     Some(status)
 }
 
-/// A new key for the server: its file under a directory that is root's
-/// alone (made 0700, a link in its place refused), written whole (a file
-/// beside it, 0600, renamed over the one before).
-fn make_key(path: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    let dir = path.parent().ok_or_else(|| std::io::Error::other("the key's path names no directory"))?;
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Err(std::io::Error::other(format!("{} is no directory", dir.display())));
-    }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let key = embra_boot::web_token::mint()?;
-    let fresh = path.with_extension("new");
-    let _ = std::fs::remove_file(&fresh);
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
-    file.write_all(key.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&fresh, path)
-}
-
 /// Whether the server refuses a request that carries no key: `GET /props`,
 /// which llama.cpp answers only with the key once the model is loaded.
 /// `Some(true)` for 401, `Some(false)` for an answer, `None` without one.
@@ -1066,7 +1041,7 @@ impl Keeper {
             }
         }
         // The key first: a server is not started without one.
-        if let Err(e) = make_key(&self.paths.key) {
+        if let Err(e) = crate::credentials::make_key(&self.paths.key) {
             self.last_how = format!("its key could not be written ({}: {e})", self.paths.key.display());
             self.last_end = format!("the model server's key could not be written ({}: {e}); it is not started", self.paths.key.display());
             warn!("native model: {}", self.last_end);

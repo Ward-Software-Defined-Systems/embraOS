@@ -70,6 +70,48 @@ pub const CA_FILE: &str = "ca.crt";
 pub const TRUST_SERVICE: &str = "embra-trustd";
 pub const TRUST_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50001));
 
+/// The database: its name, where it answers, the URL its clients ask at
+/// (its own name under `localhost`, which a client resolves to that address
+/// itself), and the files embrad makes for it at every boot in the keys'
+/// directory, root's alone: its API key, its certificate and that
+/// certificate's key.
+pub const DATABASE_SERVICE: &str = "wardsondb";
+pub const DATABASE_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 8090));
+pub const DATABASE_URL: &str = "https://wardsondb.localhost:8090";
+pub const DATABASE_API_KEY: &str = "/run/embra/keys/wardsondb-api.key";
+pub const DATABASE_CERT: &str = "/run/embra/keys/wardsondb.crt";
+pub const DATABASE_CERT_KEY: &str = "/run/embra/keys/wardsondb.key";
+
+/// A client of the database, to be given its bounds and built: it reaches
+/// the database at its own name under `localhost`, resolved to `address`
+/// here (a URL's own port is the one dialled), over TLS that verifies that
+/// name under the machine's CA alone, over HTTPS alone, through no proxy,
+/// following no redirect, and with the database's API key on every request
+/// when one is given, in a header marked sensitive.
+#[cfg(feature = "database-client")]
+pub fn database_client(authority: &Authority, address: std::net::IpAddr, api_key: Option<&str>) -> Result<reqwest::ClientBuilder, TlsError> {
+    let config = client_config(authority, None, ALPN_HTTP11)?;
+    let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls((*config).clone())
+        .resolve(&name_of(DATABASE_SERVICE), SocketAddr::new(address, 0))
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(key) = api_key {
+        builder = builder.default_headers(reqwest::header::HeaderMap::from_iter([(reqwest::header::AUTHORIZATION, database_bearer(key)?)]));
+    }
+    Ok(builder)
+}
+
+/// The header that carries the database's key, marked sensitive: a log of
+/// the request never prints it.
+#[cfg(feature = "database-client")]
+pub fn database_bearer(key: &str) -> Result<reqwest::header::HeaderValue, TlsError> {
+    let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| error("the database's key is no header's value"))?;
+    bearer.set_sensitive(true);
+    Ok(bearer)
+}
+
 /// Where a certificate is used, which decides what it names and when it
 /// holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -598,6 +640,67 @@ pub mod test_support {
         }
     }
 
+    /// A database of a test's own on loopback: it serves HTTPS under
+    /// `name` with a certificate of `ca` (the database's own name, or
+    /// another for a test of a wrong one), and answers each request with
+    /// `answer(path, key)`, `key` the bearer it carried, closing the
+    /// connection after it; an answer of the 3xx codes sends the client to
+    /// `/moved`. Every request's path and key are kept.
+    pub struct StandInDatabase {
+        pub address: SocketAddr,
+        pub seen: Arc<std::sync::Mutex<Vec<Request>>>,
+    }
+
+    /// A request to a [`StandInDatabase`]: its path, and the key it carried.
+    pub type Request = (String, Option<String>);
+
+    impl StandInDatabase {
+        pub async fn start(ca: &TestCa, name: &str, answer: impl Fn(&str, Option<&str>) -> (u16, String) + Send + Sync + 'static) -> StandInDatabase {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio_stream::StreamExt;
+            let identity = ca.issue(&[name], &[], Usage::Server, 1970, 9999);
+            let config = server_config(&ca.authority(), &identity, &Callers::Anyone, ALPN_HTTP11).expect("the stand-in's TLS");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port of its own");
+            let address = listener.local_addr().expect("its address");
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (answer, kept) = (Arc::new(answer), seen.clone());
+            let mut connections = incoming(listener, config, Callers::Anyone);
+            tokio::spawn(async move {
+                while let Some(Ok(mut connection)) = connections.next().await {
+                    let (answer, kept) = (answer.clone(), kept.clone());
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+                            if connection.read(&mut byte).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let head = String::from_utf8_lossy(&head).into_owned();
+                        let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        let key = head.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim().eq_ignore_ascii_case("authorization").then(|| value.trim().strip_prefix("Bearer ").map(str::to_string)).flatten()
+                        });
+                        kept.lock().unwrap().push((path.clone(), key.clone()));
+                        let (code, body) = answer(&path, key.as_deref());
+                        let moved = if (300..400).contains(&code) { "location: /moved\r\n" } else { "" };
+                        let reply = format!("HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\n{moved}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                        let _ = connection.write_all(reply.as_bytes()).await;
+                        let _ = connection.shutdown().await;
+                    });
+                }
+            });
+            StandInDatabase { address, seen }
+        }
+
+        /// The requests so far: each path and the key it carried.
+        pub fn seen(&self) -> Vec<Request> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
     /// What a request for a certificate asked a [`StandInTrust`], and with
     /// which token.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1081,6 +1184,14 @@ mod tests {
         assert_eq!(reach_of("embra-web", CertRole::Peer), None);
         assert_eq!(reach_of("embra-elsewhere", CertRole::Server), None);
         assert_eq!(roles_of("embra-swarmd"), [CertRole::Server, CertRole::Peer]);
+        // The database: its URL is its own name under `localhost` at its
+        // port, and its files are in the keys' directory.
+        assert_eq!(DATABASE_URL, format!("https://{}:{}", name_of(DATABASE_SERVICE), DATABASE_ADDRESS.port()));
+        assert_eq!(DATABASE_ADDRESS.to_string(), "127.0.0.1:8090");
+        for file in [DATABASE_API_KEY, DATABASE_CERT, DATABASE_CERT_KEY] {
+            assert_eq!(Path::new(file).parent(), Some(Path::new("/run/embra/keys")), "{file}");
+        }
+        assert_eq!(reach_of(DATABASE_SERVICE, CertRole::Server), Some(Reach::Loopback));
     }
 
     /// One row of the table alone is good for both ends of a connection:

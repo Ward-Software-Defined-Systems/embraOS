@@ -41,8 +41,9 @@ pub struct ServiceDef {
 
 #[derive(Clone)]
 pub enum HealthCheck {
-    /// HTTP GET to a URL, expect 200
-    Http { url: String, timeout: Duration },
+    /// The database over TLS, under its own name: its health answered, and
+    /// a request without its key refused (`wait_for_health`).
+    Database { address: std::net::SocketAddr, timeout: Duration },
     /// gRPC health check on a port
     Grpc { port: u16, timeout: Duration },
     /// Just check if the process is alive
@@ -132,6 +133,9 @@ pub struct Supervisor {
     /// CA certificate are written (`embra_common::tls::TOKENS_DIR`; a test
     /// passes its own).
     trust_dir: PathBuf,
+    /// Where the database's key and certificate are made before it starts
+    /// (`embra_common::tls::DATABASE_*`; a test passes its own).
+    database_files: crate::credentials::DatabaseFiles,
     /// The stdio of the boot, kept before the log redirect for the serial
     /// console's restarts (`keep_boot_stdio`, #29).
     boot_stdio: Option<(std::fs::File, std::fs::File)>,
@@ -192,6 +196,7 @@ impl Supervisor {
             web_token_dir: web_token_dir(),
             web_token_rotation_failed: false,
             trust_dir: trust_dir(),
+            database_files: database_files(),
             boot_stdio: None,
             services: Vec::new(),
             model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()).drafting(cmdline.native_draft()),
@@ -255,17 +260,49 @@ impl Supervisor {
         let storage_engine: &'static str =
             option_env!("EMBRA_STORAGE_ENGINE").unwrap_or("rocksdb");
         info!("WardSONDB storage engine: {}", storage_engine);
-        // 1. WardSONDB — no dependencies
+        // 1. embra-trustd — no dependencies: every other service's identity
+        // comes from it, the database's among them, and it touches no
+        // database at its start.
+        self.add_service(ServiceDef {
+            name: "embra-trustd".to_string(),
+            binary: "/usr/bin/embra-trustd".to_string(),
+            args: vec![
+                // Loopback alone, like the database: its clients are the
+                // services beside it, and it mints certificates.
+                "--bind".to_string(), "127.0.0.1".to_string(),
+                "--port".to_string(), "50001".to_string(),
+                "--state-dir".to_string(), "/embra/state".to_string(),
+                "--wardsondb-url".to_string(), embra_common::tls::DATABASE_URL.to_string(),
+            ],
+            env: vec![],
+            health_check: HealthCheck::Grpc {
+                port: 50001,
+                timeout: Duration::from_secs(15),
+            },
+            restart_policy: RestartPolicy::default(),
+            essential: true,
+        });
+
+        // 2. WardSONDB — its certificate from embra-trustd
         // Loopback alone (#32): every in-guest client reaches the database at
-        // 127.0.0.1:8090, the QEMU scripts forward no 8090, and the one
-        // unauthenticated store stays off the wire of a bridged VM or bare
-        // metal. The flag is the fork's (`wardsondb --bind`).
+        // 127.0.0.1:8090, and the QEMU scripts forward no 8090. Over TLS, with
+        // the certificate embra-trustd mints for its name under `localhost`,
+        // and with an API key on every request but its health's. Its
+        // certificate, that certificate's key and its API key are files
+        // embrad makes before it starts (`credentials::prepare_database`),
+        // passed by their paths: no secret is an argument. The flags are the
+        // fork's (`wardsondb --bind`, `--tls`, `--tls-cert`, `--tls-key`,
+        // `--api-key-file`).
         let mut wardsondb_args = vec![
             "--storage-engine".to_string(), storage_engine.to_string(),
             "--bind".to_string(), "127.0.0.1".to_string(),
             "--port".to_string(), "8090".to_string(),
             "--data-dir".to_string(), DATABASE_DIR.to_string(),
             "--log-file".to_string(), "/embra/ephemeral/wardsondb.log".to_string(),
+            "--tls".to_string(),
+            "--tls-cert".to_string(), embra_common::tls::DATABASE_CERT.to_string(),
+            "--tls-key".to_string(), embra_common::tls::DATABASE_CERT_KEY.to_string(),
+            "--api-key-file".to_string(), embra_common::tls::DATABASE_API_KEY.to_string(),
         ];
         // `embra.dbverbose=1`: WardSONDB's per-request log lines are opt-in
         // (`--verbose`); the default boot keeps the tmpfs log at
@@ -280,30 +317,9 @@ impl Supervisor {
             binary: "/usr/bin/wardsondb".to_string(),
             args: wardsondb_args,
             env: vec![],
-            health_check: HealthCheck::Http {
-                url: "http://127.0.0.1:8090/_health".to_string(),
+            health_check: HealthCheck::Database {
+                address: embra_common::tls::DATABASE_ADDRESS,
                 timeout: Duration::from_secs(30),
-            },
-            restart_policy: RestartPolicy::default(),
-            essential: true,
-        });
-
-        // 2. embra-trustd — depends on wardsondb
-        self.add_service(ServiceDef {
-            name: "embra-trustd".to_string(),
-            binary: "/usr/bin/embra-trustd".to_string(),
-            args: vec![
-                // Loopback alone, like the database: its clients are the
-                // services beside it, and it mints certificates.
-                "--bind".to_string(), "127.0.0.1".to_string(),
-                "--port".to_string(), "50001".to_string(),
-                "--state-dir".to_string(), "/embra/state".to_string(),
-                "--wardsondb-url".to_string(), "http://127.0.0.1:8090".to_string(),
-            ],
-            env: vec![],
-            health_check: HealthCheck::Grpc {
-                port: 50001,
-                timeout: Duration::from_secs(15),
             },
             restart_policy: RestartPolicy::default(),
             essential: true,
@@ -345,7 +361,7 @@ impl Supervisor {
         let mut brain_args = vec![
             "--bind".to_string(), "127.0.0.1".to_string(),
             "--port".to_string(), "50002".to_string(),
-            "--wardsondb-url".to_string(), "http://127.0.0.1:8090".to_string(),
+            "--wardsondb-url".to_string(), embra_common::tls::DATABASE_URL.to_string(),
         ];
         if !api_provider.is_empty() {
             brain_args.push("--api-provider".to_string());
@@ -719,11 +735,17 @@ impl Supervisor {
             }
 
             // After embra-trustd is up: its CA certificate where its clients
-            // read it, then the soul.
+            // read it, then the database's files from it.
             if name == "embra-trustd" {
                 let ca = Path::new(embra_boot::names::PKI_DIR).join("ca.crt");
                 crate::credentials::copy_authority(&ca, &self.trust_dir, as_root)
                     .map_err(|e| anyhow::anyhow!("the CA certificate {} could not be copied for the services ({e})", ca.display()))?;
+                crate::credentials::prepare_database(&self.trust_dir, embra_common::tls::TRUST_ADDRESS, &self.database_files)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the database's certificate and key could not be made ({e:#})"))?;
+            }
+            // After the database is up, and its key proven in force: the soul.
+            if name == "wardsondb" {
                 self.verify_soul().await?;
             }
         }
@@ -859,36 +881,35 @@ impl Supervisor {
         let check = &svc.def.health_check;
 
         match check {
-            HealthCheck::Http { url, timeout } => {
+            HealthCheck::Database { address, timeout } => {
+                // Over TLS, the database's own name verified under the copy of
+                // the machine's CA certificate: its health, and then a
+                // request without its key, which it must refuse. The
+                // database's key file fails open (an unreadable one is a
+                // warning there and no authentication), so one that answers
+                // without the key is not waited for: the boot stops there.
+                use embra_common::tls;
                 let deadline = Instant::now() + *timeout;
-
-                // Parse host:port from URL for raw TCP health check
-                // Avoids reqwest/rustls issues in minimal rootfs
-                let addr = url.replace("http://", "").split('/').next().unwrap_or("127.0.0.1:8090").to_string();
-                let path = url.find("/_").map(|i| &url[i..]).unwrap_or("/_health");
-
+                let config = tls::Authority::from_file(&self.trust_dir.join(tls::CA_FILE))
+                    .and_then(|authority| tls::client_config(&authority, None, tls::ALPN_HTTP11))
+                    .map_err(|e| anyhow::anyhow!("{} cannot be asked: {e}", svc.def.name))?;
+                let asked = |path: &'static str| {
+                    let config = config.clone();
+                    async move { tokio::time::timeout(DATABASE_ANSWERS_WITHIN, tls::http_get(config, *address, tls::DATABASE_SERVICE, path, &[])).await }
+                };
                 while Instant::now() < deadline {
-                    // Try raw HTTP request over TCP
-                    match tokio::net::TcpStream::connect(&addr).await {
-                        Ok(mut stream) => {
-                            use tokio::io::{AsyncWriteExt, AsyncReadExt};
-                            let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\n\r\n", path, addr);
-                            if stream.write_all(req.as_bytes()).await.is_ok() {
-                                let mut buf = vec![0u8; 4096];
-                                if let Ok(n) = stream.read(&mut buf).await {
-                                    let response = String::from_utf8_lossy(&buf[..n]);
-                                    if is_http_200(&response) {
-                                        return Ok(());
-                                    }
-                                }
-                            }
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                    if let Ok(Ok((200, _))) = asked("/_health").await {
+                        return match asked("/").await {
+                            Ok(Ok((401, _))) => Ok(()),
+                            Ok(Ok((code, _))) => bail!("{} answered a request without its key ({code}): its key file is not in force", svc.def.name),
+                            Ok(Err(e)) => bail!("{} did not answer a request without its key ({e})", svc.def.name),
+                            Err(_) => bail!("{} did not answer a request without its key within {:?}", svc.def.name, DATABASE_ANSWERS_WITHIN),
+                        };
                     }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                bail!("{} failed health check (HTTP {} did not respond within {:?})",
-                    svc.def.name, url, timeout);
+                bail!("{} failed health check (HTTPS {} did not respond within {:?})",
+                    svc.def.name, address, timeout);
             }
             HealthCheck::Grpc { port, timeout } => {
                 let deadline = Instant::now() + *timeout;
@@ -1751,6 +1772,21 @@ fn trust_dir() -> PathBuf {
 /// soul from the database, whose client waits thirty seconds at most.
 const SOUL_VERDICT_WITHIN: Duration = Duration::from_secs(60);
 
+/// How long one request of the database's health check may take.
+const DATABASE_ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Where the database's files are made: the keys' directory. A test
+/// build's default is a place nothing can be written in.
+#[cfg(not(test))]
+fn database_files() -> crate::credentials::DatabaseFiles {
+    crate::credentials::DatabaseFiles::os()
+}
+
+#[cfg(test)]
+fn database_files() -> crate::credentials::DatabaseFiles {
+    crate::credentials::DatabaseFiles::under(Path::new("/dev/null/embrad-test-keys"))
+}
+
 /// The banner's line under the console's URLs: what the token in them is,
 /// The banner's line on disk encryption (`embra_boot::luks::encryption_word`):
 /// one for encrypted volumes, and one for a mix (which an encryption boot
@@ -2474,9 +2510,8 @@ mod web_token_tests {
                 HealthCheck::Grpc { port, .. } => {
                     ports.insert(*port);
                 }
-                HealthCheck::Http { url, .. } => {
-                    let port = url.trim_start_matches("http://").split('/').next().and_then(|a| a.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok());
-                    ports.insert(port.unwrap_or_else(|| panic!("{}: a port in {url}", svc.def.name)));
+                HealthCheck::Database { address, .. } => {
+                    ports.insert(address.port());
                 }
                 HealthCheck::ProcessAlive => {}
             }
@@ -2875,7 +2910,7 @@ mod restart_budget_tests {
                 binary: String::new(),
                 args: vec![],
                 env: vec![],
-                health_check: HealthCheck::Http { url: "http://127.0.0.1:1/".into(), timeout: Duration::from_millis(10) },
+                health_check: HealthCheck::ProcessAlive,
                 restart_policy: RestartPolicy { max_restarts: 2, ..RestartPolicy::default() },
                 essential: true,
             },
@@ -3190,6 +3225,90 @@ mod launch_argument_tests {
         let soul = &soul[..soul.find("\n    }\n").unwrap()];
         assert!(soul.contains("tls::trust_channel(&self.trust_dir.join(tls::CA_FILE), tls::TRUST_ADDRESS, Some(SOUL_VERDICT_WITHIN))"), "over TLS, bounded");
         assert!(!soul.contains("TrustServiceClient::connect("), "never in plain text");
+    }
+
+    /// The trust service starts first: every other service's identity
+    /// comes from it, the database's among them. After it, and before the
+    /// database, embrad makes the database's files from it; the soul is
+    /// verified once the database answers with its key in force.
+    #[test]
+    fn the_trust_service_is_started_before_the_database_and_the_soul_is_verified_after_it() {
+        let mut supervisor = Supervisor::new();
+        supervisor.register_services();
+        let order: Vec<&str> = supervisor.services.iter().map(|svc| svc.def.name.as_str()).collect();
+        assert_eq!(order[..4], ["embra-trustd", "wardsondb", "embra-apid", "embra-brain"]);
+        let code = include_str!("supervisor.rs");
+        let start = code.find("pub async fn start_all").expect("start_all");
+        let body = &code[start..start + code[start..].find("\n    async fn start_service").expect("its end")];
+        let trust = body.find("if name == \"embra-trustd\" {").expect("the trust service's step");
+        let database = body.find("if name == \"wardsondb\" {").expect("the database's step");
+        let prepared = body.find("crate::credentials::prepare_database(&self.trust_dir, embra_common::tls::TRUST_ADDRESS, &self.database_files)").expect("the database's files");
+        let verdict = body.find("self.verify_soul().await?;").expect("the soul's verdict");
+        assert!(trust < prepared && prepared < database, "the database's files in the trust service's step");
+        assert!(database < verdict, "the soul once the database answers");
+        assert_eq!(body.matches("self.verify_soul().await?;").count(), 1, "one verdict");
+    }
+
+    /// The database is started over TLS with the certificate embra-trustd
+    /// mints for it and with its API key file, all by their paths; no key is
+    /// an argument. Its clients are told its own name over TLS.
+    #[test]
+    fn the_database_is_started_with_its_certificate_and_its_key_file_and_no_secret_in_its_arguments() {
+        let mut supervisor = Supervisor::new();
+        supervisor.register_services();
+        let args = supervisor.service_args("wardsondb").expect("the database is registered");
+        let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+        assert!(args.iter().any(|a| a == "--tls"));
+        assert_eq!(value("--tls-cert").as_deref(), Some("/run/embra/keys/wardsondb.crt"));
+        assert_eq!(value("--tls-key").as_deref(), Some("/run/embra/keys/wardsondb.key"));
+        assert_eq!(value("--api-key-file").as_deref(), Some("/run/embra/keys/wardsondb-api.key"));
+        assert!(!args.iter().any(|a| a == "--api-key"), "no key on the command line");
+        let health = &supervisor.services.iter().find(|svc| svc.def.name == "wardsondb").unwrap().def.health_check;
+        assert!(matches!(health, HealthCheck::Database { address, .. } if address.to_string() == "127.0.0.1:8090"));
+        for service in ["embra-trustd", "embra-brain"] {
+            let args = supervisor.service_args(service).expect("registered");
+            let url = args.windows(2).find(|w| w[0] == "--wardsondb-url").map(|w| w[1].clone());
+            assert_eq!(url.as_deref(), Some("https://wardsondb.localhost:8090"), "{service}");
+        }
+    }
+
+    /// A database whose key is not in force (its key file fails open: one
+    /// it cannot read is no authentication) answers a request without the
+    /// key, and its start fails there, which halts the boot; one that
+    /// refuses it is up. A server under another name than the database's
+    /// is never up.
+    #[tokio::test]
+    async fn a_database_that_answers_without_its_key_halts_the_boot() {
+        use embra_common::tls::test_support::{StandInDatabase, TestCa};
+        let dir = std::env::temp_dir().join(format!("embrad-database-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = TestCa::new();
+        std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+        let checked = |address: std::net::SocketAddr| {
+            let mut sup = Supervisor::new();
+            sup.trust_dir = dir.clone();
+            sup.services.push(ServiceState {
+                def: ServiceDef { name: "wardsondb".into(), binary: String::new(), args: vec![], env: vec![], health_check: HealthCheck::Database { address, timeout: Duration::from_secs(2) }, restart_policy: RestartPolicy::default(), essential: true },
+                child: None,
+                pid: None,
+                started_at: None,
+                restart_count: 0,
+                status: ServiceStatus::Starting,
+            });
+            sup
+        };
+        let open = StandInDatabase::start(&ca, "wardsondb.localhost", |_, _| (200, "{}".into())).await;
+        let refused = checked(open.address).wait_for_health(0).await.expect_err("no key in force");
+        assert!(refused.to_string().contains("wardsondb answered a request without its key (200): its key file is not in force"), "{refused}");
+        assert_eq!(open.seen(), [("/_health".to_string(), None), ("/".to_string(), None)]);
+        let keyed = StandInDatabase::start(&ca, "wardsondb.localhost", |path, _| if path == "/_health" { (200, "{}".into()) } else { (401, "{}".into()) }).await;
+        checked(keyed.address).wait_for_health(0).await.expect("its key in force");
+        let elsewhere = StandInDatabase::start(&ca, "localhost", |_, _| (200, "{}".into())).await;
+        let never = checked(elsewhere.address).wait_for_health(0).await.expect_err("another name");
+        assert!(never.to_string().contains("did not respond within"), "{never}");
+        assert!(elsewhere.seen().is_empty(), "nothing was asked of it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The brain listens to the machine alone: embra-apid beside it is its
