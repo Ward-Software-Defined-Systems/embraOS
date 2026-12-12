@@ -387,19 +387,25 @@ mod tests {
 
     /// A responder on a card answers a name's question asked on the same
     /// card. Run by hand on a machine with a card that carries multicast:
-    /// `EMBRA_BUS_CARD` names it.
+    /// `EMBRA_BUS_CARD` names it. The responder answers with the addresses
+    /// embraOS records for a card (`answering_cards`): its lease's IPv4
+    /// address (`net_lease::NET_DIR`) and its ready link-local ones. A host
+    /// that is not embraOS has no lease, and the answer is the card's
+    /// link-local address alone.
     #[tokio::test]
     #[ignore = "needs a card that carries multicast; EMBRA_BUS_CARD names it"]
     async fn a_responder_answers_a_names_question_on_its_card() {
         let name = std::env::var("EMBRA_BUS_CARD").expect("EMBRA_BUS_CARD names a card");
         let which = BusCards::Named(vec![name]);
         let card = bus::cards(&which).into_iter().find(|card| card.family == Family::V4).expect("the card is there");
+        let leased = net_lease::read().iter().any(|lease| lease.interface == card.name);
         let (says, _) = watch::channel(None);
         let (_stop, stopped) = watch::channel(false);
         let mdns = Mdns { name: "orrery.local".into(), port: 15_353, consoles: Vec::new() };
         tokio::spawn(run(mdns, which.clone(), says, stopped, 1));
         tokio::time::sleep(Duration::from_secs(4)).await;
         let heard = ask(&Name::dotted("orrery.local").unwrap(), &which, 15_353, Duration::from_secs(2), 0x4242).await;
-        assert!(heard.addresses.iter().any(|(address, at)| address.is_ipv4() && *at == card.index), "{heard:?}");
+        assert_eq!(heard.asked.len(), 2, "asked over both families: {heard:?}");
+        assert!(heard.addresses.iter().any(|(address, at)| *at == card.index && address.is_ipv4() == leased), "{heard:?}");
     }
 }
