@@ -40,7 +40,7 @@
 > hypervisors, processors and devices embraOS runs on, and which of them it has been
 > run on, is in [docs/VALIDATION-STATUS.md](docs/VALIDATION-STATUS.md).
 
-Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption landed in Phase 2's waves; keys and a TPM for the disk, and mTLS, follow) and sovereign intelligence through native LLMs, models that run on the machine itself (Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
+Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself (Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
 > **Native models — experimental.** embraOS can run
 > the conversational model on the
@@ -229,7 +229,7 @@ The runtime services that implement those layers:
 | Service | Port | Role |
 |---|---|---|
 | `wardsondb` | 8090 | Rust JSON document database. Holds soul, memory, knowledge graph, sessions, schedules, and Guardian tool definitions. |
-| `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y, service certs 1y). |
+| `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y; the certificates a browser or another machine verifies 1y, the services' own on loopback 1970 to 9999). |
 | `embra-apid` | 50000 / 8443 | gRPC + REST gateway, proxies brain RPCs. |
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 125 tools, session manager, knowledge graph, Learning Mode. |
 | `embra-web` | 3345, 3346 | HTTPS web console (default UI), and on its second port the swarm page (embraOS-Epoch-Swarm, experimental); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |

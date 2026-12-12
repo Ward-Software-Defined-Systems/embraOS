@@ -171,14 +171,14 @@ box(60, 560, 320, 98, "wardsondb", [
     "engine fjall | rocksdb, fixed in DATA at first boot",
     "soul · memory · knowledge graph · sessions ·",
     "schedules · Guardian tool definitions",
-], DB, order=1, port="REST :8090")
+], DB, order=2, port="HTTPS :8090")
 box(450, 560, 290, 98, "embra-trustd", [
     "soul SHA-256 verification against",
     "/embra/state/soul.sha256 · a mismatch halts",
     "PKI: root CA 10 y · service certs 1 y",
     "GenerateCertificate for embra-web: localhost,",
     "the machine's name, its private addresses",
-], TRUST, order=2, port="gRPC :50001")
+], TRUST, order=1, port="gRPC TLS :50001")
 # right column
 box(880, 200, 280, 188, "Also in the workspace", [
     "embra-web-ui · Leptos/WASM, built with Trunk,",
@@ -223,11 +223,11 @@ arrow([(300, 364), (300, 399)], "gRPC :50002 · every brain RPC", (312, 385))
 # brain → the model server, on loopback
 arrow([(124, 399), (124, 385)], "HTTP :8091", (132, 396), label_dy=0)
 # apid → trustd, routed right of the brain
-arrow([(720, 336), (800, 336), (800, 609), (741, 609)], "gRPC :50001", (806, 548), anchor="start", label_dy=0)
+arrow([(720, 336), (800, 336), (800, 609), (741, 609)], "gRPC TLS :50001", (806, 548), anchor="start", label_dy=0)
 # brain → wardsondb
-arrow([(230, 524), (230, 559)], "REST :8090 · soul, memory, knowledge graph, sessions, schedules, tool definitions", (242, 545))
+arrow([(230, 524), (230, 559)], "HTTPS :8090 · soul, memory, knowledge graph, sessions, schedules, tool definitions", (242, 545))
 # trustd → wardsondb
-arrow([(450, 636), (381, 636)], "REST :8090", (415, 630), anchor="middle")
+arrow([(450, 636), (381, 636)], "HTTPS :8090", (415, 630), anchor="middle")
 text(415, 649, "reads the soul", size=9.0, fill="#bdbac4", anchor="middle")
 # web → trustd (certificate), along the left margin and under wardsondb
 arrow([(60, 250), (48, 250), (48, 675), (560, 675), (560, 659)], "GenerateCertificate :50001 at every start, again when a name, an address or the clock changes", (304, 671), anchor="middle", label_dy=-4)
