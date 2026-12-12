@@ -15,7 +15,11 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20673525.svg)](https://doi.org/10.5281/zenodo.20673525)
 
 <p align="center">
-  <img src="assets/embra-kiosk-parallels.png" alt="embraOS display console in a Parallels VM window — the web console on the machine's own display, with the service and meter pills, the activity strip showing the model, the brain and the knowledge graph live, the sidebar's commands by group, and in the transcript a generated image in the media pane with one marker line per tool call" width="100%">
+  <img src="assets/embra-web.png" alt="embraOS web console — the activity strip showing the model, the brain and the knowledge graph live, the service and meter pills with the swarm service and mDNS among them, the sidebar's tool calls, and in the console the intelligence's reasoning and its answer on what comes before a new epoch" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/epoch-swarm.png" alt="embraOS-Epoch-Swarm's page — an epoch of four instances: its head with the goal and the leader's controls, the picture of the members around the leader, a card for each member, the Wire tab with the leader's poll and a member's answer, and beside it the epoch's session with the leader's tool calls" width="100%">
 </p>
 
 <p align="center">
