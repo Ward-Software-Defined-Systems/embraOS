@@ -1545,13 +1545,21 @@ dependencies = [
 name = "embra-common"
 version = "0.32.0-phase2"
 dependencies = [
+ "hyper-util",
  "prost",
  "prost-types",
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
 ]
 
 [[package]]
