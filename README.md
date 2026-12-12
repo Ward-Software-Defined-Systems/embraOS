@@ -49,7 +49,9 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > one of five models on the machine itself, on its GPU where the image has the GPU's backend
 > (CUDA for NVIDIA's GPUs, and Vulkan for AMD's and Intel's and for the host's GPU behind
 > a virtual machine's) and on its processor elsewhere: Qwen3.5 4B or 9B, or, on a machine
-> with the memory for it (about 20 GB in use), Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B. They are this
+> with the memory for it (about 20 GB in use), Qwen3.8 27B, Inkling 2 Mini or Qwen4 35B-A3B,
+> and Qwen3.8 27B at BF16, as Qwen stores its weights: about 52 GB in use, a model for a GPU
+> that holds it. They are this
 > project's own conversions of their makers' weights, downloaded at your request or uploaded
 > through the web console. Each keeps its maker's license, and Inkling 2 Mini also comes with
 > Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/),
