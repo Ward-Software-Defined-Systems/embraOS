@@ -1396,7 +1396,7 @@ mod tests {
             assert!(lines.contains(&"# BR2_PACKAGE_LVM2_STANDARD_INSTALL is not set"), "{defconfig}: no volume manager");
             assert!(!lines.iter().any(|l| l.starts_with("BR2_PACKAGE_LVM2_STANDARD_INSTALL=")), "{defconfig}");
             for kept in ["BR2_PACKAGE_E2FSPROGS=y", "BR2_PACKAGE_E2FSPROGS_RESIZE2FS=y"] {
-                assert!(lines.contains(&kept), "{defconfig}: {kept} (e2fsck and resize2fs convert and grow a volume)");
+                assert!(lines.contains(&kept), "{defconfig}: {kept} (e2fsck, e2label, dumpe2fs and resize2fs convert and grow a volume)");
             }
         }
     }
@@ -1475,7 +1475,8 @@ mod tests {
     }
 
     /// The image check holds the root filesystem to what disk encryption
-    /// needs: cryptsetup, e2fsck and resize2fs there, no volume manager and
+    /// needs: cryptsetup and the e2fsprogs programs the encryption runs
+    /// (e2fsck, resize2fs, e2label, dumpe2fs) there, no volume manager and
     /// no device-mapper udev rule (which post_build.sh removes), and a
     /// library that names the requirement an unfinished encryption leaves.
     #[test]
@@ -1486,7 +1487,7 @@ mod tests {
         let body = &script[start..start + script[start..].find("\n}\n").expect("its end")];
         // Each line that looks, not a word of its messages.
         for needed in [
-            "    for f in usr/sbin/cryptsetup sbin/e2fsck sbin/resize2fs; do\n        [ -x \"$tgt/$f\" ] \\\n",
+            "    for f in usr/sbin/cryptsetup sbin/e2fsck sbin/resize2fs sbin/e2label sbin/dumpe2fs; do\n        [ -x \"$tgt/$f\" ] \\\n",
             "    for f in \"$tgt/usr/sbin/lvm\" \"$tgt/sbin/lvm\"; do\n        [ ! -e \"$f\" ] || reject_image",
             "    for f in \"$tgt\"/lib/udev/rules.d/*-dm.rules \"$tgt\"/lib/udev/rules.d/*-dm-*.rules \"$tgt\"/usr/lib/udev/rules.d/*-dm.rules \"$tgt\"/usr/lib/udev/rules.d/*-dm-*.rules; do\n        [ ! -e \"$f\" ] || reject_image",
             "    for f in \"$tgt\"/usr/lib/libcryptsetup.so.*; do\n        [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue\n",

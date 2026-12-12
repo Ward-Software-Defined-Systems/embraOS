@@ -49,6 +49,8 @@ use embra_boot::{BootStatus, partitions, slot};
 use crate::Outcome;
 use crate::console::Operator;
 
+mod room;
+
 /// What a volume gives up for its LUKS2 header (`--reduce-device-size`):
 /// the header takes 16 MiB and the data starts there; the other 16 MiB hold
 /// the moved first segment until the end, and the fill gives them back.
@@ -108,6 +110,16 @@ enum Plan {
     Finish,
 }
 
+/// How resize2fs takes a plain volume's 32 MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shrink {
+    /// As resize2fs judges by its own estimate.
+    Checked,
+    /// Forced (`-f`): its estimate refused, and dumpe2fs's listing shows
+    /// the room ([`room::forced_fits`]).
+    Forced,
+}
+
 /// The steps that touch a volume, the ESP and the other slot; the tests
 /// record them.
 pub trait Steps {
@@ -117,9 +129,12 @@ pub trait Steps {
     fn fs_bytes(&mut self, v: &Volume) -> Result<u64, String>;
     /// The smallest its filesystem can be (`resize2fs -P`).
     fn min_fs_bytes(&mut self, v: &Volume) -> Result<u64, String>;
+    /// Whether `resize2fs -f` can shrink its filesystem to `bytes`, read
+    /// from dumpe2fs's listing of it ([`room::forced_fits`]).
+    fn forced_fits(&mut self, v: &Volume, bytes: u64) -> Result<bool, String>;
     /// `e2fsck -f -p`, or `-f -y` with `fix_all`, on `dev`: its exit code.
     fn fsck(&mut self, dev: &Path, fix_all: bool) -> Result<i32, String>;
-    fn shrink(&mut self, v: &Volume, bytes: u64) -> Result<(), String>;
+    fn shrink(&mut self, v: &Volume, bytes: u64, how: Shrink) -> Result<(), String>;
     fn set_label(&mut self, dev: &Path, label: &str) -> Result<(), String>;
     /// The temporary header a cut left in the volume's directory on the ESP.
     fn leftover(&mut self, v: &Volume) -> Result<Option<String>, String>;
@@ -227,15 +242,18 @@ pub fn encrypt_with(steps: &mut dyn Steps, volumes: &[Volume; 2], op: &mut Opera
             }
         }
     }
-    // Each plain volume checked, then measured: resize2fs measures only a
-    // clean filesystem. A refusal here leaves the volumes plain.
-    for (v, plan) in volumes.iter().zip(&plans) {
+    // Each plain volume checked, then measured: resize2fs and dumpe2fs
+    // measure only a clean filesystem. A refusal here leaves the volumes
+    // plain.
+    let mut shrinks = [Shrink::Checked; 2];
+    for ((v, plan), shrink) in volumes.iter().zip(&plans).zip(&mut shrinks) {
         if let Plan::Convert { .. } = plan {
             if let Err(e) = check(steps, v, op) {
                 return Outcome::Refused(format!("refused: {}: {e}; nothing of the encryption was done", v.name));
             }
-            if let Err(refused) = room_for(steps, v) {
-                return Outcome::Refused(format!("refused: {refused}; nothing of the encryption was done"));
+            match room_for(steps, v) {
+                Ok(how) => *shrink = how,
+                Err(refused) => return Outcome::Refused(format!("refused: {refused}; nothing of the encryption was done")),
             }
         }
     }
@@ -257,8 +275,8 @@ pub fn encrypt_with(steps: &mut dyn Steps, volumes: &[Volume; 2], op: &mut Opera
             None => return Outcome::Refused("encryption: no passphrase was typed; nothing was changed".into()),
         }
     };
-    for (v, plan) in volumes.iter().zip(&plans) {
-        if let Err(e) = take(steps, v, plan, &secret, op) {
+    for ((v, plan), shrink) in volumes.iter().zip(&plans).zip(shrinks) {
+        if let Err(e) = take(steps, v, plan, shrink, &secret, op) {
             return Outcome::Failed(format!("{}: {e}. The next start takes the encryption up where it stopped", v.name));
         }
     }
@@ -291,25 +309,42 @@ fn plan_of(steps: &mut dyn Steps, v: &Volume, state: State) -> Result<Plan, Stri
     }
 }
 
-/// Whether a plain volume can give its 32 MiB: already given, or its
-/// files leave that room.
-fn room_for(steps: &mut dyn Steps, v: &Volume) -> Result<(), String> {
+/// Whether a plain volume can give its 32 MiB, and how: given already, or
+/// resize2fs's estimate leaves the room, or (the estimate runs high on a
+/// filesystem with `flex_bg`) dumpe2fs's listing shows the room for a
+/// forced shrink.
+fn room_for(steps: &mut dyn Steps, v: &Volume) -> Result<Shrink, String> {
     let part = steps.partition_bytes(v)?;
     let target = part.saturating_sub(ROOM);
     if steps.fs_bytes(v)? <= target {
-        return Ok(());
+        return Ok(Shrink::Checked);
     }
     let min = steps.min_fs_bytes(v)?;
-    if min > target {
-        const MB: u64 = 1024 * 1024;
-        return Err(format!(
-            "{} cannot give the 32 MiB its LUKS2 header takes: its files need {} MiB of its {} MiB (a larger disk gives DATA room; STATE's files can be made fewer)",
-            v.name,
-            min.div_ceil(MB),
-            part / MB
-        ));
+    if min <= target {
+        return Ok(Shrink::Checked);
     }
-    Ok(())
+    match steps.forced_fits(v, target) {
+        Ok(true) => Ok(Shrink::Forced),
+        Ok(false) => Err(no_room(v, min, part)),
+        Err(e) => Err(format!("{} (its free room could not be counted: {e})", no_room(v, min, part))),
+    }
+}
+
+/// The refusal of a volume without the room: resize2fs's estimate named as
+/// its own, and what makes room.
+fn no_room(v: &Volume, min: u64, part: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    let remedy = if v.name == "DATA" {
+        "Free room on DATA (a native model: /native remove; older snapshots: /backup delete) or give it a larger disk"
+    } else {
+        "Free room on STATE"
+    };
+    format!(
+        "{name} cannot give the 32 MiB its LUKS2 header takes: resize2fs estimates that {name} cannot be smaller than {} MiB of its {} MiB, and {name} has too little free room to move what lies in its last 32 MiB without that estimate. {remedy}, then choose Encrypt STATE and DATA in the boot menu again",
+        min.div_ceil(MB),
+        part / MB,
+        name = v.name,
+    )
 }
 
 /// A new passphrase, twice, by the rules (`luks::new_passphrase_refusal`).
@@ -369,13 +404,13 @@ fn settle(steps: &mut dyn Steps, volumes: &[Volume; 2], plans: &mut [Plan], s: &
 }
 
 /// One volume, from where it stands to its end.
-fn take(steps: &mut dyn Steps, v: &Volume, plan: &Plan, s: &Secret, op: &mut Operator) -> Result<(), String> {
+fn take(steps: &mut dyn Steps, v: &Volume, plan: &Plan, shrink: Shrink, s: &Secret, op: &mut Operator) -> Result<(), String> {
     match plan {
         Plan::Convert { stale } => {
             if *stale {
                 steps.clear_leftovers(v)?;
             }
-            convert(steps, v, s, op)?;
+            convert(steps, v, shrink, s, op)?;
         }
         Plan::PutBack(name) => {
             op.line(&format!("{}: the placement of its new header was cut; putting it back from the copy on the ESP", v.name));
@@ -415,12 +450,18 @@ fn check(steps: &mut dyn Steps, v: &Volume, op: &mut Operator) -> Result<(), Str
 /// next start an encryption boot, whose check asks before it repairs (a
 /// cut shrink leaves errors that `e2fsck -p` does not fix), and never a
 /// normal boot that mounts the volume as it is.
-fn convert(steps: &mut dyn Steps, v: &Volume, s: &Secret, op: &mut Operator) -> Result<(), String> {
+fn convert(steps: &mut dyn Steps, v: &Volume, shrink: Shrink, s: &Secret, op: &mut Operator) -> Result<(), String> {
     steps.set_label(&v.dev, luks::ENCRYPTING_LABEL)?;
     let target = steps.partition_bytes(v)?.saturating_sub(ROOM);
     if steps.fs_bytes(v)? > target {
-        op.line(&format!("{}: shrinking its filesystem by 32 MiB", v.name));
-        steps.shrink(v, target)?;
+        op.line(&match shrink {
+            Shrink::Checked => format!("{}: shrinking its filesystem by 32 MiB", v.name),
+            Shrink::Forced => format!(
+                "{}: shrinking its filesystem by 32 MiB, forced: resize2fs's estimate runs high, and its free room was counted",
+                v.name
+            ),
+        });
+        steps.shrink(v, target, shrink)?;
     }
     op.line(&format!("{}: encrypting it where it is", v.name));
     steps.init(v, s)?;
@@ -573,6 +614,14 @@ fn ok(ran: (Opened, String), what: &str) -> Result<(), String> {
     }
 }
 
+/// resize2fs's arguments for a shrink to `bytes`: forced (`-f`, which also
+/// skips its own wish for a fresh `e2fsck -f`, run just before) only where
+/// the room was counted.
+fn shrink_args(dev: &Path, bytes: u64, how: Shrink) -> Vec<String> {
+    let force = (how == Shrink::Forced).then(|| "-f".to_string());
+    force.into_iter().chain([dev_arg(dev), format!("{}K", bytes / 1024)]).collect()
+}
+
 /// A program of e2fsprogs from the running root: its exit code, and its
 /// last line of stderr.
 fn e2fsprogs(program: &str, args: &[String]) -> Result<(Option<i32>, String), String> {
@@ -646,14 +695,26 @@ impl Steps for Real {
         Ok(blocks * block)
     }
 
+    fn forced_fits(&mut self, v: &Volume, bytes: u64) -> Result<bool, String> {
+        let out = luks::tool(luks::DUMPE2FS, Path::new("/"), Path::new("/run"))
+            .arg(dev_arg(&v.dev))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("{} could not be started: {e}", luks::DUMPE2FS))?;
+        if !out.status.success() {
+            return Err(format!("dumpe2fs: {}", last_line(&out.stderr)));
+        }
+        room::forced_fits(&String::from_utf8_lossy(&out.stdout), bytes)
+    }
+
     fn fsck(&mut self, dev: &Path, fix_all: bool) -> Result<i32, String> {
         let flag = if fix_all { "-y" } else { "-p" };
         let (code, why) = e2fsprogs(luks::E2FSCK, &["-f".to_string(), flag.to_string(), dev_arg(dev)])?;
         code.ok_or_else(|| format!("e2fsck ended without an exit code: {why}"))
     }
 
-    fn shrink(&mut self, v: &Volume, bytes: u64) -> Result<(), String> {
-        match e2fsprogs(luks::RESIZE2FS, &[dev_arg(&v.dev), format!("{}K", bytes / 1024)])? {
+    fn shrink(&mut self, v: &Volume, bytes: u64, how: Shrink) -> Result<(), String> {
+        match e2fsprogs(luks::RESIZE2FS, &shrink_args(&v.dev, bytes, how))? {
             (Some(0), _) => Ok(()),
             (code, why) => Err(format!("resize2fs did not shrink it ({code:?}): {why}")),
         }

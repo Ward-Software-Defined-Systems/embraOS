@@ -17,6 +17,9 @@ pub const CRYPTSETUP: &str = "/usr/sbin/cryptsetup";
 pub const E2FSCK: &str = "/sbin/e2fsck";
 pub const RESIZE2FS: &str = "/sbin/resize2fs";
 pub const E2LABEL: &str = "/sbin/e2label";
+/// Lists a volume's block groups and their free blocks: the encryption
+/// counts a volume's room with it where resize2fs's estimate refuses.
+pub const DUMPE2FS: &str = "/sbin/dumpe2fs";
 /// The ext4 label a volume carries while it is encrypted where it is, set
 /// by the updater after the shrink and before cryptsetup starts, and put
 /// back (STATE, DATA) inside the mapping at the end. A cut while the new

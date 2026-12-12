@@ -1506,7 +1506,8 @@ NEEDED
 # assert_disk_encryption_runtime <target dir>: what disk encryption needs in
 # the root filesystem (stage C of the plan of 2026-12-05). embra-init runs the
 # slot's /usr/sbin/cryptsetup in a child that changes its root there, and
-# embra-update runs it, e2fsck and resize2fs: all four are here. lvm2 is in
+# embra-update runs it, e2fsck, resize2fs, e2label and dumpe2fs (which counts
+# a volume's room where resize2fs's estimate refuses): all are here. lvm2 is in
 # the build for libdevmapper alone: no volume manager (`lvm`) and none of the
 # device mapper's udev rules (post_build.sh removes them; udev runs for input
 # alone). The library knows the requirement an unfinished encryption leaves in
@@ -1515,9 +1516,9 @@ NEEDED
 # libraries like every other's.
 assert_disk_encryption_runtime() {
     local tgt="$1" f lib="" n=0
-    for f in usr/sbin/cryptsetup sbin/e2fsck sbin/resize2fs; do
+    for f in usr/sbin/cryptsetup sbin/e2fsck sbin/resize2fs sbin/e2label sbin/dumpe2fs; do
         [ -x "$tgt/$f" ] \
-            || reject_image "/$f is missing from the rootfs (BR2_PACKAGE_CRYPTSETUP, BR2_PACKAGE_E2FSPROGS_RESIZE2FS): STATE and DATA are opened, converted and grown with it"
+            || reject_image "/$f is missing from the rootfs (BR2_PACKAGE_CRYPTSETUP, BR2_PACKAGE_E2FSPROGS, BR2_PACKAGE_E2FSPROGS_RESIZE2FS): STATE and DATA are opened, converted and grown with it"
     done
     for f in "$tgt/usr/sbin/lvm" "$tgt/sbin/lvm"; do
         [ ! -e "$f" ] || reject_image "${f#"$tgt"} is in the rootfs: lvm2 is built for libdevmapper alone (# BR2_PACKAGE_LVM2_STANDARD_INSTALL is not set)"
@@ -1533,7 +1534,7 @@ assert_disk_encryption_runtime() {
     [ "$n" -eq 1 ] || reject_image "the rootfs holds $n libcryptsetup files under /usr/lib, not one"
     grep -aq 'online-reencrypt' "$lib" \
         || reject_image "${lib#"$tgt"} does not name the requirement online-reencrypt: embra-boot's luks.rs tells an unfinished encryption by it"
-    echo "disk encryption: /usr/sbin/cryptsetup, e2fsck and resize2fs in the rootfs; no volume manager, no device-mapper udev rule; ${lib#"$tgt"} names online-reencrypt"
+    echo "disk encryption: /usr/sbin/cryptsetup, e2fsck, resize2fs, e2label and dumpe2fs in the rootfs; no volume manager, no device-mapper udev rule; ${lib#"$tgt"} names online-reencrypt"
 }
 
 # assert_document_readers <target directory>: the programs the brain reads a

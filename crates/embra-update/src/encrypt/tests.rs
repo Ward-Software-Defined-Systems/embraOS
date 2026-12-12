@@ -23,6 +23,10 @@ struct Machine {
     part: u64,
     fs: HashMap<&'static str, u64>,
     min: HashMap<&'static str, u64>,
+    /// What dumpe2fs's listing says of a forced shrink; none fits unless set.
+    fits: HashMap<&'static str, Result<bool, String>>,
+    /// The volumes dumpe2fs was asked about, in order.
+    listed: Vec<&'static str>,
     keys: HashMap<&'static str, Vec<String>>,
     leftovers: HashMap<&'static str, Leftover>,
     fsck_codes: Vec<i32>,
@@ -42,6 +46,8 @@ impl Machine {
             part: 512 * MIB,
             fs: HashMap::from([("STATE", 512 * MIB), ("DATA", 512 * MIB)]),
             min: HashMap::from([("STATE", 100 * MIB), ("DATA", 100 * MIB)]),
+            fits: HashMap::new(),
+            listed: Vec::new(),
             keys: HashMap::new(),
             leftovers: HashMap::new(),
             fsck_codes: Vec::new(),
@@ -70,12 +76,20 @@ impl Steps for Machine {
         }
         Ok(self.min[v.name])
     }
+    /// As the listing's free runs: read once the volume is checked.
+    fn forced_fits(&mut self, v: &Volume, bytes: u64) -> Result<bool, String> {
+        assert!(self.log.contains(&format!("fsck {} -p", v.dev.display())), "a volume is listed once it is checked");
+        assert_eq!(bytes, self.part - ROOM, "the room is counted for the cut the shrink makes");
+        self.listed.push(v.name);
+        self.fits.get(v.name).cloned().unwrap_or(Ok(false))
+    }
     fn fsck(&mut self, dev: &Path, fix_all: bool) -> Result<i32, String> {
         self.log.push(format!("fsck {} {}", dev.display(), if fix_all { "-y" } else { "-p" }));
         Ok(if self.fsck_codes.is_empty() { 0 } else { self.fsck_codes.remove(0) })
     }
-    fn shrink(&mut self, v: &Volume, bytes: u64) -> Result<(), String> {
-        self.log.push(format!("shrink {} {}", v.name, bytes / MIB));
+    fn shrink(&mut self, v: &Volume, bytes: u64, how: Shrink) -> Result<(), String> {
+        let forced = if how == Shrink::Forced { " forced" } else { "" };
+        self.log.push(format!("shrink {} {}{forced}", v.name, bytes / MIB));
         self.fs.insert(v.name, bytes);
         Ok(())
     }
@@ -216,13 +230,64 @@ fn a_volume_without_32_mib_to_give_is_refused_and_nothing_is_changed() {
     m.min.insert("DATA", 490 * MIB);
     let mut op = Operator::scripted(&["yes", PASS, PASS]);
     let Outcome::Refused(why) = encrypt_with(&mut m, &volumes(), &mut op) else { panic!("refused") };
-    assert!(why.contains("DATA cannot give the 32 MiB") && why.contains("490 MiB of its 512 MiB") && why.contains("nothing of the encryption was done"), "{why}");
+    for said in [
+        "DATA cannot give the 32 MiB its LUKS2 header takes: resize2fs estimates that DATA cannot be smaller than 490 MiB of its 512 MiB",
+        "too little free room to move what lies in its last 32 MiB",
+        "Free room on DATA (a native model: /native remove; older snapshots: /backup delete) or give it a larger disk",
+        "choose Encrypt STATE and DATA in the boot menu again; nothing of the encryption was done",
+    ] {
+        assert!(why.contains(said), "{why}");
+    }
+    assert!(!why.contains("its files need"), "the estimate is resize2fs's, not what the files take: {why}");
     assert_eq!(m.log, ["fsck /dev/vda4 -p", "fsck /dev/vda5 -p"], "the checks alone: not even STATE, which had room, is shrunk");
+    assert_eq!(m.listed, ["DATA"], "the free room counted where the estimate refused, and only there");
     assert!(!op.transcript().contains(NEW_PROMPT), "refused before the passphrase is asked");
-    // Exactly the room is enough.
+    // Exactly the room is enough, and nothing is counted then.
     let mut m = Machine::new(PLAIN, PLAIN);
     m.min.insert("DATA", 480 * MIB);
     assert!(matches!(encrypt_with(&mut m, &volumes(), &mut Operator::scripted(&["yes", PASS, PASS])), Outcome::Done));
+    assert!(m.listed.is_empty() && m.log.contains(&"shrink DATA 480".to_string()));
+    // STATE is told what makes room on STATE.
+    let mut m = Machine::new(PLAIN, PLAIN);
+    m.min.insert("STATE", 500 * MIB);
+    let Outcome::Refused(why) = encrypt_with(&mut m, &volumes(), &mut Operator::scripted(&["yes", PASS, PASS])) else { panic!("refused") };
+    assert!(why.contains("STATE cannot be smaller than 500 MiB of its 512 MiB") && why.contains("Free room on STATE, then") && !why.contains("native"), "{why}");
+}
+
+/// resize2fs's estimate runs high on a filesystem with `flex_bg` (a DATA
+/// holding a native model was refused with more than a gibibyte free):
+/// where the listing shows the room, the shrink is forced, and said so.
+#[test]
+fn a_volume_whose_estimate_refuses_is_shrunk_forced_where_its_free_room_was_counted() {
+    let mut m = Machine::new(PLAIN, PLAIN);
+    m.min.insert("DATA", 512 * MIB);
+    m.fits.insert("DATA", Ok(true));
+    let mut op = Operator::scripted(&["yes", PASS, PASS]);
+    assert!(matches!(encrypt_with(&mut m, &volumes(), &mut op), Outcome::Done));
+    let mut want = vec!["fsck /dev/vda4 -p".to_string(), "fsck /dev/vda5 -p".to_string()];
+    want.extend(converted("STATE", "/dev/vda4"));
+    let mut data = converted("DATA", "/dev/vda5");
+    data[1] = "shrink DATA 480 forced".to_string();
+    want.extend(data);
+    assert_eq!(m.log, want, "STATE shrunk as resize2fs judges, DATA forced");
+    assert_eq!(m.listed, ["DATA"]);
+    let said = op.transcript();
+    assert!(said.contains("DATA: shrinking its filesystem by 32 MiB, forced: resize2fs's estimate runs high, and its free room was counted"), "{said}");
+    assert!(said.contains("STATE: shrinking its filesystem by 32 MiB\n"), "{said}");
+    // A listing that could not be read refuses, and says why.
+    let mut m = Machine::new(PLAIN, PLAIN);
+    m.min.insert("DATA", 512 * MIB);
+    m.fits.insert("DATA", Err("dumpe2fs: Bad magic number in super-block".into()));
+    let Outcome::Refused(why) = encrypt_with(&mut m, &volumes(), &mut Operator::scripted(&["yes", PASS, PASS])) else { panic!("refused") };
+    assert!(why.contains("(its free room could not be counted: dumpe2fs: Bad magic number in super-block)") && why.contains("nothing of the encryption was done"), "{why}");
+    assert_eq!(m.log, ["fsck /dev/vda4 -p", "fsck /dev/vda5 -p"]);
+}
+
+#[test]
+fn resize2fs_is_forced_only_where_the_room_was_counted() {
+    let dev = Path::new("/dev/vda5");
+    assert_eq!(shrink_args(dev, 480 * MIB, Shrink::Checked), ["/dev/vda5", "491520K"]);
+    assert_eq!(shrink_args(dev, 480 * MIB, Shrink::Forced), ["-f", "/dev/vda5", "491520K"]);
 }
 
 /// C12: a cut just after STATE was encrypted fell into DATA's shrink, which
