@@ -1201,13 +1201,14 @@ mod tests {
         assert_eq!(lines[0], "qwen3.5-4b  Qwen3.5 4B (Q4_K_M, 2685 MB and 641 MB for images, Apache-2.0): incomplete, 5 of 2685 MB are there");
         assert_eq!(lines[1], "qwen3.5-9b  Qwen3.5 9B (Q4_K_M, 5561 MB and 875 MB for images, Apache-2.0): installed, not usable: the file was never checked (installing the model again checks it, and replaces a file that is not this release's)");
         assert_eq!(lines[2], "qwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB and 884 MB for images, Apache-2.0): not installed");
+        assert_eq!(lines[3], "qwen3.8-27b-bf16  Qwen3.8 27B BF16 (BF16, 52125 MB and 888 MB for images, Apache-2.0): not installed");
         assert_eq!(
-            lines[3],
+            lines[4],
             "inkling-2-mini  Inkling 2 Mini (Q4_K_M, 16668 MB and 609 MB for images, Apache-2.0, with its maker's Model Acceptable Use Policy): not installed; its terms are not accepted here (/native terms inkling-2-mini)"
         );
-        assert_eq!(lines[4], "qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB and 857 MB for images, Apache-2.0): not installed");
-        assert!(lines[5].starts_with("DATA has ") && lines[5].ends_with(" MB free"), "{said}");
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[5], "qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB and 857 MB for images, Apache-2.0): not installed");
+        assert!(lines[6].starts_with("DATA has ") && lines[6].ends_with(" MB free"), "{said}");
+        assert_eq!(lines.len(), 7);
         // Accepted: the line says how the files stand and nothing of the terms.
         let inkling = native::by_id("inkling-2-mini").unwrap();
         native::accept_terms(inkling, &terms_dir(&roots), 1_764_183_000, "console").unwrap().unwrap();
@@ -1215,7 +1216,7 @@ mod tests {
         assert_eq!(words(&list_command(&roots, &mut out)).0, "done");
         let said = String::from_utf8(out).unwrap();
         assert_eq!(
-            said.lines().nth(3).unwrap(),
+            said.lines().nth(4).unwrap(),
             "inkling-2-mini  Inkling 2 Mini (Q4_K_M, 16668 MB and 609 MB for images, Apache-2.0, with its maker's Model Acceptable Use Policy): not installed"
         );
         assert_eq!(state_words(Target::of(&tiny("tiny", CONTENT), Part::Model), &models), "not installed");

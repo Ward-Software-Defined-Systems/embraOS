@@ -609,7 +609,7 @@ mod tests {
             assert_eq!(dialect(model.family).keeps_reasoning, keeps, "{}", model.id);
             assert_eq!(keeps_reasoning(model.id), keeps, "{}", model.id);
         }
-        for kept in ["qwen3.8-27b", "qwen4-35b-a3b", "inkling-2-mini"] {
+        for kept in ["qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "inkling-2-mini"] {
             assert!(keeps_reasoning(kept), "{kept}");
         }
         for other in ["qwen3.5-4b", "qwen3.5-9b", "qwen4", "qwen3.8:27b-mxfp8", "qwen4:35b-a3b-nvfp4", ""] {

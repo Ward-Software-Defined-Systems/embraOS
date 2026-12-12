@@ -196,8 +196,10 @@ pub struct CatalogueFile {
 /// the figure was read after the kernel had taken back every page of the
 /// server it could (a memory group's reclaim, without swap) and two more
 /// answers had been asked for. It came out the same to 2 MiB for two files
-/// of one model that are quantised differently. The window's part lies on
-/// one line to 2 MiB over 32,768, 65,536 and 131,072 tokens.
+/// of the 4B, and two of the 9B, that are quantised differently. The server
+/// copies nothing of a file at BF16, whose figure is its own (below). The
+/// window's part lies on one line to 2 MiB over 32,768, 65,536 and 131,072
+/// tokens.
 ///
 /// The figure holds nothing the server keeps of a prompt: it is read with
 /// the prompt cache off and no checkpoints kept (`--cache-ram 0
@@ -229,6 +231,14 @@ pub struct CatalogueFile {
 /// beyond it are pages of the file, which the kernel takes back when it
 /// wants them. It was measured with llama.cpp 1.1.1 as the image builds it
 /// under glibc.
+///
+/// Qwen3.8 27B at BF16 copies none of its weights: the server multiplies
+/// them where they are in the file. Its own memory is the window's part and
+/// little more, 2,317 MiB at a window of 32,768 tokens, and the rest is the
+/// 48,900 MiB of the file that it reads at every token: the whole file but
+/// the table of token embeddings (2,425 MiB, of which a token reads one
+/// row) and the block for drafting (810 MiB, which it does not read). It
+/// was measured with llama.cpp 1.1.1 as the image builds it under glibc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
     /// In use when the model is loaded with a window of 32,768 tokens,
@@ -306,6 +316,10 @@ pub struct NativeModel {
     pub id: &'static str,
     /// The name the operator reads.
     pub label: &'static str,
+    /// The model's own name, as its maker calls it: what the model is told it
+    /// is, and what LICENSE's Schedule A names. Two files of one model share
+    /// it, and their labels tell them apart.
+    pub name: &'static str,
     /// Whose model it is, as the model itself is told: what stands after
     /// "a model of". A small model asked who made it otherwise names
     /// another maker as often as its own.
@@ -314,7 +328,8 @@ pub struct NativeModel {
     pub family: Family,
     /// The file's name, in the repository and on DATA.
     pub file: &'static str,
-    /// How the weights were quantised, for the listing.
+    /// How the weights were quantised, for the listing: BF16 for a file that
+    /// keeps them as its maker stores them.
     pub quantisation: &'static str,
     /// The file's size.
     pub bytes: u64,
@@ -401,7 +416,8 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// model server was built from when it was made: 1.0.0 for the three Qwen3
 /// models, 1.1.0 for Inkling 2 Mini, whose architecture 1.0.0 does not
 /// know, and 1.1.1 for Qwen4 35B-A3B, whose architecture 1.1.0 does not
-/// know. Each file was hashed where it was made; the hub's own record of
+/// know; and Qwen3.8 27B once more, converted with 1.1.1 and kept at BF16
+/// (below). Each file was hashed where it was made; the hub's own record of
 /// each published file says the same size and sha256, and a second
 /// conversion gave the same bytes.
 ///
@@ -426,10 +442,31 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// AVX2 half a minute. With AVX2 the two formats take the same time. F16
 /// cannot hold the smallest values of BF16: of a projector's values 0.03 to
 /// 0.05 % differ between the two, by 3e-8 at most.
-pub const CATALOGUE: [NativeModel; 5] = [
+///
+/// Qwen3.8 27B is here twice: quantised to Q4_K_M, and as Qwen stores its
+/// weights, BF16 (William, 2026-12-12: "I want to add the BF16 version to
+/// the catalog"). The BF16 file is the one the Q4_K_M file was quantised
+/// from, and the converters of llama.cpp 1.0.0 and 1.1.1 write it byte for
+/// byte the same, as they write its projector. llama.cpp 1.1.1 multiplies
+/// BF16 weights in vector code on x86 from AVX on and on a GPU through CUDA
+/// and Vulkan (`ggml_vec_dot_bf16`, the `GGML_TYPE_BF16` case of
+/// `llamafile/sgemm.cpp`, the backends' matrix products), and an Arm
+/// processor or an x86 processor without AVX one value at a time: on an
+/// eight-core x86 processor with AVX2 the model read a prompt of 348 tokens
+/// at 6.26 tokens a second and wrote 0.51, and without AVX it read 0.49 and
+/// wrote 0.45, its writing bound by the 48,900 MiB it reads for every token.
+/// So it is the one entry whose image file is BF16 as well: wherever the
+/// model runs at all, BF16 is multiplied in vector code, and the projector
+/// then keeps the smallest values F16 cannot hold. On the same processor
+/// the projector encoded an image of 1,024 tokens in 19.5 s with AVX2 and
+/// in 155.1 s without AVX, and the model read the image's tokens in 164.7 s
+/// and in 2,082 s. Its size is its own, which the web console's page goes
+/// by to tell an upload's model.
+pub const CATALOGUE: [NativeModel; 6] = [
     NativeModel {
         id: "qwen3.5-4b",
         label: "Qwen3.5 4B",
+        name: "Qwen3.5 4B",
         maker: QWEN,
         family: Family::Qwen35,
         file: "Qwen3.5-4B-Q4_K_M.gguf",
@@ -454,6 +491,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
     NativeModel {
         id: "qwen3.5-9b",
         label: "Qwen3.5 9B",
+        name: "Qwen3.5 9B",
         maker: QWEN,
         family: Family::Qwen35,
         file: "Qwen3.5-9B-Q4_K_M.gguf",
@@ -478,6 +516,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
     NativeModel {
         id: "qwen3.8-27b",
         label: "Qwen3.8 27B",
+        name: "Qwen3.8 27B",
         maker: QWEN,
         family: Family::Qwen38,
         file: "Qwen3.8-27B-Q4_K_M.gguf",
@@ -502,8 +541,34 @@ pub const CATALOGUE: [NativeModel; 5] = [
         drafts: true,
     },
     NativeModel {
+        id: "qwen3.8-27b-bf16",
+        label: "Qwen3.8 27B BF16",
+        name: "Qwen3.8 27B",
+        maker: QWEN,
+        family: Family::Qwen38,
+        file: "Qwen3.8-27B-BF16.gguf",
+        quantisation: "BF16",
+        bytes: 54_657_728_736,
+        sha256: "53df6ecbb89eea283506942b462c71a432f8c449bb88ddc5d321b7115bd94121",
+        images: CatalogueFile {
+            file: "mmproj-Qwen3.8-27B-BF16.gguf",
+            bytes: 931_145_952,
+            sha256: "e43a597863a21bfa48b0fbd4553a771ae4117e25bb172e66f1dbc3fc6d037131",
+        },
+        image_tokens: IMAGE_TOKENS,
+        repository: "William-WSDS/Qwen3.8-27B-BF16-GGUF",
+        revision: "df1697b70592283c46f0a05c9e76def48416ff1c",
+        licence: "Apache-2.0",
+        use_policy: None,
+        default_context: DEFAULT_CONTEXT,
+        largest_context: 262_144,
+        memory: Memory { at_32768: 51_217, per_32768: 2_048, images: 891, first_image: 380, checkpoint: 150, state_per_1024: 65 },
+        drafts: true,
+    },
+    NativeModel {
         id: "inkling-2-mini",
         label: "Inkling 2 Mini",
+        name: "Inkling 2 Mini",
         maker: THINKING_MACHINES,
         family: Family::Inkling2,
         file: "Inkling-2-Mini-Q4_K_M.gguf",
@@ -528,6 +593,7 @@ pub const CATALOGUE: [NativeModel; 5] = [
     NativeModel {
         id: "qwen4-35b-a3b",
         label: "Qwen4 35B-A3B",
+        name: "Qwen4 35B-A3B",
         maker: QWEN,
         family: Family::Qwen4,
         file: "Qwen4-35B-A3B-Q4_K_M.gguf",
@@ -1576,15 +1642,31 @@ mod tests {
         assert_eq!(qwen4.cache_mib(65_536), 65 + 32 * 64 + 64 * 26);
         assert_eq!(qwen4.cache_mib(65_536), 3_777);
         assert_eq!(qwen4.growth_mib(DEFAULT_CONTEXT, true), 32 * 64 + 3_777 + 323);
+        // The 27B at BF16, of which the server copies nothing: its own
+        // memory and the 48,900 MiB of its file it reads at every token,
+        // measured in use: 51,217, 53,266 and 57,360 MiB, and 54,157 with
+        // its image file at the default window.
+        let bf16 = by_id("qwen3.8-27b-bf16").unwrap();
+        assert_eq!([32_768, 65_536, 131_072].map(|window| bf16.loaded_mib(window, false)), [51_217, 53_265, 57_361]);
+        assert_eq!(bf16.loaded_mib(DEFAULT_CONTEXT, true), 54_156);
+        // What the server keeps of a prompt is the other build's: the format
+        // of the weights changes neither the recurrent state nor the cache.
+        assert_eq!(bf16.cache_mib(65_536), big.cache_mib(65_536));
+        assert_eq!(bf16.growth_mib(DEFAULT_CONTEXT, true), 32 * 150 + 9_111 + 380);
         for model in &CATALOGUE {
             // A model takes more than its file, since the server copies the
-            // larger part of the weights. Qwen4 35B-A3B alone takes less:
-            // 13,428 MiB of its file are its table of n-gram embeddings, of
-            // which a text reads the rows it needs.
+            // larger part of the weights. Two take less. 13,428 MiB of Qwen4
+            // 35B-A3B's file are its table of n-gram embeddings, of which a
+            // text reads the rows it needs. The server reads a file at BF16
+            // where it lies, all of it but its table of token embeddings
+            // (2,425 MiB for the 27B, a row a token) and its block for
+            // drafting (810 MiB, not read).
             let file = model.bytes / (1024 * 1024);
             let takes = u64::from(model.memory.at_32768);
             if model.family == Family::Qwen4 {
                 assert!(file - 13_428 < takes && takes < file, "{}: less than its file, by less than its table", model.id);
+            } else if model.quantisation == "BF16" {
+                assert!(file - 2_425 - 810 < takes && takes < file, "{}: less than its file, by less than what it does not read", model.id);
             } else {
                 assert!(takes > file, "{}: more than its file", model.id);
             }
@@ -1604,10 +1686,35 @@ mod tests {
         assert_eq!(sizes.len(), CATALOGUE.len() * 2, "two files of the catalogue have one size");
     }
 
+    /// Qwen3.8 27B is in the catalogue twice, at Q4_K_M and at BF16. Two
+    /// entries of one model differ in their files and in what follows from
+    /// them (the label the operator reads, the repository, the memory), and
+    /// in nothing the model is: its name, its maker, its family, its windows,
+    /// its licence, its block for drafting. The wizard shows labels alone,
+    /// so no two entries have one.
+    #[test]
+    fn two_entries_of_one_model_differ_in_their_files_alone() {
+        let mut labels: Vec<&str> = CATALOGUE.iter().map(|model| model.label).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), CATALOGUE.len(), "two entries have one label");
+        let pairs: Vec<(&NativeModel, &NativeModel)> =
+            CATALOGUE.iter().flat_map(|a| CATALOGUE.iter().map(move |b| (a, b))).filter(|(a, b)| a.id < b.id && a.name == b.name).collect();
+        assert_eq!(pairs.iter().map(|(a, b)| (a.id, b.id)).collect::<Vec<_>>(), [("qwen3.8-27b", "qwen3.8-27b-bf16")]);
+        for (a, b) in pairs {
+            let model = |m: &NativeModel| (m.maker, m.family, m.licence, m.use_policy, m.default_context, m.largest_context, m.image_tokens, m.drafts);
+            assert_eq!(model(a), model(b), "{} and {}", a.id, b.id);
+            assert_ne!((a.quantisation, a.file, a.repository), (b.quantisation, b.file, b.repository));
+            // A checkpoint and a kept prompt are the model's state, whatever
+            // its weights are stored as.
+            assert_eq!((a.memory.checkpoint, a.memory.state_per_1024), (b.memory.checkpoint, b.memory.state_per_1024));
+        }
+    }
+
     #[test]
     fn the_catalogue_pins_two_files_of_one_revision_per_model() {
         let ids: Vec<&str> = CATALOGUE.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"]);
+        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b"]);
         for model in &CATALOGUE {
             assert_eq!(by_id(model.id), Some(model));
             // The id is a directory's name and the name the server answers to.
@@ -1631,12 +1738,20 @@ mod tests {
                 Family::Inkling2 => "Thinking Machines Lab",
             };
             assert_eq!(model.maker, maker);
-            // Our own conversion, in a repository of the model's own, and
-            // each file named after the model: no two files of the
-            // catalogue have one name.
-            let name = model.label.replace(' ', "-");
-            assert_eq!(model.repository, format!("William-WSDS/{name}-GGUF"));
-            assert_eq!((model.file, model.images.file), (format!("{name}-Q4_K_M.gguf").as_str(), format!("mmproj-{name}-F16.gguf").as_str()));
+            // Our own conversion, in a repository of its own, and each file
+            // named after the model and the format of its weights: no two
+            // files of the catalogue have one name. An image file is F16,
+            // which the pinned llama.cpp multiplies in vector code on Arm and
+            // on x86 alike; a model kept at BF16 reads images through its
+            // projector at BF16 as well, since where it runs at all (a GPU,
+            // an x86 processor from AVX on) BF16 is multiplied in vector code.
+            assert!(!model.name.is_empty() && model.label.starts_with(model.name), "{}", model.id);
+            let (name, format) = (model.name.replace(' ', "-"), if model.quantisation == "BF16" { "BF16" } else { "F16" });
+            assert_eq!(model.repository, format!("William-WSDS/{}-GGUF", model.label.replace(' ', "-")));
+            assert_eq!(
+                (model.file, model.images.file),
+                (format!("{name}-{}.gguf", model.quantisation).as_str(), format!("mmproj-{name}-{format}.gguf").as_str())
+            );
             // Its image file: another file of the same revision, with a name
             // and a size of its own, so that a size alone says which of the
             // two an upload brings.
@@ -1653,11 +1768,11 @@ mod tests {
             );
             assert_eq!(model.image_tokens, IMAGE_TOKENS);
         }
-        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 17_478_094_272, 36_078_191_936]);
-        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 639_348_512, 899_283_168]);
-        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Inkling2, Family::Qwen4]);
+        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936]);
+        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 931_145_952, 639_348_512, 899_283_168]);
+        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4]);
         // The window each was trained for, as its own configuration gives it.
-        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 1_048_576, 1_048_576]);
+        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 262_144, 1_048_576, 1_048_576]);
         // No two files of the catalogue have one size: an upload that names
         // no model is told apart by its size as well.
         let mut sizes: Vec<u64> = CATALOGUE.iter().flat_map(|m| Part::ALL.map(|part| m.part(part).bytes)).collect();
@@ -2284,7 +2399,7 @@ mod tests {
     #[test]
     fn the_models_that_draft_are_the_ones_whose_files_carry_the_block() {
         let drafting: Vec<&str> = CATALOGUE.iter().filter(|model| model.drafts).map(|model| model.id).collect();
-        assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"]);
+        assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b"]);
         assert!(!by_id("inkling-2-mini").unwrap().drafts);
     }
 
@@ -2293,10 +2408,13 @@ mod tests {
         let text = include_str!("../../../LICENSE");
         let (_, schedule) = text.split_once("SCHEDULE A: THIRD-PARTY MODEL TERMS FOR NATIVE MODELS").expect("Schedule A");
         let schedule = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
+        // By the model's own name: two files of one model are one model of
+        // the schedule (William, 2026-12-12: "The existing license line is
+        // enough" for Qwen3.8 27B at BF16).
         for model in &CATALOGUE {
-            assert!(schedule.contains(model.label), "LICENSE, Schedule A, does not name {}", model.label);
-            let source = format!("/{}", model.label.replace(' ', "-"));
-            assert!(schedule.contains(&source), "LICENSE, Schedule A, does not name the repository {} was made from (…{source})", model.label);
+            assert!(schedule.contains(model.name), "LICENSE, Schedule A, does not name {}", model.name);
+            let source = format!("/{}", model.name.replace(' ', "-"));
+            assert!(schedule.contains(&source), "LICENSE, Schedule A, does not name the repository {} was made from (…{source})", model.name);
         }
     }
 

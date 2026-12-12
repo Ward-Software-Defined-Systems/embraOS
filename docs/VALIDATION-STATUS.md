@@ -169,6 +169,7 @@ Native models are experimental. A model runs on the processor of either architec
 | Qwen3.5 4B (`qwen3.5-4b`) | 5,451 MiB |
 | Qwen3.5 9B (`qwen3.5-9b`) | 7,945 MiB |
 | Qwen3.8 27B (`qwen3.8-27b`) | 20,525 MiB |
+| Qwen3.8 27B BF16 (`qwen3.8-27b-bf16`) | 54,156 MiB |
 | Inkling 2 Mini (`inkling-2-mini`) | 19,526 MiB |
 | Qwen4 35B-A3B (`qwen4-35b-a3b`) | 23,284 MiB |
 

@@ -420,7 +420,7 @@ mod tests {
         let refused = |id: &str, bytes: Option<u64>, free: u64, job: bool| upload_refusal(&root, &terms(&root), id, bytes, free, job).unwrap_err();
         let r = refused("qwen3.5-27b", Some(1), u64::MAX, false);
         assert_eq!(r.status, StatusCode::NOT_FOUND);
-        assert_eq!(r.error, "\"qwen3.5-27b\" is not a native model of this release (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, inkling-2-mini, qwen4-35b-a3b");
+        assert_eq!(r.error, "\"qwen3.5-27b\" is not a native model of this release (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b");
         for traversal in ["../etc", "a/b", "", ".hidden"] {
             assert_eq!(refused(traversal, Some(1), u64::MAX, false).status, StatusCode::NOT_FOUND, "{traversal:?}: an id is a catalogue's or nothing");
         }
@@ -667,7 +667,7 @@ mod tests {
         let row = |id: &str, licence: &str, terms: &str| (Some(id.to_string()), Some(licence.to_string()), Some(terms.to_string()));
         let (_, body) = answer(api_models_list(State(st.clone())).await).await;
         assert_eq!(listed(&body, 0), row(FOUR, "Apache-2.0", "none"));
-        assert_eq!(listed(&body, 3), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "not accepted"));
+        assert_eq!(listed(&body, 4), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "not accepted"));
 
         // Accepted: the check passes, and the upload is handed to the updater.
         native::accept_terms(inkling, &terms(&root), 1_764_183_000, "command").unwrap().expect("a record");
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{said}");
         assert_eq!(std::fs::read_to_string(root.join("args")).unwrap().trim(), "model-import inkling-2-mini images");
         let (_, body) = answer(api_models_list(State(st)).await).await;
-        assert_eq!(listed(&body, 3), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "accepted"));
+        assert_eq!(listed(&body, 4), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "accepted"));
         // A model with its licence alone never meets the question.
         assert!(upload_refusal(&root, &terms(&root), FOUR, Some(four().bytes), u64::MAX, false).is_ok());
     }

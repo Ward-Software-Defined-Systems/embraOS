@@ -174,7 +174,7 @@ fn offered_tools(names: Option<&[String]>) -> Result<Vec<&'static ToolDescriptor
 fn default_system(model: &NativeModel) -> String {
     format!(
         "You are {}, a model of {}. You run on this machine as the native model of embraOS, an operating system for one AI intelligence. The intelligence that leads this system is another model, or yourself in another context: it asks you one question through a tool, and this request is all you see of it. You have no session and no memory.",
-        model.label, model.maker
+        model.name, model.maker
     )
 }
 
@@ -559,7 +559,8 @@ mod tests {
         );
         for model in &embra_boot::native_model::CATALOGUE {
             let told = default_system(model);
-            assert!(told.starts_with(&format!("You are {}, a model of {}. You run on this machine as the native model of embraOS, ", model.label, model.maker)), "{told}");
+            // Its own name: two files of one model are one model to it.
+            assert!(told.starts_with(&format!("You are {}, a model of {}. You run on this machine as the native model of embraOS, ", model.name, model.maker)), "{told}");
             assert!(told.ends_with(" You have no session and no memory."), "{told}");
             // Alone, and with the caller's own text after it; a text of blanks is none.
             assert_eq!(system_of(model, None), told);
