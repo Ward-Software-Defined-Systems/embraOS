@@ -336,7 +336,7 @@ impl Supervisor {
                 "--grpc-bind".to_string(), "127.0.0.1".to_string(),
                 "--grpc-port".to_string(), "50000".to_string(),
                 "--rest-port".to_string(), "8443".to_string(),
-                "--brain-addr".to_string(), "http://127.0.0.1:50002".to_string(),
+                "--brain-addr".to_string(), "127.0.0.1:50002".to_string(),
                 "--trust-addr".to_string(), embra_common::tls::TRUST_ADDRESS.to_string(),
             ],
             env: vec![],
@@ -3187,7 +3187,7 @@ mod launch_argument_tests {
         let port = args.windows(2).find(|w| w[0] == "--grpc-port").expect("--grpc-port is passed");
         assert_eq!(port[1], "50000");
         let brain = args.windows(2).find(|w| w[0] == "--brain-addr").expect("--brain-addr is passed");
-        assert_eq!(brain[1], "http://127.0.0.1:50002", "the gateway dials the brain on loopback");
+        assert_eq!(brain[1], "127.0.0.1:50002", "the gateway dials the brain on loopback, over TLS under its own name");
     }
 
     /// The trust service's clients are told where it answers as an address:

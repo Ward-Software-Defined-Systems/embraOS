@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
     info!("embra-apid starting (gRPC={}, REST={})", config.grpc_listen(), config.rest_port);
 
     let backends = BackendConnections::new(
-        config.brain_addr.clone(),
+        config.brain_addr,
         config.trust_addr,
     );
 

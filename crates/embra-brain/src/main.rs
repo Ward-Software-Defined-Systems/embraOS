@@ -10,7 +10,8 @@
 //! - Schema migrations
 //! - Learning Mode
 //!
-//! Exposes all functionality via gRPC on port 50002.
+//! Exposes all functionality via gRPC on port 50002, over TLS to the
+//! gateway alone (`CALLERS`).
 
 mod activity;
 mod tool_calls;
@@ -112,6 +113,14 @@ fn log_filter_from(spec: &str) -> (tracing_subscriber::filter::Targets, String) 
 /// address: the one client is embra-apid beside it (`--brain-addr
 /// http://127.0.0.1:50002`), and every RPC here, the conversation stream
 /// among them, answers without authentication.
+/// The callers the brain takes: the gateway alone, by its certificate, in
+/// the handshake.
+pub(crate) const CALLERS: &[&str] = &["embra-apid"];
+
+fn brain_callers() -> embra_common::tls::Callers {
+    embra_common::tls::Callers::Only(CALLERS.iter().map(|service| service.to_string()).collect())
+}
+
 fn listen_addr(bind: Option<&str>, port: u16) -> String {
     format!("{}:{}", bind.unwrap_or("127.0.0.1"), port)
 }
@@ -333,8 +342,17 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     let service = BrainGrpcService::new(db, config_tz, api_key, proactive_rx);
     service.follow_the_swarm();
 
-    let addr = listen.parse()?;
-    info!("embra-brain listening on {}", addr);
+    let addr: std::net::SocketAddr = listen.parse()?;
+    // Over TLS, with the certificate the trust service mints for this
+    // service's name under `localhost`, and to the gateway alone: a caller
+    // that shows another certificate, or none, is refused in the handshake.
+    let trust = embra_common::tls::Trust::os();
+    let identity = embra_common::tls::own_identity(&trust, "embra-brain", embra_common::proto::trust::CertRole::Server)
+        .await
+        .map_err(|e| anyhow::anyhow!("the brain has no certificate to serve with: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let connections = embra_common::tls::serving(listener, &trust.authority()?, &identity, brain_callers())?;
+    info!("embra-brain listening on {} over TLS, to {}", addr, CALLERS.join(" "));
 
     Server::builder()
         .add_service(
@@ -342,10 +360,42 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
             BrainServiceServer::new(service)
                 .max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES),
         )
-        .serve(addr)
+        .serve_with_incoming(connections)
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use embra_common::tls::test_support::{TestCa, Usage, caller_through, stand_in_service};
+    use embra_common::tls::{self, Identity};
+
+    /// The brain takes the gateway's certificate, and no other caller's:
+    /// the web console's, the console's, the swarm service's, a brain's own,
+    /// a client with none, or the gateway's under another CA. And the brain
+    /// serves over TLS with these callers.
+    #[tokio::test]
+    async fn the_brain_answers_the_gateway_and_no_other_caller() {
+        assert_eq!(super::CALLERS, ["embra-apid"]);
+        let ca = TestCa::new();
+        let brain = stand_in_service(&ca, "embra-brain", super::brain_callers()).await;
+        let through = |identity: Option<Identity>| {
+            let config = tls::client_config(&ca.authority(), identity.as_ref(), tls::ALPN_H2).unwrap();
+            caller_through(tls::channel(config, brain, "embra-brain", Some(std::time::Duration::from_secs(10))))
+        };
+        assert_eq!(through(Some(ca.service("embra-apid", Usage::Client))).await.unwrap(), "embra-apid");
+        for other in ["embra-web", "embra-console", "embra-swarmd", "embra-brain"] {
+            assert!(through(Some(ca.service(other, Usage::Client))).await.is_err(), "{other}");
+        }
+        assert!(through(None).await.is_err(), "no certificate");
+        assert!(through(Some(TestCa::new().service("embra-apid", Usage::Client))).await.is_err(), "another CA's");
+        let code = include_str!("main.rs");
+        let code = code.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        assert!(code.contains("embra_common::tls::serving(listener, &trust.authority()?, &identity, brain_callers())?;") && code.contains(".serve_with_incoming(connections)"), "main serves over TLS with the list");
+        assert!(code.contains("embra_common::tls::own_identity(&trust, \"embra-brain\", embra_common::proto::trust::CertRole::Server)"), "as itself, a server");
+        assert!(!code.contains(".serve(addr)"), "never in plain text");
+    }
 }
 
 #[cfg(test)]

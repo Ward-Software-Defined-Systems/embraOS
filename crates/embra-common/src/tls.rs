@@ -440,6 +440,15 @@ pub fn incoming(listener: TcpListener, config: Arc<ServerConfig>, callers: Calle
     tokio_stream::wrappers::ReceiverStream::new(stream)
 }
 
+/// The connections a gRPC server takes on `listener`: its handshake built
+/// for `callers` ([`server_config`]) and the same list naming who called
+/// ([`incoming`]). One list for both, so what the handshake asks for is what
+/// a handler is told.
+pub fn serving(listener: TcpListener, authority: &Authority, identity: &Identity, callers: Callers) -> Result<tokio_stream::wrappers::ReceiverStream<io::Result<Accepted>>, TlsError> {
+    let config = server_config(authority, identity, &callers, ALPN_H2)?;
+    Ok(incoming(listener, config, callers))
+}
+
 /// A TLS connection to `service` at `address`, which must show its name
 /// under `localhost` and speak the protocol the config offers. The
 /// connection and the handshake together take [`HANDSHAKE_WITHIN`] at most.
@@ -504,6 +513,59 @@ pub async fn http_get(config: Arc<ClientConfig>, address: SocketAddr, service: &
     let code = code.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no status line"))?;
     let body = text.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
     Ok((code, body))
+}
+
+/// Where a service asks the trust service for its own certificate: the
+/// copy of the machine's CA certificate, the trust service's address, and
+/// the directory of the services' tokens, as embrad writes them.
+#[derive(Clone, Debug)]
+pub struct Trust {
+    pub ca: PathBuf,
+    pub address: SocketAddr,
+    pub tokens: PathBuf,
+}
+
+impl Trust {
+    /// The OS's: `CA_PATH`, `TRUST_ADDRESS`, `TOKENS_DIR`.
+    pub fn os() -> Trust {
+        Trust { ca: PathBuf::from(CA_PATH), address: TRUST_ADDRESS, tokens: PathBuf::from(TOKENS_DIR) }
+    }
+
+    /// The machine's CA, as this service verifies the others under it.
+    pub fn authority(&self) -> Result<Authority, TlsError> {
+        Authority::from_file(&self.ca)
+    }
+}
+
+/// This service's own certificate on loopback, for `role`, which the trust
+/// service mints for the holder of its token: asked again while the trust
+/// service does not answer (ten times at most, half a second apart and
+/// longer each time, five seconds at most); a refusal is said at once.
+pub async fn own_identity(trust: &Trust, service: &str, role: CertRole) -> Result<Identity, TlsError> {
+    own_identity_within(trust, service, role, 10, Duration::from_millis(500)).await
+}
+
+/// [`own_identity`] asked `attempts` times at most, the first wait `first`.
+async fn own_identity_within(trust: &Trust, service: &str, role: CertRole, attempts: u32, first: Duration) -> Result<Identity, TlsError> {
+    let token = read_token(&token_path(&trust.tokens, service)).ok_or_else(|| error(format!("{service}'s token for the trust service could not be read in {}", trust.tokens.display())))?;
+    let mut client = crate::proto::trust::trust_service_client::TrustServiceClient::new(trust_channel(&trust.ca, trust.address, Some(Duration::from_secs(30)))?);
+    let mut delay = first;
+    let mut last = String::new();
+    for _ in 0..attempts {
+        match client.generate_certificate(with_token(loopback_request(service, role), &token)).await {
+            Ok(minted) => {
+                let minted = minted.into_inner();
+                return Identity::from_pem(&minted.cert_pem, &minted.key_pem);
+            }
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                last = status.message().to_string();
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            Err(status) => return Err(error(format!("the trust service minted no certificate for {service}: {}", status.message()))),
+        }
+    }
+    Err(error(format!("the trust service did not answer {service}: {last}")))
 }
 
 /// A service's token file in `dir`.
@@ -701,6 +763,48 @@ pub mod test_support {
         }
     }
 
+    /// A service of a test's own on loopback, under `service`'s name with a
+    /// certificate of `ca`, that takes the callers `callers` takes: gRPC's
+    /// trust service as a plain shape, whose `HealthCheck` answers the
+    /// calling service's name in `details["caller"]` ("nobody" for a caller
+    /// without a certificate).
+    pub async fn stand_in_service(ca: &TestCa, service: &str, callers: Callers) -> SocketAddr {
+        struct Echo;
+        #[tonic::async_trait]
+        impl TrustService for Echo {
+            async fn verify_soul(&self, _: tonic::Request<VerifySoulRequest>) -> Result<tonic::Response<VerifySoulResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn generate_certificate(&self, _: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn get_ca_certificate(&self, _: tonic::Request<GetCaRequest>) -> Result<tonic::Response<GetCaResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn health_check(&self, request: tonic::Request<HealthCheckRequest>) -> Result<tonic::Response<HealthCheckResponse>, tonic::Status> {
+                let caller = Caller::of(&request).and_then(|caller| caller.service.clone()).unwrap_or_else(|| "nobody".to_string());
+                Ok(tonic::Response::new(HealthCheckResponse { details: [("caller".to_string(), caller)].into(), ..Default::default() }))
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port of its own");
+        let address = listener.local_addr().expect("its address");
+        let connections = serving(listener, &ca.authority(), &ca.service(service, Usage::Server), callers).expect("the stand-in's TLS");
+        tokio::spawn(tonic::transport::Server::builder().add_service(TrustServiceServer::new(Echo)).serve_with_incoming(connections));
+        address
+    }
+
+    /// Who a channel reaches a [`stand_in_service`] as: the service's name
+    /// its certificate showed, "nobody" without one; an error where the
+    /// handshake or the call failed.
+    pub async fn caller_through(channel: Channel) -> Result<String, tonic::Status> {
+        let mut client = crate::proto::trust::trust_service_client::TrustServiceClient::new(channel);
+        let details = client.health_check(HealthCheckRequest {}).await?.into_inner().details;
+        Ok(details.get("caller").cloned().unwrap_or_default())
+    }
+
     /// What a request for a certificate asked a [`StandInTrust`], and with
     /// which token.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -724,6 +828,8 @@ pub mod test_support {
         /// The CA's certificate in a file, as embrad copies it.
         pub ca_file: PathBuf,
         pub ca_pem: String,
+        /// Its CA, for a service of the test's that serves under it.
+        pub ca: Arc<TestCa>,
         pub asked: Arc<std::sync::Mutex<Vec<TrustAsked>>>,
     }
 
@@ -788,12 +894,17 @@ pub mod test_support {
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
             let service = StandIn { ca: ca.clone(), tokens: tokens.iter().map(|(service, token)| (service.to_string(), token.to_string())).collect(), asked: asked.clone() };
             tokio::spawn(tonic::transport::Server::builder().add_service(TrustServiceServer::new(service)).serve_with_incoming(incoming(listener, config, Callers::Anyone)));
-            StandInTrust { address, ca_file, ca_pem: ca.pem.clone(), asked }
+            StandInTrust { address, ca_file, ca_pem: ca.pem.clone(), ca, asked }
         }
 
         /// What was asked so far.
         pub fn asked(&self) -> Vec<TrustAsked> {
             self.asked.lock().unwrap().clone()
+        }
+
+        /// Where a service of the test asks it, with the tokens in `tokens`.
+        pub fn trust(&self, tokens: &Path) -> Trust {
+            Trust { ca: self.ca_file.clone(), address: self.address, tokens: tokens.to_path_buf() }
         }
     }
 }
@@ -1167,6 +1278,40 @@ mod tests {
         other.metadata_mut().insert("authorization", format!("Basic {token}").parse().unwrap());
         assert_eq!(token_of(&other), None, "another scheme is no token");
         assert!(same_token(token, token) && !same_token(token, &token.replace('0', "1")) && !same_token(token, &token[1..]) && !same_token(token, &token[..31]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A service's own certificate is asked with its token, again while the
+    /// trust service does not answer, and a refusal is said at once; without
+    /// its token file nothing is asked. The OS's paths are the contract's.
+    #[tokio::test]
+    async fn a_services_own_certificate_is_asked_with_its_token_again_while_unanswered_and_a_refusal_at_once() {
+        use test_support::{StandInTrust, TrustAsked};
+        let dir = std::env::temp_dir().join(format!("embra-common-own-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let trust = StandInTrust::start(TestCa::new(), &dir, &[("embra-console", token)]).await;
+        std::fs::write(token_path(&dir, "embra-console"), format!("{token}\n")).unwrap();
+        let at = trust.trust(&dir);
+        assert!(own_identity_within(&at, "embra-console", CertRole::Client, 2, Duration::from_millis(10)).await.is_ok());
+        assert_eq!(trust.asked(), [TrustAsked { service: "embra-console".into(), role: CertRole::Client, dns: vec!["embra-console.localhost".into()], ips: vec![], token: Some(token.into()) }]);
+        // A token that is not the trust service's: refused, and said at once.
+        std::fs::write(token_path(&dir, "embra-console"), "fedcba9876543210fedcba9876543210\n").unwrap();
+        let refused = own_identity_within(&at, "embra-console", CertRole::Client, 5, Duration::from_secs(30)).await.err().unwrap();
+        assert!(refused.0.contains("minted no certificate for embra-console"), "{refused}");
+        assert_eq!(trust.asked().len(), 2, "asked once");
+        // A trust service that does not answer: asked again, then said.
+        let away = Trust { address: "127.0.0.1:1".parse().unwrap(), ..at.clone() };
+        let unanswered = own_identity_within(&away, "embra-console", CertRole::Client, 2, Duration::from_millis(10)).await.err().unwrap();
+        assert!(unanswered.0.contains("the trust service did not answer embra-console"), "{unanswered}");
+        // No token file: nothing asked.
+        std::fs::remove_file(token_path(&dir, "embra-console")).unwrap();
+        let none = own_identity_within(&at, "embra-console", CertRole::Client, 2, Duration::from_millis(10)).await.err().unwrap();
+        assert!(none.0.contains("token for the trust service could not be read"), "{none}");
+        assert_eq!(trust.asked().len(), 2);
+        let os = Trust::os();
+        assert_eq!((os.ca.as_path(), os.address, os.tokens.as_path()), (Path::new(CA_PATH), TRUST_ADDRESS, Path::new(TOKENS_DIR)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

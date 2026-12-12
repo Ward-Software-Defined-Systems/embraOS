@@ -10,7 +10,8 @@ pub struct ApidConfig {
     pub grpc_bind: String,
     pub grpc_port: u16,
     pub rest_port: u16,
-    pub brain_addr: String,
+    /// The brain, reached over TLS under its own name.
+    pub brain_addr: std::net::SocketAddr,
     /// The trust service, reached over TLS under its own name.
     pub trust_addr: std::net::SocketAddr,
 }
@@ -31,7 +32,7 @@ impl ApidConfig {
             grpc_bind: flags.value("--grpc-bind").unwrap_or("127.0.0.1").to_string(),
             grpc_port: flags.value("--grpc-port").map_or(50000, |v| v.parse().expect("Invalid gRPC port")),
             rest_port: flags.value("--rest-port").map_or(8443, |v| v.parse().expect("Invalid REST port")),
-            brain_addr: flags.value("--brain-addr").unwrap_or("http://127.0.0.1:50002").to_string(),
+            brain_addr: flags.value("--brain-addr").map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 50002)), |v| v.parse().expect("Invalid brain address")),
             trust_addr: flags.value("--trust-addr").map_or(embra_common::tls::TRUST_ADDRESS, |v| v.parse().expect("Invalid trust address")),
         }
     }
@@ -54,10 +55,10 @@ mod tests {
     fn the_defaults_are_the_contract_and_every_flag_overrides_its_own() {
         let cfg = parse(&[]);
         assert_eq!((cfg.grpc_port, cfg.rest_port), (50000, 8443));
-        assert_eq!((cfg.brain_addr.as_str(), cfg.trust_addr.to_string().as_str()), ("http://127.0.0.1:50002", "127.0.0.1:50001"));
-        let cfg = parse(&["--trust-addr", "127.0.0.2:1", "--rest-port", "9", "--grpc-port", "8", "--brain-addr", "http://b:2"]);
+        assert_eq!((cfg.brain_addr.to_string().as_str(), cfg.trust_addr.to_string().as_str()), ("127.0.0.1:50002", "127.0.0.1:50001"));
+        let cfg = parse(&["--trust-addr", "127.0.0.2:1", "--rest-port", "9", "--grpc-port", "8", "--brain-addr", "127.0.0.3:2"]);
         assert_eq!((cfg.grpc_port, cfg.rest_port), (8, 9));
-        assert_eq!((cfg.brain_addr.as_str(), cfg.trust_addr.to_string().as_str()), ("http://b:2", "127.0.0.2:1"));
+        assert_eq!((cfg.brain_addr.to_string().as_str(), cfg.trust_addr.to_string().as_str()), ("127.0.0.3:2", "127.0.0.2:1"));
     }
 
     /// The conversation stream answers the machine alone unless the service

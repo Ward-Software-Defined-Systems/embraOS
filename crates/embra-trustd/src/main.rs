@@ -262,10 +262,10 @@ async fn serve(listener: TcpListener, service: TrustServiceImpl) -> anyhow::Resu
         let own = pki.mint(tls::TRUST_SERVICE, &[tls::name_of(tls::TRUST_SERVICE)], &[], true, false, Validity::Always)?;
         (tls::Authority::from_pem(&ca)?, tls::Identity::from_pem(&own.cert_pem, &own.key_pem)?)
     };
-    let config = tls::server_config(&authority, &identity, &tls::Callers::Anyone, tls::ALPN_H2)?;
+    let connections = tls::serving(listener, &authority, &identity, tls::Callers::Anyone)?;
     Server::builder()
         .add_service(TrustServiceServer::new(service))
-        .serve_with_incoming(tls::incoming(listener, config, tls::Callers::Anyone))
+        .serve_with_incoming(connections)
         .await?;
     Ok(())
 }

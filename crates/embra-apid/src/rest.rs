@@ -117,7 +117,7 @@ mod tests {
     /// deadline: the status and the JSON answered.
     async fn get_from(peer: &str, path: &str) -> (StatusCode, Value) {
         // Nothing listens on port 1: a call to the brain fails fast.
-        let backends = BackendConnections::new("http://127.0.0.1:1".to_string(), "127.0.0.1:1".parse().unwrap());
+        let backends = BackendConnections::new("127.0.0.1:1".parse().unwrap(), "127.0.0.1:1".parse().unwrap());
         let mut req = axum::http::Request::builder().uri(path).body(Body::empty()).unwrap();
         let peer: SocketAddr = peer.parse().unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));

@@ -390,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn the_version_reply_names_the_running_kernel() {
         let backends = BackendConnections::new(
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
@@ -407,7 +407,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_brain_fails_the_watch_with_unavailable() {
         let backends = BackendConnections::new(
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
@@ -422,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_brain_fails_the_tool_call_watch_with_unavailable() {
         let backends = BackendConnections::new(
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
@@ -437,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_brain_fails_the_tool_call_list_with_unavailable() {
         let backends = BackendConnections::new(
-            "http://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
         );
         let api = EmbraApiImpl::new(backends);
