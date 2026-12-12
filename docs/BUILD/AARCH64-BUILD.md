@@ -163,7 +163,7 @@ EMBRA_DISK_IF=nvme ./scripts/run-qemu-aarch64.sh disk.qcow2   # a disk on that b
 >   -smbios "type=11,value=embra.cols=$(tput cols) embra.rows=$(tput lines)" \
 >   -device virtio-gpu-pci -display cocoa -serial mon:stdio \
 >   -device qemu-xhci -device usb-kbd -device usb-tablet \
->   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345
+>   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345,hostfwd=tcp::3346-:3346,hostfwd=tcp::3347-:3347
 > ```
 > `-device ramfb` in place of `-device virtio-gpu-pci` gives the firmware's own
 > framebuffer, which the kernel's `simpledrm` takes over: it shows GRUB's menu, the boot
@@ -217,8 +217,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > WebKit 2.50.5 (GCC 14.3.0, `-O2 -g0`), a WebCore unified-source bundle compiles in a
 > 3 GiB process, the heaviest in 5 GiB, and the link of libWPEWebKit takes 1.1 GiB.
 > The script runs WebKit's ninja at `JOBS`, every core by default, so plan about
-> 3.5 GiB of VM memory per job: 56 GiB at 16 jobs, 16 GiB at 4; a 64 GiB VM completed
-> the build at 17 jobs. Give the VM the memory
+> 3.5 GiB of VM memory per job: 56 GiB at 16 jobs, 16 GiB at 4. Give the VM the memory
 > (OrbStack: `orb config set memory_mib 61440 && orb restart`; Docker Desktop:
 > Settings, Resources) or cap the jobs with `JOBS`, which the script passes
 > into the container: the script hands it to the make-based packages through make's jobserver, to
@@ -327,7 +326,7 @@ runs itself again in Docker's `linux/arm64` container, which takes the bundle as
   linker and its sysroot, so the programs link against the image's own glibc and
   libstdc++; then `cargo build --release --locked --target aarch64-unknown-linux-gnu
   --workspace --exclude embra-init`, and `embra-init` alone, static (`-C
-  target-feature=+crt-static`: the initramfs carries no loader). Builds all 14
+  target-feature=+crt-static`: the initramfs carries no loader). Builds all 16
   workspace members including `wardsondb` (vendored at `crates/wardsondb` — no
   sibling repo; the former Step 2 is gone).
 - **Step 3 — initramfs.** `create_initramfs.sh` (RUST_TARGET-aware) packs `embra-init`
@@ -414,10 +413,10 @@ runs them in a `wasmtime` sandbox. Step 3.5 stages that toolchain.
 | File | Purpose |
 |---|---|
 | `buildroot/configs/embraos_aarch64_defconfig` | ARM64 Buildroot configuration |
-| `scripts/build-image-aarch64.sh` | Full build pipeline for aarch64 |
+| `scripts/build-image-aarch64.sh` | A one-line shim: `build-image.sh --arch aarch64` |
 | `scripts/run-qemu-aarch64.sh` | QEMU launch with HVF acceleration |
-| `scripts/embraos-backup-mac.sh` | macOS wrapper for backup/restore via Docker |
-| `scripts/seed-state-mac.sh` | macOS wrapper for STATE/DATA pre-seeding via Docker |
+| `scripts/embraos-backup-mac.sh` | macOS wrapper for backup/restore via Docker (a tool of a macOS host, for either architecture) |
+| `scripts/seed-state-mac.sh` | macOS wrapper for STATE/DATA pre-seeding via Docker (a tool of a macOS host, for either architecture) |
 
 #### Modified files (backward-compatible — x86_64 build unchanged)
 
@@ -428,7 +427,7 @@ both arches, so there is **no per-arch sed** and nothing to revert.
 |---|---|
 | `scripts/create_initramfs.sh` | Respects `RUST_TARGET` env var; defaults to `x86_64-unknown-linux-gnu` when unset |
 | `buildroot/external.mk` | Defines `EMBRAOS_RUST_TARGET = $(if $(BR2_aarch64),aarch64-…,x86_64-…)` |
-| `buildroot/package/*/*.mk` (8) | `_SITE` now uses `target/$(EMBRAOS_RUST_TARGET)/release` — arch-neutral |
+| `buildroot/package/*/*.mk` (9) | `_SITE` now uses `target/$(EMBRAOS_RUST_TARGET)/release` — arch-neutral |
 | `buildroot/board/embraos/post_image.sh` | Detects the kernel (`Image`/`bzImage`) in `BINARIES_DIR`, stages the ESP (GRUB's loader, the slot's `grub.cfg`, `grubenv`), renders `genimage.cfg.in` from `layout.sh`, runs genimage and checks the layout |
 | `buildroot/board/embraos/boot-menu.sh` | Renders `grub.cfg.in` with the kernel name and `console=ttyAMA0`; `post_build.sh` calls it for the slot's copy of the menu (`/usr/share/embra/grub.cfg`), the file `post_image.sh` gives the ESP |
 | `buildroot/board/embraos/genimage.cfg` → `…/genimage.cfg.in` | Static config replaced by a template: the sizes from `layout.sh` (resolved per build); the kernel lives inside each slot's SquashFS, so the template names no kernel |
@@ -470,11 +469,11 @@ Only these lines differ — everything else (packages, overlay, filesystem) is i
 | Firmware (UEFI path) | OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd`, the `ovmf` package) or QEMU's `edk2-x86_64-code.fd` | `edk2-aarch64-code.fd` (Homebrew's qemu) or AAVMF (`qemu-efi-aarch64`) |
 | Loader | `EFI/BOOT/BOOTX64.EFI` | `EFI/BOOT/BOOTAA64.EFI` |
 | Acceleration on macOS | `-accel hvf` (`run-qemu.sh` passes it on every Mac; an x86_64 guest runs under HVF on an Intel Mac only) | `-accel hvf` (native — near-native speed) |
-| CPU | QEMU's default (`run-qemu.sh` passes no `-cpu`) | `-cpu host` under HVF and under KVM, `-cpu max` under TCG |
+| CPU | QEMU's default, or `EMBRA_CPU`'s model | `-cpu host` under HVF and under KVM, `-cpu max` under TCG, or `EMBRA_CPU`'s |
 | Kernel image | `bzImage` | `Image` |
 | Consoles | `console=tty0 console=ttyS0` | `console=tty0 console=ttyAMA0` (the serial line, last, owns `/dev/console`; embra-init's and embrad's boot messages go to it and to the display both; both consoles rendered into `grub.cfg` by `post_build.sh`, the serial one alone passed by the direct path) |
 | Default UI | embra-web console; `EMBRA_TUI=1` → serial TUI | identical |
-| Port forwards | 127.0.0.1:8443 / *:3345 (both UI modes) | identical |
+| Port forwards | 127.0.0.1:8443; *:3345, *:3346, *:3347 (both UI modes; 100 higher for each `EMBRA_INSTANCE`) | identical |
 | Display | `EMBRA_VNC=1` — a VNC server on the host's loopback beside the serial line | the same switch, with a virtio-gpu, a USB keyboard and a USB tablet; for a window, `-device virtio-gpu-pci -display cocoa` with a USB keyboard and tablet by hand ([Boot](#3-boot)) |
 | Network | QEMU's user network; `EMBRA_DHCP_START=<address>` picks the leased address | identical; a bridged NIC through `vmnet-bridged` under `sudo` ([Boot](#3-boot)) |
 | Display console | the web console on the display through WPE WebKit and cog | the same stack, on a virtio-gpu display with a USB keyboard and tablet (1920x1080; the command under [Boot](#3-boot)) or on `ramfb`, the firmware's framebuffer (800x600), through `EMBRA_VNC=1` on the launcher or in a window by hand (WebKit's compile is the heaviest phase of the build: about 3.5 GiB of VM memory per job, the `JOBS` note above) |
@@ -804,8 +803,7 @@ failure mode).
 
 **Fix:** build in the named volume — the default flow (the script mounts
 `embraos-br-aarch64` at `/work/buildroot-src`) keeps the tree on the Docker VM's native
-filesystem, bypassing the file provider entirely (an 8 GB M2 failed every
-bind-mount variant). Stopgap if you must build on the bind
+filesystem, bypassing the file provider entirely. Stopgap if you must build on the bind
 mount: raise the host caps and restart the Docker runtime first —
 `sudo sysctl kern.maxfiles=1048576 kern.maxfilesperproc=524288` (resets on Mac reboot).
 
@@ -880,8 +878,8 @@ ERROR: vfat(esp.vfat): failed to generate esp.vfat
 layout both defconfigs build Buildroot's own `mkdosfs`
 (`BR2_PACKAGE_HOST_DOSFSTOOLS=y`), so this failure belongs to a Phase 1 tree.
 
-**Fix:** Ensure `dosfstools` is in the `apt-get install` list (already in the Quick
-Start command).
+**Fix:** Ensure `dosfstools` is in the `apt-get install` list (the build's container
+installs it).
 
 ### Troubleshooting — backup & seeding (loop mounts in Docker)
 

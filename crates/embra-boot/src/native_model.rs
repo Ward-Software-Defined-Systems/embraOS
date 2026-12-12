@@ -222,8 +222,9 @@ pub struct CatalogueFile {
 ///
 /// Qwen4 35B-A3B is a mixture of experts too, and beside its experts it
 /// looks rows up in a table of n-gram embeddings, sixteen rows for a token:
-/// 13,428 MiB of its file, which no text reads whole. So it is the one
-/// model here that takes less than its file. Its own memory is 16,063 MiB
+/// 13,428 MiB of its file, which no text reads whole. So it takes less
+/// than its file at every window (the 27B's BF16 build does at a window of
+/// 32,768 tokens, its own figure below). Its own memory is 16,063 MiB
 /// at a window of 32,768 tokens, and of its file it had read 2,770 MiB
 /// after the two answers, 4,810 after six and 5,558 after the same 48,
 /// with about 10 MiB more for each of the last ten: the table's rows that

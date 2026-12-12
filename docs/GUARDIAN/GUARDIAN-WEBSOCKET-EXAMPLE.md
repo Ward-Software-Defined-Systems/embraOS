@@ -71,7 +71,7 @@ policy lives on the host:
 
    The figures are the project's estimates, not measured limits of a
    machine.
-6. **One budget a call** — ten seconds for the I/O and the wait. An
+6. **One budget a call** — ten seconds for the I/O, and the wait beside it. An
    operator's stop (`/stop`, Esc) ends a wait at once; a stopped call takes
    no frame, and a connection it opened is closed.
 7. **The journal** — one line when a connection opens and one when it

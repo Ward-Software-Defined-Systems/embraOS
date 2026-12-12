@@ -14,7 +14,7 @@
 //! plan was built. The refresh of the target's automatic edges (step 5)
 //! would write one itself: the two nodes of a merge share tags, and often a
 //! session, so the source is a candidate, and step 4 has just dropped the
-//! edges between the pair that `edge_exists` would have found. The refresh
+//! edges between the pair that `existing_edges` would have found. The refresh
 //! leaves the source out (`derive_edges_except`). A derivation that another
 //! write started in the meantime knows nothing of the merge, so step 6
 //! reads the source's arms once more and removes what it finds before step

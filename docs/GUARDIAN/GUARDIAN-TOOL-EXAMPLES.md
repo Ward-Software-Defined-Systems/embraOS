@@ -57,7 +57,7 @@ You paste **only** these items — the scaffold owns everything else
 Forbidden in the paste (validator-enforced, `crates/embra-guardian/src/validator.rs`):
 `unsafe` in every form (a block, `unsafe fn`, `unsafe impl`, and inside any macro
 invocation); `extern crate` and `extern { … }` blocks; `mod`; a `pub` free `fn`; `use`
-of anything outside `core`/`alloc`/`json`/`host`/`html_text`/`inject`; a bare `std`,
+of anything outside `core`/`alloc`/`json`/`host`/`html_text`/`inject` (and the module's own `crate`, `self`, `super`); a bare `std`,
 `std::{process, fs, net, os, env, thread, ffi, arch}`, `core::arch` and `proc_macro`
 paths; the macros `include!`, `include_str!`, `include_bytes!`, `env!`, `option_env!`,
 `asm!`, `global_asm!`, `concat_idents!` and `macro_rules!`, bare or path-qualified

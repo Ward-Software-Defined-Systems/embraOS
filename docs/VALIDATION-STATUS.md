@@ -194,7 +194,7 @@ The OS keeps nothing in a TPM. It has no sound.
 | Build host | The x86_64 image | The aarch64 image |
 |---|---|---|
 | Ubuntu 24.04 on x86_64 | Validated | Validated |
-| An Intel Mac, in the build's Linux container | Validated | — |
+| An Intel Mac, in the build's Linux container | Validated | Scripted |
 | Apple Silicon, in the build's Linux container | Scripted | Validated |
 
 The CUDA backend for native models is built by NVIDIA's compiler, a program of the build host: an x86_64 host builds it for either image, an aarch64 host for the aarch64 image. An x86_64 image built on Apple Silicon has no CUDA backend. The build guides: [QUICK-START.md](BUILD/QUICK-START.md), [INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md), [AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md).

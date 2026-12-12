@@ -43,8 +43,9 @@ Two properties are load-bearing:
   default); flipping that feature re-orders keys and every sealed
   instance — flat or graph — fails boot verification.
 - **The display name lives OUTSIDE the seal** in `SystemConfig.name`
-  (the canonical doc carries a copy for self-containedness, but renames
-  via `set_name` touch config only — the seal never moves).
+  (the canonical doc carries a copy for self-containedness; `set_name`
+  writes the config and, where it exists, the `name` of `memory.identity`,
+  and never the sealed graph — the seal never moves).
 
 ## The KG projection
 
@@ -87,8 +88,9 @@ IDENTITY precedence tiers collapse into one `SEALED IDENTITY GRAPH` tier
 (anchor type first, others alphabetical with counts). Edges are counted,
 not listed — they are traversal territory. The render comes from the
 sealed doc, never the live projection, so the prompt is byte-stable per
-seal and the provider cache stays warm. `/soul`, `/identity`, `introspect`,
-and the guardian replicant check all render through the same seam
+seal and the provider cache stays warm. `/soul`, `introspect`, `/identity` where
+there is no identity document (an imported identity has none), and the
+guardian replicant check all render through the same seam
 (`render_constitution`'s graph arm), so a graph soul reads as prose
 everywhere.
 

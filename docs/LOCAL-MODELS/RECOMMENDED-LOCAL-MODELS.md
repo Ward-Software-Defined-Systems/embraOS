@@ -195,7 +195,8 @@ answer, and a slow one writes a long tool call in silence inside it. Neither
 is a fault, and embraOS waits through both. The **model wait** is how long a
 call waits while Ollama or LM Studio sends nothing: 120 minutes, unless you
 set another. It holds for a native model (experimental) as well, where it
-also bounds the wait for the model's file to be read at a load.
+also bounds the wait while embrad starts the model server and while the
+server reads the model's file.
 
 - The clock starts when a request is sent, and starts again when the answer
   begins and at each piece of it. It bounds a silence, never the length of an
@@ -240,4 +241,4 @@ See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
 
 ---
 
-*Last updated: 2026-12-10.*
+*Last updated: 2026-12-12.*

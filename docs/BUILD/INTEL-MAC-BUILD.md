@@ -138,7 +138,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 >   -smbios "type=11,value=embra.cols=$(tput cols) embra.rows=$(tput lines)" \
 >   -vga virtio -display cocoa -serial mon:stdio \
 >   -device qemu-xhci -device usb-tablet \
->   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345
+>   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345,hostfwd=tcp::3346-:3346,hostfwd=tcp::3347-:3347
 > ```
 > This window shows the boot log and then the display console at 1920x1080, with
 > the keyboard, the pointer and a click. `-vga std` in place of `-vga virtio`

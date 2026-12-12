@@ -33,11 +33,11 @@ lives on the host:
    a stored token never enters a tool's input, the turn trace or the session
    history. A header a tool sets itself is sent as given; the record of the
    call (the turn trace, the Tools tab, the `ToolExecution` frame) masks the
-   value of a credential-shaped one (`Authorization`, `Cookie`, `X-API-Key`,
+   value of a credential-shaped one (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
    `Api-Key`, `X-Auth-Token`, `Private-Token`) as `[masked]`, and a stored
    secret anywhere in an input is replaced by its kind.
 3. **The user agent** — every hop carries `User-Agent: embraOS/<version>`,
-   the workspace version (`embraOS/0.32.0-phase2` today), so it moves with
+   the workspace version, so it moves with
    a release; a `User-Agent` in the request's `headers` is sent instead.
 4. **Redirects** followed for GET and HEAD only, at most three, every hop
    checked; the other methods get the 3xx back with its target under

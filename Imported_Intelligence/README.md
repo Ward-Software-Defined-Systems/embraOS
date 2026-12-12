@@ -71,7 +71,9 @@ excluded from the import selector:
    `/ \ ? # %`, no whitespace or control character, not `.` or `..` (a node is stored under
    its id and named by it in a URL), and **not prefixed `user_`** (that namespace is reserved for the operator
    subgraph embraOS generates locally from the Phase-1 profile).
-5. Parseable JSON with `nodes` and `edges` arrays.
+5. Parseable JSON with `nodes` and `edges` arrays, a top-level `name` that is a string when
+   it is there, a node's `id`, `type` and `text` and an edge's `src`, `dst` and `relation`
+   strings, and no edge with an empty `relation`.
 
 ## Vocabulary is yours
 
