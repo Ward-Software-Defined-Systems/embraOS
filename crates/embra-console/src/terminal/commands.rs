@@ -44,7 +44,7 @@ Model:
   /provider --setup native               Pick a native model (experimental); its file is downloaded first when it is not installed
   /model                                 Show the model; Ollama / LM Studio: pick from the server's list; native: from the catalogue
   /model <name>                          Switch the model (next message): opus-5.5|opus-5|opus-4.8|
-                                         fable-5.1|fable-5, gemini-3.1-pro|gemini-4-carbon,
+                                         fable-5.2|fable-5.1|fable-5, gemini-3.1-pro|gemini-4-carbon,
                                          a model the Ollama / LM Studio server lists,
                                          or a native model (experimental): qwen3.5-4b|qwen3.5-9b|qwen3.8-27b|inkling-2-mini|qwen4-35b-a3b
   /effort                                Show the active provider's effort level and what is sent

@@ -1751,7 +1751,7 @@ pub(super) fn resolve_gemini_model_id_inner(env: Option<&str>, cfg_field: Option
 ///    (`claude-opus-5`).
 ///
 /// The request shape is identical across supported Anthropic models
-/// (Opus 5.5, Opus 5, Opus 4.8, Fable 5.1, Fable 5 — and the legacy 4.7),
+/// (Opus 5.5, Opus 5, Opus 4.8, Fable 5.2, Fable 5.1, Fable 5 — and the legacy 4.7),
 /// so this only swaps the `model` id + display name. Inner fn is pure for
 /// env-race-free tests.
 pub(super) fn resolve_anthropic_model(cfg: &config::SystemConfig) -> (String, String) {
@@ -1779,8 +1779,8 @@ pub(super) fn resolve_anthropic_model_inner(
 
 /// Map a SELECTABLE model alias to `(api_id, display)`. The `/model` command
 /// only accepts these (so a typo can't persist a bogus id that 400s every
-/// turn). Line-up as of 2026-09-27: Opus 5 (default), Opus 5.5, Opus 4.8,
-/// Fable 5.1, Fable 5; only 4.7 is retired from selection. The persisted
+/// turn). Line-up as of 2026-12-11: Opus 5 (default), Opus 5.5, Opus 4.8,
+/// Fable 5.2, Fable 5.1, Fable 5; only 4.7 is retired from selection. The persisted
 /// 4.7 alias keeps resolving via [`canonicalize_legacy_anthropic_alias`],
 /// and the resolver additionally allows env/config passthrough for a model
 /// this build predates — see [`normalize_anthropic_model`].
@@ -1799,6 +1799,9 @@ pub(crate) fn parse_anthropic_model_choice(s: &str) -> Option<(&'static str, &'s
         "opus-4.8" | "4.8" | "opus4.8" | "claude-opus-4-8" => {
             Some(("claude-opus-4-8", "opus-4.8"))
         }
+        "fable-5.2" | "fable5.2" | "claude-fable-5-2" => {
+            Some(("claude-fable-5-2", "fable-5.2"))
+        }
         "fable-5.1" | "fable5.1" | "claude-fable-5-1" => {
             Some(("claude-fable-5-1", "fable-5.1"))
         }
@@ -1812,8 +1815,8 @@ pub(crate) fn parse_anthropic_model_choice(s: &str) -> Option<(&'static str, &'s
 /// The selectable line-up in display order: the canonical display alias of
 /// every arm in [`parse_anthropic_model_choice`]. `/model` prints it; a
 /// test keeps the two in step.
-pub(crate) const ANTHROPIC_MODEL_CHOICES: [&str; 5] =
-    ["opus-5.5", "opus-5", "opus-4.8", "fable-5.1", "fable-5"];
+pub(crate) const ANTHROPIC_MODEL_CHOICES: [&str; 6] =
+    ["opus-5.5", "opus-5", "opus-4.8", "fable-5.2", "fable-5.1", "fable-5"];
 
 pub(super) fn anthropic_model_options() -> String {
     ANTHROPIC_MODEL_CHOICES.join(", ")

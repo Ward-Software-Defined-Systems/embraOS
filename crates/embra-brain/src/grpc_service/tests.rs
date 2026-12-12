@@ -2218,6 +2218,13 @@ mod anthropic_model_tests {
                 "input: {s}"
             );
         }
+        for s in ["fable-5.2", "fable5.2", "claude-fable-5-2", "FABLE-5.2"] {
+            assert_eq!(
+                parse_anthropic_model_choice(s),
+                Some(("claude-fable-5-2", "fable-5.2")),
+                "input: {s}"
+            );
+        }
     }
 
     /// `5.1` alone is not an alias: numeric-only aliases name Opus
@@ -2225,6 +2232,12 @@ mod anthropic_model_tests {
     #[test]
     fn bare_5_1_is_not_an_alias() {
         assert_eq!(parse_anthropic_model_choice("5.1"), None);
+    }
+
+    /// Nor is `5.2`, for the same reason: Fable 5.2 is `fable-5.2`.
+    #[test]
+    fn bare_5_2_is_not_an_alias() {
+        assert_eq!(parse_anthropic_model_choice("5.2"), None);
     }
 
     #[test]
@@ -2246,6 +2259,13 @@ mod anthropic_model_tests {
         let (id, disp) = resolve_anthropic_model_inner(None, Some("fable-5.1"));
         assert_eq!(id, "claude-fable-5-1");
         assert_eq!(disp, "fable-5.1");
+    }
+
+    #[test]
+    fn config_field_selects_fable_5_2() {
+        let (id, disp) = resolve_anthropic_model_inner(None, Some("fable-5.2"));
+        assert_eq!(id, "claude-fable-5-2");
+        assert_eq!(disp, "fable-5.2");
     }
 
     /// The 400-trap guard: the persisted `"opus-4.7"` alias (wizard-seeded
@@ -2496,7 +2516,7 @@ mod key_setup_model_step_tests {
     fn the_model_step_puts_the_current_model_first() {
         let p = cloud_model_selection(ProviderKind::Anthropic, &cfg("anthropic", Some("opus-5.5"), None));
         assert_eq!(p.field_type, SetupFieldType::Selector as i32);
-        assert_eq!(p.options.len(), 5);
+        assert_eq!(p.options.len(), 6);
         assert_eq!(p.options[0], "Anthropic Claude Opus 5.5");
         assert_eq!(p.default_value, "Anthropic Claude Opus 5.5");
 

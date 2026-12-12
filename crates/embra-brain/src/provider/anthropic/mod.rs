@@ -1,5 +1,6 @@
 //! Anthropic provider: `claude-opus-5` (default), `claude-opus-5-5`,
-//! `claude-opus-4-8`, `claude-fable-5-1`, or `claude-fable-5` via
+//! `claude-opus-4-8`, `claude-fable-5-2`, `claude-fable-5-1`, or
+//! `claude-fable-5` via
 //! `/v1/messages` (legacy persisted `claude-opus-4-7` instances keep
 //! resolving — see the grpc_service resolver). The model id is per-instance
 //! (`with_model`); the request shape — adaptive thinking, `effort` (default
@@ -10,17 +11,19 @@
 //! against the API reference):
 //! - Every model: `budget_tokens` and the sampling parameters — never
 //!   sent.
-//! - Opus 5: `thinking:disabled` above effort `high`. Opus 5.5, Fable 5.1,
-//!   Fable 5: `thinking:disabled` at any effort. Thinking is always
+//! - Opus 5: `thinking:disabled` above effort `high`. Opus 5.5, Fable 5.2,
+//!   Fable 5.1, Fable 5: `thinking:disabled` at any effort. Thinking is always
 //!   `adaptive` here.
-//! - Opus 5.5, Fable 5.1: forced `tool_choice` (`any` / named tool) — the
+//! - Opus 5.5, Fable 5.2, Fable 5.1: forced `tool_choice` (`any` / named tool) — the
 //!   body only ever sends `auto`.
 //! - Opus 5.5: its API default effort is `medium`, one level below the
 //!   other models' `high`. `output_config.effort` is always sent
 //!   explicitly, so that default never applies.
-//! - Opus 5.5, Fable 5.1: a replayed thinking block is bound to the model
-//!   that produced it and to an unedited conversation prefix. The tool
-//!   loop only appends, and thinking blocks never cross user turns.
+//! - Opus 5.5, Fable 5.2, Fable 5.1: a replayed thinking block is bound to
+//!   the model that produced it and to an unedited conversation prefix; on
+//!   Fable 5.2 a broken prefix is a 400 on every account, and no earlier
+//!   model reads its blocks. The tool loop only appends, and thinking
+//!   blocks never cross user turns, so neither is ever met.
 //!
 //! Implements `LlmProvider` over the `/v1/messages` streaming endpoint.
 //! Internal structure:
@@ -60,7 +63,7 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5";
 const MAX_TOKENS: u32 = 128_000;
 /// Default `output_config.effort`. Runtime-tunable via `/effort`
 /// (`with_effort`); the full `low..max` range is valid on every
-/// supported model (Opus 5.5, Opus 5, Opus 4.8, Fable 5.1, Fable 5 — and
+/// supported model (Opus 5.5, Opus 5, Opus 4.8, Fable 5.2, Fable 5.1, Fable 5 — and
 /// the legacy 4.7).
 const DEFAULT_EFFORT: &str = "max";
 /// The provider's own host. Every URL is built on the base the provider was
@@ -717,7 +720,7 @@ mod tests {
 
     /// The guard for the whole line-up, driven by the list `/model`
     /// accepts, so a model added there is covered here without an edit.
-    /// Every body must carry what Opus 5.5 and Fable 5.1 enforce —
+    /// Every body must carry what Opus 5.5, Fable 5.2 and Fable 5.1 enforce —
     /// adaptive thinking, an EXPLICIT effort (Opus 5.5's API default is
     /// `medium`; omitting the field would run it a level lower than every
     /// other model), `auto` tool choice — and nothing any model rejects.

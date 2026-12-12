@@ -284,7 +284,7 @@ const SPECS: &[Spec] = &[
         note: "Anthropic or Gemini: pick a model. Ollama / LM Studio: keep the first choice to pick from the models the server lists. A native model (experimental): pick one, or keep the first choice for the catalogue; a model that is not installed is downloaded first. Inkling 2 Mini comes with its maker's Model Acceptable Use Policy, which is accepted on this machine first (/native terms shows it). Takes effect on your next message.",
         join: " ", guided: false,
         fields: &[sel("Model",
-            &["(show, or pick from a list)", "opus-5.5", "opus-5", "opus-4.8", "fable-5.1", "fable-5",
+            &["(show, or pick from a list)", "opus-5.5", "opus-5", "opus-4.8", "fable-5.2", "fable-5.1", "fable-5",
               "gemini-3.1-pro", "gemini-4-carbon", "qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"], false)] },
     Spec { cmd: "/local-ai-gateway", title: "Provider gateway",
         note: "Route every provider request through WSDS Local AI Gateway's unified listener. Blank = show. A URL is stored and turned on once the listener answers with its x-local-ai-gateway header; 'on' (checked the same way), 'off' (keeps the URL), 'reset'.",
