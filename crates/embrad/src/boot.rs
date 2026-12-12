@@ -262,6 +262,42 @@ pub const LISTENED_PORTS: [u16; 11] = [
 /// The kernel's list of the ports it gives no client, under `/proc/sys`.
 pub const RESERVED_PORTS: &str = "net/ipv4/ip_local_reserved_ports";
 
+/// The directories on DATA no user but root reads: the database's files,
+/// and the backups, each of which carries STATE and with it the CA's key.
+/// The database and the updater make them with the default mode, which
+/// every user may read.
+pub const CLOSED_DIRS: [&str; 2] = [crate::supervisor::DATABASE_DIR, "/embra/data/backups"];
+
+/// One directory made root's alone: made 0700 when absent (its parent is
+/// there), and closed to 0700, root's where embrad is root, when it is. A
+/// link in its place is refused, and what it leads to is left as it was.
+pub(crate) fn close_dir(dir: &Path, as_root: bool) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other("it is no directory: a link in its place is refused"));
+    }
+    if as_root {
+        std::os::unix::fs::chown(dir, Some(0), Some(0))?;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// PID 1's call, at every boot before any service: [`CLOSED_DIRS`] made
+/// root's alone. One that cannot be closed is said; the boot goes on.
+pub fn close_private_dirs() {
+    for dir in CLOSED_DIRS {
+        match close_dir(Path::new(dir), true) {
+            Ok(()) => {}
+            Err(e) => warn!("{dir} could not be closed to every user but root ({e}): a process of another user may read it"),
+        }
+    }
+}
+
 /// The services' ports reserved under `proc_sys`, one list.
 pub fn reserve_listened_ports_in(proc_sys: &Path) -> io::Result<()> {
     let list: Vec<String> = LISTENED_PORTS.iter().map(u16::to_string).collect();
@@ -394,6 +430,47 @@ mod tests {
         assert_eq!(failed.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["debug/exception-trace"]);
         assert_eq!(std::fs::read_to_string(dir.join("kernel/print-fatal-signals")).unwrap(), "1\n");
         assert_eq!(FATAL_SIGNAL_SWITCHES, ["kernel/print-fatal-signals", "debug/exception-trace"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The database's files and the backups are closed to every user but
+    /// root at every boot, before any service: one there with the default
+    /// mode is closed, one not there yet is made closed (the database and
+    /// the updater take a directory that is there).
+    #[test]
+    fn the_databases_directory_and_the_backups_are_closed_to_every_other_user_before_any_service() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embrad-closed-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wardsondb")).unwrap();
+        std::fs::set_permissions(dir.join("wardsondb"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        close_dir(&dir.join("wardsondb"), false).unwrap();
+        close_dir(&dir.join("backups"), false).unwrap();
+        for name in ["wardsondb", "backups"] {
+            assert_eq!(std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777, 0o700, "{name}");
+        }
+        assert_eq!(CLOSED_DIRS, ["/embra/data/wardsondb", "/embra/data/backups"]);
+        // PID 1 closes them in its early boot, before any service is registered.
+        let main = include_str!("main.rs");
+        let block = main.split("    if pid == 1 {\n        supervisor::scrub_boot_environment();\n").nth(1).expect("PID 1's own block").split("\n    }\n").next().unwrap();
+        assert!(block.contains("boot::close_private_dirs();"), "{block}");
+        assert!(main.find("boot::close_private_dirs();").unwrap() < main.find("supervisor.register_services();").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link in the place of a closed directory is refused, and what it
+    /// leads to is left as it was.
+    #[test]
+    fn a_link_in_place_of_a_closed_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embrad-closed-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::set_permissions(dir.join("elsewhere"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("backups")).unwrap();
+        let refused = close_dir(&dir.join("backups"), false).unwrap_err();
+        assert!(refused.to_string().contains("a link in its place is refused"), "{refused}");
+        assert_eq!(std::fs::metadata(dir.join("elsewhere")).unwrap().permissions().mode() & 0o777, 0o755);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

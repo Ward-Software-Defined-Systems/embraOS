@@ -315,6 +315,9 @@ fn prepare(pid: u32) -> Result<Cmdline> {
         // Before any service and any client of one: no client's connection
         // is given a service's port.
         boot::reserve_listened_ports();
+        // Before any service: the database's files and the backups are
+        // root's alone.
+        boot::close_private_dirs();
     }
     let cmdline = Cmdline::read();
     supervisor::prepare_environment();

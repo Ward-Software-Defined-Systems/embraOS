@@ -1046,7 +1046,11 @@ impl Keeper {
     /// `images` says it is there. A start that fails counts as a run that
     /// ended before it answered.
     fn start(&mut self, wanted: Wanted, images: bool) {
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(&self.paths.log);
+        let log = {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Root's alone, as every service's log.
+            std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.paths.log)
+        };
         let (out, err) = match log.and_then(|f| Ok((f.try_clone()?, f))) {
             Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
             Err(_) => (Stdio::null(), Stdio::null()),

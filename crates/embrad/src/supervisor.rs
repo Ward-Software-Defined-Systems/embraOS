@@ -1829,23 +1829,35 @@ pub(crate) fn service_log(path: &Path) -> std::io::Result<std::fs::File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("{}: the log of the run before could not be kept ({e})", path.display()),
     }
-    std::fs::File::create(path)
+    // Root's alone from the moment it is made: a service's log can carry
+    // what other users must not read (the display console's carries the web
+    // console's token). The logs are on the ephemeral tmpfs, made by this
+    // boot's embrad alone.
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
 }
 
 /// The display console's directories, before each spawn (a restart finds
 /// them too): XDG_RUNTIME_DIR 0700, the homes under the ephemeral tmpfs.
 /// Best effort; the launcher's own log says what it misses.
 fn prepare_kiosk_dirs() {
+    prepare_kiosk_dirs_in(Path::new(XDG_RUNTIME_DIR), Path::new(KIOSK_HOME));
+}
+
+/// [`prepare_kiosk_dirs`] at the paths given.
+fn prepare_kiosk_dirs_in(runtime: &Path, home: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = std::fs::create_dir_all(XDG_RUNTIME_DIR) {
-        warn!("{XDG_RUNTIME_DIR}: {e}");
+    if let Err(e) = std::fs::create_dir_all(runtime) {
+        warn!("{}: {e}", runtime.display());
     }
-    let _ = std::fs::set_permissions(XDG_RUNTIME_DIR, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700));
     for sub in ["cache", "data", "config"] {
-        if let Err(e) = std::fs::create_dir_all(format!("{KIOSK_HOME}/{sub}")) {
-            warn!("{KIOSK_HOME}/{sub}: {e}");
+        if let Err(e) = std::fs::create_dir_all(home.join(sub)) {
+            warn!("{}: {e}", home.join(sub).display());
         }
     }
+    // Its profile holds what the page stored, the token among it: root's alone.
+    let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
 }
 
 /// udev, once it runs, is told about the input devices devtmpfs created
@@ -3784,6 +3796,33 @@ mod display_console_tests {
         // The check is part of the root filesystem's checks.
         let script = std::fs::read_to_string(&common).unwrap();
         assert!(script.contains("    assert_display_console_launcher \"$BUILDROOT_DIR/output/target\"\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A service's log is root's alone from the moment it is made: a log can
+    /// carry what other users must not read (the display console's carries
+    /// the web console's token). The native model's server's too, which
+    /// embrad opens itself, and the display console's profile.
+    #[test]
+    fn a_services_log_is_roots_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embrad-log-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("embra-kiosk.log");
+        drop(service_log(&log).unwrap());
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(service_log(&log).unwrap());
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600, "the next run's");
+        assert_eq!(std::fs::metadata(dir.join("embra-kiosk.log.prev")).unwrap().permissions().mode() & 0o777, 0o600, "the run before, kept");
+        let keeper = include_str!("native_model.rs");
+        assert!(keeper.contains("std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.paths.log)"), "the model server's log");
+        // The display console's profile, which holds what the page stored.
+        prepare_kiosk_dirs_in(&dir.join("run-user"), &dir.join("kiosk"));
+        for made in ["run-user", "kiosk"] {
+            assert_eq!(std::fs::metadata(dir.join(made)).unwrap().permissions().mode() & 0o777, 0o700, "{made}");
+        }
+        assert!(dir.join("kiosk/data").is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
