@@ -120,9 +120,9 @@ The verdict on an entry is a function of the entry and of the state its author s
 
 ## What the services trust on one machine
 
-**What exists.** The services' ports are bound to loopback and answer any process of the machine. `embra-trustd` mints the swarm service's certificate for any caller that names it, so a member's identity in an epoch is as strong as loopback. The swarm service takes any caller of `Attach` for the brain, whose greeting names the epoch an instance takes back, and any caller of `Control` for the operator.
+**What exists.** Each service on loopback shows a certificate the machine's CA issued for its own name under `localhost`, every client verifies that name, and a server takes the callers it lists in the handshake: the gateway the web console and the console, the brain the gateway, the swarm service's loopback the brain and the web console (the web console its feed and the health) and embrad without a certificate (the service's health alone). The trust service mints a certificate for the holder of its service's token alone, which embrad makes at every boot and writes where that service's user alone reads it. The database serves TLS and asks for its key, which embrad proves is in force before the boot goes on; the native models' server asks for its key, and the brain sends it only while root listens on its port. A process of another user, a confined tool child or the swarm service beyond its own role, reaches none of it.
 
-**Still open.** Mutual TLS between the services, each with a certificate for its one role, and the database's place in it.
+**Still open.** Every service but the swarm service runs as root, and root reads the CA's key on STATE: nothing walls one root service off from another. Services under users of their own would; so would the database's clients showing certificates of their own, and TLS for the native models' server, which the image's build of llama.cpp does not offer (its key crosses loopback in clear).
 
 ## A machine's key in two places
 
