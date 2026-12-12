@@ -57,8 +57,8 @@
 <circle cx="214" cy="323" r="7.5" fill="#0a0a0f" stroke="#d4a056" stroke-width="1.2"/>
 <text x="214" y="326.4" font-family="DejaVu Sans, sans-serif" font-size="9" font-weight="bold" fill="#d4a056" text-anchor="middle">3</text>
 <text x="228" y="327" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">embra-apid</text>
-<text x="708" y="327" font-family="DejaVu Sans Mono, monospace" font-size="10.4" font-weight="normal" fill="#d4a056" text-anchor="end">gRPC :50000 · REST :8443</text>
-<text x="212" y="343.0" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">gateway: every brain RPC proxied · REST /health, /version, /status (the provider probe)</text>
+<text x="708" y="327" font-family="DejaVu Sans Mono, monospace" font-size="10.4" font-weight="normal" fill="#d4a056" text-anchor="end">gRPC TLS :50000 · REST :8443</text>
+<text x="212" y="343.0" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">gateway: every brain RPC proxied, for the two consoles alone · REST /health alone</text>
 <text x="212" y="355.2" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">streams WatchActivity (names and numbers) and WatchToolCalls (content, 64 KiB per side)</text>
 <rect x="60" y="294" width="128" height="90" rx="8" fill="#14131a" stroke="#9a7a5a" stroke-width="1.2" stroke-dasharray="5 3"/>
 <text x="72" y="313" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">llama-server</text>
@@ -71,7 +71,7 @@
 <circle cx="74" cy="415" r="7.5" fill="#0a0a0f" stroke="#ef4444" stroke-width="1.2"/>
 <text x="74" y="418.4" font-family="DejaVu Sans, sans-serif" font-size="9" font-weight="bold" fill="#ef4444" text-anchor="middle">4</text>
 <text x="88" y="419" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">embra-brain</text>
-<text x="728" y="419" font-family="DejaVu Sans Mono, monospace" font-size="10.4" font-weight="normal" fill="#ef4444" text-anchor="end">gRPC :50002</text>
+<text x="728" y="419" font-family="DejaVu Sans Mono, monospace" font-size="10.4" font-weight="normal" fill="#ef4444" text-anchor="end">gRPC TLS :50002</text>
 <text x="72" y="435" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">headless AI runtime: providers (Anthropic, Gemini, Ollama,</text>
 <text x="72" y="447" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">LM Studio, native) · 125 tools · sessions · Learning Mode</text>
 <text x="72" y="459" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">knowledge graph + in-OS embeddings (tract · bge-small)</text>
@@ -113,9 +113,9 @@
 <text x="728" y="579" font-family="DejaVu Sans Mono, monospace" font-size="10.4" font-weight="normal" fill="#a06432" text-anchor="end">gRPC TLS :50001</text>
 <text x="462" y="595.0" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">soul SHA-256 verification against</text>
 <text x="462" y="607.2" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">/embra/state/soul.sha256 · a mismatch halts</text>
-<text x="462" y="619.4" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">PKI: root CA 10 y · service certs 1 y</text>
-<text x="462" y="631.6" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">GenerateCertificate for embra-web: localhost,</text>
-<text x="462" y="643.8" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">the machine's name, its private addresses</text>
+<text x="462" y="619.4" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">PKI: root CA 10 y · leaves 1 y; on loopback</text>
+<text x="462" y="631.6" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">a service's own name, 1970 to 9999, minted</text>
+<text x="462" y="643.8" font-family="DejaVu Sans, sans-serif" font-size="10.2" font-weight="normal" fill="#aaa8b3" text-anchor="start">for the holder of that service's token</text>
 <rect x="880" y="200" width="280" height="188" rx="8" fill="#14131a" stroke="#6a6a7a" stroke-width="1.2"/>
 <text x="892" y="219" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">Also in the workspace</text>
 <text x="892" y="235.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-web-ui · Leptos/WASM, built with Trunk,</text>
@@ -154,11 +154,11 @@
 <polyline points="480,236 519,236" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
 <text x="500" y="226" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="middle">PTY</text>
 <polyline points="300,272 300,307" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
-<text x="312" y="289" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">gRPC :50000 · chat, sessions, stop, media, the activity and tool-call feeds</text>
+<text x="312" y="289" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">gRPC TLS :50000 · chat, sessions, stop, media, the activity and tool-call feeds</text>
 <polyline points="690,272 690,307" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
-<text x="702" y="289" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">gRPC :50000 · Converse</text>
+<text x="702" y="289" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">gRPC TLS :50000 · Converse</text>
 <polyline points="300,364 300,399" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
-<text x="312" y="381" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">gRPC :50002 · every brain RPC</text>
+<text x="312" y="381" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">gRPC TLS :50002 · every brain RPC</text>
 <polyline points="124,399 124,385" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
 <text x="132" y="396" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">HTTP :8091</text>
 <polyline points="720,336 800,336 800,609 741,609" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>

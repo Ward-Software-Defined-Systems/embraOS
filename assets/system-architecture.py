@@ -125,9 +125,9 @@ box(520, 200, 340, 72, "embra-console", [
 ], WEB)
 # row B
 box(200, 308, 520, 56, "embra-apid", [
-    "gateway: every brain RPC proxied · REST /health, /version, /status (the provider probe)",
+    "gateway: every brain RPC proxied, for the two consoles alone · REST /health alone",
     "streams WatchActivity (names and numbers) and WatchToolCalls (content, 64 KiB per side)",
-], APID, order=3, port="gRPC :50000 · REST :8443")
+], APID, order=3, port="gRPC TLS :50000 · REST :8443")
 # the model server of the native models: no service of the supervisor's, kept
 # by embrad's loop while a model is kept loaded; the brain is its one client
 box(60, 294, 128, 90, "llama-server", [
@@ -146,7 +146,7 @@ box(60, 400, 680, 124, "embra-brain", [
     "tools write under /embra/workspace only · read everything",
     "but the operator's secrets · a stored secret never leaves",
     "SSH to private only · prompt and manifest fixed between turns",
-], BRAIN, order=4, port="gRPC :50002", size=9.9, lead=12)
+], BRAIN, order=4, port="gRPC TLS :50002", size=9.9, lead=12)
 box(420, 428, 308, 86, "embra-guardian · in-process", [
     "syn validator · wasmtime sandbox, a fresh instance per call",
     "broker: http_get, http_request, web_search, websocket —",
@@ -175,9 +175,9 @@ box(60, 560, 320, 98, "wardsondb", [
 box(450, 560, 290, 98, "embra-trustd", [
     "soul SHA-256 verification against",
     "/embra/state/soul.sha256 · a mismatch halts",
-    "PKI: root CA 10 y · service certs 1 y",
-    "GenerateCertificate for embra-web: localhost,",
-    "the machine's name, its private addresses",
+    "PKI: root CA 10 y · leaves 1 y; on loopback",
+    "a service's own name, 1970 to 9999, minted",
+    "for the holder of that service's token",
 ], TRUST, order=1, port="gRPC TLS :50001")
 # right column
 box(880, 200, 280, 188, "Also in the workspace", [
@@ -216,10 +216,10 @@ arrow([(780, 142), (780, 199)], "ttyS0 | ttyAMA0", (788, 172))
 # web ↔ console over the PTY
 arrow([(480, 236), (519, 236)], "PTY", (500, 230), anchor="middle")
 # web / console → apid
-arrow([(300, 272), (300, 307)], "gRPC :50000 · chat, sessions, stop, media, the activity and tool-call feeds", (312, 293))
-arrow([(690, 272), (690, 307)], "gRPC :50000 · Converse", (702, 293))
+arrow([(300, 272), (300, 307)], "gRPC TLS :50000 · chat, sessions, stop, media, the activity and tool-call feeds", (312, 293))
+arrow([(690, 272), (690, 307)], "gRPC TLS :50000 · Converse", (702, 293))
 # apid → brain
-arrow([(300, 364), (300, 399)], "gRPC :50002 · every brain RPC", (312, 385))
+arrow([(300, 364), (300, 399)], "gRPC TLS :50002 · every brain RPC", (312, 385))
 # brain → the model server, on loopback
 arrow([(124, 399), (124, 385)], "HTTP :8091", (132, 396), label_dy=0)
 # apid → trustd, routed right of the brain
