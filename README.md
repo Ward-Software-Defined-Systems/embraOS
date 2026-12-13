@@ -46,6 +46,34 @@
 
 Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself, and through embraOS-Epoch-Swarm, several instances working toward one goal for the life of an epoch (both Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
+> **embraOS-Epoch-Swarm — experimental.** Two to sixteen embraOS instances on one network
+> work toward one goal for the life of an epoch. One leads, and its operator works there;
+> the others are members. Each keeps its own sealed soul, provider, tools, memory and
+> workspace: nothing of one reaches another except what its intelligence writes in a
+> message. The swarm is off until `/swarm on`. The instances find each other on a multicast
+> group of their segment, over IPv4 or IPv6 link-local addresses, and every two members
+> speak over TLS 1.3 with a certificate at both ends: a member is known by its machine's own
+> certificate authority. At the instance that leads, the operator names the machines
+> (`/swarm invite`), the bound, the swarm turns an hour each instance runs (`/swarm bound`),
+> and the epoch's name and goal (`/swarm form <name> <goal>`). Two machines that meet for
+> the first time each show a six-digit pairing code, which their operators compare. Each
+> instance's sealed soul judges the charter in one isolated model call before the instance
+> joins, and a charter it refuses is not joined (a native model does not judge: a provider
+> named with `/swarm judge` does, or the operator's word alone joins). The intelligences
+> work through three tools, `swarm_status`, `swarm_send` and `swarm_await`: a message that
+> expects an answer starts a swarm turn on the instance it is for, and a peer's message is
+> a request, never a command. The lead passes by itself, in the charter's order, once a
+> majority of the members finds the leader unable. When an epoch is over, each instance's
+> intelligence gets a closing turn to keep what is worth keeping, and the OS writes the
+> epoch's record into that instance's knowledge graph. The swarm page,
+> `https://<address>:3346/embraOS_Epoch_Swarm`, is a second door of the web console: the
+> members around the leader, a card for each, the messages, the tasks, the frame and the
+> controls. It is a first step: the instances find each other on one segment (a machine on
+> another is invited by its IPv4 address), the members are fixed when the epoch starts, an
+> epoch's files are on the machines it was formed on and in no backup, and the swarm
+> service runs as a user of its own, without a sandbox.
+> **[Epoch Swarm →](docs/OPERATIONS/EPOCH-SWARM.md)**
+
 > **Native models — experimental.** embraOS can run
 > the conversational model on the
 > machine itself. The image carries llama.cpp's model server, and the first-boot wizard's
