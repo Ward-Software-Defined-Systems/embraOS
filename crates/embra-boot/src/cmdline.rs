@@ -422,8 +422,8 @@ impl Cmdline {
         wifi
     }
 
-    /// `embra.gpu=0`: no GPU module is loaded in this boot (NVIDIA's, xe;
-    /// `embra_boot::gpu`), the way out when one misbehaves on some card: the
+    /// `embra.gpu=0`: no GPU module is loaded in this boot (NVIDIA's, xe,
+    /// vmwgfx, amdgpu on aarch64; `embra_boot::gpu`), the way out when one misbehaves on some card: the
     /// display console then finds the card the firmware's framebuffer gives,
     /// or none. The last `1` or `0` wins, any other value is ignored, and
     /// without one the modules are loaded.
@@ -650,6 +650,17 @@ mod tests {
         assert!(!Cmdline::parse("embra.gpu=0").gpu_modules());
         assert!(Cmdline::parse("embra.gpu=0 embra.gpu=1").gpu_modules(), "the last word wins");
         assert!(Cmdline::parse("embra.gpu=off").gpu_modules(), "a value that is neither is ignored");
+        // The boot menu's list of knobs names it, with every module the
+        // build makes embrad's to load (buildroot/board/embraos/gpu.sh).
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+        let menu = std::fs::read_to_string(format!("{repo}buildroot/board/embraos/grub.cfg.in")).unwrap();
+        let line = menu.lines().find(|l| l.contains("echo \"  embra.gpu=0 ")).expect("the boot menu's list of knobs").to_lowercase();
+        let script = std::fs::read_to_string(format!("{repo}buildroot/board/embraos/gpu.sh")).unwrap();
+        let entries = script.lines().find_map(|l| l.strip_prefix("EMBRAOS_GPU_ENTRIES=\"")).expect("gpu.sh's modules").trim_end_matches('"');
+        assert_eq!(entries.split_whitespace().count(), 4, "{entries}");
+        for module in entries.split_whitespace() {
+            assert!(line.contains(module), "the boot menu's embra.gpu=0 does not name {module}: {line}");
+        }
     }
 
     #[test]
