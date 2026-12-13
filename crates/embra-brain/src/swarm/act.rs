@@ -666,7 +666,7 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
             said(match (on, was == Some(switch)) {
                 (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
                 (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",
-                (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and none can invite it until you open it (/swarm open) or invite them (/swarm form). /swarm shows where it stands.",
+                (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before can invite it. /swarm shows where it stands.",
                 (false, true) => "embraOS-Epoch-Swarm (experimental) is off already.",
                 (false, false) if mdns => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
                 (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
@@ -934,6 +934,9 @@ mod tests {
         assert!(rig.run(&hub, "").await.text.starts_with("embraOS-Epoch-Swarm (experimental) is off on this instance. /swarm on switches it on"));
         let on = rig.run(&hub, "on").await;
         assert!(!on.refused && on.text.starts_with("embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds"), "{}", on.text);
+        // As the lobby takes an invitation: from a machine it was paired
+        // with at any time, from another only while its operator opened it.
+        assert!(on.text.contains("until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before can invite it."), "{}", on.text);
         assert_eq!(embra_boot::swarm::read_settings(&rig.paths.settings), Ok(embra_boot::swarm::Switch::On));
         assert_eq!(rig.run(&hub, "on").await.text, "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.");
         let off = rig.run(&hub, "off").await;
