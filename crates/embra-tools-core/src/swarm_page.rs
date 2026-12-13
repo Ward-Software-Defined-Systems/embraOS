@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::swarm::{Doing, End, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, TaskState, This, VerdictView, VerdictWord, GOAL_MAX};
+use crate::swarm::{Doing, End, FrameView, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, TaskState, This, VerdictView, VerdictWord, GOAL_MAX};
 
 /// One form of `/swarm`, in fields: the body of the page's request
 /// (`POST /api/swarm`), which the web console reads and hands the brain
@@ -543,10 +543,54 @@ pub fn spelled(code: &str) -> String {
     code.chars().map(String::from).collect::<Vec<_>>().join(" ")
 }
 
+/// A list of an epoch's tab (the wire, the tasks), which the feed keeps
+/// oldest first, as the tab draws it: the newest `shown` of `rows`, the
+/// newest on top, so that a row that arrives goes on top; and how many
+/// earlier ones are not drawn, those past `shown` and the `dropped` the
+/// feed itself left out.
+pub fn newest_first<T>(rows: Vec<T>, shown: usize, dropped: u64) -> (Vec<T>, u64) {
+    let hidden = rows.len().saturating_sub(shown);
+    (rows.into_iter().skip(hidden).rev().collect(), hidden as u64 + dropped)
+}
+
+/// The frame as its tab draws it, newest first: its kinds of message by
+/// the number each was given when it was added, which a kind keeps in
+/// every later version of the frame (`embra_swarm::frame::numbered_after`,
+/// [`crate::swarm::kind_number`]), the highest on top, whatever order a
+/// version names them in; its shared terms, which have no number, in the
+/// reverse of the frame's own order.
+pub fn frame_newest_first(frame: &FrameView) -> FrameView {
+    let mut kinds = frame.kinds.clone();
+    kinds.sort_by_key(|kind| std::cmp::Reverse(kind.n));
+    FrameView { version: frame.version, terms: frame.terms.iter().rev().cloned().collect(), kinds }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::swarm::Text;
+    use crate::swarm::{FrameKind, FrameTerm, Text};
+
+    /// The tabs draw newest first: the wire's newest rows, the newest on
+    /// top, with a count of what is not drawn, and a row that arrives on
+    /// top; the frame's kinds by their number, the highest on top whatever
+    /// order the frame names them in, and its terms in the reverse of the
+    /// frame's order.
+    #[test]
+    fn the_wire_the_tasks_and_the_frame_are_drawn_newest_first() {
+        assert_eq!(newest_first(vec![1, 2, 3, 4, 5], 3, 0), (vec![5, 4, 3], 2));
+        assert_eq!(newest_first(vec![1, 2], 80, 7), (vec![2, 1], 7), "what the feed left out is counted");
+        assert_eq!(newest_first(Vec::<u8>::new(), 80, 0), (Vec::new(), 0));
+        let mut rows = vec![1, 2, 3];
+        rows.push(4);
+        assert_eq!(newest_first(rows, usize::MAX, 0).0.first(), Some(&4), "a row that arrives is drawn on top");
+        let kind = |n: u32, name: &str| FrameKind { n, name: name.into(), meaning: String::new(), by: 0, leader_only: false, answered: false, max_bytes: 0 };
+        let term = |name: &str| FrameTerm { name: name.into(), meaning: String::new(), by: 0 };
+        let frame = FrameView { version: 3, terms: vec![term("K7"), term("L2"), term("M1")], kinds: vec![kind(9, "audit-b"), kind(8, "challenge"), kind(10, "yield")] };
+        let drawn = frame_newest_first(&frame);
+        assert_eq!(drawn.version, 3);
+        assert_eq!(drawn.kinds.iter().map(|kind| kind.n).collect::<Vec<_>>(), [10, 9, 8]);
+        assert_eq!(drawn.terms.iter().map(|term| term.name.as_str()).collect::<Vec<_>>(), ["M1", "L2", "K7"]);
+    }
 
     fn can(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_string()).collect()

@@ -133,6 +133,28 @@ fn a_click_on_the_picture_focuses_a_members_card_and_goes_nowhere() {
     assert!(crate::theme_contract::CSS.contains(".sw-member:focus { outline: 2px solid var(--focus); outline-offset: 2px; }"));
 }
 
+/// The Wire, Tasks and Frame tabs draw newest first, through the page
+/// model's two functions (`swarm_page::newest_first`,
+/// `swarm_page::frame_newest_first`), which its tests hold to the order;
+/// what a tab does not draw is counted under its list; and the built-in
+/// kinds of message, which every epoch has from its start, come after the
+/// frame's own.
+#[test]
+fn the_wire_the_tasks_and_the_frame_are_listed_newest_first() {
+    let epoch = code(&sources().into_iter().find(|(name, _)| name == "swarm/epoch.rs").expect("the epoch's view").1);
+    assert!(epoch.contains("let (rows, hidden) = newest_first(rows, WIRE_SHOWN, dropped);"), "the wire");
+    assert!(epoch.contains("let (list, hidden) = newest_first(list, usize::MAX, dropped);"), "the tasks");
+    assert!(epoch.contains("Tab::Frame => frame_view(&frame_newest_first(&frame.get()), &members.get())"), "the frame");
+    for (list, count) in [("<ol class=\"sw-list sw-wire\">{rows.into_iter()", "earlier entries are not shown here"), ("<ul class=\"sw-list\">{list.into_iter()", "earlier tasks are not listed")] {
+        let (at_list, at_count) = (epoch.find(list).unwrap_or_else(|| panic!("{list}")), epoch.find(count).unwrap_or_else(|| panic!("{count}")));
+        assert!(at_list < at_count, "the count of what is not drawn is under the list: {count}");
+    }
+    let from = epoch.find("fn frame_view(").expect("the frame's view");
+    let frame = &epoch[from..from + epoch[from..].find("\n}\n").expect("its end")];
+    let (own, built_in) = (frame.find("frame.kinds.iter()").expect("the frame's kinds"), frame.find("BUILT_IN_KINDS.iter()").expect("the built-in kinds"));
+    assert!(own < built_in, "the built-in kinds come after the frame's own");
+}
+
 /// The page says what the service says of a lost epoch, of one taken
 /// back, and of a member whose certificate is not good by this machine's
 /// clock, in the words the page's model holds (`swarm_page`).

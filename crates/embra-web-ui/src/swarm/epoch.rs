@@ -4,16 +4,16 @@
 
 use embra_tools_core::swarm::{BUILT_IN_KINDS, Epoch as EpochFacts, FrameView, Link, Member, Phase, Role, Task, This, WireRow, kind_classes, kind_number};
 use embra_tools_core::swarm_page::{
-    Control, DATES_REFUSED, Layout, clock_word, controls, doing_word, end_word, expel_ask, link_word, may_expel, name_of, phase_word, role_word, span, taken_back_word, task_word, to_whom,
-    verdict_word,
+    Control, DATES_REFUSED, Layout, clock_word, controls, doing_word, end_word, expel_ask, frame_newest_first, link_word, may_expel, name_of, newest_first, phase_word, role_word, span,
+    taken_back_word, task_word, to_whom, verdict_word,
 };
 use leptos::prelude::*;
 
 use super::forming::{Charter, text_of};
 use super::{Act, Page};
 
-/// The entries the Wire tab draws: the newest. The page holds more, and
-/// says how many are not drawn.
+/// The entries the Wire tab draws: the newest, the newest on top. The page
+/// holds more, and says under them how many are not drawn.
 const WIRE_SHOWN: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,16 +119,15 @@ fn task_row(task: Task, members: &[Member]) -> impl IntoView + use<> {
     }
 }
 
+/// The frame as its tab shows it, newest first (`frame_newest_first`):
+/// the kinds of message the frame added, then the built-in ones every
+/// epoch has from its start; the shared terms.
 fn frame_view(frame: &FrameView, members: &[Member]) -> impl IntoView + use<> {
     view! {
         <div class="sw-frame">
             <p class="sw-dim">{format!("Version {}", frame.version)}</p>
             <h3>"Kinds of message"</h3>
             <ul class="sw-list">
-                <li class="sw-frame-row">
-                    <span class="sw-kinds">{BUILT_IN_KINDS.iter().map(|kind| kind_chip(kind, kind_number(kind, None))).collect_view()}</span>
-                    <span class="sw-dim">"Every epoch has these."</span>
-                </li>
                 {frame.kinds.iter().map(|kind| view! {
                     <li class="sw-frame-row">
                         {kind_chip(&kind.name, Some(kind.n))}
@@ -144,6 +143,10 @@ fn frame_view(frame: &FrameView, members: &[Member]) -> impl IntoView + use<> {
                         </span>
                     </li>
                 }).collect_view()}
+                <li class="sw-frame-row">
+                    <span class="sw-kinds">{BUILT_IN_KINDS.iter().map(|kind| kind_chip(kind, kind_number(kind, None))).collect_view()}</span>
+                    <span class="sw-dim">"Every epoch has these."</span>
+                </li>
             </ul>
             <h3>"Shared terms"</h3>
             {if frame.terms.is_empty() {
@@ -259,17 +262,17 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                             // The conversation is drawn beside this, once, and shown in this tab's place.
                             Tab::Talk => ().into_any(),
                             Tab::Members => view! { <super::stage::Stage />{member_cards} }.into_any(),
+                            // Newest first, each list: a row that arrives goes on top, and what is not drawn is counted under the list.
                             Tab::Wire => {
                                 let (rows, dropped) = wire.get();
                                 let members = members.get();
-                                let hidden = rows.len().saturating_sub(WIRE_SHOWN) as u64 + dropped;
                                 if rows.is_empty() {
                                     view! { <p class="sw-note">"Nothing has passed between the members yet."</p> }.into_any()
                                 } else {
-                                    let start = rows.len().saturating_sub(WIRE_SHOWN);
+                                    let (rows, hidden) = newest_first(rows, WIRE_SHOWN, dropped);
                                     view! {
+                                        <ol class="sw-list sw-wire">{rows.into_iter().map(|row| wire_row(row, &members)).collect_view()}</ol>
                                         {(hidden > 0).then(|| view! { <p class="sw-dim">{format!("{hidden} earlier entries are not shown here. The intelligence reads all of them with swarm_status.")}</p> })}
-                                        <ol class="sw-list sw-wire">{rows.into_iter().skip(start).map(|row| wire_row(row, &members)).collect_view()}</ol>
                                     }.into_any()
                                 }
                             }
@@ -279,13 +282,14 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                                 if list.is_empty() {
                                     view! { <p class="sw-note">"The leader has handed out no task that these entries tell of."</p> }.into_any()
                                 } else {
+                                    let (list, hidden) = newest_first(list, usize::MAX, dropped);
                                     view! {
-                                        {(dropped > 0).then(|| view! { <p class="sw-dim">{format!("{dropped} earlier tasks are not listed.")}</p> })}
                                         <ul class="sw-list">{list.into_iter().map(|task| task_row(task, &members)).collect_view()}</ul>
+                                        {(hidden > 0).then(|| view! { <p class="sw-dim">{format!("{hidden} earlier tasks are not listed.")}</p> })}
                                     }.into_any()
                                 }
                             }
-                            Tab::Frame => frame_view(&frame.get(), &members.get()).into_any(),
+                            Tab::Frame => frame_view(&frame_newest_first(&frame.get()), &members.get()).into_any(),
                             Tab::Charter => view! { <Charter open=true /> }.into_any(),
                         }}
                     </section>
