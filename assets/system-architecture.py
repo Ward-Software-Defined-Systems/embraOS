@@ -15,7 +15,7 @@ import os
 import subprocess
 
 OUT = os.path.dirname(os.path.abspath(__file__))
-W, H = 1200, 1228
+W, H = 1200, 1340
 SCALE = 2
 
 # ---------------------------------------------------------------- palette --
@@ -77,7 +77,7 @@ def arrow(points, label=None, label_at=None, dash=None, anchor="start", label_dy
             text(lx, ly + label_dy + 11.5, label2, size=9.6, fill="#bdbac4", anchor=anchor)
 
 # ------------------------------------------------------------------ canvas --
-emit(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="embraOS system architecture: the platforms it runs on, the UEFI firmware and GRUB with the two OS slots, the Linux kernel and embra-init, embrad as PID 1, the supervised services, and the web, display and serial consoles">')
+emit(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="embraOS system architecture: the platforms it runs on, the UEFI firmware and GRUB with the two OS slots, the Linux kernel and embra-init, embrad as PID 1, the supervised services and the swarm service, and the web, display and serial consoles">')
 emit('<defs>'
      '<radialGradient id="glow" cx="50%" cy="0%" r="70%"><stop offset="0" stop-color="#2a1a10" stop-opacity="0.9"/><stop offset="1" stop-color="#0a0a0f" stop-opacity="0"/></radialGradient>'
      f'<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="{ARROW}"/></marker>'
@@ -111,13 +111,13 @@ text(884, 125, "every boot, until /web-token rotate makes a new one", size=9.8, 
 text(884, 138, "the first visit sets a cookie · 401 without either", size=9.8, fill=DETAIL)
 
 # ------------------------------------------------------------ services band --
-band(40, 172, 1120, 512, "Services · one glibc binary each · supervised by embrad")
+band(40, 172, 1120, 598, "Services · one glibc binary each · supervised by embrad")
 # row A
 box(60, 200, 420, 72, "embra-web", [
     "web console server · TLS certificate minted by trustd at every start",
     "/ws/terminal PTY bridge · /ws/chat · /ws/activity · /ws/tools · /api/*",
     "serves embra-web-ui at /embraOS · the token, then the console passphrase",
-], WEB, order=5, port="HTTPS :3345")
+], WEB, order=5, port="HTTPS :3345 · :3346")
 box(520, 200, 340, 72, "embra-console", [
     "conversational TUI (ratatui over crossterm)",
     "the PTY child of embra-web, or service ⑤ in its place",
@@ -153,7 +153,7 @@ box(420, 428, 308, 86, "embra-guardian · in-process", [
     "egress policy and secrets host-side · replicant check +",
     "operator approval · built by the in-OS Rust toolchain",
 ], GUARD, size=9.6, lead=11.6)
-box(880, 400, 280, 148, "Outside the OS", [
+box(880, 400, 280, 160, "Outside the OS", [
     "reached through any card, wired or Wi-Fi:",
     "AI providers · Anthropic, Gemini,",
     "Ollama, LM Studio (local or remote)",
@@ -164,6 +164,7 @@ box(880, 400, 280, 148, "Outside the OS", [
     "a time server · SNTP, asked by embrad",
     "Guardian egress: https and wss only,",
     "address classes, egress allow <host>",
+    "the swarm: other instances on the segment",
 ], DIM, dash="3 3", size=9.8, lead=11.6)
 # row D
 box(60, 560, 320, 98, "wardsondb", [
@@ -183,27 +184,28 @@ box(450, 560, 290, 98, "embra-trustd", [
 box(880, 200, 280, 188, "Also in the workspace", [
     "embra-web-ui · Leptos/WASM, built with Trunk,",
     "embedded in embra-web, runs in the browser",
-    "embra-common · tonic codegen of proto/",
-    "(common, trust, brain, apid)",
+    "embra-common · proto/ codegen · the services' TLS",
     "embra-tools-core · embra-tool-macro (the registry)",
+    "embra-swarm · the swarm's protocol (experimental)",
     "embra-init · the initramfs /init (below)",
     "embra-boot · the boot contract: the kernel line,",
     "partitions by GPT name, grubenv, the release stamp,",
     "the boot status, the network's and clock's records,",
     "the web token, the console login, disk encryption,",
     "native models, the PDF readers' paths, the licence,",
-    "the GPU modules, a GPU's figures, a VM's GPU asked",
+    "the GPUs, the swarm's and mDNS's contracts",
     "embra-update · backups, restores, signed releases,",
     "the installer, disk encryption, DATA's growth, models",
-    "wardsondb · vendored fork, reached over REST only",
+    "wardsondb · vendored fork, over HTTPS with a key",
 ], KERNEL, size=9.6, lead=10.2)
-box(880, 560, 280, 110, "Writable mounts", [
+box(880, 572, 280, 122, "Writable mounts", [
     "the root filesystem is a slot's read-only SquashFS",
     "/embra/state ← STATE: soul.sha256, keys (0600), CA",
     "drop-ins, imported-intelligence/, update-source,",
     "network/, native-model/, swarm/, web-console/",
     "(the token), last-known-time, license-acceptance",
-    "/embra/data ← DATA: WardSONDB, backups, models",
+    "/embra/data ← DATA: WardSONDB, backups, models,",
+    "native-model-cache/ (a GPU's shaders), swarm/",
     "/embra/workspace: the one place the tools write",
 ], SLAB, size=9.6, lead=11.2)
 
@@ -216,14 +218,14 @@ arrow([(780, 142), (780, 199)], "ttyS0 | ttyAMA0", (788, 172))
 # web ↔ console over the PTY
 arrow([(480, 236), (519, 236)], "PTY", (500, 230), anchor="middle")
 # web / console → apid
-arrow([(300, 272), (300, 307)], "gRPC TLS :50000 · chat, sessions, stop, media, the activity and tool-call feeds", (312, 293))
+arrow([(300, 272), (300, 307)], "gRPC TLS :50000 · chat, sessions, stop, media, status, both feeds, /swarm", (312, 293))
 arrow([(690, 272), (690, 307)], "gRPC TLS :50000 · Converse", (702, 293))
 # apid → brain
 arrow([(300, 364), (300, 399)], "gRPC TLS :50002 · every brain RPC", (312, 385))
 # brain → the model server, on loopback
 arrow([(124, 399), (124, 385)], "HTTP :8091", (132, 396), label_dy=0)
 # apid → trustd, routed right of the brain
-arrow([(720, 336), (800, 336), (800, 609), (741, 609)], "gRPC TLS :50001", (806, 548), anchor="start", label_dy=0)
+arrow([(720, 336), (800, 336), (800, 609), (741, 609)], "gRPC TLS :50001", (794, 548), anchor="end", label_dy=0)
 # brain → wardsondb
 arrow([(230, 524), (230, 559)], "HTTPS :8090 · soul, memory, knowledge graph, sessions, schedules, tool definitions", (242, 545))
 # trustd → wardsondb
@@ -235,6 +237,14 @@ arrow([(60, 250), (48, 250), (48, 675), (560, 675), (560, 659)], "GenerateCertif
 arrow([(740, 450), (879, 450)], "HTTPS · WSS out", (810, 445), anchor="middle", dash="2 3")
 text(810, 462, "providers · tools · Guardian", size=9.0, fill="#bdbac4", anchor="middle")
 
+# the swarm service: no service of the supervisor's, kept by embrad while the
+# swarm or mDNS is on (experimental); its callers are written in, not drawn
+box(60, 694, 580, 64, "embra-swarmd", [
+    "embraOS-Epoch-Swarm and mDNS (experimental) · kept by embrad while either is on",
+    "bus UDP :3346 (239.255.33.46 · ff12::8000:3346) · links TLS :3347 · mDNS UDP :5353",
+    "its store on DATA · its own user · asked by the brain and by the swarm page's feed",
+], SLAB, port="gRPC TLS :50003", dash="5 3", size=9.4, lead=11.0)
+
 # ------------------------------------------------------------------ slabs --
 def slab(y, h, title, color, lines, order_note=None):
     rect(60, y, 1100, h, BOX, color, rx=8)
@@ -244,10 +254,10 @@ def slab(y, h, title, color, lines, order_note=None):
 
 # The four slabs stack with a 24 px gap for the connector's label; a slab is
 # 35 px to its first line and 12.6 px a line after it.
-Y_EMBRAD, H_EMBRAD = 712, 146
+Y_EMBRAD, H_EMBRAD = 798, 159
 Y_KERNEL, H_KERNEL = Y_EMBRAD + H_EMBRAD + 24, 95
 Y_GRUB, H_GRUB = Y_KERNEL + H_KERNEL + 24, 82
-Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 84
+Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 97
 assert Y_HOST + H_HOST + 37 == H, "the canvas ends 37 px under the last slab"
 
 slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB, [
@@ -256,9 +266,10 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "before the services: their ports given to no client · CA certificates merged · DATA grown to the end of its disk · a trial boot (embra.trial=1) snapshots STATE and DATA and is confirmed once every service is healthy",
     "embra.mode=update|backup|restore|install|encrypt|passphrase runs embra-update on both consoles in place of the services: an update, a snapshot, a restore, the installer, the disk's encryption, its passphrase",
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
-    "/network: a card's own address, the machine's name, the time servers and the Wi-Fi networks, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
+    "/network: a card's own address, the machine's name, the time servers, the Wi-Fi networks and mDNS, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
     "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
     "native models (experimental): one llama-server on 127.0.0.1:8091 while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
+    "the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · before any service: a token for each, made at every boot · the database's and the backups' directories root's alone",
     "a stop — /reboot now (SIGTERM, a restart) or /reboot halt (SIGUSR2, a power-off): the services stopped in reverse order, every other process ended, the workspace, DATA and STATE unmounted",
 ])
 slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initramfs /init = embra-init", KERNEL, [
@@ -276,14 +287,15 @@ slab(Y_GRUB, H_GRUB, "UEFI firmware · GRUB 2.12 on the EFI System Partition · 
 ])
 slab(Y_HOST, H_HOST, "Where it runs · one disk, converted or installed", QEMU, [
     "QEMU (run-qemu.sh, run-qemu-aarch64.sh): kvm | hvf · -m 4G · the firmware on pflash (EMBRA_BOOT=uefi, default) | -kernel + -initrd (direct) · -serial mon:stdio · EMBRA_VNC=1 gives the VM a display",
-    "-nic user: hostfwd 3345 → every host interface, 8443 → the host's loopback · QEMU's DHCP leases 10.0.2.15 · a bridged or a real NIC answers on 3345 and 8443; every other port listens on loopback alone",
+    "-nic user: hostfwd 3345, 3346, 3347 → every host interface, 8443 → the host's loopback · QEMU's DHCP leases 10.0.2.15 · every other port listens on loopback alone",
+    "a bridged or a real NIC answers on 3345, 3346 and 8443; on 3347 and UDP 3346 while the swarm is on, UDP 5353 while mDNS is on · EMBRA_INSTANCE=n moves every forward up by 100 × n",
     "hypervisors: vmware/embraos.ova and .vmdk (ESXi, Fusion) · hyper-v/embraos.vhdx (generation 2) · parallels/embraos.vmx with its VMDK · any of them, and bare metal: embraos.iso as a DVD or a USB stick",
     "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 4 GiB each, an xz SquashFS · state ext4 256 MiB · data ext4 4 GiB, grown at boot · both LUKS2 when encrypted",
 ])
 # embrad → trustd (the soul gate)
 arrow([(660, Y_EMBRAD), (660, 659)], "VerifySoul at boot", (668, 690), label_dy=0)
 # slab connectors on the right
-arrow([(1120, Y_EMBRAD), (1120, 685)], "starts ① → ⑦ · restarts any exit", (1108, Y_EMBRAD - 9), anchor="end", label_dy=0)
+arrow([(1120, Y_EMBRAD), (1120, 771)], "starts ① → ⑦ · restarts any exit", (1108, Y_EMBRAD - 9), anchor="end", label_dy=0)
 arrow([(1120, Y_KERNEL), (1120, Y_EMBRAD + H_EMBRAD + 1)], "exec /sbin/embrad after chroot", (1108, Y_KERNEL - 7), anchor="end", label_dy=0)
 arrow([(1120, Y_GRUB), (1120, Y_KERNEL + H_KERNEL + 1)], "linux + three initrds from the slot's SquashFS", (1108, Y_GRUB - 7), anchor="end", label_dy=0)
 arrow([(1120, Y_HOST), (1120, Y_GRUB + H_GRUB + 1)], "the firmware · the disk", (1108, Y_HOST - 7), anchor="end", label_dy=0)

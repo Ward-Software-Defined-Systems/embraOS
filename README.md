@@ -44,7 +44,7 @@
 > hypervisors, processors and devices embraOS runs on, and which of them it has been
 > run on, is in [docs/VALIDATION-STATUS.md](docs/VALIDATION-STATUS.md).
 
-Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself (Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
+Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself, and through embraOS-Epoch-Swarm, several instances working toward one goal for the life of an epoch (both Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
 > **Native models — experimental.** embraOS can run
 > the conversational model on the
@@ -102,8 +102,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > **`Qwen3.8-27b`** — both dense, so 27B means 27B active. The preferred pick is
 > `Qwen3.8-27b` at BF16 on Ollama, `qwen3.8:27b-mlx-bf16`. Experiment freely with
 > others; these are the confirmed two. The native models that run on the machine
-> itself (above) are four-bit conversions that run on its GPU or its processor, two of
-> them far smaller, and are not among them. This is about the
+> itself (above) run on its GPU or its processor and are not among them: four-bit
+> conversions, two of them far smaller, and Qwen3.8 27B at BF16, as Qwen stores its weights. This is about the
 > **conversational** model only: the knowledge graph's semantic search uses a separate,
 > much smaller sentence-embedding model that ships inside the image and runs in-process —
 > nothing to pull, configure or pay for, whichever backend you pick, and it stays local
@@ -175,7 +175,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 
 On first boot, a six-phase guided setup (`crates/embra-brain/src/learning/mod.rs::LearningPhase`) collects an operator-provided name, identity, values, and initial toolset — or imports a pre-built intelligence from an `Imported_Intelligence/*.graph.json` file, offered after the user-profile phase. Approval transforms what was collected into a canonical IDENTITY+SOUL knowledge graph (`{format:"graph.v1", name, nodes, edges}`), serializes it with `serde_json::to_string_pretty`, writes it to `soul.invariant` in WardSONDB, and writes its SHA-256 hash to `/embra/state/soul.sha256`. `embra-trustd` recomputes that hash on every subsequent boot and HALTs the system on mismatch (first boot is allowed; instances sealed before the graph representation keep verifying their flat soul byte-identically).
 
-After setup, embraOS runs as a supervised service stack: a Rust PID-1 init (`embrad`) brings up WardSONDB, the trust daemon, the API gateway, the brain, and a UI (HTTPS console at `:3345` by default, serial TUI under `EMBRA_TUI=1`). The brain routes through one of five LLM backends (Anthropic Claude, Google Gemini, Ollama, LM Studio, or a native model on the machine itself, which is experimental) via a neutral provider abstraction. Session history, the cross-session knowledge graph, and Guardian dynamic-tool definitions all live in WardSONDB; disconnect and reconnect, and the session resumes from where it stopped with a briefing on what changed.
+After setup, embraOS runs as a supervised service stack: a Rust PID-1 init (`embrad`) brings up the trust daemon, WardSONDB, the API gateway, the brain, and a UI (HTTPS console at `:3345` by default with the swarm page at `:3346`, serial TUI under `EMBRA_TUI=1`), and keeps the swarm service while the swarm or mDNS is on (experimental). The brain routes through one of five LLM backends (Anthropic Claude, Google Gemini, Ollama, LM Studio, or a native model on the machine itself, which is experimental) via a neutral provider abstraction. Session history, the cross-session knowledge graph, and Guardian dynamic-tool definitions all live in WardSONDB; disconnect and reconnect, and the session resumes from where it stopped with a briefing on what changed.
 
 ---
 
@@ -236,7 +236,7 @@ The runtime services that implement those layers:
 |---|---|---|
 | `wardsondb` | 8090 | Rust JSON document database. Holds soul, memory, knowledge graph, sessions, schedules, and Guardian tool definitions. |
 | `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y; the certificates a browser or another machine verifies 1y, the services' own on loopback 1970 to 9999). |
-| `embra-apid` | 50000 / 8443 | gRPC + REST gateway, proxies brain RPCs. |
+| `embra-apid` | 50000 / 8443 | gRPC gateway over TLS that proxies brain RPCs for the web console and the console alone, checked by their certificates in the handshake; REST on 8443 answers `/health` alone. |
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 125 tools, session manager, knowledge graph, Learning Mode. |
 | `embra-web` | 3345, 3346 | HTTPS web console (default UI), and on its second port the swarm page (embraOS-Epoch-Swarm, experimental); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
 | `embra-swarmd` | 3346/udp, 3347, 5353/udp, 50003 | The swarm service (embraOS-Epoch-Swarm, experimental), kept by embrad while the operator has the swarm or mDNS switched on: a multicast group a family on which instances find each other, TLS links between the members of an epoch over IPv4 or IPv6 link-local addresses, mDNS (the machine's name under `.local`, its web console and swarm page by DNS-SD), and a loopback gRPC for the brain, the web console and embrad. Off by default. |
