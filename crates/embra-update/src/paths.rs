@@ -10,6 +10,12 @@ pub const BACKUPS_DIR: &str = "/embra/data/backups";
 pub const DATABASE_DIR: &str = "wardsondb";
 /// The workspace under DATA (bind-mounted at /embra/workspace in the OS).
 pub const WORKSPACE_DIR: &str = "workspace";
+/// What a snapshot takes of DATA: the database's directory and the
+/// workspace. Everything else at DATA's root is the machine's own and is
+/// left out, by name in the snapshot's record: the backups themselves, the
+/// native models' files, what the model server compiled, an epoch's files,
+/// the filesystem's own `lost+found`.
+pub const DATA_TAKEN: [&str; 2] = [DATABASE_DIR, WORKSPACE_DIR];
 /// WardSONDB's engine marker under its directory.
 pub const ENGINE_MARKER: &str = ".engine";
 /// The Guardian's build tree under the workspace: left out, except the

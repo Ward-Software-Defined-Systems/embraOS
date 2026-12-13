@@ -221,7 +221,7 @@ pub fn plan(roots: &Roots) -> Result<Plan> {
     walk(&state, Path::new("state"), &state_excluded, &mut plan)?;
     let data = roots.data();
     plan.entries.push(Entry { archive: PathBuf::from("data"), source: data.clone(), kind: Kind::Dir });
-    for sub in [DATABASE_DIR, WORKSPACE_DIR] {
+    for sub in DATA_TAKEN {
         let dir = data.join(sub);
         if !dir.is_dir() {
             continue;
@@ -235,6 +235,24 @@ pub fn plan(roots: &Roots) -> Result<Plan> {
         }
     }
     Ok(plan)
+}
+
+/// What a snapshot leaves out of DATA, by name and sorted: every entry at
+/// its root but [`DATA_TAKEN`], whatever it is. Read when the record is
+/// written, so the backups' own directory is among them on the first
+/// snapshot as well.
+fn data_left_out(data: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(data)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !DATA_TAKEN.contains(&name.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
 }
 
 /// The free-space rule: what the snapshot needs plus the reserve.
@@ -476,12 +494,14 @@ pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Relea
         bytes_uncompressed: plan.bytes,
         bytes_archive,
         sha256,
-        excluded: vec![
+        excluded: [
             format!("state/{{{}}}", STATE_EXCLUDED.join(",")),
             format!("data/{WORKSPACE_DIR}/{GUARDIAN_TARGET} (except {GUARDIAN_ARTIFACTS}/*.wasm)"),
             format!("data/{WORKSPACE_DIR}/{GUARDIAN_CARGO_HOME}"),
-            "data/backups".to_string(),
-        ],
+        ]
+        .into_iter()
+        .chain(data_left_out(&roots.data()).into_iter().map(|name| format!("data/{name}")))
+        .collect(),
         skipped: plan.skipped.clone(),
         created_by: "embra-update".to_string(),
         staging: staging.map(str::to_string),
@@ -1076,6 +1096,42 @@ mod tests {
         assert!(!state_excluded(Path::new("pki/web-console")));
         assert!(!state_excluded(Path::new("pki/halt_reason")));
         assert!(!state_excluded(Path::new("soul.sha256")));
+    }
+
+    /// The record names what the snapshot left out of DATA: every entry at
+    /// its root but the database's directory and the workspace, the backups
+    /// themselves among them, and nothing the snapshot holds.
+    #[test]
+    fn a_backups_record_names_everything_it_left_out_of_data() {
+        let roots = temp_roots("left-out");
+        populate(&roots);
+        let d = roots.data();
+        for dir in ["models", "native-model-cache", "swarm/1f2e3d4c", "lost+found"] {
+            fs::create_dir_all(d.join(dir)).unwrap();
+        }
+        fs::write(d.join("stray.bin"), "x").unwrap();
+        let mut out = Vec::new();
+        let record = match create(&roots, "manual", "manual", Some(&release("fjall")), None, &mut out).unwrap() {
+            CreateOutcome::Created(r) => *r,
+            CreateOutcome::Refused(m) => panic!("refused: {m}"),
+        };
+        let of_data: Vec<&str> = record
+            .excluded
+            .iter()
+            .filter_map(|x| x.strip_prefix("data/"))
+            .filter(|x| !x.starts_with(&format!("{WORKSPACE_DIR}/")))
+            .collect();
+        assert_eq!(of_data, ["backups", "lost+found", "models", "native-model-cache", "stray.bin", "swarm"]);
+        // What the archive holds of DATA is the two it takes.
+        let mut ar = tar::Archive::new(GzDecoder::new(File::open(roots.backups.join(&record.name).join(ARCHIVE)).unwrap()));
+        let held: std::collections::BTreeSet<String> = ar
+            .entries()
+            .unwrap()
+            .filter_map(|e| e.unwrap().path().unwrap().to_string_lossy().strip_prefix("data/").map(|rest| rest.split('/').next().unwrap_or_default().to_string()))
+            .filter(|top| !top.is_empty())
+            .collect();
+        assert_eq!(held, std::collections::BTreeSet::from(DATA_TAKEN.map(String::from)));
+        fs::remove_dir_all(&roots.parent).unwrap();
     }
 
     /// The epoch a machine is in is the machine's own (embraOS-Epoch-Swarm,
