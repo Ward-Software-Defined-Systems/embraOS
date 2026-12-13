@@ -912,7 +912,7 @@ fn get_memory_usage_mb() -> Option<u64> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_status",
-    description = "Report system status: version, the running kernel, uptime, soul status, memory usage, a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), and a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe) and `provider_gateway` (its URL and whether requests go through it). Read-only; the operator changes the network with /network."
+    description = "Report system status: version, the running kernel, uptime, soul status, memory usage, a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software) and `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role). Read-only; the operator changes the network with /network."
 )]
 pub struct SystemStatusArgs {}
 
@@ -1539,6 +1539,33 @@ mod native_args_tests {
         let halted = native_model_report(&machine.native).unwrap();
         assert_eq!((halted.gpu, halted.server.as_str()), (None, "not loaded: the model server is halted"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every block `system_status` returns is named in its description, the
+    /// model's one account of the JSON it reads: a field added to
+    /// `SystemStatus` and left out of it is a block the model is never told
+    /// of. Five are named in words, every other in backticks.
+    #[test]
+    fn the_description_names_every_block_the_status_returns() {
+        let description = crate::tools::registry::REGISTRY["system_status"].description;
+        let body = include_str!("status.rs")
+            .split("pub struct SystemStatus {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("the struct's body");
+        let fields: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix("pub ")).filter_map(|l| l.split(':').next()).collect();
+        assert_eq!(fields.len(), 20, "{fields:?}");
+        const IN_WORDS: &[(&str, &str)] = &[
+            ("version", "version"),
+            ("kernel", "the running kernel"),
+            ("uptime_seconds", "uptime"),
+            ("memory_usage_mb", "memory usage"),
+            ("soul_status", "soul status"),
+        ];
+        for field in fields {
+            let named = IN_WORDS.iter().find(|(f, _)| *f == field).map_or(format!("`{field}`"), |(_, words)| words.to_string());
+            assert!(description.contains(&named), "system_status's description does not name {field} ({named})");
+        }
     }
 }
 
