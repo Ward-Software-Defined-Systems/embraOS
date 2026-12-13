@@ -89,6 +89,11 @@ pub(crate) struct NetEnv {
     /// How long `system_status` waits for a card's supplicant to say what
     /// the card is on.
     pub(crate) status_wait: std::time::Duration,
+    /// The addresses the machine's cards hold, read as the web console
+    /// reads them when it asks the trust service for its certificate
+    /// (`names::addresses`): an address with no lease of embrad's (an IPv6
+    /// address a router announced) is on the certificate all the same.
+    pub(crate) addresses: fn(&NetEnv) -> Vec<std::net::IpAddr>,
 }
 
 impl NetEnv {
@@ -109,6 +114,7 @@ impl NetEnv {
             scan_wait: std::time::Duration::from_secs(12),
             answer_wait: std::time::Duration::from_secs(3),
             status_wait: crate::network_wifi::STATUS_WAIT,
+            addresses: |_| names::addresses(),
         }
     }
 
@@ -211,12 +217,12 @@ fn name_words(env: &NetEnv, settings: &Settings, leases: &[Lease]) -> String {
 }
 
 /// The web console's certificate: the names it carries, by the rule the
-/// trust service mints with (`names::leaf_names`), and where its CA is had.
-/// A browser that imported the CA opens the console without a warning at
-/// each of the names.
-fn certificate_lines(env: &NetEnv, settings: &Settings, leases: &[Lease]) -> String {
+/// trust service mints with (`names::leaf_names`) over the addresses the
+/// web console asks it for, and where its CA is had. A browser that
+/// imported the CA opens the console without a warning at each of the names.
+fn certificate_lines(env: &NetEnv, settings: &Settings) -> String {
     let hostname = env.kernel_hostname();
-    let addresses: Vec<std::net::IpAddr> = leases.iter().filter_map(|l| l.ip.parse().ok()).collect();
+    let addresses = (env.addresses)(env);
     let local = settings.mdns.then(|| local_name(env, settings)).flatten();
     let mut out = String::new();
     match CaSet::read(&env.pki) {
@@ -387,7 +393,7 @@ fn show(env: &NetEnv) -> Reply {
     text.push_str(&format!("  Resolvers: {}\n", if resolvers.is_empty() { "none".to_string() } else { resolvers.join(" ") }));
     text.push_str(&time_lines(env, &settings, &leases));
     text.push_str(&mdns_line(env, &settings));
-    text.push_str(&certificate_lines(env, &settings, &leases));
+    text.push_str(&certificate_lines(env, &settings));
     for line in refused {
         text.push_str(&format!("  A line of the settings file was not accepted: {line}\n"));
     }
@@ -646,6 +652,12 @@ mod tests {
             scan_wait: std::time::Duration::from_millis(20),
             answer_wait: std::time::Duration::from_secs(3),
             status_wait: crate::network_wifi::STATUS_WAIT,
+            // The cards' addresses: the file `addresses` beside embrad's records, one a line.
+            addresses: |env| {
+                std::fs::read_to_string(env.net_dir.join("addresses"))
+                    .map(|text| text.lines().filter_map(|l| l.trim().parse().ok()).collect())
+                    .unwrap_or_default()
+            },
         };
         (root, env)
     }
@@ -899,24 +911,44 @@ mod tests {
         std::fs::create_dir_all(&env.pki).unwrap();
         std::fs::write(env.pki.join(names::CA_NAMES_FILE), "set=private.v1\n").unwrap();
         std::fs::write(&env.hostname, "embraos\n").unwrap();
-        std::fs::write(net_lease::lease_path(&env.net_dir, "eth0"), "interface=eth0\nip=192.168.1.42\nmask=24\nmetric=102\nsource=dhcp\n").unwrap();
-        assert!(answer("", &env).text.contains(&format!("  Certificate: the web console's names are localhost, embraos, 127.0.0.1, ::1, 192.168.1.42\n{ca_line}")));
+        std::fs::write(net_lease::lease_path(&env.net_dir, "eth0"), "interface=eth0\nip=10.0.2.42\nmask=24\nmetric=102\nsource=dhcp\n").unwrap();
+        std::fs::write(env.net_dir.join("addresses"), "127.0.0.1\n10.0.2.42\n::1\n").unwrap();
+        assert!(answer("", &env).text.contains(&format!("  Certificate: the web console's names are localhost, embraos, 127.0.0.1, ::1, 10.0.2.42\n{ca_line}")));
         // A name a DHCP server assigned is the machine's and is not on the certificate; the way to put it there is said.
         std::fs::write(&env.hostname, "node-7\n").unwrap();
         let shown = answer("", &env).text;
-        assert!(shown.contains("  Certificate: the web console's names are localhost, 127.0.0.1, ::1, 192.168.1.42\n             node-7 is not among them: a DHCP server assigned it. /network hostname node-7 makes it this machine's own name and the certificate's.\n"), "{shown}");
+        assert!(shown.contains("  Certificate: the web console's names are localhost, 127.0.0.1, ::1, 10.0.2.42\n             node-7 is not among them: a DHCP server assigned it. /network hostname node-7 makes it this machine's own name and the certificate's.\n"), "{shown}");
         // Setting it says what happens to the CA, when the CA has to change.
         let stored = answer("hostname node-7", &env).text;
         assert!(stored.ends_with("its CA is issued again to admit the name, so a browser that imported the CA imports it once more (/api/ca.crt)."), "{stored}");
         // The trust service issued it again: the name is on the certificate, and setting it again changes no CA.
         std::fs::write(env.pki.join(names::CA_NAMES_FILE), "set=private.v1\nhostname=node-7\n").unwrap();
-        assert!(answer("", &env).text.contains("  Certificate: the web console's names are localhost, node-7, 127.0.0.1, ::1, 192.168.1.42\n  Its CA"));
+        assert!(answer("", &env).text.contains("  Certificate: the web console's names are localhost, node-7, 127.0.0.1, ::1, 10.0.2.42\n  Its CA"));
         assert!(answer("hostname node-7", &env).text.ends_with("The web console's certificate names it within a few seconds."));
         // A CA from before the limits admits any name, and a public address is on no certificate.
         std::fs::write(env.pki.join(names::CA_NAMES_FILE), "set=none\n").unwrap();
         std::fs::write(net_lease::lease_path(&env.net_dir, "eth1"), "interface=eth1\nip=203.0.113.7\nmask=24\nmetric=103\nsource=dhcp\n").unwrap();
-        assert!(answer("", &env).text.contains("  Certificate: the web console's names are localhost, node-7, 127.0.0.1, ::1, 192.168.1.42\n  Its CA"));
+        std::fs::write(env.net_dir.join("addresses"), "127.0.0.1\n10.0.2.42\n203.0.113.7\n::1\n").unwrap();
+        assert!(answer("", &env).text.contains("  Certificate: the web console's names are localhost, node-7, 127.0.0.1, ::1, 10.0.2.42\n  Its CA"));
         assert!(answer("hostname axiom", &env).text.ends_with("The web console's certificate names it within a few seconds."));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The certificate's line names the addresses the cards hold, as the web
+    /// console asks the trust service for them, and not embrad's leases: an
+    /// address a router announced, which no lease records, is on the
+    /// certificate and on the line; a lease whose address no card holds any
+    /// more is on neither; a link-local address is on neither.
+    #[test]
+    fn the_certificate_line_names_the_addresses_the_cards_hold() {
+        let (root, env) = machine("certificate-addresses");
+        std::fs::create_dir_all(&env.pki).unwrap();
+        std::fs::write(env.pki.join(names::CA_NAMES_FILE), "set=private.v1\n").unwrap();
+        std::fs::write(&env.hostname, "embraos\n").unwrap();
+        std::fs::write(net_lease::lease_path(&env.net_dir, "eth1"), "interface=eth1\nip=10.0.2.99\nmask=24\nmetric=103\nsource=dhcp\n").unwrap();
+        std::fs::write(env.net_dir.join("addresses"), "127.0.0.1\n10.0.2.15\n::1\nfd12:3456:789a::5\nfe80::200:5eff:fe00:5301\n").unwrap();
+        let shown = answer("", &env).text;
+        assert!(shown.contains("  Certificate: the web console's names are localhost, embraos, 127.0.0.1, ::1, 10.0.2.15, fd12:3456:789a::5\n"), "{shown}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
