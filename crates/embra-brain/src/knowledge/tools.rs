@@ -1277,40 +1277,36 @@ pub async fn knowledge_update(params: &str, db: &WardsonDbClient, config: &Syste
     )
 }
 
-/// `knowledge_traverse <collection>:<id> [depth [edge_types] [min_weight]]`
-pub async fn knowledge_traverse(
-    params: &str,
-    db: &WardsonDbClient,
-    config: &SystemConfig,
-) -> String {
-    // Tokenize by whitespace, first token = collection:id
-    let mut toks = params.split_whitespace();
-    let Some(start) = toks.next() else {
-        return "Error: usage knowledge_traverse <collection>:<id> [depth [edge_types] [min_weight]]".into();
-    };
-    let Some((start_coll, start_id)) = start.split_once(':') else {
-        return "Error: start must be <collection>:<id>".into();
-    };
+/// What `knowledge_traverse` is asked. Each argument is taken as the tool
+/// was given it, whatever the others are: a filter of edge types or a
+/// lowest weight without a depth applies at the configured depth.
+#[derive(Debug, PartialEq)]
+pub struct TraverseAsk {
+    pub start_collection: String,
+    pub start_id: String,
+    pub depth: Option<u32>,
+    pub edge_types: Option<Vec<EdgeType>>,
+    pub min_weight: Option<f64>,
+}
+
+/// The edge types a CSV names, each trimmed; none when it names none.
+/// `parse_lossy`: operators can filter on free-form identity relations
+/// (e.g. `has_trait`) — the built-in types still parse to their variants.
+fn edge_types_of(csv: &str) -> Option<Vec<EdgeType>> {
+    let parsed: Vec<EdgeType> = csv.split(',').filter_map(EdgeType::parse_lossy).collect();
+    if parsed.is_empty() { None } else { Some(parsed) }
+}
+
+/// `knowledge_traverse`: a breadth-first walk from one node.
+pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: &SystemConfig) -> String {
+    let TraverseAsk { start_collection: start_coll, start_id, depth, edge_types, min_weight } = ask;
 
     // Validate start node exists — distinguishes "not found" from "no edges"
-    if db.read(start_coll, start_id).await.is_err() {
+    if db.read(&start_coll, &start_id).await.is_err() {
         return format!("Error: Node {}:{} not found", start_coll, start_id);
     }
 
-    let depth: u32 = toks.next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(config.kg_max_traversal_depth);
-
-    // parse_lossy: operators can filter on free-form identity relations
-    // (e.g. `has_trait`) — the built-in types still parse to their variants.
-    let edge_types: Option<Vec<EdgeType>> = toks.next().and_then(|s| {
-        let parsed: Vec<EdgeType> = s.split(',')
-            .filter_map(EdgeType::parse_lossy)
-            .collect();
-        if parsed.is_empty() { None } else { Some(parsed) }
-    });
-
-    let min_weight: Option<f64> = toks.next().and_then(|s| s.parse().ok());
+    let depth = depth.unwrap_or(config.kg_max_traversal_depth);
 
     // Prefetch the promoted-node collections (7ms for the whole set) so the
     // BFS resolves node docs in memory; entries hit the point-read fallback.
@@ -1406,36 +1402,34 @@ pub(crate) fn candidates_line(stats: &RetrievalStats) -> String {
     line
 }
 
-/// `knowledge_query <query_text> [| <max_results> [| <categories_csv>]]`
+/// `knowledge_query`: the text is looked for whole, whatever it holds;
+/// `max_results` and `categories` are each taken as given, with or without
+/// the other.
 pub async fn knowledge_query(
-    params: &str,
+    query: &str,
+    max_results: Option<u32>,
+    categories: Option<&str>,
     db: &WardsonDbClient,
     session_name: &str,
     config: &SystemConfig,
 ) -> String {
-    // Pipe-delimited: query_text | max_results | categories_csv
-    let parts: Vec<&str> = params.splitn(3, '|').map(|s| s.trim()).collect();
-    let query_text = parts.first().copied().unwrap_or("").trim();
+    let query_text = query.trim();
     if query_text.is_empty() {
-        return "Error: usage knowledge_query <query_text> [| <max_results> [| <categories_csv>]]".into();
+        return "Error: the query is empty: knowledge_query needs the text to look for".into();
     }
 
-    let max_results: usize = parts
-        .get(1)
-        .and_then(|s| if s.is_empty() { None } else { s.parse::<usize>().ok() })
-        .map(|n| n.clamp(1, 100))
-        .unwrap_or(20);
+    let max_results: usize = max_results.map(|n| (n as usize).clamp(1, 100)).unwrap_or(20);
 
+    let categories = categories.map(str::trim).filter(|csv| !csv.is_empty());
     // Retrieve more than max_results before category filtering so filtering
     // doesn't starve the output. Cap at 100 internally.
-    let retrieve_n = if parts.get(2).map(|s| !s.is_empty()).unwrap_or(false) {
+    let retrieve_n = if categories.is_some() {
         (max_results * 3).clamp(20, 100)
     } else {
         max_results
     };
 
-    let category_filter: Option<Vec<SemanticCategory>> = parts.get(2).and_then(|csv| {
-        if csv.is_empty() { return None; }
+    let category_filter: Option<Vec<SemanticCategory>> = categories.and_then(|csv| {
         let cats: Vec<SemanticCategory> = csv.split(',')
             .filter_map(|c| SemanticCategory::from_str(c.trim()))
             .collect();
@@ -3798,19 +3792,19 @@ pub struct KnowledgeTraverseArgs {
 }
 
 impl KnowledgeTraverseArgs {
-    pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let mut parts = vec![format!("{}:{}", self.start_collection, self.start_id)];
-        if let Some(d) = self.depth {
-            parts.push(d.to_string());
-            if let Some(t) = self.edge_types {
-                parts.push(t);
-                if let Some(w) = self.min_weight {
-                    parts.push(w.to_string());
-                }
-            }
+    /// The arguments as given, none of them dropped for want of another.
+    fn ask(self) -> TraverseAsk {
+        TraverseAsk {
+            start_collection: self.start_collection,
+            start_id: self.start_id,
+            depth: self.depth,
+            edge_types: self.edge_types.as_deref().and_then(edge_types_of),
+            min_weight: self.min_weight,
         }
-        let param = parts.join(" ");
-        Ok(knowledge_traverse(&param, ctx.db, ctx.config).await)
+    }
+
+    pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
+        Ok(knowledge_traverse(self.ask(), ctx.db, ctx.config).await)
     }
 }
 
@@ -3829,21 +3823,7 @@ pub struct KnowledgeQueryArgs {
 
 impl KnowledgeQueryArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let mut parts = vec![self.query];
-        match (self.max_results, self.categories) {
-            (Some(m), Some(c)) => {
-                parts.push(m.to_string());
-                parts.push(c);
-            }
-            (Some(m), None) => parts.push(m.to_string()),
-            (None, Some(c)) => {
-                parts.push(String::new()); // empty max_results slot
-                parts.push(c);
-            }
-            (None, None) => {}
-        }
-        let param = parts.join(" | ");
-        Ok(knowledge_query(&param, ctx.db, ctx.session_name, ctx.config).await)
+        Ok(knowledge_query(&self.query, self.max_results, self.categories.as_deref(), ctx.db, ctx.session_name, ctx.config).await)
     }
 }
 
@@ -4946,5 +4926,76 @@ mod query_result_line_tests {
             query_result_line(2, &r, " — superseded by memory.semantic:n2"),
             "2. [memory.semantic:n1] the clone lives in repos/ (score: 0.62) — superseded by memory.semantic:n2\n   Source: direct_query\n\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    //! The typed arguments of `knowledge_traverse` and `knowledge_query`
+    //! reach the walk and the retrieval as the tool was given them: none is
+    //! dropped for want of another, and no text is cut at a character.
+    use super::{knowledge_query, EdgeType, KnowledgeTraverseArgs, TraverseAsk};
+    use crate::config::SystemConfig;
+    use crate::db::WardsonDbClient;
+
+    // Deserialized, not a struct literal: see `learning::phases` tests.
+    fn config() -> SystemConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "Embra",
+            "api_key": "k",
+            "timezone": "UTC",
+            "deployment_mode": "phase1",
+            "created_at": "",
+            "version": "test"
+        }))
+        .expect("minimal config deserializes")
+    }
+
+    fn traverse(depth: Option<u32>, edge_types: Option<&str>, min_weight: Option<f64>) -> TraverseAsk {
+        KnowledgeTraverseArgs {
+            start_collection: "memory.semantic".into(),
+            start_id: "n1".into(),
+            depth,
+            edge_types: edge_types.map(str::to_string),
+            min_weight,
+        }
+        .ask()
+    }
+
+    #[test]
+    fn knowledge_traverse_takes_each_argument_as_given_whatever_the_others_are() {
+        let both = Some(vec![EdgeType::TagOverlap, EdgeType::DerivedFrom]);
+        // A filter and a lowest weight without a depth: both apply.
+        assert_eq!(
+            traverse(None, Some("tag_overlap,derived_from"), Some(0.5)),
+            TraverseAsk {
+                start_collection: "memory.semantic".into(),
+                start_id: "n1".into(),
+                depth: None,
+                edge_types: both.clone(),
+                min_weight: Some(0.5),
+            }
+        );
+        // A lowest weight without a filter.
+        let ask = traverse(Some(2), None, Some(0.3));
+        assert_eq!((ask.depth, ask.edge_types, ask.min_weight), (Some(2), None, Some(0.3)));
+        // A space after a comma keeps every type, and the weight beside them.
+        let ask = traverse(None, Some("tag_overlap, derived_from"), Some(0.7));
+        assert_eq!((ask.edge_types, ask.min_weight), (both, Some(0.7)));
+        // A list that names nothing filters nothing; a relation of the
+        // identity graph is kept as it is named.
+        assert_eq!(traverse(None, Some(" , "), None).edge_types, None);
+        assert_eq!(traverse(None, Some("has_trait"), None).edge_types, Some(vec![EdgeType::Other("has_trait".into())]));
+    }
+
+    /// The client points nowhere: every read fails, and the answer still
+    /// names the text the retrieval was given.
+    #[tokio::test]
+    async fn knowledge_query_looks_for_its_whole_text_a_bar_in_it_included() {
+        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
+        let out = knowledge_query("deploy | rollback plan", None, Some("decision"), &db, "s", &config()).await;
+        assert!(out.starts_with("Knowledge query: \"deploy | rollback plan\" (0 results)"), "{out}");
+        let out = knowledge_query("  ", Some(5), None, &db, "s", &config()).await;
+        assert!(out.starts_with("Error: the query is empty"), "{out}");
     }
 }
