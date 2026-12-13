@@ -601,6 +601,13 @@ fn to_publish(last: Option<&Status>, mut status: Status, now: u64) -> Option<Sta
     Some(status)
 }
 
+/// What embrad's log says right before it asks a server without its key
+/// (`refuses_without_key`): the server logs that request as `Invalid API
+/// Key`, and this line says beside it that the request is embrad's check,
+/// made once a server answers, and no other process's: the brain sends the
+/// key with every request.
+pub(crate) const KEYLESS_CHECK_LINE: &str = "native model: asking the model server for /props without its key, which it must refuse: its log says \"Invalid API Key\" for this request, embrad's check that the key is in force";
+
 /// Whether the server refuses a request that carries no key: `GET /props`,
 /// which llama.cpp answers only with the key once the model is loaded.
 /// `Some(true)` for 401, `Some(false)` for an answer, `None` without one.
@@ -879,6 +886,7 @@ impl Keeper {
                     // server that answers one is ended, and the next start
                     // has a new key; one that does not say yet is asked at
                     // the next look.
+                    info!("{KEYLESS_CHECK_LINE}");
                     match refuses_without_key(&self.paths.host, self.paths.port).await {
                         Some(true) => {}
                         None => return,
@@ -1820,6 +1828,20 @@ mod tests {
         assert_eq!(status.state, ServiceState::Unavailable);
         assert!(status.reason.starts_with("the model server's key could not be written (") && status.reason.ends_with("it is not started"), "{}", status.reason);
         assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written where the link leads");
+    }
+
+    /// embrad says in its own log, right before it, that the one request
+    /// without the key is its check, so that the server's `Invalid API Key`
+    /// for it has its explanation beside it.
+    #[test]
+    fn the_keyless_check_is_said_in_embrads_log_right_before_it_is_made() {
+        let source = include_str!("native_model.rs");
+        let at = source.find("match refuses_without_key(&self.paths.host, self.paths.port).await").expect("the check");
+        let said = source[..at].rfind("info!(\"{KEYLESS_CHECK_LINE}\");").expect("the line before it");
+        assert!(source[said..at].lines().count() <= 2, "said right before the check");
+        for words in ["/props", "without its key", "Invalid API Key", "embrad's check"] {
+            assert!(KEYLESS_CHECK_LINE.contains(words), "{words}");
+        }
     }
 
     /// A server that answers a request without its key is ended, the status
