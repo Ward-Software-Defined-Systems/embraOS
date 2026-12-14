@@ -152,6 +152,10 @@ struct Inner {
     turn_frame: Option<wire::Frame>,
     /// An epoch that is to be formed here, whose frame is not drafted yet.
     kickoff: Option<Kickoff>,
+    /// Since when an epoch is formed here (wall clock, ms): from the kickoff
+    /// taken until the service is handed it, or nothing was formed. The
+    /// service is told, for the page.
+    forming: Option<u64>,
     /// A charter that is before this instance's soul, and not judged yet.
     to_judge: Option<wire::CharterBefore>,
     /// The soul's judgment of the charter before this instance: the
@@ -215,6 +219,7 @@ impl Hub {
                 sent: Vec::new(),
                 turn_frame: None,
                 kickoff: None,
+                forming: None,
                 to_judge: None,
                 clearance: None,
                 open: None,
@@ -605,14 +610,28 @@ impl Hub {
     /// An epoch is to be formed here: whoever runs the brain's own turns
     /// has its frame drafted, then forms it. `false`: one is being drafted
     /// already, and this one is not taken.
-    pub(crate) fn kick_off(&self, kickoff: Kickoff) -> bool {
+    pub(crate) fn kick_off(&self, kickoff: Kickoff, at_ms: u64) -> bool {
         let mut inner = self.lock();
-        if inner.kickoff.is_some() || inner.drafted.is_some() {
+        if inner.forming.is_some() || inner.kickoff.is_some() || inner.drafted.is_some() {
             return false;
         }
         inner.kickoff = Some(kickoff);
+        inner.forming = Some(at_ms);
         self.stir.notify_waiters();
         true
+    }
+
+    /// Since when an epoch is formed here and not handed to the service
+    /// yet: its frame is drafted, or waits to be.
+    pub(crate) fn forming(&self) -> Option<u64> {
+        self.lock().forming
+    }
+
+    /// The forming here is over: the service was handed the epoch, or
+    /// nothing was formed.
+    pub(crate) fn formed(&self) {
+        self.lock().forming = None;
+        self.stir.notify_waiters();
     }
 
     /// The epoch to form, taken by whoever has its frame drafted.

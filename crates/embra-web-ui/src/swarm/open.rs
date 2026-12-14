@@ -3,7 +3,7 @@
 //! heard on the network with the form an epoch is formed with.
 
 use embra_tools_core::swarm::{Peer, This};
-use embra_tools_core::swarm_page::{Ask, Control, Form, controls, form_ask, invitable, peer_word, short_id};
+use embra_tools_core::swarm_page::{Ask, Control, Form, controls, form_ask, invitable, peer_word, short_id, span};
 use leptos::prelude::*;
 
 use super::{Act, Page};
@@ -93,8 +93,9 @@ pub fn ThisCard(this: Memo<This>) -> impl IntoView {
     }
 }
 
-/// One machine that is heard.
-fn peer_row(peer: Peer, machines: RwSignal<Vec<String>>) -> impl IntoView {
+/// One machine that is heard. `held`: an epoch is being formed, and the
+/// form takes nothing more.
+fn peer_row(peer: Peer, machines: RwSignal<Vec<String>>, held: Signal<bool>) -> impl IntoView {
     let id = StoredValue::new(peer.id.clone());
     let named = move || machines.with(|machines| id.with_value(|id| machines.contains(id)));
     let may = invitable(peer.standing);
@@ -119,7 +120,7 @@ fn peer_row(peer: Peer, machines: RwSignal<Vec<String>>) -> impl IntoView {
             </div>
             <div class="sw-peer-state">
                 <span class="sw-state">{peer_word(peer.standing)}</span>
-                <button type="button" class="btn" prop:disabled={!may} aria-pressed=move || named().to_string() on:click=toggle>
+                <button type="button" class="btn" prop:disabled=move || !may || held.get() aria-pressed=move || named().to_string() on:click=toggle>
                     {move || if named() { "Named for the epoch" } else { "Name for the epoch" }}
                 </button>
             </div>
@@ -138,6 +139,11 @@ pub fn Open() -> impl IntoView {
 
     let super::FormFields { name, goal, bound, machines, address, judge } = page.form;
     let lacks = RwSignal::new(None::<&'static str>);
+    // Since when the brain forms an epoch and drafts its frame (0: none):
+    // the form takes nothing then, and gives way to what is being done.
+    let since = Memo::new(move |_| page.with(|feed| feed.state.this.forming_since_ms).unwrap_or(0));
+    let drafting = move || since.get() > 0;
+    let held = Signal::derive(move || page.busy.get() || drafting());
 
     // A machine that is named and heard no longer keeps its place: the
     // brain says so if it is still away when the epoch is formed.
@@ -174,6 +180,7 @@ pub fn Open() -> impl IntoView {
     };
 
     view! {
+        <div class:sw-epoch=drafting>
         <div class="sw-cols">
             <div class="sw-col">
                 <ThisCard this=this />
@@ -194,7 +201,7 @@ pub fn Open() -> impl IntoView {
                             </p>
                         }.into_any()
                     } else {
-                        view! { <ul class="sw-list">{peers.get().into_iter().map(|peer| peer_row(peer, machines)).collect_view()}</ul> }.into_any()
+                        view! { <ul class="sw-list">{peers.get().into_iter().map(|peer| peer_row(peer, machines, held)).collect_view()}</ul> }.into_any()
                     }}
                     <div class="sw-acts">
                         {move || controls(&can.get(), embra_tools_core::swarm::Phase::Idle, embra_tools_core::swarm::Role::None).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}
@@ -202,7 +209,17 @@ pub fn Open() -> impl IntoView {
                 </section>
             </div>
             <div class="sw-col">
-                <form class="sw-card sw-form" on:submit=move |e: leptos::ev::SubmitEvent| {
+                // While the frame is drafted: what is being done, and for how long.
+                {move || drafting().then(|| view! {
+                    <section class="sw-card sw-drafting" role="status">
+                        <h2>"This instance forms an epoch"</h2>
+                        <p class="sw-lead">"Its intelligence drafts the epoch's frame, in a turn shown in the conversation beside this and on every console."</p>
+                        // Its own text: the clock moves this line and nothing beside it.
+                        <p class="sw-standing">"Drafting for "{move || span(page.now_ms(), since.get()).unwrap_or_else(|| "a moment".to_string())}"."</p>
+                        <p class="sw-hint">"When the turn ends, the machines named are called and this instance's soul judges the charter. Stopping the turn forms nothing: the stop in the conversation, or Esc or /stop at a console."</p>
+                    </section>
+                })}
+                <form class="sw-card sw-form" class:sw-hidden=drafting on:submit=move |e: leptos::ev::SubmitEvent| {
                     e.prevent_default();
                     submit();
                 }>
@@ -210,19 +227,19 @@ pub fn Open() -> impl IntoView {
                     <p class="sw-note">"This instance leads it. Its intelligence drafts the epoch's first frame, each machine named is called, and each joins only after its own soul's judgment of the charter."</p>
                     <label class="sw-field">
                         <span>"Name (one word)"</span>
-                        <input type="text" autocomplete="off" spellcheck="false" maxlength="64" prop:value=move || name.get() on:input=move |e| name.set(event_target_value(&e)) />
+                        <input type="text" autocomplete="off" spellcheck="false" maxlength="64" prop:disabled=held prop:value=move || name.get() on:input=move |e| name.set(event_target_value(&e)) />
                     </label>
                     <label class="sw-field">
                         <span>"Goal"</span>
-                        <textarea rows="4" maxlength="2000" prop:value=move || goal.get() on:input=move |e| goal.set(event_target_value(&e))></textarea>
+                        <textarea rows="4" maxlength="2000" prop:disabled=held prop:value=move || goal.get() on:input=move |e| goal.set(event_target_value(&e))></textarea>
                     </label>
                     <div class="sw-field">
                         <span id="sw-bound-label">"Bound: swarm turns an hour, for each instance"</span>
                         <div class="sw-stepper">
-                            <button type="button" class="btn" aria-label="One fewer" on:click=move |_| step(-1)>"\u{2212}"</button>
+                            <button type="button" class="btn" aria-label="One fewer" prop:disabled=held on:click=move |_| step(-1)>"\u{2212}"</button>
                             <input type="text" inputmode="numeric" autocomplete="off" aria-labelledby="sw-bound-label" maxlength="6"
-                                prop:value=move || bound.get() on:input=move |e| bound.set(event_target_value(&e)) />
-                            <button type="button" class="btn" aria-label="One more" on:click=move |_| step(1)>"+"</button>
+                                prop:disabled=held prop:value=move || bound.get() on:input=move |e| bound.set(event_target_value(&e)) />
+                            <button type="button" class="btn" aria-label="One more" prop:disabled=held on:click=move |_| step(1)>"+"</button>
                         </div>
                         <p class="sw-hint">"Nothing is filled in: the number is yours. Work past it waits for the next free slot."</p>
                     </div>
@@ -240,9 +257,9 @@ pub fn Open() -> impl IntoView {
                                         view! {
                                             <li>
                                                 <span class="sw-order-name">{label}</span>
-                                                <button type="button" class="btn ghost" prop:disabled={at == 0} on:click=move |_| swap(at.saturating_sub(1))>"Earlier"</button>
-                                                <button type="button" class="btn ghost" prop:disabled={at + 1 == count} on:click=move |_| swap((at + 1).min(count - 1))>"Later"</button>
-                                                <button type="button" class="btn ghost" on:click=move |_| machines.update(|machines| { machines.remove(at); })>"Remove"</button>
+                                                <button type="button" class="btn ghost" prop:disabled=move || at == 0 || held.get() on:click=move |_| swap(at.saturating_sub(1))>"Earlier"</button>
+                                                <button type="button" class="btn ghost" prop:disabled=move || at + 1 == count || held.get() on:click=move |_| swap((at + 1).min(count - 1))>"Later"</button>
+                                                <button type="button" class="btn ghost" prop:disabled=held on:click=move |_| machines.update(|machines| { machines.remove(at); })>"Remove"</button>
                                             </li>
                                         }
                                     }).collect_view()}
@@ -252,19 +269,19 @@ pub fn Open() -> impl IntoView {
                         <div class="sw-inline">
                             <input type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="192.0.2.17, 192.0.2.17:3400, 2001:db8::17, fe80::…%eth1 or orrery.local"
                                 aria-label="The address, or the name under .local, of a machine that is not heard"
-                                prop:value=move || address.get() on:input=move |e| address.set(event_target_value(&e))
+                                prop:disabled=held prop:value=move || address.get() on:input=move |e| address.set(event_target_value(&e))
                                 on:keydown=move |e: leptos::ev::KeyboardEvent| {
                                     if e.key() == "Enter" {
                                         e.prevent_default();
                                         add_address();
                                     }
                                 } />
-                            <button type="button" class="btn" on:click=move |_| add_address()>"Name it"</button>
+                            <button type="button" class="btn" prop:disabled=held on:click=move |_| add_address()>"Name it"</button>
                         </div>
                     </div>
                     {move || lacks.get().map(|what| view! { <p class="sw-bad" role="alert">{what}</p> })}
                     <div class="sw-acts">
-                        <button type="submit" class="btn" prop:disabled=move || page.busy.get()>"Form the epoch"</button>
+                        <button type="submit" class="btn" prop:disabled=held>"Form the epoch"</button>
                     </div>
                 </form>
                 <section class="sw-card sw-settings">
@@ -302,6 +319,9 @@ pub fn Open() -> impl IntoView {
                     </div>
                 </section>
             </div>
+        </div>
+        // The turn that drafts the frame, as every console shows it.
+        {move || drafting().then(|| view! { <div class="sw-col sw-col-pane"><crate::chat::ChatPane reading=false /></div> })}
         </div>
     }
 }

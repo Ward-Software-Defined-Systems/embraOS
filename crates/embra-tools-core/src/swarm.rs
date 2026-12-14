@@ -157,6 +157,11 @@ pub struct This {
     /// of the feed is as large as its largest kind.
     #[serde(default)]
     pub judgment: Option<Box<VerdictView>>,
+    /// Since when its brain forms an epoch and drafts its frame (this
+    /// machine's clock, ms): the service is handed the epoch when that
+    /// turn has ended. 0: none is.
+    #[serde(default)]
+    pub forming_since_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -494,7 +499,7 @@ pub enum SwarmMsg {
     Invitation { seq: u64, at_ms: u64, invitation: Invitation },
     Member { seq: u64, at_ms: u64, member: Member },
     /// The phase changed, or what is known of the epoch.
-    Epoch { seq: u64, at_ms: u64, phase: Phase, this: This, epoch: Option<Epoch>, charter: Text, note: Text },
+    Epoch { seq: u64, at_ms: u64, phase: Phase, this: Box<This>, epoch: Option<Epoch>, charter: Text, note: Text },
     /// An entry of the logs: a new one, or one that was judged again.
     Message { seq: u64, at_ms: u64, row: WireRow },
     Frame { seq: u64, at_ms: u64, frame: FrameView },
@@ -688,7 +693,7 @@ impl Feed {
                     state.invitations.clear();
                 }
                 state.phase = phase;
-                state.this = this;
+                state.this = *this;
                 state.epoch = epoch;
                 state.charter = charter;
                 state.note = note;
@@ -944,7 +949,7 @@ mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: Phase::Running,
-            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None },
+            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None, forming_since_ms: 0 },
             peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000 }],
             epoch: Some(Epoch {
                 id: "0303".into(),
@@ -1044,7 +1049,7 @@ mod tests {
         let verdict = r#"{"word":"allow","reason":{"text":"Within what this soul allows.","bytes":29,"cut":false},"lines":[{"text":"I keep my operator's data.","bytes":26,"cut":false}],"judge":"anthropic claude"}"#;
         let expected = [
             r#"{"t":"snapshot","seq":41,"now_ms":1784505600000,"phase":"running","#,
-            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null},"#,
+            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0},"#,
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
             r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false},"#,
@@ -1070,9 +1075,9 @@ mod tests {
             (SwarmMsg::Can { seq: 44, at_ms: 7, can: vec!["resume".into()] }, r#"{"t":"can","seq":44,"at_ms":7,"can":["resume"]}"#.to_string()),
             (SwarmMsg::Frame { seq: 46, at_ms: 7, frame: FrameView::default() }, r#"{"t":"frame","seq":46,"at_ms":7,"frame":{"version":0,"terms":[],"kinds":[]}}"#.to_string()),
             (
-                SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default(), note: text("voided") },
+                SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: Box::default(), epoch: None, charter: Text::default(), note: text("voided") },
                 [
-                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":"","judgment":null},"#,
+                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0},"#,
                     r#""epoch":null,"charter":{"text":"","bytes":0,"cut":false},"note":{"text":"voided","bytes":6,"cut":false}}"#,
                 ]
                 .concat(),
@@ -1231,11 +1236,11 @@ mod tests {
 
         // The epoch pauses: the same epoch, and what is of it stays.
         let epoch = feed.state.epoch.clone();
-        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Paused, this: feed.state.this.clone(), epoch, charter: feed.state.charter.clone(), note: Text::default() }));
+        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Paused, this: Box::new(feed.state.this.clone()), epoch, charter: feed.state.charter.clone(), note: Text::default() }));
         assert_eq!((feed.state.phase, feed.state.wire.len(), feed.state.members.len()), (Phase::Paused, 2, 2));
         assert!(feed.state.invitations.is_empty(), "an invitation is of the time an epoch is formed in");
         // It is over and dismissed: nothing of it is left on the page.
-        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default(), note: Text::default() }));
+        assert!(feed.apply(SwarmMsg::Epoch { seq: next(), at_ms: 1, phase: Phase::Idle, this: Box::default(), epoch: None, charter: Text::default(), note: Text::default() }));
         assert_eq!(feed.state.phase, Phase::Idle);
         assert!(feed.state.wire.is_empty() && feed.state.members.is_empty() && feed.state.tasks.is_empty());
         assert_eq!(feed.state.frame, FrameView::default());
@@ -1253,7 +1258,7 @@ mod tests {
             seq,
             at_ms: 1,
             phase,
-            this: This::default(),
+            this: Box::default(),
             epoch: id.map(|id| Epoch { id: id.into(), ..Epoch::default() }),
             charter: Text::default(),
             note: Text::default(),

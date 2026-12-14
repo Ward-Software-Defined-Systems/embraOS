@@ -246,7 +246,7 @@ impl World {
         let mut member =
             Member::new(self.sealed.clone(), identity, self.nodes[node].disk.clone(), &self.nodes[node].acked, self.nodes[node].lost, Box::new(FakeTrust), Box::new(entropy));
         if self.nodes[node].brain {
-            member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }));
+            member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }));
         }
         // A start takes up what its store kept of what is settled.
         let mut outs = Vec::new();
@@ -293,7 +293,7 @@ impl World {
     pub(crate) fn set_brain(&mut self, node: usize, attached: bool) {
         self.nodes[node].brain = attached;
         if let Some(member) = self.nodes[node].member.as_mut() {
-            member.set_brain(attached.then_some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }));
+            member.set_brain(attached.then_some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }));
         }
     }
 

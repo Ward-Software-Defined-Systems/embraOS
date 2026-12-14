@@ -66,6 +66,9 @@ pub struct BrainReport {
     pub state: BrainState,
     pub paused: bool,
     pub turns_this_hour: u32,
+    /// Since when it forms an epoch and drafts its frame (its wall clock,
+    /// ms): this service is handed the epoch when that is done. 0: none.
+    pub forming_since_ms: u64,
 }
 
 /// What is to be done.

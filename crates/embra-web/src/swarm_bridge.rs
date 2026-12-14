@@ -129,6 +129,7 @@ fn this(this: Option<wire::ThisMachine>, here: &Here) -> This {
         held: this.held,
         lost: epoch_id(&this.lost_epoch),
         judgment: verdict(this.judgment.map(|judgment| *judgment)).map(Box::new),
+        forming_since_ms: this.forming_since_ms,
     }
 }
 
@@ -413,7 +414,7 @@ pub fn event_msg(event: wire::WatchEvent, here: &dyn Fn() -> Here) -> Option<Swa
         Change::Member(row) => SwarmMsg::Member { seq, at_ms, member: member(row) },
         Change::Epoch(change) => {
             let (record, text) = charter(&change.charter);
-            SwarmMsg::Epoch { seq, at_ms, phase: phase(change.phase), this: this(change.this, &here()), epoch: epoch(change.epoch, record.as_ref()), charter: text, note: shown(&change.note, REASON_MAX) }
+            SwarmMsg::Epoch { seq, at_ms, phase: phase(change.phase), this: Box::new(this(change.this, &here())), epoch: epoch(change.epoch, record.as_ref()), charter: text, note: shown(&change.note, REASON_MAX) }
         }
         Change::Entry(entry) => SwarmMsg::Message { seq, at_ms, row: row(entry)? },
         Change::Frame(new) => SwarmMsg::Frame { seq, at_ms, frame: frame(new) },
@@ -497,7 +498,7 @@ pub(crate) mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: wire::Phase::Running as i32,
-            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347, lost_epoch: Vec::new(), judgment: None }),
+            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347, lost_epoch: Vec::new(), judgment: None, forming_since_ms: 0 }),
             peers: vec![wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500 }],
             epoch: Some(wire::EpochInfo {
                 id: charter.epoch_id.clone(),
@@ -574,7 +575,7 @@ pub(crate) mod tests {
     fn a_snapshot_of_the_service_is_the_pages_snapshot() {
         let page = snapshot_of(running());
         assert_eq!((page.seq, page.now_ms, page.phase), (41, 1_784_505_600_000, Phase::Running));
-        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None });
+        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None, forming_since_ms: 0 });
         assert_eq!(page.peers, [Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500 }]);
         let epoch = page.epoch.as_ref().unwrap();
         assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.term, epoch.bound), ("3f9a1c2e77b0", "atlas", 0, &[0, 1, 2][..], 1, 12));
@@ -597,6 +598,9 @@ pub(crate) mod tests {
         // The forming instance's own judgment, and one that could not be had, with its reason.
         let mut own = running();
         own.this.as_mut().unwrap().judgment = Some(Box::new(wire::Clearance { verdict: wire::Verdict::NotHad as i32, rationale: "the provider did not answer".into(), ..Default::default() }));
+        let mut forming = running();
+        forming.this.as_mut().unwrap().forming_since_ms = 1_784_505_590_000;
+        assert_eq!(snapshot_of(forming).this.forming_since_ms, 1_784_505_590_000, "the page is told since when an epoch is being formed here");
         let judgment = snapshot_of(own).this.judgment.unwrap();
         assert_eq!((judgment.word, judgment.reason.text.as_str(), judgment.judge.as_str()), (VerdictWord::NotHad, "the provider did not answer", ""));
         let verdict = page.members[1].verdict.as_ref().unwrap();

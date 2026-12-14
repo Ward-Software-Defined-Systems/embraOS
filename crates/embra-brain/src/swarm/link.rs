@@ -139,7 +139,7 @@ fn hello(env: &Env, me: &Me, open: Option<&str>) -> wire::BrainUp {
 /// What the loop says of the brain on its stream, when it changed.
 fn report(hub: &Hub) -> wire::BrainReport {
     let (used, _) = hub.turns(std::time::Instant::now());
-    wire::BrainReport { state: if hub.in_turn() { wire::BrainState::Turn } else { wire::BrainState::Idle } as i32, paused: hub.paused_here(), turns_this_hour: used }
+    wire::BrainReport { state: if hub.in_turn() { wire::BrainState::Turn } else { wire::BrainState::Idle } as i32, paused: hub.paused_here(), turns_this_hour: used, forming_since_ms: hub.forming().unwrap_or(0) }
 }
 
 /// The brain's own client configuration for the swarm service's loopback:
@@ -456,7 +456,12 @@ mod tests {
 
         // The brain's own state is said when it changes.
         until(&hub, &service, "the first report", || !service.reports().is_empty()).await;
-        assert_eq!(service.reports()[0], wire::BrainReport { state: wire::BrainState::Idle as i32, paused: false, turns_this_hour: 0 });
+        assert_eq!(service.reports()[0], wire::BrainReport { state: wire::BrainState::Idle as i32, paused: false, turns_this_hour: 0, forming_since_ms: 0 });
+        // An epoch formed here is said from its kickoff until it is handed over.
+        assert!(hub.kick_off(crate::swarm::hub::Kickoff { name: "survey".into(), goal: "Map the three archives.".into(), bound: 12 }, 1_784_505_600_000));
+        until(&hub, &service, "the forming is reported", || service.reports().last().is_some_and(|report| report.forming_since_ms == 1_784_505_600_000)).await;
+        hub.formed();
+        until(&hub, &service, "its end is reported", || service.reports().last().is_some_and(|report| report.forming_since_ms == 0)).await;
         hub.set_paused_here(true);
         until(&hub, &service, "the pause is reported", || service.reports().last().is_some_and(|report| report.paused)).await;
         hub.set_in_turn(true);

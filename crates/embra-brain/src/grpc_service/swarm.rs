@@ -129,7 +129,7 @@ impl Desk<'_> {
             "The epoch \"{}\" is formed in two steps. First the intelligence drafts its frame, in a turn every console is shown. Then the machines named are called, and this instance's soul judges the charter. /stop during that turn forms nothing.",
             texts::shown(&name, 64)
         );
-        if !self.hub.kick_off(Kickoff { name, goal, bound }) {
+        if !self.hub.kick_off(Kickoff { name, goal, bound }, now_ms()) {
             return Reply::refusal("Not run: /swarm form. The frame of an epoch is being drafted here already: its turn is shown on every console.");
         }
         Reply::said(said)
@@ -1491,19 +1491,33 @@ impl Runner {
         hub.begin_draft();
         let said = self.turn(&job, row, cfg.as_ref()).await;
         let frame = hub.end_draft();
-        let not_formed = |why: String| Reply::refusal(format!("The epoch \"{name}\" is not formed: {why}"));
-        let reply = match job.report() {
-            None => not_formed(format!("the turn that drafts its frame could not be run. {}", act::sentence(said.as_deref().unwrap_or("no reason was given")))),
+        let why_not = match job.report() {
+            None => Some(format!("the turn that drafts its frame could not be run. {}", act::sentence(said.as_deref().unwrap_or("no reason was given")))),
             Some(report) => match report.outcome {
-                TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => not_formed("the turn that drafts its frame was stopped.".to_string()),
-                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => not_formed("a model call of the turn that drafts its frame failed. /swarm form forms it again.".to_string()),
-                _ => {
-                    let drafted = frame.is_some();
-                    let reply = act::form(&Deps { hub: &hub, db: &self.mover.db, paths: &self.paths }, &kickoff.name, &kickoff.goal, kickoff.bound, frame).await;
-                    if drafted || reply.refused { reply } else { Reply::said(format!("The intelligence drafted no frame: the epoch begins without terms or kinds of its own. {}", reply.text)) }
-                }
+                TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => Some("the turn that drafts its frame was stopped.".to_string()),
+                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => Some("a model call of the turn that drafts its frame failed. /swarm form forms it again.".to_string()),
+                _ => None,
             },
         };
+        let reply = match &why_not {
+            Some(why) => Reply::refusal(format!("The epoch \"{name}\" is not formed: {why}")),
+            None => {
+                let drafted = frame.is_some();
+                let reply = act::form(&Deps { hub: &hub, db: &self.mover.db, paths: &self.paths }, &kickoff.name, &kickoff.goal, kickoff.bound, frame).await;
+                if drafted || reply.refused { reply } else { Reply::said(format!("The intelligence drafted no frame: the epoch begins without terms or kinds of its own. {}", reply.text)) }
+            }
+        };
+        // Nothing was formed: the service keeps why as the note of what was
+        // last formed here, which the page shows where its form is.
+        if reply.refused
+            && let Some(link) = hub.link()
+        {
+            let why = why_not.unwrap_or_else(|| reply.text.strip_prefix("Not run: /swarm form. ").unwrap_or(&reply.text).to_string());
+            if let Err(fault) = link.control(wire::ControlRequest { control: Some(wire::control_request::Control::NotFormed(why)) }).await {
+                warn!("swarm: the service was not told why nothing was formed: {fault}");
+            }
+        }
+        hub.formed();
         info!(target: "swarm", epoch = %name, formed = !reply.refused, "an epoch's frame was drafted");
         self.mover.bus.notice(if reply.refused { SystemMessageType::Warning } else { SystemMessageType::Info }, reply.text);
     }
@@ -3368,6 +3382,7 @@ mod tests {
             (false, "The epoch \"survey\" is formed in two steps. First the intelligence drafts its frame, in a turn every console is shown. Then the machines named are called, and this instance's soul judges the charter. /stop during that turn forms nothing.")
         );
         assert!(formed(&brain).is_empty(), "nothing is formed before the frame is drafted");
+        assert!(brain.hub.forming().is_some(), "the epoch is being formed: the page is told since when");
 
         let frame = json!({"terms": [{"term": "K7", "meaning": "The seventh archive."}], "kinds": []}).to_string();
         model.script.then(calls("", "swarm_send", json!({"kind": "frame", "body": frame}))).then(says("The frame names K7."));
@@ -3386,6 +3401,8 @@ mod tests {
         let drafted = formed[0].frame.clone().expect("the frame the turn drafted");
         assert_eq!((drafted.terms.len(), drafted.terms[0].term.as_str()), (1, "K7"));
         assert!(!brain.hub.drafting() && brain.hub.invites().is_empty());
+        assert_eq!(brain.hub.forming(), None, "handed over: the forming here is over");
+        assert!(!brain.link.controls.lock().unwrap().iter().any(|request| matches!(request.control, Some(wire::control_request::Control::NotFormed(_)))));
 
         let shown = console.through("info:The epoch").await;
         assert!(shown[0].starts_with("begin:[user] [Swarm epoch being formed: survey]"), "{shown:?}");
@@ -3423,6 +3440,9 @@ mod tests {
         let said = brain.on_the_bus();
         assert!(said.iter().any(|event| event == "notice:The epoch \"survey\" is not formed: a model call of the turn that drafts its frame failed. /swarm form forms it again."), "{said:?}");
         assert_eq!(brain.hub.invites(), ["boreas"], "the machines named stay named for the next try");
+        assert_eq!(brain.hub.forming(), None, "nothing was formed: the forming here is over");
+        let last = brain.link.controls.lock().unwrap().last().cloned().and_then(|request| request.control);
+        assert_eq!(last, Some(wire::control_request::Control::NotFormed("a model call of the turn that drafts its frame failed. /swarm form forms it again.".into())), "the service keeps why, for the page");
 
         // A turn that cannot be run: its session's history is not read.
         assert!(!brain.swarm("form survey Map the three archives.").await.refused);

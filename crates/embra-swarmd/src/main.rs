@@ -185,7 +185,7 @@ mod tests {
     use crate::tls::test_support::Ca;
     use embra_swarm::proto::swarm_service_client::SwarmServiceClient;
     use embra_swarm::proto::{
-        AnswerCharter, BrainDown, BrainHello, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Outcome, Phase,
+        AnswerCharter, BrainDown, BrainHello, BrainReport, BrainState, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Outcome, Phase,
         SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom, watch_event, watch_frame,
     };
     use std::net::Ipv6Addr;
@@ -809,6 +809,19 @@ mod tests {
         assert!(!dir.exists(), "nothing was stored");
         stop.send(()).unwrap();
         tokio::time::timeout(WITHIN, running).await.expect("it ends at its stop").unwrap().unwrap();
+    }
+
+    /// What the brain reports of itself reaches the service's watchers:
+    /// since when it forms an epoch, for the page, and then none again.
+    #[tokio::test]
+    async fn the_brains_report_that_it_forms_an_epoch_reaches_the_watchers() {
+        let ca = Ca::new("Embra");
+        let mut machine = Machine::start("forming", "Embra", &ca).await;
+        let report = |state: BrainState, forming_since_ms: u64| BrainUp { up: Some(brain_up::Up::Report(BrainReport { state: state as i32, paused: false, turns_this_hour: 0, forming_since_ms })) };
+        machine.up.send(report(BrainState::Turn, 1_784_505_600_000)).await.unwrap();
+        machine.until("the forming is shown", |s| s.this.as_ref().is_some_and(|this| this.forming_since_ms == 1_784_505_600_000)).await;
+        machine.up.send(report(BrainState::Idle, 0)).await.unwrap();
+        machine.until("its end is shown", |s| s.this.as_ref().is_some_and(|this| this.forming_since_ms == 0)).await;
     }
 
     /// The health check carries what mDNS's responder says of itself and the

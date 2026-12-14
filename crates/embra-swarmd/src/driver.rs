@@ -269,7 +269,7 @@ fn call_key(to: DialTo) -> (bool, u64) {
     }
 }
 
-const IDLE: BrainReport = BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 };
+const IDLE: BrainReport = BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 };
 
 impl Driver {
     fn now(&self) -> Time {
@@ -597,7 +597,7 @@ impl Driver {
                     }
                     brain_up::Up::Report(report) => {
                         let state = BrainState::try_from(report.state).ok().filter(|state| *state != BrainState::Away).unwrap_or(BrainState::Idle);
-                        self.brain_report = BrainReport { state, paused: report.paused, turns_this_hour: report.turns_this_hour };
+                        self.brain_report = BrainReport { state, paused: report.paused, turns_this_hour: report.turns_this_hour, forming_since_ms: report.forming_since_ms };
                         let report = self.brain_report;
                         self.with_node(|node, now, wall, outs| node.brain(Some(report), now, wall, outs));
                     }

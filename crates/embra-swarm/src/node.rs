@@ -1125,7 +1125,18 @@ impl Node {
                 .map(|()| (if answer.accept { "This instance accepted the charter." } else { "This instance declined." }.to_string(), None)),
             (Control::Start(_), None) => self.lobby.start(wall_ms, &mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
             (Control::Void(_), None) => self.lobby.void(wall_ms, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
-            (Control::Open(_) | Control::Form(_) | Control::Confirm(_) | Control::Note(_) | Control::Answer(_) | Control::Start(_), Some(_)) => Err(in_epoch),
+            // The brain formed nothing after all (its turn that drafts the
+            // frame was stopped, cut, or could not be run): why is the note of
+            // what was last formed here, which the page and /swarm say.
+            (Control::NotFormed(why), None) => {
+                if self.lobby.phase() == LobbyPhase::Idle {
+                    self.note = why;
+                    Ok((String::new(), None))
+                } else {
+                    Err("an epoch is being formed here, or an invitation taken".to_string())
+                }
+            }
+            (Control::Open(_) | Control::Form(_) | Control::Confirm(_) | Control::Note(_) | Control::Answer(_) | Control::Start(_) | Control::NotFormed(_), Some(_)) => Err(in_epoch),
             (Control::Void(note), Some(run)) => run.member.void(wall_ms, &note, &mut member_outs).map(|at| ("The epoch is ended for every member.".to_string(), Some(at))),
             (Control::Leave(reason), Some(run)) => {
                 run.member.leave(wall_ms, &reason, &mut member_outs).map(|at| ("This instance leaves the epoch: its leader removes it.".to_string(), Some(at)))
@@ -1250,6 +1261,7 @@ impl Node {
             link_port: u32::from(self.machine.link_port),
             lost_epoch: self.lost_epoch().map(<[u8]>::to_vec).unwrap_or_default(),
             judgment: self.lobby.judgment().map(Box::new),
+            forming_since_ms: self.brain.map_or(0, |report| report.forming_since_ms),
         }
     }
 
@@ -1611,7 +1623,7 @@ mod tests {
             self.starts[machine] += 1;
             let (mut node, outs) = Self::node_of(machine, self.identities[machine], self.starts[machine], &self.disks[machine]);
             let mut more = Vec::new();
-            node.brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }), Time(self.now), self.wall(), &mut more);
+            node.brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }), Time(self.now), self.wall(), &mut more);
             self.nodes[machine] = Some(node);
             self.act(machine, outs);
             self.act(machine, more);
@@ -1961,6 +1973,29 @@ mod tests {
         assert_eq!(own(&town, 0), Some(allow));
     }
 
+    /// While its brain forms an epoch and drafts its frame, the service
+    /// says so to its watchers; and when the brain formed nothing, why is
+    /// the note of what was last formed here. Told while an epoch is being
+    /// formed or taken here, that is refused.
+    #[test]
+    fn this_machine_says_that_its_brain_forms_an_epoch_and_why_it_formed_nothing() {
+        let mut town = Town::new(2);
+        town.run(BEACON_EVERY_MS);
+        let report = |forming_since_ms: u64| BrainReport { state: BrainState::Turn, paused: false, turns_this_hour: 0, forming_since_ms };
+        let (now, wall) = (Time(town.now), town.wall());
+        town.nodes[0].as_mut().unwrap().brain(Some(report(wall - 5_000)), now, wall, &mut Vec::new());
+        assert_eq!(town.snapshot(0).this.unwrap().forming_since_ms, wall - 5_000);
+        town.nodes[0].as_mut().unwrap().brain(Some(report(0)), now, wall, &mut Vec::new());
+        assert_eq!(town.snapshot(0).this.unwrap().forming_since_ms, 0);
+        town.control(0, Control::NotFormed("the turn that drafts its frame was stopped.".into())).unwrap();
+        assert_eq!(town.snapshot(0).note, "the turn that drafts its frame was stopped.");
+
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        assert!(town.control(0, Control::NotFormed("x".into())).is_err(), "an epoch is being formed here");
+    }
+
     // ----- an epoch taken back after a swarm directory was lost
 
     fn sealed_of(town: &Town, machine: usize) -> SealedCharter {
@@ -1992,7 +2027,7 @@ mod tests {
         town.nodes[2].as_mut().unwrap().brain(None, now, wall, &mut Vec::new());
         town.hand(0, 2, None);
         assert!(town.node(2).member().is_none() && town.snapshot(2).this.unwrap().lost_epoch.is_empty(), "its brain is away");
-        town.nodes[2].as_mut().unwrap().brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }), now, wall, &mut Vec::new());
+        town.nodes[2].as_mut().unwrap().brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }), now, wall, &mut Vec::new());
         town.name_epoch(2, &open);
         town.hand(0, 2, None);
         assert!(town.node(2).member().is_some_and(Member::is_recovering), "it takes the epoch back, and reads its own log back first");
@@ -2655,9 +2690,9 @@ mod tests {
         // page offers to give them back, and the leader's is not asked.
         // With no brain there is nobody to hold or to free.
         for (report, phase, can) in [
-            (Some(BrainReport { state: BrainState::Idle, paused: true, turns_this_hour: 0 }), Phase::Suspended, vec!["leave", "promote", "void", "resume"]),
+            (Some(BrainReport { state: BrainState::Idle, paused: true, turns_this_hour: 0, forming_since_ms: 0 }), Phase::Suspended, vec!["leave", "promote", "void", "resume"]),
             (None, Phase::Suspended, vec!["leave", "promote", "void"]),
-            (Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0 }), Phase::Running, vec!["leave", "promote", "void", "pause"]),
+            (Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }), Phase::Running, vec!["leave", "promote", "void", "pause"]),
         ] {
             let (now, wall) = (Time(town.now), town.wall());
             let mut outs = Vec::new();

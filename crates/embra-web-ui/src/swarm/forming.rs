@@ -151,6 +151,8 @@ pub fn Forming() -> impl IntoView {
         start_waits_for(&can.get(), judgment.get().as_ref(), epoch.with(Option::is_some), any_accepted)
     };
     view! {
+        <div class="sw-epoch">
+        <div class="sw-epoch-main">
         <div class="sw-cols">
             <div class="sw-col">
                 <section class="sw-card">
@@ -184,6 +186,11 @@ pub fn Forming() -> impl IntoView {
                     }}
                 </section>
             </div>
+        </div>
+        </div>
+        // The conversation, where the soul's judgment of the charter is
+        // shown as it is asked, and the operator's word is typed.
+        <div class="sw-col sw-col-pane"><crate::chat::ChatPane reading=false /></div>
         </div>
     }
 }

@@ -457,6 +457,7 @@ message ThisMachine {
                                 // machine holds nothing of it (its swarm directory was lost) and is in no epoch
   Clearance judgment = 11;      // where it forms an epoch: its own soul's judgment of the charter, the note
                                 // while its operator decides, then the one its acceptance carries
+  uint64 forming_since_ms = 12; // since when its brain forms an epoch and drafts its frame, before this service is handed it; 0: none
 }
 
 // A machine heard on the bus. What it says of itself is a claim.
@@ -646,6 +647,8 @@ message BrainReport {
   BrainState state = 1;
   bool paused = 2;              // its operator paused it
   uint32 turns_this_hour = 3;
+  uint64 forming_since_ms = 4;  // since when an epoch is formed here (its wall clock, ms): its frame is drafted, and this service
+                                // is handed it when that is done; 0 while none is
 }
 
 message BrainUp {
@@ -742,6 +745,7 @@ message ControlRequest {
     Declare declare = 12;
     RatifyFrame ratify = 13;
     bool dismiss = 14;          // an epoch that ended is put away
+    string not_formed = 15;     // the brain formed nothing: why, kept as the note of what was last formed here
   }
 }
 
