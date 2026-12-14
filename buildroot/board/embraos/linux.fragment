@@ -42,7 +42,7 @@ CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y
 # and lives in linux-x86_64.fragment), the display console (the firmware's
 # framebuffer through sysfb and simpledrm, QEMU's standard VGA through
 # bochs, fbcon on the kernel line as console=tty0 beside the serial line),
-# and nf_tables for the packet filter to come (built, unused until then).
+# and nf_tables, built in and unused: the image sets no rule.
 # Every line of this file merges on both architectures with nothing dropped
 # (the read-back assert in scripts/lib/image-common.sh), so a symbol names
 # the subsystems it needs built in beside it.
@@ -142,11 +142,12 @@ CONFIG_NFT_LOG=y
 CONFIG_NFT_LIMIT=y
 CONFIG_NFT_REJECT=y
 CONFIG_NFT_NAT=y
-# The packet filter's helpers, built in rather than as the modules the x86
-# base config makes of them: this image loads no module but a wireless
-# driver (the Wi-Fi block at the end of this file; the x86 rootfs carries no
-# other, and the read-back assert in scripts/lib/image-common.sh checks
-# every line of this file against the built configuration).
+# Netfilter's matches, targets and loggers, built in rather than as the
+# modules the x86 base config makes of them: the x86 rootfs carries no
+# module but a wireless driver, a GPU module or one they depend on, and the
+# image build refuses any other (scripts/lib/image-common.sh, whose
+# read-back assert also checks every line of this file against the built
+# configuration).
 CONFIG_NETFILTER_XT_MARK=y
 CONFIG_NETFILTER_XT_TARGET_LOG=y
 CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
