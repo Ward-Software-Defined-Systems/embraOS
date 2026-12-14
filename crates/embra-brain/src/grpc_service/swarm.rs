@@ -174,8 +174,16 @@ impl Desk<'_> {
     /// is refused under another provider than the epoch's session began
     /// with: the turns would be saved into a session they cannot extend.
     async fn pause_here(&self, place: &Place, paused: bool) -> Reply {
-        let session = session_of(self.hub, place);
         let store = self.sessions.read().await.store();
+        // The pause is recorded in the epoch's newest session, where a move
+        // into the epoch reads it (`enter`). The seat names that session
+        // while the brain is seated, and a pause unseats it: a resume that
+        // took the seat's word wrote the epoch's first session, and the
+        // newest one's pause held the work again at once.
+        let session = match newest_session(&store, place).await {
+            Ok((newest, _)) => newest,
+            Err(_) => session_of(self.hub, place),
+        };
         if paused {
             self.hub.set_paused_here(true);
             let recorded = store.retag_epoch(&session, |tag| tag.paused = true).await;
@@ -3046,6 +3054,42 @@ mod tests {
         let long = "é".repeat(200);
         let cut = within(long.clone(), 120);
         assert!(cut.len() <= 120 && cut.ends_with("\n[cut here: the answer was 400 bytes, and a message of this kind holds 120]") && cut.starts_with("éé"), "{cut}");
+    }
+
+    /// A member's resume takes the work up after the epoch went on in a
+    /// new session: the pause is recorded in the epoch's newest session,
+    /// which a move into the epoch reads, and the resume clears it there.
+    /// It cleared the first session's, since the pause unseats the brain,
+    /// and the newest one's pause held the work again at once (the swarm
+    /// rig, 2026-12-14).
+    #[tokio::test]
+    async fn a_resume_after_the_epoch_went_on_in_a_new_session_takes_the_work_up() {
+        let (mut brain, _model) = Brain::scripted(1).await;
+        let place = Place { epoch: EPOCH.into(), role: Role::Member };
+        brain.on_the_bus();
+        let mut runner = brain.runner();
+        let seat = brain.hub.seat().unwrap();
+        runner.roll_over(&place, &seat, Rolled::Window).await.unwrap();
+        let second = format!("{SESSION}-2");
+        brain.settle().await;
+        assert_eq!(brain.hub.seat().map(|seat| seat.session), Some(second.clone()));
+
+        let paused = brain.swarm("pause").await;
+        assert!(paused.text.starts_with("This instance's swarm turns are paused"), "{}", paused.text);
+        brain.settle().await;
+        assert_eq!(brain.hub.seat(), None, "a pause unseats the brain");
+        let store = brain.sessions.read().await.store();
+        let held = |name: String| {
+            let store = store.clone();
+            async move { store.get_meta(&name).await.unwrap().unwrap().epoch.unwrap().paused }
+        };
+        assert!(held(second.clone()).await, "the pause is the newest session's");
+
+        assert_eq!(brain.swarm("resume").await.text, format!("This instance takes up the work of epoch {EPOCH} again."));
+        brain.settle().await;
+        assert!(!brain.hub.paused_here(), "the work is taken up and not held again");
+        assert!(!held(second.clone()).await && !held(SESSION.to_string()).await);
+        assert_eq!(brain.hub.seat().map(|seat| seat.session), Some(second), "the brain is seated in the newest session again");
     }
 
     /// An epoch goes on in a new session of its own when the one it has no

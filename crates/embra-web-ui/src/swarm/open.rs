@@ -188,7 +188,7 @@ pub fn Open() -> impl IntoView {
                 {move || this.with(|this| (!this.lost.is_empty()).then(|| embra_tools_core::swarm_page::lost_word(&this.lost))).map(|said| view! {
                     <section class="sw-card"><p class="sw-note">{said}</p></section>
                 })}
-                {move || (!note.get().is_empty()).then(|| view! {
+                {move || embra_tools_core::swarm_page::note_shown(&note.get(), since.get()).then(|| view! {
                     <section class="sw-card"><p class="sw-note">{embra_tools_core::swarm_page::NOTE_LEAD}" "{note.get()}</p></section>
                 })}
                 <section class="sw-card">

@@ -473,14 +473,18 @@ mod tests {
         form(&mut machines).await;
         let id = machines[0].snapshot().await.epoch.expect("the epoch").id;
         let runs = format!("the epoch atlas ({}) runs", crate::store::hex(&id));
-        let said = || String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|line| line.contains(&runs)).count();
+        let said = |what: &str| {
+            let written = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+            let at = written.find(&runs);
+            at.map_or(0, |at| written[at..].lines().take(3).filter(|line| line.contains(what)).count())
+        };
         tokio::time::timeout(WITHIN, async {
-            while said() < 2 {
+            while said(&runs) < 1 || said("term 1: Embra leads") < 1 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("both services say \"{runs}\" in their log"));
+        .unwrap_or_else(|_| panic!("a service says \"{runs}\" in its log, and who leads by the charter's name"));
     }
 
     /// Three services form an epoch over TLS links alone and pass a task:

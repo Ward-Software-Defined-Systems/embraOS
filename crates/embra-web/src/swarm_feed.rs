@@ -43,8 +43,28 @@ pub struct SwarmFeed {
 /// The folded state as one message: the snapshot while the service
 /// answers, and what the machine says of the service while it does not.
 fn whole(feed: &Feed) -> String {
-    let msg = if feed.live { SwarmMsg::Snapshot(Box::new(feed.state.clone())) } else { SwarmMsg::Offline { service: feed.service.clone(), reason: feed.reason.clone() } };
+    whole_at(feed, 0)
+}
+
+/// [`whole`] with the machine's clock `now_ms`, as a page that connects is
+/// sent it: the folded state's own clock is the time of its last change,
+/// and a page counts its spans (how long a draft runs, how long a member
+/// was not heard) from the clock it is sent, so one sent a quiet feed's
+/// last change counted short by the quiet. Never earlier than the state's.
+fn whole_at(feed: &Feed, now_ms: u64) -> String {
+    let msg = if feed.live {
+        let mut state = feed.state.clone();
+        state.now_ms = state.now_ms.max(now_ms);
+        SwarmMsg::Snapshot(Box::new(state))
+    } else {
+        SwarmMsg::Offline { service: feed.service.clone(), reason: feed.reason.clone() }
+    };
     serde_json::to_string(&msg).unwrap_or_else(|_| r#"{"t":"offline","service":"","reason":""}"#.to_string())
+}
+
+/// This machine's clock, in milliseconds since the Unix epoch.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// What the machine says of the swarm service: embrad's record of it. A
@@ -110,7 +130,7 @@ impl SwarmFeed {
     /// The whole state as one message: what a new socket is sent first,
     /// and a socket that fell behind again.
     pub fn whole(&self) -> String {
-        whole(&self.folded.read().unwrap_or_else(PoisonError::into_inner))
+        whole_at(&self.folded.read().unwrap_or_else(PoisonError::into_inner), wall_ms())
     }
 
     /// Fold one message and send it on, when it changed anything. The
@@ -239,6 +259,29 @@ mod tests {
         Here { leases: vec![embra_boot::net_lease::parse("interface=eth0\nip=192.0.2.5\nmask=24\nmetric=102\nsource=static\n").unwrap()], ..Here::default() }
     }
 
+    /// A page that connects is sent the machine's clock now, not the time
+    /// of the feed's last change: it counts a span from that clock, and a
+    /// draft that began before a quiet minute read as begun a moment ago.
+    /// A clock behind the state's own is not taken.
+    #[test]
+    fn a_page_that_connects_is_sent_the_machines_clock_now() {
+        let mut feed = Feed::default();
+        feed.apply(embra_tools_core::swarm::SwarmMsg::Snapshot(Box::new(embra_tools_core::swarm::Snapshot { seq: 1, now_ms: 1_800_000_000_000, ..Default::default() })));
+        assert!(feed.live);
+        let now = |at: u64| json(&whole_at(&feed, at))["now_ms"].as_u64();
+        assert_eq!(now(1_800_000_060_000), Some(1_800_000_060_000), "the machine's clock now");
+        assert_eq!(now(1_799_999_000_000), Some(1_800_000_000_000), "never earlier than the state's");
+        assert_eq!(json(&whole(&feed))["now_ms"].as_u64(), Some(1_800_000_000_000), "what is published keeps the service's own");
+        assert!(wall_ms() > 1_700_000_000_000);
+    }
+
+    /// A message without its clock: a page that connects is sent the
+    /// machine's time now (`a_page_that_connects_is_sent_the_machines_clock_now`).
+    fn without_clock(mut value: Value) -> Value {
+        value.as_object_mut().expect("an object").remove("now_ms");
+        value
+    }
+
     fn json(text: &str) -> Value {
         serde_json::from_str(text).expect("the feed's JSON")
     }
@@ -283,10 +326,12 @@ mod tests {
         assert_eq!(sent[0]["this"]["address"], "192.0.2.5", "this machine's address is its lease's");
 
         // A socket that opens now, and one that fell behind: the state with both changes in it.
+        let before = wall_ms();
         let (first, _late) = feed.subscribe();
         let first = json(&first);
+        assert!(first["now_ms"].as_u64().unwrap() >= before, "a socket that opens is sent the machine's clock now");
         assert_eq!((first["t"].as_str(), first["seq"].as_u64(), first["can"].clone()), (Some("snapshot"), Some(43), serde_json::json!(["void"])));
-        assert_eq!(json(&feed.whole()), first);
+        assert_eq!(without_clock(json(&feed.whole())), without_clock(first.clone()), "the same state, with the machine's clock now");
         assert_eq!(first["members"].as_array().unwrap().len(), 3);
         // And the status answer is told where the swarm stands here: the console's page has no feed of its own.
         use embra_tools_core::swarm::{Phase, Role};
@@ -316,7 +361,7 @@ mod tests {
         let sent = json(&rx.try_recv().expect("the snapshot"));
         assert_eq!((sent["peers"].as_array().unwrap().len(), sent["wire"].as_array().unwrap().len(), sent["wire_dropped"].as_u64()), (PEERS_MAX, WIRE_ROWS_MAX, Some(7 + 300)));
         assert_eq!(sent["wire"][WIRE_ROWS_MAX - 1]["id"], "1.500", "the newest entries stay");
-        assert_eq!(json(&feed.whole()), sent, "and a socket that opens later is sent the same");
+        assert_eq!(without_clock(json(&feed.whole())), without_clock(sent), "and a socket that opens later is sent the same, with the machine's clock now");
     }
 
     /// While the service does not answer the page is told what the

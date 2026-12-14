@@ -175,6 +175,14 @@ pub fn display_extra(by_itself: bool, epoch: &str) -> String {
 /// invitation on an instance ended: on the page, and in `/swarm`.
 pub const NOTE_LEAD: &str = "The last forming or invitation here ended without an epoch:";
 
+/// Whether the page shows the note of the last forming or invitation that
+/// ended without an epoch: not while this instance drafts a new epoch's
+/// frame (`forming_since_ms`), which the page says instead, and an old
+/// "ended without an epoch" above it reads as the new one's end.
+pub fn note_shown(note: &str, forming_since_ms: u64) -> bool {
+    !note.is_empty() && forming_since_ms == 0
+}
+
 /// A button of the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control {
@@ -630,6 +638,16 @@ pub fn frame_newest_first(frame: &FrameView) -> FrameView {
 mod tests {
     use super::*;
     use crate::swarm::{FrameKind, FrameTerm, Text};
+
+    /// The note of a forming that ended without an epoch gives way while
+    /// this instance drafts a new one's frame: above the draft's card it
+    /// read as the new forming's end.
+    #[test]
+    fn an_old_note_gives_way_while_this_instance_drafts() {
+        assert!(note_shown("the turn that drafts its frame was stopped.", 0));
+        assert!(!note_shown("the turn that drafts its frame was stopped.", 1_800_000_000_000));
+        assert!(!note_shown("", 0));
+    }
 
     /// The tabs draw newest first: the wire's newest rows, the newest on
     /// top, with a count of what is not drawn, and a row that arrives on

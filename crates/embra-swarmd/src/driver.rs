@@ -420,6 +420,9 @@ impl Driver {
                 Do::Deliver(delivery) => self.hand_the_brain(brain_down::Down::Delivery(delivery)),
                 Do::Withdrawn(at) => self.hand_the_brain(brain_down::Down::Withdrawn(at)),
                 Do::Watch(event) => {
+                    if let Some(view) = self.node.as_ref().and_then(Node::member).map(|member| &member.sealed().view) {
+                        self.epoch_log.know((0..view.len()).map(|member| (member as u32, view.name(member).to_string())));
+                    }
                     for (level, line) in self.epoch_log.lines(&event) {
                         match level {
                             Level::Info => tracing::info!("{line}"),

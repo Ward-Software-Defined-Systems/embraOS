@@ -34,6 +34,10 @@ pub(crate) struct EpochLog {
     links: HashMap<u32, MemberLink>,
     names: HashMap<u32, String>,
     said: HashSet<(u32, u64, bool)>,
+    /// This instance's intelligence drafts the frame of an epoch it forms.
+    drafting: bool,
+    /// The note of the last forming or invitation that ended without one.
+    note: String,
 }
 
 /// Text another machine wrote, as one line of the log holds it: no control
@@ -48,6 +52,15 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 }
 
 impl EpochLog {
+    /// The members' names by number, from the sealed charter: they are
+    /// known before the members' rows are told, so the lines of an epoch's
+    /// start name its leader.
+    pub(crate) fn know(&mut self, names: impl Iterator<Item = (u32, String)>) {
+        for (member, name) in names {
+            self.names.insert(member, name);
+        }
+    }
+
     fn name(&self, member: u32) -> String {
         self.names.get(&member).map(|name| plain(name, NAME_MAX)).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("member {member}"))
     }
@@ -78,6 +91,22 @@ impl EpochLog {
                 if self.phase != Some(phase) {
                     let was = self.phase.replace(phase);
                     lines.extend(phase_line(was, phase, info).map(|line| (Level::Info, line)));
+                }
+                // The brain drafts the frame before the service is handed
+                // the epoch: the phase says nothing of it yet.
+                let drafting = change.this.as_ref().is_some_and(|this| this.forming_since_ms > 0);
+                if drafting != self.drafting {
+                    self.drafting = drafting;
+                    if drafting {
+                        lines.push((Level::Info, "this instance's intelligence drafts the frame of an epoch it forms".to_string()));
+                    }
+                }
+                if change.note != self.note {
+                    self.note.clone_from(&change.note);
+                    let note = plain(&change.note, TEXT_MAX);
+                    if !note.is_empty() {
+                        lines.push((Level::Info, format!("a forming or an invitation here ended without an epoch: {note}")));
+                    }
                 }
                 if let Some(info) = info
                     && matches!(phase, Phase::Running | Phase::Paused | Phase::Suspended)
@@ -159,7 +188,7 @@ fn phase_line(was: Option<Phase>, phase: Phase, info: Option<&EpochInfo>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use embra_swarm::proto::{EntryRef, EpochChange, Frame, FrameTerm, KindDecl, MemberRow, WireEntry};
+    use embra_swarm::proto::{EntryRef, EpochChange, Frame, FrameTerm, KindDecl, MemberRow, ThisMachine, WireEntry};
 
     fn event(change: Change) -> WatchEvent {
         WatchEvent { seq: 1, at_ms: 1, change: Some(change) }
@@ -221,6 +250,15 @@ mod tests {
         );
         assert_eq!(said(Change::Epoch(EpochChange { phase: Phase::Idle as i32, ..Default::default() })), [info("this instance is in no epoch")]);
 
+        // A draft is said as it begins, and a forming that ended without an
+        // epoch says why.
+        let this = |forming_since_ms: u64| Some(ThisMachine { forming_since_ms, ..Default::default() });
+        assert_eq!(said(Change::Epoch(EpochChange { phase: Phase::Idle as i32, this: this(1_800_000_000_000), ..Default::default() })), [info("this instance's intelligence drafts the frame of an epoch it forms")]);
+        assert_eq!(said(Change::Epoch(EpochChange { phase: Phase::Idle as i32, this: this(1_800_000_000_000), ..Default::default() })), [], "once");
+        let stopped = EpochChange { phase: Phase::Idle as i32, this: this(0), note: "the turn that drafts its frame was stopped.".into(), ..Default::default() };
+        assert_eq!(said(Change::Epoch(stopped.clone())), [info("a forming or an invitation here ended without an epoch: the turn that drafts its frame was stopped.")]);
+        assert_eq!(said(Change::Epoch(stopped)), [], "once");
+
         // Another epoch numbers its entries anew, and its term and its frame
         // are said though the one before had the same; its members are its
         // own, known by number until their rows come.
@@ -228,5 +266,15 @@ mod tests {
         assert_eq!(said(Change::Epoch(EpochChange { phase: Phase::Running as i32, epoch: Some(next), ..Default::default() })), [info("the epoch second (010203040506) runs"), info("term 2: member 0 leads")]);
         assert_eq!(said(Change::Frame(Frame { version: 0, ..Default::default() })), [info("the frame's version 0 is in effect: 0 terms, 0 kinds")]);
         assert_eq!(said(entry(2, 5, "claim", false, "takes the lead of term 3", "")), [info("member 2: claim: takes the lead of term 3")]);
+    }
+
+    /// The members' names from the sealed charter name the leader in the
+    /// lines of an epoch's start, before the members' rows are told.
+    #[test]
+    fn the_charters_names_are_said_before_the_rows_come() {
+        let mut log = EpochLog::default();
+        log.know([(0, "atlas".to_string()), (1, "boreas".to_string())].into_iter());
+        assert_eq!(log.lines(&event(epoch(Phase::Running, 1, 0))), [(Level::Info, "the epoch survey (3f9a1c2e77b0) runs".to_string()), (Level::Info, "term 1: atlas leads".to_string())]);
+        assert_eq!(log.lines(&event(entry(1, 2, "claim", false, "takes the lead of term 2", ""))), [(Level::Info, "boreas: claim: takes the lead of term 2".to_string())]);
     }
 }
