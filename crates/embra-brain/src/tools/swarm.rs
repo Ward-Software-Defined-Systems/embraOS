@@ -98,7 +98,7 @@ pub(crate) async fn status(hub: Option<&Hub>, args: SwarmStatusArgs) -> Result<S
 #[embra_tool(
     name = "swarm_send",
     is_side_effectful = true,
-    description = "Send one message to the members of the epoch (swarm_status shows it). `kind` is a built-in kind or one the frame declares: `task` (the leader assigns work to a member), `ask` (a question to a member, answered with `answer`), `answer`, `report` (a member's result for a task), `decline` (a refusal of a task or a question, with its reason), `finding` (something every member should know; not answered), `poll` (one question to every member), `propose` (a change to the frame, for the leader to ratify), `frame` (the leader's next version of the frame, as JSON: {\"terms\":[{\"term\",\"meaning\"}],\"kinds\":[{\"name\",\"from\":\"leader\" or \"any\",\"expects_answer\",\"max_bytes\",\"meaning\"}]}) and `declare` (the leader ends the epoch: the body begins with satisfied or broken, then says why). `to` is a member's name, or `all`; left out, an answer goes to the sender of the message it answers, a finding, a poll and a proposal go to all, and a task or a question names its member. `in_reply_to` is the id of the message this one answers. The service that carries the messages enforces the frame: who may send a kind, whether it is answered, its size. A member's final answer of a turn that a task or a question started is sent as its report or answer by itself: send one here only to answer early, to decline, or to say more than one thing. Returns the message's id. Without an epoch nothing is sent, and a stored credential in the body is refused."
+    description = "Send one message to the members of the epoch (swarm_status shows it). `kind` is a built-in kind or one the frame declares: `task` (the leader assigns work to a member), `ask` (a question to a member, answered with `answer`), `answer`, `report` (a member's result for a task), `decline` (a refusal of a task or a question, with its reason), `finding` (something every member should know; not answered), `poll` (one question to every member), `propose` (a change to the frame, for the leader to ratify), `frame` (the leader's change of the frame, as JSON: {\"terms\":[{\"term\",\"meaning\"}],\"kinds\":[{\"name\",\"from\":\"leader\" or \"any\",\"expects_answer\",\"max_bytes\",\"meaning\"}],\"remove\":[names],\"version\":N}: a term or a kind it names is added or takes the place of the one of that name, one remove names goes, every other stays; version, when given, is the version it was written against; a term is 1 to 64 bytes and a meaning 1 to 512, each one line, 64 terms and 16 kinds at most; in_reply_to names the proposal it takes) and `declare` (the leader ends the epoch: the body begins with satisfied or broken, then says why). `to` is a member's name, or `all`; left out, an answer goes to the sender of the message it answers, a finding, a poll and a proposal go to all, and a task or a question names its member. `in_reply_to` is the id of the message this one answers. The service that carries the messages enforces the frame: who may send a kind, whether it is answered, its size. A member's final answer of a turn that a task or a question started is sent as its report or answer by itself: send one here only to answer early, to decline, or to say more than one thing. Returns the message's id. Without an epoch nothing is sent, and a stored credential in the body is refused."
 )]
 pub struct SwarmSendArgs {
     /// The kind of message: a built-in kind or one the frame declares.
@@ -106,10 +106,10 @@ pub struct SwarmSendArgs {
     /// A member's name, or all. Left out, an answer goes to the sender of the message it answers.
     #[serde(default)]
     pub to: Option<String>,
-    /// The id of the message this one answers.
+    /// The id of the message this one answers; for kind frame, the proposal it takes.
     #[serde(default)]
     pub in_reply_to: Option<String>,
-    /// The text of the message. For kind frame: the frame as JSON.
+    /// The text of the message. For kind frame: the change of the frame, as JSON.
     pub body: String,
 }
 
@@ -203,10 +203,17 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             Ok(format!("sent: {kind} {id} to {to_words}"))
         }
         Route::Ratify => {
-            // What is new in it is recorded for whoever proposed it.
+            // A change of the frame takes a proposal, or none; what is new
+            // in it is recorded for whoever proposed it.
             let me = hub.with_view(|view| view.me()).unwrap_or(0);
-            let by = re.and_then(|re| hub.with_view(|view| view.entry(re).filter(|entry| entry.kind == rules::PROPOSE).map(|_| re.author)).flatten()).unwrap_or(me);
+            if let Some(re) = re
+                && hub.with_view(|view| view.entry(re).is_some_and(|entry| entry.kind == rules::PROPOSE)) != Some(true)
+            {
+                return Err(refused(format!("refused: in_reply_to of a frame names the proposal it takes, and {re} is no proposal of this epoch")));
+            }
+            let by = re.map_or(me, |re| re.author);
             let next = frame::read(&args.body, Some(&current), by).map_err(|why| refused(format!("refused: {why}")))?;
+            let changed = frame::changes(&current, &next);
             let request = wire::ControlRequest { control: Some(wire::control_request::Control::Ratify(wire::RatifyFrame { proposal: re.map(MsgId::to_ref), frame: Some(next) })) };
             let reply = link.control(request).await.map_err(|why| refused(format!("the frame was not sent: {why}")))?;
             if !reply.ok {
@@ -215,7 +222,10 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             if let Some(at) = &reply.at {
                 hub.note_sent(MsgId::of(at), re, kinds::FRAME);
             }
-            Ok(format!("the frame's next version is written{}. {}", reply.at.as_ref().map(|at| format!(" ({})", MsgId::of(at))).unwrap_or_default(), reply.message))
+            // The entry's id is the log's; the version, the service's sentence.
+            let entry = reply.at.as_ref().map(|at| format!(" as entry {}", MsgId::of(at))).unwrap_or_default();
+            let taking = re.map(|re| format!(", taking proposal {re}")).unwrap_or_default();
+            Ok(format!("the frame's change is written{entry} (kind ratify{taking}). {changed} {}", reply.message))
         }
         Route::Declare => {
             let (outcome, note) = declared(&args.body).map_err(refused)?;
@@ -411,7 +421,11 @@ mod tests {
         hub.told(event(11, Change::Entry(entry(2, 6, "propose", &[], None, "A kind for disputes: challenge."))));
         let good = r#"{"terms":[{"term":"K7","meaning":"The seventh archive."}],"kinds":[{"name":"challenge","expects_answer":true,"meaning":"A member disputes a finding."}]}"#;
         let answer = said(send(Some(&hub), false, message("frame", None, Some("2.6"), good)).await);
-        assert_eq!(answer, "the frame's next version is written (0.101). done");
+        assert_eq!(answer, "the frame's change is written as entry 0.101 (kind ratify, taking proposal 2.6). Terms added: K7. Kinds added: challenge. done");
+        // in_reply_to of a frame names a proposal, or nothing.
+        hub.told(event(12, Change::Entry(entry(2, 7, "finding", &[], None, "K7 is cold."))));
+        let refused = said(send(Some(&hub), false, message("frame", None, Some("2.7"), good)).await);
+        assert_eq!(refused, "ERR refused: in_reply_to of a frame names the proposal it takes, and 2.7 is no proposal of this epoch");
         let controls = link.controls.lock().unwrap().clone();
         let Some(wire::control_request::Control::Ratify(ratify)) = controls[0].control.clone() else { panic!("{controls:?}") };
         assert_eq!(ratify.proposal, Some(wire::EntryRef { author: 2, seq: 6 }));

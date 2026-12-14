@@ -17,7 +17,10 @@ use super::texts::{closes_a_block, shown};
 /// The size a declared kind's message may have when its declaration names none.
 pub(crate) const KIND_BYTES_DEFAULT: u32 = 16 << 10;
 
-/// A frame as the intelligence writes it.
+/// A change of the frame, as the intelligence writes it: never the frame
+/// whole. A term or a kind it names is added, or takes the place of the
+/// one of that name; one `remove` names goes; every other term and kind
+/// stays as it is. An epoch's first frame is a change of none.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
@@ -25,6 +28,14 @@ pub(crate) struct Draft {
     pub terms: Vec<TermDraft>,
     #[serde(default)]
     pub kinds: Vec<KindDraft>,
+    /// Terms and kinds that go, by name.
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// The frame's version the change was written against: when given,
+    /// the frame may not have moved on since. What `swarm_status` shows
+    /// carries it.
+    #[serde(default)]
+    pub version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -48,36 +59,81 @@ pub(crate) struct KindDraft {
     pub meaning: String,
 }
 
-/// What a frame's JSON looks like, said with every refusal of one.
-pub(crate) const SHAPE: &str = r#"A frame is one JSON object: {"terms":[{"term":"…","meaning":"…"}],"kinds":[{"name":"…","from":"leader|any","expects_answer":true|false,"max_bytes":N,"meaning":"…"}]}."#;
+/// What a change of the frame looks like, said with every refusal of one.
+pub(crate) const SHAPE: &str = r#"A change of the frame is one JSON object: {"terms":[{"term":"…","meaning":"…"}],"kinds":[{"name":"…","from":"leader|any","expects_answer":true|false,"max_bytes":N,"meaning":"…"}],"remove":["…"],"version":N}. A term or a kind it names is added, or takes the place of the one of that name; one remove names goes; every other stays. version, when given, is the frame's version the change was written against."#;
 
-/// The frame `text` says, as the version after `current` (`None`: an
-/// epoch's first), with `by` as the member a new term or kind is recorded
-/// for. A term or a kind the frame had keeps who it was recorded for. The
-/// error is a sentence that names what is wrong; nothing is sent then.
+/// The frame after the change `text` says, as the version after `current`
+/// (`None`: an epoch's first), with `by` as the member a new or changed
+/// term or kind is recorded for. What the change leaves out stays as it
+/// was, with whom it was recorded for. The error is a sentence that names
+/// what is wrong; nothing is sent then.
 pub(crate) fn read(text: &str, current: Option<&Frame>, by: u32) -> Result<Frame, String> {
     let draft: Draft = serde_json::from_str(text.trim()).map_err(|e| format!("the frame was not read: {e}. {SHAPE}"))?;
-    let mut frame = Frame::default();
-    for term in draft.terms {
-        let by = current.and_then(|have| have.terms.iter().find(|t| t.term == term.term && t.meaning == term.meaning)).map_or(by, |t| t.by);
-        frame.terms.push(FrameTerm { term: term.term, meaning: term.meaning, by });
+    if let (Some(have), Some(against)) = (current, draft.version)
+        && against != have.version
+    {
+        return Err(format!(
+            "the frame is at version {}, and this change was written against version {against}: read the frame again (swarm_status, section frame) and send what changes from it",
+            have.version
+        ));
     }
-    for kind in draft.kinds {
+    let Draft { terms, kinds, remove, .. } = draft;
+    // A change names each term and each kind once.
+    for (at, term) in terms.iter().enumerate() {
+        if terms[..at].iter().any(|before| before.term == term.term) {
+            return Err(format!("term \"{}\" is declared twice", shown(&term.term, 64)));
+        }
+    }
+    for (at, kind) in kinds.iter().enumerate() {
+        if kinds[..at].iter().any(|before| before.name == kind.name) {
+            return Err(format!("kind \"{}\" is declared twice", shown(&kind.name, 64)));
+        }
+    }
+    // What the frame had, unnumbered: the service numbers the next version.
+    let mut frame = current.cloned().map_or_else(Frame::default, |have| Frame { version: 0, ..have });
+    for name in &remove {
+        if terms.iter().any(|term| &term.term == name) || kinds.iter().any(|kind| &kind.name == name) {
+            return Err(format!("\"{}\" is named both to remove and to keep", shown(name, 64)));
+        }
+        let had = frame.terms.len() + frame.kinds.len();
+        frame.terms.retain(|term| &term.term != name);
+        frame.kinds.retain(|kind| &kind.name != name);
+        if frame.terms.len() + frame.kinds.len() == had {
+            return Err(format!("remove names \"{}\", and the frame has no term and no kind called that", shown(name, 64)));
+        }
+    }
+    for term in terms {
+        match frame.terms.iter_mut().find(|held| held.term == term.term) {
+            Some(held) if held.meaning == term.meaning => {}
+            Some(held) => {
+                held.meaning = term.meaning;
+                held.by = by;
+            }
+            None => frame.terms.push(FrameTerm { term: term.term, meaning: term.meaning, by }),
+        }
+    }
+    for kind in kinds {
         let may_send = match kind.from.as_deref() {
             None | Some("any") => Sender::Any,
             Some("leader") => Sender::Leader,
             Some(other) => return Err(format!("kind \"{}\": \"from\" is \"leader\" or \"any\", and it says \"{}\"", shown(&kind.name, 64), shown(other, 64))),
         };
-        let by = current.and_then(|have| have.kinds.iter().find(|k| k.name == kind.name)).map_or(by, |k| k.by);
-        frame.kinds.push(KindDecl {
-            name: kind.name,
-            may_send: may_send as i32,
-            expects_answer: kind.expects_answer,
-            max_bytes: kind.max_bytes.unwrap_or(KIND_BYTES_DEFAULT),
-            meaning: kind.meaning,
-            ordinal: 0,
-            by,
-        });
+        let declared = KindDecl { name: kind.name, may_send: may_send as i32, expects_answer: kind.expects_answer, max_bytes: kind.max_bytes.unwrap_or(KIND_BYTES_DEFAULT), meaning: kind.meaning, ordinal: 0, by };
+        match frame.kinds.iter_mut().find(|held| held.name == declared.name) {
+            // A kind keeps whom it was recorded for, and its number.
+            Some(held) => *held = KindDecl { by: held.by, ordinal: held.ordinal, ..declared },
+            None => frame.kinds.push(declared),
+        }
+    }
+    if let Some(have) = current
+        && frame.terms == have.terms
+        && frame.kinds == have.kinds
+    {
+        return Err("the frame would not change: name a term or a kind to add or change, or one in remove".to_string());
+    }
+    // The numbers are the service's to give.
+    for kind in &mut frame.kinds {
+        kind.ordinal = 0;
     }
     // A text that could end one of the blocks a turn carries is refused
     // here; one that arrives from another instance is broken where it is
@@ -93,6 +149,27 @@ pub(crate) fn read(text: &str, current: Option<&Frame>, by: u32) -> Result<Frame
     };
     rules::check(&numbered).map_err(|fault| fault.0)?;
     Ok(frame)
+}
+
+/// What a change did to the frame, in words: the terms and the kinds
+/// added, changed and removed, by name. Empty for nothing.
+pub(crate) fn changes(before: &Frame, after: &Frame) -> String {
+    let mut said = Vec::new();
+    let mut say = |what: &str, names: Vec<&str>| {
+        if !names.is_empty() {
+            said.push(format!("{what}: {}.", names.iter().map(|name| shown(name, 64)).collect::<Vec<_>>().join(", ")));
+        }
+    };
+    let term = |frame: &Frame, name: &str| frame.terms.iter().find(|term| term.term == name).map(|term| term.meaning.clone());
+    say("Terms added", after.terms.iter().filter(|t| term(before, &t.term).is_none()).map(|t| t.term.as_str()).collect());
+    say("Terms changed", after.terms.iter().filter(|t| term(before, &t.term).is_some_and(|meaning| meaning != t.meaning)).map(|t| t.term.as_str()).collect());
+    say("Terms removed", before.terms.iter().filter(|t| term(after, &t.term).is_none()).map(|t| t.term.as_str()).collect());
+    let kind = |frame: &Frame, name: &str| frame.kinds.iter().find(|kind| kind.name == name).map(|kind| (kind.may_send, kind.expects_answer, kind.max_bytes, kind.meaning.clone()));
+    let shape = |k: &KindDecl| (k.may_send, k.expects_answer, k.max_bytes, k.meaning.clone());
+    say("Kinds added", after.kinds.iter().filter(|k| kind(before, &k.name).is_none()).map(|k| k.name.as_str()).collect());
+    say("Kinds changed", after.kinds.iter().filter(|k| kind(before, &k.name).is_some_and(|was| was != shape(k))).map(|k| k.name.as_str()).collect());
+    say("Kinds removed", before.kinds.iter().filter(|k| kind(after, &k.name).is_none()).map(|k| k.name.as_str()).collect());
+    said.join(" ")
 }
 
 /// The frame as a turn carries it.
@@ -173,8 +250,51 @@ mod tests {
             "kinds":[{"name":"challenge","expects_answer":true,"meaning":"A member disputes a finding and says why."},{"name":"merge","meaning":"Two findings are one."}]}"#;
         let next = read(next, Some(&had), 2).unwrap();
         assert_eq!(next.terms.iter().map(|t| (t.term.as_str(), t.by)).collect::<Vec<_>>(), [("K7", 0), ("shelf", 2)]);
-        assert_eq!(next.kinds.iter().map(|k| (k.name.as_str(), k.by)).collect::<Vec<_>>(), [("challenge", 0), ("merge", 2)]);
-        assert_eq!(next.kinds.iter().map(|k| k.ordinal).collect::<Vec<_>>(), [0, 0], "the numbers are the service's to give");
+        assert_eq!(next.kinds.iter().map(|k| (k.name.as_str(), k.by)).collect::<Vec<_>>(), [("challenge", 0), ("ruling", 0), ("merge", 2)], "a kind the change leaves out stays");
+        assert_eq!(next.kinds.iter().map(|k| k.ordinal).collect::<Vec<_>>(), [0, 0, 0], "the numbers are the service's to give");
+    }
+
+    /// A frame write is a change: what it names is added or takes the place
+    /// of the term or kind of that name, `remove` drops by name, and every
+    /// other term and kind stays as it was, with whom it was recorded for.
+    /// A name to remove that the frame lacks, a name both removed and kept,
+    /// and a change that changes nothing are refused in words; the reply
+    /// says what changed.
+    #[test]
+    fn a_frame_write_keeps_what_it_leaves_out_and_drops_what_it_names() {
+        let had = rules::numbered_first(read(GOOD, None, 0).unwrap());
+        let kind_only = read(r#"{"kinds":[{"name":"merge","meaning":"Two findings are one."}]}"#, Some(&had), 2).unwrap();
+        assert_eq!(kind_only.terms.iter().map(|t| t.term.as_str()).collect::<Vec<_>>(), ["K7"], "a change without terms keeps them");
+        assert_eq!(kind_only.kinds.iter().map(|k| (k.name.as_str(), k.by)).collect::<Vec<_>>(), [("challenge", 0), ("ruling", 0), ("merge", 2)]);
+        assert_eq!(changes(&had, &rules::numbered_after(&had, kind_only, rules::highest_ordinal(&had))), "Kinds added: merge.");
+        let changed = read(r#"{"terms":[{"term":"K7","meaning":"The seventh archive."}],"remove":["ruling"]}"#, Some(&had), 2).unwrap();
+        assert_eq!(changed.terms, [FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 2 }]);
+        assert_eq!(changed.kinds.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["challenge"]);
+        assert_eq!(changes(&had, &changed), "Terms changed: K7. Kinds removed: ruling.");
+        assert_eq!(read(r#"{"remove":["K9"]}"#, Some(&had), 2).unwrap_err(), "remove names \"K9\", and the frame has no term and no kind called that");
+        assert_eq!(read(r#"{"terms":[{"term":"K7","meaning":"x"}],"remove":["K7"]}"#, Some(&had), 2).unwrap_err(), "\"K7\" is named both to remove and to keep");
+        for nothing in ["{}", r#"{"terms":[{"term":"K7","meaning":"The seventh archive, the one on the cold shelf."}]}"#] {
+            assert!(read(nothing, Some(&had), 2).unwrap_err().starts_with("the frame would not change"), "{nothing}");
+        }
+        let emptied = read(r#"{"remove":["K7","challenge","ruling"]}"#, Some(&had), 2).unwrap();
+        assert_eq!((emptied.terms.len(), emptied.kinds.len()), (0, 0), "every term and kind goes only where each is named");
+    }
+
+    /// A change that names the version it was written against is refused
+    /// once the frame moved past it; the frame as `swarm_status` shows it
+    /// carries its version, and a change made of it is read.
+    #[test]
+    fn a_frame_written_against_another_version_is_refused() {
+        let mut had = rules::numbered_first(read(GOOD, None, 0).unwrap());
+        had.version = 3;
+        assert_eq!(
+            read(r#"{"version":2,"remove":["ruling"]}"#, Some(&had), 1).unwrap_err(),
+            "the frame is at version 3, and this change was written against version 2: read the frame again (swarm_status, section frame) and send what changes from it"
+        );
+        assert!(read(r#"{"version":3,"remove":["ruling"]}"#, Some(&had), 1).is_ok());
+        let mut shown = as_json(&had);
+        shown["terms"].as_array_mut().unwrap().push(serde_json::json!({"term": "shelf", "meaning": "A storage tier."}));
+        assert_eq!(read(&shown.to_string(), Some(&had), 1).unwrap().terms.len(), 2, "the frame as shown, with one term more");
     }
 
     /// A frame that is not one is refused in a sentence that names what is
@@ -195,6 +315,7 @@ mod tests {
             (kind(r#""name":"declare","meaning":"m""#), "kind \"declare\" is built in: a frame cannot say another thing of it"),
             (kind(r#""name":"Challenge","meaning":"m""#), "kind 1: a kind's name is a lowercase letter, then lowercase letters, digits, _ or -, 32 bytes at most"),
             (r#"{"kinds":[{"name":"merge","meaning":"m"},{"name":"merge","meaning":"n"}]}"#.into(), "kind \"merge\" is declared twice"),
+            (r#"{"terms":[{"term":"K7","meaning":"m"},{"term":"K7","meaning":"n"}]}"#.into(), "term \"K7\" is declared twice"),
             (kind(r#""name":"merge","max_bytes":0,"meaning":"m""#), "kind \"merge\": its size is 1 to"),
             (kind(r#""name":"merge","meaning":"""#), "kind \"merge\": its meaning is 1 to 512 bytes on one line"),
             (term("K7", "one line\nand another"), "term \"K7\": its meaning is 1 to 512 bytes on one line"),

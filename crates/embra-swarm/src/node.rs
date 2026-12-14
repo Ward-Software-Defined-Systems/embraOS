@@ -1157,7 +1157,7 @@ impl Node {
             (Control::Ratify(ratify), Some(run)) => run
                 .member
                 .ratify(wall_ms, ratify.proposal, ratify.frame.unwrap_or_default(), &mut member_outs)
-                .map(|at| ("The frame's next version takes effect once a majority holds it.".to_string(), Some(at))),
+                .map(|(at, version)| (format!("The frame's version {version} takes effect once a majority holds it."), Some(at))),
             (Control::Dismiss(_), Some(run)) => {
                 // An epoch taken back is put away while its log is read
                 // back, too: a machine that reaches nobody is freed so.
@@ -1994,6 +1994,17 @@ mod tests {
         let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
         town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
         assert!(town.control(0, Control::NotFormed("x".into())).is_err(), "an epoch is being formed here");
+    }
+
+    /// The leader's change of the frame is answered with the version the
+    /// service set: the number the frame takes, and not the entry's id.
+    #[test]
+    fn the_frame_reply_names_the_version_the_service_set() {
+        let mut town = Town::formed_among(2, 2);
+        town.run(5_000);
+        let next = crate::proto::Frame { terms: vec![crate::proto::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], ..Default::default() };
+        let said = town.control(0, Control::Ratify(crate::proto::RatifyFrame { proposal: None, frame: Some(next) })).unwrap().0;
+        assert_eq!(said, "The frame's version 1 takes effect once a majority holds it.");
     }
 
     // ----- an epoch taken back after a swarm directory was lost
