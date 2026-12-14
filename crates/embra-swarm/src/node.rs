@@ -976,6 +976,19 @@ impl Node {
                     // same time, and not the time it started at.
                     run.ended_ms = entry.body.wall_ms;
                 }
+                // A record is no text: its row says what it records, in a
+                // line cut at a character, and its size is the line's.
+                let (preview, bytes): (Vec<u8>, u64) = if work {
+                    (entry.body.payload.iter().take(PREVIEW_BYTES).copied().collect(), entry.body.payload.len() as u64)
+                } else {
+                    let sealed = &run.member.sealed().view;
+                    let said = frame::record_said(&kind, &entry.body.payload, |member| sealed.name(member as usize).to_string());
+                    let mut end = said.len().min(PREVIEW_BYTES);
+                    while !said.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    (said.as_bytes()[..end].to_vec(), said.len() as u64)
+                };
                 let row = WireEntry {
                     at: Some(EntryRef { author: author as u32, seq }),
                     at_ms: entry.body.wall_ms,
@@ -983,8 +996,8 @@ impl Node {
                     kind,
                     ordinal,
                     re: entry.body.re,
-                    bytes: entry.body.payload.len() as u64,
-                    preview: if work { entry.body.payload.iter().take(PREVIEW_BYTES).copied().collect() } else { Vec::new() },
+                    bytes,
+                    preview,
                     refused: refused.unwrap_or_default(),
                     work,
                     term: entry.body.term,
@@ -2005,6 +2018,24 @@ mod tests {
         let next = crate::proto::Frame { terms: vec![crate::proto::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], ..Default::default() };
         let said = town.control(0, Control::Ratify(crate::proto::RatifyFrame { proposal: None, frame: Some(next) })).unwrap().0;
         assert_eq!(said, "The frame's version 1 takes effect once a majority holds it.");
+    }
+
+    /// A record's row says what it records in a line, and its size is the
+    /// line's: a ratify names the frame's version, its terms and its kinds,
+    /// and a line longer than the preview is cut at a character.
+    #[test]
+    fn a_records_row_says_what_it_records_in_a_line_cut_at_a_character() {
+        let mut town = Town::formed_among(2, 2);
+        town.run(5_000);
+        // Forty terms of thirty two-byte letters: a line of more than 2 KiB.
+        let terms = (0..40).map(|n| crate::proto::FrameTerm { term: format!("{n:02}{}", "\u{fc}".repeat(30)), meaning: "m".into(), by: 0 }).collect();
+        town.control(0, Control::Ratify(crate::proto::RatifyFrame { proposal: None, frame: Some(crate::proto::Frame { terms, ..Default::default() }) })).unwrap();
+        town.run(5_000);
+        let wire = &town.node(0).run.as_ref().expect("in an epoch").wire;
+        let row = wire.iter().find(|row| row.kind == frame::RATIFY).expect("the ratify's row");
+        let line = std::str::from_utf8(&row.preview).expect("cut at a character");
+        assert!(!row.work && line.starts_with("frame version 1: terms 00\u{fc}\u{fc}"), "{line}");
+        assert!(row.preview.len() <= PREVIEW_BYTES && row.bytes > row.preview.len() as u64, "{} of {} bytes", row.preview.len(), row.bytes);
     }
 
     // ----- an epoch taken back after a swarm directory was lost

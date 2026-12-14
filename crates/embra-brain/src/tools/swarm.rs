@@ -45,13 +45,13 @@ fn id_of(text: &str, field: &str) -> Result<MsgId, DispatchError> {
 #[serde(deny_unknown_fields)]
 #[embra_tool(
     name = "swarm_status",
-    description = "Show the epoch this instance is part of (embraOS-Epoch-Swarm, experimental): a bounded collaboration of embraOS instances on one network under one operator, one of them the leader. Returns JSON: `epoch` (id, name, goal, state, this instance's role, the leader, the bound in swarm turns an hour and how many this instance used), `members` (name, role, state, and what its intelligence is doing), `tasks` (id, to, state: waiting, reported or declined, and the id of the answer), `frame` (its version, the shared terms and the message kinds it declares), `built_in_kinds` (the kinds every epoch has: who may send each, whether it is answered, and its size in bytes) and the most recent `messages` and `findings` (id, kind, from, to, in_reply_to, body). `section` narrows it to one of epoch, members, tasks, frame, messages and findings; `epoch` comes with `members`, and `frame` with `built_in_kinds`. `limit` is how many messages and findings, default 20, at most 200. A long message is listed by its start; `id` shows one message whole. Read-only. Without an epoch it says so: the operator forms or joins one with /swarm."
+    description = "Show the epoch this instance is part of (embraOS-Epoch-Swarm, experimental): a bounded collaboration of embraOS instances on one network under one operator, one of them the leader. Returns JSON: `epoch` (id, name, goal, state, this instance's role, the leader, the bound in swarm turns an hour and how many this instance used), `members` (name, role, state, and what its intelligence is doing), `tasks` (id, to, state: waiting, reported or declined, and the id of the answer), `frame` (its version, the shared terms and the message kinds it declares), `built_in_kinds` (the kinds every epoch has: who may send each, whether it is answered, and its size in bytes), `record_kinds` (the kinds of the epoch's own records: what each records and who writes it), the most recent `messages` and `findings` (id, kind, from, to, in_reply_to, at: the author's clock, body, and not_in_effect: why a message is not in effect) and the most recent `records` (the epoch's own entries, a new frame version, a member out, a claim of the lead, a pause, the end, each said in a line). An id is the author's number in the charter, a dot, and the entry's place in that member's log: ids of two members do not order, `at` does. `section` narrows it to one of epoch, members, tasks, frame, messages, findings and records; `epoch` comes with `members`, and `frame` with `built_in_kinds` and `record_kinds`. `limit` is how many messages, findings and records, default 20, at most 200. A long message is listed by its start; `id` shows one message whole. Read-only. Without an epoch it says so: the operator forms or joins one with /swarm."
 )]
 pub struct SwarmStatusArgs {
-    /// One part alone: epoch (with members), members, tasks, frame (with the built-in kinds), messages or findings. Without it, all of them.
+    /// One part alone: epoch (with members), members, tasks, frame (with the built-in and the record kinds), messages, findings or records. Without it, all of them.
     #[serde(default)]
     pub section: Option<String>,
-    /// How many of the most recent messages and findings: default 20, at most 200.
+    /// How many of the most recent messages, findings and records: default 20, at most 200.
     #[serde(default)]
     pub limit: Option<u32>,
     /// One message whole, by its id. Nothing else is shown then.
@@ -483,7 +483,7 @@ mod tests {
         let frame_alone: serde_json::Value = serde_json::from_str(&said(status(Some(&hub), SwarmStatusArgs { section: Some(" frame ".into()), limit: Some(0), id: None }).await)).unwrap();
         assert_eq!(frame_alone["frame"], json!({"version": 0, "terms": [], "kinds": []}));
         assert_eq!(frame_alone["built_in_kinds"][4]["name"], "report", "the frame comes with the kinds every epoch has");
-        assert!(said(status(Some(&hub), SwarmStatusArgs { section: Some("gossip".into()), limit: None, id: None }).await).starts_with("ERR section is one of epoch, members, tasks, frame, messages, findings"));
+        assert!(said(status(Some(&hub), SwarmStatusArgs { section: Some("gossip".into()), limit: None, id: None }).await).starts_with("ERR section is one of epoch, members, tasks, frame, messages, findings, records;"));
 
         let long = "y".repeat(5000);
         link.entries.lock().unwrap().push(wire::ReadEntry {

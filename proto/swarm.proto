@@ -552,8 +552,8 @@ message WireEntry {
   string kind = 4;
   uint32 ordinal = 5;           // a declared kind's number; 0 for a built-in kind and for one the frame does not have
   EntryRef re = 6;
-  uint64 bytes = 7;
-  bytes preview = 8;
+  uint64 bytes = 7;             // a message's size; a record's is the size of the line that says it
+  bytes preview = 8;            // a message's first bytes; a record's line, cut at a character
   string refused = 9;           // why it is not in effect, when it is not
   bool work = 10;               // a message of the work, and no entry of the service's own
   uint64 term = 11;

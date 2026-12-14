@@ -274,8 +274,77 @@ pub fn highest_ordinal(frame: &Frame) -> u32 {
     frame.kinds.iter().map(|kind| kind.ordinal).max().unwrap_or(0)
 }
 
+
+/// What an entry of the epoch's own (a record, not a message of the work)
+/// says, in a line: what a watcher's row shows in place of a body, since a
+/// record is no text. `name_of` names a member by its number. Empty for a
+/// kind that says nothing more than its name, or a payload that does not
+/// read.
+pub fn record_said(kind: &str, payload: &[u8], name_of: impl Fn(u32) -> String) -> String {
+    use crate::proto::{Claim, Declare, Outcome, Ratify, Remove};
+    use prost::Message as _;
+    let names = |names: Vec<&str>| if names.is_empty() { "none".to_string() } else { names.join(", ") };
+    match kind {
+        RATIFY => Ratify::decode(payload)
+            .map(|ratify| {
+                let frame = ratify.frame.unwrap_or_default();
+                let mut said = format!(
+                    "frame version {}: terms {}; kinds {}",
+                    frame.version,
+                    names(frame.terms.iter().map(|term| term.term.as_str()).collect()),
+                    names(frame.kinds.iter().map(|kind| kind.name.as_str()).collect())
+                );
+                if let Some(proposal) = ratify.proposal {
+                    said.push_str(&format!("; taking proposal {}.{}", proposal.author, proposal.seq));
+                }
+                said
+            })
+            .unwrap_or_default(),
+        DECLARE | VOID => Declare::decode(payload)
+            .map(|declare| {
+                let how = match Outcome::try_from(declare.outcome) {
+                    Ok(Outcome::Satisfied) => "satisfied",
+                    Ok(Outcome::Broken) => "broken",
+                    Ok(Outcome::Voided) => "voided",
+                    _ => "ended",
+                };
+                if declare.note.is_empty() { format!("the epoch ends: {how}") } else { format!("the epoch ends: {how}: {}", declare.note) }
+            })
+            .unwrap_or_default(),
+        REMOVE => Remove::decode(payload)
+            .map(|remove| if remove.reason.is_empty() { format!("{} is out of the epoch", name_of(remove.member)) } else { format!("{} is out of the epoch: {}", name_of(remove.member), remove.reason) })
+            .unwrap_or_default(),
+        CLAIM => Claim::decode(payload).map(|claim| format!("takes the lead of term {}{}", claim.term, if claim.by_operator { ", on its operator's word" } else { "" })).unwrap_or_default(),
+        PAUSE => "the epoch's work pauses".to_string(),
+        RESUME => "the epoch's work resumes".to_string(),
+        REKEY => "the bus takes a new key".to_string(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A record of the epoch's own is said in a line for a watcher's row:
+    /// the frame's version with its terms and kinds and the proposal it
+    /// takes, the end with how and why, a member out, a claim of the lead,
+    /// a pause, a resume and a new key; and nothing for what does not read.
+    #[test]
+    fn a_record_is_said_in_a_line() {
+        use crate::proto::{Claim, Declare, EntryRef, Frame, FrameTerm, KindDecl, Outcome, Ratify, Remove};
+        use prost::Message as _;
+        let name = |member: u32| ["atlas", "boreas"][member as usize].to_string();
+        let frame = Frame { version: 3, terms: vec![FrameTerm { term: "K7".into(), meaning: "m".into(), by: 0 }], kinds: vec![KindDecl { name: "challenge".into(), ..Default::default() }] };
+        assert_eq!(record_said(RATIFY, &Ratify { proposal: Some(EntryRef { author: 1, seq: 4 }), frame: Some(frame) }.encode_to_vec(), name), "frame version 3: terms K7; kinds challenge; taking proposal 1.4");
+        assert_eq!(record_said(RATIFY, &Ratify { proposal: None, frame: Some(Frame::default()) }.encode_to_vec(), name), "frame version 0: terms none; kinds none");
+        assert_eq!(record_said(DECLARE, &Declare { outcome: Outcome::Satisfied as i32, note: "the map is whole".into() }.encode_to_vec(), name), "the epoch ends: satisfied: the map is whole");
+        assert_eq!(record_said(VOID, &Declare { outcome: Outcome::Voided as i32, note: String::new() }.encode_to_vec(), name), "the epoch ends: voided");
+        assert_eq!(record_said(REMOVE, &Remove { member: 1, reason: "it answers nothing".into() }.encode_to_vec(), name), "boreas is out of the epoch: it answers nothing");
+        assert_eq!(record_said(CLAIM, &Claim { term: 2, by_operator: true, ..Default::default() }.encode_to_vec(), name), "takes the lead of term 2, on its operator's word");
+        assert_eq!([record_said(PAUSE, &[], name), record_said(RESUME, &[], name), record_said(REKEY, &[], name)], ["the epoch's work pauses", "the epoch's work resumes", "the bus takes a new key"]);
+        assert_eq!(record_said(RATIFY, &[0xff, 0xff, 0xff], name), "", "a record that does not read says nothing");
+        assert_eq!(record_said("task", b"Read K7.", name), "", "a message of the work is no record");
+    }
+
     use super::*;
     use crate::proto::FrameTerm;
 

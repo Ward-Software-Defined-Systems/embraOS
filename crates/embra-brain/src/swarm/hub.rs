@@ -701,7 +701,7 @@ impl Hub {
     /// The epoch as `swarm_status` shows it: all of it, or one section.
     /// The error names the sections.
     pub(crate) fn status(&self, section: Option<&str>, limit: usize, now: Instant) -> Result<Option<Value>, String> {
-        const SECTIONS: [&str; 6] = ["epoch", "members", "tasks", "frame", "messages", "findings"];
+        const SECTIONS: [&str; 7] = ["epoch", "members", "tasks", "frame", "messages", "findings", "records"];
         if let Some(section) = section
             && !SECTIONS.contains(&section)
         {
@@ -715,8 +715,8 @@ impl Hub {
         Ok(Some(match section {
             Some(section) => {
                 let mut one = json!({ section: all[section] });
-                if let Some(with) = comes_with(section) {
-                    one[with] = all[with].clone();
+                for with in comes_with(section) {
+                    one[*with] = all[*with].clone();
                 }
                 one
             }
@@ -818,7 +818,16 @@ fn listed_as_arrival(view: &View, entry: &wire::WireEntry) -> Option<Arrival> {
     Some(Arrival { id: MsgId::of(at), kind: entry.kind.clone(), from: at.author, from_name: view.name_of(at.author), to: entry.to.clone(), re: entry.re.as_ref().map(MsgId::of), body, frame_version: view.frame.version })
 }
 
-/// One entry of the log as `swarm_status` lists it.
+/// An author's clock, as a row says it: UTC, to the second. None for no time.
+fn said_at(wall_ms: u64) -> Option<String> {
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(wall_ms).ok().filter(|ms| *ms > 0)?)?;
+    Some(at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// One entry of the log as `swarm_status` lists it: a message of the work
+/// with the start of its body, or a record of the epoch's own with what it
+/// records; when its author wrote it, by its author's clock; and why it is
+/// not in effect, when it is not.
 fn listed(view: &View, entry: &wire::WireEntry) -> Value {
     let at = entry.at.as_ref().map(MsgId::of);
     let text = page::shown_block(&String::from_utf8_lossy(&entry.preview), LISTED_SHOWN);
@@ -829,11 +838,21 @@ fn listed(view: &View, entry: &wire::WireEntry) -> Value {
         "to": view.to_of(&entry.to),
         "body": text.text,
     });
+    if let Some(when) = said_at(entry.at_ms) {
+        row["at"] = json!(when);
+    }
     if let Some(re) = entry.re.as_ref().map(MsgId::of) {
         row["in_reply_to"] = json!(re.to_string());
     }
     if text.cut || entry.bytes > entry.preview.len() as u64 {
-        row["cut"] = json!(format!("the message is {} bytes: swarm_status with this id shows it whole", entry.bytes));
+        row["cut"] = json!(if entry.work {
+            format!("the message is {} bytes: swarm_status with this id shows it whole", entry.bytes)
+        } else {
+            format!("the record is said in {} bytes: swarm_status with this id shows it whole", entry.bytes)
+        });
+    }
+    if !entry.refused.is_empty() {
+        row["not_in_effect"] = json!(page::shown(&entry.refused, page::REASON_MAX).text);
     }
     row
 }
@@ -923,8 +942,10 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
             row
         })
         .collect();
-    let newest = |findings: bool| -> Vec<Value> {
-        let mut rows: Vec<Value> = view.work().rev().filter(|entry| (entry.kind == rules::FINDING) == findings).take(limit).map(|entry| listed(view, entry)).collect();
+    // The newest messages of the work, those not in effect among them, said
+    // as that; and the newest records of the epoch's own.
+    let newest = |of: &dyn Fn(&wire::WireEntry) -> bool| -> Vec<Value> {
+        let mut rows: Vec<Value> = view.wire.iter().rev().filter(|entry| of(entry)).take(limit).map(|entry| listed(view, entry)).collect();
         rows.reverse();
         rows
     };
@@ -943,19 +964,51 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
         "tasks": tasks,
         "frame": frame::as_json(&view.frame),
         "built_in_kinds": built_in_kinds(),
-        "messages": newest(false),
-        "findings": newest(true),
+        "record_kinds": record_kinds(),
+        "messages": newest(&|entry| entry.work && entry.kind != rules::FINDING),
+        "findings": newest(&|entry| entry.work && entry.kind == rules::FINDING),
+        "records": newest(&|entry| !entry.work),
     })
 }
 
-/// What a section of `swarm_status` comes with: the part a model reads as
+/// What a section of `swarm_status` comes with: the parts a model reads as
 /// belonging to it (three members asked the epoch for its members).
-fn comes_with(section: &str) -> Option<&'static str> {
+fn comes_with(section: &str) -> &'static [&'static str] {
     match section {
-        "epoch" => Some("members"),
-        "frame" => Some("built_in_kinds"),
-        _ => None,
+        "epoch" => &["members"],
+        "frame" => &["built_in_kinds", "record_kinds"],
+        _ => &[],
     }
+}
+
+/// The kinds of the epoch's own records, which no member sends as a
+/// message and the swarm services write: what each records and who writes
+/// it. A record is listed in `records` (`key` and `gone` never: they move
+/// the services, not the epoch's state as a member reads it).
+fn record_kinds() -> Vec<Value> {
+    let said = |name: &str| -> (&'static str, &'static str) {
+        match name {
+            rules::RATIFY => ("the frame's next version, which the leader sends as kind frame", "the leader"),
+            rules::DECLARE => ("the end of the epoch, satisfied or broken, which the leader sends as kind declare", "the leader"),
+            rules::VOID => ("the end of the epoch, or of what is formed, on an operator's word", "any member's operator"),
+            rules::CLAIM => ("a member takes the lead of a term: the leader before was unable, or its operator said so", "the swarm service of the member that takes it"),
+            rules::GONE => ("a member's service finds the leader unable (not listed in records)", "a member's swarm service"),
+            rules::KEY => ("a start's key for the bus (not listed in records)", "each member's swarm service"),
+            rules::REKEY => ("the bus takes a new key, after a member is out", "the leader's swarm service"),
+            rules::REMOVE => ("a member is out of the epoch: it left, or the leader removed it", "the leader, or the member that leaves"),
+            rules::PAUSE => ("the epoch's work pauses", "the leader, on its operator's word"),
+            rules::RESUME => ("the epoch's work resumes", "the leader, on its operator's word"),
+            _ => ("", ""),
+        }
+    };
+    rules::BUILT_IN
+        .iter()
+        .filter(|(_, rule)| rule.class == rules::Class::State)
+        .map(|(name, _)| {
+            let (records, written_by) = said(name);
+            json!({ "name": name, "records": records, "written_by": written_by })
+        })
+        .collect()
 }
 
 /// The kinds of message every epoch has that the intelligence sends, with
@@ -982,7 +1035,10 @@ fn built_in_kinds() -> Vec<Value> {
 pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
     let body = read.body.as_ref()?;
     let id = MsgId { author: body.author, seq: body.seq };
-    let text = page::shown_block(&String::from_utf8_lossy(&body.payload), WHOLE_SHOWN);
+    // A record of the epoch's own is no text: what it records is said.
+    let record = rules::rule(&view.frame, &body.kind).is_some_and(|rule| rule.class == rules::Class::State);
+    let payload = if record { rules::record_said(&body.kind, &body.payload, |member| view.name_of(member)) } else { String::from_utf8_lossy(&body.payload).into_owned() };
+    let text = page::shown_block(&payload, WHOLE_SHOWN);
     let mut row = json!({
         "id": id.to_string(),
         "kind": body.kind,
@@ -990,6 +1046,9 @@ pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
         "to": view.to_of(&body.to),
         "body": text.text,
     });
+    if let Some(when) = said_at(body.wall_ms) {
+        row["at"] = json!(when);
+    }
     if let Some(re) = body.re.as_ref().map(MsgId::of) {
         row["in_reply_to"] = json!(re.to_string());
     }
@@ -1356,16 +1415,16 @@ mod tests {
             ])
         );
         assert_eq!(all["frame"], json!({"version": 0, "terms": [], "kinds": []}));
-        assert_eq!(all["findings"], json!([{"id": "2.1", "kind": "finding", "from": "cirrus", "to": "all", "body": "The cold shelf has no index."}]));
+        assert_eq!(all["findings"], json!([{"id": "2.1", "kind": "finding", "from": "cirrus", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "The cold shelf has no index."}]));
         let messages = all["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 5, "everything of the work but the finding");
-        assert_eq!(messages[2], json!({"id": "1.2", "kind": "report", "from": "boreas", "to": "atlas", "body": "K7 has two gaps.", "in_reply_to": "0.3"}));
+        assert_eq!(messages[2], json!({"id": "1.2", "kind": "report", "from": "boreas", "to": "atlas", "at": "2027-01-15T08:00:00Z", "body": "K7 has two gaps.", "in_reply_to": "0.3"}));
 
         // The newest two, oldest first; and one section alone.
         let two = hub.status(Some("messages"), 2, now).unwrap().unwrap();
         assert_eq!(two.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["messages".to_string()]));
         assert_eq!(two["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["0.5", "1.3"]);
-        assert_eq!(hub.status(Some("gossip"), 20, now).unwrap_err(), "section is one of epoch, members, tasks, frame, messages, findings; \"gossip\" is none of them");
+        assert_eq!(hub.status(Some("gossip"), 20, now).unwrap_err(), "section is one of epoch, members, tasks, frame, messages, findings, records; \"gossip\" is none of them");
 
         // A message longer than what an entry shows says so.
         let mut long = entry(1, 4, "report", &[0], Some((0, 4)), "start of it");
@@ -1545,11 +1604,95 @@ mod tests {
         assert_eq!(hub.turn_untold(), None, "taken once");
     }
 
+    /// The epoch's own records are listed apart from the messages, each
+    /// said in a line; a record read by its id is what it records and not
+    /// its bytes; a record whose line was longer than its row says so.
+    #[test]
+    fn the_epochs_records_are_listed_and_each_is_read_as_what_it_records() {
+        use prost::Message as _;
+        let (hub, _link) = hub_in_epoch(0);
+        let mut ratify = entry(0, 6, "ratify", &[], None, "frame version 1: terms K7; kinds none");
+        ratify.work = false;
+        let mut long = entry(0, 7, "ratify", &[], None, "frame version 2: terms K7, K8");
+        (long.work, long.bytes) = (false, 4_000);
+        for (seq, change) in [(11, entry(0, 3, "task", &[1], None, "Read K7.")), (12, ratify), (13, long)] {
+            hub.told(event(seq, Change::Entry(change)));
+        }
+        let all = hub.status(None, 20, Instant::now()).unwrap().unwrap();
+        assert_eq!(
+            all["records"],
+            json!([
+                {"id": "0.6", "kind": "ratify", "from": "atlas", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "frame version 1: terms K7; kinds none"},
+                {"id": "0.7", "kind": "ratify", "from": "atlas", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "frame version 2: terms K7, K8", "cut": "the record is said in 4000 bytes: swarm_status with this id shows it whole"}
+            ])
+        );
+        assert_eq!(all["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["0.3"], "a record is no message");
+
+        let frame = wire::Frame { version: 1, terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "m".into(), by: 0 }], kinds: Vec::new() };
+        let body = wire::EnvelopeBody { author: 0, seq: 6, kind: "ratify".into(), wall_ms: 1_800_000_000_006, payload: wire::Ratify { proposal: None, frame: Some(frame) }.encode_to_vec(), ..Default::default() };
+        let read = wire::ReadEntry { body: Some(body), ..Default::default() };
+        let shown = hub.with_view(|view| whole(view, &read)).flatten().unwrap();
+        assert_eq!(shown["body"].as_str(), Some("frame version 1: terms K7; kinds none"), "the frame it set, not its bytes");
+    }
+
+    /// The kinds of the epoch's own records stand in the status beside the
+    /// built-in kinds: every one, with what it records and who writes it.
+    #[test]
+    fn the_record_kinds_stand_beside_the_built_in_kinds() {
+        let (hub, _link) = hub_in_epoch(0);
+        let frame = hub.status(Some("frame"), 20, Instant::now()).unwrap().unwrap();
+        let kinds = frame["record_kinds"].as_array().unwrap();
+        assert_eq!(
+            kinds.iter().map(|kind| kind["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["key", "gone", "claim", "ratify", "remove", "rekey", "pause", "resume", "declare", "void"]
+        );
+        assert!(kinds.iter().all(|kind| !kind["records"].as_str().unwrap_or_default().is_empty() && !kind["written_by"].as_str().unwrap_or_default().is_empty()), "{kinds:?}");
+        assert_eq!(kinds[3], json!({"name": "ratify", "records": "the frame's next version, which the leader sends as kind frame", "written_by": "the leader"}));
+    }
+
+    /// A message that is not in effect is listed, with why.
+    #[test]
+    fn a_refused_entry_is_listed_with_why() {
+        let (hub, _link) = hub_in_epoch(0);
+        let mut refused = entry(1, 4, "report", &[0], Some((0, 3)), "K7 has two gaps.");
+        refused.refused = "its author was not in the epoch's term".into();
+        let mut finding = entry(2, 1, "finding", &[], None, "The cold shelf has no index.");
+        finding.refused = "the frame it was written under is not in effect".into();
+        for (seq, change) in [(11, entry(0, 3, "task", &[1], None, "Read K7.")), (12, refused), (13, finding)] {
+            hub.told(event(seq, Change::Entry(change)));
+        }
+        let all = hub.status(None, 20, Instant::now()).unwrap().unwrap();
+        let messages = all["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["0.3", "1.4"]);
+        assert_eq!((messages[0].get("not_in_effect"), messages[1]["not_in_effect"].as_str()), (None, Some("its author was not in the epoch's term")));
+        assert_eq!(all["findings"][0]["not_in_effect"].as_str(), Some("the frame it was written under is not in effect"));
+        assert_eq!(all["tasks"], json!([{"id": "0.3", "to": "boreas", "state": "waiting"}]), "a report not in effect answers nothing");
+    }
+
+    /// Every row says when its author wrote it, by its author's clock, and
+    /// so does an entry read whole; an entry with no time says none.
+    #[test]
+    fn a_row_carries_its_authors_time() {
+        let (hub, _link) = hub_in_epoch(0);
+        let mut timeless = entry(1, 2, "finding", &[], None, "No clock here.");
+        timeless.at_ms = 0;
+        for (seq, change) in [(11, entry(0, 3, "task", &[1], None, "Read K7.")), (12, timeless)] {
+            hub.told(event(seq, Change::Entry(change)));
+        }
+        let all = hub.status(None, 20, Instant::now()).unwrap().unwrap();
+        assert_eq!(all["messages"][0]["at"].as_str(), Some("2027-01-15T08:00:00Z"));
+        assert_eq!(all["findings"][0].get("at"), None, "no time is said as none");
+        let body = wire::EnvelopeBody { author: 0, seq: 3, kind: "task".into(), wall_ms: 1_800_000_061_000, payload: b"Read K7.".to_vec(), ..Default::default() };
+        let read = wire::ReadEntry { body: Some(body), ..Default::default() };
+        assert_eq!(hub.with_view(|view| whole(view, &read)).flatten().unwrap()["at"].as_str(), Some("2027-01-15T08:01:01Z"));
+    }
+
     /// A section of `swarm_status` comes with the part a model reads as
     /// belonging to it: the epoch with its members (three members asked the
     /// epoch for them, Embra's review of 2026-12-12), and the frame with the
-    /// kinds every epoch has, each with its size, beside the frame so that a
-    /// frame copied from it reads as one. The other sections come alone.
+    /// kinds every epoch has, each with its size, and the kinds of the
+    /// epoch's own records, beside the frame so that a frame copied from it
+    /// reads as one. The other sections come alone.
     #[test]
     fn a_section_comes_with_the_part_a_model_reads_as_belonging_to_it() {
         let (hub, _link) = hub_in_epoch(1);
@@ -1559,7 +1702,7 @@ mod tests {
         assert_eq!(keys(&epoch), ["epoch", "members"]);
         assert_eq!(epoch["members"].as_array().unwrap().iter().map(|member| member["name"].as_str().unwrap()).collect::<Vec<_>>(), ["atlas", "boreas", "cirrus"]);
         let frame = hub.status(Some("frame"), 20, now).unwrap().unwrap();
-        assert_eq!(keys(&frame), ["built_in_kinds", "frame"]);
+        assert_eq!(keys(&frame), ["built_in_kinds", "frame", "record_kinds"]);
         assert_eq!(frame["frame"], json!({"version": 0, "terms": [], "kinds": []}));
         let kind = |name: &str, from: &str, expects_answer: bool, max_bytes: usize| json!({"name": name, "from": from, "expects_answer": expects_answer, "max_bytes": max_bytes});
         assert_eq!(
@@ -1575,10 +1718,10 @@ mod tests {
                 kind("propose", "any", false, 8 << 10),
             ])
         );
-        for alone in ["members", "tasks", "messages", "findings"] {
+        for alone in ["members", "tasks", "messages", "findings", "records"] {
             assert_eq!(keys(&hub.status(Some(alone), 20, now).unwrap().unwrap()), [alone]);
         }
         let all = hub.status(None, 20, now).unwrap().unwrap();
-        assert_eq!(keys(&all), ["built_in_kinds", "epoch", "findings", "frame", "members", "messages", "tasks"]);
+        assert_eq!(keys(&all), ["built_in_kinds", "epoch", "findings", "frame", "members", "messages", "record_kinds", "records", "tasks"]);
     }
 }

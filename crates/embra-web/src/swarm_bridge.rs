@@ -267,8 +267,9 @@ fn row(entry: wire::WireEntry) -> Option<WireRow> {
         kind: shown(&entry.kind, TERM_MAX).text,
         bytes: entry.bytes,
         text: text.text,
-        // A record of the epoch's own has no text to show, and none is cut.
-        cut: entry.work && (text.cut || partial),
+        // A record of the epoch's own is the line its service says it in,
+        // cut as a message's text is.
+        cut: text.cut || partial,
         refused: shown(&entry.refused, REASON_MAX).text,
         work: entry.work,
     })
@@ -526,7 +527,7 @@ pub(crate) mod tests {
             charter: charter.encode_to_vec(),
             frame: Some(wire::Frame { version: 1, ..charter.frame.clone().unwrap() }),
             wire: vec![
-                wire::WireEntry { at: at(0, 1), at_ms: 1, to: Vec::new(), kind: "key".into(), ordinal: 0, re: None, bytes: 311, preview: Vec::new(), refused: String::new(), work: false, term: 1 },
+                wire::WireEntry { at: at(0, 1), at_ms: 1, to: Vec::new(), kind: "ratify".into(), ordinal: 0, re: None, bytes: 42, preview: b"frame version 1: terms K7; kinds challenge".to_vec(), refused: String::new(), work: false, term: 1 },
                 wire::WireEntry {
                     at: at(0, 3),
                     at_ms: 1_784_505_100_000,
@@ -617,12 +618,17 @@ pub(crate) mod tests {
         assert_eq!(
             entries,
             [
-                ("0.1", "", 0, &[][..], "key", None, false, "", false),
+                ("0.1", "", 0, &[][..], "ratify", None, false, "frame version 1: terms K7; kinds challenge", false),
                 ("0.3", "", 0, &[1][..], "task", Some(0), true, "Compare the two archives", false),
                 ("1.4", "0.3", 1, &[0][..], "report", Some(4), true, "They differ in three places.", false),
             ]
         );
         assert_eq!(page.wire_dropped, 7);
+        // A record's line longer than the service's preview is said as cut,
+        // as a message's text is.
+        let mut long = running();
+        long.wire[0].bytes = 4_000;
+        assert!(snapshot_of(long).wire[0].cut, "a record's line is cut as a message is");
         assert_eq!(page.tasks, [Task { id: "0.3".into(), title: "Compare the two archives".into(), to: vec![1], state: TaskState::Reported, at_ms: 1_784_505_100_000 }]);
         assert_eq!((page.frame.version, page.frame.terms.len(), page.frame.kinds.len()), (1, 1, 1));
         assert_eq!(page.frame.kinds[0], FrameKind { n: 8, name: "challenge".into(), meaning: "a finding is disputed".into(), by: 0, leader_only: false, answered: true, max_bytes: 4096 });
