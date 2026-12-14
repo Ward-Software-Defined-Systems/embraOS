@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::config::Config;
+use crate::epoch_log::{EpochLog, Level};
 use crate::link::{self, LinkCmd, LinkEvent};
 use crate::store::Store;
 use crate::tls::{Leaf, Peer, Tls};
@@ -260,6 +261,8 @@ struct Driver {
     brain_report: BrainReport,
     brain_gone: Option<Instant>,
     random: SystemRandom,
+    /// What the log said of the epoch so far.
+    epoch_log: EpochLog,
 }
 
 fn call_key(to: DialTo) -> (bool, u64) {
@@ -417,6 +420,12 @@ impl Driver {
                 Do::Deliver(delivery) => self.hand_the_brain(brain_down::Down::Delivery(delivery)),
                 Do::Withdrawn(at) => self.hand_the_brain(brain_down::Down::Withdrawn(at)),
                 Do::Watch(event) => {
+                    for (level, line) in self.epoch_log.lines(&event) {
+                        match level {
+                            Level::Info => tracing::info!("{line}"),
+                            Level::Warn => tracing::warn!("{line}"),
+                        }
+                    }
                     let _ = self.watch.send(event.clone());
                     self.hand_the_brain(brain_down::Down::Event(event));
                 }
@@ -787,6 +796,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         brain_report: IDLE,
         brain_gone: None,
         random: SystemRandom::new(),
+        epoch_log: EpochLog::default(),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

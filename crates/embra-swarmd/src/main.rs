@@ -10,6 +10,7 @@
 mod bus;
 mod config;
 mod driver;
+mod epoch_log;
 mod link;
 mod mdns;
 mod service;
@@ -425,6 +426,61 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    #[derive(Clone)]
+    struct Sink(&'static std::sync::Mutex<Vec<u8>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    /// The services' log in this test process, written by one global
+    /// subscriber installed on first use: a subscriber scoped to one test
+    /// misses a line whose callsite another test's thread hit first. A test
+    /// finds its own lines by its epoch's id.
+    fn service_log() -> &'static std::sync::Mutex<Vec<u8>> {
+        static SINK: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            let subscriber = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new("embra_swarmd=info")).with_writer(Sink(&SINK)).with_ansi(false).finish();
+            tracing::subscriber::set_global_default(subscriber).expect("the test process has no other global subscriber");
+        });
+        &SINK
+    }
+
+    /// What a service says of an epoch reaches its log: each of the two
+    /// services says that the epoch runs, by its name and its id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_epochs_events_reach_the_services_log() {
+        let log = service_log();
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("log", name, ca).await);
+        }
+        form(&mut machines).await;
+        let id = machines[0].snapshot().await.epoch.expect("the epoch").id;
+        let runs = format!("the epoch atlas ({}) runs", crate::store::hex(&id));
+        let said = || String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|line| line.contains(&runs)).count();
+        tokio::time::timeout(WITHIN, async {
+            while said() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both services say \"{runs}\" in their log"));
     }
 
     /// Three services form an epoch over TLS links alone and pass a task:
