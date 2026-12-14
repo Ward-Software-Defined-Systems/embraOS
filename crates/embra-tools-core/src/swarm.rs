@@ -22,8 +22,11 @@ use serde::{Deserialize, Serialize};
 pub const NAME_MAX: usize = 64;
 pub const GOAL_MAX: usize = 2_000;
 pub const CHARTER_MAX: usize = 8_000;
-/// A verdict's reason, and the soul lines it names.
+/// A note, a refusal's reason, the reason an epoch ended.
 pub const REASON_MAX: usize = 600;
+/// A soul's judgment's reason: shown whole up to the charter's own bound,
+/// which the brain seals no longer one than (its clearance's record).
+pub const VERDICT_REASON_MAX: usize = CHARTER_MAX;
 pub const SOUL_LINES_MAX: usize = 12;
 pub const SOUL_LINE_MAX: usize = 400;
 pub const TASK_TITLE_MAX: usize = 200;
@@ -535,7 +538,7 @@ fn hold_text(text: &mut Text, max: usize) {
 
 fn hold_verdict(verdict: &mut Option<VerdictView>) {
     if let Some(verdict) = verdict {
-        hold_text(&mut verdict.reason, REASON_MAX);
+        hold_text(&mut verdict.reason, VERDICT_REASON_MAX);
         verdict.lines.truncate(SOUL_LINES_MAX);
         for line in &mut verdict.lines {
             hold_text(line, SOUL_LINE_MAX);
@@ -1360,6 +1363,8 @@ mod tests {
         let mut large = snapshot();
         large.peers = (0..200).map(|n| Peer { id: format!("p{n}"), name: "n".repeat(300), seen_ms: n, ..Peer::default() }).collect();
         large.members = (0..100).map(|n| Member { n, id: format!("m{n}"), verdict: Some(VerdictView { judge: "j".repeat(300), ..verdict() }), ..Member::default() }).collect();
+        large.members[0].verdict.as_mut().unwrap().reason = Text { text: "r".repeat(VERDICT_REASON_MAX + 5), bytes: VERDICT_REASON_MAX as u64 + 5, cut: false };
+        large.members[1].verdict.as_mut().unwrap().reason = Text { text: "r".repeat(1_055), bytes: 1_055, cut: false };
         large.charter = Text { text: "c".repeat(CHARTER_MAX + 1), bytes: CHARTER_MAX as u64 + 1, cut: false };
         large.note = Text { text: "n".repeat(REASON_MAX + 1), bytes: REASON_MAX as u64 + 1, cut: false };
         large.epoch.as_mut().unwrap().goal = Text { text: "g".repeat(GOAL_MAX * 2), bytes: GOAL_MAX as u64 * 2, cut: false };
@@ -1376,6 +1381,10 @@ mod tests {
         assert_eq!((state.peers.len(), state.members.len(), state.frame.kinds.len(), state.frame.terms.len(), state.can.len()), (PEERS_MAX, MEMBERS_MAX, KINDS_MAX, TERMS_MAX, CAN_MAX));
         assert!(state.peers.iter().all(|peer| peer.name.chars().count() == NAME_MAX && peer.seen_ms >= 200 - PEERS_MAX as u64), "the machines heard last stay");
         assert!(state.members.iter().all(|member| member.verdict.as_ref().unwrap().judge.len() == NAME_MAX));
+        // A judge's reason is held to the charter's bound, and one of a judge's usual length is whole.
+        let reason = |n: usize| state.members[n].verdict.as_ref().unwrap().reason.clone();
+        assert_eq!((reason(0).text.len(), reason(0).cut, reason(0).bytes), (VERDICT_REASON_MAX, true, VERDICT_REASON_MAX as u64 + 5));
+        assert_eq!((reason(1).text.len(), reason(1).cut), (1_055, false));
         assert_eq!((state.charter.text.len(), state.charter.cut, state.charter.bytes), (CHARTER_MAX, true, CHARTER_MAX as u64 + 1));
         assert_eq!((state.note.text.len(), state.note.cut), (REASON_MAX, true));
         let epoch = state.epoch.as_ref().unwrap();

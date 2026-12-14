@@ -1418,6 +1418,7 @@ body.kiosk .chat-app.pane .ci-attach { display: none; }
 .sw-verdict.unsure .sw-verdict-word { color: var(--warn); }
 .sw-verdict.refuse .sw-verdict-word { color: var(--bad); }
 .sw-verdict-reason { margin: 0; white-space: pre-wrap; }
+.sw-verdict .sw-more { align-self: flex-start; }
 .sw-verdict-lines ul { margin: 4px 0 0; padding-left: 1.2em; }
 .sw-charter { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
   padding: 12px 16px; min-width: 0; }

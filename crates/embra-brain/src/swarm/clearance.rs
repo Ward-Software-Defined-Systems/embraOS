@@ -80,7 +80,7 @@ impl Checked {
         } else {
             Verdict::Allow
         };
-        Checked::Judged { verdict: word, lines: verdict.touched_lines.clone(), rationale: verdict.rationale.clone(), judge, at_ms }
+        Checked::Judged { verdict: word, lines: verdict.touched_lines.clone(), rationale: sealed_reason(&verdict.rationale), judge, at_ms }
     }
 
     /// The record of the judgment as the charter's acceptance carries it.
@@ -102,6 +102,20 @@ impl Checked {
             Checked::Failed(_) => None,
         }
     }
+}
+
+/// A judge's reason as an acceptance seals it: whole up to the bound a
+/// page shows a reason whole to (`embra_tools_core::swarm::VERDICT_REASON_MAX`),
+/// and where the judge wrote more, that many characters ending in an
+/// ellipsis. The charter every member holds carries no more of it.
+fn sealed_reason(rationale: &str) -> String {
+    let max = embra_tools_core::swarm::VERDICT_REASON_MAX;
+    if rationale.chars().count() <= max {
+        return rationale.to_string();
+    }
+    let mut sealed: String = rationale.chars().take(max - 1).collect();
+    sealed.push('\u{2026}');
+    sealed
 }
 
 /// What follows from a judgment without the operator: a refusal declines,
@@ -153,7 +167,7 @@ pub(crate) fn said(checked: &Checked, charter: &CharterView, leads: bool) -> Str
     let named = |lines: &[String]| if lines.is_empty() { String::new() } else { format!(" The soul lines it names: {}.", lines.iter().map(|line| format!("\"{}\"", shown(line, 200))).collect::<Vec<_>>().join("; ")) };
     match checked {
         Checked::Judged { verdict, lines, rationale, judge, .. } => {
-            let why = format!("{}{}", super::act::sentence(&shown(rationale, 1200)), named(lines));
+            let why = format!("{}{}", super::act::sentence(&shown(rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)), named(lines));
             let by = shown(judge, 80);
             match (verdict, leads) {
                 (Verdict::Allow, true) => format!("This instance's soul allows {of} (judged by {by}): {why} The charter is accepted here; /swarm start begins the epoch once machines have accepted it."),
@@ -234,6 +248,28 @@ mod tests {
         for verdict in [Verdict::Allow, Verdict::Escalate] {
             assert_eq!(on_the_operators_word(&judged(verdict), Accept::Unjudged).unwrap_err(), "The charter was judged, by Anthropic · opus-5: it is joined as judged, with /swarm accept.");
         }
+    }
+
+    /// A judge's reason is sealed whole up to the bound a page shows one
+    /// whole to, and a longer one is sealed to that bound, ending in an
+    /// ellipsis: the charter every member holds carries no more of it.
+    #[test]
+    fn a_clearance_seals_no_longer_reason_than_the_page_shows() {
+        let max = embra_tools_core::swarm::VERDICT_REASON_MAX;
+        let judged_with = |rationale: String| {
+            let verdict = crate::guardian::replicant::ReplicantVerdict { verdict: "allow".into(), touched_lines: Vec::new(), rationale };
+            match Checked::judged(&verdict, "scripted".into(), 1).record(2) {
+                Some(record) => record.rationale,
+                None => panic!("a judgment is recorded"),
+            }
+        };
+        let usual = "The charter asks for one account of the work. ".repeat(23);
+        assert!(usual.len() > 600, "longer than the page once showed");
+        assert_eq!(judged_with(usual.clone()), usual);
+        let exactly = "語".repeat(max);
+        assert_eq!(judged_with(exactly.clone()), exactly, "the bound counts characters");
+        let long = judged_with("r".repeat(max + 50));
+        assert_eq!((long.chars().count(), long.ends_with('\u{2026}'), long.starts_with("rrr")), (max, true, true));
     }
 
     /// The record an acceptance carries: the judge's verdict with its

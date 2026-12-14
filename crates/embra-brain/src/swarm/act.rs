@@ -189,7 +189,7 @@ fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool) ->
         (wire::Verdict::Refuse, true) => "this instance's soul refuses it",
         (wire::Verdict::Unjudged, true) => "no model judged it: you decide",
     };
-    Some(if clearance.rationale.trim().is_empty() { word.to_string() } else { format!("{word} ({})", shown(&clearance.rationale, 300)) })
+    Some(if clearance.rationale.trim().is_empty() { word.to_string() } else { format!("{word} ({})", shown(&clearance.rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)) })
 }
 
 /// One machine of what is being formed. Where this instance forms, the

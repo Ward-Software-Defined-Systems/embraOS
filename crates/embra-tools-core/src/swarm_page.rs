@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::swarm::{Doing, End, FrameView, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, TaskState, This, VerdictView, VerdictWord, GOAL_MAX};
+use crate::swarm::{Doing, End, FrameView, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, TaskState, Text, This, VerdictView, VerdictWord, GOAL_MAX};
 
 /// One form of `/swarm`, in fields: the body of the page's request
 /// (`POST /api/swarm`), which the web console reads and hands the brain
@@ -484,6 +484,18 @@ pub fn judgment_word(word: VerdictWord) -> &'static str {
     }
 }
 
+/// A text the feed holds in part, as the page says it: what is held, then
+/// that the whole is longer, in the bytes its sender wrote.
+pub fn shortened(text: &Text) -> String {
+    if text.cut { format!("{} \u{2026} (shortened here: the whole is {} bytes)", text.text, text.bytes) } else { text.text.clone() }
+}
+
+/// The opening of a long text: its first `chars` characters, where it has
+/// more. A soul's reason is shown so, its whole a press away.
+pub fn opening(text: &str, chars: usize) -> Option<String> {
+    (text.chars().count() > chars).then(|| text.chars().take(chars).collect())
+}
+
 pub fn task_word(state: TaskState) -> &'static str {
     match state {
         TaskState::Open => "open",
@@ -590,6 +602,20 @@ mod tests {
         assert_eq!(drawn.version, 3);
         assert_eq!(drawn.kinds.iter().map(|kind| kind.n).collect::<Vec<_>>(), [10, 9, 8]);
         assert_eq!(drawn.terms.iter().map(|term| term.name.as_str()).collect::<Vec<_>>(), ["M1", "L2", "K7"]);
+    }
+
+    /// A text the feed holds in part says so, with the size of the whole;
+    /// a long reason opens with its first characters, and a short one is
+    /// all there is.
+    #[test]
+    fn a_text_held_in_part_says_so_and_a_long_reason_opens_with_its_first_characters() {
+        let whole = Text { text: "The charter asks for one Arc.".into(), bytes: 29, cut: false };
+        assert_eq!(shortened(&whole), "The charter asks for one Arc.");
+        let part = Text { text: "The charter".into(), bytes: 1_055, cut: true };
+        assert_eq!(shortened(&part), "The charter \u{2026} (shortened here: the whole is 1055 bytes)");
+        assert_eq!(opening("abc", 3), None);
+        assert_eq!(opening("abcd", 3).as_deref(), Some("abc"));
+        assert_eq!(opening(&"語".repeat(5), 2).as_deref(), Some("語語"), "by characters, never bytes");
     }
 
     fn can(words: &[&str]) -> Vec<String> {

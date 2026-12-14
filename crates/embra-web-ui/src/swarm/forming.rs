@@ -3,8 +3,8 @@
 //! the code both operators compare, and what its own soul made of the
 //! charter.
 
-use embra_tools_core::swarm::{Epoch, InviteStanding, Invitation, Phase, Role, Text, VerdictView, VerdictWord};
-use embra_tools_core::swarm_page::{Control, accept_control, code_ask, controls, judgment_line, judgment_word, short_id, spelled, standing_word, verdict_word};
+use embra_tools_core::swarm::{Epoch, InviteStanding, Invitation, Phase, REASON_MAX, Role, Text, VerdictView, VerdictWord};
+use embra_tools_core::swarm_page::{Control, accept_control, code_ask, controls, judgment_line, judgment_word, opening, short_id, shortened, spelled, standing_word, verdict_word};
 use leptos::prelude::*;
 
 use super::{Act, Page};
@@ -50,7 +50,7 @@ pub fn verdict_block(verdict: &VerdictView, answered: bool) -> impl IntoView + u
     view! {
         <div class=class>
             <b class="sw-verdict-word">{if answered { verdict_word(verdict.word) } else { judgment_word(verdict.word) }}</b>
-            {(!verdict.reason.text.is_empty()).then(|| view! { <p class="sw-verdict-reason">{text_of(&verdict.reason)}</p> })}
+            {(!verdict.reason.text.is_empty()).then(|| reason_block(&verdict.reason))}
             {(!verdict.lines.is_empty()).then(|| view! {
                 <div class="sw-verdict-lines">
                     <span class="sw-dim">"The lines of the soul it touched:"</span>
@@ -65,7 +65,27 @@ pub fn verdict_block(verdict: &VerdictView, answered: bool) -> impl IntoView + u
 /// A text of the feed, with a word where less of it is shown than there
 /// was.
 pub fn text_of(text: &Text) -> String {
-    if text.cut { format!("{} \u{2026} (cut: {} bytes in all)", text.text, text.bytes) } else { text.text.clone() }
+    shortened(text)
+}
+
+/// A soul's reason: whole when it is short; a long one opens with its
+/// first characters, and the whole is a press away.
+fn reason_block(reason: &Text) -> impl IntoView + use<> {
+    let whole = StoredValue::new(text_of(reason));
+    match opening(&reason.text, REASON_MAX) {
+        None => view! { <p class="sw-verdict-reason">{whole.get_value()}</p> }.into_any(),
+        Some(start) => {
+            let open = RwSignal::new(false);
+            let start = StoredValue::new(format!("{start} \u{2026}"));
+            view! {
+                <p class="sw-verdict-reason">{move || if open.get() { whole.get_value() } else { start.get_value() }}</p>
+                <button type="button" class="btn ghost sw-more" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|open| *open = !*open)>
+                    {move || if open.get() { "Show less of the reason" } else { "Show the whole reason" }}
+                </button>
+            }
+            .into_any()
+        }
+    }
 }
 
 /// The charter as an operator reads it before joining.

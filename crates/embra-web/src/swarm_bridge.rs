@@ -17,7 +17,7 @@ use embra_boot::net::{Card, LinkLocal};
 use embra_boot::net_lease::Lease;
 use embra_common::proto::swarm as wire;
 use embra_tools_core::swarm::{
-    Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot,
+    Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot, VERDICT_REASON_MAX,
     SwarmMsg, TERM_MAX, Text, This, VerdictView, VerdictWord, WireRow, kind_number, shown, shown_block, shown_name, tasks_of,
 };
 use prost::Message as _;
@@ -165,7 +165,7 @@ fn verdict(clearance: Option<wire::Clearance>) -> Option<VerdictView> {
     };
     Some(VerdictView {
         word,
-        reason: shown(&clearance.rationale, REASON_MAX),
+        reason: shown(&clearance.rationale, VERDICT_REASON_MAX),
         lines: clearance.soul_lines.iter().take(embra_tools_core::swarm::SOUL_LINES_MAX).map(|line| shown(line, SOUL_LINE_MAX)).collect(),
         judge: shown_name(&clearance.judge),
     })
@@ -758,7 +758,7 @@ pub(crate) mod tests {
         snapshot.members[1].name = hostile.to_string();
         snapshot.members[1].clearance = Some(wire::Clearance {
             verdict: wire::Verdict::Escalate as i32,
-            rationale: format!("{hostile}{}", "r".repeat(2_000)),
+            rationale: format!("{hostile}{}", "r".repeat(VERDICT_REASON_MAX + 100)),
             soul_lines: (0..40).map(|_| format!("{hostile}{}", "l".repeat(900))).collect(),
             judge: "j".repeat(300),
             judged_wall_ms: 1,
@@ -787,7 +787,7 @@ pub(crate) mod tests {
         let member = &page.members[1];
         assert_eq!(member.name, "Aspen[2J");
         let verdict = member.verdict.as_ref().unwrap();
-        assert!(verdict.reason.text.starts_with("Aspen[2Jrrr") && verdict.reason.text.chars().count() == REASON_MAX && verdict.reason.cut);
+        assert!(verdict.reason.text.starts_with("Aspen[2Jrrr") && verdict.reason.text.chars().count() == VERDICT_REASON_MAX && verdict.reason.cut);
         assert_eq!(verdict.lines.len(), embra_tools_core::swarm::SOUL_LINES_MAX);
         assert!(verdict.lines.iter().all(|line| line.text.chars().count() == SOUL_LINE_MAX && line.cut));
         assert_eq!(verdict.judge.chars().count(), NAME_MAX);
@@ -810,6 +810,19 @@ pub(crate) mod tests {
         for text in [&page.charter.text, &epoch.goal.text, &verdict.reason.text, &odd.text, &odd.refused, &member.name] {
             assert!(!text.chars().any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{FEFF}')), "{text:?}");
         }
+    }
+
+    /// A soul's reason reaches the page whole up to the charter's own
+    /// bound: a judge's paragraph of a thousand bytes is not cut.
+    #[test]
+    fn a_verdicts_reason_reaches_the_page_whole_to_the_charters_bound() {
+        let reason = "The charter asks each member for one account of its own work. ".repeat(17);
+        assert!(reason.len() > REASON_MAX && reason.len() < VERDICT_REASON_MAX);
+        let mut snapshot = running();
+        snapshot.members[1].clearance = Some(wire::Clearance { verdict: wire::Verdict::Allow as i32, rationale: reason.clone(), judge: "scripted".into(), judged_wall_ms: 1, ..Default::default() });
+        let page = snapshot_of(snapshot);
+        let verdict = page.members[1].verdict.as_ref().unwrap();
+        assert_eq!((verdict.reason.text.as_str(), verdict.reason.cut, verdict.reason.bytes), (reason.as_str(), false, reason.len() as u64));
     }
 
     /// An address reads as an operator types it after `/swarm invite`,
