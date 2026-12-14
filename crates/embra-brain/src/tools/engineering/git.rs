@@ -369,46 +369,65 @@ fn fetch_remote(remote: &str) -> Result<&str, String> {
     }
 }
 
-/// The flags `git_log` passes on as given: presentation only, nothing that
-/// names a file to write (`--output` would write anywhere git runs).
+/// The flags `git_log` passes on, by name: how a commit is shown and which
+/// commits are listed, and nothing that names a file to write (`--output`
+/// would write anywhere git runs).
 const GIT_LOG_FLAGS: &[&str] = &[
-    "--oneline", "--graph", "--stat", "--decorate", "--no-merges", "--merges", "--reverse", "--all",
-    "--first-parent", "--name-only", "--name-status", "-p", "--patch",
+    "oneline", "graph", "stat", "decorate", "no-merges", "merges", "reverse", "all", "first-parent", "name-only", "name-status", "patch",
 ];
-/// The flags `git_log` passes on with a value attached (`--author=name`).
-const GIT_LOG_VALUE_FLAGS: &[&str] = &[
-    "--author=", "--committer=", "--since=", "--after=", "--until=", "--before=", "--grep=",
-    "--max-count=", "--skip=", "--format=", "--pretty=", "--date=",
-];
+/// The flags among them that choose which commits are listed, which
+/// `git rev-list` takes as `git log` does.
+const GIT_LOG_LIMITS: &[&str] = &["no-merges", "merges", "all", "first-parent"];
+/// How many commits `git_log` lists when it is not told.
+const GIT_LOG_COUNT: u32 = 20;
 
-/// The git-log arguments the tool passes on: a count (`-n 20`, `-5`), the
-/// flags of [`GIT_LOG_FLAGS`] and [`GIT_LOG_VALUE_FLAGS`], and revisions or
-/// paths (a token that does not begin with `-`). Any other flag is refused
-/// before git runs.
-fn git_log_args<'a>(extra: &[&'a str]) -> Result<Vec<&'a str>, String> {
-    let mut out = Vec::with_capacity(extra.len());
-    let mut tokens = extra.iter().copied().peekable();
-    while let Some(tok) = tokens.next() {
-        let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
-        let count_flag = tok == "-n" && tokens.peek().is_some_and(|n| digits(n));
-        let allowed = !tok.starts_with('-')
-            || count_flag
-            || tok.strip_prefix('-').is_some_and(digits)
-            || GIT_LOG_FLAGS.contains(&tok)
-            || GIT_LOG_VALUE_FLAGS.iter().any(|f| tok.starts_with(f));
-        if !allowed {
-            return Err(format!(
-                "Denied: git_log does not pass '{tok}' to git. It takes a count (-n 20, -5), {}, {} with a value, and revisions or paths.",
-                GIT_LOG_FLAGS.join(" "),
-                GIT_LOG_VALUE_FLAGS.join(" ")
-            ));
-        }
-        out.push(tok);
-        if count_flag {
-            out.push(tokens.next().expect("peeked"));
+/// The arguments after `log`, or after `rev-list` for `listing` (the
+/// commits alone, one more than the count, to tell whether the count cut
+/// the list). Each value is one argument, so a value with spaces reaches
+/// git whole (`--grep=the docs`); a flag is one of [`GIT_LOG_FLAGS`] by
+/// name; the paths go after `--`, so one no longer in the tree is named
+/// too. Any other flag, a count of 0, and a revision or a path that begins
+/// with `-` are refused before git runs.
+fn git_log_argv(q: &GitLogArgs, listing: bool) -> Result<Vec<String>, String> {
+    let count = q.count.unwrap_or(GIT_LOG_COUNT);
+    if count == 0 {
+        return Err("Denied: git_log's count is 1 or more.".to_string());
+    }
+    let mut argv = Vec::new();
+    if !listing {
+        argv.push(q.format.as_ref().map_or_else(|| "--oneline".to_string(), |format| format!("--format={format}")));
+    }
+    argv.push(format!("--max-count={}", if listing { count.saturating_add(1) } else { count }));
+    if let Some(skip) = q.skip {
+        argv.push(format!("--skip={skip}"));
+    }
+    for (flag, value) in [("--author=", &q.author), ("--grep=", &q.grep), ("--since=", &q.since), ("--until=", &q.until)] {
+        if let Some(value) = value {
+            argv.push(format!("{flag}{value}"));
         }
     }
-    Ok(out)
+    for flag in q.flags.iter().flatten() {
+        let name = match flag.trim().trim_start_matches('-') {
+            "p" => "patch",
+            name => name,
+        };
+        if !GIT_LOG_FLAGS.contains(&name) {
+            return Err(format!("Denied: git_log does not pass the flag \"{}\" to git. flags takes {}.", flag.trim(), GIT_LOG_FLAGS.join(", ")));
+        }
+        if !listing || GIT_LOG_LIMITS.contains(&name) {
+            argv.push(format!("--{name}"));
+        }
+    }
+    match q.revision.as_deref().map(str::trim).filter(|revision| !revision.is_empty()) {
+        Some(revision) => argv.push(positional(revision, "revision")?.to_string()),
+        None if listing => argv.push("HEAD".to_string()),
+        None => {}
+    }
+    argv.push("--".to_string());
+    for path in q.paths.iter().flatten().filter(|path| !path.trim().is_empty()) {
+        argv.push(positional(path, "path")?.to_string());
+    }
+    Ok(argv)
 }
 
 /// Resolve `base` to a ref usable by `merge-base --is-ancestor`. Prefers the
@@ -635,55 +654,74 @@ pub async fn git_status(path: &str) -> String {
     }
 }
 
-/// Run `git log` in a workspace repository: `path` is resolved through
-/// `git_dir`, `args` are the flags and revisions `git_log_args` admits
-/// (e.g. `-n 20 --oneline`).
-pub async fn git_log(path: &str, args: &[&str]) -> String {
-    let extra = match git_log_args(args) {
-        Ok(a) => a,
-        Err(e) => return e,
+/// Run `git log` in a workspace repository, as [`git_log_argv`] reads the
+/// call. When more commits match than the count shows, a last line says so
+/// and how to page on.
+pub async fn git_log(q: &GitLogArgs) -> String {
+    git_log_in(WORKSPACE_ROOT, q).await
+}
+
+/// [`git_log`] against any root, for a test under a temporary directory.
+async fn git_log_in(root: &str, q: &GitLogArgs) -> String {
+    let (shown, listing) = match (git_log_argv(q, false), git_log_argv(q, true)) {
+        (Ok(shown), Ok(listing)) => (shown, listing),
+        (Err(e), _) | (_, Err(e)) => return e,
     };
-    let dir = match git_dir(path).await {
+    let dir = match git_dir_in(root, &q.path).await {
         Ok(d) => d,
         Err(e) => return e,
     };
-
-    let mut args = vec!["-C", &dir, "log", "--oneline", "-20"];
-    args.extend(extra);
-
-    match run_git(git_command().args(&args), "git").await {
-        Ok(run) => {
-            if !run.status.success() {
-                return format!("git log failed: {}", run.failure());
-            }
-            format!("=== git log ({}) ===\n{}", dir, run.stdout)
-        }
-        Err(e) => e,
+    let run = match run_git(git_command().args(["-C", &dir, "log"]).args(&shown), "git").await {
+        Ok(run) => run,
+        Err(e) => return e,
+    };
+    if !run.status.success() {
+        return format!("git log failed: {}", run.failure());
     }
+    let mut out = format!("=== git log ({}) ===\n{}", dir, run.stdout);
+    // Whether the count cut the list: the same commits, one more than it.
+    let count = q.count.unwrap_or(GIT_LOG_COUNT);
+    let cut = match run_git(git_command().args(["-C", &dir, "rev-list"]).args(&listing), "git").await {
+        Ok(listed) if listed.status.success() => (listed.stdout.lines().count() > count as usize)
+            .then(|| format!("[cut here: {} shown and more match; skip {} shows the next]", if count == 1 { "1 commit is".to_string() } else { format!("{count} commits are") }, q.skip.unwrap_or(0).saturating_add(count))),
+        Ok(listed) => Some(format!("[whether more commits match was not told: {}]", listed.failure())),
+        Err(e) => Some(format!("[whether more commits match was not told: {e}]")),
+    };
+    if let Some(cut) = cut {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&cut);
+    }
+    out
 }
 
-/// Run `git add` on files (whitespace-separated). Write operation —
-/// workspace restricted.
-pub async fn git_add(path: &str, files: &str) -> String {
-    let file_args: Vec<&str> = files.split_whitespace().collect();
-    for f in &file_args {
+/// Run `git add` on `files`, each one path as git takes it. Write
+/// operation — workspace restricted.
+pub async fn git_add(path: &str, files: &[String]) -> String {
+    git_add_in(WORKSPACE_ROOT, path, files).await
+}
+
+/// [`git_add`] against any root, for a test under a temporary directory.
+async fn git_add_in(root: &str, path: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return "Denied: git_add's files names at least one path (\".\" stages everything).".to_string();
+    }
+    for f in files {
         if let Err(e) = positional(f, "file") {
             return e;
         }
     }
-    let dir = match git_dir(path).await {
+    let dir = match git_dir_in(root, path).await {
         Ok(d) => d,
         Err(e) => return e,
     };
-    let mut args = vec!["-C", &dir, "add", "--"];
-    args.extend(file_args.iter());
-
-    match run_git(git_command().args(&args), "git").await {
+    match run_git(git_command().args(["-C", &dir, "add", "--"]).args(files), "git").await {
         Ok(run) => {
             if !run.status.success() {
                 return format!("git add failed: {}", run.failure());
             }
-            format!("Staged files in {}: {}", dir, files)
+            format!("Staged files in {}: {}", dir, files.join(", "))
         }
         Err(e) => e,
     }
@@ -1053,21 +1091,28 @@ pub async fn git_merge(path: &str, branch: &str, no_ff: bool) -> String {
     }
 }
 
-/// Stage a file removal with git rm (files whitespace-separated).
-/// Workspace restricted.
-pub async fn git_rm(path: &str, files: &str) -> String {
-    let file_args: Vec<&str> = files.split_whitespace().collect();
-    for f in &file_args {
+/// Stage a file removal with git rm, each of `files` one path as git
+/// takes it. Workspace restricted.
+pub async fn git_rm(path: &str, files: &[String]) -> String {
+    git_rm_in(WORKSPACE_ROOT, path, files).await
+}
+
+/// [`git_rm`] against any root, for a test under a temporary directory.
+async fn git_rm_in(root: &str, path: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return "Denied: git_rm's files names at least one path.".to_string();
+    }
+    for f in files {
         if let Err(e) = positional(f, "file") {
             return e;
         }
     }
-    let dir = match git_dir(path).await {
+    let dir = match git_dir_in(root, path).await {
         Ok(d) => d,
         Err(e) => return e,
     };
 
-    match run_git(git_command().args(["-C", &dir, "rm", "--"]).args(&file_args), "git rm").await {
+    match run_git(git_command().args(["-C", &dir, "rm", "--"]).args(files), "git rm").await {
         Ok(run) => {
             if run.status.success() {
                 format!(
@@ -1144,21 +1189,49 @@ impl GitStatusArgs {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[embra_tool(
     name = "git_log",
-    description = "Show recent git log for a directory under /embra/workspace. args is optional: a count (`-n 20`, `-5`), `--oneline`, `--graph`, `--stat`, `--decorate`, `--no-merges`, `--merges`, `--reverse`, `--all`, `--first-parent`, `--name-only`, `--name-status`, `-p`, the filters `--author=`, `--committer=`, `--since=`/`--after=`, `--until=`/`--before=`, `--grep=`, `--max-count=`, `--skip=`, `--format=`/`--pretty=`, `--date=`, and revisions or paths; any other flag is refused. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Show the git log of a repository under /embra/workspace, newest first: one line a commit, the short id and the subject, unless `format` says otherwise. `count` is how many commits, default 20; when more match, a last line says so, and `skip` pages back. `revision` is what to list from: a branch, a tag, a commit or a range (`main..topic`). `paths` lists only the commits that touch them, a path no longer in the tree too. `grep`, `author`, `since` and `until` filter, each value passed whole, spaces kept. `format` is git's `--format`: a named format (`oneline`, `short`, `medium`, `full`, `fuller`) or a template (`%H %an %ad %s`: the full id, the author, the date, the subject). `flags` takes `oneline`, `graph`, `stat`, `decorate`, `no-merges`, `merges`, `reverse`, `all`, `first-parent`, `name-only`, `name-status` and `patch`; any other is refused. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
 )]
 pub struct GitLogArgs {
     pub path: String,
+    /// How many commits: default 20.
     #[serde(default)]
-    pub args: String,
+    pub count: Option<u32>,
+    /// How many of the newest matching commits to pass over: to page back.
+    #[serde(default)]
+    pub skip: Option<u32>,
+    /// What to list from: a branch, a tag, a commit or a range; default the checked-out branch.
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// Only the commits that touch these paths, each one item.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// Only the commits whose message matches this pattern.
+    #[serde(default)]
+    pub grep: Option<String>,
+    /// Only the commits whose author matches this, a name or an email.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Only the commits after this date (`2026-12-01`, `2 weeks ago`).
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Only the commits before this date.
+    #[serde(default)]
+    pub until: Option<String>,
+    /// git's --format: a named format or a template; default one line a commit.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// How a commit is shown and which are listed, by name, as the description lists them.
+    #[serde(default)]
+    pub flags: Option<Vec<String>>,
 }
 
 impl GitLogArgs {
     pub async fn run(self, _ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let args: Vec<&str> = self.args.split_whitespace().collect();
-        Ok(git_log(&self.path, &args).await)
+        Ok(git_log(&self).await)
     }
 }
 
@@ -1170,8 +1243,8 @@ impl GitLogArgs {
 )]
 pub struct GitAddArgs {
     pub path: String,
-    /// Space-separated file paths to stage, or \".\" for everything.
-    pub files: String,
+    /// The paths to stage, each one item (a path with a space is one item); [\".\"] stages everything.
+    pub files: Vec<String>,
 }
 
 impl GitAddArgs {
@@ -1373,7 +1446,8 @@ impl GitMergeArgs {
 )]
 pub struct GitRmArgs {
     pub path: String,
-    pub files: String,
+    /// The paths to remove, each one item.
+    pub files: Vec<String>,
 }
 
 impl GitRmArgs {
@@ -1751,32 +1825,143 @@ mod argument_tests {
         assert!(git_fetch_args("ext::sh -c id", None, false, false).unwrap_err().contains("remote helper"));
     }
 
-    /// `git_log` passes a count, the listed flags and revisions or paths,
-    /// and refuses any other flag: `--output` would write a file wherever
-    /// git runs, outside the jail every writer shares (#7).
+    /// `git_log` passes its fields to git, each one argument: the count, the
+    /// skip, the filters, the flags by name, the revision and the paths
+    /// after `--`. Any other flag is refused, and so is a revision or a path
+    /// shaped like an option: `--output` would write a file wherever git
+    /// runs, outside the jail every writer shares (#7). The listing that
+    /// tells whether the count cut the list asks for one more commit.
     #[test]
     fn git_log_passes_its_list_and_refuses_every_other_flag() {
-        let accepted: [Vec<&str>; 5] = [
-            vec!["-5"],
-            vec!["-n", "20", "--oneline"],
-            vec!["--author=foo", "--since=yesterday", "main"],
-            vec!["--stat", "-p", "src/lib.rs"],
-            vec![],
-        ];
-        for ok in accepted {
-            assert_eq!(git_log_args(&ok).unwrap(), ok, "{ok:?}");
+        let argv = |q: GitLogArgs| git_log_argv(&q, false);
+        assert_eq!(argv(GitLogArgs::default()).unwrap(), ["--oneline", "--max-count=20", "--"]);
+        let asked = GitLogArgs {
+            count: Some(5),
+            skip: Some(10),
+            author: Some("foo".into()),
+            since: Some("yesterday".into()),
+            revision: Some("main".into()),
+            flags: Some(vec!["stat".into(), "-p".into(), "--no-merges".into()]),
+            paths: Some(vec!["src/lib.rs".into()]),
+            ..Default::default()
+        };
+        assert_eq!(argv(asked).unwrap(), ["--oneline", "--max-count=5", "--skip=10", "--author=foo", "--since=yesterday", "--stat", "--patch", "--no-merges", "main", "--", "src/lib.rs"]);
+        for bad in [
+            GitLogArgs { flags: Some(vec!["output=/tmp/pwned".into()]), ..Default::default() },
+            GitLogArgs { flags: Some(vec!["--exec=touch /tmp/x".into()]), ..Default::default() },
+            GitLogArgs { revision: Some("--output=../escape".into()), ..Default::default() },
+            GitLogArgs { paths: Some(vec!["-o".into()]), ..Default::default() },
+            GitLogArgs { count: Some(0), ..Default::default() },
+        ] {
+            let err = argv(bad).unwrap_err();
+            assert!(err.starts_with("Denied:"), "{err}");
         }
-        let refused: [Vec<&str>; 5] = [
-            vec!["--output=/tmp/pwned"],
-            vec!["--output=../escape"],
-            vec!["-n", "x"],
-            vec!["--exec=touch /tmp/x"],
-            vec!["-o", "/tmp/x"],
-        ];
-        for bad in refused {
-            let err = git_log_args(&bad).unwrap_err();
-            assert!(err.starts_with("Denied: git_log does not pass"), "{bad:?}: {err}");
+        let listing = GitLogArgs { count: Some(5), format: Some("%H".into()), flags: Some(vec!["stat".into(), "all".into()]), ..Default::default() };
+        assert_eq!(git_log_argv(&listing, true).unwrap(), ["--max-count=6", "--all", "HEAD", "--"]);
+    }
+
+    /// A call in the old shape, one `args` string, is refused: read as a
+    /// call with no filter it would list other commits than it asked for.
+    #[test]
+    fn a_call_with_the_old_args_string_is_refused() {
+        let err = serde_json::from_value::<GitLogArgs>(serde_json::json!({"path": "repo", "args": "-5 --stat"})).unwrap_err().to_string();
+        assert!(err.contains("unknown field `args`"), "{err}");
+        assert!(serde_json::from_value::<GitLogArgs>(serde_json::json!({"path": "repo", "count": 5, "flags": ["stat"]})).is_ok());
+    }
+
+    /// A value with spaces reaches git as one argument: the swarm's finding
+    /// D2, where `--format=%h %H %s` was split and git refused `%H`.
+    #[test]
+    fn a_value_with_spaces_reaches_git_as_one_argument() {
+        let asked = GitLogArgs { format: Some("%h %H %s".into()), grep: Some("the docs".into()), author: Some("Embra Operator".into()), until: Some("2 weeks ago".into()), ..Default::default() };
+        assert_eq!(git_log_argv(&asked, false).unwrap(), ["--format=%h %H %s", "--max-count=20", "--author=Embra Operator", "--grep=the docs", "--until=2 weeks ago", "--"]);
+    }
+
+    /// The paths go after `--`, so a path no longer in the tree is named:
+    /// git took a lone word for a revision before, and `--` was refused. An
+    /// empty item is no path.
+    #[test]
+    fn paths_go_after_a_double_dash() {
+        let asked = GitLogArgs { revision: Some("v1..v2".into()), paths: Some(vec!["docs/old name.md".into(), " ".into()]), ..Default::default() };
+        let argv = git_log_argv(&asked, false).unwrap();
+        assert_eq!(argv[argv.len() - 3..], ["v1..v2", "--", "docs/old name.md"]);
+    }
+
+    /// git, as the host has it, with none of the host's configuration.
+    fn git_in(repo: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Test", "-c", "user.email=scratch", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A root under the temporary directory with a repository `repo` in it,
+    /// `commits` commits deep, commit n adding `file n.txt`.
+    fn scratch_repo(name: &str, commits: usize) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("embra-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        for n in 0..commits {
+            std::fs::write(repo.join(format!("file {n}.txt")), format!("{n}\n")).unwrap();
+            git_in(&repo, &["add", "--", &format!("file {n}.txt")]);
+            git_in(&repo, &["commit", "-q", "-m", &format!("commit {n}")]);
         }
+        root
+    }
+
+    /// The log says when its count cut the list and how to page on, and a
+    /// list the count did not cut says nothing more; a path that is no
+    /// longer in the tree lists the commits that touched it.
+    #[tokio::test]
+    async fn the_log_says_when_its_count_cut_it() {
+        let root = scratch_repo("log-cut", 3);
+        let at = root.to_str().unwrap().to_string();
+        let log = |q: GitLogArgs| {
+            let at = at.clone();
+            async move { git_log_in(&at, &GitLogArgs { path: "repo".into(), ..q }).await }
+        };
+        let two = log(GitLogArgs { count: Some(2), ..Default::default() }).await;
+        assert!(two.contains("commit 2") && two.contains("commit 1") && !two.contains("commit 0"), "{two}");
+        assert!(two.ends_with("\n[cut here: 2 commits are shown and more match; skip 2 shows the next]"), "{two}");
+        let rest = log(GitLogArgs { count: Some(2), skip: Some(2), ..Default::default() }).await;
+        assert!(rest.contains("commit 0") && !rest.contains("[cut here"), "{rest}");
+        let middle = log(GitLogArgs { count: Some(1), skip: Some(1), ..Default::default() }).await;
+        assert!(middle.contains("commit 1") && middle.ends_with("[cut here: 1 commit is shown and more match; skip 2 shows the next]"), "{middle}");
+        let all = log(GitLogArgs { count: Some(3), ..Default::default() }).await;
+        assert!(!all.contains("[cut here"), "{all}");
+
+        git_in(&root.join("repo"), &["rm", "-q", "--", "file 0.txt"]);
+        git_in(&root.join("repo"), &["commit", "-q", "-m", "remove 0"]);
+        let gone = log(GitLogArgs { paths: Some(vec!["file 0.txt".into()]), ..Default::default() }).await;
+        assert!(gone.contains("remove 0") && gone.contains("commit 0") && !gone.contains("commit 1"), "{gone}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `git_add` and `git_rm` take each path whole: a name with a space is
+    /// one path, as git takes it (they split their one string on
+    /// whitespace before). A call that names no path is refused.
+    #[tokio::test]
+    async fn git_add_and_git_rm_take_each_path_whole() {
+        let root = scratch_repo("add-rm", 1);
+        let repo = root.join("repo");
+        std::fs::write(repo.join("a b.txt"), "x\n").unwrap();
+        let at = root.to_str().unwrap();
+        let added = git_add_in(at, "repo", &["a b.txt".to_string()]).await;
+        assert!(added.starts_with("Staged files in ") && added.ends_with(": a b.txt"), "{added}");
+        let removed = git_rm_in(at, "repo", &["file 0.txt".to_string()]).await;
+        assert!(removed.starts_with("Removed and staged in "), "{removed}");
+        assert_eq!(git_in(&repo, &["diff", "--cached", "--name-status"]), "A\ta b.txt\nD\tfile 0.txt\n");
+        assert_eq!(git_add_in(at, "repo", &[]).await, "Denied: git_add's files names at least one path (\".\" stages everything).");
+        assert_eq!(git_rm_in(at, "repo", &[]).await, "Denied: git_rm's files names at least one path.");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The refusal comes before git runs: nothing is written where the flag
@@ -1785,10 +1970,10 @@ mod argument_tests {
     async fn a_git_log_output_flag_is_refused_and_writes_nothing() {
         let target = std::env::temp_dir().join(format!("embra-git-log-pwned-{}", std::process::id()));
         let _ = std::fs::remove_file(&target);
-        let out = git_log("repo", &[&format!("--output={}", target.display())]).await;
+        let out = git_log(&GitLogArgs { path: "repo".into(), flags: Some(vec![format!("output={}", target.display())]), ..Default::default() }).await;
         assert!(out.starts_with("Denied:"), "{out}");
         assert!(!target.exists());
-        let out = git_log("repo", &["--output=../escape"]).await;
+        let out = git_log(&GitLogArgs { path: "repo".into(), revision: Some("--output=../escape".into()), ..Default::default() }).await;
         assert!(out.starts_with("Denied:"), "{out}");
     }
 
@@ -1863,8 +2048,10 @@ mod argument_tests {
             ("branch base", git_branch("repo", GitBranchAction::Delete, Some("main"), Some("-x"), false).await),
             ("branch forced base", git_branch("repo", GitBranchAction::Delete, Some("main"), Some("-x"), true).await),
             ("branch create", git_branch("repo", GitBranchAction::Create, Some("-d"), None, false).await),
-            ("add", git_add("repo", "--all").await),
-            ("rm", git_rm("repo", "-r").await),
+            ("add", git_add("repo", &["--all".to_string()]).await),
+            ("rm", git_rm("repo", &["-r".to_string()]).await),
+            ("log revision", git_log(&GitLogArgs { path: "repo".into(), revision: Some("-x".into()), ..Default::default() }).await),
+            ("log path", git_log(&GitLogArgs { path: "repo".into(), paths: Some(vec!["-x".into()]), ..Default::default() }).await),
             ("mv", git_mv("repo", "-k", "x").await),
             ("clone", git_clone(&db, "--upload-pack=id", None).await),
             ("fetch", git_fetch(&db, "repo", "ssh://-oProxyCommand=id/r", None, false, false).await),
