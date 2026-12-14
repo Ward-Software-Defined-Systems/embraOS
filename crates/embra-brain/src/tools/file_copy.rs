@@ -273,7 +273,6 @@ fn render_file_report(
     replaced: Option<u64>,
     dry_run: bool,
 ) -> String {
-    let short = &src_sha[..16.min(src_sha.len())];
     let mut out = String::new();
     if dry_run {
         out.push_str("DRY RUN — no write\n");
@@ -283,7 +282,7 @@ fn render_file_report(
             dst.display(),
             bytes,
             mode,
-            short
+            src_sha
         ));
         if let Some(old) = replaced {
             out.push_str(&format!(" — would replace existing {old} bytes (mode kept)"));
@@ -298,13 +297,13 @@ fn render_file_report(
         bytes,
         mode,
         kept,
-        short
+        src_sha
     ));
     match dst_sha {
         Some(d) if d == src_sha => out.push_str(" (source and destination match)"),
         Some(d) => out.push_str(&format!(
             " — VERIFY FAILED: destination sha256 {} differs from the bytes read",
-            &d[..16.min(d.len())]
+            d
         )),
         None => {}
     }
@@ -1815,12 +1814,13 @@ mod file_copy_tests {
         );
         assert_eq!(
             s,
-            "Copied /s/a → /d/a: 11 bytes, mode 0644, sha256 abcdef0123456789 (source and destination match)"
+            "Copied /s/a → /d/a: 11 bytes, mode 0644, sha256 abcdef0123456789ffff (source and destination match)",
+            "the whole hash, as the swarm compares it with another machine's"
         );
         let m = render_file_report(
             Path::new("/s/a"), Path::new("/d/a"), 11, 0o644, "aaaa", Some("bbbb"), Some(3), false,
         );
-        assert!(m.contains("VERIFY FAILED"), "{m}");
+        assert!(m.contains("VERIFY FAILED: destination sha256 bbbb differs"), "{m}");
         assert!(m.ends_with("— replaced existing 3 bytes"), "{m}");
 
         let mut plan = CopyPlan::default();

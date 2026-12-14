@@ -137,8 +137,16 @@ pub(crate) fn git_command_with(config: &[(String, String)]) -> tokio::process::C
 
 /// The builder behind the two above, with the files as parameters so a
 /// test runs it under a temporary directory.
+/// The variables git takes an identity from beside its configuration.
+const GIT_IDENTITY_ENV: [&str; 5] = ["EMAIL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+
 fn git_command_for(global: &Path, hooks: &Path, config: &[(String, String)]) -> tokio::process::Command {
     let mut cmd = subprocess("git");
+    // An identity comes from the configuration alone, never from the
+    // environment the brain was started with.
+    for given in GIT_IDENTITY_ENV {
+        cmd.env_remove(given);
+    }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -147,6 +155,10 @@ fn git_command_for(global: &Path, hooks: &Path, config: &[(String, String)]) -> 
     let mut pairs: Vec<(String, String)> =
         vec![("core.hooksPath".to_string(), hooks.to_string_lossy().into_owned())];
     pairs.extend(config.iter().cloned());
+    // git takes its identity from the configuration alone, the operator's
+    // through `/git-setup`, and never makes one up from the host's name;
+    // last, so that no pair of a call's stands over it.
+    pairs.push(("user.useConfigOnly".to_string(), "true".to_string()));
     cmd.env("GIT_CONFIG_COUNT", pairs.len().to_string());
     for (i, (key, value)) in pairs.iter().enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
@@ -635,23 +647,60 @@ pub async fn git_clone(db: &WardsonDbClient, url: &str, subpath: Option<&str>) -
 
 /// Run `git status` on a path.
 pub async fn git_status(path: &str) -> String {
-    let dir = match git_dir(path).await {
+    git_status_in(WORKSPACE_ROOT, path).await
+}
+
+/// [`git_status`] against any root, for a test under a temporary directory:
+/// the branch, its upstream and how far apart they are, then the changes.
+async fn git_status_in(root: &str, path: &str) -> String {
+    let dir = match git_dir_in(root, path).await {
         Ok(d) => d,
         Err(e) => return e,
     };
-    match run_git(git_command().args(["-C", &dir, "status", "--short"]), "git").await {
+    match run_git(git_command().args(["-C", &dir, "status", "--short", "--branch"]), "git").await {
         Ok(run) => {
             if !run.status.success() {
                 return format!("git status failed: {}", run.failure());
             }
-            if run.stdout.trim().is_empty() {
-                format!("Working tree clean at {}", dir)
+            let mut lines = run.stdout.lines();
+            let branch = lines.next().and_then(|line| line.strip_prefix("## ")).map(branch_said).unwrap_or_default();
+            let changes: Vec<&str> = lines.filter(|line| !line.trim().is_empty()).collect();
+            if changes.is_empty() {
+                format!("Working tree clean at {dir}. {branch}").trim_end().to_string()
             } else {
-                format!("=== git status ({}) ===\n{}", dir, run.stdout)
+                format!("=== git status ({dir}) ===\n{branch}\n{}", changes.join("\n"))
             }
         }
         Err(e) => e,
     }
+}
+
+/// What the first line of `git status --short --branch` says after `## `,
+/// in words: the branch, its upstream and how far apart they are, as of the
+/// last fetch.
+fn branch_said(head: &str) -> String {
+    if let Some(branch) = head.strip_prefix("No commits yet on ").or_else(|| head.strip_prefix("Initial commit on ")) {
+        return format!("On branch {branch}, with no commits yet.");
+    }
+    if head.starts_with("HEAD (no branch)") {
+        return "HEAD is detached: on no branch.".to_string();
+    }
+    let (refs, state) = head.split_once(" [").map_or((head, ""), |(refs, state)| (refs, state.trim_end_matches(']')));
+    let Some((branch, upstream)) = refs.split_once("...") else {
+        return format!("On branch {refs}, with no upstream.");
+    };
+    if state == "gone" {
+        return format!("On branch {branch}, whose upstream {upstream} is gone.");
+    }
+    let count = |word: &str| state.split(", ").find_map(|part| part.strip_prefix(word)).and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0);
+    let commits = |n: u64| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+    let apart = match (count("ahead "), count("behind ")) {
+        (0, 0) => format!("even with {upstream}"),
+        (ahead, 0) => format!("{} ahead of {upstream}", commits(ahead)),
+        (0, behind) => format!("{} behind {upstream}", commits(behind)),
+        (ahead, behind) => format!("{} ahead of {upstream} and {behind} behind it", commits(ahead)),
+    };
+    format!("On branch {branch}, {apart} (as of the last fetch).")
 }
 
 /// Run `git log` in a workspace repository, as [`git_log_argv`] reads the
@@ -731,7 +780,12 @@ async fn git_add_in(root: &str, path: &str, files: &[String]) -> String {
 /// passed to git exactly as given: JSON carries real newlines, so a blank
 /// line after the first line separates the subject from the body.
 pub async fn git_commit(path: &str, message: &str) -> String {
-    let dir = match git_dir(path.trim()).await {
+    git_commit_in(WORKSPACE_ROOT, path, message).await
+}
+
+/// [`git_commit`] against any root, for a test under a temporary directory.
+async fn git_commit_in(root: &str, path: &str, message: &str) -> String {
+    let dir = match git_dir_in(root, path.trim()).await {
         Ok(d) => d,
         Err(e) => return e,
     };
@@ -740,7 +794,7 @@ pub async fn git_commit(path: &str, message: &str) -> String {
     match run_git(git_command().args(["-C", &dir, "commit", "-m", message]), "git").await {
         Ok(run) => {
             if !run.status.success() {
-                return format!("git commit failed: {}", run.failure());
+                return without_identity("git commit", run.failure()).unwrap_or_else(|| format!("git commit failed: {}", run.failure()));
             }
             format!("Committed in {}:\n{}", dir, run.stdout.trim())
         }
@@ -780,7 +834,7 @@ pub async fn git_pull(db: &WardsonDbClient, path: &str) -> String {
     match run_git_within(GIT_NETWORK_TIMEOUT, git_command_with(&auth).args(["-C", &dir, "pull"]), "git", "git pull").await {
         Ok(run) => {
             if !run.status.success() {
-                return format!("git pull failed: {}", run.failure());
+                return without_identity("git pull", run.failure()).unwrap_or_else(|| format!("git pull failed: {}", run.failure()));
             }
             format!("Pulled in {}:\n{}", dir, run.stdout.trim())
         }
@@ -825,6 +879,8 @@ pub async fn git_fetch(db: &WardsonDbClient, path: &str, remote: &str, branch: O
     };
 
     let auth = git_auth_config(db).await;
+    let url = remote_is_url(remote);
+    let before = if url { None } else { fetched_refs(&dir, remote).await };
 
     match run_git_within(GIT_NETWORK_TIMEOUT, git_command_with(&auth).args(["-C", &dir]).args(&fetch), "git", "git fetch").await {
         Ok(run) => {
@@ -832,14 +888,55 @@ pub async fn git_fetch(db: &WardsonDbClient, path: &str, remote: &str, branch: O
                 return format!("git fetch failed: {}", run.failure());
             }
             let report = format!("{}\n{}", run.stderr.trim(), run.stdout.trim()).trim().to_string();
-            if report.is_empty() {
-                format!("Fetched {remote} in {dir}: nothing new, the remote-tracking refs were current")
-            } else {
-                format!("Fetched {remote} in {dir}:\n{report}")
-            }
+            let after = if url { None } else { fetched_refs(&dir, remote).await };
+            fetch_said(remote, &dir, url, before, after, &report)
         }
         Err(e) => e,
     }
+}
+
+/// A fetch's remote is a URL (`://`, or the scp form's `:` before any
+/// `/`), as `fetch_remote` reads it, and no name of a remote.
+fn remote_is_url(remote: &str) -> bool {
+    remote.contains("://") || remote.find(':').is_some_and(|c| c > 0 && !remote[..c].contains('/'))
+}
+
+/// The refs a fetch of `remote` may move, each with the commit it names:
+/// its remote-tracking branches and the tags. None when git did not list
+/// them.
+async fn fetched_refs(dir: &str, remote: &str) -> Option<Vec<(String, String)>> {
+    let tracking = format!("refs/remotes/{remote}/");
+    let run = run_git(git_command().args(["-C", dir, "for-each-ref", "--format=%(refname) %(objectname)", &tracking, "refs/tags/"]), "git").await.ok()?;
+    run.status.success().then(|| run.stdout.lines().filter_map(|line| line.split_once(' ')).map(|(name, at)| (name.to_string(), at.to_string())).collect())
+}
+
+/// What a fetch says. From a URL, that no remote-tracking ref holds what it
+/// fetched: it is in FETCH_HEAD alone. From a remote, whether anything
+/// moved, judged by its refs before and after, since git writes a line for
+/// a branch it is named even when nothing moved; refs git did not list are
+/// judged by whether git said anything. git's own lines follow.
+fn fetch_said(remote: &str, dir: &str, url: bool, before: Option<Vec<(String, String)>>, after: Option<Vec<(String, String)>>, report: &str) -> String {
+    let lines = if report.is_empty() { String::new() } else { format!("\n{report}") };
+    if url {
+        return format!("Fetched {remote} in {dir}: a URL has no remote-tracking ref, so what was fetched is in FETCH_HEAD alone.{lines}");
+    }
+    let unmoved = match (before, after) {
+        (Some(before), Some(after)) => before == after,
+        _ => report.is_empty(),
+    };
+    if unmoved {
+        format!("Fetched {remote} in {dir}: nothing new, its remote-tracking refs and the tags are as they were.{lines}")
+    } else {
+        format!("Fetched {remote} in {dir}:{lines}")
+    }
+}
+
+/// When git refused to make a commit for want of an identity (it takes it
+/// from the configuration alone: `user.useConfigOnly`), what the operator
+/// does about it, with git's own words after.
+fn without_identity(what: &str, failure: &str) -> Option<String> {
+    let missing = ["Please tell me who you are", "auto-detection is disabled", "empty ident name"].iter().any(|said| failure.contains(said));
+    missing.then(|| format!("{what} failed: no name and email are set for git here; the operator sets them with /git-setup. git said: {}", failure.trim()))
 }
 
 /// Run `git diff`, of one file when `file` is given. Workspace restricted.
@@ -1057,11 +1154,16 @@ pub async fn git_checkout(path: &str, branch: &str) -> String {
 /// No automatic abort — the caller owns the resolution path. Closes
 /// Embra_Debug #55.
 pub async fn git_merge(path: &str, branch: &str, no_ff: bool) -> String {
+    git_merge_in(WORKSPACE_ROOT, path, branch, no_ff).await
+}
+
+/// [`git_merge`] against any root, for a test under a temporary directory.
+async fn git_merge_in(root: &str, path: &str, branch: &str, no_ff: bool) -> String {
     let branch = match positional(branch, "branch") {
         Ok(b) => b,
         Err(e) => return e,
     };
-    let dir = match git_dir(path).await {
+    let dir = match git_dir_in(root, path).await {
         Ok(d) => d,
         Err(e) => return e,
     };
@@ -1080,6 +1182,8 @@ pub async fn git_merge(path: &str, branch: &str, no_ff: bool) -> String {
                     "Merged '{}' into current branch of {}{}:\n{}",
                     branch, dir, ff_tag, run.report()
                 )
+            } else if let Some(said) = without_identity("git merge", &run.stderr) {
+                said
             } else {
                 format!(
                     "git merge failed in {} (likely conflicts — resolve via file_* tools, then git_add + git_commit, or run `git merge --abort` manually):\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -1705,14 +1809,18 @@ mod git_command_tests {
             "{}",
             git_ssh_command()
         );
-        assert_eq!(env["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(env["GIT_CONFIG_COUNT"], "3");
         assert_eq!(env["GIT_CONFIG_KEY_0"], "core.hooksPath");
         assert_eq!(env["GIT_CONFIG_VALUE_0"], GIT_HOOKS_DIR);
         assert_eq!(env["GIT_CONFIG_KEY_1"], "url.https://oauth2:tok@gitlab.example/.insteadOf");
         assert_eq!(env["GIT_CONFIG_VALUE_1"], "https://gitlab.example/");
+        assert_eq!((env["GIT_CONFIG_KEY_2"].as_str(), env["GIT_CONFIG_VALUE_2"].as_str()), ("user.useConfigOnly", "true"), "git never makes up an identity, whatever a call adds");
+        let removed: Vec<String> = cmd.as_std().get_envs().filter(|(_, value)| value.is_none()).map(|(key, _)| key.to_string_lossy().into_owned()).collect();
+        assert_eq!(removed, ["EMAIL", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME"], "nor takes one from the environment");
         let plain = env_of(&git_command());
-        assert_eq!(plain["GIT_CONFIG_COUNT"], "1");
-        assert!(!plain.contains_key("GIT_CONFIG_KEY_1"));
+        assert_eq!(plain["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(plain["GIT_CONFIG_KEY_1"], "user.useConfigOnly");
+        assert!(!plain.contains_key("GIT_CONFIG_KEY_2"));
     }
 
     /// `/git-setup`'s two halves against a temporary global file: the
@@ -1904,11 +2012,12 @@ mod argument_tests {
     /// A root under the temporary directory with a repository `repo` in it,
     /// `commits` commits deep, commit n adding `file n.txt`.
     fn scratch_repo(name: &str, commits: usize) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("embra-git-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("embra-git-repo-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         for n in 0..commits {
             std::fs::write(repo.join(format!("file {n}.txt")), format!("{n}\n")).unwrap();
             git_in(&repo, &["add", "--", &format!("file {n}.txt")]);
@@ -1942,6 +2051,122 @@ mod argument_tests {
         git_in(&root.join("repo"), &["commit", "-q", "-m", "remove 0"]);
         let gone = log(GitLogArgs { paths: Some(vec!["file 0.txt".into()]), ..Default::default() }).await;
         assert!(gone.contains("remove 0") && gone.contains("commit 0") && !gone.contains("commit 1"), "{gone}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `git_status` says the branch, its upstream and how far apart they
+    /// are, then the changes: the swarm's finding D15, where it said the
+    /// changes alone. A clean tree says it is clean and where it stands.
+    #[tokio::test]
+    async fn the_status_names_the_branch_and_how_far_it_is_from_its_upstream() {
+        let root = scratch_repo("status", 1);
+        let repo = root.join("repo");
+        let shown = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        let at = root.to_str().unwrap().to_string();
+        let status = || {
+            let at = at.clone();
+            async move { git_status_in(&at, "repo").await }
+        };
+        assert_eq!(status().await, format!("Working tree clean at {shown}. On branch main, with no upstream."));
+        git_in(&repo, &["branch", "other"]);
+        git_in(&repo, &["branch", "-q", "--set-upstream-to=other"]);
+        assert_eq!(status().await, format!("Working tree clean at {shown}. On branch main, even with other (as of the last fetch)."));
+        let commit = |name: &str| {
+            std::fs::write(repo.join(format!("{name}.txt")), "x\n").unwrap();
+            git_in(&repo, &["add", "--", &format!("{name}.txt")]);
+            git_in(&repo, &["commit", "-q", "-m", name]);
+        };
+        commit("ahead");
+        git_in(&repo, &["checkout", "-q", "other"]);
+        commit("behind one");
+        commit("behind two");
+        git_in(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("new.txt"), "n\n").unwrap();
+        assert_eq!(status().await, format!("=== git status ({shown}) ===\nOn branch main, 1 commit ahead of other and 2 behind it (as of the last fetch).\n?? new.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The first line of a short status, said in words, in each of its
+    /// shapes.
+    #[test]
+    fn the_branch_line_is_said_in_words() {
+        for (head, said) in [
+            ("main", "On branch main, with no upstream."),
+            ("No commits yet on main", "On branch main, with no commits yet."),
+            ("HEAD (no branch)", "HEAD is detached: on no branch."),
+            ("main...origin/main", "On branch main, even with origin/main (as of the last fetch)."),
+            ("main...origin/main [ahead 2]", "On branch main, 2 commits ahead of origin/main (as of the last fetch)."),
+            ("main...origin/main [behind 1]", "On branch main, 1 commit behind origin/main (as of the last fetch)."),
+            ("topic...origin/topic [gone]", "On branch topic, whose upstream origin/topic is gone."),
+        ] {
+            assert_eq!(branch_said(head), said, "{head}");
+        }
+    }
+
+    /// A fetch that moved no ref says that nothing is new, though git wrote
+    /// a line for the branch it was named (the swarm's finding D17); one
+    /// that moved a ref says git's lines alone; refs git did not list are
+    /// judged by whether git said anything. The refs read are the remote's
+    /// tracking branches and the tags.
+    #[tokio::test]
+    async fn a_fetch_that_moved_nothing_says_so() {
+        let refs = |list: &[(&str, &str)]| Some(list.iter().map(|(name, at)| (name.to_string(), at.to_string())).collect::<Vec<_>>());
+        let named = " * branch            main       -> FETCH_HEAD";
+        let held = refs(&[("refs/remotes/origin/main", "aaaa")]);
+        assert_eq!(fetch_said("origin", "/r", false, held.clone(), held.clone(), named), format!("Fetched origin in /r: nothing new, its remote-tracking refs and the tags are as they were.\n{named}"));
+        let moved = refs(&[("refs/remotes/origin/main", "bbbb")]);
+        assert_eq!(fetch_said("origin", "/r", false, held, moved, "   aaaa..bbbb  main -> origin/main"), "Fetched origin in /r:\n   aaaa..bbbb  main -> origin/main");
+        assert_eq!(fetch_said("origin", "/r", false, None, None, ""), "Fetched origin in /r: nothing new, its remote-tracking refs and the tags are as they were.");
+
+        let root = scratch_repo("fetched-refs", 1);
+        let repo = root.join("repo");
+        git_in(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_in(&repo, &["update-ref", "refs/remotes/mirror/main", "HEAD"]);
+        git_in(&repo, &["tag", "v1"]);
+        let head = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let listed = fetched_refs(repo.to_str().unwrap(), "origin").await.unwrap();
+        assert_eq!(listed, [("refs/remotes/origin/main".to_string(), head.clone()), ("refs/tags/v1".to_string(), head)], "another remote's refs are not this fetch's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A fetch from a URL says that what it fetched is in FETCH_HEAD alone:
+    /// a URL has no remote-tracking ref (the swarm read a branch fetch as
+    /// moving nothing, D8).
+    #[test]
+    fn a_url_fetch_says_it_moved_no_tracking_ref() {
+        assert!(remote_is_url("https://git.example/r.git") && remote_is_url("git@host:r.git") && !remote_is_url("origin") && !remote_is_url("upstream/x"));
+        assert_eq!(
+            fetch_said("https://git.example/r.git", "/r", true, None, None, " * branch main -> FETCH_HEAD"),
+            "Fetched https://git.example/r.git in /r: a URL has no remote-tracking ref, so what was fetched is in FETCH_HEAD alone.\n * branch main -> FETCH_HEAD"
+        );
+    }
+
+    /// The tools' own git, with no identity in its configuration (no
+    /// global file is there off the OS) and none taken from the
+    /// environment, refuses to commit and to make a merge commit rather
+    /// than make one up (the swarm's findings D24/D25); the answer names
+    /// `/git-setup` and keeps git's words. Any other failure is said as git
+    /// said it.
+    #[tokio::test]
+    async fn a_commit_without_an_identity_names_git_setup() {
+        let root = scratch_repo("commit-identity", 1);
+        let repo = root.join("repo");
+        let at = root.to_str().unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git_in(&repo, &["add", "--", "a.txt"]);
+        let said = git_commit_in(at, "repo", "first").await;
+        let named = "failed: no name and email are set for git here; the operator sets them with /git-setup. git said: ";
+        assert!(said.starts_with(&format!("git commit {named}")) && said.contains("auto-detection is disabled"), "{said}");
+
+        git_in(&repo, &["commit", "-q", "-m", "a"]);
+        git_in(&repo, &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_in(&repo, &["add", "--", "b.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "b"]);
+        git_in(&repo, &["checkout", "-q", "main"]);
+        let merged = git_merge_in(at, "repo", "topic", true).await;
+        assert!(merged.starts_with(&format!("git merge {named}")), "{merged}");
+        assert_eq!(without_identity("git commit", "nothing to commit, working tree clean"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
