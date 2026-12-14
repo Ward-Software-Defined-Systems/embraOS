@@ -932,14 +932,16 @@ fn recent(view: &View, before: Option<MsgId>) -> Vec<Listed> {
     view.work().rev().filter(|entry| entry.at.as_ref().map(MsgId::of) != before).take(texts::RECENT_MAX + 1).filter_map(|entry| Listed::of_entry(view, entry)).collect()
 }
 
-/// The tasks nobody answered, each with what became of its member.
+/// The tasks not every member they asked has answered, each with whom it
+/// waits for once a member answered, and what became of a member it waits
+/// for.
 fn open_tasks(view: &View) -> Vec<(MsgId, String, String)> {
     crate::swarm::hub::tasks_of(view)
         .into_iter()
-        .filter(|task| task.state == "waiting")
+        .filter(|task| task.kind == rules::TASK && task.state == "waiting")
         .map(|task| {
             let gone: Vec<String> = task
-                .to
+                .owed_by
                 .iter()
                 .filter_map(|member| view.members.iter().find(|row| row.member == *member))
                 .filter_map(|row| match row.link() {
@@ -948,7 +950,10 @@ fn open_tasks(view: &View) -> Vec<(MsgId, String, String)> {
                     wire::MemberLink::Own | wire::MemberLink::Up => None,
                 })
                 .collect();
-            let state = if gone.is_empty() { "waiting".to_string() } else { format!("waiting; {}", gone.join(", ")) };
+            let mut state = if task.answers.is_empty() { "waiting".to_string() } else { format!("waiting for {}", view.to_of(&task.owed_by)) };
+            if !gone.is_empty() {
+                state = format!("{state}; {}", gone.join(", "));
+            }
             (task.id, view.to_of(&task.to), state)
         })
         .collect()
@@ -1374,6 +1379,12 @@ impl Runner {
             Some((told, view.frame.clone()))
         })??;
         self.mover.hub.turn_told(frame);
+        // A wait in a leader's turn does not return what its block carries.
+        let carried: Vec<MsgId> = match work {
+            Work::Reports { batch, .. } => batch.iter().map(|arrival| arrival.id).collect(),
+            Work::Task { .. } | Work::Lead { .. } => Vec::new(),
+        };
+        self.mover.hub.turn_carries(&carried);
         Some(told)
     }
 
@@ -2798,8 +2809,11 @@ mod tests {
 
         brain.hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
         brain.hub.told(delivery(2, 5, "cirrus", "decline", &[0], Some((0, 4)), "My soul does not allow it."));
-        model.script.then(says("One list is in and one task was declined: I give it to boreas."));
+        // A wait in that turn does not return what its block carries.
+        model.script.then(calls("", "swarm_await", json!({"seconds": 0}))).then(says("One list is in and one task was declined: I give it to boreas."));
         assert_eq!(runner.step().await, Next::Again);
+        let looked = last_of(&model.asked().await[2], "tool");
+        assert!(looked.contains("\"arrived\":[]") && looked.contains("\"timed_out\":true"), "the turn's own reports are no news to it: {looked}");
         let told = last_of(&model.asked().await[1], "user");
         assert!(told.starts_with("<swarm_reports epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: this instance leads an epoch"), "{told}");
         assert!(told.contains("Arrived, oldest first:\n- report 1.2 from boreas, answering 0.3:\nK7 has two gaps.\n- decline 2.5 from cirrus, answering 0.4:\nMy soul does not allow it.\n</swarm_reports>"), "{told}");
@@ -2815,11 +2829,11 @@ mod tests {
         model.script.then(calls("", "swarm_await", json!({"seconds": 1}))).then(says("Two tasks are out."));
         let ctx = brain.ctx();
         answered(&ctx, message("where do we stand?")).await;
-        let told = last_of(&model.asked().await[2], "user");
+        let told = last_of(&model.asked().await[3], "user");
         assert!(told.contains("<swarm_epoch id=\"3f9a1c2e77b0\" role=\"leader\">\nThis instance leads an epoch: 3 members, frame version 0, 0 open tasks, 1 message waiting for your next swarm turn (swarm_status shows them now). Goal: Map the three archives and say where they disagree.\n</swarm_epoch>"), "{told}");
         assert!(told.contains("<events_since_last_turn") && told.contains("Call the archive."), "{told}");
         assert!(told.ends_with("where do we stand?"), "{told}");
-        assert!(last_of(&model.asked().await[3], "tool").contains("The cold shelf has no index."));
+        assert!(last_of(&model.asked().await[4], "tool").contains("The cold shelf has no index."));
         assert_eq!(brain.acked(), ["1.2", "2.5", "2.6"]);
 
         // A lead that passed to this instance: a term of its own.
@@ -2829,7 +2843,7 @@ mod tests {
         brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(passed)) });
         model.script.then(says("I lead from here on."));
         assert_eq!(runner.step().await, Next::Again);
-        let told = last_of(&model.asked().await[4], "user");
+        let told = last_of(&model.asked().await[5], "user");
         assert!(told.starts_with("<swarm_lead epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: this instance leads the epoch from now on."), "{told}");
         assert!(told.contains("\nNo task is open.\n"), "{told}");
         assert_eq!(brain.saved(SESSION).await[6].1, "[Swarm epoch 3f9a1c2e77b0 is led from here]");
@@ -3398,13 +3412,35 @@ mod tests {
         }).collect()
     }
 
+    /// The leader's turn is told of a task not every member it asked has
+    /// answered: whom it waits for once one answered, and what became of a
+    /// member it waits for. An ask is no task of the leader's.
+    #[test]
+    fn an_open_task_names_the_members_it_waits_for() {
+        use crate::swarm::view::test_support::{entry, event as seen, member, running};
+        use wire::watch_event::Change;
+        let mut view = View::of(running(0));
+        view.apply(seen(11, Change::Entry(entry(0, 3, "task", &[], None, "Map your archive."))));
+        view.apply(seen(12, Change::Entry(entry(0, 4, "task", &[1], None, "Read K7."))));
+        view.apply(seen(13, Change::Entry(entry(1, 2, "report", &[0], Some((0, 3)), "K7 is mapped."))));
+        view.apply(seen(14, Change::Entry(entry(0, 5, "ask", &[2], None, "Where is K9?"))));
+        view.apply(seen(15, Change::Member(member(2, "cirrus", false, wire::MemberLink::Out))));
+        assert_eq!(
+            open_tasks(&view),
+            [
+                (MsgId { author: 0, seq: 3 }, "all".to_string(), "waiting for cirrus; cirrus is no member any more".to_string()),
+                (MsgId { author: 0, seq: 4 }, "boreas".to_string(), "waiting".to_string()),
+            ]
+        );
+    }
+
     /// A swarm turn's text is the memories its work brought up, said as
     /// that, then the work's block byte for byte; without any, the block
     /// alone. They are retrieved by the work's own text: a member's
     /// request, what arrived at the leader, the goal of a lead.
     #[test]
     fn the_key_of_a_swarm_turns_retrieval_is_its_works_own_text() {
-        let arrival = |seq: u64, body: &str| Arrival { id: MsgId { author: 1, seq }, kind: "task".into(), from: 1, from_name: "boreas".into(), to: vec![0], re: None, body: body.into(), frame_version: 1 };
+        let arrival = |seq: u64, body: &str| Arrival { id: MsgId { author: 1, seq }, kind: "task".into(), from: 1, from_name: "boreas".into(), to: vec![0], re: None, body: body.into(), frame_version: 1, at_ms: 0 };
         let goal = "Map the three archives.";
         assert_eq!(key_of(&Work::Task { arrival: arrival(3, "Compare the K7 archive with the cache."), beside: Vec::new() }, goal), "Compare the K7 archive with the cache.");
         assert_eq!(key_of(&Work::Reports { batch: vec![arrival(4, "K7 holds the maps."), arrival(5, "The cache is stale.")], waiting: 0 }, goal), "K7 holds the maps.\nThe cache is stale.");

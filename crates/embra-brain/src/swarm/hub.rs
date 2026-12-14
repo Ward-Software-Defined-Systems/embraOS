@@ -10,7 +10,7 @@
 //! test, a development run before the loop starts) has no swarm, and every
 //! tool says so.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,8 @@ pub(crate) struct Arrival {
     pub body: String,
     /// The frame it was written under.
     pub frame_version: u32,
+    /// Its author's clock; 0 for none.
+    pub at_ms: u64,
 }
 
 impl Arrival {
@@ -69,6 +71,7 @@ impl Arrival {
             re: body.re.as_ref().map(MsgId::of),
             body: String::from_utf8_lossy(&body.payload).into_owned(),
             frame_version: body.frame_version,
+            at_ms: body.wall_ms,
         })
     }
 }
@@ -135,6 +138,15 @@ struct Inner {
     read: BTreeSet<MsgId>,
     /// The newest arrivals that were acknowledged.
     kept: VecDeque<Arrival>,
+    /// What was acknowledged in this epoch: one handed over again is
+    /// acknowledged again and owed nothing, since the service did not hear
+    /// the first.
+    acked: BTreeSet<MsgId>,
+    /// Acknowledgements the stream was down for, told once it is up.
+    unsent: Vec<MsgId>,
+    /// What the running turn's block carries: a wait in the turn does not
+    /// return it as news.
+    carried: BTreeSet<MsgId>,
     /// The epoch whose arrivals are held, by its id; empty while none is
     /// named.
     arrivals_of: Vec<u8>,
@@ -192,9 +204,35 @@ pub(crate) fn install(hub: Arc<Hub>) {
 /// What a wait for answers came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Waited {
-    pub arrived: Vec<Arrival>,
-    pub waiting_for: Vec<MsgId>,
+    pub arrived: Vec<Answered>,
+    pub waiting_for: Vec<Owing>,
     pub timed_out: bool,
+}
+
+/// What `swarm_await` says of an answer the running turn has already.
+pub(crate) const SEEN_IN_BLOCK: &str = "in this turn's block";
+pub(crate) const SEEN_IN_TURN: &str = "returned by an earlier wait of this turn";
+pub(crate) const SEEN_BEFORE: &str = "read by an earlier turn";
+
+/// A message a wait returns, and whether the running turn has it already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Answered {
+    pub arrival: Arrival,
+    /// One of the `SEEN_*` words when the turn has it already.
+    pub seen: Option<&'static str>,
+}
+
+/// A message a wait is for that not every member it asked has answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Owing {
+    pub id: MsgId,
+    /// The members it asked that have not answered it, by name; one that is
+    /// no member any more is said so. `None` for a message that is not
+    /// among the entries kept, which one answer answers.
+    pub from: Option<Vec<String>>,
+    /// The wait goes on for it: a member it asked can still answer, or,
+    /// for a message not among the entries kept, nobody has.
+    pub waits: bool,
 }
 
 impl Hub {
@@ -212,6 +250,9 @@ impl Hub {
                 owed: Vec::new(),
                 read: BTreeSet::new(),
                 kept: VecDeque::new(),
+                acked: BTreeSet::new(),
+                unsent: Vec::new(),
+                carried: BTreeSet::new(),
                 arrivals_of: Vec::new(),
                 budget: HourlyBudget::new(0),
                 invites: Vec::new(),
@@ -259,6 +300,9 @@ impl Hub {
                 inner.owed.clear();
                 inner.read.clear();
                 inner.kept.clear();
+                inner.acked.clear();
+                inner.unsent.clear();
+                inner.carried.clear();
                 inner.sent.clear();
                 inner.arrivals_of.clear();
             }
@@ -266,6 +310,9 @@ impl Hub {
                 inner.owed.clear();
                 inner.read.clear();
                 inner.kept.clear();
+                inner.acked.clear();
+                inner.unsent.clear();
+                inner.carried.clear();
                 inner.sent.clear();
             }
             Some(wire::Phase::Ended) => {
@@ -427,20 +474,23 @@ impl Hub {
         self.lock().put_away.take()
     }
 
-    /// The brain's stream to the service is up.
+    /// The brain's stream to the service is up. What was acknowledged
+    /// while it was down is told now.
     pub(crate) fn up(&self, link: Arc<dyn Link>) {
         let mut inner = self.lock();
+        let unsent = std::mem::take(&mut inner.unsent);
+        inner.unsent = unsent.into_iter().filter(|id| !link.tell(ack_of(*id))).collect();
         inner.link = Some(link);
     }
 
     /// The stream is down: nothing the service said holds any more, and
-    /// what it handed over will be handed over again.
+    /// what it handed over will be handed over again. What the running
+    /// turn read stays read: it is acknowledged when the turn is saved.
     pub(crate) fn down(&self) {
         let mut inner = self.lock();
         inner.link = None;
         inner.view = None;
         inner.owed.clear();
-        inner.read.clear();
         self.moved(&mut inner);
     }
 
@@ -455,10 +505,15 @@ impl Hub {
             }
             wire::brain_down::Down::Event(event) => inner.view.as_mut().and_then(|view| view.apply(event)),
             wire::brain_down::Down::Delivery(delivery) => {
-                if let Some(arrival) = Arrival::of(delivery)
-                    && !inner.owed.iter().any(|held| held.id == arrival.id)
-                {
-                    inner.owed.push(arrival);
+                if let Some(arrival) = Arrival::of(delivery) {
+                    if inner.acked.contains(&arrival.id) {
+                        // Acknowledged here and handed over again: the
+                        // service did not hear it. It is told again, and
+                        // nothing is owed.
+                        Self::tell_ack(&mut inner, arrival.id);
+                    } else if !inner.owed.iter().any(|held| held.id == arrival.id) {
+                        inner.owed.push(arrival);
+                    }
                 }
                 None
             }
@@ -511,33 +566,59 @@ impl Hub {
     /// more. The newest stay at hand for an answer that is asked about
     /// after it came.
     pub(crate) fn ack(&self, ids: &[MsgId]) {
-        let mut inner = self.lock();
-        let link = inner.link.clone();
+        Self::take(&mut self.lock(), ids, false);
+    }
+
+    /// Takes `ids`: what is owed of them is owed no more, and the service
+    /// is told of each the brain was handed, once, and again for one it was
+    /// handed again. `read`: the running turn read them through
+    /// `swarm_await`, so they were handed over here even when the stream
+    /// dropped since and the service has not handed them over again yet.
+    fn take(inner: &mut Inner, ids: &[MsgId], read: bool) {
         for id in ids {
-            let Some(at) = inner.owed.iter().position(|held| held.id == *id) else { continue };
-            let arrival = inner.owed.remove(at);
-            inner.read.remove(id);
-            inner.kept.push_back(arrival);
-            if inner.kept.len() > KEPT_MAX {
-                inner.kept.pop_front();
+            let owed = inner.owed.iter().position(|held| held.id == *id);
+            if let Some(at) = owed {
+                let arrival = inner.owed.remove(at);
+                inner.kept.push_back(arrival);
+                if inner.kept.len() > KEPT_MAX {
+                    inner.kept.pop_front();
+                }
             }
-            if let Some(link) = &link {
-                link.tell(wire::BrainUp { up: Some(wire::brain_up::Up::Ack(id.to_ref())) });
+            let read = inner.read.remove(id) || read;
+            if owed.is_none() && !read {
+                continue;
+            }
+            if inner.acked.insert(*id) || owed.is_some() {
+                Self::tell_ack(inner, *id);
             }
         }
+    }
+
+    /// Tells the service that the brain took `id`; kept to be told when the
+    /// stream is up again if it is down.
+    fn tell_ack(inner: &mut Inner, id: MsgId) {
+        let told = inner.link.as_ref().is_some_and(|link| link.tell(ack_of(id)));
+        if !told && !inner.unsent.contains(&id) {
+            inner.unsent.push(id);
+        }
+    }
+
+    /// The running turn's block carries these arrivals: a wait in the turn
+    /// does not return them as news, and says so of an answer among them.
+    pub(crate) fn turn_carries(&self, ids: &[MsgId]) {
+        self.lock().carried = ids.iter().copied().collect();
     }
 
     /// A turn is over. What it read through `swarm_await` is acknowledged
     /// when it was saved, and is read again by a later turn when it was
     /// not; what it sent is forgotten either way.
     pub(crate) fn turn_over(&self, saved: bool) {
-        let read: Vec<MsgId> = {
-            let mut inner = self.lock();
-            inner.sent.clear();
-            std::mem::take(&mut inner.read).into_iter().collect()
-        };
+        let mut inner = self.lock();
+        inner.sent.clear();
+        inner.carried.clear();
+        let read: Vec<MsgId> = std::mem::take(&mut inner.read).into_iter().collect();
         if saved {
-            self.ack(&read);
+            Self::take(&mut inner, &read, true);
         }
     }
 
@@ -592,7 +673,7 @@ impl Hub {
         let inner = self.lock();
         let view = inner.view.as_ref()?;
         let epoch = view.epoch.as_ref()?;
-        let open = tasks_of(view).iter().filter(|task| task.state == "waiting").count();
+        let open = tasks_of(view).iter().filter(|task| task.kind == rules::TASK && task.state == "waiting").count();
         Some(super::texts::epoch_header(&place.epoch, view.names().len(), view.frame.version, open, inner.owed.len(), &epoch.goal))
     }
 
@@ -724,29 +805,67 @@ impl Hub {
         }))
     }
 
-    /// Answers to `ids`, each a message of another member's that names
-    /// one of them, as far as they are here: an arrival with its whole
-    /// text, or an entry of the log with the start of it.
-    fn answers(inner: &mut Inner, ids: &[MsgId]) -> (Vec<Arrival>, Vec<MsgId>) {
-        let (mut found, mut missing) = (Vec::new(), Vec::new());
+    /// Answers to `ids`, from each member a message asked (its `to`, or
+    /// every member but its author): the oldest of each member's messages
+    /// that answers it (`answers_it`), an arrival with its whole text or an
+    /// entry of the log with the start of it, said `seen` when the turn has
+    /// it already. A message is owed by each member it asked that has not
+    /// answered; one that is no member any more is not waited for. A
+    /// message that is not among the entries kept is answered by one answer.
+    fn answers(inner: &mut Inner, ids: &[MsgId]) -> (Vec<Answered>, Vec<Owing>) {
+        let (mut found, mut owing) = (Vec::new(), Vec::new());
         for id in ids {
-            let arrived = inner.owed.iter().chain(inner.kept.iter()).find(|arrival| arrival.re == Some(*id) && !expects_answer(inner.view.as_ref(), &arrival.kind)).cloned();
-            let answer = arrived.or_else(|| {
-                let view = inner.view.as_ref()?;
-                let entry = view.answer_to(*id)?;
-                (!expects_answer(Some(view), &entry.kind)).then(|| listed_as_arrival(view, entry))?
-            });
-            match answer {
-                Some(answer) => {
-                    if inner.owed.iter().any(|held| held.id == answer.id) {
-                        inner.read.insert(answer.id);
-                    }
-                    found.push(answer);
+            let view = inner.view.as_ref();
+            let answers = |kind: &str, re: Option<MsgId>, author: u32| re == Some(*id) && author != id.author && answers_it(view, kind);
+            // Each member's oldest answer: what arrived first (its whole
+            // text), then the log.
+            let mut by_member: BTreeMap<u32, Answered> = BTreeMap::new();
+            let mut take = |arrival: Arrival, seen: Option<&'static str>| {
+                if by_member.get(&arrival.from).is_none_or(|held| arrival.id.seq < held.arrival.id.seq) {
+                    by_member.insert(arrival.from, Answered { arrival, seen });
                 }
-                None => missing.push(*id),
+            };
+            for arrival in inner.owed.iter().filter(|arrival| answers(&arrival.kind, arrival.re, arrival.from)) {
+                let seen = if inner.carried.contains(&arrival.id) {
+                    Some(SEEN_IN_BLOCK)
+                } else if inner.read.contains(&arrival.id) {
+                    Some(SEEN_IN_TURN)
+                } else {
+                    None
+                };
+                take(arrival.clone(), seen);
+            }
+            for arrival in inner.kept.iter().filter(|arrival| answers(&arrival.kind, arrival.re, arrival.from)) {
+                take(arrival.clone(), Some(SEEN_BEFORE));
+            }
+            if let Some(view) = view {
+                for entry in view.work().filter(|entry| entry.at.as_ref().is_some_and(|at| answers(&entry.kind, entry.re.as_ref().map(MsgId::of), at.author))) {
+                    if let Some(arrival) = listed_as_arrival(view, entry) {
+                        let seen = inner.acked.contains(&arrival.id).then_some(SEEN_BEFORE);
+                        take(arrival, seen);
+                    }
+                }
+            }
+            match view.and_then(|view| view.entry(*id).map(|asked| (view, asked))) {
+                Some((view, asked)) => {
+                    let missing: Vec<u32> = asked_of(view, *id, &asked.to).into_iter().filter(|member| !by_member.contains_key(member)).collect();
+                    if !missing.is_empty() {
+                        let out = |member: u32| view.members.iter().any(|row| row.member == member && row.link() == wire::MemberLink::Out);
+                        let from = missing.iter().map(|member| if out(*member) { format!("{} (no member any more)", view.name_of(*member)) } else { view.name_of(*member) }).collect();
+                        owing.push(Owing { id: *id, from: Some(from), waits: missing.iter().any(|member| !out(*member)) });
+                    }
+                }
+                None if by_member.is_empty() => owing.push(Owing { id: *id, from: None, waits: true }),
+                None => {}
+            }
+            for answered in by_member.into_values() {
+                if answered.seen.is_none() && inner.owed.iter().any(|held| held.id == answered.arrival.id) {
+                    inner.read.insert(answered.arrival.id);
+                }
+                found.push(answered);
             }
         }
-        (found, missing)
+        (found, owing)
     }
 
     /// The oldest arrival nobody read that answers a message of this
@@ -757,7 +876,7 @@ impl Hub {
         let next = inner
             .owed
             .iter()
-            .find(|arrival| !inner.read.contains(&arrival.id) && !expects_answer(view, &arrival.kind) && (arrival.re.is_some_and(|re| re.author == me) || arrival.kind == rules::FINDING))
+            .find(|arrival| !inner.read.contains(&arrival.id) && !inner.carried.contains(&arrival.id) && !expects_answer(view, &arrival.kind) && (arrival.re.is_some_and(|re| re.author == me) || arrival.kind == rules::FINDING))
             .cloned()?;
         inner.read.insert(next.id);
         Some(next)
@@ -779,11 +898,11 @@ impl Hub {
                 let mut inner = self.lock();
                 if ids.is_empty() {
                     if let Some(next) = Self::next_unread(&mut inner) {
-                        return Some(Waited { arrived: vec![next], waiting_for: Vec::new(), timed_out: false });
+                        return Some(Waited { arrived: vec![Answered { arrival: next, seen: None }], waiting_for: Vec::new(), timed_out: false });
                     }
                 } else {
                     let (arrived, waiting_for) = Self::answers(&mut inner, ids);
-                    if waiting_for.is_empty() {
+                    if !waiting_for.iter().any(|owing| owing.waits) {
                         return Some(Waited { arrived, waiting_for, timed_out: false });
                     }
                 }
@@ -808,6 +927,23 @@ fn expects_answer(view: Option<&View>, kind: &str) -> bool {
     rules::rule(view.map_or(&empty, |view| &view.frame), kind).is_some_and(|rule| rule.expects_answer)
 }
 
+/// A message of `kind` in reply to another is an answer to it: one that
+/// asks for no answer itself and is no finding, which is for every member.
+fn answers_it(view: Option<&View>, kind: &str) -> bool {
+    kind != rules::FINDING && !expects_answer(view, kind)
+}
+
+/// The members message `id` asked: its `to`, or every member but its
+/// author.
+fn asked_of(view: &View, id: MsgId, to: &[u32]) -> Vec<u32> {
+    if to.is_empty() { view.members.iter().map(|row| row.member).filter(|member| *member != id.author).collect() } else { to.iter().copied().filter(|member| *member != id.author).collect() }
+}
+
+/// The service is told that the brain took `id`.
+fn ack_of(id: MsgId) -> wire::BrainUp {
+    wire::BrainUp { up: Some(wire::brain_up::Up::Ack(id.to_ref())) }
+}
+
 /// An entry of the log as an arrival: the start of its text.
 fn listed_as_arrival(view: &View, entry: &wire::WireEntry) -> Option<Arrival> {
     let at = entry.at.as_ref()?;
@@ -815,11 +951,11 @@ fn listed_as_arrival(view: &View, entry: &wire::WireEntry) -> Option<Arrival> {
     if entry.bytes as usize > entry.preview.len() {
         body.push_str(&format!("\n[cut here: the message is {} bytes; swarm_status with id \"{}\" shows it whole]", entry.bytes, MsgId::of(at)));
     }
-    Some(Arrival { id: MsgId::of(at), kind: entry.kind.clone(), from: at.author, from_name: view.name_of(at.author), to: entry.to.clone(), re: entry.re.as_ref().map(MsgId::of), body, frame_version: view.frame.version })
+    Some(Arrival { id: MsgId::of(at), kind: entry.kind.clone(), from: at.author, from_name: view.name_of(at.author), to: entry.to.clone(), re: entry.re.as_ref().map(MsgId::of), body, frame_version: view.frame.version, at_ms: entry.at_ms })
 }
 
 /// An author's clock, as a row says it: UTC, to the second. None for no time.
-fn said_at(wall_ms: u64) -> Option<String> {
+pub(crate) fn said_at(wall_ms: u64) -> Option<String> {
     let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(wall_ms).ok().filter(|ms| *ms > 0)?)?;
     Some(at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
@@ -857,28 +993,48 @@ fn listed(view: &View, entry: &wire::WireEntry) -> Value {
     row
 }
 
-/// A task the leader gave out, and what became of it.
+/// A message that asks for an answer (a task, an ask, a poll, a kind of
+/// the frame's that is answered), and what became of it with each member
+/// it asked.
 pub(crate) struct TaskRow {
     pub id: MsgId,
+    pub kind: String,
     pub to: Vec<u32>,
-    /// `waiting`, `reported` or `declined`.
+    /// `waiting` while a member it asked has not answered; then `reported`
+    /// or `declined` when every answer is one, and `answered` otherwise.
     pub state: &'static str,
-    pub answer: Option<MsgId>,
+    /// Each member's first answer, by member.
+    pub answers: Vec<MsgId>,
+    /// The members it asked that have not answered.
+    pub owed_by: Vec<u32>,
 }
 
-/// The tasks among the entries kept, oldest first.
+/// The messages that ask for an answer among the entries kept, oldest
+/// first.
 pub(crate) fn tasks_of(view: &View) -> Vec<TaskRow> {
     view.work()
-        .filter(|entry| entry.kind == rules::TASK)
-        .filter_map(|task| {
-            let id = MsgId::of(task.at.as_ref()?);
-            let answer = view.work().find(|entry| entry.re.as_ref().map(MsgId::of) == Some(id) && (entry.kind == rules::REPORT || entry.kind == rules::DECLINE));
-            let state = match answer.map(|entry| entry.kind.as_str()) {
-                Some(rules::REPORT) => "reported",
-                Some(_) => "declined",
-                None => "waiting",
+        .filter(|entry| expects_answer(Some(view), &entry.kind))
+        .filter_map(|asked| {
+            let id = MsgId::of(asked.at.as_ref()?);
+            let mut first: BTreeMap<u32, &wire::WireEntry> = BTreeMap::new();
+            for entry in view.work().filter(|entry| entry.re.as_ref().map(MsgId::of) == Some(id) && answers_it(Some(view), &entry.kind)) {
+                if let Some(at) = entry.at.as_ref().filter(|at| at.author != id.author) {
+                    first.entry(at.author).or_insert(entry);
+                }
+            }
+            let owed_by: Vec<u32> = asked_of(view, id, &asked.to).into_iter().filter(|member| !first.contains_key(member)).collect();
+            let every = |kind: &str| first.values().all(|entry| entry.kind == kind);
+            let state = if !owed_by.is_empty() || first.is_empty() {
+                "waiting"
+            } else if every(rules::REPORT) {
+                "reported"
+            } else if every(rules::DECLINE) {
+                "declined"
+            } else {
+                "answered"
             };
-            Some(TaskRow { id, to: task.to.clone(), state, answer: answer.and_then(|entry| entry.at.as_ref()).map(MsgId::of) })
+            let answers = first.values().filter_map(|entry| entry.at.as_ref()).map(MsgId::of).collect();
+            Some(TaskRow { id, kind: asked.kind.clone(), to: asked.to.clone(), state, answers, owed_by })
         })
         .collect()
 }
@@ -935,9 +1091,12 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
     let tasks: Vec<Value> = tasks_of(view)
         .into_iter()
         .map(|task| {
-            let mut row = json!({ "id": task.id.to_string(), "to": view.to_of(&task.to), "state": task.state });
-            if let Some(answer) = task.answer {
-                row["answer"] = json!(answer.to_string());
+            let mut row = json!({ "id": task.id.to_string(), "kind": task.kind, "to": view.to_of(&task.to), "state": task.state });
+            if !task.answers.is_empty() {
+                row["answers"] = json!(task.answers.iter().map(MsgId::to_string).collect::<Vec<_>>());
+            }
+            if !task.owed_by.is_empty() {
+                row["waiting_for"] = json!(task.owed_by.iter().map(|member| view.name_of(*member)).collect::<Vec<_>>());
             }
             row
         })
@@ -1080,6 +1239,8 @@ pub(crate) mod test_support {
         pub entries: Mutex<Vec<wire::ReadEntry>>,
         /// The service does not answer.
         pub away: Mutex<bool>,
+        /// The stream is down: `tell` carries nothing.
+        pub deaf: Mutex<bool>,
         pub next_seq: Mutex<u64>,
         pub me: u32,
     }
@@ -1124,6 +1285,9 @@ pub(crate) mod test_support {
         }
 
         fn tell(&self, up: wire::BrainUp) -> bool {
+            if *self.deaf.lock().unwrap() {
+                return false;
+            }
             self.told.lock().unwrap().push(up);
             true
         }
@@ -1157,7 +1321,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-    use crate::swarm::view::test_support::{entry, running};
+    use crate::swarm::view::test_support::{entry, member, running};
     use crate::swarm::Place;
     use embra_boot::swarm::ServiceState;
     use wire::watch_event::Change;
@@ -1409,9 +1573,9 @@ mod tests {
         assert_eq!(
             all["tasks"],
             json!([
-                {"id": "0.3", "to": "boreas", "state": "reported", "answer": "1.2"},
-                {"id": "0.4", "to": "cirrus", "state": "waiting"},
-                {"id": "0.5", "to": "boreas", "state": "declined", "answer": "1.3"}
+                {"id": "0.3", "kind": "task", "to": "boreas", "state": "reported", "answers": ["1.2"]},
+                {"id": "0.4", "kind": "task", "to": "cirrus", "state": "waiting", "waiting_for": ["cirrus"]},
+                {"id": "0.5", "kind": "task", "to": "boreas", "state": "declined", "answers": ["1.3"]}
             ])
         );
         assert_eq!(all["frame"], json!({"version": 0, "terms": [], "kinds": []}));
@@ -1475,7 +1639,7 @@ mod tests {
         // The answer to the first is here already.
         hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
         let waited = hub.wait(&[a], in_secs(300)).await.unwrap();
-        assert_eq!((waited.arrived.len(), waited.arrived[0].body.as_str(), waited.waiting_for.len(), waited.timed_out), (1, "K7 has two gaps.", 0, false));
+        assert_eq!((waited.arrived.len(), waited.arrived[0].arrival.body.as_str(), waited.waiting_for.len(), waited.timed_out), (1, "K7 has two gaps.", 0, false));
 
         // The answer to the second comes while the wait runs.
         let waiting = {
@@ -1489,7 +1653,7 @@ mod tests {
         assert!(!waiting.is_finished(), "a message that answers neither ends nothing");
         hub.told(delivery(2, 6, "cirrus", "decline", &[0], Some((0, 4)), "Not mine to read."));
         let waited = waiting.await.unwrap().unwrap();
-        assert_eq!(waited.arrived.iter().map(|a| a.id.to_string()).collect::<Vec<_>>(), ["1.2", "2.6"]);
+        assert_eq!(waited.arrived.iter().map(|a| a.arrival.id.to_string()).collect::<Vec<_>>(), ["1.2", "2.6"]);
         assert!(waited.waiting_for.is_empty() && !waited.timed_out);
 
         // Nothing answers: the deadline ends it, and it says what is missing.
@@ -1497,7 +1661,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let waited = hub.wait(&[a, c], in_secs(120)).await.unwrap();
         assert_eq!(tokio::time::Instant::now() - started, Duration::from_secs(120));
-        assert_eq!((waited.arrived.len(), waited.waiting_for, waited.timed_out), (1, vec![c], true));
+        assert_eq!((waited.arrived.len(), waited.waiting_for.iter().map(|owing| owing.id).collect::<Vec<_>>(), waited.timed_out), (1, vec![c], true));
 
         // What a turn read this way is acknowledged when the turn is saved, and read again when it was not.
         assert_eq!(hub.owed().len(), 3);
@@ -1509,6 +1673,166 @@ mod tests {
         // And an answer that was taken is still found by a later wait.
         let waited = hub.wait(&[a], in_secs(1)).await.unwrap();
         assert_eq!((waited.arrived.len(), waited.timed_out), (1, false));
+    }
+
+    /// A poll asks every other member, and a wait for it ends when each has
+    /// answered: one answer is not all of them, a finding in reply answers
+    /// nothing, and a wait that runs out names who has not answered. A
+    /// member that is no member any more is not waited for, and is said so.
+    /// Time is the test's own.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_waits_for_every_member_it_asked() {
+        let (hub, _link) = hub_in_epoch(1);
+        let in_secs = |secs: u64| tokio::time::Instant::now() + Duration::from_secs(secs);
+        let poll = MsgId { author: 1, seq: 3 };
+        hub.told(event(11, Change::Entry(entry(1, 3, "poll", &[], None, "Which archive is the oldest?"))));
+        hub.told(delivery(0, 4, "atlas", "answer", &[1], Some((1, 3)), "K7."));
+        hub.told(delivery(2, 5, "cirrus", "finding", &[], Some((1, 3)), "A note on the poll, for every member."));
+        let waited = hub.wait(&[poll], in_secs(60)).await.unwrap();
+        assert_eq!(waited.arrived.iter().map(|a| a.arrival.id.to_string()).collect::<Vec<_>>(), ["0.4"], "a finding answers nothing");
+        assert_eq!((waited.waiting_for, waited.timed_out), (vec![Owing { id: poll, from: Some(vec!["cirrus".to_string()]), waits: true }], true));
+
+        // The second answer ends the wait; the first is said to be one this turn has.
+        let waiting = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.wait(&[poll], tokio::time::Instant::now() + Duration::from_secs(60)).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "cirrus has not answered");
+        hub.told(delivery(2, 6, "cirrus", "answer", &[1], Some((1, 3)), "K9."));
+        let waited = waiting.await.unwrap().unwrap();
+        assert_eq!(waited.arrived.iter().map(|a| (a.arrival.id.to_string(), a.seen)).collect::<Vec<_>>(), [("0.4".to_string(), Some(SEEN_IN_TURN)), ("2.6".to_string(), None)]);
+        assert!(waited.waiting_for.is_empty() && !waited.timed_out);
+
+        // A member that left can answer nothing: the wait does not go on for it.
+        let ask = MsgId { author: 1, seq: 7 };
+        hub.told(event(12, Change::Entry(entry(1, 7, "ask", &[2], None, "Where is K9?"))));
+        hub.told(event(13, Change::Member(member(2, "cirrus", false, wire::MemberLink::Out))));
+        let started = tokio::time::Instant::now();
+        let waited = hub.wait(&[ask], in_secs(60)).await.unwrap();
+        assert_eq!(tokio::time::Instant::now() - started, Duration::ZERO, "nothing can answer it");
+        assert_eq!((waited.waiting_for, waited.timed_out), (vec![Owing { id: ask, from: Some(vec!["cirrus (no member any more)".to_string()]), waits: false }], false));
+    }
+
+    /// A task to every member is reported once each has reported; until
+    /// then it waits, naming who has not answered. An ask and a poll are
+    /// listed the same way, a finding in reply answers nothing, and a task
+    /// one member declined is answered, not reported. The leader's header
+    /// counts the tasks that wait.
+    #[test]
+    fn a_task_to_every_member_is_reported_when_each_has_answered() {
+        let (hub, _link) = hub_in_epoch(0);
+        let tasks = || hub.status(Some("tasks"), 20, Instant::now()).unwrap().unwrap()["tasks"].clone();
+        hub.told(event(11, Change::Entry(entry(0, 3, "task", &[], None, "Map your archive."))));
+        hub.told(event(12, Change::Entry(entry(1, 2, "report", &[0], Some((0, 3)), "K7 is mapped."))));
+        hub.told(event(13, Change::Entry(entry(2, 1, "finding", &[], Some((0, 3)), "The cold shelf has no index."))));
+        hub.told(event(14, Change::Entry(entry(1, 3, "ask", &[2], None, "Where is K9?"))));
+        assert_eq!(
+            tasks(),
+            json!([
+                {"id": "0.3", "kind": "task", "to": "all", "state": "waiting", "answers": ["1.2"], "waiting_for": ["cirrus"]},
+                {"id": "1.3", "kind": "ask", "to": "cirrus", "state": "waiting", "waiting_for": ["cirrus"]}
+            ])
+        );
+        assert!(hub.leader_header().unwrap().contains(" 1 open task, "), "{:?}", hub.leader_header());
+        hub.told(event(15, Change::Entry(entry(2, 2, "report", &[0], Some((0, 3)), "K9 is mapped."))));
+        hub.told(event(16, Change::Entry(entry(2, 3, "answer", &[1], Some((1, 3)), "On the cold shelf."))));
+        assert_eq!(
+            tasks(),
+            json!([
+                {"id": "0.3", "kind": "task", "to": "all", "state": "reported", "answers": ["1.2", "2.2"]},
+                {"id": "1.3", "kind": "ask", "to": "cirrus", "state": "answered", "answers": ["2.3"]}
+            ])
+        );
+        assert!(hub.leader_header().unwrap().contains(" 0 open tasks, "), "{:?}", hub.leader_header());
+        hub.told(event(17, Change::Entry(entry(0, 4, "task", &[1, 2], None, "Compare the two maps."))));
+        hub.told(event(18, Change::Entry(entry(1, 4, "report", &[0], Some((0, 4)), "They agree."))));
+        hub.told(event(19, Change::Entry(entry(2, 4, "decline", &[0], Some((0, 4)), "Not mine to read."))));
+        assert_eq!(tasks()[2], json!({"id": "0.4", "kind": "task", "to": "boreas, cirrus", "state": "answered", "answers": ["1.4", "2.4"]}));
+    }
+
+    /// An answer the running turn or an earlier one already has is
+    /// returned to a wait for it with words that say so: returned by an
+    /// earlier wait of this turn, read by an earlier turn. One this turn
+    /// has not seen says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_from_an_earlier_turn_is_marked_as_one() {
+        let (hub, _link) = hub_in_epoch(0);
+        let in_secs = |secs: u64| tokio::time::Instant::now() + Duration::from_secs(secs);
+        let task = MsgId { author: 0, seq: 3 };
+        hub.told(event(11, Change::Entry(entry(0, 3, "task", &[1], None, "Read K7."))));
+        hub.told(event(12, Change::Entry(entry(1, 2, "report", &[0], Some((0, 3)), "K7 has two gaps."))));
+        hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
+        let seen = |waited: Waited| waited.arrived.iter().map(|a| a.seen).collect::<Vec<_>>();
+        assert_eq!(seen(hub.wait(&[task], in_secs(5)).await.unwrap()), [None]);
+        assert_eq!(seen(hub.wait(&[task], in_secs(5)).await.unwrap()), [Some(SEEN_IN_TURN)]);
+        hub.turn_over(true);
+        let later = hub.wait(&[task], in_secs(5)).await.unwrap();
+        assert_eq!((later.arrived[0].arrival.body.as_str(), later.arrived[0].seen), ("K7 has two gaps.", Some(SEEN_BEFORE)), "the arrival kept, whole");
+    }
+
+    /// The reports a leader's turn carries in its block are not returned as
+    /// news by a wait in that turn, and a wait for the task they answer says
+    /// that the turn has them in its block. A turn that carries nothing is
+    /// told of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_in_a_reports_turn_does_not_return_its_own_batch() {
+        let (hub, _link) = hub_in_epoch(0);
+        let in_secs = |secs: u64| tokio::time::Instant::now() + Duration::from_secs(secs);
+        hub.told(event(11, Change::Entry(entry(0, 3, "task", &[1], None, "Read K7."))));
+        hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
+        hub.told(delivery(2, 1, "cirrus", "finding", &[], None, "The cold shelf has no index."));
+        hub.turn_carries(&[MsgId { author: 1, seq: 2 }]);
+        let next = hub.wait(&[], in_secs(5)).await.unwrap();
+        assert_eq!(next.arrived.iter().map(|a| a.arrival.id.to_string()).collect::<Vec<_>>(), ["2.1"], "the finding is news; the report is in the block");
+        assert!(hub.wait(&[], in_secs(5)).await.unwrap().timed_out, "nothing else is news");
+        let asked = hub.wait(&[MsgId { author: 0, seq: 3 }], in_secs(5)).await.unwrap();
+        assert_eq!((asked.arrived[0].arrival.id.to_string(), asked.arrived[0].seen, asked.timed_out), ("1.2".to_string(), Some(SEEN_IN_BLOCK), false));
+        hub.turn_over(false);
+        let next = hub.wait(&[], in_secs(5)).await.unwrap();
+        assert_eq!(next.arrived[0].arrival.id.to_string(), "1.2", "a turn that carries nothing is told of it");
+    }
+
+    /// An acknowledgement the stream did not carry is told once the stream
+    /// is up again; an arrival the service hands over again after it was
+    /// taken here is acknowledged again and owed nothing; and what a turn
+    /// read before the stream dropped is acknowledged when the turn is
+    /// saved.
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_lost_with_the_stream_is_sent_again() {
+        let (hub, link) = hub_in_epoch(0);
+        let acks = |link: &FakeLink| link.told.lock().unwrap().iter().filter_map(|up| if let Some(wire::brain_up::Up::Ack(at)) = &up.up { Some(MsgId::of(at).to_string()) } else { None }).collect::<Vec<_>>();
+        let snapshot = || wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(0))) };
+        let report = || delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps.");
+        hub.told(report());
+        *link.deaf.lock().unwrap() = true;
+        hub.ack(&[MsgId { author: 1, seq: 2 }]);
+        assert!(acks(&link).is_empty() && hub.owed().is_empty(), "taken here, and not heard by the service");
+        hub.down();
+        let again = FakeLink::new(0);
+        hub.up(again.clone());
+        assert_eq!(acks(&again), ["1.2"], "told once the stream is up");
+        hub.told(snapshot());
+        hub.told(report());
+        assert!(hub.owed().is_empty(), "handed over again, and owed nothing");
+        assert_eq!(acks(&again), ["1.2", "1.2"], "and acknowledged again");
+        hub.ack(&[MsgId { author: 1, seq: 2 }]);
+        assert_eq!(acks(&again).len(), 2, "told once each time it is handed over");
+
+        // A turn reads an answer and the stream drops: the saved turn
+        // acknowledges it before the service has handed it over again, and
+        // what it hands over then is owed nothing.
+        let answer = || delivery(2, 3, "cirrus", "answer", &[0], Some((0, 5)), "On the cold shelf.");
+        hub.told(answer());
+        assert_eq!(hub.wait(&[MsgId { author: 0, seq: 5 }], tokio::time::Instant::now() + Duration::from_secs(5)).await.unwrap().arrived.len(), 1);
+        hub.down();
+        let third = FakeLink::new(0);
+        hub.up(third.clone());
+        hub.turn_over(true);
+        assert_eq!(acks(&third), ["2.3"], "what the turn read is taken");
+        hub.told(snapshot());
+        hub.told(answer());
+        assert_eq!((acks(&third), hub.owed().len()), (vec!["2.3".to_string(), "2.3".to_string()], 0));
     }
 
     /// Without ids `swarm_await` returns the next message that answers one
@@ -1530,14 +1854,14 @@ mod tests {
         hub.told(delivery(0, 8, "atlas", "answer", &[1], Some((1, 4)), "The one on the cold shelf."));
         let first = hub.wait(&[], in_secs(60)).await.unwrap();
         let second = hub.wait(&[], in_secs(60)).await.unwrap();
-        assert_eq!((first.arrived[0].id.to_string(), second.arrived[0].id.to_string()), ("2.4".to_string(), "0.8".to_string()), "oldest first, each once");
+        assert_eq!((first.arrived[0].arrival.id.to_string(), second.arrived[0].arrival.id.to_string()), ("2.4".to_string(), "0.8".to_string()), "oldest first, each once");
         assert!(hub.wait(&[], in_secs(5)).await.unwrap().timed_out);
 
         // An answer known only from the log's entries.
         let mine = MsgId { author: 1, seq: 9 };
         hub.told(event(11, Change::Entry(entry(0, 12, "answer", &[1], Some((1, 9)), "From the log."))));
         let waited = hub.wait(&[mine], in_secs(5)).await.unwrap();
-        assert_eq!((waited.arrived[0].body.as_str(), waited.arrived[0].from_name.as_str(), waited.timed_out), ("From the log.", "atlas", false));
+        assert_eq!((waited.arrived[0].arrival.body.as_str(), waited.arrived[0].arrival.from_name.as_str(), waited.timed_out), ("From the log.", "atlas", false));
 
         // An epoch that no longer runs here ends the wait with nothing to say.
         hub.set_paused_here(true);
@@ -1666,7 +1990,7 @@ mod tests {
         assert_eq!(messages.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["0.3", "1.4"]);
         assert_eq!((messages[0].get("not_in_effect"), messages[1]["not_in_effect"].as_str()), (None, Some("its author was not in the epoch's term")));
         assert_eq!(all["findings"][0]["not_in_effect"].as_str(), Some("the frame it was written under is not in effect"));
-        assert_eq!(all["tasks"], json!([{"id": "0.3", "to": "boreas", "state": "waiting"}]), "a report not in effect answers nothing");
+        assert_eq!(all["tasks"], json!([{"id": "0.3", "kind": "task", "to": "boreas", "state": "waiting", "waiting_for": ["boreas"]}]), "a report not in effect answers nothing");
     }
 
     /// Every row says when its author wrote it, by its author's clock, and

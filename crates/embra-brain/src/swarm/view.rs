@@ -175,11 +175,6 @@ impl View {
     pub(crate) fn entry(&self, id: MsgId) -> Option<&wire::WireEntry> {
         self.wire.iter().find(|entry| entry.at.as_ref().map(MsgId::of) == Some(id))
     }
-
-    /// The first entry of the work that answers `id` and is another member's.
-    pub(crate) fn answer_to(&self, id: MsgId) -> Option<&wire::WireEntry> {
-        self.work().find(|entry| entry.re.as_ref().map(MsgId::of) == Some(id) && entry.at.as_ref().is_some_and(|at| at.author != id.author))
-    }
 }
 
 #[cfg(test)]
@@ -273,17 +268,12 @@ mod tests {
         assert_eq!((view.frame.version, view.can.len(), view.seq), (1, 3, 15));
     }
 
-    /// Answers are found by what they answer, among the work in effect and
-    /// from another member than the one that asked.
+    /// An entry is found by its id among those kept. (What answers a
+    /// message is the hub's: `hub::answers_it`, per member asked.)
     #[test]
-    fn an_answer_is_the_work_of_another_member_that_names_the_message() {
+    fn an_entry_is_found_by_its_id_among_those_kept() {
         let mut view = View::of(running(0));
-        view.apply(event(11, Change::Entry(entry(0, 3, "task", &[1], None, "Read K7."))));
-        view.apply(event(12, Change::Entry(entry(0, 4, "finding", &[], Some((0, 3)), "My own note on it."))));
-        assert!(view.answer_to(MsgId { author: 0, seq: 3 }).is_none(), "the asker's own message is no answer");
         view.apply(event(13, Change::Entry(entry(1, 2, "report", &[0], Some((0, 3)), "K7 has two gaps."))));
-        let answer = view.answer_to(MsgId { author: 0, seq: 3 }).expect("the report");
-        assert_eq!((answer.kind.as_str(), answer.at.as_ref().map(MsgId::of)), ("report", Some(MsgId { author: 1, seq: 2 })));
         assert!(view.entry(MsgId { author: 1, seq: 2 }).is_some() && view.entry(MsgId { author: 1, seq: 9 }).is_none());
     }
 

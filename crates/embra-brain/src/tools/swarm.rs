@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::registry::DispatchContext;
-use crate::swarm::hub::{self, Arrival, Hub};
+use crate::swarm::hub::{self, Hub};
 use crate::swarm::kinds::{self, Route};
 use crate::swarm::texts::{self, NO_EPOCH};
 use crate::swarm::{MsgId, Pause, Standing, frame};
@@ -45,7 +45,7 @@ fn id_of(text: &str, field: &str) -> Result<MsgId, DispatchError> {
 #[serde(deny_unknown_fields)]
 #[embra_tool(
     name = "swarm_status",
-    description = "Show the epoch this instance is part of (embraOS-Epoch-Swarm, experimental): a bounded collaboration of embraOS instances on one network under one operator, one of them the leader. Returns JSON: `epoch` (id, name, goal, state, this instance's role, the leader, the bound in swarm turns an hour and how many this instance used), `members` (name, role, state, and what its intelligence is doing), `tasks` (id, to, state: waiting, reported or declined, and the id of the answer), `frame` (its version, the shared terms and the message kinds it declares), `built_in_kinds` (the kinds every epoch has: who may send each, whether it is answered, and its size in bytes), `record_kinds` (the kinds of the epoch's own records: what each records and who writes it), the most recent `messages` and `findings` (id, kind, from, to, in_reply_to, at: the author's clock, body, and not_in_effect: why a message is not in effect) and the most recent `records` (the epoch's own entries, a new frame version, a member out, a claim of the lead, a pause, the end, each said in a line). An id is the author's number in the charter, a dot, and the entry's place in that member's log: ids of two members do not order, `at` does. `section` narrows it to one of epoch, members, tasks, frame, messages, findings and records; `epoch` comes with `members`, and `frame` with `built_in_kinds` and `record_kinds`. `limit` is how many messages, findings and records, default 20, at most 200. A long message is listed by its start; `id` shows one message whole. Read-only. Without an epoch it says so: the operator forms or joins one with /swarm."
+    description = "Show the epoch this instance is part of (embraOS-Epoch-Swarm, experimental): a bounded collaboration of embraOS instances on one network under one operator, one of them the leader. Returns JSON: `epoch` (id, name, goal, state, this instance's role, the leader, the bound in swarm turns an hour and how many this instance used), `members` (name, role, state, and what its intelligence is doing), `tasks` (each message that asks for an answer, a task, an ask, a poll: id, kind, to, state: waiting while a member it asked has not answered, then reported, declined or answered; `answers`, each member's first answer; `waiting_for`, the members that have not answered), `frame` (its version, the shared terms and the message kinds it declares), `built_in_kinds` (the kinds every epoch has: who may send each, whether it is answered, and its size in bytes), `record_kinds` (the kinds of the epoch's own records: what each records and who writes it), the most recent `messages` and `findings` (id, kind, from, to, in_reply_to, at: the author's clock, body, and not_in_effect: why a message is not in effect) and the most recent `records` (the epoch's own entries, a new frame version, a member out, a claim of the lead, a pause, the end, each said in a line). An id is the author's number in the charter, a dot, and the entry's place in that member's log: ids of two members do not order, `at` does. `section` narrows it to one of epoch, members, tasks, frame, messages, findings and records; `epoch` comes with `members`, and `frame` with `built_in_kinds` and `record_kinds`. `limit` is how many messages, findings and records, default 20, at most 200. A long message is listed by its start; `id` shows one message whole. Read-only. Without an epoch it says so: the operator forms or joins one with /swarm."
 )]
 pub struct SwarmStatusArgs {
     /// One part alone: epoch (with members), members, tasks, frame (with the built-in and the record kinds), messages, findings or records. Without it, all of them.
@@ -244,13 +244,13 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
 #[serde(deny_unknown_fields)]
 #[embra_tool(
     name = "swarm_await",
-    description = "Wait inside this turn for messages from the epoch's members: for the answers to the messages whose ids are given, or without ids for the next message that answers one of yours or is a finding. Returns JSON: `arrived` (id, kind, from, in_reply_to, body), `waiting_for` (the ids still unanswered) and `timed_out`. `seconds` is the longest wait, default 300, at most 570: one tool call runs ten minutes at most, so call it again to go on waiting. New work for this instance is never returned here: it starts a turn of its own. An error says so when there is no epoch."
+    description = "Wait inside this turn for messages from the epoch's members: for the answers to the messages whose ids are given, or without ids for the next message that answers one of yours or is a finding. With ids the wait ends when each member a message asked (its `to`, or every other member) has answered it or is no member any more; a finding answers nothing. Returns JSON: `arrived` (id, kind, from, in_reply_to, at: the author's clock, body, and `seen` when this turn has the message already: in its block, from an earlier wait, or read by an earlier turn), `waiting_for` (each id not yet answered by every member it asked, with `from`, those members) and `timed_out`. `seconds` is the longest wait, default 300, at most 570, and 0 looks without waiting: one tool call runs ten minutes at most, so call it again to go on waiting. New work for this instance is never returned here: it starts a turn of its own. An error says so when there is no epoch."
 )]
 pub struct SwarmAwaitArgs {
-    /// Ids of messages you sent: the wait ends when each has its answer. Without it, the next message that answers one of yours, or a finding.
+    /// Ids of messages you sent: the wait ends when each member each one asked has answered it. Without it, the next message that answers one of yours, or a finding, that this turn does not have yet.
     #[serde(default)]
     pub ids: Option<Vec<String>>,
-    /// The longest wait in seconds: default 300, at most 570.
+    /// The longest wait in seconds: default 300, at most 570; 0 looks without waiting.
     #[serde(default)]
     pub seconds: Option<u32>,
 }
@@ -261,7 +261,8 @@ impl SwarmAwaitArgs {
     }
 }
 
-fn arrived(arrival: &Arrival) -> serde_json::Value {
+fn arrived(answered: &hub::Answered) -> serde_json::Value {
+    let arrival = &answered.arrival;
     let mut row = json!({
         "id": arrival.id.to_string(),
         "kind": arrival.kind,
@@ -270,6 +271,20 @@ fn arrived(arrival: &Arrival) -> serde_json::Value {
     });
     if let Some(re) = arrival.re {
         row["in_reply_to"] = json!(re.to_string());
+    }
+    if let Some(at) = hub::said_at(arrival.at_ms) {
+        row["at"] = json!(at);
+    }
+    if let Some(seen) = answered.seen {
+        row["seen"] = json!(seen);
+    }
+    row
+}
+
+fn owing(owing: &hub::Owing) -> serde_json::Value {
+    let mut row = json!({ "id": owing.id.to_string() });
+    if let Some(from) = &owing.from {
+        row["from"] = json!(from);
     }
     row
 }
@@ -291,12 +306,12 @@ pub(crate) async fn wait(hub: Option<&Hub>, args: SwarmAwaitArgs) -> Result<Stri
         }
     }
     let limit = hub::AWAIT_LIMIT.as_secs() as u32;
-    let seconds = args.seconds.unwrap_or(hub::AWAIT_DEFAULT.as_secs() as u32).clamp(1, limit);
+    let seconds = args.seconds.unwrap_or(hub::AWAIT_DEFAULT.as_secs() as u32).min(limit);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds));
     let Some(waited) = hub.wait(&ids, deadline).await else { return Err(refused(NOT_HERE)) };
     Ok(json!({
         "arrived": waited.arrived.iter().map(arrived).collect::<Vec<_>>(),
-        "waiting_for": waited.waiting_for.iter().map(MsgId::to_string).collect::<Vec<_>>(),
+        "waiting_for": waited.waiting_for.iter().map(owing).collect::<Vec<_>>(),
         "timed_out": waited.timed_out,
     })
     .to_string())
@@ -497,6 +512,34 @@ mod tests {
         assert!(said(status(Some(&hub), SwarmStatusArgs { section: None, limit: None, id: Some("seven".into()) }).await).starts_with("ERR id takes a message's id as swarm_status shows it"));
     }
 
+    /// `seconds: 0` looks and does not wait: what is there is returned at
+    /// once, and what is not is said to be waited for, with the members
+    /// that owe it. An arrival says when its author wrote it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_of_zero_seconds_looks_and_does_not_wait() {
+        let (hub, _link) = hub_in_epoch(1);
+        hub.told(event(11, Change::Entry(entry(1, 4, "ask", &[0], None, "Which K7?"))));
+        let look = || {
+            let hub = hub.clone();
+            async move {
+                let started = tokio::time::Instant::now();
+                let answer = said(wait(Some(&hub), SwarmAwaitArgs { ids: Some(vec!["1.4".into()]), seconds: Some(0) }).await);
+                (serde_json::from_str::<serde_json::Value>(&answer).unwrap_or(json!(answer)), tokio::time::Instant::now() - started)
+            }
+        };
+        assert_eq!(look().await, (json!({"arrived": [], "waiting_for": [{"id": "1.4", "from": ["atlas"]}], "timed_out": true}), Duration::ZERO));
+        let mut answered = delivery(0, 8, "atlas", "answer", &[1], Some((1, 4)), "The one on the cold shelf.");
+        if let Some(wire::brain_down::Down::Delivery(delivery)) = &mut answered.down {
+            delivery.body.as_mut().unwrap().wall_ms = 1_800_000_000_000;
+        }
+        hub.told(answered);
+        assert_eq!(
+            look().await,
+            (json!({"arrived": [{"id": "0.8", "kind": "answer", "from": "atlas", "body": "The one on the cold shelf.", "in_reply_to": "1.4", "at": "2027-01-15T08:00:00Z"}], "waiting_for": [], "timed_out": false}), Duration::ZERO)
+        );
+        assert_eq!(look().await.0["arrived"][0]["seen"], json!("returned by an earlier wait of this turn"));
+    }
+
     /// `swarm_await` as the tool answers, and its limit: a wait is as long
     /// as the call says, 300 seconds when it says nothing, and never
     /// longer than one tool call may run less the time to say so. New work
@@ -518,10 +561,10 @@ mod tests {
         assert_eq!(run(Some(40), None).await.1, 40);
         assert_eq!(run(Some(86_400), None).await.1, 570, "one tool call runs ten minutes at most");
         assert_eq!(hub::AWAIT_LIMIT, crate::tools::registry::MAX_TOOL_DURATION - Duration::from_secs(30));
-        assert_eq!(run(Some(0), None).await.1, 1);
+        assert_eq!(run(Some(0), None).await.1, 0, "0 looks and does not wait");
 
         let (answer, took) = run(Some(60), Some(vec!["1.4".into(), " 1.4 ".into(), "1.5".into()])).await;
-        assert_eq!((answer, took), (json!({"arrived": [], "waiting_for": ["1.4", "1.5"], "timed_out": true}), 60));
+        assert_eq!((answer, took), (json!({"arrived": [], "waiting_for": [{"id": "1.4"}, {"id": "1.5"}], "timed_out": true}), 60), "messages that are not among the entries kept wait for one answer each");
         hub.told(delivery(0, 8, "atlas", "answer", &[1], Some((1, 4)), "The one on the cold shelf."));
         let (answer, took) = run(Some(60), Some(vec!["1.4".into()])).await;
         assert_eq!(took, 0);
