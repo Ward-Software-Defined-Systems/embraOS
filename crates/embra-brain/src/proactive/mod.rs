@@ -197,7 +197,7 @@ pub fn start_proactive_engine(
     let db = db.clone();
     let config_tz = config_tz.to_string();
 
-    // Normal health checks every 5 minutes: WardSONDB + system memory,
+    // Normal health checks every 5 minutes: WardSONDB + the machine's memory,
     // then the active LLM provider's endpoint (the first run, ~30 s after
     // boot, is the model check the config load never did). A `/provider`
     // switch or a finished setup flow re-runs the tick immediately.
@@ -213,8 +213,11 @@ pub fn start_proactive_engine(
             tokio::time::sleep(Duration::from_secs(30)).await;
 
             let mut previous: Option<ProviderProbe> = None;
+            // Whether the machine's memory stood at or over its line at the
+            // last reading (`memory_notice`).
+            let mut memory_high = false;
             loop {
-                run_health_checks(&db_health, &tx_health).await;
+                run_health_checks(&db_health, &tx_health, &mut memory_high).await;
                 previous = run_provider_probe(&db_health, &boot_key, previous, &tx_health).await;
                 tokio::select! {
                     _ = tokio::time::sleep(NORMAL_CHECK_INTERVAL) => {}
@@ -392,7 +395,7 @@ async fn run_provider_probe(
     Some(probe)
 }
 
-async fn run_health_checks(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>) {
+async fn run_health_checks(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>, memory_high: &mut bool) {
     // Check WardSONDB health with degradation awareness
     match db.health_detailed().await {
         Ok(detail) if detail.up => {
@@ -444,33 +447,45 @@ async fn run_health_checks(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>
         }
     }
 
-    // Check system memory
-    if let Some(usage) = get_memory_usage_mb()
-        && usage > 512
-    {
-        push_notification(
-            tx,
-            Notification::new(
-                Priority::Normal,
-                format!("High memory usage: {}MB", usage),
-            ),
-        );
+    tell_machine_memory(tx, memory_high, std::path::Path::new("/proc"));
+}
+
+/// The machine's memory at a health check, read from the kernel's
+/// records at `proc`: said once when the share in use reaches the line,
+/// and once when it is back under it (`memory_notice`).
+fn tell_machine_memory(tx: &mpsc::Sender<Notification>, high: &mut bool, proc: &std::path::Path) {
+    let reading = crate::tools::status::MachineMemoryReport::read(proc);
+    if let Some(notice) = memory_notice(high, reading.as_ref()) {
+        push_notification(tx, notice);
     }
 }
 
-fn get_memory_usage_mb() -> Option<u64> {
-    // Read from /proc/self/status on Linux
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if line.starts_with("VmRSS:") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if let Some(kb) = parts.get(1).and_then(|v| v.parse::<u64>().ok()) {
-                    return Some(kb / 1024);
-                }
-            }
-        }
+/// The share of the machine's memory in use, in percent, at which the
+/// operator is told (`memory_notice`).
+const MEMORY_NOTICE_PERCENT: u64 = 95;
+
+/// What the operator is told of the machine's memory at a health check:
+/// once when the share in use reaches `MEMORY_NOTICE_PERCENT`, and once
+/// when it is back under it. `high` is where the last reading stood, and
+/// this one moves it; a reading that could not be taken says nothing and
+/// moves nothing. The brain's own memory is not what is said: it is one
+/// process of the machine, and `system_status` shows it beside the
+/// machine's.
+fn memory_notice(high: &mut bool, now: Option<&crate::tools::status::MachineMemoryReport>) -> Option<Notification> {
+    let now = now?;
+    let at_or_over = now.used_percent >= MEMORY_NOTICE_PERCENT;
+    if at_or_over == *high {
+        return None;
     }
-    None
+    *high = at_or_over;
+    let gb = crate::native_model::gb;
+    let figures = format!("{} GB of {} GB, {} GB available", gb(now.used_mb), gb(now.total_mb), gb(now.available_mb));
+    let message = if at_or_over {
+        format!("The machine's memory is {}% in use: {figures}.", now.used_percent)
+    } else {
+        format!("The machine's memory is back under {MEMORY_NOTICE_PERCENT}% in use: {figures}.")
+    };
+    Some(Notification::new(Priority::Normal, message))
 }
 
 #[cfg(test)]
@@ -479,6 +494,75 @@ mod tests {
 
     fn note(text: &str) -> Notification {
         Notification::new(Priority::Normal, text)
+    }
+
+    /// The kernel's record of a machine of `total_mb` with `available_mb`
+    /// available.
+    fn reading(total_mb: u64, available_mb: u64) -> crate::tools::status::MachineMemoryReport {
+        crate::tools::status::MachineMemoryReport::of(&format!("MemTotal: {} kB\nMemAvailable: {} kB\n", total_mb * 1024, available_mb * 1024)).expect("both figures")
+    }
+
+    /// The machine's memory is said once when the share in use reaches
+    /// 95%, not again while it stays there, and once when it is back
+    /// under.
+    #[test]
+    fn the_machines_memory_is_said_once_at_95_percent_in_use_and_once_when_it_is_back_under() {
+        let mut high = false;
+        // 128 GB: 124,518 MiB in use is 94%, 124,519 is 95%.
+        assert!(memory_notice(&mut high, Some(&reading(131_072, 6_554))).is_none(), "94% says nothing");
+        let told = memory_notice(&mut high, Some(&reading(131_072, 6_553))).expect("95% is told");
+        assert_eq!(
+            (told.priority_label(), told.message.as_str()),
+            ("NOTICE", "The machine's memory is 95% in use: 121.6 GB of 128.0 GB, 6.4 GB available.")
+        );
+        assert!(told.act.is_none(), "a notice asks for no turn");
+        assert!(memory_notice(&mut high, Some(&reading(131_072, 1_024))).is_none(), "still over: told once");
+        let back = memory_notice(&mut high, Some(&reading(131_072, 47_000))).expect("back under is told");
+        assert_eq!(back.message, "The machine's memory is back under 95% in use: 82.1 GB of 128.0 GB, 45.9 GB available.");
+        assert!(memory_notice(&mut high, Some(&reading(131_072, 47_000))).is_none(), "still under: told once");
+    }
+
+    /// A health check reads the machine's memory from the kernel's record
+    /// and hands the operator its notice: once at the line, once back
+    /// under, and nothing without the record.
+    #[test]
+    fn a_health_check_hands_over_the_machines_memory_from_the_kernels_record() {
+        let proc = std::env::temp_dir().join(format!("embra-brain-proactive-memory-{}", std::process::id()));
+        std::fs::create_dir_all(&proc).unwrap();
+        let write = |available_mib: u64| {
+            std::fs::write(proc.join("meminfo"), format!("MemTotal: {} kB\nMemAvailable: {} kB\n", 131_072 * 1024, available_mib * 1024)).unwrap()
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut high = false;
+        write(6_553);
+        tell_machine_memory(&tx, &mut high, &proc);
+        tell_machine_memory(&tx, &mut high, &proc);
+        write(47_000);
+        tell_machine_memory(&tx, &mut high, &proc);
+        let said: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).map(|n| n.message).collect();
+        assert_eq!(
+            said,
+            [
+                "The machine's memory is 95% in use: 121.6 GB of 128.0 GB, 6.4 GB available.",
+                "The machine's memory is back under 95% in use: 82.1 GB of 128.0 GB, 45.9 GB available.",
+            ]
+        );
+        // Without the kernel's record nothing is said.
+        std::fs::remove_file(proc.join("meminfo")).unwrap();
+        tell_machine_memory(&tx, &mut high, &proc);
+        assert!(rx.try_recv().is_err(), "no record: nothing is said");
+        let _ = std::fs::remove_dir_all(&proc);
+    }
+
+    /// A reading that could not be taken says nothing and leaves where
+    /// the last one stood.
+    #[test]
+    fn a_memory_reading_that_could_not_be_taken_says_nothing_and_moves_nothing() {
+        for stood in [false, true] {
+            let mut high = stood;
+            assert!(memory_notice(&mut high, None).is_none());
+            assert_eq!(high, stood);
+        }
     }
 
     #[test]

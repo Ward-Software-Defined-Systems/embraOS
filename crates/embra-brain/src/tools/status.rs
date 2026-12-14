@@ -243,7 +243,13 @@ pub struct SystemStatus {
     /// `/proc/sys/kernel/osrelease`); null when it could not be read.
     pub kernel: Option<String>,
     pub uptime_seconds: u64,
+    /// The brain process's own resident memory (`VmRSS`), in MiB.
     pub memory_usage_mb: Option<u64>,
+    /// The machine's memory as the kernel says it
+    /// ([`MachineMemoryReport`]); omitted where its record cannot be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_memory: Option<MachineMemoryReport>,
     pub soul_status: String,
     /// True iff any memory collection exceeds the search window (FIX-6) —
     /// the correct replacement for the confabulated "frozen FTS indexer"
@@ -467,6 +473,35 @@ impl From<embra_boot::DisplayConsole> for DisplayConsoleReport {
     }
 }
 
+/// The machine's memory as the kernel says it in `/proc/meminfo`, in MiB:
+/// what it has in all (`MemTotal`), what is available for new work
+/// without swapping (`MemAvailable`), and what is in use, the rest.
+/// `used_percent` is the share in use, rounded down: the figure the
+/// operator's notice is held to (`proactive::memory_notice`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MachineMemoryReport {
+    pub total_mb: u64,
+    pub available_mb: u64,
+    pub used_mb: u64,
+    pub used_percent: u64,
+}
+
+impl MachineMemoryReport {
+    /// The figures of the kernel's record; none without both, or with
+    /// nothing in all. More available than in all is all of it.
+    pub(crate) fn of(meminfo: &str) -> Option<Self> {
+        let total_mb = crate::native_model::mib_of(meminfo, "MemTotal").filter(|&total| total > 0)?;
+        let available_mb = crate::native_model::mib_of(meminfo, "MemAvailable")?.min(total_mb);
+        let used_mb = total_mb - available_mb;
+        Some(Self { total_mb, available_mb, used_mb, used_percent: used_mb * 100 / total_mb })
+    }
+
+    /// The machine's memory now, from the kernel's records at `proc`.
+    pub(crate) fn read(proc: &std::path::Path) -> Option<Self> {
+        Self::of(&std::fs::read_to_string(proc.join("meminfo")).ok()?)
+    }
+}
+
 /// Where the report reads what the machine says of itself: its graphics
 /// cards, the native models' records and the display console's. The OS's is
 /// [`Machine::in_force`]; a test names its own, so that no test reads the
@@ -476,8 +511,9 @@ pub(crate) struct Machine {
     pub(crate) drm: std::path::PathBuf,
     /// embrad's record of the display console.
     pub(crate) display: std::path::PathBuf,
-    /// The native models' records, and the kernel's records of the
-    /// processes (`proc`), where an Intel GPU's use is read.
+    /// The native models' records, and the kernel's records (`proc`):
+    /// the machine's memory, and the processes, where an Intel GPU's use
+    /// is read.
     pub(crate) native: crate::native_model::Env,
     /// The console login's record.
     pub(crate) login: crate::login::Login,
@@ -582,6 +618,7 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
         kernel: kernel_release(),
         uptime_seconds: process_uptime_secs(),
         memory_usage_mb: get_memory_usage_mb(),
+        machine_memory: MachineMemoryReport::read(&machine.native.proc),
         soul_status: soul_status.into(),
         search_window_saturated,
         wardsondb: WardsondbSection {
@@ -912,7 +949,7 @@ fn get_memory_usage_mb() -> Option<u64> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_status",
-    description = "Report system status: version, the running kernel, uptime, soul status, memory usage, a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software) and `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role). Read-only; the operator changes the network with /network."
+    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software) and `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role). Read-only; the operator changes the network with /network."
 )]
 pub struct SystemStatusArgs {}
 
@@ -1267,6 +1304,7 @@ mod native_args_tests {
             kernel: Some("6.18.60".into()),
             uptime_seconds: 0,
             memory_usage_mb: None,
+            machine_memory: None,
             soul_status: "sealed".into(),
             search_window_saturated: false,
             wardsondb: WardsondbSection {
@@ -1337,6 +1375,44 @@ mod native_args_tests {
         if cfg!(target_os = "linux") {
             let v = serde_json::to_value(&status).unwrap();
             assert!(v["kernel"].as_str().is_some_and(|k| !k.is_empty()), "{v}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The machine's memory is read from the kernel's record: in all,
+    /// available, in use, and the share in use rounded down; a record
+    /// without both figures, or with nothing in all, gives none.
+    #[test]
+    fn the_machines_memory_is_read_from_the_kernels_record() {
+        let of = MachineMemoryReport::of;
+        assert_eq!(
+            of("MemTotal:       16777216 kB\nMemFree:          524288 kB\nMemAvailable:    4194304 kB\nBuffers:               0 kB\n"),
+            Some(MachineMemoryReport { total_mb: 16384, available_mb: 4096, used_mb: 12288, used_percent: 75 })
+        );
+        // 949 MiB of 1000 in use is 94%, never rounded up to 95%.
+        assert_eq!(of("MemTotal: 1024000 kB\nMemAvailable: 52224 kB\n").map(|m| m.used_percent), Some(94));
+        // More available than in all: nothing in use, and no underflow.
+        assert_eq!(of("MemTotal: 1024 kB\nMemAvailable: 2048 kB\n").map(|m| (m.used_mb, m.used_percent)), Some((0, 0)));
+        for broken in ["", "MemTotal: 1024 kB\n", "MemAvailable: 1024 kB\n", "MemTotal: 0 kB\nMemAvailable: 0 kB\n", "MemTotal: many kB\nMemAvailable: 12 kB\n"] {
+            assert_eq!(of(broken), None, "{broken:?}");
+        }
+    }
+
+    /// The report carries the machine's memory beside the brain's own,
+    /// from the kernel's record of the machine it reads, and leaves it
+    /// out where that record cannot be read.
+    #[tokio::test]
+    async fn the_report_says_the_machines_memory_beside_the_brains_own() {
+        let server = wiremock::MockServer::start().await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (root, machine) = machine("machine-memory");
+        let bare = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert!(bare.get("machine_memory").is_none(), "{bare}");
+        crate::native_model::test_support::memory(&machine.native, 131_072, 6_553);
+        let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
+        assert_eq!(v["machine_memory"], serde_json::json!({"total_mb": 131072, "available_mb": 6553, "used_mb": 124519, "used_percent": 95}));
+        if cfg!(target_os = "linux") {
+            assert!(v["memory_usage_mb"].as_u64().is_some(), "the brain's own beside it: {v}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1554,7 +1630,7 @@ mod native_args_tests {
             .and_then(|rest| rest.split("\n}").next())
             .expect("the struct's body");
         let fields: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix("pub ")).filter_map(|l| l.split(':').next()).collect();
-        assert_eq!(fields.len(), 20, "{fields:?}");
+        assert_eq!(fields.len(), 21, "{fields:?}");
         const IN_WORDS: &[(&str, &str)] = &[
             ("version", "version"),
             ("kernel", "the running kernel"),
@@ -1741,6 +1817,7 @@ mod slot_report_tests {
             kernel: None,
             uptime_seconds: 0,
             memory_usage_mb: None,
+            machine_memory: None,
             soul_status: "unsealed".into(),
             search_window_saturated: false,
             wardsondb: WardsondbSection { healthy: true, collections: vec![], storage_poisoned: None, lifetime: None, memory_collections: vec![] },

@@ -192,7 +192,7 @@ pub(crate) struct MachineMemory {
 }
 
 /// The figure of a line `<key>:  <n> kB` of a kernel record, in MiB.
-fn mib_of(record: &str, key: &str) -> Option<u64> {
+pub(crate) fn mib_of(record: &str, key: &str) -> Option<u64> {
     record
         .lines()
         .find_map(|line| line.strip_prefix(key)?.strip_prefix(':')?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
