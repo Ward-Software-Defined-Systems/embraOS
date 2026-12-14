@@ -704,10 +704,16 @@ async fn run_request(
                 msg.content.clone()
             } else if let Some(job) = job {
                 // A swarm turn: the block of the work, which carries what
-                // the turn needs. Nothing is retrieved for it: no memory of
-                // this instance is put into a turn whose answer leaves it,
-                // and the intelligence looks up what it wants itself.
-                job.model_text.clone()
+                // the turn needs, and before it what this instance's memory
+                // holds of the work's own text, as an operator's turn has
+                // of its message, unless the operator switched that off
+                // (`/swarm enrich off`). Nothing of it leaves the instance
+                // but what the intelligence writes in a message.
+                let recalled = match super::swarm::recall_key(job, &loaded_config) {
+                    Some(key) => crate::knowledge::enrichment::retrieved_block(db.as_ref(), key, &session_name, &history, &loaded_config).await,
+                    None => None,
+                };
+                super::swarm::with_recalled(recalled, &job.model_text)
             } else if let Some(ref del) = delete_exec {
                 // Delete-flow reason turn: the brain-facing message is the
                 // memorize prompt; the raw persisted content stays the

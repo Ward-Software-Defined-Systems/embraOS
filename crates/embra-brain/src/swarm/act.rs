@@ -630,6 +630,14 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
             }),
             Err(done) => done,
         },
+        Step::Show(Show::Enrich) => match settings_of(deps.db).await {
+            Ok(cfg) => said(if cfg.swarm.unwrap_or_default().enriches() {
+                "A swarm turn on this instance is handed what its memory holds of the work's own text, as your own turns are: the nodes of the knowledge graph that the request (on the leader, what arrived) brings up, before the work. They reach another instance only where the intelligence writes them in a message. /swarm enrich off stops it."
+            } else {
+                "A swarm turn on this instance is handed none of its memory: the intelligence looks up what it wants with recall and the knowledge tools. /swarm enrich on hands it what its memory holds of the work's own text."
+            }),
+            Err(done) => done,
+        },
         Step::Show(Show::Judge) => match settings_of(deps.db).await {
             Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.judge) {
                 Some(judge) => format!("When the active provider cannot judge a charter against this instance's soul, {judge} does. /swarm judge none names no provider any more."),
@@ -703,6 +711,18 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
                     },
                 )
                 .await
+            }
+            Err(done) => done,
+        },
+        Step::SetEnrich(on) => match settings_of(deps.db).await {
+            Ok(mut cfg) => {
+                cfg.swarm.get_or_insert_with(Default::default).enrich = Some(on);
+                let said = if on {
+                    "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text."
+                } else {
+                    "From its next swarm turn on, a swarm turn on this instance is handed none of its memory: the intelligence looks up what it wants itself."
+                };
+                store(deps.db, &cfg, said.to_string()).await
             }
             Err(done) => done,
         },
@@ -1161,19 +1181,24 @@ mod tests {
         assert!(rig.run(&hub, "tools").await.text.starts_with("A swarm turn on this instance runs every tool"));
         assert_eq!(rig.run(&hub, "tools read-only").await.text, "From its next swarm turn on, a swarm turn on this instance runs no tool that changes something.");
         assert!(rig.run(&hub, "tools").await.text.starts_with("A swarm turn on this instance runs no tool that changes something"));
+        assert!(rig.run(&hub, "enrich").await.text.starts_with("A swarm turn on this instance is handed what its memory holds of the work's own text"), "on until it is set");
+        assert_eq!(rig.run(&hub, "enrich off").await.text, "From its next swarm turn on, a swarm turn on this instance is handed none of its memory: the intelligence looks up what it wants itself.");
+        assert!(rig.run(&hub, "enrich").await.text.starts_with("A swarm turn on this instance is handed none of its memory"));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": false, "bound": 1}));
+        assert_eq!(rig.run(&hub, "enrich on").await.text, "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text.");
         assert!(rig.run(&hub, "judge").await.text.starts_with("No provider is named to judge a charter"));
         assert_eq!(rig.run(&hub, "judge native").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, ollama, lm_studio, and native is none of them. A native model does not judge.");
         assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, ollama, lm_studio, and claude is none of them. A native model does not judge.");
         assert_eq!(rig.run(&hub, "judge anthropic").await.text, "When the active provider cannot judge a charter, anthropic does: this instance's soul is sent to it for that judgment, and for nothing else.");
-        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "judge": "anthropic", "bound": 1}));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "judge": "anthropic", "bound": 1}));
         assert_eq!(rig.run(&hub, "judge none").await.text, "No provider is named to judge a charter when the active one cannot.");
-        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1}));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
         assert!(rig.run(&hub, "roll").await.text.starts_with("No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window."));
         assert_eq!(rig.run(&hub, "roll 40").await.text, "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn.");
         assert!(rig.run(&hub, "roll").await.text.starts_with("An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them (a message and its answer are two)"));
-        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1, "roll": 40}));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40}));
         assert_eq!(rig.run(&hub, "roll off").await.text, "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.");
-        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "bound": 1}));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
     }
 
     /// The charter and the frame as the operator reads them.

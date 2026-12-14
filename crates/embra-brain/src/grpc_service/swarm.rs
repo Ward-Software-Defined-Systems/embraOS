@@ -693,13 +693,21 @@ pub(super) struct Job {
     pub(super) policy: SwarmTurn,
     /// A turn that a failed model call cuts is run once more.
     again: bool,
+    /// The work's own text, which what this instance's memory holds of it
+    /// is retrieved by (`/swarm enrich`); none for nothing to retrieve.
+    pub(super) key: Option<String>,
     /// How the turn ended, said by the turn after its save.
     report: std::sync::Mutex<Option<Report>>,
 }
 
 impl Job {
     fn new(model_text: String, policy: SwarmTurn, again: bool) -> Self {
-        Job { model_text, policy, again, report: std::sync::Mutex::new(None) }
+        Job { model_text, policy, again, key: None, report: std::sync::Mutex::new(None) }
+    }
+
+    /// The job, with the work's own text to retrieve memory by.
+    fn keyed(self, key: String) -> Self {
+        Job { key: Some(key), ..self }
     }
 
     /// The turn's own word on how it ended.
@@ -791,6 +799,35 @@ pub(super) fn end_notice(job: &Job, outcome: TurnOutcome, provider: ProviderKind
             Some(format!("This swarm turn was cut: the model server closed the stream before the reply was finished. Its row and the reply so far are saved; {once_more}."))
         }
         _ => None,
+    }
+}
+
+/// The text a swarm turn's work is: what this instance's memory holds of
+/// it is retrieved by it. A member's work: the request. The leader's
+/// reports: what arrived. The lead the leader takes up: the goal.
+fn key_of(work: &Work, goal: &str) -> String {
+    match work {
+        Work::Task { arrival, .. } => arrival.body.clone(),
+        Work::Reports { batch, .. } => batch.iter().map(|arrival| arrival.body.as_str()).collect::<Vec<_>>().join("\n"),
+        Work::Lead { .. } => goal.to_string(),
+    }
+}
+
+/// The text a swarm turn's memory is retrieved by: its job's own, unless
+/// its operator switched that off (`/swarm enrich off`); none for a job
+/// that has none.
+pub(super) fn recall_key<'a>(job: &'a Job, cfg: &crate::config::SystemConfig) -> Option<&'a str> {
+    let enriches = cfg.swarm.as_ref().is_none_or(crate::swarm::SwarmSettings::enriches);
+    job.key.as_deref().filter(|_| enriches)
+}
+
+/// A swarm turn's text: what this instance's memory holds of the work,
+/// where any was found, with what it is said, then the work's block,
+/// byte for byte.
+pub(super) fn with_recalled(recalled: Option<String>, block: &str) -> String {
+    match recalled {
+        Some(recalled) => format!("{recalled}{}\n\n{block}", texts::RECALLED_FOR_THE_WORK),
+        None => block.to_string(),
     }
 }
 
@@ -1288,7 +1325,7 @@ impl Runner {
     /// service last said; the hub keeps the frame the block shows for the
     /// turn (`Hub::turn_told`). `None`: the service says nothing of the
     /// epoch.
-    fn told(&self, place: &Place, work: &Work, read_only: bool) -> Option<(String, String)> {
+    fn told(&self, place: &Place, work: &Work, read_only: bool) -> Option<(String, String, String)> {
         let (told, frame) = self.mover.hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
             let frame = crate::swarm::frame::render(&view.frame);
@@ -1299,7 +1336,7 @@ impl Runner {
                     let it = Listed::of_arrival(view, arrival);
                     let body_max = rules::rule(&view.frame, &arrival.kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
                     let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, recent: &before, body_max });
-                    (block, texts::work_row(&it.msg()))
+                    (block, texts::work_row(&it.msg()), key_of(work, &epoch.goal))
                 }
                 Work::Reports { batch, waiting } => {
                     let arrived: Vec<Listed> = batch.iter().map(|arrival| Listed::of_arrival(view, arrival)).collect();
@@ -1307,7 +1344,7 @@ impl Runner {
                     let open = open_tasks(view);
                     let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
                     let block = texts::reports_block(&texts::Reports { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, open: &open, arrived: &arrived, waiting: *waiting });
-                    (block, texts::reports_row(&arrived))
+                    (block, texts::reports_row(&arrived), key_of(work, &epoch.goal))
                 }
                 Work::Lead { term } => {
                     let took_over = *term > 1;
@@ -1331,7 +1368,7 @@ impl Runner {
                     let before = recent(view, None);
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
                     let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
-                    (block, texts::lead_row(&place.epoch, took_over))
+                    (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal))
                 }
             };
             Some((told, view.frame.clone()))
@@ -1355,8 +1392,8 @@ impl Runner {
         let (report, said, untold) = match self.another_soul() {
             Some(why) => (None, Some(why), None),
             None => {
-                let Some((block, row)) = self.told(place, &work, read_only) else { return };
-                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1);
+                let Some((block, row, key)) = self.told(place, &work, read_only) else { return };
+                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key);
                 let said = self.turn(&job, row, cfg.as_ref()).await;
                 (job.report(), said, hub.turn_untold())
             }
@@ -1487,7 +1524,7 @@ impl Runner {
         let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
         let name = texts::shown(&kickoff.name, 64);
         let row = texts::kickoff(&kickoff.name, &kickoff.goal, hub.invites().len());
-        let job = Job::new(row.clone(), SwarmTurn { read_only, closing: false }, false);
+        let job = Job::new(row.clone(), SwarmTurn { read_only, closing: false }, false).keyed(kickoff.goal.clone());
         hub.begin_draft();
         let said = self.turn(&job, row, cfg.as_ref()).await;
         let frame = hub.end_draft();
@@ -1577,7 +1614,7 @@ impl Runner {
         let in_its_session = active.as_deref() == Some(session.as_str());
         if in_its_session {
             let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
-            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only, closing: true }, false);
+            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only, closing: true }, false).keyed(goal.clone());
             if let Some(why) = self.turn(&job, texts::end_row(&place.epoch, how), cfg.as_ref()).await
                 && job.report().is_none()
             {
@@ -3359,6 +3396,41 @@ mod tests {
             Some(wire::control_request::Control::Form(form)) => Some(form.clone()),
             _ => None,
         }).collect()
+    }
+
+    /// A swarm turn's text is the memories its work brought up, said as
+    /// that, then the work's block byte for byte; without any, the block
+    /// alone. They are retrieved by the work's own text: a member's
+    /// request, what arrived at the leader, the goal of a lead.
+    #[test]
+    fn the_key_of_a_swarm_turns_retrieval_is_its_works_own_text() {
+        let arrival = |seq: u64, body: &str| Arrival { id: MsgId { author: 1, seq }, kind: "task".into(), from: 1, from_name: "boreas".into(), to: vec![0], re: None, body: body.into(), frame_version: 1 };
+        let goal = "Map the three archives.";
+        assert_eq!(key_of(&Work::Task { arrival: arrival(3, "Compare the K7 archive with the cache."), beside: Vec::new() }, goal), "Compare the K7 archive with the cache.");
+        assert_eq!(key_of(&Work::Reports { batch: vec![arrival(4, "K7 holds the maps."), arrival(5, "The cache is stale.")], waiting: 0 }, goal), "K7 holds the maps.\nThe cache is stale.");
+        assert_eq!(key_of(&Work::Lead { term: 1 }, goal), goal);
+
+        let block = "<swarm_work epoch=\"3f9a1c2e77b0\">the work</swarm_work>";
+        assert_eq!(with_recalled(None, block), block);
+        let told = with_recalled(Some("<retrieved_context source=\"auto-enrichment\">\n1. [memory.semantic:n1] K7 is the seventh archive.\n</retrieved_context>\n\n".into()), block);
+        assert!(told.starts_with("<retrieved_context") && told.ends_with(block), "{told}");
+        assert!(told.contains(texts::RECALLED_FOR_THE_WORK));
+    }
+
+    /// A swarm turn is handed what memory holds of its work, retrieved by
+    /// its job's own text, until its operator switches that off; a job
+    /// that has no text of its own retrieves nothing.
+    #[test]
+    fn a_swarm_turn_carries_the_memories_its_work_brings_up_unless_switched_off() {
+        let policy = SwarmTurn { read_only: false, closing: false };
+        let job = Job::new("<swarm_work>the work</swarm_work>".to_string(), policy, false).keyed("Compare the K7 archive with the cache.".to_string());
+        let mut cfg = crate::config::SystemConfig::boot_fallback(String::new(), "UTC".to_string());
+        assert_eq!(recall_key(&job, &cfg), Some("Compare the K7 archive with the cache."), "on until it is set");
+        cfg.swarm = Some(crate::swarm::SwarmSettings { enrich: Some(false), ..Default::default() });
+        assert_eq!(recall_key(&job, &cfg), None, "switched off");
+        cfg.swarm = Some(crate::swarm::SwarmSettings { enrich: Some(true), ..Default::default() });
+        assert_eq!(recall_key(&job, &cfg), Some("Compare the K7 archive with the cache."));
+        assert_eq!(recall_key(&Job::new("<swarm_work>the work</swarm_work>".to_string(), policy, false), &cfg), None, "a job with no text of its own");
     }
 
     const KICKOFF: &str = "[Swarm epoch being formed: survey]\nThe operator is forming an epoch with this instance as its leader. Goal: Map the three archives.\n1 machine is invited next";

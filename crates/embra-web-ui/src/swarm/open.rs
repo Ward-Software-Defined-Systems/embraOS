@@ -295,6 +295,14 @@ pub fn Open() -> impl IntoView {
                         </div>
                     </div>
                     <div class="sw-field">
+                        <span>"Memory in a swarm turn: what this instance's memory holds of the work, put before it"</span>
+                        <div class="sw-acts">
+                            <Act control=Control { word: "enrich", label: "On", sure: None, grave: false, ask: Ask::with_text("enrich", "on") } row="on" />
+                            <Act control=Control { word: "enrich", label: "Off", sure: None, grave: false, ask: Ask::with_text("enrich", "off") } row="off" />
+                            <Act control=Control { word: "enrich", label: "What is set", sure: None, grave: false, ask: Ask::of("enrich") } row="show" />
+                        </div>
+                    </div>
+                    <div class="sw-field">
                         <span id="sw-judge-label">"The provider that judges a charter for this instance's soul"</span>
                         <div class="sw-inline">
                             <input type="text" autocomplete="off" spellcheck="false" maxlength="64" aria-labelledby="sw-judge-label"

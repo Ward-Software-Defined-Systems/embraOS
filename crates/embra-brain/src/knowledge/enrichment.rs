@@ -111,13 +111,32 @@ pub async fn build_turn_context(
     history: &[Message],
     config: &SystemConfig,
 ) -> String {
+    match retrieved_block(db, user_message, session_name, history, config).await {
+        Some(block) => format!("{block}{user_message}"),
+        None => user_message.to_string(),
+    }
+}
+
+/// The `<retrieved_context>` block for `query` alone, with nothing after
+/// it: what an operator's turn carries before its message, and a swarm
+/// turn before its work (keyed on the work's own text). None where the
+/// query is too short or filler, the retrieval failed as a whole, or
+/// nothing qualified and no read failed.
+pub async fn retrieved_block(
+    db: &WardsonDbClient,
+    query: &str,
+    session_name: &str,
+    history: &[Message],
+    config: &SystemConfig,
+) -> Option<String> {
+    let user_message = query;
     let trimmed = user_message.trim();
     // Post-NATIVE-TOOLS-01 the user-message channel is plain prose only —
     // tool calls arrive as structured tool_use blocks, never as [TOOL:...]
     // strings. The legacy guard against a "[TOOL:" prefix is deleted with
     // the parser.
     if trimmed.len() < MIN_MESSAGE_LEN || is_chatty_filler(trimmed) {
-        return user_message.to_string();
+        return None;
     }
 
     // Shared rule (knowledge/text.rs): punctuation-trimmed, deduped —
@@ -140,7 +159,7 @@ pub async fn build_turn_context(
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("auto-enrichment retrieval failed: {}", e);
-            return user_message.to_string();
+            return None;
         }
     };
 
@@ -186,13 +205,13 @@ pub async fn build_turn_context(
     // read that failed is said even with nothing retrieved (#57), so the
     // model does not take an outage for an empty graph.
     if qualifying.is_empty() && stats.failed_reads.is_empty() {
-        return user_message.to_string();
+        return None;
     }
 
     // A superseded node is still injected, with its successor named: the
     // ranking is unchanged and the mark tells the model which claim stands.
     let superseders = super::supersession::superseders(db).await;
-    retrieved_context_block(&qualifying, &superseders, user_message, &stats.failed_reads)
+    Some(retrieved_context_block(&qualifying, &superseders, "", &stats.failed_reads))
 }
 
 /// The `<retrieved_context>` block and the operator's message after it.

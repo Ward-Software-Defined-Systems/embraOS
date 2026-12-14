@@ -120,7 +120,7 @@ System:
   /swarm                         embraOS-Epoch-Swarm (experimental): where the swarm stands here; on | off; peers; open;
                                  bound <n>, invite <machine>…, order [<machine>…], form <name> <goal>; code confirm|reject
                                  [<machine>]; charter, frame, accept, decline, start; pause, resume, leave; promote confirm,
-                                 expel <member> confirm, void confirm, dismiss; tools [read-only|all], judge [<provider>|none];
+                                 expel <member> confirm, void confirm, dismiss; tools [read-only|all], enrich [on|off], judge [<provider>|none];
                                  roll [<turns>|off] (an epoch's session goes on in a new one at this many turns)
   /update                        Check the published release; apply, status, rollback, source [<url>|reset];
                                  --tag <v…> names one release, apply --allow-downgrade takes an older one;

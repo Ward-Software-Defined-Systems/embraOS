@@ -62,6 +62,9 @@ fn broken(text: &str) -> String {
     out
 }
 
+/// What a swarm turn is told of the memories put before its work.
+pub(crate) const RECALLED_FOR_THE_WORK: &str = "The nodes above are this instance's own memory, found by the text of the work below. A message to the epoch carries only what you write in it.";
+
 /// One line of another instance's text, as a block carries it: at most
 /// `max` characters, an ellipsis when it was longer.
 pub(crate) fn shown(text: &str, max: usize) -> String {

@@ -36,6 +36,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm void confirm [<note>]   End the epoch for every member. Without an epoch: end what is being formed.\n\
   /swarm dismiss             Put an ended epoch away.\n\
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
+  /swarm enrich [on|off]     Whether a swarm turn here is handed what this instance's memory holds of its work.\n\
   /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
   /swarm roll [<turns>|off]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them.";
 
@@ -88,6 +89,8 @@ pub(crate) enum Action {
     Open,
     Bound(Option<u32>),
     Tools(Option<ToolPolicy>),
+    /// Whether a swarm turn is enriched; none shows it.
+    Enrich(Option<bool>),
     Judge(Judge),
     Roll(Roll),
     Invite(Invites),
@@ -164,6 +167,12 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
                 Some(policy) => Ok(Action::Tools(Some(policy))),
                 None => not("/swarm tools takes read-only or all"),
             },
+        },
+        "enrich" => match rest {
+            "" => Ok(Action::Enrich(None)),
+            "on" => Ok(Action::Enrich(Some(true))),
+            "off" => Ok(Action::Enrich(Some(false))),
+            _ => not("/swarm enrich takes on or off"),
         },
         "judge" => match rest {
             "" => Ok(Action::Judge(Judge::Show)),
@@ -252,6 +261,12 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
         "bound" => Ok(Action::Bound((request.number > 0).then_some(request.number))),
         "tools" if text.is_empty() => Ok(Action::Tools(None)),
         "tools" => ToolPolicy::parse(text).map(|policy| Action::Tools(Some(policy))).ok_or_else(|| NotAForm("/swarm tools takes read-only or all".to_string())),
+        "enrich" => match text {
+            "" => Ok(Action::Enrich(None)),
+            "on" => Ok(Action::Enrich(Some(true))),
+            "off" => Ok(Action::Enrich(Some(false))),
+            _ => Err(NotAForm("/swarm enrich takes on or off".to_string())),
+        },
         "judge" => Ok(Action::Judge(match text {
             "" => Judge::Show,
             "none" => Judge::Clear,
@@ -341,6 +356,7 @@ pub(crate) enum Show {
     Frame,
     Bound,
     Tools,
+    Enrich,
     Judge,
     Roll,
     Invites,
@@ -358,6 +374,9 @@ pub(crate) enum Step {
     Switch(bool),
     SetBound(u32),
     SetTools(ToolPolicy),
+    /// Whether a swarm turn here is handed what this instance's memory
+    /// holds of its work.
+    SetEnrich(bool),
     /// The provider that judges a charter when the active one cannot;
     /// `None` names none any more.
     SetJudge(Option<String>),
@@ -453,6 +472,8 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         Action::Bound(Some(bound)) => now(Step::SetBound(*bound)),
         Action::Tools(None) => now(Step::Show(Show::Tools)),
         Action::Tools(Some(policy)) => now(Step::SetTools(*policy)),
+        Action::Enrich(None) => now(Step::Show(Show::Enrich)),
+        Action::Enrich(Some(on)) => now(Step::SetEnrich(*on)),
         Action::Judge(Judge::Show) => now(Step::Show(Show::Judge)),
         Action::Judge(Judge::Clear) => now(Step::SetJudge(None)),
         Action::Judge(Judge::Name(name)) => now(Step::SetJudge(Some(name.clone()))),
@@ -604,7 +625,7 @@ impl Action {
     /// what sets does not, and neither does the switch.
     fn asks_the_service(&self) -> bool {
         match self {
-            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Judge(_) | Action::Roll(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
+            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Enrich(_) | Action::Judge(_) | Action::Roll(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
             Action::Open
             | Action::Form { .. }
             | Action::Code { .. }
@@ -632,6 +653,7 @@ impl Action {
             Action::Open => "open",
             Action::Bound(_) => "bound",
             Action::Tools(_) => "tools",
+            Action::Enrich(_) => "enrich",
             Action::Judge(_) => "judge",
             Action::Roll(_) => "roll",
             Action::Invite(_) => "invite",
@@ -676,6 +698,9 @@ mod tests {
             ("tools", Action::Tools(None)),
             ("tools read-only", Action::Tools(Some(ToolPolicy::ReadOnly))),
             ("tools all", Action::Tools(Some(ToolPolicy::All))),
+            ("enrich", Action::Enrich(None)),
+            ("enrich off", Action::Enrich(Some(false))),
+            ("enrich on", Action::Enrich(Some(true))),
             ("judge", Action::Judge(Judge::Show)),
             ("judge none", Action::Judge(Judge::Clear)),
             ("judge anthropic", Action::Judge(Judge::Name(s("anthropic")))),
@@ -737,6 +762,7 @@ mod tests {
             ("bound many", "the bound is a number of swarm turns an hour, 1 or more: /swarm bound 20"),
             ("bound 99999999999", "the bound is a number of swarm turns an hour, 1 or more: /swarm bound 20"),
             ("tools some", "/swarm tools takes read-only or all"),
+            ("enrich always", "/swarm enrich takes on or off"),
             ("judge two words", "/swarm judge takes one provider's name, or none"),
             ("roll 0", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
             ("roll many", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
@@ -810,6 +836,8 @@ mod tests {
                 ("bound 30", Step::SetBound(30)),
                 ("tools", Step::Show(Show::Tools)),
                 ("tools read-only", Step::SetTools(ToolPolicy::ReadOnly)),
+                ("enrich", Step::Show(Show::Enrich)),
+                ("enrich off", Step::SetEnrich(false)),
                 ("judge", Step::Show(Show::Judge)),
                 ("judge none", Step::SetJudge(None)),
                 ("judge gemini", Step::SetJudge(Some("gemini".into()))),
@@ -949,7 +977,7 @@ mod tests {
     /// set or switch.
     #[test]
     fn every_form_that_asks_the_service_is_refused_without_one() {
-        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "judge", "roll", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
+        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "enrich", "judge", "roll", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
         let off = Standing::Off(Off::Switched);
         let mut asks = Vec::new();
         for line in lines {
@@ -1020,6 +1048,8 @@ mod tests {
             (Request { number: 20, ..request("bound") }, "bound 20"),
             (request("tools"), "tools"),
             (Request { text: "read-only".into(), ..request("tools") }, "tools read-only"),
+            (request("enrich"), "enrich"),
+            (Request { text: "off".into(), ..request("enrich") }, "enrich off"),
             (request("judge"), "judge"),
             (Request { text: "none".into(), ..request("judge") }, "judge none"),
             (Request { text: "gemini".into(), ..request("judge") }, "judge gemini"),
@@ -1061,6 +1091,7 @@ mod tests {
         for (request, why) in [
             (request("status"), "/swarm has no form \"status\""),
             (Request { text: "some".into(), ..request("tools") }, "/swarm tools takes read-only or all"),
+            (Request { text: "always".into(), ..request("enrich") }, "/swarm enrich takes on or off"),
             (Request { names: names(&["two words"]), ..request("invite") }, "a machine is named by one word: its name, the first digits of its id, or its address"),
             (Request { names: names(&["two words"]), ..request("order") }, "a machine is named by one word: its name, the first digits of its id, or its address"),
             (Request { name: "survey".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
@@ -1098,7 +1129,7 @@ mod tests {
     /// does not take.
     #[test]
     fn the_usage_names_every_form_and_no_other() {
-        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "judge", "roll"];
+        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "enrich", "judge", "roll"];
         let mut named: Vec<String> = Vec::new();
         for line in USAGE.lines() {
             let line = line.trim_start();

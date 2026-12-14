@@ -83,6 +83,11 @@ pub struct SwarmSettings {
     /// here (`/swarm bound`). Nothing is formed without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<u32>,
+    /// Whether a swarm turn here is handed what this instance's memory
+    /// holds of the work's own text, as an operator's turn is (`/swarm
+    /// enrich`); unset is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrich: Option<bool>,
     /// The size at which an epoch's session here goes on in a new one
     /// (`/swarm roll`): its turns as `/sessions` counts them, a message and
     /// its answer two. Unset, only the model's word that the session no
@@ -94,6 +99,11 @@ pub struct SwarmSettings {
 impl SwarmSettings {
     pub(crate) fn tool_policy(&self) -> ToolPolicy {
         self.tools.unwrap_or(DEFAULT_TOOL_POLICY)
+    }
+
+    /// Whether a swarm turn here is enriched: unset is on.
+    pub(crate) fn enriches(&self) -> bool {
+        self.enrich.unwrap_or(true)
     }
 }
 
@@ -489,11 +499,12 @@ mod tests {
     fn the_settings_are_absent_until_the_operator_sets_one() {
         let none: SwarmSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(none, SwarmSettings::default());
-        assert_eq!((none.tool_policy(), none.judge.as_deref(), none.bound, none.roll), (ToolPolicy::All, None, None, None));
+        assert_eq!((none.tool_policy(), none.judge.as_deref(), none.bound, none.roll, none.enriches()), (ToolPolicy::All, None, None, None, true), "a swarm turn is enriched until it is set otherwise");
         assert_eq!(serde_json::to_string(&none).unwrap(), "{}", "an unset field is not written");
-        let set = SwarmSettings { tools: Some(ToolPolicy::ReadOnly), judge: Some("anthropic".into()), bound: Some(20), roll: Some(40) };
+        let set = SwarmSettings { tools: Some(ToolPolicy::ReadOnly), judge: Some("anthropic".into()), bound: Some(20), enrich: Some(false), roll: Some(40) };
+        assert!(!set.enriches());
         let text = serde_json::to_string(&set).unwrap();
-        assert_eq!(text, r#"{"tools":"read-only","judge":"anthropic","bound":20,"roll":40}"#);
+        assert_eq!(text, r#"{"tools":"read-only","judge":"anthropic","bound":20,"enrich":false,"roll":40}"#);
         assert_eq!(serde_json::from_str::<SwarmSettings>(&text).unwrap(), set);
         // What the operator types is what is stored.
         for policy in [ToolPolicy::ReadOnly, ToolPolicy::All] {
