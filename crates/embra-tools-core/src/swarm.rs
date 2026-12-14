@@ -366,7 +366,8 @@ pub enum VerdictWord {
     NotHad,
 }
 
-/// A piece of work the leader handed out.
+/// A piece of work the leader handed out, and what became of it with
+/// each member it was given to.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Task {
     /// The id of the message that handed it out.
@@ -375,8 +376,29 @@ pub struct Task {
     /// The numbers of the members it was given to; empty for every
     /// member.
     pub to: Vec<u32>,
+    /// `open` while a member it was given to has not answered it; then
+    /// `reported` or `declined` when every answer is one, and `answered`
+    /// when they differ.
     pub state: TaskState,
+    /// Each member's first answer that is in effect, as they arrived.
+    #[serde(default)]
+    pub answers: Vec<TaskAnswer>,
+    /// The members it was given to that have not answered it.
+    #[serde(default)]
+    pub waiting: Vec<u32>,
     pub at_ms: u64,
+}
+
+/// One member's answer to a task.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskAnswer {
+    /// The member, by its number in the charter.
+    pub member: u32,
+    /// The id of its answer.
+    pub id: String,
+    /// `reported` for a report, `declined` for a decline, `answered` for
+    /// any other answer.
+    pub state: TaskState,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -386,6 +408,7 @@ pub enum TaskState {
     Open,
     Reported,
     Declined,
+    Answered,
 }
 
 /// The frame as it stands: the terms the members share and the kinds of
@@ -578,45 +601,99 @@ fn same_invitation(held: &Invitation, new: &Invitation) -> bool {
     held.peer.is_empty() && !held.address.is_empty() && held.address == new.address
 }
 
-/// What a task's answer makes of it: the state a report or a decline
-/// that is in effect gives the task it answers.
-fn answer_of(row: &WireRow) -> Option<TaskState> {
-    if !row.work || !row.refused.is_empty() || row.re.is_empty() {
-        return None;
-    }
-    match row.kind.as_str() {
-        "report" => Some(TaskState::Reported),
-        "decline" => Some(TaskState::Declined),
-        _ => None,
+/// Whether a message of `kind` answers the task it names, as the brain's
+/// list of tasks reads it (`swarm_status`): one that asks for no answer
+/// itself (a task, an ask, a poll, a kind of the frame's that is
+/// answered) and is no finding, which is for every member.
+fn answers_a_task(kind: &str, frame: &FrameView) -> bool {
+    !matches!(kind, "task" | "ask" | "poll" | "finding") && !frame.kinds.iter().any(|declared| declared.name == kind && declared.answered)
+}
+
+/// The member that handed a task out, by the task's id (`<author>.<seq>`).
+fn author_of(task: &str) -> Option<u32> {
+    task.split('.').next()?.parse().ok()
+}
+
+/// Takes `row` into `task`'s answers: the first answer in effect of each
+/// member it names, a member's answer that is not in effect any more
+/// dropped (and its next one in `wire` taken), an answer judged again
+/// kept as it was judged. A task's answers are taken as they arrive and
+/// kept: the page holds the newest entries alone, and an answer read from
+/// them again would be lost with the entry.
+fn take_answer(task: &mut Task, row: &WireRow, wire: &[WireRow], frame: &FrameView) {
+    let author = author_of(&task.id);
+    let answers = |row: &WireRow| row.work && row.refused.is_empty() && row.re == task.id && Some(row.from) != author && answers_a_task(&row.kind, frame);
+    let state = |row: &WireRow| match row.kind.as_str() {
+        "report" => TaskState::Reported,
+        "decline" => TaskState::Declined,
+        _ => TaskState::Answered,
+    };
+    let held = task.answers.iter().position(|answer| answer.id == row.id);
+    let fresh = answers(row).then(|| TaskAnswer { member: row.from, id: row.id.clone(), state: state(row) });
+    match (held, fresh) {
+        (Some(at), Some(answer)) => task.answers[at] = answer,
+        (Some(at), None) => {
+            let member = task.answers.remove(at).member;
+            let next = wire.iter().find(|other| other.from == member && other.id != row.id && answers(other)).map(|other| TaskAnswer { member, id: other.id.clone(), state: state(other) });
+            task.answers.extend(next);
+        }
+        (None, Some(answer)) if !task.answers.iter().any(|held| held.member == answer.member) => task.answers.push(answer),
+        (None, _) => {}
     }
 }
 
+/// The members `task` waits for, and its state: `open` while one it was
+/// given to has not answered (every member but its author when it names
+/// none, as far as they are known), then by what they answered.
+fn settle_task(task: &mut Task, members: &[u32]) {
+    let author = author_of(&task.id);
+    let asked = if task.to.is_empty() { members } else { &task.to };
+    task.waiting = asked.iter().copied().filter(|member| Some(*member) != author && !task.answers.iter().any(|answer| answer.member == *member)).collect();
+    let every = |state: TaskState| task.answers.iter().all(|answer| answer.state == state);
+    task.state = if !task.waiting.is_empty() || task.answers.is_empty() {
+        TaskState::Open
+    } else if every(TaskState::Reported) {
+        TaskState::Reported
+    } else if every(TaskState::Declined) {
+        TaskState::Declined
+    } else {
+        TaskState::Answered
+    };
+}
+
 /// What an entry means for the list of tasks. A `task` that is in effect
-/// is listed, with the state its newest answer among `wire` gives it; one
-/// that is not in effect is no task. A report or a decline is the state
-/// of the task it answers. The members' logs arrive in any order, so an
-/// answer may be held before its task.
-pub fn note_task(tasks: &mut Vec<Task>, wire: &[WireRow], row: &WireRow) {
+/// is listed with the answers `wire` holds of it already: the members'
+/// logs arrive in any order, so an answer may be held before its task.
+/// One that is not in effect is no task. Any other entry that names a
+/// task is taken into its answers. `wire` holds `row`; `members` are the
+/// epoch's, by number.
+pub fn note_task(tasks: &mut Vec<Task>, wire: &[WireRow], members: &[u32], frame: &FrameView, row: &WireRow) {
     if row.work && row.kind == "task" {
         if !row.refused.is_empty() {
             tasks.retain(|task| task.id != row.id);
             return;
         }
-        let state = wire.iter().rev().filter(|held| held.re == row.id).find_map(answer_of).unwrap_or_default();
         let title: String = row.text.lines().next().unwrap_or_default().chars().take(TASK_TITLE_MAX).collect();
-        upsert(tasks, Task { id: row.id.clone(), title, to: row.to.clone(), state, at_ms: row.at_ms }, |held, new| held.id == new.id);
-    } else if let Some(state) = answer_of(row)
+        let mut task = tasks.iter().find(|held| held.id == row.id).cloned().unwrap_or_default();
+        (task.id, task.title, task.to, task.at_ms) = (row.id.clone(), title, row.to.clone(), row.at_ms);
+        for held in wire.iter().filter(|held| held.re == row.id) {
+            take_answer(&mut task, held, wire, frame);
+        }
+        settle_task(&mut task, members);
+        upsert(tasks, task, |held, new| held.id == new.id);
+    } else if !row.re.is_empty()
         && let Some(task) = tasks.iter_mut().find(|task| task.id == row.re)
     {
-        task.state = state;
+        take_answer(task, row, wire, frame);
+        settle_task(task, members);
     }
 }
 
 /// The tasks a list of entries tells of, in the entries' order.
-pub fn tasks_of(wire: &[WireRow]) -> Vec<Task> {
+pub fn tasks_of(wire: &[WireRow], members: &[u32], frame: &FrameView) -> Vec<Task> {
     let mut tasks = Vec::new();
     for row in wire {
-        note_task(&mut tasks, wire, row);
+        note_task(&mut tasks, wire, members, frame, row);
     }
     tasks
 }
@@ -675,6 +752,11 @@ impl Feed {
             SwarmMsg::Member { seq, member, .. } => {
                 state.seq = seq;
                 upsert(&mut state.members, member, |held, new| held.n == new.n);
+                // A task given to every member waits for each one known.
+                let members: Vec<u32> = state.members.iter().map(|member| member.n).collect();
+                for task in state.tasks.iter_mut().filter(|task| task.to.is_empty()) {
+                    settle_task(task, &members);
+                }
             }
             SwarmMsg::Epoch { seq, phase, this, epoch, charter, note, .. } => {
                 state.seq = seq;
@@ -700,8 +782,9 @@ impl Feed {
             }
             SwarmMsg::Message { seq, row, .. } => {
                 state.seq = seq;
-                note_task(&mut state.tasks, &state.wire, &row);
-                upsert(&mut state.wire, row, |held, new| held.id == new.id);
+                upsert(&mut state.wire, row.clone(), |held, new| held.id == new.id);
+                let members: Vec<u32> = state.members.iter().map(|member| member.n).collect();
+                note_task(&mut state.tasks, &state.wire, &members, &state.frame, &row);
             }
             SwarmMsg::Frame { seq, frame, .. } => {
                 state.seq = seq;
@@ -773,6 +856,11 @@ impl Feed {
             hold(&mut task.id, NAME_MAX);
             hold(&mut task.title, TASK_TITLE_MAX);
             task.to.truncate(MEMBERS_MAX);
+            task.answers.truncate(MEMBERS_MAX);
+            task.waiting.truncate(MEMBERS_MAX);
+            for answer in &mut task.answers {
+                hold(&mut answer.id, NAME_MAX);
+            }
         }
         state.frame.terms.truncate(TERMS_MAX);
         state.frame.kinds.truncate(KINDS_MAX);
@@ -994,7 +1082,7 @@ mod tests {
             }],
             charter: text("atlas: three members"),
             note: Text::default(),
-            tasks: tasks_of(&wire),
+            tasks: tasks_of(&wire, &[1], &FrameView::default()),
             tasks_dropped: 0,
             frame: FrameView {
                 version: 1,
@@ -1060,7 +1148,7 @@ mod tests {
             verdict,
             r#","why":""}],"#,
             r#""charter":{"text":"atlas: three members","bytes":20,"cut":false},"note":{"text":"","bytes":0,"cut":false},"#,
-            r#""tasks":[{"id":"0.3","title":"Compare the two archives","to":[1],"state":"open","at_ms":1784505100000}],"tasks_dropped":0,"#,
+            r#""tasks":[{"id":"0.3","title":"Compare the two archives","to":[1],"state":"open","answers":[],"waiting":[1],"at_ms":1784505100000}],"tasks_dropped":0,"#,
             r#""frame":{"version":1,"terms":[{"name":"K7","meaning":"the cache hypothesis","by":1}],"#,
             r#""kinds":[{"n":8,"name":"challenge","meaning":"a finding is disputed","by":1,"leader_only":false,"answered":true,"max_bytes":4096}]},"#,
             r#""wire":[{"id":"0.3","re":"","at_ms":1784505100000,"from":0,"to":[1],"kind":"task","n":0,"bytes":24,"text":"Compare the two archives","cut":false,"refused":"","work":true}],"wire_dropped":0,"#,
@@ -1132,8 +1220,8 @@ mod tests {
             ["allow", "escalate", "refuse", "unjudged"]
         );
         assert_eq!(
-            [TaskState::Open, TaskState::Reported, TaskState::Declined].map(|state| words(serde_json::to_value(state).unwrap())),
-            ["open", "reported", "declined"]
+            [TaskState::Open, TaskState::Reported, TaskState::Declined, TaskState::Answered].map(|state| words(serde_json::to_value(state).unwrap())),
+            ["open", "reported", "declined", "answered"]
         );
         assert_eq!(
             [End::None, End::Satisfied, End::Broken, End::Voided].map(|end| words(serde_json::to_value(end).unwrap())),
@@ -1307,7 +1395,7 @@ mod tests {
     #[test]
     fn the_tasks_are_what_the_entries_tell_of() {
         let mut feed = live();
-        assert_eq!(feed.state.tasks, [Task { id: "0.3".into(), title: "Compare the two archives".into(), to: vec![1], state: TaskState::Open, at_ms: 1_784_505_100_000 }]);
+        assert_eq!(feed.state.tasks, [Task { id: "0.3".into(), title: "Compare the two archives".into(), to: vec![1], state: TaskState::Open, answers: Vec::new(), waiting: vec![1], at_ms: 1_784_505_100_000 }]);
         let message = |seq: u64, row: WireRow| SwarmMsg::Message { seq, at_ms: 1, row };
 
         // A report that is refused changes nothing; one in effect is the task's state.
@@ -1316,7 +1404,7 @@ mod tests {
         assert_eq!(feed.state.tasks[0].state, TaskState::Open);
         assert!(feed.apply(message(51, row("1.4", "0.3", "report", "They differ in three places."))));
         assert_eq!(feed.state.tasks[0].state, TaskState::Reported);
-        // An answer to an ask is no task's business, and a finding answers nothing.
+        // A member's second answer changes nothing, and a finding answers nothing.
         assert!(feed.apply(message(52, row("1.5", "0.3", "answer", "Yes."))));
         assert!(feed.apply(message(53, row("1.6", "0.3", "finding", "The third archive is a copy."))));
         assert_eq!((feed.state.tasks.len(), feed.state.tasks[0].state), (1, TaskState::Reported));
@@ -1325,7 +1413,18 @@ mod tests {
         assert!(feed.apply(message(54, row("1.7", "0.9", "decline", "My soul keeps that archive closed."))));
         assert_eq!(feed.state.tasks.len(), 1);
         assert!(feed.apply(message(55, row("0.9", "", "task", "Open the sealed archive\nand list what is in it."))));
-        assert_eq!(feed.state.tasks[1], Task { id: "0.9".into(), title: "Open the sealed archive".into(), to: vec![1], state: TaskState::Declined, at_ms: 1_784_505_100_000 });
+        assert_eq!(
+            feed.state.tasks[1],
+            Task {
+                id: "0.9".into(),
+                title: "Open the sealed archive".into(),
+                to: vec![1],
+                state: TaskState::Declined,
+                answers: vec![TaskAnswer { member: 1, id: "1.7".into(), state: TaskState::Declined }],
+                waiting: Vec::new(),
+                at_ms: 1_784_505_100_000
+            }
+        );
 
         // A task that is judged not in effect is no task; judged in effect again, it is one, with its answer.
         let void = WireRow { refused: "a leader's kind from a member".into(), ..row("0.9", "", "task", "Open the sealed archive") };
@@ -1339,7 +1438,69 @@ mod tests {
         assert_eq!(feed.state.tasks.len(), 2);
 
         // A snapshot's tasks are the same reading of its entries.
-        assert_eq!(tasks_of(&feed.state.wire), feed.state.tasks);
+        let members: Vec<u32> = feed.state.members.iter().map(|member| member.n).collect();
+        assert_eq!(tasks_of(&feed.state.wire, &members, &feed.state.frame), feed.state.tasks);
+    }
+
+    /// A task given to every member waits for each one: one report is
+    /// not all of them (the page read "reported" after the first), each
+    /// member's first answer is kept by member, and the state follows when
+    /// every member has answered: reported, declined, or answered when
+    /// they differ. A member that comes to be known is waited for too; an
+    /// answer judged not in effect is dropped; an answer is kept when its
+    /// entry is no longer among the newest the page holds.
+    #[test]
+    fn a_task_to_every_member_waits_for_each_of_them() {
+        let mut feed = live();
+        let message = |seq: u64, row: WireRow| SwarmMsg::Message { seq, at_ms: 1, row };
+        let cerulean = Member { n: 2, name: "Cerulean".into(), ..feed.state.members[0].clone() };
+        assert!(feed.apply(SwarmMsg::Member { seq: 48, at_ms: 1, member: cerulean }));
+        let embra = Member { n: 0, name: "Embra".into(), ..feed.state.members[0].clone() };
+        assert!(feed.apply(SwarmMsg::Member { seq: 49, at_ms: 1, member: embra }));
+        assert!(feed.apply(message(50, WireRow { to: Vec::new(), ..row("0.11", "", "task", "Map every archive") })));
+        let task = |feed: &Feed| feed.state.tasks.iter().find(|task| task.id == "0.11").cloned().unwrap();
+        assert_eq!((task(&feed).state, task(&feed).waiting), (TaskState::Open, vec![1, 2]), "the leader gave it out, and waits for each other member");
+        // The leader's own word on it, a finding and a kind of the frame's that asks for an answer are no answers.
+        assert!(feed.apply(message(51, row("0.12", "0.11", "answer", "Take your time."))));
+        assert!(feed.apply(message(52, row("2.2", "0.11", "finding", "The third archive is a copy."))));
+        assert!(feed.apply(message(53, WireRow { work: true, n: Some(8), ..row("2.3", "0.11", "challenge", "Which map?") })));
+        assert_eq!((task(&feed).waiting, task(&feed).answers.len()), (vec![1, 2], 0));
+
+        assert!(feed.apply(message(54, row("1.12", "0.11", "report", "Mine is mapped."))));
+        assert_eq!((task(&feed).state, task(&feed).waiting), (TaskState::Open, vec![2]), "one report is not all of them");
+        assert_eq!(task(&feed).answers, [TaskAnswer { member: 1, id: "1.12".into(), state: TaskState::Reported }]);
+        assert!(feed.apply(message(55, row("2.4", "0.11", "decline", "Not mine to map."))));
+        assert_eq!((task(&feed).state, task(&feed).waiting.len()), (TaskState::Answered, 0), "a report and a decline");
+
+        // Judged not in effect, the decline is no answer, and Cerulean is waited for again.
+        assert!(feed.apply(message(56, WireRow { refused: "its author was not in the epoch's term".into(), ..row("2.4", "0.11", "decline", "Not mine to map.") })));
+        assert_eq!((task(&feed).state, task(&feed).waiting), (TaskState::Open, vec![2]));
+        assert!(feed.apply(message(57, row("2.5", "0.11", "report", "Mapped after all."))));
+        assert_eq!(task(&feed).state, TaskState::Reported, "every member reported");
+
+        // A member that comes to be known is waited for.
+        let dogwood = Member { n: 3, name: "Dogwood".into(), ..feed.state.members[0].clone() };
+        assert!(feed.apply(SwarmMsg::Member { seq: 58, at_ms: 1, member: dogwood }));
+        assert_eq!((task(&feed).state, task(&feed).waiting), (TaskState::Open, vec![3]));
+
+        // The page holds the newest entries alone: the answers taken stay.
+        for seq in 0..WIRE_ROWS_MAX as u64 + 5 {
+            assert!(feed.apply(message(59 + seq, row(&format!("2.{}", 100 + seq), "", "finding", "Noise."))));
+        }
+        assert!(!feed.state.wire.iter().any(|held| held.id == "1.12"), "the first report is no longer held");
+        assert!(feed.apply(message(400, row("3.9", "0.11", "report", "Dogwood's is mapped."))));
+        assert_eq!((task(&feed).state, task(&feed).answers.len()), (TaskState::Reported, 3));
+
+        // A kind of the frame's that asks for no answer is an answer, and
+        // answers that differ make the task answered.
+        let mut frame = feed.state.frame.clone();
+        frame.kinds.push(FrameKind { n: 9, name: "verdict".into(), meaning: "a member's word on a task".into(), by: 0, leader_only: false, answered: false, max_bytes: 4096 });
+        assert!(feed.apply(SwarmMsg::Frame { seq: 401, at_ms: 1, frame }));
+        let elm = Member { n: 4, name: "Elm".into(), ..feed.state.members[0].clone() };
+        assert!(feed.apply(SwarmMsg::Member { seq: 402, at_ms: 1, member: elm }));
+        assert!(feed.apply(message(403, WireRow { work: true, n: Some(9), ..row("4.2", "0.11", "verdict", "Mine has no archive.") })));
+        assert_eq!(task(&feed).answers.last(), Some(&TaskAnswer { member: 4, id: "4.2".into(), state: TaskState::Answered }));
+        assert_eq!((task(&feed).state, task(&feed).waiting.len()), (TaskState::Answered, 0));
     }
 
     /// The state stays within its bounds whatever it is handed: a list

@@ -106,15 +106,19 @@ fn wire_row(row: WireRow, members: &[Member]) -> impl IntoView + use<> {
 fn task_row(task: Task, members: &[Member]) -> impl IntoView + use<> {
     let state = match task.state {
         embra_tools_core::swarm::TaskState::Open => "sw-state open",
-        embra_tools_core::swarm::TaskState::Reported => "sw-state good",
+        embra_tools_core::swarm::TaskState::Reported | embra_tools_core::swarm::TaskState::Answered => "sw-state good",
         embra_tools_core::swarm::TaskState::Declined => "sw-state warn",
     };
+    // What became of it with each member it was given to, where that is
+    // more than its state says.
+    let by_member = embra_tools_core::swarm_page::task_answers_line(&task, members);
     view! {
         <li class="sw-task">
             <span class="sw-mono sw-dim">{task.id.clone()}</span>
             <span class="sw-task-title">{task.title.clone()}</span>
             <span class="sw-dim">"for "{to_whom(members, &task.to)}</span>
             <span class=state>{task_word(task.state)}</span>
+            {by_member.map(|line| view! { <span class="sw-dim sw-task-answers">{line}</span> })}
         </li>
     }
 }

@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::swarm::{Doing, End, FrameView, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, TaskState, Text, This, VerdictView, VerdictWord, GOAL_MAX};
+use crate::swarm::{Doing, End, FrameView, InviteStanding, Invitation, Link, Member, PeerStanding, Phase, Role, Task, TaskState, Text, This, VerdictView, VerdictWord, GOAL_MAX};
 
 /// One form of `/swarm`, in fields: the body of the page's request
 /// (`POST /api/swarm`), which the web console reads and hands the brain
@@ -558,7 +558,24 @@ pub fn task_word(state: TaskState) -> &'static str {
         TaskState::Open => "open",
         TaskState::Reported => "reported",
         TaskState::Declined => "declined",
+        TaskState::Answered => "answered",
     }
+}
+
+/// What became of a task with each member it was given to, in a line:
+/// "boreas reported, cirrus declined; waiting for dogwood". None for a task
+/// given to one member that has nothing more to say than its state.
+pub fn task_answers_line(task: &Task, members: &[Member]) -> Option<String> {
+    if task.answers.len() + task.waiting.len() <= 1 {
+        return None;
+    }
+    let answered = task.answers.iter().map(|answer| format!("{} {}", name_of(members, answer.member), task_word(answer.state))).collect::<Vec<_>>().join(", ");
+    let waiting = task.waiting.iter().map(|member| name_of(members, *member)).collect::<Vec<_>>().join(", ");
+    Some(match (answered.is_empty(), waiting.is_empty()) {
+        (false, false) => format!("{answered}; waiting for {waiting}"),
+        (false, true) => answered,
+        (true, _) => format!("waiting for {waiting}"),
+    })
 }
 
 pub fn end_word(end: End) -> &'static str {
@@ -638,6 +655,27 @@ pub fn frame_newest_first(frame: &FrameView) -> FrameView {
 mod tests {
     use super::*;
     use crate::swarm::{FrameKind, FrameTerm, Text};
+
+    /// A task given to several members, or still owed by one, says what
+    /// became of it with each: who reported, declined or answered, and
+    /// whom it waits for. A task given to one member that answered it says
+    /// no more than its state.
+    #[test]
+    fn each_member_a_task_was_given_to_is_said_by_what_it_answered() {
+        use crate::swarm::{Task, TaskAnswer};
+        let member = |n: u32, name: &str| Member { n, name: name.into(), ..Member::default() };
+        let members = [member(1, "boreas"), member(2, "cirrus"), member(3, "dogwood")];
+        let answer = |member: u32, state: TaskState| TaskAnswer { member, id: format!("{member}.4"), state };
+        let task = |answers: Vec<TaskAnswer>, waiting: Vec<u32>| Task { id: "0.3".into(), answers, waiting, ..Task::default() };
+        assert_eq!(
+            task_answers_line(&task(vec![answer(1, TaskState::Reported), answer(2, TaskState::Declined)], vec![3]), &members).as_deref(),
+            Some("boreas reported, cirrus declined; waiting for dogwood")
+        );
+        assert_eq!(task_answers_line(&task(Vec::new(), vec![1, 2]), &members).as_deref(), Some("waiting for boreas, cirrus"));
+        assert_eq!(task_answers_line(&task(vec![answer(1, TaskState::Answered), answer(4, TaskState::Reported)], Vec::new()), &members).as_deref(), Some("boreas answered, member 4 reported"));
+        assert_eq!(task_answers_line(&task(vec![answer(1, TaskState::Reported)], Vec::new()), &members), None, "one member, said by the state");
+        assert_eq!(task_answers_line(&task(Vec::new(), vec![1]), &members), None);
+    }
 
     /// The note of a forming that ended without an epoch gives way while
     /// this instance drafts a new one's frame: above the draft's card it
@@ -990,7 +1028,7 @@ mod tests {
         distinct([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(judgment_word));
         // A judgment that is not answered yet says nothing of joining.
         assert!([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].into_iter().all(|word| !judgment_word(word).contains("joined")));
-        distinct([TaskState::Open, TaskState::Reported, TaskState::Declined].map(task_word));
+        distinct([TaskState::Open, TaskState::Reported, TaskState::Declined, TaskState::Answered].map(task_word));
         distinct([End::None, End::Satisfied, End::Broken, End::Voided].map(end_word));
         assert!([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known].into_iter().all(invitable) && !invitable(PeerStanding::Busy));
     }

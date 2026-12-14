@@ -1461,6 +1461,7 @@ body.kiosk .chat-app.pane .ci-attach { display: none; }
 .sw-task { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; padding: 6px 0;
   border-bottom: 1px solid var(--line); }
 .sw-task-title { flex: 1; min-width: 12em; overflow-wrap: anywhere; }
+.sw-task-answers { flex-basis: 100%; overflow-wrap: anywhere; }
 .sw-frame-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
 .sw-kinds { display: flex; gap: 6px; flex-wrap: wrap; }
 .sw-terms { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }

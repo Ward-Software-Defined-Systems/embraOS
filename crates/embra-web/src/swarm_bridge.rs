@@ -383,6 +383,10 @@ pub fn snapshot_msg(snapshot: wire::Snapshot, here: &dyn Fn() -> Here) -> SwarmM
     let (record, text) = charter(&snapshot.charter);
     let rows: Vec<WireRow> = snapshot.wire.into_iter().filter_map(row).collect();
     let here = here();
+    let members: Vec<Member> = snapshot.members.into_iter().map(member).collect();
+    let frame = frame(snapshot.frame.unwrap_or_default());
+    let numbers: Vec<u32> = members.iter().map(|member| member.n).collect();
+    let tasks = tasks_of(&rows, &numbers, &frame);
     SwarmMsg::Snapshot(Box::new(Snapshot {
         seq: snapshot.seq,
         now_ms: snapshot.now_ms,
@@ -390,13 +394,13 @@ pub fn snapshot_msg(snapshot: wire::Snapshot, here: &dyn Fn() -> Here) -> SwarmM
         this: this(snapshot.this, &here),
         peers: snapshot.peers.into_iter().map(|found| peer(found, &here.cards)).collect(),
         epoch: epoch(snapshot.epoch, record.as_ref()),
-        members: snapshot.members.into_iter().map(member).collect(),
+        members,
         invitations: snapshot.invitations.into_iter().map(|row| invitation(row, &here.cards)).collect(),
         charter: text,
         note: shown(&snapshot.note, REASON_MAX),
-        tasks: tasks_of(&rows),
+        tasks,
         tasks_dropped: 0,
-        frame: frame(snapshot.frame.unwrap_or_default()),
+        frame,
         wire: rows,
         wire_dropped: snapshot.wire_dropped,
         can: can(&snapshot.can),
@@ -437,7 +441,7 @@ pub fn frame_to_msg(frame: wire::WatchFrame, here: &dyn Fn() -> Here) -> Option<
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use embra_tools_core::swarm::{Feed, Task, TaskState};
+    use embra_tools_core::swarm::{Feed, Task, TaskAnswer, TaskState};
 
     fn at(author: u32, seq: u64) -> Option<wire::EntryRef> {
         Some(wire::EntryRef { author, seq })
@@ -629,7 +633,36 @@ pub(crate) mod tests {
         let mut long = running();
         long.wire[0].bytes = 4_000;
         assert!(snapshot_of(long).wire[0].cut, "a record's line is cut as a message is");
-        assert_eq!(page.tasks, [Task { id: "0.3".into(), title: "Compare the two archives".into(), to: vec![1], state: TaskState::Reported, at_ms: 1_784_505_100_000 }]);
+        assert_eq!(
+            page.tasks,
+            [Task {
+                id: "0.3".into(),
+                title: "Compare the two archives".into(),
+                to: vec![1],
+                state: TaskState::Reported,
+                answers: vec![TaskAnswer { member: 1, id: "1.4".into(), state: TaskState::Reported }],
+                waiting: Vec::new(),
+                at_ms: 1_784_505_100_000
+            }]
+        );
+        // A task given to every member waits for each member of the
+        // snapshot but its author.
+        let mut every = running();
+        every.wire.push(wire::WireEntry {
+            at: at(0, 5),
+            at_ms: 1_784_505_300_000,
+            to: Vec::new(),
+            kind: "task".into(),
+            ordinal: 0,
+            re: None,
+            bytes: 18,
+            preview: b"Map every archive".to_vec(),
+            refused: String::new(),
+            work: true,
+            term: 1,
+        });
+        let tasks = snapshot_of(every).tasks;
+        assert_eq!((tasks[1].id.as_str(), tasks[1].state, tasks[1].waiting.as_slice()), ("0.5", TaskState::Open, &[1, 2][..]));
         assert_eq!((page.frame.version, page.frame.terms.len(), page.frame.kinds.len()), (1, 1, 1));
         assert_eq!(page.frame.kinds[0], FrameKind { n: 8, name: "challenge".into(), meaning: "a finding is disputed".into(), by: 0, leader_only: false, answered: true, max_bytes: 4096 });
         assert_eq!(page.can, ["void", "pause", "expel"]);
