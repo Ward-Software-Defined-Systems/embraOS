@@ -128,6 +128,7 @@ fn this(this: Option<wire::ThisMachine>, here: &Here) -> This {
         open: this.open,
         held: this.held,
         lost: epoch_id(&this.lost_epoch),
+        judgment: verdict(this.judgment.map(|judgment| *judgment)).map(Box::new),
     }
 }
 
@@ -161,6 +162,7 @@ fn verdict(clearance: Option<wire::Clearance>) -> Option<VerdictView> {
         Ok(wire::Verdict::Escalate) => VerdictWord::Escalate,
         Ok(wire::Verdict::Refuse) => VerdictWord::Refuse,
         Ok(wire::Verdict::Unjudged) => VerdictWord::Unjudged,
+        Ok(wire::Verdict::NotHad) => VerdictWord::NotHad,
         Ok(wire::Verdict::Unspecified) | Err(_) => return None,
     };
     Some(VerdictView {
@@ -495,7 +497,7 @@ pub(crate) mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: wire::Phase::Running as i32,
-            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347, lost_epoch: Vec::new() }),
+            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347, lost_epoch: Vec::new(), judgment: None }),
             peers: vec![wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500 }],
             epoch: Some(wire::EpochInfo {
                 id: charter.epoch_id.clone(),
@@ -572,7 +574,7 @@ pub(crate) mod tests {
     fn a_snapshot_of_the_service_is_the_pages_snapshot() {
         let page = snapshot_of(running());
         assert_eq!((page.seq, page.now_ms, page.phase), (41, 1_784_505_600_000, Phase::Running));
-        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new() });
+        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None });
         assert_eq!(page.peers, [Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500 }]);
         let epoch = page.epoch.as_ref().unwrap();
         assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.term, epoch.bound), ("3f9a1c2e77b0", "atlas", 0, &[0, 1, 2][..], 1, 12));
@@ -592,6 +594,11 @@ pub(crate) mod tests {
         let mut lost = running();
         lost.this.as_mut().unwrap().lost_epoch = vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0];
         assert_eq!(snapshot_of(lost).this.lost, "3f9a1c2e77b0");
+        // The forming instance's own judgment, and one that could not be had, with its reason.
+        let mut own = running();
+        own.this.as_mut().unwrap().judgment = Some(Box::new(wire::Clearance { verdict: wire::Verdict::NotHad as i32, rationale: "the provider did not answer".into(), ..Default::default() }));
+        let judgment = snapshot_of(own).this.judgment.unwrap();
+        assert_eq!((judgment.word, judgment.reason.text.as_str(), judgment.judge.as_str()), (VerdictWord::NotHad, "the provider did not answer", ""));
         let verdict = page.members[1].verdict.as_ref().unwrap();
         assert_eq!((verdict.word, verdict.reason.text.as_str(), verdict.lines[0].text.as_str(), verdict.judge.as_str()), (VerdictWord::Allow, "Within what this soul allows.", "I keep my operator's data.", "anthropic claude"));
         assert_eq!(page.members[2].verdict.as_ref().unwrap().word, VerdictWord::Unjudged, "a member nobody judged for is shown as that");

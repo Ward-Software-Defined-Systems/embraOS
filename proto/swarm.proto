@@ -173,6 +173,7 @@ enum Verdict {
   VERDICT_ESCALATE = 2;         // joined on the operator's word, after the judge was unsure
   VERDICT_REFUSE = 3;
   VERDICT_UNJUDGED = 4;         // no model judged: joined on the operator's word
+  VERDICT_NOT_HAD = 5;          // the soul could not be asked: a note while the operator decides; nothing is joined on it
 }
 
 // What a member's soul made of the charter.
@@ -454,6 +455,8 @@ message ThisMachine {
   uint32 link_port = 9;
   bytes lost_epoch = 10;        // the first six bytes of the id of the epoch its brain says goes on, when this
                                 // machine holds nothing of it (its swarm directory was lost) and is in no epoch
+  Clearance judgment = 11;      // where it forms an epoch: its own soul's judgment of the charter, the note
+                                // while its operator decides, then the one its acceptance carries
 }
 
 // A machine heard on the bus. What it says of itself is a claim.

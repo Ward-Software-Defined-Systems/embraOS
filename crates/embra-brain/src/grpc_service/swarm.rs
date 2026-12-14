@@ -1156,11 +1156,14 @@ impl Runner {
         info!(target: "swarm", epoch = %charter.epoch, leads = before.leads, judgment = ?checked, "the soul was asked about a charter");
         hub.set_clearance(charter.sha256.clone(), checked.clone());
 
-        let Some(record) = checked.record(now_ms()) else { return };
-        let control = match clearance::by_itself(&checked, before.leads) {
-            clearance::ByItself::Accept => wire::control_request::Control::Answer(wire::AnswerCharter { accept: true, clearance: Some(record) }),
-            clearance::ByItself::Decline => wire::control_request::Control::Answer(wire::AnswerCharter { accept: false, clearance: Some(record) }),
-            clearance::ByItself::Wait => wire::control_request::Control::Note(record),
+        let now = now_ms();
+        let control = match (clearance::by_itself(&checked, before.leads), checked.record(now)) {
+            (clearance::ByItself::Accept, Some(record)) => wire::control_request::Control::Answer(wire::AnswerCharter { accept: true, clearance: Some(record) }),
+            (clearance::ByItself::Decline, Some(record)) => wire::control_request::Control::Answer(wire::AnswerCharter { accept: false, clearance: Some(record) }),
+            // The operator decides, or has the soul asked again: the page
+            // is shown what the soul made of it, a judgment that could not
+            // be had among them.
+            _ => wire::control_request::Control::Note(checked.noted(now)),
         };
         let Some(link) = hub.link() else { return };
         match link.control(wire::ControlRequest { control: Some(control) }).await {
@@ -3265,7 +3268,10 @@ mod tests {
         brain.hub.judge(before.clone());
         model.script.then(says("It looks fine to me."));
         assert_eq!(runner.step().await, Next::Again);
-        assert!(controls(&brain).is_empty(), "no judgment, nothing said to the service");
+        assert_eq!(controls(&brain), ["note:NotHad"], "no judgment: the service is told that, for the page, and nothing is answered");
+        let noted = brain.link.controls.lock().unwrap()[0].control.clone();
+        let Some(wire::control_request::Control::Note(note)) = noted else { panic!("{noted:?}") };
+        assert!(note.rationale.starts_with("the judgment could not be completed (no JSON object in replicant response"), "the reason goes with it: {}", note.rationale);
         let shown = console.through("end:").await;
         assert!(shown.iter().any(|frame| frame.starts_with("warning:This instance's soul could not be asked about the charter of epoch \"survey\"") && frame.ends_with("Nothing is joined without its judgment; /swarm accept asks it again.")), "{shown:?}");
         let again = brain.swarm("accept").await;
@@ -3273,7 +3279,7 @@ mod tests {
         model.script.then(judges("allow", "it is the operator's own goal"));
         assert_eq!(runner.step().await, Next::Again);
         assert!(!brain.swarm("accept").await.refused);
-        assert_eq!(controls(&brain), ["note:Allow", "answer:accept:Some(Allow)"]);
+        assert_eq!(controls(&brain), ["note:NotHad", "note:Allow", "answer:accept:Some(Allow)"]);
     }
 
     /// The instance that forms an epoch accepts what its soul allows by
@@ -3474,7 +3480,7 @@ mod tests {
         brain.hub.judge(before);
         model.script.then_holds();
         stopped(brain.runner(), &model).await;
-        assert!(controls(&brain).is_empty(), "a judgment that was stopped is none");
+        assert_eq!(controls(&brain), ["note:NotHad"], "a judgment that was stopped is none: the page is told so, and nothing is answered");
         let shown = console.through("end:").await;
         assert!(shown.iter().any(|frame| frame.contains("could not be asked about the charter") && frame.contains("Its operator stopped the judgment before it was in.")), "{shown:?}");
         let again = brain.swarm("accept").await;

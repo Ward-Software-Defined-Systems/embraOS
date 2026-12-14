@@ -457,6 +457,9 @@ struct Draft {
     /// `invited`.
     places: Vec<Option<usize>>,
     own: Option<Acceptance>,
+    /// This instance's own soul's judgment of the charter: the note while
+    /// its operator decides, then the one its acceptance carries.
+    judgment: Option<Clearance>,
 }
 
 /// An invitation this instance received.
@@ -466,6 +469,11 @@ struct Invited {
     charter: Option<CharterView>,
     member: usize,
     own: Option<Acceptance>,
+}
+
+/// The judgment an acceptance carries, as its body was signed.
+fn clearance_of(acceptance: &Acceptance) -> Option<Clearance> {
+    AcceptanceBody::decode(acceptance.signed.as_slice()).ok()?.clearance
 }
 
 /// Where this instance stands before an epoch.
@@ -643,7 +651,7 @@ impl Lobby {
         }
         let places = vec![None; invited.len()];
         let epoch = EpochId(self.random());
-        self.draft = Some(Draft { epoch, name: form.name, goal: form.goal, bound: form.bound, frame: form.frame, invited, charter: None, places, own: None });
+        self.draft = Some(Draft { epoch, name: form.name, goal: form.goal, bound: form.bound, frame: form.frame, invited, charter: None, places, own: None, judgment: None });
         self.call_who_is_due(now, out);
         for row in self.rows() {
             out.push(LobbyOut::Event(LobbyEvent::Invitation(row)));
@@ -677,15 +685,28 @@ impl Lobby {
         Ok(())
     }
 
-    /// The soul's judgment while the operator has not answered yet: the
-    /// page of an invited instance shows it.
+    /// The soul's judgment while the operator has not answered yet, which
+    /// the page shows: an invited instance's on the row of the machine that
+    /// invites it, the forming instance's as its own ([`Lobby::judgment`]).
     pub fn note(&mut self, clearance: Clearance, out: &mut Vec<LobbyOut>) {
-        if let Some(invited) = &mut self.invited
+        if let Some(draft) = &mut self.draft {
+            if draft.own.is_none() {
+                draft.judgment = Some(clearance);
+            }
+        } else if let Some(invited) = &mut self.invited
             && invited.own.is_none()
         {
             invited.inviter.clearance = Some(clearance);
             out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
         }
+    }
+
+    /// Where this instance forms an epoch: its own soul's judgment of the
+    /// charter, the note while its operator decides, then the one its
+    /// acceptance carries. None while the soul is being asked, and where it
+    /// forms nothing.
+    pub fn judgment(&self) -> Option<Clearance> {
+        self.draft.as_ref().and_then(|draft| draft.judgment.clone())
     }
 
     /// This instance's answer to the charter before it: its soul's
@@ -718,6 +739,7 @@ impl Lobby {
 
         if let Some(draft) = &mut self.draft {
             draft.own = Some(acceptance);
+            draft.judgment = Some(clearance);
             if !accept {
                 self.drop_draft("this instance did not accept its own charter", out);
                 return Ok(());
@@ -1499,6 +1521,7 @@ impl Lobby {
                 frame: charter.frame.clone().unwrap_or_default(),
                 invited,
                 places,
+                judgment: pending.acceptance.as_ref().and_then(clearance_of),
                 own: pending.acceptance.clone(),
                 charter: Some(view),
             });

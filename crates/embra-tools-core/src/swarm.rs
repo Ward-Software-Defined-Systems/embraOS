@@ -151,6 +151,12 @@ pub struct This {
     /// none.
     #[serde(default)]
     pub lost: String,
+    /// Where it forms an epoch: its own soul's judgment of the charter,
+    /// while its operator decides and once it answered. None while the
+    /// soul is being asked. Boxed: it is seldom there, and every message
+    /// of the feed is as large as its largest kind.
+    #[serde(default)]
+    pub judgment: Option<Box<VerdictView>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -350,6 +356,9 @@ pub enum VerdictWord {
     /// No model judged: the charter is joined on the word of the operator
     /// at that instance, and the record says so.
     Unjudged,
+    /// The soul could not be asked (its judge did not answer): shown while
+    /// the operator decides, and nothing is joined on it.
+    NotHad,
 }
 
 /// A piece of work the leader handed out.
@@ -536,7 +545,7 @@ fn hold_text(text: &mut Text, max: usize) {
     }
 }
 
-fn hold_verdict(verdict: &mut Option<VerdictView>) {
+fn hold_verdict(verdict: Option<&mut VerdictView>) {
     if let Some(verdict) = verdict {
         hold_text(&mut verdict.reason, VERDICT_REASON_MAX);
         verdict.lines.truncate(SOUL_LINES_MAX);
@@ -714,6 +723,7 @@ impl Feed {
         for name in [&mut state.this.id, &mut state.this.name, &mut state.this.address, &mut state.this.release] {
             hold(name, NAME_MAX);
         }
+        hold_verdict(state.this.judgment.as_deref_mut());
         if state.peers.len() > PEERS_MAX {
             // The machines heard longest ago go.
             state.peers.sort_by_key(|peer| std::cmp::Reverse(peer.seen_ms));
@@ -737,7 +747,7 @@ impl Feed {
             for name in [&mut member.id, &mut member.name] {
                 hold(name, NAME_MAX);
             }
-            hold_verdict(&mut member.verdict);
+            hold_verdict(member.verdict.as_mut());
         }
         state.invitations.truncate(MEMBERS_MAX);
         for invitation in &mut state.invitations {
@@ -745,7 +755,7 @@ impl Feed {
                 hold(name, NAME_MAX);
             }
             hold(&mut invitation.why, REASON_MAX);
-            hold_verdict(&mut invitation.verdict);
+            hold_verdict(invitation.verdict.as_mut());
         }
         hold_text(&mut state.charter, CHARTER_MAX);
         hold_text(&mut state.note, REASON_MAX);
@@ -934,7 +944,7 @@ mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: Phase::Running,
-            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new() },
+            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None },
             peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000 }],
             epoch: Some(Epoch {
                 id: "0303".into(),
@@ -1034,7 +1044,7 @@ mod tests {
         let verdict = r#"{"word":"allow","reason":{"text":"Within what this soul allows.","bytes":29,"cut":false},"lines":[{"text":"I keep my operator's data.","bytes":26,"cut":false}],"judge":"anthropic claude"}"#;
         let expected = [
             r#"{"t":"snapshot","seq":41,"now_ms":1784505600000,"phase":"running","#,
-            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":""},"#,
+            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null},"#,
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
             r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false},"#,
@@ -1062,7 +1072,7 @@ mod tests {
             (
                 SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: This::default(), epoch: None, charter: Text::default(), note: text("voided") },
                 [
-                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":""},"#,
+                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":"","judgment":null},"#,
                     r#""epoch":null,"charter":{"text":"","bytes":0,"cut":false},"note":{"text":"voided","bytes":6,"cut":false}}"#,
                 ]
                 .concat(),
@@ -1365,6 +1375,7 @@ mod tests {
         large.members = (0..100).map(|n| Member { n, id: format!("m{n}"), verdict: Some(VerdictView { judge: "j".repeat(300), ..verdict() }), ..Member::default() }).collect();
         large.members[0].verdict.as_mut().unwrap().reason = Text { text: "r".repeat(VERDICT_REASON_MAX + 5), bytes: VERDICT_REASON_MAX as u64 + 5, cut: false };
         large.members[1].verdict.as_mut().unwrap().reason = Text { text: "r".repeat(1_055), bytes: 1_055, cut: false };
+        large.this.judgment = Some(Box::new(VerdictView { reason: Text { text: "r".repeat(VERDICT_REASON_MAX + 3), bytes: VERDICT_REASON_MAX as u64 + 3, cut: false }, ..verdict() }));
         large.charter = Text { text: "c".repeat(CHARTER_MAX + 1), bytes: CHARTER_MAX as u64 + 1, cut: false };
         large.note = Text { text: "n".repeat(REASON_MAX + 1), bytes: REASON_MAX as u64 + 1, cut: false };
         large.epoch.as_mut().unwrap().goal = Text { text: "g".repeat(GOAL_MAX * 2), bytes: GOAL_MAX as u64 * 2, cut: false };
@@ -1385,6 +1396,8 @@ mod tests {
         let reason = |n: usize| state.members[n].verdict.as_ref().unwrap().reason.clone();
         assert_eq!((reason(0).text.len(), reason(0).cut, reason(0).bytes), (VERDICT_REASON_MAX, true, VERDICT_REASON_MAX as u64 + 5));
         assert_eq!((reason(1).text.len(), reason(1).cut), (1_055, false));
+        let own = state.this.judgment.as_ref().unwrap();
+        assert_eq!((own.reason.text.len(), own.reason.cut), (VERDICT_REASON_MAX, true), "this instance's own judgment is held too");
         assert_eq!((state.charter.text.len(), state.charter.cut, state.charter.bytes), (CHARTER_MAX, true, CHARTER_MAX as u64 + 1));
         assert_eq!((state.note.text.len(), state.note.cut), (REASON_MAX, true));
         let epoch = state.epoch.as_ref().unwrap();

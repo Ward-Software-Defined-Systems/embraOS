@@ -184,10 +184,12 @@ fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool) ->
         (wire::Verdict::Escalate, false) => "its soul was unsure, and its operator decides",
         (wire::Verdict::Refuse, false) => "its soul refuses it",
         (wire::Verdict::Unjudged, false) => "no model judged it: its operator decides",
+        (wire::Verdict::NotHad, false) => "its soul could not be asked",
         (wire::Verdict::Allow, true) => "this instance's soul allows it",
         (wire::Verdict::Escalate, true) => "this instance's soul was unsure, and you decide",
         (wire::Verdict::Refuse, true) => "this instance's soul refuses it",
         (wire::Verdict::Unjudged, true) => "no model judged it: you decide",
+        (wire::Verdict::NotHad, true) => "this instance's soul could not be asked: /swarm accept asks it again",
     };
     Some(if clearance.rationale.trim().is_empty() { word.to_string() } else { format!("{word} ({})", shown(&clearance.rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)) })
 }

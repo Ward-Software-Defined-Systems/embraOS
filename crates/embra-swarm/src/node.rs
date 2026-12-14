@@ -1249,6 +1249,7 @@ impl Node {
             release: self.machine.release.clone(),
             link_port: u32::from(self.machine.link_port),
             lost_epoch: self.lost_epoch().map(<[u8]>::to_vec).unwrap_or_default(),
+            judgment: self.lobby.judgment().map(Box::new),
         }
     }
 
@@ -1915,6 +1916,49 @@ mod tests {
             assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
             town
         }
+    }
+
+    /// The forming instance's watchers see its own soul's judgment of the
+    /// charter: none while it is asked, the note while its operator
+    /// decides (a judgment that could not be had among them), then the one
+    /// its acceptance carries. An invited instance shows none as its own:
+    /// its judgment is on the row of the machine that invites it.
+    #[test]
+    fn the_forming_instances_own_judgment_is_shown_to_its_watchers() {
+        let mut town = Town::new(2);
+        town.run(BEACON_EVERY_MS);
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+        town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        let own = |town: &Town, machine: usize| town.snapshot(machine).this.unwrap().judgment.map(|judgment| *judgment);
+        assert_eq!(own(&town, 0), None, "the soul is being asked");
+        let not_had = Clearance { verdict: SoulVerdict::NotHad as i32, rationale: "the provider did not answer".into(), ..Clearance::default() };
+        town.control(0, Control::Note(not_had.clone())).unwrap();
+        assert_eq!(own(&town, 0), Some(not_had.clone()));
+        assert!(town.control(0, Control::Answer(AnswerCharter { accept: true, clearance: Some(not_had) })).is_err(), "nothing is accepted on a judgment that could not be had");
+        let unjudged = Clearance { verdict: SoulVerdict::Unjudged as i32, ..Clearance::default() };
+        town.control(0, Control::Note(unjudged.clone())).unwrap();
+        assert_eq!(own(&town, 0), Some(unjudged.clone()), "the note while its operator decides");
+        town.control(0, Control::Answer(AnswerCharter { accept: true, clearance: Some(unjudged.clone()) })).unwrap();
+        town.control(0, Control::Note(Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() })).unwrap();
+        assert_eq!(own(&town, 0), Some(unjudged), "the judgment its acceptance carries, which a later note does not move");
+        assert_eq!(own(&town, 1), None);
+
+        // A soul that allows: accepted by itself, with no note before.
+        let mut town = Town::new(2);
+        town.run(BEACON_EVERY_MS);
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+        town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        town.control(0, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        assert_eq!(own(&town, 0), Some(allow));
     }
 
     // ----- an epoch taken back after a swarm directory was lost

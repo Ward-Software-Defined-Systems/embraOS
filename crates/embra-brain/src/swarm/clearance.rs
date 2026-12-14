@@ -102,6 +102,16 @@ impl Checked {
             Checked::Failed(_) => None,
         }
     }
+
+    /// What the service is told while the operator decides, for the page:
+    /// the record, or, where the judgment could not be had, that and why.
+    /// The latter is a note alone: an acceptance never carries it.
+    pub(crate) fn noted(&self, now_ms: u64) -> wire::Clearance {
+        match self {
+            Checked::Failed(why) => wire::Clearance { verdict: wire::Verdict::NotHad as i32, rationale: sealed_reason(why), judged_wall_ms: now_ms, ..Default::default() },
+            Checked::Judged { .. } | Checked::Nobody => self.record(now_ms).unwrap_or_default(),
+        }
+    }
 }
 
 /// A judge's reason as an acceptance seals it: whole up to the bound a
@@ -270,6 +280,19 @@ mod tests {
         assert_eq!(judged_with(exactly.clone()), exactly, "the bound counts characters");
         let long = judged_with("r".repeat(max + 50));
         assert_eq!((long.chars().count(), long.ends_with('\u{2026}'), long.starts_with("rrr")), (max, true, true));
+    }
+
+    /// A judgment that could not be had is told to the service as that,
+    /// with why, for the page: a note alone, which no acceptance carries.
+    /// One that was had is noted as it is recorded.
+    #[test]
+    fn a_judgment_that_could_not_be_had_is_noted_with_its_reason() {
+        let failed = Checked::Failed("the provider did not answer".into());
+        assert_eq!(failed.record(5), None, "an acceptance carries no such judgment");
+        let note = failed.noted(5);
+        assert_eq!((note.verdict(), note.rationale.as_str(), note.judge.as_str(), note.judged_wall_ms), (wire::Verdict::NotHad, "the provider did not answer", "", 5));
+        assert_eq!(judged(Verdict::Escalate).noted(5), judged(Verdict::Escalate).record(5).unwrap());
+        assert_eq!(Checked::Nobody.noted(5).verdict(), wire::Verdict::Unjudged);
     }
 
     /// The record an acceptance carries: the judge's verdict with its

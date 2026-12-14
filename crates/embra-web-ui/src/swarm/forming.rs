@@ -4,7 +4,9 @@
 //! charter.
 
 use embra_tools_core::swarm::{Epoch, InviteStanding, Invitation, Phase, REASON_MAX, Role, Text, VerdictView, VerdictWord};
-use embra_tools_core::swarm_page::{Control, accept_control, code_ask, controls, judgment_line, judgment_word, opening, short_id, shortened, spelled, standing_word, verdict_word};
+use embra_tools_core::swarm_page::{
+    Control, accept_control, code_ask, controls, judgment_line, judgment_word, leader_judgment_line, opening, short_id, shortened, spelled, standing_word, start_waits_for, verdict_word,
+};
 use leptos::prelude::*;
 
 use super::{Act, Page};
@@ -43,7 +45,7 @@ fn code_block(row: &Invitation) -> impl IntoView + use<> {
 pub fn verdict_block(verdict: &VerdictView, answered: bool) -> impl IntoView + use<> {
     let class = match verdict.word {
         VerdictWord::Allow => "sw-verdict allow",
-        VerdictWord::Escalate | VerdictWord::Unjudged => "sw-verdict unsure",
+        VerdictWord::Escalate | VerdictWord::Unjudged | VerdictWord::NotHad => "sw-verdict unsure",
         VerdictWord::Refuse => "sw-verdict refuse",
     };
     let judge = if verdict.judge.is_empty() { "No model judged.".to_string() } else { format!("Judged by {}.", verdict.judge) };
@@ -133,29 +135,43 @@ fn invitation_row(row: Invitation) -> impl IntoView {
     }
 }
 
-/// This instance forms an epoch: the machines it called.
+/// This instance forms an epoch: its own soul's judgment of the charter,
+/// with the answer its operator gives where the soul was unsure or no
+/// model judged, and the machines it called.
 #[component]
 pub fn Forming() -> impl IntoView {
     let page = expect_context::<Page>();
     let rows = Memo::new(move |_| page.with(|feed| feed.state.invitations.clone()).unwrap_or_default());
     let epoch = Memo::new(move |_| page.with(|feed| feed.state.epoch.clone()).flatten());
     let can = Memo::new(move |_| page.with(|feed| feed.state.can.clone()).unwrap_or_default());
+    let judgment = Memo::new(move |_| page.with(|feed| feed.state.this.judgment.as_deref().cloned()).flatten());
+    // What the start waits for, by state; nothing once it can be pressed.
+    let waits = move || {
+        let any_accepted = rows.with(|rows| rows.iter().any(|row| row.standing == InviteStanding::Accepted));
+        start_waits_for(&can.get(), judgment.get().as_ref(), epoch.with(Option::is_some), any_accepted)
+    };
     view! {
         <div class="sw-cols">
             <div class="sw-col">
                 <section class="sw-card">
                     <h2>"This instance forms an epoch"</h2>
-                    {move || match epoch.get() {
-                        Some(epoch) => proposal(&epoch).into_any(),
-                        None => view! { <p class="sw-note">"Its charter is written once every machine that was called is paired, or out."</p> }.into_any(),
-                    }}
+                    {move || epoch.get().map(|epoch| proposal(&epoch))}
                     <div class="sw-acts">
                         {move || controls(&can.get(), Phase::Forming, Role::None).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}
                     </div>
-                    {move || can.with(|can| !can.iter().any(|word| word == "start")).then(|| view! {
-                        <p class="sw-hint">"The epoch can be started once this instance's own soul allowed its charter and every machine that was called accepted, or is out."</p>
-                    })}
+                    {move || waits().map(|line| view! { <p class="sw-hint">{line}</p> })}
                 </section>
+                // Its own soul's judgment of the charter, once there is a charter to judge.
+                {move || epoch.with(Option::is_some).then(|| view! {
+                    <section class="sw-card">
+                        <h2>"This instance's soul and the charter"</h2>
+                        <p>{move || leader_judgment_line(judgment.get().as_ref())}</p>
+                        {move || judgment.get().as_ref().map(|verdict| verdict_block(verdict, false))}
+                        <div class="sw-acts">
+                            {move || accept_control(&can.get(), judgment.get().as_ref(), true).map(|control| view! { <Act control=control /> })}
+                        </div>
+                    </section>
+                })}
                 <Charter open=false />
             </div>
             <div class="sw-col">
@@ -213,7 +229,7 @@ pub fn Invited() -> impl IntoView {
                     {move || verdict.get().as_ref().map(|verdict| verdict_block(verdict, answered()))}
                     {move || answered().then(|| view! { <p class="sw-note">"This instance answered. The epoch begins when its leader starts it."</p> })}
                     <div class="sw-acts">
-                        {move || accept_control(&can.get(), verdict.get().as_ref()).map(|control| view! { <Act control=control /> })}
+                        {move || accept_control(&can.get(), verdict.get().as_ref(), false).map(|control| view! { <Act control=control /> })}
                         {move || controls(&can.get(), Phase::Invited, Role::None).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}
                     </div>
                     <p class="sw-hint">
