@@ -371,6 +371,46 @@ pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 pub struct Accepted {
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     caller: Caller,
+    /// For a caller without a certificate: what it is kept with.
+    nameless: Option<Nameless>,
+}
+
+/// What a listener keeps a caller without a certificate with: one of its
+/// places for such callers, given back when the connection goes, and the
+/// moment the connection ends whatever is said on it.
+struct Nameless {
+    _place: tokio::sync::OwnedSemaphorePermit,
+    ends: Pin<Box<tokio::time::Sleep>>,
+}
+
+/// What bounds the callers of a listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    /// How many callers are in their handshake at once; more are not waited for.
+    pub handshakes: usize,
+    /// How many callers without a certificate a listener that takes such
+    /// ([`Callers::OneOfOrNone`]) keeps at once, and for how long each.
+    pub nameless: usize,
+    pub nameless_for: Duration,
+}
+
+impl Bounds {
+    /// The OS's own. A caller without a certificate is embrad's look at a
+    /// service's health, which takes a moment: thirty seconds and eight
+    /// places leave it room, and leave nobody the means to hold a
+    /// service's descriptors by connecting and saying nothing.
+    pub const fn os() -> Bounds {
+        Bounds { handshakes: 32, nameless: 8, nameless_for: Duration::from_secs(30) }
+    }
+}
+
+impl Accepted {
+    /// Whether this connection's time is over: a caller without a
+    /// certificate is not kept for good.
+    fn over(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        let nameless = self.nameless.as_mut()?;
+        std::future::Future::poll(nameless.ends.as_mut(), cx).is_ready().then(|| io::Error::new(io::ErrorKind::TimedOut, "a caller without a certificate is not kept this long"))
+    }
 }
 
 impl Accepted {
@@ -381,12 +421,18 @@ impl Accepted {
 
 impl AsyncRead for Accepted {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if let Some(over) = self.over(cx) {
+            return Poll::Ready(Err(over));
+        }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for Accepted {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if let Some(over) = self.over(cx) {
+            return Poll::Ready(Err(over));
+        }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
@@ -411,15 +457,29 @@ impl tonic::transport::server::Connected for Accepted {
 /// each handshake runs by itself under [`HANDSHAKE_WITHIN`], so one that
 /// stalls holds up no other caller, and one that fails is closed and
 /// yields nothing. `callers` is the server's list (the one its config was
-/// built with), to name who called.
+/// built with), to name who called. The callers are bounded as the OS
+/// bounds them ([`Bounds::os`]).
 pub fn incoming(listener: TcpListener, config: Arc<ServerConfig>, callers: Callers) -> tokio_stream::wrappers::ReceiverStream<io::Result<Accepted>> {
+    incoming_within(listener, config, callers, Bounds::os())
+}
+
+/// [`incoming`] under `bounds`. More callers in their handshake than the
+/// bound are closed and not waited for. On a listener that takes a caller
+/// without a certificate beside its listed ones, such a caller takes one of
+/// a few places and is kept a short time: nothing but a connection is
+/// asked of it, so without both it held the service's descriptors for as
+/// long as it liked. A caller that shows a listed certificate is bounded by
+/// neither.
+pub fn incoming_within(listener: TcpListener, config: Arc<ServerConfig>, callers: Callers, bounds: Bounds) -> tokio_stream::wrappers::ReceiverStream<io::Result<Accepted>> {
     let (accepted, stream) = tokio::sync::mpsc::channel(64);
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let places = matches!(callers, Callers::OneOfOrNone(_)).then(|| Arc::new(tokio::sync::Semaphore::new(bounds.nameless)));
     let services = match callers {
         Callers::Anyone => Vec::new(),
         Callers::Only(services) | Callers::OneOfOrNone(services) => services,
     };
     let services = Arc::new(services);
+    let handshakes = Arc::new(tokio::sync::Semaphore::new(bounds.handshakes));
     tokio::spawn(async move {
         loop {
             let (tcp, remote) = match listener.accept().await {
@@ -432,12 +492,22 @@ pub fn incoming(listener: TcpListener, config: Arc<ServerConfig>, callers: Calle
             if accepted.is_closed() {
                 return;
             }
+            let Ok(handshake) = handshakes.clone().try_acquire_owned() else { continue };
             let _ = tcp.set_nodelay(true);
-            let (acceptor, accepted, services) = (acceptor.clone(), accepted.clone(), services.clone());
+            let (acceptor, accepted, services, places) = (acceptor.clone(), accepted.clone(), services.clone(), places.clone());
             tokio::spawn(async move {
-                let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(tcp)).await else { return };
+                let shook = tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(tcp)).await;
+                drop(handshake);
+                let Ok(Ok(stream)) = shook else { return };
                 let service = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()).and_then(|leaf| service_of(leaf, &services));
-                let _ = accepted.send(Ok(Accepted { stream, caller: Caller { service, remote: Some(remote) } })).await;
+                let nameless = match (&service, places) {
+                    (None, Some(places)) => {
+                        let Ok(place) = places.try_acquire_owned() else { return };
+                        Some(Nameless { _place: place, ends: Box::pin(tokio::time::sleep(bounds.nameless_for)) })
+                    }
+                    _ => None,
+                };
+                let _ = accepted.send(Ok(Accepted { stream, caller: Caller { service, remote: Some(remote) }, nameless })).await;
             });
         }
     });
@@ -1002,6 +1072,58 @@ mod tests {
         let elsewhere = TestCa::new();
         let stranger = serve(&elsewhere, &elsewhere.service("embra-brain", Usage::Server), Callers::Anyone).await;
         assert!(ask(&ca, None, stranger, "embra-brain").await.is_err(), "another CA's");
+    }
+
+    /// A listener that takes a caller without a certificate beside its
+    /// listed ones (the swarm service's loopback port, for embrad's look at
+    /// its health) keeps few such callers at once and none for long: a
+    /// connection is all that is asked of one, and a program that made many
+    /// and said nothing held the service's descriptors. A caller that shows
+    /// a listed certificate is bounded by neither.
+    #[tokio::test]
+    async fn callers_without_a_certificate_are_kept_a_few_at_a_time_and_not_for_long() {
+        use tokio::io::AsyncReadExt;
+        use tokio_stream::StreamExt;
+        let ca = TestCa::new();
+        let callers = Callers::OneOfOrNone(vec!["embra-brain".to_string()]);
+        let config = server_config(&ca.authority(), &ca.service("embra-swarmd", Usage::Server), &callers, ALPN_H2).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut connections = incoming_within(listener, config, callers, Bounds { handshakes: 32, nameless: 2, nameless_for: Duration::from_secs(3) });
+        // The service reads every connection it is handed until it ends.
+        tokio::spawn(async move {
+            while let Some(Ok(mut connection)) = connections.next().await {
+                tokio::spawn(async move {
+                    let mut bytes = [0u8; 64];
+                    while connection.read(&mut bytes).await.is_ok_and(|count| count > 0) {}
+                });
+            }
+        });
+        let nameless = client_config(&ca.authority(), None, ALPN_H2).unwrap();
+        let named = client_config(&ca.authority(), Some(&ca.service("embra-brain", Usage::Client)), ALPN_H2).unwrap();
+        type Stream = tokio_rustls::client::TlsStream<TcpStream>;
+        // Whether the service closed the connection; the wait ends when it
+        // does, and its deadline is only for a run that would never end.
+        async fn closed(stream: &mut Stream) -> bool {
+            let mut byte = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(60), stream.read(&mut byte)).await.is_ok_and(|read| read.unwrap_or(0) == 0)
+        }
+        // Whether it is still there a moment later.
+        async fn up(stream: &mut Stream) -> bool {
+            let mut byte = [0u8; 1];
+            tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte)).await.is_err()
+        }
+        let mut first = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
+        let mut second = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
+        let mut third = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
+        assert!(closed(&mut third).await, "a third at once is closed");
+        assert!(up(&mut first).await && up(&mut second).await, "the two that were taken are there");
+        let mut brain = connect(named, address, "embra-swarmd").await.unwrap();
+        assert!(up(&mut brain).await, "a listed caller is taken beside them");
+        assert!(closed(&mut first).await && closed(&mut second).await, "each is closed when its time is over");
+        assert!(up(&mut brain).await, "a listed caller is kept");
+        let mut next = connect(nameless, address, "embra-swarmd").await.unwrap();
+        assert!(up(&mut next).await, "and the places are free again");
     }
 
     /// TLS 1.3 alone, and no session resumed on either side: a client that

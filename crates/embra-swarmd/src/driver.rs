@@ -47,6 +47,15 @@ const CALL_WITHIN: Duration = Duration::from_secs(4);
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
 /// How many connections are in their handshake at once at most.
 const HANDSHAKES: usize = 32;
+/// How long a link to a machine that is no member lasts at most: the time
+/// an invitation is open for, and a minute.
+const CANDIDATE_LIFE: Duration = Duration::from_millis(PAIRING_WINDOW_MS + 60_000);
+/// How many machines that are no members are linked at once by their own
+/// call: four for each member an epoch can have.
+const CALLERS_AT_ONCE: usize = 4 * embra_swarm::MAX_MEMBERS;
+/// And how many of them from one address: a call, its retry, and the two
+/// a machine that hands a charter over makes beside them.
+pub(crate) const CALLERS_OF_ONE_ADDRESS: usize = 4;
 
 /// Random bytes from the system.
 struct SystemEntropy(SystemRandom);
@@ -117,6 +126,8 @@ struct Up {
     /// machine made the call.
     member: Option<usize>,
     mine: bool,
+    /// The address a machine that is no member called from.
+    caller: Option<Vec<u8>>,
 }
 
 struct Brain {
@@ -332,6 +343,15 @@ struct Driver {
     random: SystemRandom,
     /// What the log said of the epoch so far.
     epoch_log: EpochLog,
+}
+
+/// Whether one more machine that is no member is linked by its own call
+/// from `caller`, beside the `callers` that are: fewer than
+/// [`CALLERS_AT_ONCE`] in all, and fewer than [`CALLERS_OF_ONE_ADDRESS`]
+/// from that address.
+fn room_for_a_caller<'a>(callers: impl Iterator<Item = &'a [u8]>, caller: &[u8]) -> bool {
+    let (all, here) = callers.fold((0, 0), |(all, here), other| (all + 1, here + usize::from(other == caller)));
+    all < CALLERS_AT_ONCE && here < CALLERS_OF_ONE_ADDRESS
 }
 
 fn call_key(to: DialTo) -> (bool, u64) {
@@ -622,8 +642,25 @@ impl Driver {
                 }
             }
         }
-        self.links.insert(link, Up { cmds, member, mine });
-        let quiet = if member.is_some() { MEMBER_QUIET } else { Duration::from_millis(PAIRING_WINDOW_MS + 60_000) };
+        // A machine that is no member shows a certificate that is checked
+        // against nothing but itself: anyone who reaches the port makes one.
+        // Such callers are taken a few at a time, in all and from one
+        // address, and each is closed when it says no frame of the protocol
+        // or when its time is over (`link::Rules::candidate`). Without it a
+        // caller held every descriptor of the service for good.
+        let caller = (member.is_none() && !mine).then(|| from.ip.clone());
+        if let Some(caller) = &caller
+            && !room_for_a_caller(self.links.values().filter_map(|up| up.caller.as_deref()), caller)
+        {
+            tracing::debug!("a caller that is no member is not taken: too many are here");
+            return;
+        }
+        self.links.insert(link, Up { cmds, member, mine, caller });
+        let rules = match (member, mine) {
+            (Some(_), _) => link::Rules::member(MEMBER_QUIET),
+            (None, true) => link::Rules::candidate(CANDIDATE_LIFE, None),
+            (None, false) => link::Rules::candidate(CANDIDATE_LIFE, Some(HANDSHAKE_WITHIN)),
+        };
         match peer {
             Peer::Member(member) => self.with_node(|node, now, wall, outs| node.member_link_up(now, wall, link, member, &from, outs)),
             Peer::Candidate { leaf, ca_certificate, exporter } => {
@@ -636,7 +673,7 @@ impl Driver {
             }
         };
         // The link reads from here on: what the node sent it already waits in its queue.
-        tokio::spawn(link::run(stream, link, quiet, rx, self.link_events.clone()));
+        tokio::spawn(link::run(stream, link, rules, rx, self.link_events.clone()));
     }
 
     fn ask(&mut self, ask: Ask) {
@@ -1006,6 +1043,27 @@ mod tests {
         let (_, stored) = Store::open(&dir).expect("the store opens again");
         assert_eq!(stored.logs, [vec![entry(1), entry(2)], vec![entry(3)]], "each log whole and in its order");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Callers that are no members are bounded twice: so many from one
+    /// address, and so many in all, whatever addresses they call from (a
+    /// machine on the segment has as many link-local addresses as it
+    /// likes).
+    #[test]
+    fn callers_that_are_no_members_are_bounded_from_one_address_and_in_all() {
+        let address = |n: usize| vec![192, 0, 2, n as u8];
+        let from = |addresses: &[usize]| addresses.iter().map(|n| address(*n)).collect::<Vec<_>>();
+        let room = |linked: &[Vec<u8>], caller: usize| room_for_a_caller(linked.iter().map(Vec::as_slice), &address(caller));
+        assert!(room(&[], 1));
+        let of_one = from(&[1; CALLERS_OF_ONE_ADDRESS - 1]);
+        assert!(room(&of_one, 1), "one fewer than an address may have");
+        let of_one = from(&[1; CALLERS_OF_ONE_ADDRESS]);
+        assert!(!room(&of_one, 1), "as many as an address may have");
+        assert!(room(&of_one, 2), "another address has room");
+        // Every address with one caller fewer than it may have, up to the bound in all.
+        let spread: Vec<usize> = (0..CALLERS_AT_ONCE).map(|n| 10 + n / (CALLERS_OF_ONE_ADDRESS - 1)).collect();
+        assert!(room(&from(&spread[..CALLERS_AT_ONCE - 1]), 200), "one fewer than there may be in all");
+        assert!(!room(&from(&spread), 200), "as many as there may be in all, and a new address");
     }
 
     fn form_of(invite: Vec<Whom>) -> ControlRequest {

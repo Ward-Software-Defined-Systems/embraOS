@@ -884,6 +884,35 @@ mod tests {
         machine.until("its end is shown", |s| s.this.as_ref().is_some_and(|this| this.forming_since_ms == 0)).await;
     }
 
+    /// Machines that are no members are linked a few at a time from one
+    /// address: such a caller shows a certificate that is checked against
+    /// nothing but itself, so anyone who reaches the links' port makes one.
+    /// One more than the few is closed as soon as it is up, and the ones
+    /// taken before it stay.
+    #[tokio::test]
+    async fn callers_that_are_no_members_are_taken_a_few_at_a_time() {
+        use tokio::io::AsyncReadExt as _;
+        let ca = Ca::new("atlas");
+        let machine = Machine::start("callers", "atlas", &ca).await;
+        let stranger = crate::tls::Tls::new(Arc::new(Ca::new("stranger").peer()));
+        let call = || async {
+            let tcp = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, machine.link_port)).await.unwrap();
+            stranger.connect_candidate(tcp, Ipv4Addr::LOCALHOST.into(), crate::tls::test_support::now_secs()).await.unwrap().0
+        };
+        let mut taken = Vec::new();
+        for _ in 0..crate::driver::CALLERS_OF_ONE_ADDRESS {
+            taken.push(call().await);
+        }
+        let mut one_more = call().await;
+        let mut byte = [0u8; 1];
+        // The wait ends when the service closes it; the deadline is only for a run that would never end.
+        let closed = tokio::time::timeout(Duration::from_secs(60), one_more.read(&mut byte)).await.expect("the service closes the caller that is one too many");
+        assert!(closed.unwrap_or(0) == 0);
+        for stream in &mut taken {
+            assert!(tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte)).await.is_err(), "the callers taken before it are there");
+        }
+    }
+
     /// The health says why the store writes nothing while it does not, and
     /// nothing of the store otherwise: a machine whose DATA is full holds
     /// its epoch's entries back, and an error in the service's own log was
