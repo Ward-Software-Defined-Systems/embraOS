@@ -1642,12 +1642,16 @@ impl Runner {
         if in_its_session {
             let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
             let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only, closing: true }, false).keyed(goal.clone());
-            if let Some(why) = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), cfg.as_ref()).await
-                && job.report().is_none()
+            let failed = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), cfg.as_ref()).await;
+            // The turn's report is taken once: a second read finds none, and
+            // a turn that sent an error and saved its row read as unsaved.
+            let report = job.report();
+            if let Some(why) = failed
+                && report.is_none()
             {
                 warn!("swarm: the closing turn of epoch {} could not be run ({why}); the epoch's record is written without it", place.epoch);
             }
-            closing_row = job.report().is_some_and(|report| report.saved);
+            closing_row = report.is_some_and(|report| report.saved);
         }
 
         // The record is the brain's, whatever became of the turn.
@@ -4018,6 +4022,27 @@ mod tests {
         assert_eq!(again.step().await, Next::Wait);
         assert_eq!(model.asked().await.len(), 2);
         assert_eq!(nodes(&brain).iter().filter(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).count(), 1);
+    }
+
+    /// A closing turn cut by a failed model call is saved, its row with the
+    /// end's words whole: the record cuts them and names that row, as after
+    /// a turn that ran to its end. The turn's report was read twice, and
+    /// the second read found nothing.
+    #[tokio::test]
+    async fn a_closing_turn_cut_by_a_failed_call_still_has_the_record_name_its_row() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let words = "the map is whole ".repeat(20);
+        brain.hub.told(over(1, wire::Outcome::Satisfied, words.trim()));
+        brain.settle().await;
+        model.script.then(super::super::turn_tests::refuses(400, "no such model"));
+        assert_eq!(runner.step().await, Next::Again);
+        let saved = brain.saved(SESSION).await;
+        assert!(saved[0].1.contains(words.trim()), "the row keeps the end's words whole: {saved:?}");
+        let nodes_now = nodes(&brain);
+        let record = nodes_now.iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).unwrap_or_else(|| panic!("{nodes_now:?}"));
+        assert!(record.1.contains("[cut: the whole is in the row of this epoch's closing turn, session 'epoch-3f9a1c2e77b0']"), "{}", record.1);
+        assert!(!record.1.contains(words.trim()), "{}", record.1);
     }
 
     /// A member its operator had paused is in another session when the
