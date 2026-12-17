@@ -498,6 +498,8 @@ pub(crate) mod tests {
             dates_refused: n == 2,
             clearance: clearance(if n == 2 { wire::Verdict::Unjudged } else { wire::Verdict::Allow }),
             clock_ahead_min: if n == 2 { -3 } else { 0 },
+            // The page does not show how far each member holds the logs.
+            heads: vec![9, 4, 2],
         };
         wire::Snapshot {
             seq: 41,

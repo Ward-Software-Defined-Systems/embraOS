@@ -519,6 +519,7 @@ message MemberRow {
   Clearance clearance = 12;     // its soul's judgment of the charter
   sint32 clock_ahead_min = 13;  // how far its wall clock is ahead of this machine's, in whole minutes toward zero (behind when below 0); 0 within a minute, or not told
   bool dates_refused = 14;      // this machine's last call to it failed on its certificate's dates by this machine's clock: one of the two clocks is off
+  repeated uint64 heads = 15;   // heads[i]: how far it holds member i's log, by its last pulse (this machine's own: what it holds); empty while it was never heard
 }
 
 enum InviteStanding {

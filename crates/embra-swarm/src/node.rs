@@ -35,6 +35,12 @@ pub const WIRE_BACKLOG: usize = 200;
 pub const IN_AN_EPOCH: &str = "this instance is in an epoch";
 pub const OVER_AND_NOT_PUT_AWAY: &str = "this instance holds an epoch that is over: its operator puts it away first (/swarm dismiss)";
 pub const PREVIEW_BYTES: usize = 2 << 10;
+
+/// The most of the words an epoch ended with (a declare's note, a void's)
+/// that the watchers are handed, in bytes: the charter's bound for a goal.
+/// The brain sends none longer; a longer note is cut at a character, and
+/// the cut is said.
+pub const END_WORDS_MAX: usize = crate::charter::GOAL_MAX_BYTES;
 /// How much one answer to `Read` carries, whatever is asked.
 pub const READ_BYTES: usize = 1 << 20;
 /// How many places a machine is remembered at.
@@ -177,6 +183,21 @@ struct Run {
     /// The members this machine's last call to failed on their
     /// certificate's dates by this machine's clock.
     dates: BTreeSet<usize>,
+}
+
+/// The words an epoch ended with, as the watchers are handed them: on one
+/// line, whole up to `END_WORDS_MAX` bytes, a longer note cut at a
+/// character with the cut said.
+fn end_words(note: &str) -> String {
+    let words: String = note.chars().filter(|c| !c.is_control()).collect();
+    if words.len() <= END_WORDS_MAX {
+        return words;
+    }
+    let mut end = END_WORDS_MAX;
+    while !words.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [cut: the note is {} bytes]", &words[..end], words.len())
 }
 
 /// What the watchers were last told.
@@ -971,7 +992,7 @@ impl Node {
                     && refused.is_none()
                     && let Ok(said) = Declare::decode(entry.body.payload.as_slice())
                 {
-                    run.reason = said.note.chars().filter(|c| !c.is_control()).take(400).collect();
+                    run.reason = end_words(&said.note);
                     // The epoch ended when the entry that ended it was
                     // written, by its author's clock, as it began by its
                     // leader's: a later start of the service reads the
@@ -984,7 +1005,9 @@ impl Node {
                     (entry.body.payload.iter().take(PREVIEW_BYTES).copied().collect(), entry.body.payload.len() as u64)
                 } else {
                     let sealed = &run.member.sealed().view;
-                    let said = frame::record_said(&kind, &entry.body.payload, |member| sealed.name(member as usize).to_string());
+                    // A version of the frame says what it changed from the
+                    // frame its writer wrote under.
+                    let said = frame::record_said(&kind, &entry.body.payload, Some(under), |member| sealed.name(member as usize).to_string());
                     let mut end = said.len().min(PREVIEW_BYTES);
                     while !said.is_char_boundary(end) {
                         end -= 1;
@@ -1423,6 +1446,10 @@ impl Node {
                     clearance: sealed.answers.get(index).and_then(Option::as_ref).map(|answer| answer.clearance.clone()),
                     clock_ahead_min,
                     dates_refused: run.dates.contains(&index),
+                    // How far it holds each member's log: a message is
+                    // delivered to it, and a version of the frame held,
+                    // once its head of the author's log is past the entry.
+                    heads: if own { member.heads().to_vec() } else { pulse.map(|pulse| pulse.heads.clone()).unwrap_or_default() },
                 }
             })
             .collect()
@@ -2070,6 +2097,58 @@ mod tests {
         }
     }
 
+    /// Each member's row says how far it holds each member's log: its own
+    /// row what this machine holds, another's what its last pulse said. A
+    /// message is delivered to a member once that member's head of the
+    /// author's log is at the entry or past it (the swarm tracker's #47
+    /// and #55); a member that was never heard says nothing.
+    #[test]
+    fn a_members_row_says_how_far_it_holds_each_log() {
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        let at = town.send(1, "finding", &[], b"The cold shelf has no index.").unwrap();
+        town.run(5_000);
+        for machine in 0..3 {
+            let rows = town.snapshot(machine).members;
+            for row in &rows {
+                assert_eq!(row.heads.len(), 3, "machine {machine}, member {}: a head for each member's log", row.member);
+                assert!(row.heads[1] >= at.seq, "machine {machine}, member {}: it holds 1.{} ({:?})", row.member, at.seq, row.heads);
+            }
+        }
+        // A member that stops is said as it was last heard.
+        town.stop(2);
+        let held = town.snapshot(0).members[2].heads.clone();
+        let at = town.send(1, "finding", &[], b"K7 is cold.").unwrap();
+        town.run(5_000);
+        let rows = town.snapshot(0).members;
+        assert_eq!(rows[2].heads, held, "what it last said it holds");
+        assert!(rows[2].heads[1] < at.seq && rows[0].heads[1] >= at.seq && rows[1].heads[1] >= at.seq);
+    }
+
+    /// The words an epoch ended with are handed on whole, up to the
+    /// charter's bound for a goal, and a longer note is cut at a character
+    /// with the cut said: they were cut at 400 characters, unmarked (the
+    /// swarm tracker's #4).
+    #[test]
+    fn the_words_an_epoch_ended_with_are_handed_on_whole() {
+        let words = "The map is whole; ".repeat(40);
+        assert!(words.len() > 400);
+        assert_eq!(end_words(&words), words, "whole");
+        assert_eq!(end_words("line one\nline two"), "line oneline two", "one line, as before");
+        let long = "\u{fc}".repeat(END_WORDS_MAX);
+        let cut = end_words(&long);
+        assert!(cut.ends_with(&format!("… [cut: the note is {} bytes]", long.len())), "{}", &cut[cut.len() - 60..]);
+        assert!(cut.len() < long.len() && cut.starts_with("\u{fc}\u{fc}"));
+        // What every member's watchers are handed when the leader declares.
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: words.clone() })).unwrap();
+        town.run(5_000);
+        for machine in 0..3 {
+            assert_eq!(town.snapshot(machine).epoch.unwrap().reason, words, "machine {machine}");
+        }
+    }
+
     /// The words an operator declines an invitation with reach the
     /// machine that invited it, in the decline's clearance; they were
     /// dropped at the control before (the swarm tracker's #8).
@@ -2103,8 +2182,9 @@ mod tests {
     }
 
     /// A record's row says what it records in a line, and its size is the
-    /// line's: a ratify names the frame's version, its terms and its kinds,
-    /// and a line longer than the preview is cut at a character.
+    /// line's: a ratify names the frame's version, what it changed, its
+    /// terms and its kinds, and a line longer than the preview is cut at a
+    /// character.
     #[test]
     fn a_records_row_says_what_it_records_in_a_line_cut_at_a_character() {
         let mut town = Town::formed_among(2, 2);
@@ -2116,7 +2196,7 @@ mod tests {
         let wire = &town.node(0).run.as_ref().expect("in an epoch").wire;
         let row = wire.iter().find(|row| row.kind == frame::RATIFY).expect("the ratify's row");
         let line = std::str::from_utf8(&row.preview).expect("cut at a character");
-        assert!(!row.work && line.starts_with("frame version 1: terms 00\u{fc}\u{fc}"), "{line}");
+        assert!(!row.work && line.starts_with("frame version 1 (terms added: 00\u{fc}\u{fc}"), "what the version changed comes first: {line}");
         assert!(row.preview.len() <= PREVIEW_BYTES && row.bytes > row.preview.len() as u64, "{} of {} bytes", row.preview.len(), row.bytes);
     }
 

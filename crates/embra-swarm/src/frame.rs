@@ -275,12 +275,36 @@ pub fn highest_ordinal(frame: &Frame) -> u32 {
 }
 
 
+/// What a version of the frame changed from the one before it: the terms
+/// and the kinds added, changed (a meaning, or a kind's rule) and removed,
+/// by name. Empty when nothing differs. A version's list of names cannot
+/// say this: a meaning rewritten leaves the list as it was.
+pub fn changed_from(before: &Frame, after: &Frame) -> String {
+    let mut said = Vec::new();
+    let mut say = |what: &str, names: Vec<&str>| {
+        if !names.is_empty() {
+            said.push(format!("{what} {}", names.join(", ")));
+        }
+    };
+    let term = |frame: &Frame, name: &str| frame.terms.iter().find(|term| term.term == name).map(|term| term.meaning.clone());
+    say("terms added:", after.terms.iter().filter(|t| term(before, &t.term).is_none()).map(|t| t.term.as_str()).collect());
+    say("terms changed:", after.terms.iter().filter(|t| term(before, &t.term).is_some_and(|meaning| meaning != t.meaning)).map(|t| t.term.as_str()).collect());
+    say("terms removed:", before.terms.iter().filter(|t| term(after, &t.term).is_none()).map(|t| t.term.as_str()).collect());
+    let shape = |kind: &KindDecl| (kind.may_send, kind.expects_answer, kind.max_bytes, kind.meaning.clone());
+    let kind = |frame: &Frame, name: &str| frame.kinds.iter().find(|kind| kind.name == name).map(shape);
+    say("kinds added:", after.kinds.iter().filter(|k| kind(before, &k.name).is_none()).map(|k| k.name.as_str()).collect());
+    say("kinds changed:", after.kinds.iter().filter(|k| kind(before, &k.name).is_some_and(|was| was != shape(k))).map(|k| k.name.as_str()).collect());
+    say("kinds removed:", before.kinds.iter().filter(|k| kind(after, &k.name).is_none()).map(|k| k.name.as_str()).collect());
+    said.join("; ")
+}
+
 /// What an entry of the epoch's own (a record, not a message of the work)
 /// says, in a line: what a watcher's row shows in place of a body, since a
 /// record is no text. `name_of` names a member by its number. Empty for a
 /// kind that says nothing more than its name, or a payload that does not
-/// read.
-pub fn record_said(kind: &str, payload: &[u8], name_of: impl Fn(u32) -> String) -> String {
+/// read. `before`: for a version of the frame, the frame it was written
+/// under, so that the line says what the version changed.
+pub fn record_said(kind: &str, payload: &[u8], before: Option<&Frame>, name_of: impl Fn(u32) -> String) -> String {
     use crate::proto::{Claim, Declare, Outcome, Ratify, Remove};
     use prost::Message as _;
     let names = |names: Vec<&str>| if names.is_empty() { "none".to_string() } else { names.join(", ") };
@@ -288,8 +312,14 @@ pub fn record_said(kind: &str, payload: &[u8], name_of: impl Fn(u32) -> String) 
         RATIFY => Ratify::decode(payload)
             .map(|ratify| {
                 let frame = ratify.frame.unwrap_or_default();
+                // What changed comes first, where a cut line keeps it.
+                let changed = match before.map(|before| changed_from(before, &frame)) {
+                    Some(changed) if changed.is_empty() => " (no change)".to_string(),
+                    Some(changed) => format!(" ({changed})"),
+                    None => String::new(),
+                };
                 let mut said = format!(
-                    "frame version {}: terms {}; kinds {}",
+                    "frame version {}{changed}: terms {}; kinds {}",
                     frame.version,
                     names(frame.terms.iter().map(|term| term.term.as_str()).collect()),
                     names(frame.kinds.iter().map(|kind| kind.name.as_str()).collect())
@@ -334,15 +364,35 @@ mod tests {
         use prost::Message as _;
         let name = |member: u32| ["atlas", "boreas"][member as usize].to_string();
         let frame = Frame { version: 3, terms: vec![FrameTerm { term: "K7".into(), meaning: "m".into(), by: 0 }], kinds: vec![KindDecl { name: "challenge".into(), ..Default::default() }] };
-        assert_eq!(record_said(RATIFY, &Ratify { proposal: Some(EntryRef { author: 1, seq: 4 }), frame: Some(frame) }.encode_to_vec(), name), "frame version 3: terms K7; kinds challenge; taking proposal 1.4");
-        assert_eq!(record_said(RATIFY, &Ratify { proposal: None, frame: Some(Frame::default()) }.encode_to_vec(), name), "frame version 0: terms none; kinds none");
-        assert_eq!(record_said(DECLARE, &Declare { outcome: Outcome::Satisfied as i32, note: "the map is whole".into() }.encode_to_vec(), name), "the epoch ends: satisfied: the map is whole");
-        assert_eq!(record_said(VOID, &Declare { outcome: Outcome::Voided as i32, note: String::new() }.encode_to_vec(), name), "the epoch ends: voided");
-        assert_eq!(record_said(REMOVE, &Remove { member: 1, reason: "it answers nothing".into() }.encode_to_vec(), name), "boreas is out of the epoch: it answers nothing");
-        assert_eq!(record_said(CLAIM, &Claim { term: 2, by_operator: true, ..Default::default() }.encode_to_vec(), name), "takes the lead of term 2, on its operator's word");
-        assert_eq!([record_said(PAUSE, &[], name), record_said(RESUME, &[], name), record_said(REKEY, &[], name)], ["the epoch's work pauses", "the epoch's work resumes", "the bus takes a new key"]);
-        assert_eq!(record_said(RATIFY, &[0xff, 0xff, 0xff], name), "", "a record that does not read says nothing");
-        assert_eq!(record_said("task", b"Read K7.", name), "", "a message of the work is no record");
+        assert_eq!(record_said(RATIFY, &Ratify { proposal: Some(EntryRef { author: 1, seq: 4 }), frame: Some(frame) }.encode_to_vec(), None, name), "frame version 3: terms K7; kinds challenge; taking proposal 1.4");
+        assert_eq!(record_said(RATIFY, &Ratify { proposal: None, frame: Some(Frame::default()) }.encode_to_vec(), None, name), "frame version 0: terms none; kinds none");
+        assert_eq!(record_said(DECLARE, &Declare { outcome: Outcome::Satisfied as i32, note: "the map is whole".into() }.encode_to_vec(), None, name), "the epoch ends: satisfied: the map is whole");
+        assert_eq!(record_said(VOID, &Declare { outcome: Outcome::Voided as i32, note: String::new() }.encode_to_vec(), None, name), "the epoch ends: voided");
+        assert_eq!(record_said(REMOVE, &Remove { member: 1, reason: "it answers nothing".into() }.encode_to_vec(), None, name), "boreas is out of the epoch: it answers nothing");
+        assert_eq!(record_said(CLAIM, &Claim { term: 2, by_operator: true, ..Default::default() }.encode_to_vec(), None, name), "takes the lead of term 2, on its operator's word");
+        assert_eq!([record_said(PAUSE, &[], None, name), record_said(RESUME, &[], None, name), record_said(REKEY, &[], None, name)], ["the epoch's work pauses", "the epoch's work resumes", "the bus takes a new key"]);
+        assert_eq!(record_said(RATIFY, &[0xff, 0xff, 0xff], None, name), "", "a record that does not read says nothing");
+        assert_eq!(record_said("task", b"Read K7.", None, name), "", "a message of the work is no record");
+    }
+
+    /// A version of the frame says what it changed from the frame it was
+    /// written under: a meaning rewritten leaves the list of names as it
+    /// was, and two versions read alike without it (the swarm tracker's
+    /// #56 and #35).
+    #[test]
+    fn a_versions_line_says_what_it_changed() {
+        use crate::proto::{Frame, FrameTerm, KindDecl, Ratify};
+        use prost::Message as _;
+        let name = |member: u32| ["atlas", "boreas"][member as usize].to_string();
+        let term = |term: &str, meaning: &str| FrameTerm { term: term.into(), meaning: meaning.into(), by: 0 };
+        let v4 = Frame { version: 4, terms: vec![term("K7", "The seventh archive."), term("check", "Two members read it.")], kinds: vec![KindDecl { name: "challenge".into(), max_bytes: 2048, ..Default::default() }] };
+        let v5 = Frame { version: 5, terms: vec![term("K7", "The seventh archive."), term("check", "Three members read it.")], ..v4.clone() };
+        let said = |frame: &Frame, before: Option<&Frame>| record_said(RATIFY, &Ratify { proposal: None, frame: Some(frame.clone()) }.encode_to_vec(), before, name);
+        assert_eq!(said(&v5, None), "frame version 5: terms K7, check; kinds challenge", "the names alone read as version 4's did");
+        assert_eq!(said(&v5, Some(&v4)), "frame version 5 (terms changed: check): terms K7, check; kinds challenge");
+        let v6 = Frame { version: 6, terms: vec![term("check", "Three members read it."), term("shelf", "A storage tier.")], kinds: vec![KindDecl { name: "challenge".into(), max_bytes: 4096, ..Default::default() }, KindDecl { name: "ruling".into(), ..Default::default() }] };
+        assert_eq!(said(&v6, Some(&v5)), "frame version 6 (terms added: shelf; terms removed: K7; kinds added: ruling; kinds changed: challenge): terms check, shelf; kinds challenge, ruling");
+        assert_eq!(said(&v6, Some(&v6)), "frame version 6 (no change): terms check, shelf; kinds challenge, ruling");
     }
 
     use super::*;

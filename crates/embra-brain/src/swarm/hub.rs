@@ -1196,7 +1196,7 @@ pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
     let id = MsgId { author: body.author, seq: body.seq };
     // A record of the epoch's own is no text: what it records is said.
     let record = rules::rule(&view.frame, &body.kind).is_some_and(|rule| rule.class == rules::Class::State);
-    let payload = if record { rules::record_said(&body.kind, &body.payload, |member| view.name_of(member)) } else { String::from_utf8_lossy(&body.payload).into_owned() };
+    let payload = if record { rules::record_said(&body.kind, &body.payload, None, |member| view.name_of(member)) } else { String::from_utf8_lossy(&body.payload).into_owned() };
     let text = page::shown_block(&payload, WHOLE_SHOWN);
     let mut row = json!({
         "id": id.to_string(),
