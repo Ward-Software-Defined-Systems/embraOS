@@ -88,7 +88,7 @@
 <rect x="880" y="400" width="280" height="160" rx="8" fill="#14131a" stroke="#6a6a7a" stroke-width="1.2" stroke-dasharray="3 3"/>
 <text x="892" y="419" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">Outside the OS</text>
 <text x="892" y="435.0" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">reached through any card, wired or Wi-Fi:</text>
-<text x="892" y="446.6" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">AI providers · Anthropic, Gemini,</text>
+<text x="892" y="446.6" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">AI providers · Anthropic, Gemini, OpenAI,</text>
 <text x="892" y="458.2" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">Ollama, LM Studio (local or remote)</text>
 <text x="892" y="469.8" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">Brave Search (web_search) · Higgsfield (images)</text>
 <text x="892" y="481.4" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">GitHub · GitLab (gh_*, gl_*, git)</text>

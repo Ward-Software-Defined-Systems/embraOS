@@ -155,7 +155,7 @@ box(420, 428, 308, 86, "embra-guardian · in-process", [
 ], GUARD, size=9.6, lead=11.6)
 box(880, 400, 280, 160, "Outside the OS", [
     "reached through any card, wired or Wi-Fi:",
-    "AI providers · Anthropic, Gemini,",
+    "AI providers · Anthropic, Gemini, OpenAI,",
     "Ollama, LM Studio (local or remote)",
     "Brave Search (web_search) · Higgsfield (images)",
     "GitHub · GitLab (gh_*, gl_*, git)",
