@@ -1001,6 +1001,29 @@ enum Rolled {
     Size(u32),
 }
 
+/// A finished answer to a member's work that the swarm service did not
+/// take: the leader paused the epoch while the turn ran, the service had
+/// just started, it does not answer. It is kept and sent again when the
+/// service takes work, and its turn is not run a second time: a turn that
+/// ran again ran its tools again.
+struct Unsent {
+    arrival: Arrival,
+    kind: String,
+    /// As the turn left it, before the secrets are taken out and it is cut
+    /// to what its kind holds: both are done at each send.
+    text: String,
+    /// What arrived beside the work and is taken with it once it left.
+    beside: Vec<MsgId>,
+}
+
+/// What became of a send.
+enum Taken {
+    Yes,
+    /// Not taken, and why: the service's own sentence, or that it does not
+    /// answer.
+    No(String),
+}
+
 /// What the runner does after a look.
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -1053,6 +1076,14 @@ pub(super) struct Runner {
     pub(super) stall_retry: Duration,
     /// How often each piece of work was run.
     tries: std::collections::HashMap<MsgId, u32>,
+    /// The answers the service did not take, oldest first. In memory: a
+    /// brain that starts again runs the work again, as it does for a turn
+    /// it was cut in.
+    unsent: Vec<Unsent>,
+    /// The epoch `tries` and `unsent` are of: both end with it. A message's
+    /// id is its author's number and its place in that author's log, and
+    /// both begin again with every epoch.
+    kept_for: Option<String>,
     /// The term this instance's turn as leader was run for, as the session
     /// it is seated in records it: read once for a seat.
     led: Option<(String, Option<u64>)>,
@@ -1066,7 +1097,7 @@ pub(super) struct Runner {
 
 impl Runner {
     pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf, paths: Paths) -> Self {
-        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), led: None, closed: Default::default(), stalled: None, stall_said: false }
+        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false }
     }
 
     pub(super) async fn run(mut self) {
@@ -1261,15 +1292,23 @@ impl Runner {
         let place = match standing {
             Standing::Running(place) => place,
             Standing::Ended(place) => {
+                self.keep_for(None);
                 self.close(&place).await;
                 return Next::Again;
             }
             _ => return Next::Wait,
         };
+        self.keep_for(Some(&place.epoch));
         // The service reads its own log back: no swarm turn runs here before
         // it writes again.
         if hub.reading() {
             return Next::Wait;
+        }
+        // An answer the service did not take goes before any other turn: a
+        // service that takes no work would not take the next answer either.
+        if !self.unsent.is_empty() {
+            self.send_what_was_kept().await;
+            return if self.unsent.is_empty() { Next::Again } else { Next::At(tokio::time::Instant::now() + self.look_again) };
         }
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
         let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
@@ -1438,40 +1477,47 @@ impl Runner {
         match work {
             Work::Task { arrival, beside } => {
                 let saved = report.as_ref().is_some_and(|report| report.saved);
-                let done = match verdict {
-                    Verdict::Again | Verdict::RollOver => false,
-                    Verdict::Answered => true,
+                let beside = if saved { beside } else { Vec::new() };
+                // What the turn comes to for whoever asked: its kind and its
+                // text. `None`: the turn is run once more, or the
+                // intelligence sent its answer itself.
+                let me = || hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
+                let answer = match verdict {
+                    Verdict::Again | Verdict::RollOver => return,
+                    Verdict::Answered => None,
                     Verdict::Answer(text) => {
                         // An answer written without the frame the epoch had
                         // by the turn's end says so first, in the brain's
                         // own words, where no cut reaches it.
                         let text = match untold {
-                            Some((was, now)) => {
-                                let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
-                                format!("{}\n\n{text}", texts::brains_own(&me, &texts::frame_moved_note(was, now)))
-                            }
+                            Some((was, now)) => format!("{}\n\n{text}", texts::brains_own(&me(), &texts::frame_moved_note(was, now))),
                             None => text,
                         };
-                        self.answer(&arrival, kinds::reply_kind(&arrival.kind), text, cfg.as_ref()).await || attempt > 1
+                        Some((kinds::reply_kind(&arrival.kind).to_string(), text))
                     }
-                    Verdict::Silent(text) => {
-                        let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
-                        self.answer(&arrival, kinds::reply_kind(&arrival.kind), texts::brains_own(&me, &text), cfg.as_ref()).await || attempt > 1
-                    }
-                    Verdict::Decline { why, .. } => {
-                        let me = hub.with_view(|view| view.this.name.clone()).unwrap_or_default();
-                        let text = texts::brains_own(&me, &format!("The work was not done: {why}"));
-                        self.answer(&arrival, rules::DECLINE, text, cfg.as_ref()).await;
-                        true
-                    }
+                    Verdict::Silent(text) => Some((kinds::reply_kind(&arrival.kind).to_string(), texts::brains_own(&me(), &text))),
+                    Verdict::Decline { why, .. } => Some((rules::DECLINE.to_string(), texts::brains_own(&me(), &format!("The work was not done: {why}")))),
                 };
-                if done {
-                    let mut taken = vec![arrival.id];
-                    if saved {
-                        taken.extend(beside);
+                // The turn has ended for good: the work is not run again,
+                // whatever becomes of the send.
+                self.tries.remove(&arrival.id);
+                let Some((kind, text)) = answer else {
+                    hub.ack(&[&[arrival.id], beside.as_slice()].concat());
+                    return;
+                };
+                match self.answer(&arrival, &kind, text.clone(), cfg.as_ref()).await {
+                    Taken::Yes => hub.ack(&[&[arrival.id], beside.as_slice()].concat()),
+                    // Kept, and the work stays owed: an answer that did not
+                    // leave is no answer, and running the turn again for it
+                    // ran every tool of the turn again.
+                    Taken::No(why) => {
+                        warn!("swarm: the answer to {} was not taken by the service ({why}); it is kept", arrival.id);
+                        self.mover.bus.notice(
+                            SystemMessageType::Warning,
+                            format!("The answer to {} was not taken by the swarm service: {} It is kept and sent once the service takes it; its turn is not run again.", arrival.id, act::sentence(&why)),
+                        );
+                        self.unsent.push(Unsent { arrival, kind, text, beside });
                     }
-                    hub.ack(&taken);
-                    self.tries.remove(&arrival.id);
                 }
             }
             Work::Reports { batch, .. } => {
@@ -1694,11 +1740,60 @@ impl Runner {
         }
     }
 
+    /// `tries` and `unsent` are of `epoch` from here on: what was kept of
+    /// another epoch, or of one that is over, is dropped. Work that never
+    /// ran ends with its epoch (`Hub::moved`), and so does an answer that
+    /// never left.
+    fn keep_for(&mut self, epoch: Option<&str>) {
+        if self.kept_for.as_deref() != epoch {
+            self.tries.clear();
+            self.unsent.clear();
+            self.kept_for = epoch.map(str::to_string);
+        }
+    }
+
+    /// The member an answer to `arrival` goes to: whoever leads the epoch
+    /// now for a task's, whoever asked for any other.
+    fn answered_to(&self, arrival: &Arrival) -> Option<u32> {
+        self.mover.hub.with_view(|view| {
+            let leader = view.epoch.as_ref().map(|epoch| epoch.leader);
+            if arrival.kind == rules::TASK { leader.unwrap_or(arrival.from) } else { arrival.from }
+        })
+    }
+
+    /// Sends the answers the service did not take, the oldest first, and
+    /// stops at the first it still does not take. An answer for a member
+    /// that is out of the epoch since is not sent: nobody is left to read
+    /// it, and the service takes no message for it. The stored secrets are
+    /// taken out at each send, so nothing is sent while the configuration
+    /// that names them cannot be read.
+    async fn send_what_was_kept(&mut self) {
+        let hub = self.mover.hub.clone();
+        let cfg = match crate::config::load_config(&self.mover.db).await {
+            Ok(cfg) => cfg,
+            Err(why) => {
+                warn!("swarm: a kept answer is not sent while the stored configuration cannot be read ({why})");
+                return;
+            }
+        };
+        while let Some(kept) = self.unsent.first() {
+            let gone = self.answered_to(&kept.arrival).and_then(|to| hub.with_view(|view| view.members.iter().find(|row| row.member == to && row.link() == wire::MemberLink::Out).map(|row| row.name.clone())).flatten());
+            if let Some(gone) = gone {
+                self.mover.bus.notice(SystemMessageType::Warning, format!("The answer to {} is not sent: {} is no member of the epoch any more.", kept.arrival.id, texts::shown(&gone, 64)));
+            } else if let Taken::No(why) = self.answer(&kept.arrival, &kept.kind, kept.text.clone(), Some(&cfg)).await {
+                tracing::debug!("swarm: the answer to {} is still not taken by the service ({why})", kept.arrival.id);
+                return;
+            }
+            let kept = self.unsent.remove(0);
+            hub.ack(&[&[kept.arrival.id], kept.beside.as_slice()].concat());
+        }
+    }
+
     /// Sends `text` as the answer to `arrival`: redacted of every stored
     /// secret, and within what a message of its kind holds. A task's
     /// answer is for whoever leads the epoch now; any other answer for
-    /// whoever asked. `false`: it was not sent.
-    async fn answer(&self, arrival: &Arrival, kind: &str, text: String, cfg: Option<&crate::config::SystemConfig>) -> bool {
+    /// whoever asked.
+    async fn answer(&self, arrival: &Arrival, kind: &str, text: String, cfg: Option<&crate::config::SystemConfig>) -> Taken {
         let hub = &self.mover.hub;
         let secrets = crate::secrets::collect(cfg);
         let text = match secrets.redact(&text) {
@@ -1708,27 +1803,17 @@ impl Runner {
             }
             None => text,
         };
-        let Some((max, to)) = hub.with_view(|view| {
-            let max = rules::rule(&view.frame, kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
-            let leader = view.epoch.as_ref().map(|epoch| epoch.leader);
-            let to = if arrival.kind == rules::TASK { leader.unwrap_or(arrival.from) } else { arrival.from };
-            (max, to)
-        }) else {
-            return false;
+        let away = || Taken::No("the swarm service does not answer".to_string());
+        let (Some(max), Some(to)) = (hub.with_view(|view| rules::rule(&view.frame, kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes)), self.answered_to(arrival)) else {
+            return away();
         };
-        let Some(link) = hub.link() else { return false };
+        let Some(link) = hub.link() else { return away() };
         let request = wire::SendRequest { kind: kind.to_string(), to: vec![to], re: Some(arrival.id.to_ref()), payload: within(text, max).into_bytes() };
         match link.send(request).await {
-            Ok(reply) if reply.refused.is_empty() && reply.at.is_some() => true,
-            Ok(reply) => {
-                warn!("swarm: the answer to {} was not taken by the service: {}", arrival.id, reply.refused);
-                self.mover.bus.notice(SystemMessageType::Warning, format!("The answer to {} was not sent: {}", arrival.id, act::sentence(&reply.refused)));
-                false
-            }
-            Err(why) => {
-                warn!("swarm: the answer to {} was not sent: {why}", arrival.id);
-                false
-            }
+            Ok(reply) if reply.refused.is_empty() && reply.at.is_some() => Taken::Yes,
+            Ok(reply) if reply.refused.is_empty() => Taken::No("the swarm service said nothing of what became of it".to_string()),
+            Ok(reply) => Taken::No(reply.refused),
+            Err(why) => Taken::No(why),
         }
     }
 
@@ -2770,6 +2855,146 @@ mod tests {
         let told = last_of(&model.asked().await[1], "user");
         let (cut, work) = (told.find("<interrupted_turn>").expect("the cut turn is told"), told.find("<swarm_work ").expect("the work is told again"));
         assert!(cut < work, "{told}");
+    }
+
+    /// What a leader's service answers a member's work with while the
+    /// epoch is paused.
+    const PAUSED: &str = "the epoch's work was paused there";
+
+    /// A finished answer that the swarm service does not take is kept and
+    /// sent once the service takes work again. Its turn is not run a second
+    /// time, and the work is not taken before its answer left. A leader
+    /// that pauses the epoch while a member's turn runs refuses that turn's
+    /// answer: the whole turn then ran again at the resume, with every tool
+    /// it had run, and a second refusal took the work with nothing sent
+    /// (the second look at the swarm, 2026-12-17).
+    #[tokio::test]
+    async fn an_answer_the_service_does_not_take_is_kept_and_sent_without_a_second_turn() {
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped: three rooms."));
+        *brain.link.refuse.lock().unwrap() = Some(PAUSED.to_string());
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty() && brain.acked().is_empty(), "nothing left, and the work is not taken");
+        assert_eq!(brain.hub.owed().len(), 1);
+        let said: Vec<String> = brain.on_the_bus().into_iter().filter(|word| word.starts_with("notice:")).collect();
+        assert_eq!(said, ["notice:The answer to 0.4 was not taken by the swarm service: The epoch's work was paused there. It is kept and sent once the service takes it; its turn is not run again."]);
+
+        // The service still takes nothing: the answer waits, no turn is run
+        // for the work, and nothing more is said of it.
+        *brain.link.refuse.lock().unwrap() = Some(PAUSED.to_string());
+        assert!(matches!(runner.step().await, Next::At(_)));
+        assert!(brain.sent().is_empty() && brain.acked().is_empty());
+        assert!(brain.on_the_bus().iter().all(|word| !word.starts_with("notice:")), "said once");
+
+        // It takes work again: the answer leaves as it was written.
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), "Mapped: three rooms.".to_string())]);
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert_eq!(runner.step().await, Next::Wait, "the work is done");
+        assert_eq!(model.asked().await.len(), 1, "its turn ran once");
+    }
+
+    /// A decline the brain writes in a member's place is an answer like any
+    /// other: one the service does not take is kept, the work stays owed,
+    /// and it is sent once the service takes it.
+    #[tokio::test]
+    async fn a_decline_the_service_does_not_take_is_kept_and_the_work_stays_owed() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(refuses(400, "no such model")).then(refuses(400, "no such model"));
+        assert_eq!(runner.step().await, Next::Again);
+        *brain.link.refuse.lock().unwrap() = Some(PAUSED.to_string());
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty() && brain.acked().is_empty(), "the decline did not leave, and the work is not taken");
+        assert_eq!(brain.hub.owed().len(), 1);
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("decline".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The work was not done: the model call of its turn failed, twice.".to_string())]
+        );
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 2, "no third turn");
+    }
+
+    /// An answer that was kept for a member that is out of the epoch since
+    /// is not sent, and its work is taken: nobody is left to read it, and
+    /// the service takes no message for a machine that is no member. The
+    /// operator is told once.
+    #[tokio::test]
+    async fn a_kept_answer_for_a_member_that_is_out_since_is_dropped_and_said() {
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(2, 7, "cirrus", "ask", &[1], None, "Which index is missing?"));
+        model.script.then(says("The second."));
+        *brain.link.refuse.lock().unwrap() = Some(PAUSED.to_string());
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty() && brain.acked().is_empty());
+        brain.on_the_bus();
+
+        brain.hub.told(crate::swarm::hub::test_support::event(11, wire::watch_event::Change::Member(crate::swarm::view::test_support::member(2, "cirrus", false, wire::MemberLink::Out))));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty(), "nothing is sent to a machine that is out");
+        assert_eq!(brain.acked(), ["2.7"]);
+        let said: Vec<String> = brain.on_the_bus().into_iter().filter(|word| word.starts_with("notice:")).collect();
+        assert_eq!(said, ["notice:The answer to 2.7 is not sent: cirrus is no member of the epoch any more."]);
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 1);
+    }
+
+    /// An answer that is finished while the swarm service does not answer
+    /// is kept too. When the service is back and hands the work over again,
+    /// the answer leaves and no turn is run for it.
+    #[tokio::test]
+    async fn an_answer_finished_while_the_service_was_away_leaves_when_it_is_back() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let hub = brain.hub.clone();
+        model.script.then_after(move || hub.down(), says("Mapped: three rooms."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty() && brain.acked().is_empty());
+        assert_eq!(runner.step().await, Next::Wait, "the service is away: nothing is tried");
+
+        brain.service_back(1);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), "Mapped: three rooms.".to_string())]);
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 1, "its turn ran once");
+    }
+
+    /// What the runner keeps of an epoch's work ends with that epoch: the
+    /// count of a work's turns and an answer that never left. A message is
+    /// named by its author's number and its place in that author's log, and
+    /// both begin again with every epoch: kept across, the first task 0.4
+    /// of the next epoch began at its second try, and an answer of the
+    /// epoch before was sent into it.
+    #[tokio::test]
+    async fn what_was_kept_of_an_epochs_work_ends_with_the_epoch() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped: three rooms."));
+        *brain.link.refuse.lock().unwrap() = Some(PAUSED.to_string());
+        assert_eq!(runner.step().await, Next::Again);
+        runner.tries.insert(MsgId { author: 0, seq: 5 }, 1);
+        assert_eq!((runner.unsent.len(), runner.kept_for.as_deref()), (1, Some("3f9a1c2e77b0")));
+
+        // The service names another epoch that runs here.
+        let mut other = running(1);
+        other.epoch.as_mut().unwrap().id = vec![0x5e; 16];
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(other)) });
+        runner.step().await;
+        assert!(runner.unsent.is_empty() && runner.tries.is_empty(), "nothing of the epoch before is kept");
+        assert_eq!(runner.kept_for.as_deref(), Some("5e5e5e5e5e5e"));
+        assert!(brain.sent().is_empty(), "and its answer is not sent into the next one");
     }
 
     /// An answer the intelligence sends itself is its own word: a decline
