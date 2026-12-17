@@ -425,6 +425,38 @@ mod tests {
         assert!(link.sent.lock().unwrap().is_empty());
     }
 
+    /// The leader's first change of the frame after the epoch began is
+    /// made against the charter's frame, which the service tells as the
+    /// epoch begins: a change that names one new term keeps the terms the
+    /// leader drafted (the swarm tracker's #2; the brain's fold drops its
+    /// frame for another epoch, and before that word nothing refilled it).
+    #[tokio::test]
+    async fn the_first_change_after_the_start_keeps_the_charters_terms() {
+        let hub = Hub::new();
+        let link = FakeLink::new(0);
+        hub.up(link.clone());
+        let running = crate::swarm::view::test_support::running(0);
+        // The brain held the forming: no epoch, no frame.
+        let forming = wire::Snapshot { seq: 1, phase: wire::Phase::Forming as i32, this: running.this.clone(), ..Default::default() };
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(forming)) });
+        // The epoch begins: its line, its members, then its frame.
+        let began = wire::EpochChange { phase: wire::Phase::Running as i32, this: running.this.clone(), epoch: running.epoch.clone(), ..Default::default() };
+        hub.told(event(2, Change::Epoch(began)));
+        for (seq, row) in (3..).zip(running.members.clone()) {
+            hub.told(event(seq, Change::Member(row)));
+        }
+        let drafted = wire::Frame { version: 0, terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], kinds: Vec::new() };
+        hub.told(event(9, Change::Frame(drafted)));
+        assert_eq!(hub.with_view(|view| view.frame.terms.len()), Some(1), "the charter's frame, before any ratify");
+
+        let answer = said(send(Some(&hub), false, message("frame", None, None, r#"{"version":0,"terms":[{"term":"shelf","meaning":"A storage tier."}]}"#)).await);
+        assert!(answer.starts_with("the frame's change is written as entry 0.101 (kind ratify). Terms added: shelf."), "{answer}");
+        let controls = link.controls.lock().unwrap().clone();
+        let Some(wire::control_request::Control::Ratify(ratify)) = controls[0].control.clone() else { panic!("{controls:?}") };
+        let terms: Vec<String> = ratify.frame.unwrap().terms.into_iter().map(|term| term.term).collect();
+        assert_eq!(terms, ["K7", "shelf"], "the drafted term stays");
+    }
+
     /// A frame reaches the service only when it is one: the leader's
     /// `frame` is read, held to the frame's rules, and sent as the
     /// service's `ratify` with what is new in it recorded for whoever

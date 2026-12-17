@@ -183,6 +183,8 @@ struct Run {
 #[derive(Default, PartialEq)]
 struct Told {
     epoch: Option<EpochChange>,
+    /// The epoch's frame, since the epoch's line last named another epoch.
+    frame: Option<crate::proto::Frame>,
     can: Vec<String>,
     rows: Vec<MemberRow>,
 }
@@ -1017,6 +1019,7 @@ impl Node {
             }
             Event::Frame(_) => {
                 let frame = self.run.as_ref().map(|run| run.member.state().frame().clone()).unwrap_or_default();
+                self.told.frame = Some(frame.clone());
                 self.watch(wall_ms, Change::Frame(frame), out);
             }
             Event::Ended(_) => {
@@ -1431,8 +1434,22 @@ impl Node {
     fn tell(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
         let epoch = EpochChange { phase: self.phase() as i32, this: Some(self.this(now)), epoch: self.epoch_info(), charter: self.charter(), note: self.note.clone() };
         if self.told.epoch.as_ref() != Some(&epoch) {
+            // Another epoch, or none: a watcher's fold drops the frame it
+            // held, so the frame is told again after this line.
+            let was = self.told.epoch.as_ref().and_then(|told| told.epoch.as_ref()).map(|info| &info.id);
+            if was != epoch.epoch.as_ref().map(|info| &info.id) {
+                self.told.frame = None;
+            }
             self.told.epoch = Some(epoch.clone());
             self.watch(wall_ms, Change::Epoch(epoch), out);
+        }
+        // The epoch's frame from its start: the charter's until the leader
+        // ratifies another version (the event tells that one as it comes).
+        if let Some(frame) = self.run.as_ref().map(|run| run.member.state().frame().clone())
+            && self.told.frame.as_ref() != Some(&frame)
+        {
+            self.told.frame = Some(frame.clone());
+            self.watch(wall_ms, Change::Frame(frame), out);
         }
         let can = self.can();
         if self.told.can != can {
@@ -1920,13 +1937,18 @@ mod tests {
         /// The first machine forms an epoch with the next `members - 1`;
         /// the machines after them are in none.
         fn formed_among(machines: usize, members: usize) -> Self {
+            Self::formed_with(machines, members, None)
+        }
+
+        /// `formed_among`, the leader's intelligence having drafted `frame`.
+        fn formed_with(machines: usize, members: usize, frame: Option<crate::proto::Frame>) -> Self {
             let mut town = Self::new(machines);
             town.run(BEACON_EVERY_MS);
             for machine in 1..members {
                 town.control(machine, Control::Open(true)).unwrap();
             }
             let invite = (1..members).map(|machine| InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(machine).me().0.to_vec())) }).collect();
-            let form = FormEpoch { name: "atlas".into(), goal: "Map the three archives and say where they disagree.".into(), bound: 12, frame: None, invite };
+            let form = FormEpoch { name: "atlas".into(), goal: "Map the three archives and say where they disagree.".into(), bound: 12, frame, invite };
             let calling = if members == 2 { "Calling 1 machine.".to_string() } else { format!("Calling {} machines.", members - 1) };
             assert_eq!(town.control(0, Control::Form(form)).unwrap().0, calling);
             for machine in 1..members {
@@ -2007,6 +2029,45 @@ mod tests {
         let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
         town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
         assert!(town.control(0, Control::NotFormed("x".into())).is_err(), "an epoch is being formed here");
+    }
+
+    /// Every watcher holds the charter's frame from the epoch's start, and
+    /// each later version once: a fold drops its frame when the epoch's
+    /// line names another epoch, so the frame is told after that line.
+    /// Without it every brain showed version 0 with no terms until the
+    /// first ratify, and the leader's first change was made against an
+    /// empty frame (the swarm tracker's #1 and #2).
+    #[test]
+    fn the_watchers_are_told_the_charters_frame_when_the_epoch_begins() {
+        let term = |term: &str, meaning: &str| crate::proto::FrameTerm { term: term.into(), meaning: meaning.into(), by: 0 };
+        let drafted = crate::proto::Frame { terms: vec![term("K7", "The seventh archive.")], ..Default::default() };
+        let mut town = Town::formed_with(3, 3, Some(drafted.clone()));
+        town.run(5_000);
+        for machine in 0..3 {
+            let watched = &town.watched[machine];
+            let began = watched.iter().position(|event| matches!(&event.change, Some(Change::Epoch(change)) if change.epoch.is_some())).expect("the epoch's line");
+            let frames: Vec<&crate::proto::Frame> = watched.iter().filter_map(|event| match &event.change {
+                Some(Change::Frame(frame)) => Some(frame),
+                _ => None,
+            }).collect();
+            assert_eq!(frames, [&drafted], "machine {machine}: the charter's frame, once");
+            let told = watched.iter().position(|event| matches!(&event.change, Some(Change::Frame(_)))).unwrap();
+            assert!(told > began, "machine {machine}: after the line that names the epoch");
+        }
+        // A version the leader ratifies is told once more, and only once.
+        let next = crate::proto::Frame { terms: vec![term("K7", "The seventh archive."), term("shelf", "A storage tier.")], ..Default::default() };
+        town.control(0, Control::Ratify(crate::proto::RatifyFrame { proposal: None, frame: Some(next) })).unwrap();
+        town.run(5_000);
+        for machine in 0..3 {
+            let versions: Vec<(u32, usize)> = town.watched[machine]
+                .iter()
+                .filter_map(|event| match &event.change {
+                    Some(Change::Frame(frame)) => Some((frame.version, frame.terms.len())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(versions, [(0, 1), (1, 2)], "machine {machine}");
+        }
     }
 
     /// The leader's change of the frame is answered with the version the
