@@ -1263,7 +1263,7 @@ pub(super) async fn handle_show_reasoning_command(
             format!(
                 "Live reasoning to expression panel: {} ({}). \
                  Use `/show-reasoning on` or `/show-reasoning off` to change. \
-                 When off, providers omit reasoning from request bodies (no token cost).",
+                 When off, the model still reasons at its effort and none of it is shown.",
                 if on { "on" } else { "off" },
                 suffix,
             ),
