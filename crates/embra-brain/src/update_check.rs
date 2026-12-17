@@ -333,6 +333,12 @@ fn summary(automatic_check: bool, answer: Option<&Answer>, failure: Option<&str>
                 a.reason.as_deref().unwrap_or("the updater gave no reason")
             ),
             Verdict::SameBuild => format!("This machine runs the published release, {}.", a.available.version),
+            // Both builds by name: a version and a build are two numbers, and
+            // one read as the other (the swarm tracker's #36).
+            Verdict::SameVersionOtherBuild if !a.running_build.is_empty() => format!(
+                "The published release is {}, the version this machine runs, in another build: the published build is {} and this machine's is {}; nothing newer is published.",
+                a.available.version, a.available.build_id, a.running_build
+            ),
             Verdict::SameVersionOtherBuild => format!(
                 "The published release is {}, the version this machine runs, in another build ({}); nothing newer is published.",
                 a.available.version, a.available.build_id
@@ -755,7 +761,13 @@ mod tests {
         );
         assert_eq!(
             said("same_version_other_build", 3, "0.25.0-phase2", "0.25.0-phase2"),
-            "The published release is 0.25.0-phase2, the version this machine runs, in another build (bbb); nothing newer is published."
+            "The published release is 0.25.0-phase2, the version this machine runs, in another build: the published build is bbb and this machine's is run0; nothing newer is published."
+        );
+        let unnamed = object("same_version_other_build", "0.25.0-phase2", "0.25.0-phase2", "bbb").replace("\"build_id\":\"run0\"", "\"build_id\":\"\"");
+        assert_eq!(
+            summary(true, Some(&read_run(Some(3), &unnamed, "x").unwrap()), None),
+            "The published release is 0.25.0-phase2, the version this machine runs, in another build (bbb); nothing newer is published.",
+            "a running build the updater did not name is not made up"
         );
         assert_eq!(said("older", 3, "0.26.0-phase2", "0.25.0-phase2"), "The published release, 0.25.0-phase2, is older than the 0.26.0-phase2 this machine runs.");
         let other = object("mismatch", "0.24.0-phase2", "0.25.0-phase2", "bbb").replace("\"reason\":null", "\"reason\":\"the manifest is for aarch64, this machine is x86_64\"");

@@ -152,7 +152,7 @@ mod tests {
             .collect();
         assert_eq!(
             sha256_hex(&canonical),
-            "320bb2f7201e797cc44cad13c73bd6c853b6de97acfd669682048011d1113941",
+            "4497f324b1745bec063f529c0d8ad9b900b339df84c848a5f9b20b9ea766fc23",
             "TOOL MANIFEST BYTES MOVED. Do not update the pinned hash unless \
              the tool surface was changed on purpose.\n---\n{}",
             per_tool.join("\n")

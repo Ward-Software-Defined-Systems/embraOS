@@ -647,7 +647,21 @@ pub async fn git_clone(db: &WardsonDbClient, url: &str, subpath: Option<&str>) -
 
 /// Run `git status` on a path.
 pub async fn git_status(path: &str) -> String {
-    git_status_in(WORKSPACE_ROOT, path).await
+    let status = git_status_in(WORKSPACE_ROOT, path).await;
+    format!("{status}\n{}", identity_said(&identity().await))
+}
+
+/// The identity commits are made as, as `git_status` ends with it: the one
+/// the operator set with /git-setup, which git takes and no other
+/// (`user.useConfigOnly`). No tool could say it before: the file is on STATE,
+/// which no tool reads (the swarm tracker's #43), and a commit refused for
+/// want of one named /git-setup only once it was tried.
+fn identity_said(identity: &Result<(String, String), String>) -> String {
+    match identity {
+        Ok((name, email)) if !name.is_empty() && !email.is_empty() => format!("Commits are made as {name} <{email}>, the identity the operator set with /git-setup."),
+        Ok(_) => "No identity is set for commits: a commit is refused until the operator sets one with /git-setup.".to_string(),
+        Err(why) => format!("The identity commits are made as could not be read: {why}."),
+    }
 }
 
 /// [`git_status`] against any root, for a test under a temporary directory:
@@ -1281,7 +1295,7 @@ impl GitCloneArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "git_status",
-    description = "Show `git status` for a directory under /embra/workspace. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Show `git status` for a directory under /embra/workspace. path may be absolute (`/embra/workspace/repo`) or relative (`repo`). The last line names the identity commits are made as, which the operator sets with /git-setup, or says that none is set."
 )]
 pub struct GitStatusArgs {
     pub path: String,
@@ -1843,6 +1857,24 @@ mod git_command_tests {
         std::fs::create_dir_all(tmp.join("dir-as-config")).unwrap();
         let err = set_identity_in(&tmp.join("dir-as-config"), &hooks, "x", "y").await.unwrap_err();
         assert!(err.starts_with("user.name: ") && err.len() > "user.name: ".len(), "{err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `git_status` ends with the identity commits are made as, read as
+    /// /git-setup reads it: set; not set, and a commit is refused until the
+    /// operator sets one; or not readable (the swarm tracker's #43). Needs
+    /// `git` on the host.
+    #[tokio::test]
+    async fn git_status_says_the_identity_commits_are_made_as() {
+        let tmp = std::env::temp_dir().join(format!("embra-git-status-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("hooks")).unwrap();
+        let (global, hooks) = (tmp.join("config"), tmp.join("hooks"));
+        assert_eq!(identity_said(&identity_in(&global, &hooks).await), "No identity is set for commits: a commit is refused until the operator sets one with /git-setup.");
+        // git keeps the email as written: a word stands in for an address here.
+        set_identity_in(&global, &hooks, "Embra Operator", "operator").await.unwrap();
+        assert_eq!(identity_said(&identity_in(&global, &hooks).await), "Commits are made as Embra Operator <operator>, the identity the operator set with /git-setup.");
+        assert_eq!(identity_said(&Err("user.name: bad config line 3".into())), "The identity commits are made as could not be read: user.name: bad config line 3.");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
