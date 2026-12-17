@@ -1140,7 +1140,7 @@ impl Node {
                 .answer(wall_ms, answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs)
                 .map(|()| (if answer.accept { "This instance accepted the charter." } else { "This instance declined." }.to_string(), None)),
             (Control::Start(_), None) => self.lobby.start(wall_ms, &mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
-            (Control::Void(_), None) => self.lobby.void(wall_ms, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
+            (Control::Void(note), None) => self.lobby.void(wall_ms, &note, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
             // The brain formed nothing after all (its turn that drafts the
             // frame was stopped, cut, or could not be run): why is the note of
             // what was last formed here, which the page and /swarm say.
@@ -2068,6 +2068,27 @@ mod tests {
                 .collect();
             assert_eq!(versions, [(0, 1), (1, 2)], "machine {machine}");
         }
+    }
+
+    /// The words an operator declines an invitation with reach the
+    /// machine that invited it, in the decline's clearance; they were
+    /// dropped at the control before (the swarm tracker's #8).
+    #[test]
+    fn the_words_an_invitation_is_declined_with_reach_the_inviter() {
+        let mut town = Town::new(2);
+        town.run(BEACON_EVERY_MS);
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+        town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        assert_eq!(town.control(1, Control::Void("not this week".into())).unwrap().0, "What was being formed here is ended.");
+        town.run(1_000);
+        let row = town.snapshot(0).invitations.into_iter().next().expect("the invitation's row");
+        assert_eq!(row.standing(), InviteStanding::Declined);
+        let clearance = row.clearance.expect("the decline's clearance");
+        assert_eq!((clearance.verdict(), clearance.rationale.as_str()), (SoulVerdict::Unjudged, "Its operator declined: not this week."));
     }
 
     /// The leader's change of the frame is answered with the version the

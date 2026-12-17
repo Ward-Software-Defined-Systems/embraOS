@@ -37,12 +37,12 @@ fn code_block(row: &Invitation) -> impl IntoView + use<> {
 }
 
 /// A soul's judgment: its word, said in words, the reason, the lines of
-/// the soul it touched, and who judged. `answered` is whether the
-/// instance whose soul it is answered the charter with it: a member's or
-/// an invited machine's that did is said as how it joined or declined,
-/// one this instance has not answered yet as what its soul made of the
-/// charter.
-pub fn verdict_block(verdict: &VerdictView, answered: bool) -> impl IntoView + use<> {
+/// the soul it touched, and who judged. `joined` is whether the instance
+/// whose soul it is joined with it: a member's, or an invited machine's
+/// that accepted, is said as how it joined; one not answered yet, and a
+/// decline (its operator's, whose words open the reason, or the soul's
+/// refusal), as what its soul made of the charter.
+pub fn verdict_block(verdict: &VerdictView, joined: bool) -> impl IntoView + use<> {
     let class = match verdict.word {
         VerdictWord::Allow => "sw-verdict allow",
         VerdictWord::Escalate | VerdictWord::Unjudged | VerdictWord::NotHad => "sw-verdict unsure",
@@ -51,7 +51,7 @@ pub fn verdict_block(verdict: &VerdictView, answered: bool) -> impl IntoView + u
     let judge = if verdict.judge.is_empty() { "No model judged.".to_string() } else { format!("Judged by {}.", verdict.judge) };
     view! {
         <div class=class>
-            <b class="sw-verdict-word">{if answered { verdict_word(verdict.word) } else { judgment_word(verdict.word) }}</b>
+            <b class="sw-verdict-word">{if joined { verdict_word(verdict.word) } else { judgment_word(verdict.word) }}</b>
             {(!verdict.reason.text.is_empty()).then(|| reason_block(&verdict.reason))}
             {(!verdict.lines.is_empty()).then(|| view! {
                 <div class="sw-verdict-lines">
@@ -130,7 +130,7 @@ fn invitation_row(row: Invitation) -> impl IntoView {
             </div>
             {(!row.why.is_empty()).then(|| view! { <p class="sw-bad">{row.why.clone()}</p> })}
             {code_block(&row)}
-            {row.verdict.as_ref().map(|verdict| verdict_block(verdict, true))}
+            {row.verdict.as_ref().map(|verdict| verdict_block(verdict, row.standing == InviteStanding::Accepted))}
         </li>
     }
 }

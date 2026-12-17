@@ -29,7 +29,7 @@ use crate::id::{EpochId, KeyFp, StartId};
 use crate::pairing::{self, EXPORT_LEN, INVITE_ID_LEN};
 use crate::proto::{
     Acceptance, AcceptanceBody, Beacon, Bye, Charter, CharterProposal, Clearance, Endpoint, Frame, KeyRecord, LinkFrame, Member as Machine_, PairAnswer,
-    PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, Signed, link_frame,
+    PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, Signed, Verdict as SoulVerdict, link_frame,
 };
 use crate::time::{BEACON_EVERY_MS, PAIRING_WINDOW_MS, Time};
 use crate::wire::{self, CTX_BEACON};
@@ -476,6 +476,31 @@ fn clearance_of(acceptance: &Acceptance) -> Option<Clearance> {
     AcceptanceBody::decode(acceptance.signed.as_slice()).ok()?.clearance
 }
 
+/// The most of an operator's words a decline is sealed with, in characters.
+const DECLINE_WORDS_MAX: usize = 1024;
+
+/// The clearance an operator's decline is sealed with: what this
+/// instance's soul said of the charter when it was asked (its verdict, its
+/// judge, its lines and its time), its rationale opened with the
+/// operator's words; without a judgment, `Unjudged` and the operator's
+/// words. A decline is never sealed as judged by nobody.
+fn declined_by_its_operator(judged: Option<Clearance>, note: &str, wall_ms: u64) -> Clearance {
+    let words: String = note.trim().chars().filter(|c| !c.is_control()).collect();
+    let words = match words.char_indices().nth(DECLINE_WORDS_MAX) {
+        Some((at, _)) => format!("{}…", &words[..at]),
+        None => words,
+    };
+    let said = if words.is_empty() { "Its operator declined.".to_string() } else { format!("Its operator declined: {}.", words.trim_end_matches('.')) };
+    match judged.filter(|judged| judged.verdict != SoulVerdict::Unspecified as i32) {
+        Some(judged) => {
+            let soul = judged.rationale.trim();
+            let rationale = if soul.is_empty() { said } else { format!("{said} Its soul had said: {soul}") };
+            Clearance { rationale, ..judged }
+        }
+        None => Clearance { verdict: SoulVerdict::Unjudged as i32, rationale: said, soul_lines: Vec::new(), judge: String::new(), judged_wall_ms: wall_ms },
+    }
+}
+
 /// Where this instance stands before an epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LobbyPhase {
@@ -811,7 +836,9 @@ impl Lobby {
 
     /// The operator ends what is being formed: the inviter drops its
     /// draft, an invited instance declines.
-    pub fn void(&mut self, wall_ms: u64, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+    /// `note` is the operator's words: an invited instance's decline is
+    /// sealed with them (`declined_by_its_operator`).
+    pub fn void(&mut self, wall_ms: u64, note: &str, out: &mut Vec<LobbyOut>) -> Result<(), String> {
         if self.draft.is_some() {
             self.drop_draft("its operator ended it before it began", out);
             return Ok(());
@@ -821,7 +848,8 @@ impl Lobby {
             return Err("this instance accepted and waits for the epoch to begin: it leaves it once it has".to_string());
         }
         if invited.charter.is_some() {
-            return self.answer(wall_ms, false, Clearance::default(), out);
+            let clearance = declined_by_its_operator(invited.inviter.clearance.clone(), note, wall_ms);
+            return self.answer(wall_ms, false, clearance, out);
         }
         if let Some(link) = invited.inviter.link {
             bye(link, "its operator declined", out);
@@ -1267,6 +1295,7 @@ impl Lobby {
     fn proposed(&mut self, link: LinkId, fp: &KeyFp, proposal: &CharterProposal, out: &mut Vec<LobbyOut>) {
         let me = self.me;
         let name = self.machine.instance.clone();
+        let seal = self.machine.soul_sha256.clone();
         let Some(invited) = &mut self.invited else { return };
         if invited.inviter.link != Some(link) || !matches!(invited.inviter.standing, Standing::Paired | Standing::Proposed) || invited.own.is_some() {
             return;
@@ -1276,12 +1305,18 @@ impl Lobby {
             // Its name there is the one it gave, or that name told apart from an equal one.
             let names_me = view.fps.get(member) == Some(&me) && is_name_in_epoch(view.name(member), &name);
             let led_by_it = view.fps.get(view.leader_of(1)) == Some(fp);
+            // The seal at this machine's place is its own soul's: the
+            // acceptance this machine signs attests it, and a member never
+            // acts on a judgment its soul did not give.
+            let sealed_mine = view.charter.members.get(member).is_some_and(|machine| machine.soul_sha256 == seal);
             if !names_me {
                 Err("it does not name this machine where it says it does".to_string())
             } else if !led_by_it {
                 Err("the machine that sent it is not the one that leads it".to_string())
             } else if view.charter.name != invited.epoch_name {
                 Err("it is of another epoch than the invitation".to_string())
+            } else if !sealed_mine {
+                Err("it carries another soul's seal at this machine's place".to_string())
             } else {
                 Ok(view)
             }
@@ -1551,6 +1586,40 @@ mod tests {
 
     fn allow() -> Clearance {
         Clearance { verdict: Verdict::Allow as i32, rationale: "Within what this soul allows.".into(), soul_lines: Vec::new(), judge: "anthropic fable-5.2".into(), judged_wall_ms: 1 }
+    }
+
+    /// An operator's decline is sealed with what this instance's soul said
+    /// of the charter and the operator's words first, and without a
+    /// judgment as unjudged with the operator's words: never as a judgment
+    /// of nobody's (the swarm tracker's #8). The words were dropped before.
+    #[test]
+    fn an_operators_decline_carries_the_souls_judgment_and_the_operators_words() {
+        let declined = |noted: Option<Clearance>, note: &str| -> Clearance {
+            let mut room = Room::new(2);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            room.form(&[1]).unwrap();
+            room.confirm_both(0, 1);
+            assert!(room.lobbies[1].charter().is_some(), "the charter is before the invited instance");
+            if let Some(noted) = noted {
+                room.with(1, |lobby, _, _, outs| lobby.note(noted, outs));
+            }
+            room.with(1, |lobby, _, _, outs| lobby.void(WALL + 5, note, outs)).unwrap();
+            let row = room.row(0, 1);
+            assert_eq!(row.standing, Standing::Declined);
+            row.clearance.expect("the decline carries a clearance")
+        };
+        let escalated = Clearance { verdict: Verdict::Escalate as i32, rationale: "The goal touches what I keep for my operator.".into(), soul_lines: vec!["I keep what my operator tells me.".into()], ..allow() };
+        let sealed = declined(Some(escalated.clone()), "  its goal is not mine to serve ");
+        assert_eq!(
+            sealed,
+            Clearance { rationale: "Its operator declined: its goal is not mine to serve. Its soul had said: The goal touches what I keep for my operator.".into(), ..escalated },
+            "the soul's verdict, judge, lines and time, with the operator's words first"
+        );
+        let sealed = declined(None, "not this week");
+        assert_eq!(sealed, Clearance { verdict: Verdict::Unjudged as i32, rationale: "Its operator declined: not this week.".into(), soul_lines: Vec::new(), judge: String::new(), judged_wall_ms: WALL + 5 });
+        assert_eq!(declined(None, "").rationale, "Its operator declined.");
+        let long = "x".repeat(DECLINE_WORDS_MAX + 10);
+        assert_eq!(declined(None, &long).rationale, format!("Its operator declined: {}….", "x".repeat(DECLINE_WORDS_MAX)), "a cut is marked");
     }
 
     /// Machines with their lobbies, a bus that carries their beacons and
@@ -2094,8 +2163,9 @@ mod tests {
     }
 
     /// An invited machine takes a charter only from the machine that
-    /// invited it, and only one that names it in its own place and is led
-    /// by its sender. Any other ends the invitation.
+    /// invited it, and only one that names it in its own place, with its
+    /// own soul's seal there, and is led by its sender. Any other ends the
+    /// invitation (the seal: the swarm tracker's #7).
     #[test]
     fn a_charter_that_does_not_name_this_machine_or_is_not_its_senders_is_not_taken() {
         let paired = || {
@@ -2109,7 +2179,7 @@ mod tests {
         };
         let link_of = |room: &Room, machine: usize| *room.links.iter().find(|(_, ends)| **ends == (0, machine)).unwrap().0;
         let members = |names: &[usize]| -> Vec<Machine_> {
-            names.iter().map(|machine| Machine_ { instance: NAMES[*machine].into(), ca_key_sha256: room_fp(*machine).0.to_vec(), ca_certificate: fake::ca(NAMES[*machine]), soul_sha256: vec![7; 32] }).collect()
+            names.iter().map(|machine| Machine_ { instance: NAMES[*machine].into(), ca_key_sha256: room_fp(*machine).0.to_vec(), ca_certificate: fake::ca(NAMES[*machine]), soul_sha256: vec![*machine as u8 + 7; 32] }).collect()
         };
         let charter = |members: Vec<Machine_>| Charter {
             epoch_id: vec![4; 16],
@@ -2121,11 +2191,17 @@ mod tests {
             frame: Some(Frame::default()),
             formed_wall_ms: WALL,
         };
-        let cases: [(Charter, u32, &str); 4] = [
+        let another_soul = || {
+            let mut members = members(&[0, 1]);
+            members[1].soul_sha256 = vec![0x5a; 32];
+            charter(members)
+        };
+        let cases: [(Charter, u32, &str); 5] = [
             (charter(members(&[0, 2])), 1, "it does not name this machine where it says it does"),
             (charter(members(&[0, 1])), 0, "it does not name this machine where it says it does"),
             (charter(members(&[2, 1])), 1, "the machine that sent it is not the one that leads it"),
             (Charter { name: "other".into(), ..charter(members(&[0, 1])) }, 1, "it is of another epoch than the invitation"),
+            (another_soul(), 1, "it carries another soul's seal at this machine's place"),
         ];
         for (charter, member, why) in cases {
             let mut room = paired();
@@ -2189,7 +2265,7 @@ mod tests {
         room.with(0, |lobby, found, now, outs| lobby.form(now, found, drafted, outs)).unwrap();
         let numbered = room.lobbies[0].draft.as_ref().map(|draft| (draft.frame.version, draft.frame.kinds.iter().map(|kind| kind.ordinal).collect::<Vec<_>>()));
         assert_eq!(numbered, Some((0, vec![1, 2])), "version 0, its kinds numbered from 1");
-        room.with(0, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
         assert!(room.lobbies[0].phase() == LobbyPhase::Idle && room.lobbies[1].phase() == LobbyPhase::Idle, "what was formed is ended on both");
 
         room.with(1, |lobby, _, now, _| lobby.open(now));
@@ -2248,17 +2324,17 @@ mod tests {
         room.form(&[1, 2]).unwrap();
         room.confirm_both(0, 1);
         room.confirm_both(0, 2);
-        room.with(1, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
         assert_eq!(room.row(0, 1).standing, Standing::Declined, "a void at an invited instance is its decline");
         room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
-        assert_eq!(room.with(2, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap_err(), "this instance accepted and waits for the epoch to begin: it leaves it once it has");
+        assert_eq!(room.with(2, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap_err(), "this instance accepted and waits for the epoch to begin: it leaves it once it has");
 
-        room.with(0, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
         assert_eq!((room.lobbies[0].phase(), room.lobbies[2].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
         assert!(room.events[2].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("its operator ended it before it began"))));
         assert!(room.links.is_empty() && room.kept.iter().all(Option::is_none));
-        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.void(WALL, outs)).unwrap_err(), "nothing is being formed here");
+        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap_err(), "nothing is being formed here");
     }
 
     /// An answer that was given outlasts a restart of the service on

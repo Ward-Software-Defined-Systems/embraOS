@@ -175,23 +175,33 @@ fn invite_word(text: &str, cards: &[Card]) -> Result<(), String> {
 }
 
 /// Whose soul judged: a machine that was called, or this instance, when
-/// the row is the machine that invites it.
-fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool) -> Option<String> {
+/// the row is the machine that invites it. An answer is said as what came
+/// of the judgment: joined on the operator's word where the soul was
+/// unsure or no model judged, and a decline as what the soul made of the
+/// charter, since a decline is the operator's (its words open the
+/// rationale) or the soul's refusal.
+fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool, standing: wire::InviteStanding) -> Option<String> {
+    use wire::{InviteStanding as S, Verdict as V};
     let clearance = clearance?;
-    let word = match (clearance.verdict(), of_this_instance) {
-        (wire::Verdict::Unspecified, _) => return None,
-        (wire::Verdict::Allow, false) => "its soul allows it",
-        (wire::Verdict::Escalate, false) => "its soul was unsure, and its operator decides",
-        (wire::Verdict::Refuse, false) => "its soul refuses it",
-        (wire::Verdict::Unjudged, false) => "no model judged it: its operator decides",
-        (wire::Verdict::NotHad, false) => "its soul could not be asked",
-        (wire::Verdict::Allow, true) => "this instance's soul allows it",
-        (wire::Verdict::Escalate, true) => "this instance's soul was unsure, and you decide",
-        (wire::Verdict::Refuse, true) => "this instance's soul refuses it",
-        (wire::Verdict::Unjudged, true) => "no model judged it: you decide",
-        (wire::Verdict::NotHad, true) => "this instance's soul could not be asked: /swarm accept asks it again",
+    let whose = if of_this_instance { "this instance's soul" } else { "its soul" };
+    let joined = if of_this_instance { "this instance joined on your word" } else { "it joined on its operator's word" };
+    let word = match (clearance.verdict(), standing) {
+        (V::Unspecified, _) => return None,
+        (V::Allow, S::Declined) => format!("{whose} allowed it"),
+        (V::Allow, _) => format!("{whose} allows it"),
+        (V::Refuse, _) => format!("{whose} refuses it"),
+        (V::Escalate, S::Accepted) => format!("{whose} was unsure, and {joined}"),
+        (V::Escalate, S::Declined) => format!("{whose} was unsure"),
+        (V::Escalate, _) if of_this_instance => format!("{whose} was unsure, and you decide"),
+        (V::Escalate, _) => format!("{whose} was unsure, and its operator decides"),
+        (V::Unjudged, S::Accepted) => format!("no model judged it, and {joined}"),
+        (V::Unjudged, S::Declined) => "no model judged it".to_string(),
+        (V::Unjudged, _) if of_this_instance => "no model judged it: you decide".to_string(),
+        (V::Unjudged, _) => "no model judged it: its operator decides".to_string(),
+        (V::NotHad, S::Proposed) if of_this_instance => "this instance's soul could not be asked: /swarm accept asks it again".to_string(),
+        (V::NotHad, _) => format!("{whose} could not be asked"),
     };
-    Some(if clearance.rationale.trim().is_empty() { word.to_string() } else { format!("{word} ({})", shown(&clearance.rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)) })
+    Some(if clearance.rationale.trim().is_empty() { word } else { format!("{word} ({})", shown(&clearance.rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)) })
 }
 
 /// One machine of what is being formed. Where this instance forms, the
@@ -221,7 +231,7 @@ fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool, cards: &[C
         wire::InviteStanding::Declined => "declined".to_string(),
         wire::InviteStanding::Failed => format!("is out ({})", shown(&row.why, 200)),
     };
-    match verdict_words(row.clearance.as_ref(), invites_this_one) {
+    match verdict_words(row.clearance.as_ref(), invites_this_one, row.standing()) {
         Some(verdict) => format!("- {who} {standing}; {verdict}"),
         None => format!("- {who} {standing}"),
     }
@@ -1391,8 +1401,14 @@ mod tests {
             (S::Proposed, V::Unspecified, "- atlas at 192.0.2.11 sent its charter", "- atlas at 192.0.2.11 has the charter before it"),
             (S::Proposed, V::Allow, "- atlas at 192.0.2.11 sent its charter; this instance's soul allows it (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul allows it (The goal is the operator's own.)"),
             (S::Proposed, V::Escalate, "- atlas at 192.0.2.11 sent its charter; this instance's soul was unsure, and you decide (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul was unsure, and its operator decides (The goal is the operator's own.)"),
-            (S::Accepted, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance accepted it; no model judged it: you decide (The goal is the operator's own.)", "- atlas at 192.0.2.11 accepted; no model judged it: its operator decides (The goal is the operator's own.)"),
+            (S::Accepted, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance accepted it; no model judged it, and this instance joined on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 accepted; no model judged it, and it joined on its operator's word (The goal is the operator's own.)"),
+            (S::Accepted, V::Escalate, "- atlas at 192.0.2.11 sent its charter, and this instance accepted it; this instance's soul was unsure, and this instance joined on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 accepted; its soul was unsure, and it joined on its operator's word (The goal is the operator's own.)"),
             (S::Declined, V::Refuse, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul refuses it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul refuses it (The goal is the operator's own.)"),
+            // An operator's decline: what the soul made of the charter, the operator's words opening the rationale (the swarm tracker's #8).
+            (S::Declined, V::Allow, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul allowed it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul allowed it (The goal is the operator's own.)"),
+            (S::Declined, V::Escalate, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul was unsure (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul was unsure (The goal is the operator's own.)"),
+            (S::Declined, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; no model judged it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; no model judged it (The goal is the operator's own.)"),
+            (S::Proposed, V::NotHad, "- atlas at 192.0.2.11 sent its charter; this instance's soul could not be asked: /swarm accept asks it again (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul could not be asked (The goal is the operator's own.)"),
             (S::Paired, V::Unspecified, "- atlas at 192.0.2.11 is paired", "- atlas at 192.0.2.11 is paired"),
         ];
         for (standing, verdict, invited, forming) in cases {
