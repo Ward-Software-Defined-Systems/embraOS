@@ -1516,6 +1516,31 @@ mod tests {
         assert!(world.inject(2, &unseen), "as it was sent it is taken");
     }
 
+    /// A datagram that is not taken leaves nothing behind. A datagram's
+    /// header is in the clear, and anyone on the segment can write one that
+    /// names the epoch, a member and a start of its own choosing: the key of
+    /// a member's start is kept once a datagram of that start was taken,
+    /// and never for a header alone.
+    #[test]
+    fn a_datagram_that_is_not_taken_leaves_no_key_behind() {
+        let mut world = settled_world(23, 3);
+        world.isolate(2);
+        world.record = true;
+        world.run(1_500);
+        world.record = false;
+        let unseen = world.datagrams.iter().rev().find(|(from, _)| *from == 0).map(|(_, bytes)| bytes.clone()).unwrap();
+        let kept = world.member(2).sealers_kept();
+        assert!(kept >= 2, "its own start's key, and the key of each start it took a datagram of: {kept}");
+        for start in 1..=500u64 {
+            let mut forged = unseen.clone();
+            forged[24..32].copy_from_slice(&(0x5eed_0000_0000_0000 + start).to_be_bytes());
+            assert!(!world.inject(2, &forged), "a start no member has");
+        }
+        assert_eq!(world.member(2).sealers_kept(), kept, "five hundred headers that opened nothing");
+        assert!(world.inject(2, &unseen), "as it was sent it is taken");
+        assert_eq!(world.member(2).sealers_kept(), kept, "under the key that was kept already");
+    }
+
     /// A pulse counts for who is heard only under a start that was met
     /// over a link: what a restarted member sends on the bus opens, and
     /// counts for nothing where its new start has no link.

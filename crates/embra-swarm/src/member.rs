@@ -703,10 +703,21 @@ impl Member {
         }
     }
 
-    fn sealer_of(&mut self, generation: Generation, member: usize, start: u64) -> Option<&Sealer> {
+    /// The key of `member`'s start `start` under `generation`, made from
+    /// that generation's key when it is held. Nothing is kept.
+    fn sealer_made(&self, generation: Generation, member: usize, start: u64) -> Option<Sealer> {
         let key = self.keys.get(&generation)?;
-        let (epoch, fp) = (&self.epoch, &self.sealed.view.fps[member]);
-        Some(self.sealers.entry((generation, member, start)).or_insert_with(|| crypto::sealer(epoch, key, generation, fp, StartId(start))))
+        Some(crypto::sealer(&self.epoch, key, generation, &self.sealed.view.fps[member], StartId(start)))
+    }
+
+    /// The key this machine's own start seals with, kept from its first
+    /// use.
+    fn sealer_of(&mut self, generation: Generation, member: usize, start: u64) -> Option<&Sealer> {
+        if !self.sealers.contains_key(&(generation, member, start)) {
+            let made = self.sealer_made(generation, member, start)?;
+            self.sealers.insert((generation, member, start), made);
+        }
+        self.sealers.get(&(generation, member, start))
     }
 
     /// Takes a generation's key.
@@ -755,7 +766,15 @@ impl Member {
         if !window.is_new(header.counter) {
             return false;
         }
-        let Some(plain) = self.sealer_of(generation, author, header.start_id).and_then(|sealer| sealer.open(header.counter, associated, sealed)) else {
+        // The key of a member's start is kept once a datagram of that start
+        // was taken, and until then made for the datagram at hand: the
+        // header is in the clear, and anyone on the segment writes one that
+        // names this epoch, a member and a start of its own choosing. Kept
+        // at the first look, each such header left a key behind for as long
+        // as its generation lasted.
+        let place = (generation, author, header.start_id);
+        let made = if self.sealers.contains_key(&place) { None } else { self.sealer_made(generation, author, header.start_id) };
+        let Some(plain) = made.as_ref().or_else(|| self.sealers.get(&place)).and_then(|sealer| sealer.open(header.counter, associated, sealed)) else {
             return false;
         };
         let Ok(message) = BusMessage::decode(plain.as_slice()) else { return false };
@@ -774,6 +793,9 @@ impl Member {
             None => false,
         };
         if taken {
+            if let Some(made) = made {
+                self.sealers.insert(place, made);
+            }
             self.windows.entry((author, header.start_id)).or_default().accept(header.counter);
             self.heard_on_bus[author] = Some(now);
             self.progress(now, out);
@@ -2022,6 +2044,11 @@ impl Member {
     /// service of a member that misbehaves would write.
     pub(crate) fn write_unchecked(&mut self, kind: &str, to: &[usize], payload: Vec<u8>, wall_ms: u64, out: &mut Vec<Out>) -> Option<EntryRef> {
         self.write(kind, to, None, payload, wall_ms, out)
+    }
+
+    /// How many starts' keys this member keeps for opening datagrams.
+    pub(crate) fn sealers_kept(&self) -> usize {
+        self.sealers.len()
     }
 
     /// This member's pulse at `now`, saying that the leader's log is
