@@ -180,8 +180,8 @@ impl LlmProvider for OpenAiProvider {
         tools: &ToolManifest,
         options: LlmRequestOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        let input = conv::ir_messages_to_input(messages);
-        let body = request_body(&self.model_id, &input, system, tools, options, &self.effort);
+        let input = conv::input_of(&system.text, messages);
+        let body = request_body(&self.model_id, &input, tools, options, &self.effort);
         let http = crate::net::shared();
         let response = send_with_retry(&http, &self.responses_url(), &self.api_key, &body, RETRY_DELAYS_SECS).await?;
 
@@ -230,11 +230,11 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
-/// The one request body every call sends.
+/// The one request body every call sends; `input` begins with the system
+/// prompt (`conv::input_of`).
 fn request_body<'a>(
     model: &'a str,
     input: &'a [JsonValue],
-    system: &'a SystemPromptBundle,
     tools: &'a ToolManifest,
     options: LlmRequestOptions,
     effort: &'a str,
@@ -242,7 +242,6 @@ fn request_body<'a>(
     let has_tools = tools.wire_json.as_array().is_some_and(|list| !list.is_empty());
     wire::ResponsesRequest {
         model,
-        instructions: Some(system.text.as_str()).filter(|text| !text.is_empty()),
         input,
         tools: has_tools.then_some(&tools.wire_json),
         tool_choice: has_tools.then_some("auto"),
@@ -375,9 +374,9 @@ mod tests {
     }
 
     fn body_of(tools: &ToolManifest, include_reasoning: bool) -> JsonValue {
-        let input = vec![json!({"role": "user", "content": "hi"})];
+        let input = conv::input_of(&system().text, &[ApiMessage::user_text("hi")]);
         let options = LlmRequestOptions { include_reasoning };
-        serde_json::to_value(request_body(DEFAULT_MODEL, &input, &system(), tools, options, DEFAULT_EFFORT)).unwrap()
+        serde_json::to_value(request_body(DEFAULT_MODEL, &input, tools, options, DEFAULT_EFFORT)).unwrap()
     }
 
     /// The one body every call sends: what is in it, and what is left out
@@ -394,7 +393,6 @@ mod tests {
             [
                 "include",
                 "input",
-                "instructions",
                 "max_output_tokens",
                 "model",
                 "reasoning",
@@ -405,7 +403,8 @@ mod tests {
             ]
         );
         assert_eq!(body["model"], "gpt-6.3-astra");
-        assert_eq!(body["instructions"], "You are Embra.");
+        // The system prompt opens the input, where the cache holds it.
+        assert_eq!(body["input"][0], json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Embra."}]}));
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["tools"], tools.wire_json);
         assert_eq!(body["reasoning"], json!({"effort": "max", "summary": "auto"}));
@@ -414,6 +413,7 @@ mod tests {
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["stream"], true);
         for absent in [
+            "instructions",
             "previous_response_id",
             "conversation",
             "background",
@@ -437,20 +437,19 @@ mod tests {
 
     /// No tools: neither `tools` nor `tool_choice` (Learning Mode). The
     /// reasoning hidden: no summary asked for. An empty system text: no
-    /// `instructions`.
+    /// developer message.
     #[test]
     fn what_is_not_there_is_not_sent() {
         let p = OpenAiProvider::new(KEY.into());
         let body = body_of(&p.build_tool_manifest(&[]), false);
         assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "{body}");
         assert_eq!(body["reasoning"], json!({"effort": "max"}));
-        let input: Vec<JsonValue> = vec![];
-        let empty = SystemPromptBundle { text: String::new(), session_name: "learning".into() };
+        let input = conv::input_of("", &[ApiMessage::user_text("hi")]);
         let manifest = p.build_tool_manifest(&[]);
         let body =
-            serde_json::to_value(request_body(DEFAULT_MODEL, &input, &empty, &manifest, LlmRequestOptions::default(), "low"))
-                .unwrap();
+            serde_json::to_value(request_body(DEFAULT_MODEL, &input, &manifest, LlmRequestOptions::default(), "low")).unwrap();
         assert!(body.get("instructions").is_none(), "{body}");
+        assert_eq!(body["input"].as_array().map(Vec::len), Some(1), "no developer message: {body}");
         assert_eq!(body["reasoning"]["effort"], "low");
     }
 
@@ -550,7 +549,13 @@ mod tests {
         assert!(matches!(events.last(), Some(StreamEvent::Complete(turn)) if turn.has_text()));
         let sent: Vec<Request> = server.received_requests().await.unwrap();
         let sent: JsonValue = serde_json::from_slice(&sent[0].body).unwrap();
-        assert_eq!(sent["input"], json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}]));
+        assert_eq!(
+            sent["input"],
+            json!([
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Embra."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            ])
+        );
         assert_eq!(sent["reasoning"], json!({"effort": "high", "summary": "auto"}));
         assert!(sent.get("tools").is_none());
     }
@@ -688,8 +693,8 @@ mod tests {
             system: &SystemPromptBundle,
             tools: &ToolManifest,
         ) -> (Vec<StreamEvent>, Option<wire::OpenAiUsage>, Duration, Duration) {
-            let input = conv::ir_messages_to_input(messages);
-            let body = request_body(&provider.model_id, &input, system, tools, LlmRequestOptions { include_reasoning: true }, &provider.effort);
+            let input = conv::input_of(&system.text, messages);
+            let body = request_body(&provider.model_id, &input, tools, LlmRequestOptions { include_reasoning: true }, &provider.effort);
             let started = Instant::now();
             let response = send_with_retry(&crate::net::shared(), &provider.responses_url(), &provider.api_key, &body, &[])
                 .await
@@ -754,10 +759,12 @@ mod tests {
         #[tokio::test]
         #[ignore = "calls OpenAI with a real key; run by hand"]
         async fn openai_live_a_tool_call_and_its_reasoning_go_back() {
-            let provider = OpenAiProvider::new(key()).with_effort(Some("low".into()));
+            let provider = OpenAiProvider::new(key()).with_effort(Some("high".into()));
             let system = SystemPromptBundle { text: "You are a careful assistant. Use the tools you are given.".into(), session_name: "live".into() };
             let tools = a_tool();
-            let mut messages = vec![ApiMessage::user_text("What is the local time in Lisbon right now? Ask the tool.")];
+            let mut messages = vec![ApiMessage::user_text(
+                "Is it past noon in Lisbon right now? Ask the tool for the local time, then work it out.",
+            )];
             let (events, usage, first, longest) = timed_call(&provider, &messages, &system, &tools).await;
             let first_turn = turn_of(&events);
             eprintln!("call 1: {:?}, first byte {first:?}, longest silence {longest:?}, usage {usage:?}", first_turn.outcome);
@@ -813,6 +820,72 @@ mod tests {
                 );
                 assert_eq!(turn.outcome, crate::provider::TurnOutcome::EndTurn, "{level}");
             }
+        }
+
+        /// A question that takes thought, at `max`: the summary of the
+        /// reasoning, and the longest silence on the wire while it is done.
+        #[tokio::test]
+        #[ignore = "calls OpenAI with a real key; run by hand"]
+        async fn openai_live_a_hard_question_shows_its_reasoning_and_its_silences() {
+            let provider = OpenAiProvider::new(key());
+            let system = SystemPromptBundle { text: "Answer briefly, with the number last.".into(), session_name: "live".into() };
+            let none = ToolManifest { wire_json: json!([]) };
+            let messages = [ApiMessage::user_text(
+                "How many ways can the letters of the word BANANA be arranged so that no two A's are next to each other? Work it out.",
+            )];
+            let (events, usage, first, longest) = timed_call(&provider, &messages, &system, &none).await;
+            let turn = turn_of(&events);
+            eprintln!("max: {:?}, first byte {first:?}, longest silence {longest:?}, usage {usage:?}", turn.outcome);
+            eprintln!("summary ({} chars): {:?}", said(&events, true).len(), crate::tools::sessions::truncate_str(&said(&events, true), 600));
+            eprintln!("answer: {:?}", said(&events, false));
+            assert_eq!(turn.outcome, crate::provider::TurnOutcome::EndTurn);
+        }
+
+        /// The items a reasoning turn sent (its reasoning item with the
+        /// encrypted content, its message) go back whole in the next request,
+        /// as the tool loop sends them, with `store: false`; the event types
+        /// that came, and the reasoning item's summary, are printed.
+        #[tokio::test]
+        #[ignore = "calls OpenAI with a real key; run by hand"]
+        async fn openai_live_a_turns_own_items_go_back_whole() {
+            let provider = OpenAiProvider::new(key()).with_effort(Some("high".into()));
+            let system = SystemPromptBundle { text: "Answer briefly, with the number last.".into(), session_name: "live".into() };
+            let none = ToolManifest { wire_json: json!([]) };
+            let mut messages = vec![ApiMessage::user_text(
+                "How many integers from 1 to 10,000 have digits that add up to 23? Work it out step by step.",
+            )];
+            let input = conv::input_of(&system.text, &messages);
+            let body = request_body(&provider.model_id, &input, &none, LlmRequestOptions { include_reasoning: true }, &provider.effort);
+            let response = send_with_retry(&crate::net::shared(), &provider.responses_url(), &provider.api_key, &body, &[])
+                .await
+                .unwrap_or_else(|e| panic!("OpenAI refused the request: {e}"));
+            let raw = response.bytes().await.expect("the body reads").to_vec();
+            let text = String::from_utf8_lossy(&raw);
+            let kinds: std::collections::BTreeSet<&str> = text.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
+            eprintln!("event types: {kinds:?}");
+            let (tx, mut rx) = mpsc::channel(4096);
+            let usage = streaming::pump(futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(raw)]), tx, true).await.expect("parses");
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+            let turn = turn_of(&events);
+            eprintln!("call 1: {:?}, usage {usage:?}, summary {} chars", turn.outcome, said(&events, true).len());
+            for block in &turn.content {
+                if let crate::provider::Block::ProviderOpaque(opaque) = block
+                    && let Some(item) = item_of(opaque)
+                {
+                    let encrypted = item.get("encrypted_content").and_then(JsonValue::as_str).map(str::len);
+                    eprintln!("item {}: id {}, summary {}, encrypted {:?} chars", item["type"], item["id"], item.get("summary").map(|s| s.to_string()).unwrap_or_default(), encrypted);
+                }
+            }
+            assert!(turn.content.iter().any(|b| matches!(b, crate::provider::Block::ProviderOpaque(o) if item_of(o).is_some_and(|i| i["type"] == "reasoning"))), "no reasoning item came: {:?}", turn.content);
+            messages.push(ApiMessage::assistant_blocks(turn.content.clone()));
+            messages.push(ApiMessage::user_text("And from 1 to 1,000? One line."));
+            let (events, usage, _, _) = timed_call(&provider, &messages, &system, &none).await;
+            let second = turn_of(&events);
+            eprintln!("call 2 with the items back: {:?}, usage {usage:?}, text {:?}", second.outcome, said(&events, false));
+            assert_eq!(second.outcome, crate::provider::TurnOutcome::EndTurn);
         }
 
         /// The same long start twice: the second call reads it from the cache.

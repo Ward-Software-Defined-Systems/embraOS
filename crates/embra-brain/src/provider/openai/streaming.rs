@@ -8,7 +8,8 @@
 //!   `TextDelta` and kept for the item at its `output_index`.
 //! - `response.reasoning_summary_text.delta`: the reasoning's summary,
 //!   sent as a `ReasoningDelta` while the operator reads reasoning; never
-//!   kept as text.
+//!   kept as text. A reasoning item that finishes with a summary none of
+//!   these streamed has its summary sent then, once.
 //! - `response.output_item.done`: one finished item, whole: a message, a
 //!   function call or a reasoning item with its `encrypted_content`.
 //! - `response.completed` / `response.incomplete`: the end, with the
@@ -137,6 +138,8 @@ enum Terminal {
 struct ParserState {
     /// By `output_index`, which orders the items as the model wrote them.
     items: BTreeMap<u64, Item>,
+    /// The items whose summary came as it was written.
+    summary_streamed: std::collections::BTreeSet<u64>,
     terminal: Option<Terminal>,
     /// Whether `Complete` went out, so that it goes out once.
     completed: bool,
@@ -170,11 +173,29 @@ impl ParserState {
                 if let Some(delta) = event.get("delta").and_then(JsonValue::as_str)
                     && self.include_reasoning
                 {
+                    if let Some(at) = output_index {
+                        self.summary_streamed.insert(at);
+                    }
                     self.send(tx, StreamEvent::ReasoningDelta(delta.to_string())).await;
                 }
             }
             "response.output_item.done" => {
                 if let (Some(at), Some(item)) = (output_index, event.get("item")) {
+                    // A summary the stream did not carry as it was written is
+                    // the item's own: shown once, as it finished.
+                    if self.include_reasoning && kind_of(item) == Some("reasoning") && !self.summary_streamed.contains(&at) {
+                        let summary: Vec<&str> = item
+                            .get("summary")
+                            .and_then(JsonValue::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part.get("text").and_then(JsonValue::as_str))
+                            .filter(|text| !text.is_empty())
+                            .collect();
+                        if !summary.is_empty() {
+                            self.send(tx, StreamEvent::ReasoningDelta(summary.join("\n\n"))).await;
+                        }
+                    }
                     self.items.insert(at, Item::Done(item.clone()));
                     // Also the send that finds a dropped receiver while a
                     // call's arguments or hidden reasoning arrive.
@@ -487,6 +508,22 @@ mod tests {
         let hidden = run(&events, false).await;
         assert!(reasoning(&hidden).is_empty());
         assert_eq!(texts(&hidden), ["Done."]);
+    }
+
+    /// A summary that only the finished reasoning item carries is shown once,
+    /// as it finishes; one that streamed is not shown again; none is shown
+    /// while the operator hides reasoning.
+    #[tokio::test]
+    async fn a_summary_only_the_item_carries_is_shown_once() {
+        let item = message("msg_t1", "Done.");
+        let mut quiet = vec![json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning_item("rs_t1")})];
+        quiet.extend(text_events(1, &item, &["Done."]));
+        quiet.push(completed(vec![reasoning_item("rs_t1"), item.clone()]));
+        assert_eq!(reasoning(&run(&quiet, true).await), ["Thinking it over."]);
+        assert!(reasoning(&run(&quiet, false).await).is_empty());
+        let mut streamed = vec![json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": "Thinking it over."})];
+        streamed.extend(quiet);
+        assert_eq!(reasoning(&run(&streamed, true).await), ["Thinking it over."], "not twice");
     }
 
     /// A refusal is a refusal, with its words as the explanation.

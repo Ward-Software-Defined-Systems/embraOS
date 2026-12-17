@@ -9,16 +9,20 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 
 /// `POST /v1/responses`. Every call sends this one shape; what it leaves out
-/// is left out on purpose (`previous_response_id`, `conversation`,
-/// `background`, `service_tier`, `prompt_cache_key`, `prompt_cache_options`,
-/// `safety_identifier`, `metadata`, `temperature`, `top_p`, `truncation`,
-/// `text`): the request-shape test lists them.
+/// is left out on purpose (`instructions`, `previous_response_id`,
+/// `conversation`, `background`, `service_tier`, `prompt_cache_key`,
+/// `prompt_cache_options`, `safety_identifier`, `metadata`, `temperature`,
+/// `top_p`, `truncation`, `text`): the request-shape test lists them.
+///
+/// The system prompt is the first item of `input`, a developer message, and
+/// never `instructions`: "Models starting with GPT-6.2, including Astra and
+/// Sol, append these instructions after `input`, beyond eligible cache
+/// breakpoints", and they are billed at the uncached rate on every request
+/// (OpenAI's prompt caching guide). As the first message the prompt is the
+/// start of every request, where the cache holds it.
 #[derive(Debug, Serialize)]
 pub struct ResponsesRequest<'a> {
     pub model: &'a str,
-    /// The system prompt. Left out when it is empty.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<&'a str>,
     pub input: &'a [JsonValue],
     /// The function tools; left out, with `tool_choice`, when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]

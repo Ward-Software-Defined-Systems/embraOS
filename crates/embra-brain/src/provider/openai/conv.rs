@@ -20,7 +20,19 @@ use serde_json::{Value as JsonValue, json};
 use super::{item_of, kind_of};
 use crate::provider::ir::{ApiMessage, Block, ImageData};
 
-/// The `input` of a request: the conversation, oldest first.
+/// The `input` of a request: the system prompt as a developer message, when
+/// there is one, then the conversation (see `wire::ResponsesRequest` for why
+/// the prompt is no `instructions`).
+pub(super) fn input_of(system: &str, messages: &[ApiMessage]) -> Vec<JsonValue> {
+    let mut out = Vec::new();
+    if !system.is_empty() {
+        out.push(json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": system}]}));
+    }
+    out.extend(ir_messages_to_input(messages));
+    out
+}
+
+/// The conversation as `input` items, oldest first.
 pub(super) fn ir_messages_to_input(messages: &[ApiMessage]) -> Vec<JsonValue> {
     let mut out = Vec::new();
     for message in messages {
@@ -125,6 +137,21 @@ mod tests {
             height: 1,
             name: name.into(),
         }
+    }
+
+    /// The system prompt is the first item, a developer message, ahead of
+    /// the conversation; an empty one is no item.
+    #[test]
+    fn the_system_prompt_is_the_first_message_of_the_input() {
+        let input = input_of("You are Embra.", &[ApiMessage::user_text("hi")]);
+        assert_eq!(
+            input,
+            vec![
+                json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Embra."}]}),
+                json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}),
+            ]
+        );
+        assert_eq!(input_of("", &[ApiMessage::user_text("hi")]).len(), 1);
     }
 
     #[test]
