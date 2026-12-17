@@ -225,7 +225,7 @@ server reads the model's file.
   itself notices in about half a minute, and the brain names it: `the model
   server at <host> gave no answer`, or `the connection to the model server was
   lost in the middle of its answer`.
-- Anthropic and Gemini keep waits of their own, which no command changes.
+- Anthropic, Gemini and OpenAI keep waits of their own, which no command changes.
 
 ---
 
@@ -241,4 +241,4 @@ See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
 
 ---
 
-*Last updated: 2026-12-12.*
+*Last updated: 2026-12-16.*

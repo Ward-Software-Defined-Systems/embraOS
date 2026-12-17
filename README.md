@@ -98,7 +98,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > **Pair it with WSDS Local AI Gateway — under evaluation.** embraOS can route every
 > provider request through [WSDS Local AI Gateway](https://github.com/Ward-Software-Defined-Systems/Local-AI-Gateway),
 > a monitoring, inspection and data-loss-prevention reverse proxy for LLM traffic:
-> `/local-ai-gateway https://<host>:4000` sends Anthropic, Gemini, Ollama and LM Studio
+> `/local-ai-gateway https://<host>:4000` sends Anthropic, Gemini, OpenAI, Ollama and LM Studio
 > requests through its unified listener, each in the provider's own format and with the
 > operator's own key, and `/local-ai-gateway off` restores the direct path. The requests
 > `image_generate` makes of Higgsfield take the same route through a gateway built from its
@@ -230,7 +230,7 @@ Build from source: **[docs/BUILD/QUICK-START.md](docs/BUILD/QUICK-START.md)** (A
 ## What Happens When You Run It
 
 ### 1. Configuration
-A minimal setup: accept the licence, say whether every console asks for a passphrase, name the intelligence, say whether the providers are reached directly or through WSDS Local AI Gateway, or whether a model runs natively on the machine (experimental), choose your LLM provider (Anthropic Claude, Google Gemini, Ollama, or LM Studio), provide the corresponding credentials (API key for Anthropic/Gemini, or endpoint URL + optional bearer + model selection for OpenAI-compat presets), confirm your timezone. The native answer has no provider and no key: it asks which model and downloads its file.
+A minimal setup: accept the licence, say whether every console asks for a passphrase, name the intelligence, say whether the providers are reached directly or through WSDS Local AI Gateway, or whether a model runs natively on the machine (experimental), choose your LLM provider (Anthropic Claude, Google Gemini, OpenAI, Ollama, or LM Studio), provide the corresponding credentials (API key for Anthropic, Gemini or OpenAI, or endpoint URL + optional bearer + model selection for OpenAI-compat presets), confirm your timezone. The native answer has no provider and no key: it asks which model and downloads its file.
 
 ### 2. Learning Mode
 A six-phase guided setup (`UserConfiguration → IdentityFormation → SoulDefinition → InitialToolset → Confirmation → Complete`, `crates/embra-brain/src/learning/mod.rs:12–19`) walks through user profile, identity, values, and toolset — or, after the user-profile phase, offers importing a pre-built intelligence graph from `Imported_Intelligence/`. On approval the identity and values become a canonical IDENTITY+SOUL graph, serialized with `serde_json::to_string_pretty`, hashed with SHA-256, and the hash is written to `/embra/state/soul.sha256`. Subsequent boots verify the hash via `embra-trustd` and HALT on mismatch.

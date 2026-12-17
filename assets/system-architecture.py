@@ -139,8 +139,8 @@ box(60, 294, 128, 90, "llama-server", [
 ], SLAB, dash="5 3", size=9.4, lead=11.0)
 # row C
 box(60, 400, 680, 124, "embra-brain", [
-    "headless AI runtime: providers (Anthropic, Gemini, Ollama,",
-    "LM Studio, native) · 125 tools · sessions · Learning Mode",
+    "headless AI runtime: providers (Anthropic, Gemini, OpenAI,",
+    "Ollama, LM Studio, native) · 125 tools · sessions · Learning Mode",
     "knowledge graph + in-OS embeddings (tract · bge-small)",
     "proactive: reminders, cron · images in and out, documents in",
     "tools write under /embra/workspace only · read everything",
