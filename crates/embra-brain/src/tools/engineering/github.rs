@@ -26,6 +26,13 @@ fn github_request(method: reqwest::Method, token: &str, url: &str) -> reqwest::R
 /// body `Failed to parse GitHub response: …` — the three shapes the simple
 /// read tools answered with, in one place.
 async fn github_get(token: &str, url: &str, what: &str) -> Result<serde_json::Value, String> {
+    Ok(github_get_page(token, url, what).await?.0)
+}
+
+/// `github_get` for a list: its page, and whether GitHub has more than the
+/// page (its `Link` header names a `next` page), read before the body is
+/// taken. GitHub sends no count of the whole list.
+async fn github_get_page(token: &str, url: &str, what: &str) -> Result<(serde_json::Value, bool), String> {
     let resp = github_request(reqwest::Method::GET, token, url)
         .send()
         .await
@@ -33,7 +40,28 @@ async fn github_get(token: &str, url: &str, what: &str) -> Result<serde_json::Va
     if !resp.status().is_success() {
         return Err(format!("GitHub API error: {}", resp.status()));
     }
-    resp.json().await.map_err(|e| format!("Failed to parse GitHub response: {e}"))
+    let more = names_a_next_page(resp.headers().get("link").and_then(|value| value.to_str().ok()));
+    let body = resp.json().await.map_err(|e| format!("Failed to parse GitHub response: {e}"))?;
+    Ok((body, more))
+}
+
+/// Whether a `Link` header names a next page.
+fn names_a_next_page(link: Option<&str>) -> bool {
+    link.is_some_and(|link| link.split(',').any(|part| part.split(';').skip(1).any(|param| param.trim() == "rel=\"next\"")))
+}
+
+/// A list's first line: the rows this page holds, and when GitHub has more,
+/// that this is its first page. The lists printed the page's length as the
+/// repository's count, ten at most (the same as the GitLab lists, the swarm
+/// tracker's #19).
+fn list_header(label: &str, repo: &str, shown: usize, more: bool) -> String {
+    if more { format!("=== {label}: {repo} ({shown} shown, the first page: GitHub has more) ===\n") } else { format!("=== {label}: {repo} ({shown}) ===\n") }
+}
+
+/// The URL of a repository's open issues or pull requests: GitHub's
+/// largest page.
+fn list_url(repo: &str, kind: &str) -> String {
+    format!("https://api.github.com/repos/{repo}/{kind}?state=open&per_page=100")
 }
 
 /// The label names and the assignee logins of an issue or a pull request.
@@ -54,10 +82,8 @@ pub async fn gh_issues(db: &WardsonDbClient, repo: &str) -> String {
         None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
     };
 
-    let url = format!("https://api.github.com/repos/{}/issues?state=open&per_page=10", repo);
-
-    let issues = match github_get(&token, &url, "issues").await {
-        Ok(v) => v,
+    let (issues, more) = match github_get_page(&token, &list_url(repo, "issues"), "issues").await {
+        Ok(page) => page,
         Err(e) => return e,
     };
     let issues: Vec<serde_json::Value> = match serde_json::from_value(issues) {
@@ -67,7 +93,7 @@ pub async fn gh_issues(db: &WardsonDbClient, repo: &str) -> String {
     if issues.is_empty() {
         return format!("No open issues for {}.", repo);
     }
-    let mut output = format!("=== Open Issues: {} ({}) ===\n", repo, issues.len());
+    let mut output = list_header("Open Issues", repo, issues.len(), more);
     for issue in &issues {
         let number = issue.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("?");
@@ -165,10 +191,8 @@ pub async fn gh_prs(db: &WardsonDbClient, repo: &str) -> String {
         None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
     };
 
-    let url = format!("https://api.github.com/repos/{}/pulls?state=open&per_page=10", repo);
-
-    let prs = match github_get(&token, &url, "PRs").await {
-        Ok(v) => v,
+    let (prs, more) = match github_get_page(&token, &list_url(repo, "pulls"), "PRs").await {
+        Ok(page) => page,
         Err(e) => return e,
     };
     let prs: Vec<serde_json::Value> = match serde_json::from_value(prs) {
@@ -178,7 +202,7 @@ pub async fn gh_prs(db: &WardsonDbClient, repo: &str) -> String {
     if prs.is_empty() {
         return format!("No open PRs for {}.", repo);
     }
-    let mut output = format!("=== Open PRs: {} ({}) ===\n", repo, prs.len());
+    let mut output = list_header("Open PRs", repo, prs.len(), more);
     for pr in &prs {
         let number = pr.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = pr.get("title").and_then(|v| v.as_str()).unwrap_or("?");
@@ -969,5 +993,38 @@ mod request_builder_tests {
         assert!(!outside.contains("\"Authorization\""), "a token set outside the builder");
         let (bare, fresh) = (["net::", "client()"].concat(), ["Client::", "new()"].concat());
         assert!(!outside.contains(&bare) && !outside.contains(&fresh), "a client built outside the builder");
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// The issue and pull-request lists ask for GitHub's largest page, and
+    /// say when GitHub has more than it: they asked for ten and printed the
+    /// page's length as the count, as the GitLab lists did (the swarm
+    /// tracker's #19). GitHub sends no count of the whole list; its `Link`
+    /// header names a next page when there is one.
+    #[tokio::test]
+    async fn a_list_asks_for_a_full_page_and_says_when_github_has_more() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        assert_eq!(list_url("o/r", "issues"), "https://api.github.com/repos/o/r/issues?state=open&per_page=100");
+        assert_eq!(list_url("o/r", "pulls"), "https://api.github.com/repos/o/r/pulls?state=open&per_page=100");
+        assert_eq!(list_header("Open Issues", "o/r", 100, true), "=== Open Issues: o/r (100 shown, the first page: GitHub has more) ===\n");
+        assert_eq!(list_header("Open PRs", "o/r", 3, false), "=== Open PRs: o/r (3) ===\n");
+        let next = r#"<https://api.github.com/repositories/1/issues?page=2>; rel="next", <https://api.github.com/repositories/1/issues?page=4>; rel="last""#;
+        assert!(names_a_next_page(Some(next)));
+        assert!(!names_a_next_page(Some(r#"<https://api.github.com/repositories/1/issues?page=1>; rel="prev", <https://api.github.com/repositories/1/issues?page=1>; rel="first""#)));
+        assert!(!names_a_next_page(None) && !names_a_next_page(Some("")));
+
+        let server = MockServer::start().await;
+        let rows: Vec<serde_json::Value> = (1..=100).map(|number| serde_json::json!({"number": number, "title": format!("Issue {number}")})).collect();
+        Mock::given(method("GET")).and(path("/repos/o/r/issues")).and(query_param("per_page", "100")).respond_with(ResponseTemplate::new(200).insert_header("link", next).set_body_json(&rows)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/repos/o/r/pulls")).respond_with(ResponseTemplate::new(200).set_body_json(&rows[..3])).mount(&server).await;
+        let (page, more) = github_get_page("test-token", &format!("{}/repos/o/r/issues?state=open&per_page=100", server.uri()), "issues").await.unwrap();
+        assert_eq!((page.as_array().map(Vec::len), more), (Some(100), true));
+        let (page, more) = github_get_page("test-token", &format!("{}/repos/o/r/pulls?state=open&per_page=100", server.uri()), "PRs").await.unwrap();
+        assert_eq!((page.as_array().map(Vec::len), more), (Some(3), false));
     }
 }

@@ -117,9 +117,9 @@ For the data model, edge taxonomy, density rationale, promotion path, auto-enric
 | **git_checkout** | Switch branches (workspace restricted) |
 | **git_rm** | Stage a file removal with `git rm`, each path one item of `files` (workspace restricted) |
 | **git_mv** | Move or rename tracked files with `git mv` — handles case-sensitive renames on case-insensitive filesystems (workspace restricted) |
-| **gh_issues** | List open GitHub issues for a repository (the first 10 the server lists) |
+| **gh_issues** | List open GitHub issues for a repository (a page of up to 100, and whether GitHub has more) |
 | **gh_issue_view** | Fetch a single GitHub issue by number with title, body, author, state, labels, assignees, and the conversation thread's comments (the first 100; a thread that cannot be read shows as none) — use this before acting on an issue so the body and prior discussion are in context (the list view only carries titles) |
-| **gh_prs** | List open GitHub pull requests for a repository (the first 10 the server lists) |
+| **gh_prs** | List open GitHub pull requests for a repository (a page of up to 100, and whether GitHub has more) |
 | **gh_pr_view** | Fetch a single GitHub pull request by number with title, body, author, state, head/base refs, merge status (merged, mergeable, draft), labels, assignees, and the conversation thread's comments (the first 100) — symmetric with `gh_issue_view` plus PR-specific merge metadata |
 | **gh_issue_create** | Create a GitHub issue |
 | **gh_issue_close** | Close a GitHub issue by number |
