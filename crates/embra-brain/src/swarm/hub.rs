@@ -158,6 +158,9 @@ struct Inner {
     drafted: Option<Option<wire::Frame>>,
     /// What this instance's intelligence sent in the running turn.
     sent: Vec<Sent>,
+    /// Whom a message waited for was for, read from the service where it
+    /// is older than the entries the view keeps.
+    asked_to: BTreeMap<MsgId, Vec<u32>>,
     /// The frame the running swarm turn was told: the one its block showed,
     /// or the one a notice told it since (`frame_news`). Set where the
     /// runner writes the block, taken when the turn is over.
@@ -252,6 +255,7 @@ impl Hub {
                 kept: VecDeque::new(),
                 acked: BTreeSet::new(),
                 unsent: Vec::new(),
+                asked_to: BTreeMap::new(),
                 carried: BTreeSet::new(),
                 arrivals_of: Vec::new(),
                 budget: HourlyBudget::new(0),
@@ -305,6 +309,7 @@ impl Hub {
                 inner.carried.clear();
                 inner.sent.clear();
                 inner.arrivals_of.clear();
+                inner.asked_to.clear();
             }
             Some(_) if another => {
                 inner.owed.clear();
@@ -314,6 +319,7 @@ impl Hub {
                 inner.unsent.clear();
                 inner.carried.clear();
                 inner.sent.clear();
+                inner.asked_to.clear();
             }
             Some(wire::Phase::Ended) => {
                 inner.owed.clear();
@@ -810,8 +816,10 @@ impl Hub {
     /// that answers it (`answers_it`), an arrival with its whole text or an
     /// entry of the log with the start of it, said `seen` when the turn has
     /// it already. A message is owed by each member it asked that has not
-    /// answered; one that is no member any more is not waited for. A
-    /// message that is not among the entries kept is answered by one answer.
+    /// answered; one that is no member any more is not waited for. Whom a
+    /// message older than the entries kept asked is what the service said
+    /// of it (`asked_to`, read by the wait); one the service does not hold
+    /// either is answered by one answer.
     fn answers(inner: &mut Inner, ids: &[MsgId]) -> (Vec<Answered>, Vec<Owing>) {
         let (mut found, mut owing) = (Vec::new(), Vec::new());
         for id in ids {
@@ -846,9 +854,10 @@ impl Hub {
                     }
                 }
             }
-            match view.and_then(|view| view.entry(*id).map(|asked| (view, asked))) {
-                Some((view, asked)) => {
-                    let missing: Vec<u32> = asked_of(view, *id, &asked.to).into_iter().filter(|member| !by_member.contains_key(member)).collect();
+            let asked_to = view.and_then(|view| view.entry(*id)).map(|asked| asked.to.clone()).or_else(|| inner.asked_to.get(id).cloned());
+            match view.zip(asked_to) {
+                Some((view, to)) => {
+                    let missing: Vec<u32> = asked_of(view, *id, &to).into_iter().filter(|member| !by_member.contains_key(member)).collect();
                     if !missing.is_empty() {
                         let out = |member: u32| view.members.iter().any(|row| row.member == member && row.link() == wire::MemberLink::Out);
                         let from = missing.iter().map(|member| if out(*member) { format!("{} (no member any more)", view.name_of(*member)) } else { view.name_of(*member) }).collect();
@@ -882,11 +891,32 @@ impl Hub {
         Some(next)
     }
 
+    /// Whom each of `ids` asked, read from the service for a message older
+    /// than the entries the view keeps (the newest `WIRE_KEPT`): without
+    /// it the first answer to such a message ended a wait for a poll that
+    /// others still owed (the swarm tracker's #31 and #48). Read once a
+    /// message; nothing is held while the service is asked.
+    async fn read_whom_old_ones_asked(&self, ids: &[MsgId]) {
+        let (link, unknown): (Option<Arc<dyn Link>>, Vec<MsgId>) = {
+            let inner = self.lock();
+            let unknown = ids.iter().copied().filter(|id| !inner.asked_to.contains_key(id) && inner.view.as_ref().is_some_and(|view| view.entry(*id).is_none())).collect();
+            (inner.link.clone(), unknown)
+        };
+        let Some(link) = link else { return };
+        for id in unknown {
+            let Ok(read) = link.read(wire::ReadRequest { author: id.author, from_seq: id.seq, to_seq: id.seq, max_bytes: 1 }).await else { continue };
+            if let Some(body) = read.entries.into_iter().find_map(|entry| entry.body).filter(|body| body.author == id.author && body.seq == id.seq) {
+                self.lock().asked_to.insert(id, body.to);
+            }
+        }
+    }
+
     /// Waits for answers to `ids`, or without ids for the next message
     /// that answers one of this instance's or is a finding, until
     /// `deadline`. Work that starts a turn of its own is never returned.
     /// `None`: this instance is in no epoch that runs.
     pub(crate) async fn wait(&self, ids: &[MsgId], deadline: tokio::time::Instant) -> Option<Waited> {
+        self.read_whom_old_ones_asked(ids).await;
         loop {
             // Registered before the look, so that a stir between the look
             // and the wait wakes this.
@@ -1712,6 +1742,27 @@ mod tests {
         let waited = hub.wait(&[ask], in_secs(60)).await.unwrap();
         assert_eq!(tokio::time::Instant::now() - started, Duration::ZERO, "nothing can answer it");
         assert_eq!((waited.waiting_for, waited.timed_out), (vec![Owing { id: ask, from: Some(vec!["cirrus (no member any more)".to_string()]), waits: false }], false));
+    }
+
+    /// A message older than the entries the view keeps is read from the
+    /// service for whom it asked, and the wait counts each of them as it
+    /// does for a newer one: one answer ended it (the swarm tracker's #31
+    /// and #48). Time is the test's own.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_on_a_message_older_than_the_kept_entries_counts_each_member_it_asked() {
+        let (hub, link) = hub_in_epoch(1);
+        let in_secs = |secs: u64| tokio::time::Instant::now() + Duration::from_secs(secs);
+        let poll = MsgId { author: 1, seq: 3 };
+        assert!(hub.with_view(|view| view.entry(poll).is_none()).unwrap(), "not among the entries kept");
+        let body = wire::EnvelopeBody { author: 1, seq: 3, kind: "poll".into(), to: Vec::new(), payload: b"Which archive is the oldest?".to_vec(), ..Default::default() };
+        link.entries.lock().unwrap().push(wire::ReadEntry { body: Some(body), judged: true, refused: String::new() });
+        hub.told(delivery(0, 4, "atlas", "answer", &[1], Some((1, 3)), "K7."));
+        let waited = hub.wait(&[poll], in_secs(60)).await.unwrap();
+        assert_eq!(waited.arrived.iter().map(|a| a.arrival.id.to_string()).collect::<Vec<_>>(), ["0.4"]);
+        assert_eq!((waited.waiting_for, waited.timed_out), (vec![Owing { id: poll, from: Some(vec!["cirrus".to_string()]), waits: true }], true), "cirrus owes it still");
+        hub.told(delivery(2, 6, "cirrus", "answer", &[1], Some((1, 3)), "K9."));
+        let waited = hub.wait(&[poll], in_secs(60)).await.unwrap();
+        assert!(waited.waiting_for.is_empty() && !waited.timed_out && waited.arrived.len() == 2);
     }
 
     /// A task to every member is reported once each has reported; until

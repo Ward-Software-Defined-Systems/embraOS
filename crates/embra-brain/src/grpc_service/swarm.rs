@@ -1122,6 +1122,16 @@ impl Runner {
         let owed = hub.owed();
         match place.role {
             Role::Member => {
+                // Work this instance's own log answers already is taken
+                // without a turn: a turn can answer another task than its
+                // own, and the next turn ran for work already closed, one
+                // of the bound's turns spent on nothing (the swarm
+                // tracker's #10).
+                let done: Vec<MsgId> = hub.with_view(|view| owed.iter().map(|arrival| arrival.id).filter(|id| view.answered_here(*id)).collect()).unwrap_or_default();
+                if !done.is_empty() {
+                    hub.ack(&done);
+                }
+                let owed: Vec<Arrival> = owed.into_iter().filter(|arrival| !done.contains(&arrival.id)).collect();
                 let at = owed.iter().position(|arrival| kinds::wakes(&frame, &arrival.kind, Role::Member))?;
                 let beside = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).map(|arrival| arrival.id).collect();
                 Some(Work::Task { arrival: owed[at].clone(), beside })
@@ -1631,20 +1641,24 @@ impl Runner {
         // The closing turn, where the consoles are still in the epoch's session.
         let since = chrono::Utc::now();
         let in_its_session = active.as_deref() == Some(session.as_str());
+        // Whether the closing turn's row, which keeps the goal and the
+        // end's words whole, was saved: the record points at it.
+        let mut closing_row = false;
         if in_its_session {
             let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
             let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only, closing: true }, false).keyed(goal.clone());
-            if let Some(why) = self.turn(&job, texts::end_row(&place.epoch, how), cfg.as_ref()).await
+            if let Some(why) = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), cfg.as_ref()).await
                 && job.report().is_none()
             {
                 warn!("swarm: the closing turn of epoch {} could not be run ({why}); the epoch's record is written without it", place.epoch);
             }
+            closing_row = job.report().is_some_and(|report| report.saved);
         }
 
         // The record is the brain's, whatever became of the turn.
         if let Some(cfg) = &cfg {
             let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
-            let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, session: &session };
+            let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, session: &session, closing_row };
             let record = crate::swarm::record::record_epoch(&self.mover.db, &epoch, since, &when, cfg).await;
             info!(target: "swarm", epoch = %place.epoch, how = how.as_str(), links = record.links, recorded = ?record.recorded, "the epoch's record");
         } else {
@@ -2950,6 +2964,28 @@ mod tests {
         assert_eq!(brain.acked(), ["0.4"]);
     }
 
+    /// Work this instance's own log answers already is taken without a
+    /// turn: the turn for one task declined the second with swarm_send,
+    /// and the second ran a turn of its own for nothing (the swarm
+    /// tracker's #10).
+    #[tokio::test]
+    async fn work_this_instance_answered_already_runs_no_turn() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing too."));
+        let decline = json!({"kind": "decline", "in_reply_to": "0.5", "body": "The west wing is not mine to map."});
+        model.script.then(calls("", "swarm_send", decline)).then(says("Mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent().iter().map(|(kind, _, re, _)| (kind.as_str(), re.clone())).collect::<Vec<_>>(), [("decline", Some("0.5".to_string())), ("report", Some("0.4".to_string()))]);
+        // The service writes the decline into this instance's log, and says so.
+        brain.hub.told(event(60, wire::watch_event::Change::Entry(crate::swarm::view::test_support::entry(1, 101, "decline", &[0], Some((0, 5)), "The west wing is not mine to map."))));
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 2, "the turn for 0.4 alone: its call and the answer after the tool");
+        assert_eq!(brain.acked(), ["0.4", "0.5"]);
+        assert!(brain.hub.owed().is_empty());
+    }
+
     /// A task's report is for whoever leads the epoch now: the member that
     /// gave the task out may lead no more. Every other answer goes to
     /// whoever asked.
@@ -3909,17 +3945,19 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again);
         let asked = model.asked().await;
         let told = last_of(&asked[0], "user");
-        assert!(told.starts_with("<swarm_epoch_end epoch=\"3f9a1c2e77b0\" how=\"satisfied\">\nThe operator did not type anything: the epoch has ended (its leader declared the goal satisfied). What was said of it: the map is whole Nothing more is sent to its members"), "{told}");
+        assert!(told.starts_with("<swarm_epoch_end epoch=\"3f9a1c2e77b0\" how=\"satisfied\">\nThe operator did not type anything: the epoch has ended (its leader declared the goal satisfied). What was said of it: the map is whole. Nothing more is sent to its members"), "{told}");
         let kept = last_of(&asked[1], "tool");
         assert!(!kept.contains("refused"), "remember runs in the closing turn of a read-only instance: {kept}");
         assert!(brain.sent().is_empty(), "the closing turn's answer is sent to nobody");
-        assert_eq!(brain.saved(SESSION).await, [row("user", "[Swarm epoch 3f9a1c2e77b0 ended: satisfied]"), row("assistant", "I kept one memory of the rooms.")]);
+        // The row keeps the goal and the end's words whole, where the record points.
+        let closing_row = "[Swarm epoch 3f9a1c2e77b0 ended: satisfied]\nGoal: Map the three archives and say where they disagree.\nWhat was said of its end: the map is whole";
+        assert_eq!(brain.saved(SESSION).await, [row("user", closing_row), row("assistant", "I kept one memory of the rooms.")]);
 
         // The record, and its link to what the turn saved.
         let nodes_now = nodes(&brain);
         let record = nodes_now.iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).unwrap_or_else(|| panic!("{nodes_now:?}"));
         assert!(record.1.starts_with("Epoch \"survey\" (3f9a1c2e77b0) ended for this instance on "), "{}", record.1);
-        assert!(record.1.ends_with(": its leader declared the goal satisfied. What was said of its end: the map is whole This instance took part as a member, with atlas, cirrus. Goal: Map the three archives and say where they disagree. Its turns here are in session 'epoch-3f9a1c2e77b0'."), "{}", record.1);
+        assert!(record.1.ends_with(": its leader declared the goal satisfied. What was said of its end: the map is whole. This instance took part as a member, with atlas, cirrus. Goal: Map the three archives and say where they disagree. Its turns here are in session 'epoch-3f9a1c2e77b0'."), "{}", record.1);
         assert!(nodes_now.iter().any(|(_, text)| text == "The east wing has three rooms."), "{nodes_now:?}");
         let edges = brain.mem.docs("memory.edges");
         assert!(edges.iter().any(|edge| edge.to_string().contains("related_to")), "the record is linked to what the turn saved: {edges:?}");
@@ -3934,7 +3972,7 @@ mod tests {
             shown.last().unwrap(),
             "info:Epoch 3f9a1c2e77b0 is over for this instance: its leader declared the goal satisfied. The record of it is in the knowledge graph, and /swarm dismiss puts it away. Its consoles are back in session 'main'."
         );
-        assert!(shown.iter().any(|frame| frame == "begin:[user] [Swarm epoch 3f9a1c2e77b0 ended: satisfied]"), "{shown:?}");
+        assert!(shown.iter().any(|frame| frame.starts_with("begin:[user] [Swarm epoch 3f9a1c2e77b0 ended: satisfied]")), "{shown:?}");
 
         // Once: by this runner, and by one of a brain that started again.
         assert_eq!(runner.step().await, Next::Wait);

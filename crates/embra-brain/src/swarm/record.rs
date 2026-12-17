@@ -23,8 +23,8 @@ use crate::sessions::delete_record::preserved_nodes_query_body;
 use crate::tools::sessions::truncate_str;
 use crate::tools::{remember_record, untag, Recorded};
 
-/// Longest goal and longest reason a record carries, in bytes. The
-/// epoch's session keeps its turns, and the service its logs.
+/// Longest goal and longest reason a record carries, in bytes, where the
+/// row of the epoch's closing turn keeps them whole (`texts::end_row`).
 const GOAL_MAX: usize = 500;
 const REASON_MAX: usize = 300;
 
@@ -49,11 +49,32 @@ pub(crate) struct Epoch<'a> {
     pub with: &'a [String],
     /// The session its turns here are saved in.
     pub session: &'a str,
+    /// The closing turn's row was saved in `session`: it keeps the goal and
+    /// the end's words whole, and a field cut here names that row. Without
+    /// it nothing else keeps them, and the record carries them whole.
+    pub closing_row: bool,
 }
 
 fn cut(text: &str, max: usize) -> String {
     let text = untag(text);
     if text.len() > max { format!("{}…", truncate_str(&text, max)) } else { text }
+}
+
+/// A goal or the words an epoch ended with, as the record carries them:
+/// cut at `max` bytes only where the closing turn's row keeps them whole,
+/// the cut saying where; whole where nothing else keeps them. A cut that
+/// only an ellipsis showed named nothing to read (the swarm tracker's #4).
+fn kept(text: &str, max: usize, epoch: &Epoch) -> String {
+    let text = untag(text);
+    if text.len() <= max || !epoch.closing_row {
+        return text;
+    }
+    format!("{}… [cut: the whole is in the row of this epoch's closing turn, session '{}']", truncate_str(&text, max), epoch.session)
+}
+
+/// A text as a sentence of the record: it ends with a full stop.
+fn ended(text: String) -> String {
+    if text.ends_with(['.', '!', '?']) { text } else { format!("{text}.") }
 }
 
 /// The record's text. `when` is the time of the end in the operator's
@@ -67,8 +88,8 @@ pub(crate) fn epoch_record(epoch: &Epoch, when: &str) -> String {
         End::Lost => "its swarm directory was lost on this machine, and its operator let it go",
         End::PutAway => "it was put away on this machine before this instance saw its end",
     };
-    let reason = cut(epoch.reason, REASON_MAX);
-    let reason = if reason.is_empty() { String::new() } else { format!(" What was said of its end: {reason}") };
+    let reason = kept(epoch.reason.trim(), REASON_MAX, epoch);
+    let reason = if reason.is_empty() { String::new() } else { format!(" What was said of its end: {}", ended(reason)) };
     let role = match epoch.role {
         Role::Leader => "its leader",
         Role::Member => "a member",
@@ -78,7 +99,7 @@ pub(crate) fn epoch_record(epoch: &Epoch, when: &str) -> String {
         "Epoch \"{}\" ({}) ended for this instance on {when}: {how}.{reason} This instance took part as {role}, with {with}. Goal: {} Its turns here are in session '{}'. #{SWARM_EPOCH_TAG}",
         cut(epoch.name, 64),
         cut(epoch.id, 40),
-        cut(epoch.goal, GOAL_MAX),
+        ended(kept(epoch.goal.trim(), GOAL_MAX, epoch)),
         epoch.session,
     )
 }
@@ -141,20 +162,21 @@ mod tests {
     use super::*;
 
     fn epoch<'a>(with: &'a [String]) -> Epoch<'a> {
-        Epoch { id: "3f9a1c2e77b0", name: "survey", goal: "Map the three archives and say where they disagree.", how: End::Satisfied, reason: "the map is whole", role: Role::Member, with, session: "epoch-3f9a1c2e77b0" }
+        Epoch { id: "3f9a1c2e77b0", name: "survey", goal: "Map the three archives and say where they disagree.", how: End::Satisfied, reason: "the map is whole", role: Role::Member, with, session: "epoch-3f9a1c2e77b0", closing_row: true }
     }
 
     /// The record names the epoch, how it ended and what was said of it,
     /// what this instance was in it and with whom, its goal and where its
     /// turns are, and carries the one tag the audit knows it by. Another
-    /// instance's words stay text: a word that reads as a tag gains none,
-    /// and a long goal or reason is cut.
+    /// instance's words stay text: a word that reads as a tag gains none.
+    /// A long goal or reason is cut where the closing turn's row keeps it
+    /// whole, and the cut names that row; carried whole where no row does.
     #[test]
     fn the_epoch_record_names_the_epoch_the_role_and_how_it_ended() {
         let with = vec!["atlas".to_string(), "cirrus".to_string()];
         assert_eq!(
             epoch_record(&epoch(&with), "2026-12-10 21:40 PST"),
-            "Epoch \"survey\" (3f9a1c2e77b0) ended for this instance on 2026-12-10 21:40 PST: its leader declared the goal satisfied. What was said of its end: the map is whole This instance took part as a member, with atlas, cirrus. Goal: Map the three archives and say where they disagree. Its turns here are in session 'epoch-3f9a1c2e77b0'. #swarm-epoch"
+            "Epoch \"survey\" (3f9a1c2e77b0) ended for this instance on 2026-12-10 21:40 PST: its leader declared the goal satisfied. What was said of its end: the map is whole. This instance took part as a member, with atlas, cirrus. Goal: Map the three archives and say where they disagree. Its turns here are in session 'epoch-3f9a1c2e77b0'. #swarm-epoch"
         );
         let alone = Epoch { how: End::Left, reason: "", role: Role::Leader, ..epoch(&[]) };
         let text = epoch_record(&alone, "now");
@@ -170,7 +192,11 @@ mod tests {
         let text = epoch_record(&theirs, "now");
         let (_, tags) = crate::tools::memory::split_tags(&text);
         assert_eq!(tags, ["swarm-epoch"], "{text}");
-        assert!(text.contains("Goal: session-deleted long long") && text.contains("long…"), "{text}");
+        assert!(text.contains("Goal: session-deleted long long"), "{text}");
+        assert!(text.contains("long… [cut: the whole is in the row of this epoch's closing turn, session 'epoch-3f9a1c2e77b0']. Its turns here"), "{text}");
         assert!(text.len() < 1200, "{}", text.len());
+        // No closing row was saved here: nothing else keeps the goal, and the record carries it whole.
+        let text = epoch_record(&Epoch { closing_row: false, ..theirs }, "now");
+        assert!(text.contains(&goal[1..].trim_end().to_string()) && !text.contains("[cut:"), "{text}");
     }
 }

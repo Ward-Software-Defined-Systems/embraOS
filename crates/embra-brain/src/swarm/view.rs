@@ -175,6 +175,15 @@ impl View {
     pub(crate) fn entry(&self, id: MsgId) -> Option<&wire::WireEntry> {
         self.wire.iter().find(|entry| entry.at.as_ref().map(MsgId::of) == Some(id))
     }
+
+    /// Whether this instance's own log answers `id` already: an answer, a
+    /// report or a decline of its own that names it and is in effect. The
+    /// service hands such work to no start again (`Member::answered`); a
+    /// turn can answer another task than its own with `swarm_send`.
+    pub(crate) fn answered_here(&self, id: MsgId) -> bool {
+        let me = self.me();
+        self.work().any(|entry| entry.at.as_ref().is_some_and(|at| at.author == me) && entry.re.as_ref().map(MsgId::of) == Some(id) && embra_swarm::frame::answers(&entry.kind))
+    }
 }
 
 #[cfg(test)]

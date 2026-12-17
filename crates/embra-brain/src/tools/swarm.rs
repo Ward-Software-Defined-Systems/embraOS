@@ -154,6 +154,12 @@ fn declared(body: &str) -> Result<(wire::Outcome, String), String> {
     if why.is_empty() {
         return Err(SHAPE.to_string());
     }
+    // Every member's watchers are handed the words whole up to this bound,
+    // and the closing turn's row keeps them whole.
+    let most = embra_swarm::node::END_WORDS_MAX;
+    if why.len() > most {
+        return Err(format!("refused: why the epoch ends is {most} bytes at most, and this one is {}", why.len()));
+    }
     Ok((outcome, why.to_string()))
 }
 
@@ -498,6 +504,8 @@ mod tests {
         for body in ["done", "satisfied", "voided: I say so", ""] {
             assert!(said(send(Some(&hub), false, message("declare", None, None, body)).await).starts_with("ERR refused: a declare's body begins with satisfied or broken and then says why"), "{body}");
         }
+        let long = format!("satisfied: {}", "w".repeat(embra_swarm::node::END_WORDS_MAX + 1));
+        assert_eq!(said(send(Some(&hub), false, message("declare", None, None, &long)).await), format!("ERR refused: why the epoch ends is {} bytes at most, and this one is {}", embra_swarm::node::END_WORDS_MAX, embra_swarm::node::END_WORDS_MAX + 1));
         assert_eq!(link.controls.lock().unwrap().len(), 3);
         *link.refuse.lock().unwrap() = Some("this instance leads and counts no majority".to_string());
         assert_eq!(said(send(Some(&hub), false, message("declare", None, None, "broken: nobody answers")).await), "ERR refused: this instance leads and counts no majority");

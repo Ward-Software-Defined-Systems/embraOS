@@ -143,6 +143,12 @@ pub(crate) fn read(text: &str, current: Option<&Frame>, by: u32) -> Result<Frame
         return Err(format!("a term or a meaning may not hold the marks a swarm turn is framed with (\"<swarm_\"): \"{}\"", shown(text, 80)));
     }
     // The service's check, on the frame as the service will number it.
+    // `frame` is the intelligence's word for a change of the frame, which
+    // the service records as `ratify`: a kind of that name could be
+    // declared and never sent (the swarm tracker's #6).
+    if frame.kinds.iter().any(|kind| kind.name == super::kinds::FRAME) {
+        return Err(format!("kind \"{}\" is built in: a frame cannot say another thing of it", super::kinds::FRAME));
+    }
     let numbered = match current {
         None => rules::numbered_first(frame.clone()),
         Some(have) => rules::numbered_after(have, frame.clone(), rules::highest_ordinal(have)),
@@ -313,6 +319,8 @@ mod tests {
             (kind(r#""name":"challenge","from":"member","meaning":"m""#), "kind \"challenge\": \"from\" is \"leader\" or \"any\", and it says \"member\""),
             (kind(r#""name":"task","meaning":"m""#), "kind \"task\" is built in: a frame cannot say another thing of it"),
             (kind(r#""name":"declare","meaning":"m""#), "kind \"declare\" is built in: a frame cannot say another thing of it"),
+            // The intelligence's word for a change of the frame, which the service records as ratify.
+            (kind(r#""name":"frame","meaning":"m""#), "kind \"frame\" is built in: a frame cannot say another thing of it"),
             (kind(r#""name":"Challenge","meaning":"m""#), "kind 1: a kind's name is a lowercase letter, then lowercase letters, digits, _ or -, 32 bytes at most"),
             (r#"{"kinds":[{"name":"merge","meaning":"m"},{"name":"merge","meaning":"n"}]}"#.into(), "kind \"merge\" is declared twice"),
             (r#"{"terms":[{"term":"K7","meaning":"m"},{"term":"K7","meaning":"n"}]}"#.into(), "term \"K7\" is declared twice"),

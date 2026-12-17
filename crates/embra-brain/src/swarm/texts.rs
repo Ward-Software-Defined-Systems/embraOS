@@ -23,6 +23,12 @@ pub(crate) const ROW_PREFIX: &str = "[Swarm";
 
 /// The goal as a block carries it, in characters.
 pub(crate) const GOAL_SHOWN: usize = 2048;
+
+/// The most of a goal and of an epoch's end's words the closing turn's row
+/// keeps, in characters: the charter's bound for a goal, and the service's
+/// for the end's words with its cut's mark. The row keeps them whole.
+const WHOLE_GOAL: usize = embra_swarm::charter::GOAL_MAX_BYTES;
+const WHOLE_END_WORDS: usize = embra_swarm::node::END_WORDS_MAX + 64;
 /// The messages before the work that a block lists, and how much of each.
 pub(crate) const RECENT_MAX: usize = 12;
 pub(crate) const RECENT_SHOWN: usize = 512;
@@ -323,7 +329,13 @@ impl End {
 
 /// The block of the one turn an instance runs when its epoch is over.
 pub(crate) fn end_block(epoch: &str, how: End, reason: &str, goal: &str) -> String {
-    let why = if reason.trim().is_empty() { String::new() } else { format!(" What was said of it: {}", shown(reason, 512)) };
+    let why = if reason.trim().is_empty() {
+        String::new()
+    } else {
+        let words = shown(reason.trim(), WHOLE_END_WORDS);
+        let stop = if words.ends_with(['.', '!', '?']) { "" } else { "." };
+        format!(" What was said of it: {words}{stop}")
+    };
     format!(
         "<swarm_epoch_end epoch=\"{epoch}\" how=\"{how}\">\n\
 The operator did not type anything: the epoch has ended ({words}).{why} Nothing more is sent to its members, and after this turn this instance returns to the session it was in.\n\
@@ -375,8 +387,15 @@ pub(crate) fn lead_row(epoch: &str, took_over: bool) -> String {
 }
 
 /// The row of the closing turn.
-pub(crate) fn end_row(epoch: &str, how: End) -> String {
-    format!("{ROW_PREFIX} epoch {} ended: {}]", shown(epoch, 40), how.as_str())
+/// The row of the closing turn. It keeps the epoch's goal and the words it
+/// ended with whole: the record the end leaves cuts a long one and names
+/// this row (the swarm tracker's #4).
+pub(crate) fn end_row(epoch: &str, how: End, goal: &str, reason: &str) -> String {
+    let mut row = format!("{ROW_PREFIX} epoch {} ended: {}]\nGoal: {}", shown(epoch, 40), how.as_str(), shown(goal, WHOLE_GOAL));
+    if !reason.trim().is_empty() {
+        row.push_str(&format!("\nWhat was said of its end: {}", shown(reason, WHOLE_END_WORDS)));
+    }
+    row
 }
 
 /// What a member's console is told when its operator types a message while
@@ -628,7 +647,7 @@ The request:\nRead archive K7\nand list its gaps.\n</swarm_work>"
             assert_eq!(lower.matches("</swarm_").count(), opened, "{block}");
             assert!(opened <= 2, "the block, and the frame in it: {block}");
         }
-        for row in [work_row(&recent[0]), reports_row(&recent)] {
+        for row in [work_row(&recent[0]), reports_row(&recent), end_row("e", End::Broken, hostile, hostile)] {
             assert!(!closes_a_block(&row), "{row}");
         }
         // The characters a prompt hides are not shown either.
@@ -707,7 +726,10 @@ The request:\nRead archive K7\nand list its gaps.\n</swarm_work>"
         let m = msg(0, 12, "task", "atlas", "Read archive K7.");
         assert_eq!(work_row(&m), "[Swarm task 0.12 from atlas] Read archive K7.");
         assert_eq!(reports_row(&[m, msg(2, 5, "decline", "boreas", "My soul keeps the cold shelf closed.")]), "[Swarm messages] 2 arrived:\n- task 0.12 from atlas: Read archive K7.\n- decline 2.5 from boreas: My soul keeps the cold shelf closed.");
-        assert_eq!(end_row("3f9a1c2e77b0", End::Voided), "[Swarm epoch 3f9a1c2e77b0 ended: voided]");
+        assert_eq!(end_row("3f9a1c2e77b0", End::Voided, "Map the archives.", ""), "[Swarm epoch 3f9a1c2e77b0 ended: voided]\nGoal: Map the archives.");
+        // The goal and the end's words whole, as long as the charter and the service let them be.
+        let (goal, words) = ("g".repeat(embra_swarm::charter::GOAL_MAX_BYTES), "w".repeat(embra_swarm::node::END_WORDS_MAX));
+        assert_eq!(end_row("e", End::Broken, &goal, &words), format!("[Swarm epoch e ended: broken]\nGoal: {goal}\nWhat was said of its end: {words}"));
         let kickoff = kickoff("survey", "Map the three archives.", 2);
         assert!(kickoff.starts_with("[Swarm epoch being formed: survey]\nThe operator is forming an epoch with this instance as its leader. Goal: Map the three archives.\n2 machines are invited next;"), "{kickoff}");
         assert!(kickoff.contains("(task, ask, answer, report, decline, finding, poll, propose, frame, declare)"), "{kickoff}");
@@ -717,7 +739,7 @@ The request:\nRead archive K7\nand list its gaps.\n</swarm_work>"
         // whatever the frame declares.
         assert!(kickoff.contains("takes {}. Declare a kind only for a message the built-in kinds do not carry: work given as a task comes back as its report, whatever the frame declares.\n2. "), "{kickoff}");
         assert!(super::kickoff("survey", "g", 1).contains("\n1 machine is invited next;"));
-        for row in [work_row(&m), reports_row(&[m]), end_row("e", End::Left), kickoff] {
+        for row in [work_row(&m), reports_row(&[m]), end_row("e", End::Left, "g", ""), kickoff] {
             assert!(row.starts_with(ROW_PREFIX), "{row}");
         }
 
