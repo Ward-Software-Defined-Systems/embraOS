@@ -1119,19 +1119,14 @@ impl Runner {
     async fn pick(&mut self, place: &Place, seat: &Seat) -> Option<Work> {
         let hub = self.mover.hub.clone();
         let (frame, term) = hub.with_view(|view| (view.frame.clone(), view.epoch.as_ref().map(|epoch| epoch.term)))?;
-        let owed = hub.owed();
+        // Work this instance's own log answers already is taken without a
+        // turn, a member's and the leader's alike: a turn can answer another
+        // message than its own with swarm_send, and the next turn ran for
+        // work already closed, one of the bound's turns spent on nothing
+        // (the swarm tracker's #10; the leader's half from its DEBUG_v5).
+        let owed = without_what_is_answered_here(&hub, hub.owed());
         match place.role {
             Role::Member => {
-                // Work this instance's own log answers already is taken
-                // without a turn: a turn can answer another task than its
-                // own, and the next turn ran for work already closed, one
-                // of the bound's turns spent on nothing (the swarm
-                // tracker's #10).
-                let done: Vec<MsgId> = hub.with_view(|view| owed.iter().map(|arrival| arrival.id).filter(|id| view.answered_here(*id)).collect()).unwrap_or_default();
-                if !done.is_empty() {
-                    hub.ack(&done);
-                }
-                let owed: Vec<Arrival> = owed.into_iter().filter(|arrival| !done.contains(&arrival.id)).collect();
                 let at = owed.iter().position(|arrival| kinds::wakes(&frame, &arrival.kind, Role::Member))?;
                 let beside = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).map(|arrival| arrival.id).collect();
                 Some(Work::Task { arrival: owed[at].clone(), beside })
@@ -1762,6 +1757,17 @@ impl Runner {
         self.mover.bus.moved(Moved { why: said, session: Some(next), history: Vec::new(), status });
         Ok(())
     }
+}
+
+/// What the service handed over, less what this instance's own log answers
+/// already (`View::answered_here`), which is acknowledged here without a
+/// turn.
+fn without_what_is_answered_here(hub: &Hub, owed: Vec<Arrival>) -> Vec<Arrival> {
+    let done: Vec<MsgId> = hub.with_view(|view| owed.iter().map(|arrival| arrival.id).filter(|id| view.answered_here(*id)).collect()).unwrap_or_default();
+    if !done.is_empty() {
+        hub.ack(&done);
+    }
+    owed.into_iter().filter(|arrival| !done.contains(&arrival.id)).collect()
 }
 
 #[cfg(test)]
@@ -2983,6 +2989,37 @@ mod tests {
         assert_eq!(runner.step().await, Next::Wait);
         assert_eq!(model.asked().await.len(), 2, "the turn for 0.4 alone: its call and the answer after the tool");
         assert_eq!(brain.acked(), ["0.4", "0.5"]);
+        assert!(brain.hub.owed().is_empty());
+    }
+
+    /// The leader's half of the same: a poll the leader answered inside
+    /// another turn ran a turn of reports for that poll alone. Alone, it is
+    /// taken without a turn; beside a finding, the finding alone is read.
+    #[tokio::test]
+    async fn work_the_leader_answered_already_runs_no_turn_and_the_rest_is_read() {
+        let (brain, model) = Brain::scripted(0).await;
+        let mut runner = brain.runner();
+        model.script.then(says("I asked each member for its part."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Wait);
+
+        // A poll the leader's own log answers already: no turn.
+        brain.hub.told(delivery(2, 5, "cirrus", "poll", &[0, 1], None, "Which wing is left?"));
+        brain.hub.told(event(60, wire::watch_event::Change::Entry(crate::swarm::view::test_support::entry(0, 6, "answer", &[2], Some((2, 5)), "The west one."))));
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 1, "no turn ran for the answered poll");
+        assert_eq!(brain.acked(), ["2.5"]);
+        assert!(brain.hub.owed().is_empty());
+
+        // Another answered poll beside a finding: the finding alone is read.
+        brain.hub.told(delivery(2, 7, "cirrus", "poll", &[0, 1], None, "Which wing is mapped?"));
+        brain.hub.told(delivery(1, 3, "boreas", "finding", &[0], None, "K7 has two gaps."));
+        brain.hub.told(event(61, wire::watch_event::Change::Entry(crate::swarm::view::test_support::entry(0, 7, "answer", &[2], Some((2, 7)), "The east one."))));
+        model.script.then(says("Noted."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[1], "user");
+        assert!(told.contains("K7 has two gaps.") && !told.contains("Which wing is mapped?"), "{told}");
+        assert_eq!(brain.acked(), ["2.5", "2.7", "1.3"]);
         assert!(brain.hub.owed().is_empty());
     }
 
