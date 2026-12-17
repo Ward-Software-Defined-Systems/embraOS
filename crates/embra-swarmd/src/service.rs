@@ -183,8 +183,9 @@ impl SwarmService for Service {
     }
 
     /// The service's health: the swarm's phase (`off` while the swarm is
-    /// switched off), and while mDNS's responder runs what it says of
-    /// itself (`mdns`: probing, running, conflict, stopped) and its name.
+    /// switched off), why its store writes nothing while it does not
+    /// (`store`), and while mDNS's responder runs what it says of itself
+    /// (`mdns`: probing, running, conflict, stopped) and its name.
     async fn health_check(&self, request: Request<HealthCheckRequest>) -> Result<Response<HealthCheckResponse>, Status> {
         admitted(&request, Asked::Health)?;
         let mut details = std::collections::HashMap::new();
@@ -194,6 +195,9 @@ impl SwarmService for Service {
             details.insert("phase".to_string(), phase.as_str_name().trim_start_matches("PHASE_").to_lowercase());
             if !snapshot.note.is_empty() {
                 details.insert("note".to_string(), snapshot.note);
+            }
+            if let Some(why) = self.ask(|reply| Ask::Store { reply }).await? {
+                details.insert("store".to_string(), why);
             }
         } else {
             details.insert("phase".to_string(), "off".to_string());

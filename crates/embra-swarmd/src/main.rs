@@ -884,6 +884,35 @@ mod tests {
         machine.until("its end is shown", |s| s.this.as_ref().is_some_and(|this| this.forming_since_ms == 0)).await;
     }
 
+    /// The health says why the store writes nothing while it does not, and
+    /// nothing of the store otherwise: a machine whose DATA is full holds
+    /// its epoch's entries back, and an error in the service's own log was
+    /// all that said so.
+    #[tokio::test]
+    async fn the_service_says_in_its_health_why_its_store_writes_nothing() {
+        use crate::driver::{Ask, Input};
+        use embra_swarm::proto::swarm_service_server::SwarmService;
+        let (_says, heard) = watch::channel(None);
+        let (inputs, mut asked) = mpsc::channel(8);
+        let service = crate::service::Service::new(inputs, heard);
+        let fault = Arc::new(std::sync::Mutex::new(None::<String>));
+        let told = fault.clone();
+        tokio::spawn(async move {
+            while let Some(input) = asked.recv().await {
+                match input {
+                    Input::Ask(Ask::Status { reply }) => drop(reply.send(embra_swarm::proto::Snapshot::default())),
+                    Input::Ask(Ask::Store { reply }) => drop(reply.send(told.lock().unwrap().clone())),
+                    _ => {}
+                }
+            }
+        });
+        let request = || tonic::Request::new(embra_common::proto::common::HealthCheckRequest {});
+        assert!(!service.health_check(request()).await.unwrap().into_inner().details.contains_key("store"), "a store that writes says nothing");
+        *fault.lock().unwrap() = Some("DATA is full: the swarm stores no more entries until there is room".to_string());
+        let details = service.health_check(request()).await.unwrap().into_inner().details;
+        assert_eq!(details.get("store").map(String::as_str), Some("DATA is full: the swarm stores no more entries until there is room"));
+    }
+
     /// The health check carries what mDNS's responder says of itself and the
     /// name it answers to, with the swarm on or off.
     #[tokio::test]

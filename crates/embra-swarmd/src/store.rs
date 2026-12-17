@@ -23,10 +23,13 @@
 //!
 //! An entry is written and synced before the service says it holds it:
 //! nothing of an own entry leaves the machine before that, and a head a
-//! pulse names is on disk. A whole file is written beside its place,
-//! synced and renamed. At a start a last record that was cut off is
-//! dropped; that is the only place a log is ever made shorter. No key is
-//! ever written here.
+//! pulse names is on disk. An entry's number is its place in its author's
+//! log: it is written there or not at all, never behind a record it does
+//! not follow. A whole file is written beside its place, synced and
+//! renamed. A log is made shorter in two places and no other: at a start a
+//! last record that was cut off is dropped, and what lies past the place
+//! an entry is written at is cut (records a start read and did not take,
+//! the rest of a write that failed). No key is ever written here.
 //!
 //! The logs are the machine's own, like a backup or a model file: they
 //! are in no snapshot of the OS, since a snapshot goes back in time and a
@@ -108,16 +111,15 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Reads a log: its entries in order, and where its last whole record
-/// ends.
-fn read_log(path: &Path) -> io::Result<(Vec<Envelope>, u64)> {
+/// Reads a log: its entries in order, and where each whole record ends.
+fn read_log(path: &Path) -> io::Result<(Vec<Envelope>, Vec<u64>)> {
     let mut bytes = Vec::new();
     match File::open(path) {
         Ok(mut file) => file.read_to_end(&mut bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(e),
     };
-    let mut entries = Vec::new();
+    let (mut entries, mut ends) = (Vec::new(), Vec::new());
     let mut at = 0usize;
     while bytes.len() - at >= 4 {
         let len = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
@@ -127,8 +129,9 @@ fn read_log(path: &Path) -> io::Result<(Vec<Envelope>, u64)> {
         let Ok(envelope) = Envelope::decode(&bytes[at + 4..at + 4 + len]) else { break };
         entries.push(envelope);
         at += 4 + len;
+        ends.push(at as u64);
     }
-    Ok((entries, at as u64))
+    Ok((entries, ends))
 }
 
 pub struct Store {
@@ -137,7 +140,13 @@ pub struct Store {
     /// are opened.
     epoch: Option<PathBuf>,
     logs: Vec<Option<File>>,
+    /// Where each whole record of each member's log ends, in bytes: the
+    /// place of an entry is the end of the one before it.
+    ends: Vec<Vec<u64>>,
     inbox: Option<File>,
+    /// Whether DATA has room, when a test says so in the disk's place.
+    #[cfg(test)]
+    pub(crate) room: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Store {
@@ -151,7 +160,15 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => write_whole(&format, format!("{FORMAT}\n").as_bytes())?,
             Err(e) => return Err(e.into()),
         }
-        let mut store = Self { root: root.to_path_buf(), epoch: None, logs: Vec::new(), inbox: None };
+        let mut store = Self {
+            root: root.to_path_buf(),
+            epoch: None,
+            logs: Vec::new(),
+            ends: Vec::new(),
+            inbox: None,
+            #[cfg(test)]
+            room: None,
+        };
         let mut stored = Stored::default();
         match fs::read(root.join("pending")) {
             Ok(bytes) => stored.pending = Pending::decode(bytes.as_slice()).ok(),
@@ -184,7 +201,8 @@ impl Store {
         }
         for member in 0..members {
             let path = dir.join("log").join(format!("{member}.log"));
-            let (entries, whole) = read_log(&path)?;
+            let (entries, ends) = read_log(&path)?;
+            let whole = ends.last().copied().unwrap_or(0);
             // A last record that was cut off as the machine stopped: it was
             // never said to be held.
             if fs::metadata(&path).is_ok_and(|meta| meta.len() > whole) {
@@ -193,6 +211,7 @@ impl Store {
                 file.sync_all()?;
             }
             stored.logs.push(entries);
+            store.ends.push(ends);
         }
         if let Ok(bytes) = fs::read(dir.join("inbox")) {
             for record in bytes.as_chunks::<ACK_LEN>().0 {
@@ -217,6 +236,10 @@ impl Store {
 
     /// Whether DATA has room for more.
     pub fn has_room(&self) -> bool {
+        #[cfg(test)]
+        if let Some(room) = &self.room {
+            return room.load(std::sync::atomic::Ordering::SeqCst);
+        }
         free_bytes(&self.root).is_none_or(|free| free >= FREE_RESERVE)
     }
 
@@ -234,6 +257,7 @@ impl Store {
         write_whole(&self.root.join("current"), format!("{name}\n").as_bytes())?;
         remove_if_there(&self.root.join("pending"))?;
         self.logs = (0..charter.members.len()).map(|_| None).collect();
+        self.ends = (0..charter.members.len()).map(|_| Vec::new()).collect();
         self.inbox = None;
         self.epoch = Some(dir);
         Ok(())
@@ -257,6 +281,7 @@ impl Store {
         write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
         write_whole(&self.root.join("taking-back"), format!("{name} {from}\n").as_bytes())?;
         self.logs = (0..charter.members.len()).map(|_| None).collect();
+        self.ends = (0..charter.members.len()).map(|_| Vec::new()).collect();
         self.inbox = None;
         self.epoch = Some(dir);
         Ok(())
@@ -271,25 +296,49 @@ impl Store {
         Ok(File::open(&self.root)?.sync_all()?)
     }
 
-    /// Appends an entry to its author's log and syncs it. `seq` is its
-    /// number, which is its place.
-    pub fn append(&mut self, author: usize, envelope: &Envelope) -> Result<(), StoreError> {
+    /// Writes entry `seq` of `author`'s log at its place and syncs it. An
+    /// entry is the next of its log, or takes the place of what a start
+    /// read there and did not take; an entry past the next one is refused
+    /// and nothing of it is written, since the one before it is missing.
+    /// What lies in the file past the entry's place is cut first: it was
+    /// never said to be held. An entry that could not be written whole is
+    /// cut back to its place, so the same entry can be written again.
+    pub fn append(&mut self, author: usize, seq: u64, envelope: &Envelope) -> Result<(), StoreError> {
         let Some(dir) = &self.epoch else { return Err(StoreError::Corrupt("an entry for no epoch".to_string())) };
-        let Some(slot) = self.logs.get_mut(author) else { return Err(StoreError::Corrupt(format!("an entry of machine {author}, which the charter does not name"))) };
+        let (Some(slot), Some(ends)) = (self.logs.get_mut(author), self.ends.get_mut(author)) else {
+            return Err(StoreError::Corrupt(format!("an entry of machine {author}, which the charter does not name")));
+        };
+        let held = ends.len() as u64;
+        if seq == 0 || seq > held + 1 {
+            return Err(StoreError::Corrupt(format!("entry {seq} of machine {author} is not the next of its log here, which holds {held}: it is not written")));
+        }
+        // Where the entry before it ends.
+        let before = (seq - 1) as usize;
+        let at = if before == 0 { 0 } else { ends[before - 1] };
         let file = match slot {
             Some(file) => file,
-            None => {
-                let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("log").join(format!("{author}.log")))?;
-                file.seek(SeekFrom::End(0))?;
-                slot.insert(file)
-            }
+            None => slot.insert(OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("log").join(format!("{author}.log")))?),
         };
+        ends.truncate(before);
+        if file.metadata()?.len() > at {
+            file.set_len(at)?;
+        }
         let body = envelope.encode_to_vec();
         let mut record = Vec::with_capacity(4 + body.len());
         record.extend_from_slice(&(body.len() as u32).to_le_bytes());
         record.extend_from_slice(&body);
-        file.write_all(&record)?;
-        file.sync_data()?;
+        let written = (|| {
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&record)?;
+            file.sync_data()
+        })();
+        if let Err(e) = written {
+            // What reached the file of it is no record: the log ends where
+            // it did. A cut that fails too is made at the next write here.
+            let _ = file.set_len(at).and_then(|()| file.sync_data());
+            return Err(e.into());
+        }
+        ends.push(at + record.len() as u64);
         Ok(())
     }
 
@@ -337,6 +386,7 @@ impl Store {
     /// stays, as the record.
     pub fn close(&mut self) -> Result<(), StoreError> {
         self.logs.clear();
+        self.ends.clear();
         self.inbox = None;
         self.epoch = None;
         remove_if_there(&self.root.join("current"))?;
@@ -433,16 +483,16 @@ mod tests {
         let sealed = sealed_of(0xab, 3);
         store.seal(&sealed).unwrap();
         for n in 1..=3u8 {
-            store.append(0, &entry(n, 100 * usize::from(n))).unwrap();
+            store.append(0, u64::from(n), &entry(n, 100 * usize::from(n))).unwrap();
         }
-        store.append(2, &entry(9, 70_000)).unwrap();
+        store.append(2, 1, &entry(9, 70_000)).unwrap();
         store.acked(EntryRef { author: 0, seq: 2 }).unwrap();
         store.acked(EntryRef { author: 2, seq: 1 }).unwrap();
         let reach = vec![PeerEndpoints { member: 1, endpoints: vec![Endpoint { ip: vec![192, 0, 2, 111], scope: 0, port: 3347 }] }];
         store.reach(&reach).unwrap();
         store.settled(1, 7).unwrap();
         store.settled(2, 3).unwrap();
-        assert!(store.append(3, &entry(1, 10)).is_err(), "a machine the charter does not name has no log");
+        assert!(store.append(3, 1, &entry(1, 10)).is_err(), "a machine the charter does not name has no log");
         drop(store);
 
         let (_, stored) = Store::open(&root).unwrap();
@@ -472,7 +522,7 @@ mod tests {
         let (mut store, _) = Store::open(&root).unwrap();
         let sealed = sealed_of(0xbe, 3);
         store.seal_again(&sealed, 1).unwrap();
-        store.append(2, &entry(4, 80)).unwrap();
+        store.append(2, 1, &entry(4, 80)).unwrap();
         drop(store);
         assert!(!root.join("current").exists(), "not this machine's epoch yet");
         assert_eq!(fs::read_to_string(root.join("taking-back")).unwrap(), format!("{} 1\n", "be".repeat(16)));
@@ -546,8 +596,8 @@ mod tests {
         let root = scratch("cut");
         let (mut store, _) = Store::open(&root).unwrap();
         store.seal(&sealed_of(1, 2)).unwrap();
-        store.append(1, &entry(1, 50)).unwrap();
-        store.append(1, &entry(2, 60)).unwrap();
+        store.append(1, 1, &entry(1, 50)).unwrap();
+        store.append(1, 2, &entry(2, 60)).unwrap();
         drop(store);
         let log = root.join("01".repeat(16)).join("log/1.log");
         let whole = fs::metadata(&log).unwrap().len();
@@ -562,11 +612,70 @@ mod tests {
             assert_eq!(fs::metadata(&log).unwrap().len(), whole);
             // The log goes on where its last whole record ends.
             if cut == 40 {
-                store.append(1, &entry(3, 70)).unwrap();
+                store.append(1, 3, &entry(3, 70)).unwrap();
                 drop(store);
                 assert_eq!(Store::open(&root).unwrap().1.logs[1].len(), 3);
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An entry's number is its place in its author's log, and the store
+    /// writes it there or not at all: an entry past the next one is refused
+    /// and leaves the file as it was. Written behind the last record
+    /// whatever its number, an entry after one that could not be written
+    /// took the missing one's place: the service said it held both, and
+    /// every later start read the log only as far as the hole.
+    #[test]
+    fn an_entry_is_written_at_its_place_and_one_past_the_next_is_refused() {
+        let root = scratch("place");
+        let (mut store, _) = Store::open(&root).unwrap();
+        store.seal(&sealed_of(7, 2)).unwrap();
+        store.append(0, 1, &entry(1, 40)).unwrap();
+        store.append(0, 2, &entry(2, 50)).unwrap();
+        let log = root.join("07".repeat(16)).join("log/0.log");
+        let two = fs::metadata(&log).unwrap().len();
+        let refused = store.append(0, 4, &entry(4, 60)).expect_err("the third is missing");
+        assert_eq!(refused.to_string(), "the swarm's directory: entry 4 of machine 0 is not the next of its log here, which holds 2: it is not written");
+        assert_eq!(fs::metadata(&log).unwrap().len(), two, "nothing of it is in the file");
+        assert!(store.append(0, 0, &entry(9, 10)).is_err(), "an entry's number starts at 1");
+        store.append(0, 3, &entry(3, 60)).unwrap();
+        store.append(0, 4, &entry(4, 60)).unwrap();
+        drop(store);
+        assert_eq!(Store::open(&root).unwrap().1.logs[0], [entry(1, 40), entry(2, 50), entry(3, 60), entry(4, 60)]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What lies in a log past the place an entry is written at was never
+    /// this start's: records a start read and did not take (an entry that
+    /// did not verify, with every record behind it), or the rest of a write
+    /// that failed. It is cut when that place is written. Left there, the
+    /// true entry went behind it and no later start read it.
+    #[test]
+    fn what_lies_past_the_place_an_entry_is_written_at_is_cut() {
+        let root = scratch("stale");
+        let (mut store, _) = Store::open(&root).unwrap();
+        store.seal(&sealed_of(8, 2)).unwrap();
+        for n in 1..=3u8 {
+            store.append(1, u64::from(n), &entry(n, 30)).unwrap();
+        }
+        drop(store);
+        // A start that took the first record alone writes the second.
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert_eq!(stored.logs[1].len(), 3);
+        store.append(1, 2, &entry(22, 45)).unwrap();
+        drop(store);
+        assert_eq!(Store::open(&root).unwrap().1.logs[1], [entry(1, 30), entry(22, 45)]);
+
+        // The rest of a write that failed, behind the last whole record.
+        let (mut store, _) = Store::open(&root).unwrap();
+        let log = root.join("08".repeat(16)).join("log/1.log");
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(&[(90u32).to_le_bytes().as_slice(), &[5u8; 20]].concat()).unwrap();
+        drop(file);
+        store.append(1, 3, &entry(33, 20)).unwrap();
+        drop(store);
+        assert_eq!(Store::open(&root).unwrap().1.logs[1], [entry(1, 30), entry(22, 45), entry(33, 20)]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -603,7 +712,7 @@ mod tests {
 
         store.keep(Some(&pending)).unwrap();
         store.seal(&sealed_of(2, 2)).unwrap();
-        store.append(0, &entry(1, 10)).unwrap();
+        store.append(0, 1, &entry(1, 10)).unwrap();
         let (mut again, stored) = Store::open(&root).unwrap();
         assert!(stored.pending.is_none() && stored.sealed.is_some(), "the epoch began: nothing of forming it is kept");
         again.close().unwrap();
@@ -611,7 +720,7 @@ mod tests {
         assert!(stored.sealed.is_none() && stored.logs.is_empty());
         assert!(root.join("02".repeat(16)).join("log/0.log").exists(), "the epoch's directory stays as the record");
         // Nothing is appended for no epoch.
-        assert!(again.append(0, &entry(2, 10)).is_err());
+        assert!(again.append(0, 2, &entry(2, 10)).is_err());
         assert!(again.has_room() || free_bytes(&root).is_some_and(|free| free < FREE_RESERVE));
         let _ = fs::remove_dir_all(&root);
     }
