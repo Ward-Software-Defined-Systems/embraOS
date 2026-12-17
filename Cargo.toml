@@ -37,7 +37,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.34.0-phase2"
+version = "0.35.0-phase2"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/Ward-Software-Defined-Systems/embraOS"
