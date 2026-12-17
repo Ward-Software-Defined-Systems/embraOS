@@ -1,6 +1,6 @@
 # Recommended Models for OpenAI-Compatible Providers
 
-**Status:** The OpenAI-compatible presets (Ollama, LM Studio) are stable since `v0.5.0-phase1`. The models below are operator-vetted as full-toolset-capable (the README header callout lists the same picks); operator-overridable at wizard time.
+**Status:** The OpenAI-compatible presets (Ollama, LM Studio) are stable. The models below are operator-vetted as full-toolset-capable (the README header callout lists the same picks); operator-overridable at wizard time.
 
 The wizard's selector reads `GET /v1/models` from the configured server, so any pulled (Ollama) or loaded (LM Studio) model is selectable regardless of what's listed here.
 
@@ -184,7 +184,7 @@ embraOS's wizard prompts for an optional bearer; supply the same token the serve
 
 ## Operator Override
 
-The list is operator-overridable at wizard time. Switching models post-wizard runs `/provider --setup <ollama|lm_studio>` (Sprint 5 reconfigure flow added in commit `4eb57e9`). The same flow points either preset at any OpenAI-compatible server, local or hosted — vLLM, Together, Fireworks, OpenRouter: enter the base URL without `/v1` and the API key at the Bearer step; https endpoints keep their implicit 443.
+The list is operator-overridable at wizard time. Switching models after the wizard is `/model` (the server's list as a selector) or `/model <name>`; `/provider --setup <ollama|lm_studio>` changes the endpoint and the bearer, and points either preset at any OpenAI-compatible server, local or hosted — vLLM, Together, Fireworks, OpenRouter: enter the base URL without `/v1` and the API key at the Bearer step; https endpoints keep their implicit 443.
 
 ---
 
@@ -241,4 +241,4 @@ See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
 
 ---
 
-*Last updated: 2026-12-16.*
+*Last updated: 2026-12-17.*

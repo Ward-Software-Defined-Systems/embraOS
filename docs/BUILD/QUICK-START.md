@@ -231,7 +231,7 @@ The following apply once the image is built. They are not part of the build pipe
 >
 > On the direct path (`EMBRA_BOOT=direct`) the kernel (`bzImage`) is looked for beside the image first, then in the two default locations, and the initramfs is always `./initramfs.cpio.gz`; the UEFI path loads both from the slot inside the image. The default paths are relative to the current directory — run the script from the repository root.
 
-> **Clean First Boot:** To reset and trigger the Config Wizard again (e.g., to change API key):
+> **Clean First Boot:** To reset and trigger the Config Wizard again (an API key is replaced without it: `/provider --setup <anthropic|gemini|openai>`):
 > ```bash
 > ./scripts/seed-state.sh --wipe state,data       # macOS: ./scripts/seed-state-mac.sh
 > ```
