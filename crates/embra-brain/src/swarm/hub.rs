@@ -24,7 +24,7 @@ use super::budget::HourlyBudget;
 use super::clearance::Checked;
 use super::texts::End;
 use super::view::{Asked, View};
-use super::{MsgId, Off, Pause, Place, Role, Standing, frame, standing_of};
+use super::{MsgId, Off, Pause, Place, Role, Standing, frame, kinds, standing_of};
 use embra_tools_core::swarm as page;
 
 /// The swarm service, as the brain asks it. The loop's implementation is
@@ -1020,6 +1020,9 @@ fn listed(view: &View, entry: &wire::WireEntry) -> Value {
     if !entry.refused.is_empty() {
         row["not_in_effect"] = json!(page::shown(&entry.refused, page::REASON_MAX).text);
     }
+    if let Some(id) = at {
+        row["held_by"] = json!(view.held_by(id));
+    }
     row
 }
 
@@ -1115,6 +1118,13 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
             if row.link() != wire::MemberLink::Out {
                 member["intelligence"] = json!(if row.paused { "paused by its operator" } else { brain });
             }
+            // A member that is not heard says since when: a lost link is no
+            // act of the member's and leaves no record (the swarm tracker's #38).
+            if row.link() == wire::MemberLink::Lost
+                && let Some(at) = said_at(row.seen_ms)
+            {
+                member["last_heard"] = json!(at);
+            }
             member
         })
         .collect();
@@ -1151,7 +1161,8 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
         },
         "members": members,
         "tasks": tasks,
-        "frame": frame::as_json(&view.frame),
+        "frame": frame::as_json(&view.frame, |member| view.name_of(member)),
+        "frame_held_by": frame_held_by(view),
         "built_in_kinds": built_in_kinds(),
         "record_kinds": record_kinds(),
         "messages": newest(&|entry| entry.work && entry.kind != rules::FINDING),
@@ -1165,7 +1176,7 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
 fn comes_with(section: &str) -> &'static [&'static str] {
     match section {
         "epoch" => &["members"],
-        "frame" => &["built_in_kinds", "record_kinds"],
+        "frame" => &["frame_held_by", "built_in_kinds", "record_kinds"],
         _ => &[],
     }
 }
@@ -1206,7 +1217,7 @@ fn record_kinds() -> Vec<Value> {
 /// the frame and not in it, so that a frame copied from `swarm_status`
 /// reads as one.
 fn built_in_kinds() -> Vec<Value> {
-    rules::BUILT_IN
+    let mut kinds: Vec<Value> = rules::BUILT_IN
         .iter()
         .filter(|(_, rule)| rule.class == rules::Class::Work)
         .map(|(name, rule)| {
@@ -1217,7 +1228,37 @@ fn built_in_kinds() -> Vec<Value> {
                 "max_bytes": rule.max_bytes,
             })
         })
-        .collect()
+        .collect();
+    // The leader's two acts it sends with swarm_send, which the service
+    // writes as records of the epoch's own: listed here as well, where the
+    // leader looks for what it may send (the swarm tracker's #5).
+    kinds.push(json!({ "name": kinds::FRAME, "from": "leader", "expects_answer": false, "max_bytes": rules::FRAME_MAX_BYTES, "written_as": rules::RATIFY }));
+    kinds.push(json!({ "name": kinds::DECLARE, "from": "leader", "expects_answer": false, "max_bytes": embra_swarm::node::END_WORDS_MAX, "written_as": rules::DECLARE }));
+    kinds
+}
+
+/// The members whose services hold the frame's version: the entry that
+/// ratified it, read as any entry is (`View::held_by`), and for version 0,
+/// the charter's frame, every member, since each signed it. `None` when
+/// that entry is older than the entries kept. A version takes effect once a
+/// majority holds it, so this is where the majority shows (the swarm
+/// tracker's #55); a version written and not yet held by a majority is a
+/// record in `records` and not yet the frame.
+fn frame_held_by(view: &View) -> Option<Vec<String>> {
+    let version = view.frame.version;
+    if version == 0 {
+        return Some(view.names());
+    }
+    let ratified = view.wire.iter().rev().find(|entry| entry.kind == rules::RATIFY && entry.refused.is_empty() && version_of(entry) == Some(version))?;
+    Some(view.held_by(ratified.at.as_ref().map(MsgId::of)?))
+}
+
+/// The version a ratify's row names: its line begins `frame version N`
+/// (`rules::record_said`).
+fn version_of(entry: &wire::WireEntry) -> Option<u32> {
+    let line = std::str::from_utf8(&entry.preview).ok()?;
+    let digits: String = line.strip_prefix("frame version ")?.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// One message read whole from the service, as `swarm_status` shows it.
@@ -1226,7 +1267,10 @@ pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
     let id = MsgId { author: body.author, seq: body.seq };
     // A record of the epoch's own is no text: what it records is said.
     let record = rules::rule(&view.frame, &body.kind).is_some_and(|rule| rule.class == rules::Class::State);
-    let payload = if record { rules::record_said(&body.kind, &body.payload, None, |member| view.name_of(member)) } else { String::from_utf8_lossy(&body.payload).into_owned() };
+    // A version of the frame is said as the service said it on its row,
+    // which says what the version changed, while that row is kept.
+    let said = || view.entry(id).filter(|_| body.kind == rules::RATIFY).map(|entry| String::from_utf8_lossy(&entry.preview).into_owned());
+    let payload = if record { said().unwrap_or_else(|| rules::record_said(&body.kind, &body.payload, None, |member| view.name_of(member))) } else { String::from_utf8_lossy(&body.payload).into_owned() };
     let text = page::shown_block(&payload, WHOLE_SHOWN);
     let mut row = json!({
         "id": id.to_string(),
@@ -1249,6 +1293,14 @@ pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
     } else if !read.judged {
         row["not_in_effect"] = json!("it is not judged yet");
     }
+    // A version of the frame read whole is that frame, terms with their
+    // meanings: a version's changes are read from the versions themselves.
+    if body.kind == rules::RATIFY
+        && let Ok(ratify) = <wire::Ratify as prost::Message>::decode(body.payload.as_slice())
+    {
+        row["frame"] = frame::as_json(&ratify.frame.unwrap_or_default(), |member| view.name_of(member));
+    }
+    row["held_by"] = json!(view.held_by(id));
     Some(row)
 }
 
@@ -1609,10 +1661,10 @@ mod tests {
             ])
         );
         assert_eq!(all["frame"], json!({"version": 0, "terms": [], "kinds": []}));
-        assert_eq!(all["findings"], json!([{"id": "2.1", "kind": "finding", "from": "cirrus", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "The cold shelf has no index."}]));
+        assert_eq!(all["findings"], json!([{"id": "2.1", "kind": "finding", "from": "cirrus", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "The cold shelf has no index.", "held_by": []}]));
         let messages = all["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 5, "everything of the work but the finding");
-        assert_eq!(messages[2], json!({"id": "1.2", "kind": "report", "from": "boreas", "to": "atlas", "at": "2027-01-15T08:00:00Z", "body": "K7 has two gaps.", "in_reply_to": "0.3"}));
+        assert_eq!(messages[2], json!({"id": "1.2", "kind": "report", "from": "boreas", "to": "atlas", "at": "2027-01-15T08:00:00Z", "body": "K7 has two gaps.", "in_reply_to": "0.3", "held_by": []}));
 
         // The newest two, oldest first; and one section alone.
         let two = hub.status(Some("messages"), 2, now).unwrap().unwrap();
@@ -1997,8 +2049,8 @@ mod tests {
         assert_eq!(
             all["records"],
             json!([
-                {"id": "0.6", "kind": "ratify", "from": "atlas", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "frame version 1: terms K7; kinds none"},
-                {"id": "0.7", "kind": "ratify", "from": "atlas", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "frame version 2: terms K7, K8", "cut": "the record is said in 4000 bytes: swarm_status with this id shows it whole"}
+                {"id": "0.6", "kind": "ratify", "from": "atlas", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "frame version 1: terms K7; kinds none", "held_by": []},
+                {"id": "0.7", "kind": "ratify", "from": "atlas", "to": "all", "at": "2027-01-15T08:00:00Z", "body": "frame version 2: terms K7, K8", "cut": "the record is said in 4000 bytes: swarm_status with this id shows it whole", "held_by": []}
             ])
         );
         assert_eq!(all["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["0.3"], "a record is no message");
@@ -2008,6 +2060,8 @@ mod tests {
         let read = wire::ReadEntry { body: Some(body), ..Default::default() };
         let shown = hub.with_view(|view| whole(view, &read)).flatten().unwrap();
         assert_eq!(shown["body"].as_str(), Some("frame version 1: terms K7; kinds none"), "the frame it set, not its bytes");
+        // Read whole, a version of the frame is that frame, meanings and all.
+        assert_eq!(shown["frame"], json!({"version": 1, "terms": [{"term": "K7", "meaning": "m", "by": "atlas"}], "kinds": []}));
     }
 
     /// The kinds of the epoch's own records stand in the status beside the
@@ -2077,8 +2131,9 @@ mod tests {
         assert_eq!(keys(&epoch), ["epoch", "members"]);
         assert_eq!(epoch["members"].as_array().unwrap().iter().map(|member| member["name"].as_str().unwrap()).collect::<Vec<_>>(), ["atlas", "boreas", "cirrus"]);
         let frame = hub.status(Some("frame"), 20, now).unwrap().unwrap();
-        assert_eq!(keys(&frame), ["built_in_kinds", "frame", "record_kinds"]);
+        assert_eq!(keys(&frame), ["built_in_kinds", "frame", "frame_held_by", "record_kinds"]);
         assert_eq!(frame["frame"], json!({"version": 0, "terms": [], "kinds": []}));
+        assert_eq!(frame["frame_held_by"], json!(["atlas", "boreas", "cirrus"]), "version 0 is the charter's, which every member signed");
         let kind = |name: &str, from: &str, expects_answer: bool, max_bytes: usize| json!({"name": name, "from": from, "expects_answer": expects_answer, "max_bytes": max_bytes});
         assert_eq!(
             frame["built_in_kinds"],
@@ -2091,12 +2146,51 @@ mod tests {
                 kind("decline", "any", false, 16 << 10),
                 kind("finding", "any", false, 64 << 10),
                 kind("propose", "any", false, 8 << 10),
+                // The leader's two acts, written as records of the epoch's own (the swarm tracker's #5).
+                json!({"name": "frame", "from": "leader", "expects_answer": false, "max_bytes": 8 << 10, "written_as": "ratify"}),
+                json!({"name": "declare", "from": "leader", "expects_answer": false, "max_bytes": 8 << 10, "written_as": "declare"}),
             ])
         );
         for alone in ["members", "tasks", "messages", "findings", "records"] {
             assert_eq!(keys(&hub.status(Some(alone), 20, now).unwrap().unwrap()), [alone]);
         }
         let all = hub.status(None, 20, now).unwrap().unwrap();
-        assert_eq!(keys(&all), ["built_in_kinds", "epoch", "findings", "frame", "members", "messages", "record_kinds", "records", "tasks"]);
+        assert_eq!(keys(&all), ["built_in_kinds", "epoch", "findings", "frame", "frame_held_by", "members", "messages", "record_kinds", "records", "tasks"]);
+    }
+
+    /// Whom a message was delivered to, and who holds the frame's version,
+    /// are read from how far each member said it holds each member's log:
+    /// a message written is not one delivered (the swarm tracker's #47),
+    /// and a version takes effect once a majority holds it (#55), so a
+    /// version written and held by fewer is a record and not yet the
+    /// frame. A member that is not heard says since when (#38), and the
+    /// frame says whom each term was recorded for (#9).
+    #[test]
+    fn delivery_and_the_frames_holders_are_read_from_how_far_each_member_holds_the_logs() {
+        let (hub, _link) = hub_in_epoch(0);
+        let row = |n: u32, name: &str, link: wire::MemberLink, heads: &[u64], seen_ms: u64| wire::MemberRow { heads: heads.to_vec(), seen_ms, ..member(n, name, n == 0, link) };
+        hub.told(event(11, Change::Member(row(0, "atlas", wire::MemberLink::Own, &[7, 3, 1], 1_800_000_000_100))));
+        hub.told(event(12, Change::Member(row(1, "boreas", wire::MemberLink::Up, &[5, 3, 0], 1_800_000_000_100))));
+        hub.told(event(13, Change::Member(row(2, "cirrus", wire::MemberLink::Lost, &[6, 2, 1], 1_800_000_000_000))));
+        let mut ratified = entry(0, 6, "ratify", &[], None, "frame version 1 (terms added: K7): terms K7; kinds none");
+        ratified.work = false;
+        let mut written = entry(0, 7, "ratify", &[], None, "frame version 2 (terms added: shelf): terms K7, shelf; kinds none");
+        written.work = false;
+        for (seq, change) in [(14, entry(1, 3, "finding", &[], None, "The cold shelf has no index.")), (15, ratified), (16, written)] {
+            hub.told(event(seq, Change::Entry(change)));
+        }
+        hub.told(event(17, Change::Frame(wire::Frame { version: 1, terms: vec![wire::FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 1 }], kinds: Vec::new() })));
+
+        let all = hub.status(None, 20, Instant::now()).unwrap().unwrap();
+        assert_eq!(all["findings"][0]["held_by"], json!(["atlas", "boreas"]), "cirrus holds boreas's log to 1.2");
+        let held: Vec<(&str, &Value)> = all["records"].as_array().unwrap().iter().map(|row| (row["id"].as_str().unwrap(), &row["held_by"])).collect();
+        assert_eq!(held, [("0.6", &json!(["atlas", "cirrus"])), ("0.7", &json!(["atlas"]))], "version 2 is written and held by the leader alone");
+        assert_eq!((all["frame"]["version"].as_u64(), &all["frame_held_by"]), (Some(1), &json!(["atlas", "cirrus"])), "the frame is version 1, and who holds it");
+        assert_eq!(all["frame"]["terms"][0]["by"], "boreas", "whom the term was recorded for");
+        assert_eq!(all["members"][2], json!({"name": "cirrus", "role": "member", "state": "not heard", "intelligence": "idle", "last_heard": "2027-01-15T08:00:00Z"}));
+        assert!(all["members"][1].get("last_heard").is_none(), "only a member that is not heard says since when");
+        // The version's ratify, once it is older than the entries kept, is not guessed at.
+        hub.told(event(18, Change::Frame(wire::Frame { version: 9, ..Default::default() })));
+        assert_eq!(hub.status(Some("frame"), 20, Instant::now()).unwrap().unwrap()["frame_held_by"], Value::Null);
     }
 }

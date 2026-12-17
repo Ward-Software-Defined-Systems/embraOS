@@ -176,6 +176,19 @@ impl View {
         self.wire.iter().find(|entry| entry.at.as_ref().map(MsgId::of) == Some(id))
     }
 
+    /// The members whose services hold entry `id`, as far as each said it
+    /// holds the author's log (`MemberRow.heads`; this instance's own row:
+    /// what its service holds). A message written is not one delivered:
+    /// this says to whom it was (the swarm tracker's #47). A member that is
+    /// out of the epoch is not counted.
+    pub(crate) fn held_by(&self, id: MsgId) -> Vec<String> {
+        self.members
+            .iter()
+            .filter(|row| row.link() != wire::MemberLink::Out && row.heads.get(id.author as usize).is_some_and(|head| *head >= id.seq))
+            .map(|row| row.name.clone())
+            .collect()
+    }
+
     /// Whether this instance's own log answers `id` already: an answer, a
     /// report or a decline of its own that names it and is in effect. The
     /// service hands such work to no start again (`Member::answered`); a

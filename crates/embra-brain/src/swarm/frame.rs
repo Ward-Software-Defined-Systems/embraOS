@@ -68,7 +68,18 @@ pub(crate) const SHAPE: &str = r#"A change of the frame is one JSON object: {"te
 /// was, with whom it was recorded for. The error is a sentence that names
 /// what is wrong; nothing is sent then.
 pub(crate) fn read(text: &str, current: Option<&Frame>, by: u32) -> Result<Frame, String> {
-    let draft: Draft = serde_json::from_str(text.trim()).map_err(|e| format!("the frame was not read: {e}. {SHAPE}"))?;
+    let mut value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| format!("the frame was not read: {e}. {SHAPE}"))?;
+    // Whom each term and kind was recorded for, as `swarm_status` shows it:
+    // a frame copied from there reads, and the brain says that of a change
+    // itself (`by`).
+    for list in ["terms", "kinds"] {
+        for item in value.get_mut(list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("by");
+            }
+        }
+    }
+    let draft: Draft = serde_json::from_value(value).map_err(|e| format!("the frame was not read: {e}. {SHAPE}"))?;
     if let (Some(have), Some(against)) = (current, draft.version)
         && against != have.version
     {
@@ -210,16 +221,17 @@ pub(crate) fn render(frame: &Frame) -> String {
 /// The frame as the JSON the intelligence would write for it: what
 /// `swarm_status` and `/swarm frame` show, and what a next version starts
 /// from.
-pub(crate) fn as_json(frame: &Frame) -> serde_json::Value {
+pub(crate) fn as_json(frame: &Frame, name_of: impl Fn(u32) -> String) -> serde_json::Value {
     serde_json::json!({
         "version": frame.version,
-        "terms": frame.terms.iter().map(|t| serde_json::json!({"term": t.term, "meaning": t.meaning})).collect::<Vec<_>>(),
+        "terms": frame.terms.iter().map(|t| serde_json::json!({"term": t.term, "meaning": t.meaning, "by": name_of(t.by)})).collect::<Vec<_>>(),
         "kinds": frame.kinds.iter().map(|k| serde_json::json!({
             "name": k.name,
             "from": if k.may_send == Sender::Leader as i32 { "leader" } else { "any" },
             "expects_answer": k.expects_answer,
             "max_bytes": k.max_bytes,
             "meaning": k.meaning,
+            "by": name_of(k.by),
         })).collect::<Vec<_>>(),
     })
 }
@@ -298,7 +310,7 @@ mod tests {
             "the frame is at version 3, and this change was written against version 2: read the frame again (swarm_status, section frame) and send what changes from it"
         );
         assert!(read(r#"{"version":3,"remove":["ruling"]}"#, Some(&had), 1).is_ok());
-        let mut shown = as_json(&had);
+        let mut shown = as_json(&had, |member| format!("member {member}"));
         shown["terms"].as_array_mut().unwrap().push(serde_json::json!({"term": "shelf", "meaning": "A storage tier."}));
         assert_eq!(read(&shown.to_string(), Some(&had), 1).unwrap().terms.len(), 2, "the frame as shown, with one term more");
     }
@@ -362,11 +374,17 @@ mod tests {
         assert_eq!(shown.matches("</swarm_frame>").count(), 1, "{shown}");
         assert!(!shown.contains("<swarm_work>") && shown.ends_with("</swarm_frame>"), "{shown}");
 
-        // And as the JSON it would be written as: what a next version starts from.
-        let json = as_json(&frame);
+        // And as the JSON it would be written as: what a next version starts
+        // from, with whom each term and kind was recorded for (the swarm
+        // tracker's #9), which a frame copied from it carries back.
+        let json = as_json(&frame, |member| ["atlas", "boreas"][member as usize].to_string());
         assert_eq!(json["version"], 0);
-        assert_eq!(json["kinds"][1], serde_json::json!({"name": "ruling", "from": "leader", "expects_answer": false, "max_bytes": 16384, "meaning": "The leader settles a challenge."}));
+        assert_eq!(json["kinds"][1], serde_json::json!({"name": "ruling", "from": "leader", "expects_answer": false, "max_bytes": 16384, "meaning": "The leader settles a challenge.", "by": "atlas"}));
+        assert_eq!(json["terms"][0]["by"], "atlas");
         let again = serde_json::json!({"terms": json["terms"], "kinds": json["kinds"]}).to_string();
         assert_eq!(rules::numbered_first(read(&again, None, 0).unwrap()), frame, "what is shown reads back as the frame");
+        let had = rules::numbered_first(frame.clone());
+        let copied = read(&json.to_string(), Some(&had), 1).unwrap_err();
+        assert!(copied.starts_with("the frame would not change"), "a copy with its `by` reads, and changes nothing: {copied}");
     }
 }
