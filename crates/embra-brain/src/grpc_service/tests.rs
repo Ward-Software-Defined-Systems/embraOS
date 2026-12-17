@@ -2977,6 +2977,7 @@ mod terminal_outcome_tests {
         assert!(msg.contains("refusal, category: cyber"), "{msg}");
         assert!(msg.contains("Request declined by safety classifier."), "{msg}");
         assert!(msg.contains("No fallback model was used."), "{msg}");
+        assert!(!msg.contains(".."), "an explanation's own full stop is not doubled: {msg}");
     }
 
     #[test]

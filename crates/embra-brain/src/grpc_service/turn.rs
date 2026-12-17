@@ -2607,7 +2607,9 @@ pub(super) fn terminal_outcome_notice(
             msg.push(')');
             if let Some(expl) = stop_details.and_then(|d| d.explanation.as_deref()) {
                 msg.push_str(" — ");
-                msg.push_str(expl);
+                // The sentence goes on after it: a full stop of its own is
+                // not doubled (OpenAI's refusal is a whole sentence).
+                msg.push_str(expl.trim_end().trim_end_matches('.'));
             }
             msg.push_str(". Any partial text above is incomplete. No fallback model was used.");
             Some((SystemMessageType::Error, msg))
