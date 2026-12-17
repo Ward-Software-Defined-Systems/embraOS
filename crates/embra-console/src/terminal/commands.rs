@@ -37,18 +37,19 @@ Turn:
 
 Model:
   /provider                              Show active provider, model, session
-  /provider <anthropic|gemini|ollama|lm_studio|native>
+  /provider <anthropic|gemini|openai|ollama|lm_studio|native>
                                          Switch provider for future turns (native: a model on this machine, experimental)
-  /provider --setup <anthropic|gemini>   Add/replace an API key, then pick the model (multi-turn)
+  /provider --setup <anthropic|gemini|openai>
+                                         Add/replace an API key, then pick the model (multi-turn)
   /provider --setup <ollama|lm_studio>   Reconfigure endpoint, bearer, model (multi-turn)
   /provider --setup native               Pick a native model (experimental); its file is downloaded first when it is not installed
   /model                                 Show the model; Ollama / LM Studio: pick from the server's list; native: from the catalogue
   /model <name>                          Switch the model (next message): opus-5.5|opus-5|opus-4.8|
-                                         fable-5.2|fable-5.1|fable-5, gemini-3.1-pro|gemini-4-carbon,
+                                         fable-5.2|fable-5.1|fable-5, gemini-3.1-pro|gemini-4-carbon, gpt-6.3-astra,
                                          a model the Ollama / LM Studio server lists,
                                          or a native model (experimental): qwen3.5-4b|qwen3.5-9b|qwen3.8-27b|qwen3.8-27b-bf16|inkling-2-mini|qwen4-35b-a3b
   /effort                                Show the active provider's effort level and what is sent
-  /effort <low|medium|high|xhigh|max>    Set effort for the active provider (Anthropic default max; Gemini high; local presets verbatim, model-validated)
+  /effort <low|medium|high|xhigh|max>    Set effort for the active provider (Anthropic default max; Gemini high; OpenAI max; local presets verbatim, model-validated)
   /effort <on|off>                       A native model (experimental): think first, or answer without thinking; Qwen3.8 27B also takes low|medium|xhigh, Qwen4 35B-A3B low|high|xhigh, and Inkling 2 Mini minimal|low|medium|high|xhigh|max (it has no switch: off is its least)
   /effort reset                          Clear the active provider's stored level
   /model-wait                            Show how long embraOS waits while Ollama, LM Studio or a native model sends nothing (default 120 minutes)

@@ -10,6 +10,7 @@
 //! - `ir` (this stage) — neutral IR types.
 //! - `anthropic` (Stage 2) — refactored from `crate::brain`.
 //! - `gemini` (Stages 3–6) — new.
+//! - `openai` — OpenAI's Responses API (`gpt-6.3-astra`).
 
 pub mod anthropic;
 pub mod gateway;
@@ -17,6 +18,7 @@ pub mod gemini;
 pub mod health;
 pub mod image;
 pub mod ir;
+pub mod openai;
 pub mod openai_compat;
 pub mod schema_util;
 pub(crate) mod sse;
@@ -33,6 +35,8 @@ use serde_json::Value as JsonValue;
 pub enum ProviderKind {
     Anthropic,
     Gemini,
+    /// OpenAI's own API (the Responses API), not an OpenAI-compatible server.
+    OpenAi,
     Ollama,
     LmStudio,
     /// A model that runs on this machine (experimental): the model server
@@ -45,6 +49,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
+            ProviderKind::OpenAi => "openai",
             ProviderKind::Ollama => "ollama",
             ProviderKind::LmStudio => "lm_studio",
             ProviderKind::Native => "native",
@@ -55,6 +60,7 @@ impl ProviderKind {
         match s {
             "anthropic" => Some(Self::Anthropic),
             "gemini" => Some(Self::Gemini),
+            "openai" => Some(Self::OpenAi),
             "ollama" => Some(Self::Ollama),
             "lm_studio" => Some(Self::LmStudio),
             "native" => Some(Self::Native),
@@ -67,6 +73,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Anthropic => "Anthropic",
             ProviderKind::Gemini => "Gemini",
+            ProviderKind::OpenAi => "OpenAI",
             ProviderKind::Ollama => "Ollama",
             ProviderKind::LmStudio => "LM Studio",
             ProviderKind::Native => "Native (experimental)",
@@ -74,9 +81,10 @@ impl ProviderKind {
     }
 
     /// Every provider, in the order the lists name them.
-    pub const ALL: [ProviderKind; 5] = [
+    pub const ALL: [ProviderKind; 6] = [
         ProviderKind::Anthropic,
         ProviderKind::Gemini,
+        ProviderKind::OpenAi,
         ProviderKind::Ollama,
         ProviderKind::LmStudio,
         ProviderKind::Native,
@@ -91,14 +99,25 @@ impl ProviderKind {
         match self {
             ProviderKind::Anthropic => Wire::Anthropic,
             ProviderKind::Gemini => Wire::Gemini,
+            ProviderKind::OpenAi => Wire::OpenAi,
             ProviderKind::Ollama => Wire::OpenAiCompat(openai_compat::OpenAiCompatPreset::Ollama),
             ProviderKind::LmStudio => Wire::OpenAiCompat(openai_compat::OpenAiCompatPreset::LmStudio),
             ProviderKind::Native => Wire::OpenAiCompat(openai_compat::OpenAiCompatPreset::Native),
         }
     }
 
+    /// Whether the provider is reached with an API key of the operator's:
+    /// Anthropic, Gemini and OpenAI. A server preset takes a bearer from its
+    /// own setup, and a native model takes none.
+    pub fn keyed(self) -> bool {
+        match self.wire() {
+            Wire::Anthropic | Wire::Gemini | Wire::OpenAi => true,
+            Wire::OpenAiCompat(_) => false,
+        }
+    }
+
     /// The stored names as the end of a sentence: `'anthropic', 'gemini',
-    /// 'ollama', 'lm_studio', or 'native'`.
+    /// 'openai', 'ollama', 'lm_studio', or 'native'`.
     pub fn named_list() -> String {
         let names: Vec<String> = Self::ALL.iter().map(|k| format!("'{}'", k.as_str())).collect();
         match names.split_last() {
@@ -109,12 +128,13 @@ impl ProviderKind {
     }
 }
 
-/// The wire families: Anthropic's, Gemini's, and the OpenAI-compatible one
-/// with the preset that speaks it.
+/// The wire families: Anthropic's, Gemini's, OpenAI's Responses API, and
+/// the OpenAI-compatible one with the preset that speaks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wire {
     Anthropic,
     Gemini,
+    OpenAi,
     OpenAiCompat(openai_compat::OpenAiCompatPreset),
 }
 
@@ -303,11 +323,12 @@ mod tests {
         let place = |kind: ProviderKind| match kind {
             ProviderKind::Anthropic => 0,
             ProviderKind::Gemini => 1,
-            ProviderKind::Ollama => 2,
-            ProviderKind::LmStudio => 3,
-            ProviderKind::Native => 4,
+            ProviderKind::OpenAi => 2,
+            ProviderKind::Ollama => 3,
+            ProviderKind::LmStudio => 4,
+            ProviderKind::Native => 5,
         };
-        assert_eq!(ProviderKind::ALL.len(), 5, "as many as the match above has arms");
+        assert_eq!(ProviderKind::ALL.len(), 6, "as many as the match above has arms");
         let (mut names, mut labels) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for (at, kind) in ProviderKind::ALL.into_iter().enumerate() {
             assert_eq!(place(kind), at, "{kind:?}");
@@ -321,20 +342,24 @@ mod tests {
                     assert_eq!(OpenAiCompatPreset::of(kind), Some(preset));
                     assert!(OpenAiCompatPreset::ALL.contains(&preset), "{preset:?}");
                 }
-                Wire::Anthropic | Wire::Gemini => assert_eq!(OpenAiCompatPreset::of(kind), None, "{kind:?}"),
+                Wire::Anthropic | Wire::Gemini | Wire::OpenAi => assert_eq!(OpenAiCompatPreset::of(kind), None, "{kind:?}"),
             }
         }
         for preset in OpenAiCompatPreset::ALL {
             assert_eq!(preset.as_kind().wire(), Wire::OpenAiCompat(preset));
         }
-        assert_eq!(ProviderKind::from_str("openai"), None);
-        assert_eq!(provider_label("openai"), "openai", "a name that is no provider is shown as stored");
+        assert_eq!(ProviderKind::from_str("mistral"), None);
+        assert_eq!(provider_label("mistral"), "mistral", "a name that is no provider is shown as stored");
+        // OpenAI's own API is a provider of its own, not an OpenAI-compatible preset.
+        assert_eq!(ProviderKind::from_str("openai"), Some(ProviderKind::OpenAi));
+        assert_eq!(ProviderKind::OpenAi.wire(), Wire::OpenAi);
+        assert_eq!(ProviderKind::OpenAi.label(), "OpenAI");
     }
 
     /// The sentence a mistyped provider gets ends with this list.
     #[test]
     fn the_named_list_is_the_stored_names_in_order() {
-        assert_eq!(ProviderKind::named_list(), "'anthropic', 'gemini', 'ollama', 'lm_studio', or 'native'");
+        assert_eq!(ProviderKind::named_list(), "'anthropic', 'gemini', 'openai', 'ollama', 'lm_studio', or 'native'");
         // A native model is a preset, by its own stored name and label.
         assert_eq!(ProviderKind::from_str("native"), Some(ProviderKind::Native));
         assert_eq!(ProviderKind::Native.wire(), Wire::OpenAiCompat(OpenAiCompatPreset::Native));
@@ -475,7 +500,7 @@ mod tests {
         );
     }
 
-    /// A turn's request names the OS on each of the three chat providers:
+    /// A turn's request names the OS on each of the four chat wires:
     /// each takes a long-lived client that starts from the builder which
     /// sets the user agent (`net::builder_with`). The stand-in refuses
     /// every request at once; what is read is how each was asked.
@@ -488,6 +513,7 @@ mod tests {
         let providers: Vec<Box<dyn LlmProvider>> = vec![
             Box::new(anthropic::AnthropicProvider::new("k".into()).with_base_url(server.uri())),
             Box::new(gemini::GeminiProvider::new("k".into()).with_base_url(server.uri())),
+            Box::new(openai::OpenAiProvider::new("sk-k".into()).with_base_url(server.uri())),
             Box::new(openai_compat::OpenAICompatProvider::lm_studio(server.uri(), None, "m".into())),
         ];
         let system = SystemPromptBundle { text: "s".into(), session_name: "main".into() };

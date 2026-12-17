@@ -530,6 +530,8 @@ mod native_loop_tests {
             anthropic_model: None,
             anthropic_effort: None,
             gemini_effort: None,
+            openai_model: None,
+            openai_effort: None,
             embedding_enabled: None,
             embedding_model: None,
             image_provider: None,
@@ -539,6 +541,7 @@ mod native_loop_tests {
             guardian_private_hosts: None,
             anthropic_api_key: None,
             gemini_api_key: None,
+            openai_api_key: None,
             max_tool_iterations: None,
             show_reasoning: None,
             provider_gateway: None,
@@ -799,6 +802,7 @@ mod native_loop_tests {
         for (kind, base) in [
             ("anthropic", "http://gw:4000/anthropic"),
             ("gemini", "http://gw:4000/gemini"),
+            ("openai", "http://gw:4000/openai"),
             ("ollama", "http://gw:4000/ollama"),
             ("lm_studio", "http://gw:4000/lmstudio"),
         ] {
@@ -810,6 +814,7 @@ mod native_loop_tests {
         for (kind, base) in [
             ("anthropic", "https://api.anthropic.com"),
             ("gemini", "https://generativelanguage.googleapis.com"),
+            ("openai", "https://api.openai.com"),
             ("ollama", "http://mac:11434"),
             ("lm_studio", "http://mac:1234"),
         ] {
@@ -842,6 +847,7 @@ mod native_loop_tests {
         let mut cfg = empty_config();
         cfg.anthropic_api_key = Some("sk-a".into());
         cfg.gemini_api_key = Some("g".into());
+        cfg.openai_api_key = Some("sk-o".into());
         cfg.openai_compat.ollama_endpoint = "http://mac:11434".into();
         cfg.openai_compat.ollama_model = "qwen3.8:27b".into();
         cfg.openai_compat.lm_studio_endpoint = "http://mac:1234".into();
@@ -849,6 +855,7 @@ mod native_loop_tests {
         for (kind, direct) in [
             ("anthropic", "https://api.anthropic.com"),
             ("gemini", "https://generativelanguage.googleapis.com"),
+            ("openai", "https://api.openai.com"),
             ("ollama", "http://mac:11434"),
             ("lm_studio", "http://mac:1234"),
         ] {
@@ -862,12 +869,17 @@ mod native_loop_tests {
         for (kind, routed) in [
             ("anthropic", "http://gw:4000/anthropic"),
             ("gemini", "http://gw:4000/gemini"),
+            ("openai", "http://gw:4000/openai"),
             ("ollama", "http://gw:4000/ollama"),
             ("lm_studio", "http://gw:4000/lmstudio"),
         ] {
             cfg.api_provider = kind.to_string();
             assert_eq!(provider_probe_target(&cfg, "").unwrap().endpoint, routed, "{kind} on");
         }
+        // OpenAI's probe asks for its model with its own key.
+        cfg.api_provider = "openai".to_string();
+        let target = provider_probe_target(&cfg, "").unwrap();
+        assert_eq!((target.model.as_str(), target.key.as_str()), ("gpt-6.3-astra", "sk-o"));
         // A preset without a direct endpoint: probed through the gateway
         // while it is on, no target (unconfigured) while it is off.
         cfg.api_provider = "ollama".to_string();
@@ -1977,6 +1989,8 @@ mod reasoning_delta_privacy_tests {
             anthropic_model: None,
             anthropic_effort: None,
             gemini_effort: None,
+            openai_model: None,
+            openai_effort: None,
             embedding_enabled: None,
             embedding_model: None,
             image_provider: None,
@@ -1986,6 +2000,7 @@ mod reasoning_delta_privacy_tests {
             guardian_private_hosts: None,
             anthropic_api_key: None,
             gemini_api_key: None,
+            openai_api_key: None,
             max_tool_iterations: None,
             show_reasoning: None,
             provider_gateway: None,
@@ -2042,6 +2057,8 @@ mod soul_sealed_mode_change_tests {
             anthropic_model: None,
             anthropic_effort: None,
             gemini_effort: None,
+            openai_model: None,
+            openai_effort: None,
             embedding_enabled: None,
             embedding_model: None,
             image_provider: None,
@@ -2051,6 +2068,7 @@ mod soul_sealed_mode_change_tests {
             guardian_private_hosts: None,
             anthropic_api_key: None,
             gemini_api_key: None,
+            openai_api_key: None,
             max_tool_iterations: None,
             show_reasoning: None,
             provider_gateway: None,
@@ -3020,7 +3038,6 @@ mod terminal_outcome_tests {
             assert_eq!(msg, "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought.", "{provider:?}");
         }
         let others = [
-            TurnOutcome::EarlyStop(EarlyStopReason::Refusal),
             TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow),
             TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded),
             TurnOutcome::EarlyStop(EarlyStopReason::CallFailed),
@@ -3031,6 +3048,16 @@ mod terminal_outcome_tests {
             for provider in ProviderKind::ALL {
                 assert_eq!(terminal_outcome_notice(outcome, None, provider), anthropic, "{outcome:?} on {provider:?}");
             }
+        }
+        // A refusal is the same notice, in the name of the provider that
+        // declined (Anthropic's and OpenAI's wires say one).
+        let refusal = TurnOutcome::EarlyStop(EarlyStopReason::Refusal);
+        let (kind, anthropic) = terminal_outcome_notice(refusal, None, ProviderKind::Anthropic).expect("a notice");
+        assert!(anthropic.starts_with("Anthropic declined to complete this response"), "{anthropic}");
+        for provider in ProviderKind::ALL {
+            let (its_kind, said) = terminal_outcome_notice(refusal, None, provider).expect("a notice");
+            assert_eq!(its_kind, kind, "{provider:?}");
+            assert_eq!(said, anthropic.replacen("Anthropic", provider.label(), 1), "{provider:?}");
         }
     }
 

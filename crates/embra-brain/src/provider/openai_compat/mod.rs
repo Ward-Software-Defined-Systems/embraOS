@@ -161,7 +161,7 @@ impl OpenAiCompatPreset {
     pub fn of(kind: ProviderKind) -> Option<Self> {
         match kind.wire() {
             super::Wire::OpenAiCompat(preset) => Some(preset),
-            super::Wire::Anthropic | super::Wire::Gemini => None,
+            super::Wire::Anthropic | super::Wire::Gemini | super::Wire::OpenAi => None,
         }
     }
 }

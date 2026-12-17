@@ -46,7 +46,7 @@ fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_serve
     }
     if let Some(cfg) = cfg {
         set.add("the provider API key", &cfg.api_key);
-        for key in [&cfg.anthropic_api_key, &cfg.gemini_api_key].into_iter().flatten() {
+        for key in [&cfg.anthropic_api_key, &cfg.gemini_api_key, &cfg.openai_api_key].into_iter().flatten() {
             set.add("the provider API key", key);
         }
         if let Some(token) = &cfg.github_token {
@@ -73,6 +73,8 @@ fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_serve
     for (var, kind) in [
         ("GITHUB_TOKEN", "the GitHub token"),
         ("ANTHROPIC_API_KEY", "the provider API key"),
+        ("GEMINI_API_KEY", "the provider API key"),
+        ("OPENAI_API_KEY", "the provider API key"),
         ("EMBRA_OLLAMA_BEARER", "a provider bearer"),
         ("EMBRA_LM_STUDIO_BEARER", "a provider bearer"),
     ] {
@@ -183,6 +185,30 @@ mod tests {
         assert_eq!(set.found_in("Key hf-id-0123:hf-secret-0123456789"), Some("the image key"));
         assert_eq!(set.found_in("secret=hf-secret-0123456789"), Some("the image key"), "the secret half alone");
         assert_eq!(super::collect_with(None, Vec::new(), None, None, Vec::new()).found_in("hf-secret-0123456789"), None);
+    }
+
+    /// Every provider's stored key is hidden from the `get` tool and refused
+    /// in an outbound tool's input. The match names every provider, so a
+    /// provider added with a key of its own has to be placed here.
+    #[test]
+    fn every_providers_key_is_redacted_and_masked() {
+        use crate::provider::ProviderKind;
+        for kind in ProviderKind::ALL.into_iter().filter(|k| k.keyed()) {
+            let mut cfg = config();
+            cfg.api_key = String::new();
+            let value = format!("stand-in-{}-key-0123456789", kind.as_str());
+            match kind {
+                ProviderKind::Anthropic => cfg.anthropic_api_key = Some(value.clone()),
+                ProviderKind::Gemini => cfg.gemini_api_key = Some(value.clone()),
+                ProviderKind::OpenAi => cfg.openai_api_key = Some(value.clone()),
+                ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => unreachable!("{kind:?} takes no key"),
+            }
+            cfg.api_provider = kind.as_str().to_string();
+            assert_eq!(cfg.key_for(kind), Some(value.as_str()), "{kind:?}");
+            let shown = crate::config::redact(serde_json::to_value(&cfg).unwrap()).to_string();
+            assert!(!shown.contains(&value), "{kind:?}'s key is shown by get: {shown}");
+            assert_eq!(collect(Some(&cfg)).found_in(&format!("x {value} y")), Some("the provider API key"), "{kind:?}");
+        }
     }
 
     #[test]

@@ -334,10 +334,10 @@ impl Rig {
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }
     }
 
-    /// The same brain on Anthropic or on Gemini. Both are reached through
-    /// the provider gateway's base URL, which is this rig's server: their
-    /// requests arrive under `/anthropic/` and `/gemini/` (`gateway::base_for`)
-    /// and are answered from the same script.
+    /// The same brain on Anthropic, on Gemini or on OpenAI. Each is reached
+    /// through the provider gateway's base URL, which is this rig's server:
+    /// their requests arrive under `/anthropic/`, `/gemini/` and `/openai/`
+    /// (`gateway::base_for`) and are answered from the same script.
     async fn on(provider: &str) -> Self {
         let rig = Self::new().await;
         {
@@ -345,19 +345,23 @@ impl Rig {
             config["api_provider"] = json!(provider);
             config["api_key"] = json!("sk-scripted");
             config["gemini_api_key"] = json!("g-scripted");
+            config["openai_api_key"] = json!("sk-scripted-openai");
             config["provider_gateway"] = json!({"url": rig.server.uri(), "enabled": true});
         }
         Mock::given(method("POST"))
             // A model call alone: Gemini's cache manager posts elsewhere
             // under the same prefix, and is not the script's to answer.
-            .and(wiremock::matchers::path_regex(r"^/anthropic/v1/messages$|^/gemini/.*:streamGenerateContent$"))
+            .and(wiremock::matchers::path_regex(
+                r"^/anthropic/v1/messages$|^/gemini/.*:streamGenerateContent$|^/openai/v1/responses$",
+            ))
             .respond_with(rig.script.clone())
             .mount(&rig.server)
             .await;
         rig
     }
 
-    /// The model calls that arrived under `prefix` (`/anthropic/`, `/gemini/`).
+    /// The model calls that arrived under `prefix` (`/anthropic/`, `/gemini/`,
+    /// `/openai/`).
     async fn asked_at(&self, prefix: &str) -> Vec<Value> {
         self.server
             .received_requests()
@@ -368,7 +372,9 @@ impl Rig {
                 let path = r.url.path();
                 r.method.as_str() == "POST"
                     && path.starts_with(prefix)
-                    && (path.ends_with("/v1/messages") || path.ends_with(":streamGenerateContent"))
+                    && (path.ends_with("/v1/messages")
+                        || path.ends_with(":streamGenerateContent")
+                        || path.ends_with("/v1/responses"))
             })
             .map(|r| serde_json::from_slice(&r.body).expect("a JSON request"))
             .collect()
@@ -1427,21 +1433,35 @@ fn gemini_says(text: &str, finished: bool) -> ResponseTemplate {
     stream(format!("data: {}\n\n", json!({"candidates": [candidate]})))
 }
 
+/// OpenAI's Responses stream: the text, then, when `finished`, the item and
+/// the response's end.
+fn openai_says(text: &str, finished: bool) -> ResponseTemplate {
+    let item = json!({"type": "message", "id": "msg_t1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}]});
+    let mut events = vec![json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text})];
+    if finished {
+        events.push(json!({"type": "response.output_item.done", "output_index": 0, "item": item}));
+        events.push(json!({"type": "response.completed", "response": {"status": "completed", "output": [item]}}));
+    }
+    stream(events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect::<String>())
+}
+
 fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs.iter().map(|(role, text)| (role.to_string(), text.to_string())).collect()
 }
 
 /// William asked whether the cut turn and `/continue` hold on Anthropic and
-/// on Gemini as on the local presets. The turn loop is one for every
-/// provider; this runs it on each of the two, end to end: a call that is
-/// refused is a cut turn, saved with its marker, and `/continue` sends the
-/// same messages again.
+/// on Gemini as on the local presets; OpenAI joined them. The turn loop is
+/// one for every provider; this runs it on each cloud provider, end to end:
+/// a call that is refused is a cut turn, saved with its marker, and
+/// `/continue` sends the same messages again.
 #[tokio::test]
-async fn on_anthropic_and_on_gemini_a_refused_call_is_a_cut_turn_that_continue_sends_again() {
+async fn on_each_cloud_provider_a_refused_call_is_a_cut_turn_that_continue_sends_again() {
     type Says = fn(&str, bool) -> ResponseTemplate;
-    let cases: [(&str, &str, Says, &str); 2] = [
+    let cases: [(&str, &str, Says, &str); 3] = [
         ("anthropic", "/anthropic/", anthropic_says, "messages"),
         ("gemini", "/gemini/", gemini_says, "contents"),
+        ("openai", "/openai/", openai_says, "input"),
     ];
     for (provider, prefix, says, conversation) in cases {
         let rig = Rig::on(provider).await;
@@ -1477,15 +1497,20 @@ async fn on_anthropic_and_on_gemini_a_refused_call_is_a_cut_turn_that_continue_s
     }
 }
 
-/// The gap on these two providers: a body that ended without the event
-/// that closes a reply (`message_delta` with the stop reason; the chunk
-/// with `finishReason`) was read as a finished turn. It is a cut turn like
-/// the refused call: the text that arrived is kept and marked, the notice
-/// says what happened, and `/continue` sends the call again.
+/// The gap these providers had: a body that ended without the event that
+/// closes a reply (`message_delta` with the stop reason; the chunk with
+/// `finishReason`; `response.completed`) was read as a finished turn. It is
+/// a cut turn like the refused call: the text that arrived is kept and
+/// marked, the notice says what happened, and `/continue` sends the call
+/// again.
 #[tokio::test]
-async fn on_anthropic_and_on_gemini_a_reply_whose_body_just_ends_is_a_cut_turn() {
+async fn on_each_cloud_provider_a_reply_whose_body_just_ends_is_a_cut_turn() {
     type Says = fn(&str, bool) -> ResponseTemplate;
-    let cases: [(&str, &str, Says); 2] = [("anthropic", "/anthropic/", anthropic_says), ("gemini", "/gemini/", gemini_says)];
+    let cases: [(&str, &str, Says); 3] = [
+        ("anthropic", "/anthropic/", anthropic_says),
+        ("gemini", "/gemini/", gemini_says),
+        ("openai", "/openai/", openai_says),
+    ];
     for (provider, prefix, says) in cases {
         let rig = Rig::on(provider).await;
         rig.then(says("The answer is", false)).then(says("The answer is four.", true));

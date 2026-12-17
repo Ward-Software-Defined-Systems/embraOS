@@ -164,10 +164,10 @@ mod tests {
     /// SHA-256 of the whole manifest (Anthropic's equals the pin). Write
     /// it before and after a change and diff the two directories:
     ///
-    /// `EMBRA_MANIFEST_DUMP_DIR=<dir> cargo test -p embra-brain the_three_manifests -- --ignored`
+    /// `EMBRA_MANIFEST_DUMP_DIR=<dir> cargo test -p embra-brain every_wires_manifest -- --ignored`
     #[test]
     #[ignore = "writes files; run by hand for a re-pin proof"]
-    fn the_three_manifests_can_be_written_out_for_a_re_pin_proof() {
+    fn every_wires_manifest_can_be_written_out_for_a_re_pin_proof() {
         let dir = std::env::var("EMBRA_MANIFEST_DUMP_DIR")
             .expect("EMBRA_MANIFEST_DUMP_DIR names the directory to write into");
         std::fs::create_dir_all(&dir).expect("create the dump directory");
@@ -180,6 +180,13 @@ mod tests {
                 crate::provider::gemini::tool_schema::translate(&descriptors)
                     .expect("the Gemini translator accepts every tool"),
                 "/0/functionDeclarations",
+                "/name",
+            ),
+            (
+                "openai",
+                crate::provider::openai::tool_schema::translate(&descriptors)
+                    .expect("the OpenAI translator accepts every tool"),
+                "",
                 "/name",
             ),
             (

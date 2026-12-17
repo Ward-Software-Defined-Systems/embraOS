@@ -110,6 +110,19 @@ pub struct SystemConfig {
     /// bump; one more field on every `SystemConfig` literal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_effort: Option<String>,
+    /// The OpenAI model's API id (`"gpt-6.3-astra"`, the one OpenAI model
+    /// offered). `None` means that default. The brain also honors the
+    /// `EMBRA_OPENAI_MODEL` env var, which takes precedence. Serde-additive
+    /// `Option`: no schema bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_model: Option<String>,
+    /// OpenAI `reasoning.effort` (`"low"|"medium"|"high"|"xhigh"|"max"`,
+    /// every one of Astra's levels), sent as stored. `None` means `"max"`,
+    /// the top of the model's levels. Env `EMBRA_OPENAI_EFFORT` takes
+    /// precedence. Settable via `/effort` while OpenAI is active.
+    /// Serde-additive: no schema bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_effort: Option<String>,
     /// Image-generation backend for the `image_generate` tool (media wave
     /// part 2). `None` (additive default) = Gemini when a Gemini key is
     /// resolvable, else unconfigured. Only `"gemini"` is valid today —
@@ -170,6 +183,12 @@ pub struct SystemConfig {
     pub anthropic_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_api_key: Option<String>,
+    /// OpenAI's key. Unlike the two above it is never mirrored into the
+    /// legacy `api_key`: a release from before OpenAI, booted after a
+    /// rollback, reads that field as Anthropic's key and would send it
+    /// there ([`legacy_mirror_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_api_key: Option<String>,
     /// Maximum tool-use iterations per user turn. Read fresh each turn
     /// at the loop driver's `loaded_config` site; falls back to
     /// `DEFAULT_MAX_TOOL_ITERATIONS` (100) when unset. Settable at
@@ -235,6 +254,8 @@ impl SystemConfig {
             anthropic_model: None,
             anthropic_effort: None,
             gemini_effort: None,
+            openai_model: None,
+            openai_effort: None,
             embedding_enabled: None,
             embedding_model: None,
             image_provider: None,
@@ -244,6 +265,7 @@ impl SystemConfig {
             guardian_private_hosts: None,
             anthropic_api_key: None,
             gemini_api_key: None,
+            openai_api_key: None,
             max_tool_iterations: None,
             show_reasoning: None,
             provider_gateway: None,
@@ -587,6 +609,22 @@ pub(crate) fn write_credential_state(path: &str, contents: &str) -> std::io::Res
     std::fs::rename(&fresh, path)
 }
 
+/// What the legacy `api_key` field (and its STATE file,
+/// `/embra/state/api_key`) holds while `kind` leads: the provider's key for
+/// Anthropic and Gemini, the two that field has always served, and nothing
+/// for any other. A release from before a provider existed reads a stored
+/// provider name it does not know as Anthropic, and takes that field (or,
+/// through embrad, that file) as Anthropic's key: an OpenAI key there would
+/// be sent to api.anthropic.com on every turn and probe of a machine rolled
+/// back to such a release. Guard
+/// `a_swap_to_openai_leaves_no_key_where_an_older_release_looks`.
+pub(crate) fn legacy_mirror_of(kind: ProviderKind, key: &str) -> String {
+    match kind {
+        ProviderKind::Anthropic | ProviderKind::Gemini => key.to_string(),
+        ProviderKind::OpenAi | ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => String::new(),
+    }
+}
+
 impl SystemConfig {
     /// Look up the recorded key for the given provider. Per-provider
     /// fields are preferred; falls back to the legacy `api_key` field
@@ -604,6 +642,8 @@ impl SystemConfig {
                 .as_deref()
                 .or_else(|| (self.api_provider == "gemini").then_some(self.api_key.as_str()))
                 .filter(|s| !s.is_empty()),
+            // Its own field alone: the legacy `api_key` never holds it.
+            ProviderKind::OpenAi => self.openai_api_key.as_deref().filter(|s| !s.is_empty()),
             // OpenAI-compat presets keep their bearer in STATE files only
             // (Stage 5 wiring); never in SystemConfig. `key_for` returns
             // None — callers fall through to env-var lookup. A native model
@@ -619,7 +659,7 @@ impl SystemConfig {
 pub(crate) fn redact(mut doc: serde_json::Value) -> serde_json::Value {
     const REDACTED: &str = "[redacted]";
     if let Some(obj) = doc.as_object_mut() {
-        for key in ["api_key", "anthropic_api_key", "gemini_api_key", "github_token"] {
+        for key in ["api_key", "anthropic_api_key", "gemini_api_key", "openai_api_key", "github_token"] {
             if let Some(v) = obj.get_mut(key)
                 && v.as_str().is_some_and(|s| !s.is_empty())
             {
@@ -667,6 +707,7 @@ const PROVIDER_ANTHROPIC_FABLE51_LABEL: &str = "Anthropic Claude Fable 5.1";
 const PROVIDER_ANTHROPIC_FABLE_LABEL: &str = "Anthropic Claude Fable 5";
 const PROVIDER_GEMINI_LABEL: &str = "Google Gemini 3.1 Pro";
 const PROVIDER_GEMINI_CARBON_LABEL: &str = "Google Gemini 4 Carbon";
+const PROVIDER_OPENAI_ASTRA_LABEL: &str = "OpenAI GPT-6.3 Astra";
 const PROVIDER_OLLAMA_LABEL: &str = "Ollama (OpenAI-compat)";
 const PROVIDER_LM_STUDIO_LABEL: &str = "LM Studio (OpenAI-compat)";
 
@@ -675,7 +716,7 @@ const PROVIDER_LM_STUDIO_LABEL: &str = "LM Studio (OpenAI-compat)";
 /// option pre-selected and does not read `default_value`
 /// (`embra-console` `Selector::new`), so the label of the default model
 /// must stay first.
-pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 10] = [
+pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 11] = [
     PROVIDER_ANTHROPIC_OPUS5_LABEL,
     PROVIDER_ANTHROPIC_OPUS55_LABEL,
     PROVIDER_ANTHROPIC_OPUS48_LABEL,
@@ -684,13 +725,15 @@ pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 10] = [
     PROVIDER_ANTHROPIC_FABLE_LABEL,
     PROVIDER_GEMINI_LABEL,
     PROVIDER_GEMINI_CARBON_LABEL,
+    PROVIDER_OPENAI_ASTRA_LABEL,
     PROVIDER_OLLAMA_LABEL,
     PROVIDER_LM_STUDIO_LABEL,
 ];
 
-/// The Anthropic and the Gemini labels, in wizard order: the options of
-/// the model step that ends `/provider --setup <anthropic|gemini>`. A
-/// test keeps them equal to the wizard's own.
+/// The Anthropic, the Gemini and the OpenAI labels, in wizard order: the
+/// options of the model step that ends
+/// `/provider --setup <anthropic|gemini|openai>`. A test keeps them equal
+/// to the wizard's own.
 pub(crate) const ANTHROPIC_WIZARD_LABELS: [&str; 6] = [
     PROVIDER_ANTHROPIC_OPUS5_LABEL,
     PROVIDER_ANTHROPIC_OPUS55_LABEL,
@@ -701,10 +744,12 @@ pub(crate) const ANTHROPIC_WIZARD_LABELS: [&str; 6] = [
 ];
 pub(crate) const GEMINI_WIZARD_LABELS: [&str; 2] =
     [PROVIDER_GEMINI_LABEL, PROVIDER_GEMINI_CARBON_LABEL];
+pub(crate) const OPENAI_WIZARD_LABELS: [&str; 1] = [PROVIDER_OPENAI_ASTRA_LABEL];
 
 fn provider_from_label(label: &str) -> ProviderKind {
     match label {
         PROVIDER_GEMINI_LABEL | PROVIDER_GEMINI_CARBON_LABEL => ProviderKind::Gemini,
+        PROVIDER_OPENAI_ASTRA_LABEL => ProviderKind::OpenAi,
         PROVIDER_OLLAMA_LABEL => ProviderKind::Ollama,
         PROVIDER_LM_STUDIO_LABEL => ProviderKind::LmStudio,
         // All Anthropic labels map here; the chosen model is captured
@@ -741,6 +786,16 @@ pub(crate) fn gemini_model_from_label(label: &str) -> Option<String> {
     match label {
         PROVIDER_GEMINI_LABEL => Some("gemini-3.1-pro".to_string()),
         PROVIDER_GEMINI_CARBON_LABEL => Some("gemini-4-carbon".to_string()),
+        _ => None,
+    }
+}
+
+/// Which OpenAI model a label implies, as the id persisted to
+/// `SystemConfig.openai_model`. Like the others, the label seeds its model
+/// explicitly. Other labels yield `None`.
+pub(crate) fn openai_model_from_label(label: &str) -> Option<String> {
+    match label {
+        PROVIDER_OPENAI_ASTRA_LABEL => Some(crate::provider::openai::DEFAULT_MODEL.to_string()),
         _ => None,
     }
 }
@@ -885,6 +940,23 @@ async fn validate_api_key_for(
                 .validate_key(key)
                 .await
         }
+        ProviderKind::OpenAi => {
+            // The provider refuses the same keys without a word; here the
+            // operator is told which shape was expected.
+            if !crate::provider::openai::key_shape_ok(key) {
+                return ApiKeyCheck::Invalid(
+                    "An OpenAI API key starts with 'sk-' (a key that starts with 'sk-ant-' is Anthropic's).".into(),
+                );
+            }
+            crate::provider::openai::OpenAiProvider::new(String::new())
+                .with_base_url(crate::provider::gateway::base_for(
+                    gateway,
+                    ProviderKind::OpenAi,
+                    crate::provider::openai::DIRECT_BASE,
+                ))
+                .validate_key(key)
+                .await
+        }
         // OpenAI-compat presets validate via endpoint+bearer probe in the
         // wizard's Stage 4 flow, not via this api-key path. This arm is
         // unreachable from the current 2-way wizard but kept for
@@ -903,6 +975,9 @@ async fn validate_api_key_for(
         (ValidationResult::InvalidKey, ProviderKind::Gemini) => ApiKeyCheck::Invalid(
             "Invalid Gemini API key — check the key and try again.".into(),
         ),
+        (ValidationResult::InvalidKey, ProviderKind::OpenAi) => ApiKeyCheck::Invalid(
+            "Invalid OpenAI API key — check the key and try again.".into(),
+        ),
         (ValidationResult::InvalidKey, ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native) => {
             ApiKeyCheck::Invalid("OpenAI-compat bearer rejected.".into())
         }
@@ -912,6 +987,10 @@ async fn validate_api_key_for(
         (ValidationResult::Forbidden, ProviderKind::Gemini) => ApiKeyCheck::Invalid(
             "Forbidden — likely missing billing on the Gemini API. \
              Verify at aistudio.google.com — Gemini 3.1 Pro and Gemini 4 Carbon require a billed (paid-tier) account."
+                .into(),
+        ),
+        (ValidationResult::Forbidden, ProviderKind::OpenAi) => ApiKeyCheck::Invalid(
+            "OpenAI refused the key (403). Check that it is active and that its project may use the model, then try again."
                 .into(),
         ),
         (ValidationResult::Forbidden, ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native) => {
@@ -1077,23 +1156,27 @@ pub(crate) async fn run_config_wizard_with(
         Some(_) => ProviderKind::Native,
         None => provider_from_label(&provider_choice),
     };
-    // Whether the provider is reached with an API key: Anthropic and Gemini.
-    // A server preset has its bearer from its sub-flow, a native model none.
+    // Whether the provider is reached with an API key: Anthropic, Gemini and
+    // OpenAI. A server preset has its bearer from its sub-flow, a native
+    // model none.
     let keyed = match provider_kind.wire() {
-        Wire::Anthropic | Wire::Gemini => true,
+        Wire::Anthropic | Wire::Gemini | Wire::OpenAi => true,
         Wire::OpenAiCompat(_) => false,
     };
     // Capture the chosen Anthropic model for the Anthropic path; persisted
     // below as `SystemConfig.anthropic_model`.
     let anthropic_model = anthropic_model_from_label(&provider_choice);
-    // And the Gemini model for the Gemini path (`SystemConfig.gemini_model`).
+    // And the Gemini model for the Gemini path (`SystemConfig.gemini_model`),
+    // and the OpenAI model for OpenAI's (`SystemConfig.openai_model`).
     let gemini_model = gemini_model_from_label(&provider_choice);
+    let openai_model = openai_model_from_label(&provider_choice);
     info!(
         "Config wizard: provider = {}{}",
         provider_kind.as_str(),
         anthropic_model
             .as_deref()
             .or(gemini_model.as_deref())
+            .or(openai_model.as_deref())
             .map(|m| format!(" ({m})"))
             .unwrap_or_default()
     );
@@ -1113,7 +1196,7 @@ pub(crate) async fn run_config_wizard_with(
             )
             .await?,
         ),
-        Wire::Anthropic | Wire::Gemini => None,
+        Wire::Anthropic | Wire::Gemini | Wire::OpenAi => None,
     };
 
     // Honor an env-var of the wrong shape with a clear info message
@@ -1121,25 +1204,27 @@ pub(crate) async fn run_config_wizard_with(
     let env_var_name = match provider_kind {
         ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
         ProviderKind::Gemini => "GEMINI_API_KEY",
+        ProviderKind::OpenAi => "OPENAI_API_KEY",
         ProviderKind::Ollama => "EMBRA_OLLAMA_BEARER",
         ProviderKind::LmStudio => "EMBRA_LM_STUDIO_BEARER",
         // No key and no bearer; unused on this path, as the presets' are.
         ProviderKind::Native => "",
     };
-    let other_env_name = match provider_kind {
-        ProviderKind::Anthropic => "GEMINI_API_KEY",
-        ProviderKind::Gemini => "ANTHROPIC_API_KEY",
-        // For OpenAI-compat presets there isn't a single "the other"
-        // env var (the wizard 4-way flow handles its own prompts).
-        // Use the cross-preset alternative as the placeholder.
-        ProviderKind::Ollama => "EMBRA_LM_STUDIO_BEARER",
-        ProviderKind::LmStudio => "EMBRA_OLLAMA_BEARER",
-        ProviderKind::Native => "",
+    // The other keyed providers' variables: one set while this provider was
+    // chosen is said to be ignored.
+    let other_env_names: &[&str] = match provider_kind {
+        ProviderKind::Anthropic => &["GEMINI_API_KEY", "OPENAI_API_KEY"],
+        ProviderKind::Gemini => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+        ProviderKind::OpenAi => &["ANTHROPIC_API_KEY", "GEMINI_API_KEY"],
+        // The presets gather their credential through prompts.
+        ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => &[],
     };
     // Skip env-var "other" warning for OpenAI-compat — bearer flow
     // already gathered the relevant credential via prompts.
-    if keyed && std::env::var(other_env_name).map(|v| !v.is_empty()).unwrap_or(false)
-    {
+    for other_env_name in other_env_names {
+        if !keyed || !std::env::var(other_env_name).map(|v| !v.is_empty()).unwrap_or(false) {
+            continue;
+        }
         let _ = tx.send(Ok(ConversationResponse {
             response_type: Some(conversation_response::ResponseType::System(
                 SystemMessage {
@@ -1168,6 +1253,7 @@ pub(crate) async fn run_config_wizard_with(
                     let prompt_text = match provider_kind {
                         ProviderKind::Anthropic => "Enter your Anthropic API key:",
                         ProviderKind::Gemini => "Enter your Gemini API key:",
+                        ProviderKind::OpenAi => "Enter your OpenAI API key:",
                         // OpenAI-compat presets are handled via the
                         // sub-flow above and never reach this prompt.
                         // Arms exist for exhaustive-match completeness.
@@ -1309,15 +1395,17 @@ pub(crate) async fn run_config_wizard_with(
         return Box::pin(run_config_wizard_with(tx, response_rx, db, native_env, native_jobs, license, login)).await;
     }
 
-    // Save config — populate the legacy api_key (active provider's
-    // key) AND the matching per-provider field so post-v10 reads
-    // resolve correctly.
-    let (anthropic_api_key, gemini_api_key) = match provider_kind {
-        ProviderKind::Anthropic => (Some(api_key.clone()), None),
-        ProviderKind::Gemini => (None, Some(api_key.clone())),
-        // OpenAI-compat presets don't populate either api_key field;
-        // bearer goes to STATE only (Stage 5 wiring).
-        ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => (None, None),
+    // Save config — the matching per-provider field, and the legacy api_key
+    // as `legacy_mirror_of` says (the key for Anthropic and Gemini, nothing
+    // for OpenAI) so post-v10 reads resolve correctly and no older release
+    // is handed OpenAI's key.
+    let (anthropic_api_key, gemini_api_key, openai_api_key) = match provider_kind {
+        ProviderKind::Anthropic => (Some(api_key.clone()), None, None),
+        ProviderKind::Gemini => (None, Some(api_key.clone()), None),
+        ProviderKind::OpenAi => (None, None, Some(api_key.clone())),
+        // OpenAI-compat presets don't populate an api_key field; bearer
+        // goes to STATE only (Stage 5 wiring).
+        ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => (None, None, None),
     };
     // Populate OpenAI-compat fields per preset when the sub-flow ran.
     let mut openai_compat = OpenAiCompatConfig::default();
@@ -1331,7 +1419,7 @@ pub(crate) async fn run_config_wizard_with(
     }
     let config = SystemConfig {
         name,
-        api_key,
+        api_key: legacy_mirror_of(provider_kind, &api_key),
         timezone,
         deployment_mode: DEPLOYMENT_MODE.into(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -1348,6 +1436,8 @@ pub(crate) async fn run_config_wizard_with(
         anthropic_model,
         anthropic_effort: None,
         gemini_effort: None,
+        openai_model,
+        openai_effort: None,
         embedding_enabled: None,
         embedding_model: None,
         image_provider: None,
@@ -1357,6 +1447,7 @@ pub(crate) async fn run_config_wizard_with(
         guardian_private_hosts: None,
         anthropic_api_key,
         gemini_api_key,
+        openai_api_key,
         max_tool_iterations: None,
         show_reasoning: None,
         provider_gateway: gateway.map(|(g, _)| g),
@@ -1380,9 +1471,10 @@ pub(crate) async fn run_config_wizard_with(
         info!("Timezone written to {} ({})", tz_path, &config.timezone);
     }
 
-    // Also write API key to STATE partition so embrad can pass it on
-    // subsequent boots — only for Anthropic/Gemini (OpenAI-compat
+    // Also write the legacy key file on the STATE partition, which embrad
+    // and older releases read — for a keyed provider only (OpenAI-compat
     // bearer is written separately below at /embra/state/bearer_<preset>).
+    // It holds what the legacy field holds: empty while OpenAI leads.
     // Mode 0600 per Locked Decision #8 (Sprint 5 retroactive fix to
     // existing api_key writes that previously used default umask).
     if keyed {
@@ -1435,12 +1527,13 @@ pub(crate) async fn run_config_wizard_with(
         let per_provider_state_path = match provider_kind {
             ProviderKind::Anthropic => "/embra/state/api_key_anthropic",
             ProviderKind::Gemini => "/embra/state/api_key_gemini",
+            ProviderKind::OpenAi => "/embra/state/api_key_openai",
             // Unreachable: gated by `openai_compat_setup.is_none()`.
             ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => unreachable!(
                 "openai_compat presets bypass legacy per-provider api_key path"
             ),
         };
-        if let Err(e) = write_credential_state(per_provider_state_path, &config.api_key) {
+        if let Err(e) = write_credential_state(per_provider_state_path, config.key_for(provider_kind).unwrap_or("")) {
             tracing::warn!(
                 "Could not write per-provider key to {}: {}",
                 per_provider_state_path,
@@ -1492,6 +1585,11 @@ pub(crate) fn stored_model_display(provider: &str, config: &SystemConfig) -> Str
                 .filter(|s| !s.is_empty())
                 .unwrap_or(crate::provider::gemini::DEFAULT_MODEL),
         ),
+        Some(Wire::OpenAi) => config
+            .openai_model
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::provider::openai::DEFAULT_MODEL.to_string()),
         Some(Wire::OpenAiCompat(preset)) => preset_model_display(preset, &config.openai_compat),
         // Anthropic, and a stored name that is no provider, which reads as
         // Anthropic everywhere: the model the operator chose (every
@@ -1647,6 +1745,8 @@ pub(crate) mod tests_support {
             anthropic_model: None,
             anthropic_effort: None,
             gemini_effort: None,
+            openai_model: None,
+            openai_effort: None,
             embedding_enabled: None,
             embedding_model: None,
             image_provider: None,
@@ -1656,6 +1756,7 @@ pub(crate) mod tests_support {
             guardian_private_hosts: None,
             anthropic_api_key: None,
             gemini_api_key: None,
+            openai_api_key: None,
             max_tool_iterations: None,
             show_reasoning: None,
             provider_gateway: None,
@@ -1792,21 +1893,32 @@ mod gateway_key_check_tests {
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/openai/v1/models"))
+            .and(header("authorization", "Bearer sk-o-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
         let gateway = ProviderGateway {
             url: server.uri(),
             enabled: true,
         };
         assert!(check_api_key(ProviderKind::Anthropic, "sk-test", Some(&gateway)).await.is_ok());
         assert!(check_api_key(ProviderKind::Gemini, "g-test", Some(&gateway)).await.is_ok());
+        assert!(check_api_key(ProviderKind::OpenAi, "sk-o-test", Some(&gateway)).await.is_ok());
+        // A key of Anthropic's shape is refused for OpenAI before anything is sent.
+        let refused = check_api_key(ProviderKind::OpenAi, "sk-ant-api03-x", Some(&gateway)).await.unwrap_err();
+        assert!(refused.contains("Anthropic's"), "{refused}");
         // Off, the same check goes to the provider's own host: a key the
         // mock never saw is not reported valid by it.
         let off = ProviderGateway {
             url: server.uri(),
             enabled: false,
         };
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
         assert!(check_api_key(ProviderKind::Anthropic, "", Some(&off)).await.is_err());
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 }
 
@@ -2256,13 +2368,53 @@ mod anthropic_effort_serde_tests {
 
 #[cfg(test)]
 mod redact_tests {
-    use super::{key_summary, redact};
+    use super::{key_summary, legacy_mirror_of, redact};
+    use crate::provider::ProviderKind;
+
+    /// While OpenAI leads, the legacy key field and its file hold nothing: a
+    /// release from before OpenAI reads them as Anthropic's key and would
+    /// send OpenAI's to Anthropic. Anthropic and Gemini keep theirs there,
+    /// and a preset, which takes no key, writes none. The two writers of
+    /// the field, the swap and the wizard, go through `legacy_mirror_of`.
+    #[test]
+    fn a_swap_to_openai_leaves_no_key_where_an_older_release_looks() {
+        for kind in ProviderKind::ALL {
+            let mirrored = legacy_mirror_of(kind, "stand-in-key");
+            match kind {
+                ProviderKind::Anthropic | ProviderKind::Gemini => assert_eq!(mirrored, "stand-in-key", "{kind:?}"),
+                ProviderKind::OpenAi | ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => {
+                    assert_eq!(mirrored, "", "{kind:?}")
+                }
+            }
+        }
+        let swap = include_str!("../grpc_service/provider_setup.rs");
+        assert!(swap.contains("cfg.api_key = config::legacy_mirror_of(target, &target_key);"), "the swap");
+        assert!(
+            swap.contains(r#"config::write_credential_state("/embra/state/api_key", &cfg.api_key);"#),
+            "the swap's file holds what the field holds"
+        );
+        assert_eq!(swap.matches("cfg.api_key =").count(), 1, "one writer of the field in the swap's file");
+        let wizard = include_str!("mod.rs");
+        assert!(wizard.contains("api_key: legacy_mirror_of(provider_kind, &api_key),"), "the wizard");
+        assert!(
+            wizard.contains("write_credential_state(per_provider_state_path, config.key_for(provider_kind).unwrap_or(\"\"))"),
+            "the wizard's own file holds the provider's key, not the mirror"
+        );
+        // OpenAI's key is read from its own field alone.
+        let mut cfg = super::tests_support::minimal_cfg();
+        cfg.api_provider = "openai".into();
+        cfg.api_key = "sk-left-behind".into();
+        assert_eq!(cfg.key_for(ProviderKind::OpenAi), None, "never the legacy field");
+        cfg.openai_api_key = Some("sk-its-own".into());
+        assert_eq!(cfg.key_for(ProviderKind::OpenAi), Some("sk-its-own"));
+    }
 
     #[test]
     fn redact_replaces_the_credential_fields_and_keeps_the_rest() {
         let doc = serde_json::json!({
             "name": "Embra", "api_provider": "gemini", "api_key": "sk-0123456789",
-            "anthropic_api_key": "", "gemini_api_key": "AIza0123456789", "github_token": "ghp_0123456789",
+            "anthropic_api_key": "", "gemini_api_key": "AIza0123456789", "openai_api_key": "sk-openai-0123",
+            "github_token": "ghp_0123456789",
             "git_tokens": {"a.example": "glpat-1", "b.example": "glpat-2"},
             "guardian_secrets": {"h.example": {"Authorization": "Bearer t", "X-Key": "k"}},
             "kg_temporal_window_secs": 1800,
@@ -2274,13 +2426,14 @@ mod redact_tests {
         assert_eq!(out["api_key"], "[redacted]");
         assert_eq!(out["anthropic_api_key"], "", "an empty field hides nothing and stays empty");
         assert_eq!(out["gemini_api_key"], "[redacted]");
+        assert_eq!(out["openai_api_key"], "[redacted]");
         assert_eq!(out["github_token"], "[redacted]");
         assert_eq!(out["git_tokens"]["a.example"], "[redacted]");
         assert_eq!(out["git_tokens"]["b.example"], "[redacted]");
         assert_eq!(out["guardian_secrets"]["h.example"]["Authorization"], "[redacted]");
         assert_eq!(out["guardian_secrets"]["h.example"]["X-Key"], "[redacted]");
         let text = out.to_string();
-        for secret in ["sk-0123", "AIza0123", "ghp_0123", "glpat-", "Bearer t", "\"k\""] {
+        for secret in ["sk-0123", "AIza0123", "sk-openai", "ghp_0123", "glpat-", "Bearer t", "\"k\""] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
     }

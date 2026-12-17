@@ -1324,15 +1324,17 @@ const GITHUB_TOKEN_PATH: &str = "/embra/state/github_token";
 /// arguments, which any process of the machine reads in `/proc`; a
 /// process's environment is its user's to read, and the brain's user is
 /// root: the active provider's key, `EMBRA_API_KEY` (its per-provider file
-/// on STATE, then the legacy `api_key`, then embrad's own variable, as
-/// `key_sources` names them; none for a provider without a key), which the
+/// on STATE, then the legacy `api_key` but for OpenAI, then embrad's own
+/// variable, as `key_sources` names them; none for a provider without a
+/// key), which the
 /// brain takes and removes before it starts anything, and the GitHub token,
 /// `GITHUB_TOKEN`, which its tools read. `read` reads a file, `env` a
 /// variable of embrad's.
 pub(crate) fn brain_secrets(api_provider: &str, read: impl Fn(&str) -> Option<String>, env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let mut secrets = Vec::new();
     if let Some((per_provider_path, env_key_name)) = key_sources(api_provider) {
-        let key = read(per_provider_path).or_else(|| read("/embra/state/api_key")).or_else(|| env(env_key_name)).unwrap_or_default();
+        let legacy = || if LEGACY_KEY_NOT_READ.contains(&api_provider) { None } else { read("/embra/state/api_key") };
+        let key = read(per_provider_path).or_else(legacy).or_else(|| env(env_key_name)).unwrap_or_default();
         if !key.trim().is_empty() {
             secrets.push(("EMBRA_API_KEY".to_string(), key.trim().to_string()));
         }
@@ -1356,12 +1358,19 @@ fn keep_private(path: &Path) {
     }
 }
 
+/// The legacy `/embra/state/api_key` holds Anthropic's or Gemini's key, the
+/// two it has always held. OpenAI's key is never written there (the brain's
+/// `config::legacy_mirror_of`, so that a release from before OpenAI never
+/// takes it for Anthropic's), and the file is not read for it.
+const LEGACY_KEY_NOT_READ: [&str; 1] = ["openai"];
+
 pub(crate) fn key_sources(api_provider: &str) -> Option<(&'static str, &'static str)> {
     if KEYLESS_PROVIDERS.contains(&api_provider) {
         return None;
     }
     Some(match api_provider {
         "gemini" => ("/embra/state/api_key_gemini", "GEMINI_API_KEY"),
+        "openai" => ("/embra/state/api_key_openai", "OPENAI_API_KEY"),
         _ => ("/embra/state/api_key_anthropic", "ANTHROPIC_API_KEY"),
     })
 }
@@ -3126,6 +3135,24 @@ mod shutdown_during_restart_tests {
 mod key_source_tests {
     use super::*;
 
+    /// OpenAI's key comes from its own file or embrad's variable, and never
+    /// from the legacy file, which holds Anthropic's or Gemini's.
+    #[test]
+    fn openais_key_is_never_taken_from_the_legacy_file() {
+        let legacy_only = |path: &str| (path == "/embra/state/api_key").then(|| "stand-in-legacy".to_string());
+        let pairs = |secrets: Vec<(String, String)>| secrets.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        assert!(pairs(brain_secrets("openai", legacy_only, |_| None)).is_empty(), "the legacy file is not OpenAI's");
+        assert_eq!(pairs(brain_secrets("anthropic", legacy_only, |_| None)), ["EMBRA_API_KEY=stand-in-legacy"], "it is Anthropic's");
+        let own = |path: &str| match path {
+            "/embra/state/api_key_openai" => Some("stand-in-openai\n".to_string()),
+            "/embra/state/api_key" => Some("stand-in-legacy".to_string()),
+            _ => None,
+        };
+        assert_eq!(pairs(brain_secrets("openai", own, |_| None)), ["EMBRA_API_KEY=stand-in-openai"]);
+        let env = |name: &str| (name == "OPENAI_API_KEY").then(|| "stand-in-env".to_string());
+        assert_eq!(pairs(brain_secrets("openai", legacy_only, env)), ["EMBRA_API_KEY=stand-in-env"], "embrad's own variable, last");
+    }
+
     /// A native model has no key, as Ollama and LM Studio have none: before
     /// it was named here the brain was handed Anthropic's.
     #[test]
@@ -3134,6 +3161,7 @@ mod key_source_tests {
             assert_eq!(key_sources(keyless), None, "{keyless}");
         }
         assert_eq!(key_sources("gemini"), Some(("/embra/state/api_key_gemini", "GEMINI_API_KEY")));
+        assert_eq!(key_sources("openai"), Some(("/embra/state/api_key_openai", "OPENAI_API_KEY")));
         for anthropic in ["anthropic", "", "nobody"] {
             assert_eq!(key_sources(anthropic), Some(("/embra/state/api_key_anthropic", "ANTHROPIC_API_KEY")), "{anthropic:?}");
         }

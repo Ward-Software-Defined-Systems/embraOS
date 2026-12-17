@@ -946,6 +946,7 @@ fn provider_state_key(cfg: &SystemConfig) -> String {
     let path = match ProviderKind::from_str(&cfg.api_provider).map(ProviderKind::wire) {
         Some(Wire::Anthropic) => "/embra/state/api_key_anthropic",
         Some(Wire::Gemini) => "/embra/state/api_key_gemini",
+        Some(Wire::OpenAi) => "/embra/state/api_key_openai",
         // A preset carries its bearer in the environment, and a stored name
         // that is no provider has no key file.
         Some(Wire::OpenAiCompat(_)) | None => return String::new(),
@@ -969,7 +970,14 @@ pub(crate) fn judges_tools(provider: &str) -> bool {
         Some(ProviderKind::Native) => false,
         // A stored name that is no provider is `build_provider_from_config`'s
         // to refuse.
-        Some(ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Ollama | ProviderKind::LmStudio) | None => true,
+        Some(
+            ProviderKind::Anthropic
+            | ProviderKind::Gemini
+            | ProviderKind::OpenAi
+            | ProviderKind::Ollama
+            | ProviderKind::LmStudio,
+        )
+        | None => true,
     }
 }
 

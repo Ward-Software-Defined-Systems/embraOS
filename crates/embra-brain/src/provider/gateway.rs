@@ -76,6 +76,7 @@ pub(crate) fn prefix(kind: ProviderKind) -> Option<&'static str> {
     match kind {
         ProviderKind::Anthropic => Some("anthropic"),
         ProviderKind::Gemini => Some("gemini"),
+        ProviderKind::OpenAi => Some("openai"),
         ProviderKind::Ollama => Some("ollama"),
         ProviderKind::LmStudio => Some("lmstudio"),
         ProviderKind::Native => None,
@@ -367,7 +368,7 @@ fn stranded_note(cfg: &SystemConfig, way_back: &str) -> String {
 const WAY_BACK_ON: &str = ", or /local-ai-gateway on brings the gateway back";
 const WAY_BACK_URL: &str = ", or /local-ai-gateway <url> stores a gateway again";
 
-const PREFIX_LIST: &str = "Anthropic at /anthropic, Gemini at /gemini, Ollama at /ollama, LM Studio at /lmstudio, \
+const PREFIX_LIST: &str = "Anthropic at /anthropic, Gemini at /gemini, OpenAI at /openai, Ollama at /ollama, LM Studio at /lmstudio, \
      and Higgsfield's image API at /higgsfield (a gateway from 0.2.0 on)";
 
 /// What `Set` and `On` add when the listener that identified itself is from
@@ -882,6 +883,7 @@ mod tests {
     fn each_provider_has_the_gateways_own_prefix() {
         assert_eq!(prefix(ProviderKind::Anthropic), Some("anthropic"));
         assert_eq!(prefix(ProviderKind::Gemini), Some("gemini"));
+        assert_eq!(prefix(ProviderKind::OpenAi), Some("openai"));
         assert_eq!(prefix(ProviderKind::Ollama), Some("ollama"));
         assert_eq!(prefix(ProviderKind::LmStudio), Some("lmstudio"));
         assert_eq!(prefix(ProviderKind::Native), None);

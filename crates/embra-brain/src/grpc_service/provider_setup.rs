@@ -146,27 +146,43 @@ pub(super) async fn handle_provider_command(
         };
         let explicit = rest.trim();
         let target = if explicit.is_empty() {
-            // Auto-target the provider whose per-provider key is
-            // missing. If both are set, require explicit form.
-            let anth_present = cfg.key_for(ProviderKind::Anthropic).is_some();
-            let gem_present = cfg.key_for(ProviderKind::Gemini).is_some();
-            match (anth_present, gem_present) {
-                (true, false) => ProviderKind::Gemini,
-                (false, true) => ProviderKind::Anthropic,
-                (true, true) => {
+            // Auto-target the one keyed provider whose per-provider key is
+            // missing. With none missing, or more than one, the operator
+            // names the provider.
+            let keyed: Vec<ProviderKind> = ProviderKind::ALL.into_iter().filter(|k| k.keyed()).collect();
+            let missing: Vec<ProviderKind> = keyed.iter().copied().filter(|k| cfg.key_for(*k).is_none()).collect();
+            let names = |kinds: &[ProviderKind]| kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("|");
+            match missing.as_slice() {
+                [one] => *one,
+                [] => {
                     send_msg(
-                        "Both Anthropic and Gemini already have API keys. \
-                         Use /provider --setup <anthropic|gemini> to replace one, \
-                         or /provider --setup <ollama|lm_studio> to (re)configure an OpenAI-compat preset."
-                            .to_string(),
+                        format!(
+                            "{} already have API keys. Use /provider --setup <{}> to replace one, \
+                             or /provider --setup <ollama|lm_studio> to (re)configure an OpenAI-compat preset.",
+                            labels_in_a_sentence(&keyed),
+                            names(&keyed)
+                        ),
                         SystemMessageType::Error,
-                    ).await;
+                    )
+                    .await;
                     return;
                 }
-                (false, false) => {
+                _ if missing.len() == keyed.len() => {
                     // Pre-wizard / cleared state.
                     send_msg(
                         "No keys recorded yet. Re-run setup wizard first.".to_string(),
+                        SystemMessageType::Error,
+                    )
+                    .await;
+                    return;
+                }
+                _ => {
+                    send_msg(
+                        format!(
+                            "{} have no API key yet. Name one: /provider --setup <{}>.",
+                            labels_in_a_sentence(&missing),
+                            names(&missing)
+                        ),
                         SystemMessageType::Error,
                     )
                     .await;
@@ -208,6 +224,7 @@ pub(super) async fn handle_provider_command(
             }
             Wire::Anthropic => "Enter your Anthropic API key (next message):",
             Wire::Gemini => "Enter your Gemini API key (next message):",
+            Wire::OpenAi => "Enter your OpenAI API key (next message):",
         };
         // Clear any in-flight OpenAI-compat reconfigure too.
         *pending_openai_compat_setup.lock().await = None;
@@ -312,7 +329,7 @@ pub(super) async fn handle_provider_command(
             //   intentionally NOT required — no-auth Ollama is a valid
             //   configuration.
             let refusal: Option<String> = match target.wire() {
-                Wire::Anthropic | Wire::Gemini => cfg
+                Wire::Anthropic | Wire::Gemini | Wire::OpenAi => cfg
                     .key_for(target)
                     .is_none()
                     .then(|| {
@@ -396,14 +413,15 @@ pub(super) async fn perform_provider_swap(
     //    existing read paths see the right value. Also mirror to
     //    /embra/state/api_key so the supervisor's existing read path
     //    keeps working until a future change teaches embrad about
-    //    per-provider STATE.
+    //    per-provider STATE. OpenAI's key is mirrored nowhere: both hold
+    //    nothing while it leads (`config::legacy_mirror_of`).
     let mut left_loaded: Option<String> = None;
     if let Ok(mut cfg) = config::load_config(db).await {
         // Sprint 5: OpenAI-compat presets are pre-checked for
         // endpoint + model configuration rather than api_key presence.
         // Bearer comes from runtime env; absence is OK (no-auth path).
         let target_key: String = match target.wire() {
-            Wire::Anthropic | Wire::Gemini => match cfg.key_for(target) {
+            Wire::Anthropic | Wire::Gemini | Wire::OpenAi => match cfg.key_for(target) {
                 Some(k) => k.to_string(),
                 None => {
                     let _ = tx
@@ -448,7 +466,7 @@ pub(super) async fn perform_provider_swap(
             left_loaded = non_empty(&cfg.openai_compat.native_model);
         }
         cfg.api_provider = target.as_str().to_string();
-        cfg.api_key = target_key.clone();
+        cfg.api_key = config::legacy_mirror_of(target, &target_key);
         if let Err(e) = config::save_config(db, &cfg).await {
             let _ = tx
                 .send(Ok(ConversationResponse {
@@ -462,11 +480,16 @@ pub(super) async fn perform_provider_swap(
                 .await;
             return;
         }
-        // Skip mirroring an empty target_key — that would clobber a
-        // previously-recorded Anthropic/Gemini key in STATE when an
-        // operator swaps to an OpenAI-compat preset.
-        if !target_key.is_empty() {
-            let _ = config::write_credential_state("/embra/state/api_key", &target_key);
+        // The legacy file holds what the legacy field holds. A preset takes
+        // no key and leaves the file as it is: an empty write would clobber
+        // a previously-recorded Anthropic/Gemini key in STATE. OpenAI
+        // empties it, so that a release from before OpenAI never finds a
+        // key there that is not Anthropic's or Gemini's.
+        match target.wire() {
+            Wire::Anthropic | Wire::Gemini | Wire::OpenAi => {
+                let _ = config::write_credential_state("/embra/state/api_key", &cfg.api_key);
+            }
+            Wire::OpenAiCompat(_) => {}
         }
     }
 
@@ -630,6 +653,17 @@ pub(super) fn build_openai_compat_provider(
     ))
 }
 
+/// Providers' labels as a sentence names them: "Gemini and OpenAI",
+/// "Anthropic, Gemini and OpenAI".
+fn labels_in_a_sentence(kinds: &[ProviderKind]) -> String {
+    let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
+    match labels.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.to_string(),
+        None => String::new(),
+    }
+}
+
 /// What the endpoint-health probe should check, resolved from persisted
 /// config with the SAME resolvers a turn uses (env model overrides, the
 /// per-provider key with the boot-key fallback, the preset's bearer, the
@@ -661,6 +695,7 @@ pub(crate) fn provider_probe_target(
     match kind.wire() {
         Wire::Anthropic => keyed(|c| resolve_anthropic_model(c).0, crate::provider::anthropic::DIRECT_BASE),
         Wire::Gemini => keyed(resolve_gemini_model_id, crate::provider::gemini::DIRECT_BASE),
+        Wire::OpenAi => keyed(resolve_openai_model_id, crate::provider::openai::DIRECT_BASE),
         Wire::OpenAiCompat(preset) => {
             // The routed base: the stored endpoint, or the gateway's prefix
             // while it is on; a preset without a direct endpoint reads as
@@ -729,6 +764,15 @@ pub(crate) fn build_provider_from_config(
                     .with_effort(resolve_anthropic_effort(cfg)),
             ))
         }
+        Wire::OpenAi => Ok(Arc::new(
+            crate::provider::openai::OpenAiProvider::with_model(active_key, resolve_openai_model_id(cfg))
+                .with_base_url(crate::provider::gateway::base_for(
+                    cfg.provider_gateway.as_ref(),
+                    ProviderKind::OpenAi,
+                    crate::provider::openai::DIRECT_BASE,
+                ))
+                .with_effort(resolve_provider_effort(ProviderKind::OpenAi, cfg)),
+        )),
         Wire::OpenAiCompat(preset) => build_openai_compat_provider(preset, cfg),
     }
 }
@@ -744,6 +788,7 @@ pub(super) fn display_model_for(provider: &str, config: &config::SystemConfig) -
     match ProviderKind::from_str(provider).map(ProviderKind::wire) {
         Some(Wire::Gemini) => crate::provider::gemini::display_name_for(&resolve_gemini_model_id(config)),
         Some(Wire::Anthropic) => resolve_anthropic_model(config).1,
+        Some(Wire::OpenAi) => resolve_openai_model_id(config),
         Some(Wire::OpenAiCompat(preset)) => config::preset_model_display(preset, &config.openai_compat),
         // A stored name that is no provider reads as Anthropic everywhere.
         None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
@@ -1467,6 +1512,7 @@ pub(super) async fn handle_pending_key_setup(
     match target {
         ProviderKind::Anthropic => cfg.anthropic_api_key = Some(candidate.clone()),
         ProviderKind::Gemini => cfg.gemini_api_key = Some(candidate.clone()),
+        ProviderKind::OpenAi => cfg.openai_api_key = Some(candidate.clone()),
         // OpenAI-compat presets reach this site only if /provider --setup
         // accepted them above. Today's gating refuses them outright; this
         // arm exists for exhaustive-match completeness only.
@@ -1493,6 +1539,7 @@ pub(super) async fn handle_pending_key_setup(
     let state_path = match target.wire() {
         Wire::Anthropic => Some("/embra/state/api_key_anthropic"),
         Wire::Gemini => Some("/embra/state/api_key_gemini"),
+        Wire::OpenAi => Some("/embra/state/api_key_openai"),
         // Stage 4/5: bearer file routing for OpenAI-compat presets.
         Wire::OpenAiCompat(preset) => bearer_state_path(preset),
     };
@@ -1540,21 +1587,22 @@ pub(super) async fn handle_pending_key_setup(
     }
 }
 
-/// What follows a saved key: the model step, for the two providers whose
-/// setup takes a key.
+/// What follows a saved key: the model step, for the providers whose setup
+/// takes a key.
 pub(super) fn step_after_saved_key(target: ProviderKind) -> Option<KeySetupStep> {
     match target {
-        ProviderKind::Anthropic | ProviderKind::Gemini => Some(KeySetupStep::Model(target)),
+        ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::OpenAi => Some(KeySetupStep::Model(target)),
         ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => None,
     }
 }
 
-/// "Anthropic" or "Gemini", for the model step's messages. The step is
-/// reached for those two alone (`step_after_saved_key`); a preset reads as
-/// Anthropic here and in the four matches below, as it did.
+/// "Anthropic", "Gemini" or "OpenAI", for the model step's messages. The
+/// step is reached for those three alone (`step_after_saved_key`); a preset
+/// reads as Anthropic here and in the four matches below, as it did.
 pub(super) fn cloud_provider_name(target: ProviderKind) -> &'static str {
     match target.wire() {
         Wire::Gemini => "Gemini",
+        Wire::OpenAi => "OpenAI",
         Wire::Anthropic | Wire::OpenAiCompat(_) => "Anthropic",
     }
 }
@@ -1568,6 +1616,7 @@ pub(super) fn cloud_provider_name(target: ProviderKind) -> &'static str {
 pub(super) fn cloud_model_selection(target: ProviderKind, cfg: &config::SystemConfig) -> SetupPrompt {
     let labels: &[&str] = match target.wire() {
         Wire::Gemini => &config::GEMINI_WIZARD_LABELS,
+        Wire::OpenAi => &config::OPENAI_WIZARD_LABELS,
         Wire::Anthropic | Wire::OpenAiCompat(_) => &config::ANTHROPIC_WIZARD_LABELS,
     };
     let current = display_model_for(target.as_str(), cfg);
@@ -1594,6 +1643,7 @@ pub(super) fn cloud_model_selection(target: ProviderKind, cfg: &config::SystemCo
 pub(super) fn model_alias_for_label(target: ProviderKind, label: &str) -> Option<String> {
     match target.wire() {
         Wire::Gemini => config::gemini_model_from_label(label),
+        Wire::OpenAi => config::openai_model_from_label(label),
         Wire::Anthropic | Wire::OpenAiCompat(_) => config::anthropic_model_from_label(label),
     }
 }
@@ -1604,6 +1654,7 @@ pub(super) fn model_alias_for_pick(target: ProviderKind, answer: &str) -> Option
     let answer = answer.trim();
     model_alias_for_label(target, answer).or_else(|| match target.wire() {
         Wire::Gemini => parse_gemini_model_choice(answer).map(|(_, alias)| alias.to_string()),
+        Wire::OpenAi => parse_openai_model_choice(answer).map(str::to_string),
         Wire::Anthropic | Wire::OpenAiCompat(_) => {
             parse_anthropic_model_choice(answer).map(|(_, display)| display.to_string())
         }
@@ -1671,6 +1722,7 @@ pub(super) async fn handle_setup_model_pick(
     };
     match target.wire() {
         Wire::Gemini => cfg.gemini_model = Some(alias.clone()),
+        Wire::OpenAi => cfg.openai_model = Some(alias.clone()),
         Wire::Anthropic | Wire::OpenAiCompat(_) => cfg.anthropic_model = Some(alias.clone()),
     }
     if let Err(e) = config::save_config(db, &cfg).await {
@@ -1851,6 +1903,45 @@ pub(super) fn gemini_model_options() -> String {
     GEMINI_MODEL_CHOICES.join(", ")
 }
 
+/// Map a model choice to the OpenAI model's API id: GPT-6.3 Astra, by its
+/// id or as `astra`. The id is what `/model` and the wizard store in
+/// `SystemConfig.openai_model` and what is shown. Anything else is not
+/// selectable, but still resolves as typed when it comes from env or config.
+pub(crate) fn parse_openai_model_choice(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "gpt-6.3-astra" | "astra" => Some(crate::provider::openai::DEFAULT_MODEL),
+        _ => None,
+    }
+}
+
+/// The selectable OpenAI models in display order (William, 2026-12-16:
+/// Astra only).
+pub(crate) const OPENAI_MODEL_CHOICES: [&str; 1] = [crate::provider::openai::DEFAULT_MODEL];
+
+pub(super) fn openai_model_options() -> String {
+    OPENAI_MODEL_CHOICES.join(", ")
+}
+
+/// Resolve the active OpenAI model's API id: env `EMBRA_OPENAI_MODEL` (a
+/// development override), then `config.openai_model`, then the provider's
+/// default. A selectable choice becomes its id; anything else passes
+/// through. The one rule for turns, learning and the health probe.
+pub(super) fn resolve_openai_model_id(cfg: &config::SystemConfig) -> String {
+    let env_override = std::env::var("EMBRA_OPENAI_MODEL").ok();
+    resolve_openai_model_id_inner(env_override.as_deref(), cfg.openai_model.as_deref())
+}
+
+pub(super) fn resolve_openai_model_id_inner(env: Option<&str>, cfg_field: Option<&str>) -> String {
+    let chosen = env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_field.filter(|s| !s.is_empty()));
+    match chosen {
+        Some(s) => parse_openai_model_choice(s).map_or_else(|| s.to_string(), str::to_string),
+        None => crate::provider::openai::DEFAULT_MODEL.to_string(),
+    }
+}
+
 /// LEGACY alias canonicalization — NOT selectable via `/model`, but a
 /// persisted `anthropic_model` of `"opus-4.7"` (wizard-seeded before
 /// 2026-07-06, or the frozen v9 backfill) must keep resolving to its
@@ -1914,7 +2005,8 @@ pub(super) fn resolve_anthropic_effort_inner(env: Option<&str>, cfg_field: Optio
 }
 
 /// The operator's effort posture for `kind`, on the canonical ladder.
-/// Anthropic always resolves (default `max`). For the other providers
+/// Anthropic and OpenAI always resolve (default `max`, the top of each
+/// one's levels). For the other providers
 /// `None` means "provider default" — Gemini `high`, OpenAI-compat the
 /// per-model auto-map — which keeps every request byte-identical to
 /// before the knob existed. Precedence env (`EMBRA_GEMINI_EFFORT`, or a
@@ -1924,6 +2016,13 @@ pub(super) fn resolve_anthropic_effort_inner(env: Option<&str>, cfg_field: Optio
 pub(super) fn resolve_provider_effort(kind: ProviderKind, cfg: &config::SystemConfig) -> Option<String> {
     let (env_name, cfg_field) = match kind.wire() {
         Wire::Anthropic => return Some(resolve_anthropic_effort(cfg)),
+        Wire::OpenAi => {
+            let env_override = std::env::var("EMBRA_OPENAI_EFFORT").ok();
+            return Some(
+                resolve_optional_effort_inner(env_override.as_deref(), cfg.openai_effort.as_deref())
+                    .unwrap_or_else(|| crate::provider::openai::DEFAULT_EFFORT.to_string()),
+            );
+        }
         Wire::Gemini => ("EMBRA_GEMINI_EFFORT", cfg.gemini_effort.as_deref()),
         Wire::OpenAiCompat(preset) => (preset.effort_env_var(), cfg.openai_compat.effort_for_preset(preset)),
     };
@@ -1945,6 +2044,7 @@ pub(super) fn set_effort_field(cfg: &mut config::SystemConfig, kind: ProviderKin
     match kind.wire() {
         Wire::Anthropic => cfg.anthropic_effort = level,
         Wire::Gemini => cfg.gemini_effort = level,
+        Wire::OpenAi => cfg.openai_effort = level,
         Wire::OpenAiCompat(preset) => cfg.openai_compat.set_effort(preset, level),
     }
 }
@@ -2025,6 +2125,10 @@ pub(super) async fn handle_model_command(
         }
         Some(Wire::Gemini) => {
             handle_gemini_model_command(trimmed, cfg, tx, db, session_mgr).await;
+            return;
+        }
+        Some(Wire::OpenAi) => {
+            handle_openai_model_command(trimmed, cfg, tx, db, session_mgr).await;
             return;
         }
         // Anthropic, and a stored name that is no provider, which reads as
@@ -2149,6 +2253,71 @@ pub(super) async fn handle_gemini_model_command(
     )
     .await;
     send_brain_status(tx, &cfg, session_mgr, alias).await;
+}
+
+/// `/model` on OpenAI: the current model and the options, or a switch to
+/// one of `OPENAI_MODEL_CHOICES`. The id is saved. Like the other cloud
+/// providers' arms, a switch asks for a probe and sends the new Brain to
+/// the status bar.
+pub(super) async fn handle_openai_model_command(
+    trimmed: &str,
+    mut cfg: config::SystemConfig,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    db: &Arc<WardsonDbClient>,
+    session_mgr: &Arc<RwLock<SessionManager>>,
+) {
+    let send = |content: String, kind: SystemMessageType| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx
+                .send(Ok(ConversationResponse {
+                    response_type: Some(conversation_response::ResponseType::System(
+                        SystemMessage {
+                            content,
+                            msg_type: kind as i32,
+                        },
+                    )),
+                }))
+                .await;
+        }
+    };
+    let options = openai_model_options();
+    if trimmed.is_empty() {
+        let current = display_model_for("openai", &cfg);
+        send(
+            format!(
+                "OpenAI model: {current}. Options: {options}. \
+                 Use `/model <name>` to switch (takes effect on your next message)."
+            ),
+            SystemMessageType::Info,
+        )
+        .await;
+        return;
+    }
+    let Some(id) = parse_openai_model_choice(trimmed) else {
+        send(
+            format!("'{trimmed}' is not a recognized OpenAI model. Options: {options}."),
+            SystemMessageType::Error,
+        )
+        .await;
+        return;
+    };
+    cfg.openai_model = Some(id.to_string());
+    if let Err(e) = config::save_config(db, &cfg).await {
+        send(
+            format!("/model: failed to save: {e}"),
+            SystemMessageType::Error,
+        )
+        .await;
+        return;
+    }
+    crate::provider::health::request_probe();
+    send(
+        format!("OpenAI model set to {id}. Takes effect on your next message."),
+        SystemMessageType::Info,
+    )
+    .await;
+    send_brain_status(tx, &cfg, session_mgr, id).await;
 }
 
 /// `/model` on the active Ollama or LM Studio preset. The server's list is

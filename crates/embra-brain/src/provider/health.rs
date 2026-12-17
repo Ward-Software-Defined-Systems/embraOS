@@ -290,6 +290,10 @@ pub async fn probe(target: Option<&ProbeTarget>) -> ProviderProbe {
             let url = format!("{}{GEMINI_V1BETA}/models/{}", t.endpoint, t.model);
             probe_model_url(t, &url, &host_label(&t.endpoint)).await
         }
+        Wire::OpenAi => {
+            let url = format!("{}{}/models/{}", t.endpoint, crate::provider::openai::V1, t.model);
+            probe_model_url(t, &url, &host_label(&t.endpoint)).await
+        }
         Wire::OpenAiCompat(preset) => probe_openai_compat(t, preset, &crate::native_model::Env::in_force()).await,
     }
 }
@@ -311,6 +315,7 @@ async fn probe_model_url(t: &ProbeTarget, url: &str, endpoint_label: &str) -> Pr
             .header("x-api-key", &t.key)
             .header("anthropic-version", ANTHROPIC_API_VERSION),
         ProviderKind::Gemini => req.header("x-goog-api-key", &t.key),
+        ProviderKind::OpenAi => req.bearer_auth(&t.key),
         ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => req,
     };
     let started = Instant::now();
@@ -674,7 +679,13 @@ pub fn carry_context_window(prev: Option<&ProviderProbe>, next: &mut ProviderPro
 fn unreachable_remedy(kind: &str) -> &'static str {
     match ProviderKind::from_str(kind) {
         Some(ProviderKind::Native) => "/native shows what the model server is doing, or switch with /provider.",
-        Some(ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Ollama | ProviderKind::LmStudio)
+        Some(
+            ProviderKind::Anthropic
+            | ProviderKind::Gemini
+            | ProviderKind::OpenAi
+            | ProviderKind::Ollama
+            | ProviderKind::LmStudio,
+        )
         | None => "Check the server, or switch with /provider.",
     }
 }

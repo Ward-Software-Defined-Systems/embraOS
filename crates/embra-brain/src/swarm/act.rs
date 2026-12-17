@@ -1187,8 +1187,8 @@ mod tests {
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": false, "bound": 1}));
         assert_eq!(rig.run(&hub, "enrich on").await.text, "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text.");
         assert!(rig.run(&hub, "judge").await.text.starts_with("No provider is named to judge a charter"));
-        assert_eq!(rig.run(&hub, "judge native").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, ollama, lm_studio, and native is none of them. A native model does not judge.");
-        assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, ollama, lm_studio, and claude is none of them. A native model does not judge.");
+        assert_eq!(rig.run(&hub, "judge native").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, openai, ollama, lm_studio, and native is none of them. A native model does not judge.");
+        assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, openai, ollama, lm_studio, and claude is none of them. A native model does not judge.");
         assert_eq!(rig.run(&hub, "judge anthropic").await.text, "When the active provider cannot judge a charter, anthropic does: this instance's soul is sent to it for that judgment, and for nothing else.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "judge": "anthropic", "bound": 1}));
         assert_eq!(rig.run(&hub, "judge none").await.text, "No provider is named to judge a charter when the active one cannot.");

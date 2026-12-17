@@ -540,7 +540,7 @@ impl AppState {
             // browser and the serial line on its way.
             SetupStep::Login
         } else if lower.contains("provider")
-            || (lower.contains("which") && (lower.contains("gemini") || lower.contains("claude")))
+            || (lower.contains("which") && (lower.contains("gemini") || lower.contains("claude") || lower.contains("openai")))
         {
             SetupStep::Provider
         } else if lower.contains("endpoint") || lower.contains("base url") {
@@ -718,6 +718,15 @@ mod native_render_tests {
         assert_eq!(
             AppState::infer_setup_step("Enter your Gemini API key:"),
             SetupStep::ApiKey
+        );
+        assert_eq!(
+            AppState::infer_setup_step("Enter your OpenAI API key:"),
+            SetupStep::ApiKey
+        );
+        // The model step after an OpenAI key is a selector, as Gemini's is.
+        assert_eq!(
+            AppState::infer_setup_step("Which OpenAI model? Current: gpt-6.3-astra."),
+            SetupStep::Provider
         );
         assert_eq!(
             AppState::infer_setup_step("What would you like to name your intelligence?"),

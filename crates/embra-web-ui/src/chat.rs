@@ -664,6 +664,7 @@ fn provider_label(kind: &str) -> &str {
     match kind {
         "anthropic" => "Anthropic",
         "gemini" => "Gemini",
+        "openai" => "OpenAI",
         "ollama" => "Ollama",
         "lm_studio" => "LM Studio",
         "native" => "Native (experimental)",

@@ -1428,9 +1428,9 @@ mod tests {
     fn no_provider_keeps_a_client_of_its_own() {
         let mut files = Vec::new();
         let providers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("provider");
-        // The three chat providers. The image provider is made for one
+        // The four chat wires. The image provider is made for one
         // `image_generate` call and builds a client of its own bounds then.
-        for dir in ["anthropic", "gemini", "openai_compat"] {
+        for dir in ["anthropic", "gemini", "openai", "openai_compat"] {
             rust_sources(&providers.join(dir), &mut files);
         }
         assert!(files.len() >= 8, "the scan found {} provider files; the tree moved", files.len());

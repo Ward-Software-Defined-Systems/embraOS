@@ -295,6 +295,7 @@ async fn run_request(
             let key_env_var = match active_kind.wire() {
                 crate::provider::Wire::Anthropic => Some("ANTHROPIC_API_KEY"),
                 crate::provider::Wire::Gemini => Some("GEMINI_API_KEY"),
+                crate::provider::Wire::OpenAi => Some("OPENAI_API_KEY"),
                 crate::provider::Wire::OpenAiCompat(_) => None,
             };
             if let Some(env_var) = key_env_var
@@ -407,13 +408,14 @@ async fn run_request(
             // turns into its prompt gets it back with them, and a turn it
             // leads is stored with its reasoning: a native model by its
             // family's dialect, a local server's by its name
-            // (`openai_compat::keeps_reasoning`). Anthropic and Gemini carry
-            // their thinking in blocks of their own and are sent none.
+            // (`openai_compat::keeps_reasoning`). Anthropic, Gemini and
+            // OpenAI carry their thinking in blocks of their own within a
+            // turn and are sent none between turns.
             let keeps_reasoning = match provider_kind.wire() {
                 crate::provider::Wire::OpenAiCompat(preset) => {
                     crate::provider::openai_compat::keeps_reasoning(preset, loaded_config.openai_compat.fields(preset).1)
                 }
-                crate::provider::Wire::Anthropic | crate::provider::Wire::Gemini => false,
+                crate::provider::Wire::Anthropic | crate::provider::Wire::Gemini | crate::provider::Wire::OpenAi => false,
             };
             if provider_kind == ProviderKind::Gemini {
                 let model_id = resolve_gemini_model_id(&loaded_config);
@@ -2566,7 +2568,10 @@ fn at_the_length(provider: ProviderKind) -> &'static str {
              may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or \
              continue in a new session (/new <name>)."
         }
-        Wire::Anthropic | Wire::Gemini | Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
+        Wire::Anthropic
+        | Wire::Gemini
+        | Wire::OpenAi
+        | Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
             "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought."
         }
     }
@@ -2592,8 +2597,9 @@ pub(super) fn terminal_outcome_notice(
         // silently swapping models mid-conversation would be a continuity
         // violation. Refusals surface to the operator instead.
         TurnOutcome::EarlyStop(EarlyStopReason::Refusal) => {
-            let mut msg =
-                String::from("Anthropic declined to complete this response (refusal");
+            // The provider that declined: Anthropic's and OpenAI's wires say
+            // a refusal.
+            let mut msg = format!("{} declined to complete this response (refusal", provider.label());
             if let Some(cat) = stop_details.and_then(|d| d.category.as_deref()) {
                 msg.push_str(", category: ");
                 msg.push_str(cat);
