@@ -113,9 +113,14 @@ fn parse_x_total(raw: Option<&str>) -> Option<usize> {
 /// read-side `gl_*` tools so the client, headers, and error shape stay in
 /// one place.
 async fn gl_get_page(host: &str, token: &str, path: &str) -> Result<GlPage, String> {
-    let url = format!("https://{}/api/v4/{}", host, path);
+    gl_get_url(&format!("https://{}/api/v4/{}", host, path), token).await
+}
+
+/// `gl_get_page` for a whole URL: the one request every read sends, which a
+/// test's server is reached through.
+async fn gl_get_url(url: &str, token: &str) -> Result<GlPage, String> {
     let resp = gitlab_client()
-        .get(&url)
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .header("PRIVATE-TOKEN", token)
         .send()
@@ -1339,6 +1344,33 @@ mod git_token_tests {
 #[cfg(test)]
 mod list_tests {
     use super::*;
+
+    /// Against a server: the page and the server's count come from one
+    /// answer, the header read before the body, the token on the request;
+    /// a server that sends no count leaves the page's own (#19).
+    #[tokio::test]
+    async fn a_page_and_the_servers_count_are_read_from_one_answer() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let rows: Vec<serde_json::Value> = (1..=10).map(|iid| serde_json::json!({"iid": iid, "title": format!("Issue {iid}")})).collect();
+        let issues = Mock::given(method("GET"))
+            .and(path("/api/v4/projects/group%2Frepo/issues"))
+            .and(query_param("state", "opened"))
+            .and(query_param("per_page", "100"))
+            .and(header("PRIVATE-TOKEN", "test-token"));
+        issues.respond_with(ResponseTemplate::new(200).insert_header("x-total", "14").set_body_json(&rows)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/api/v4/projects/group%2Frepo/merge_requests")).respond_with(ResponseTemplate::new(200).set_body_json(&rows[..3])).mount(&server).await;
+        let read = |kind: &'static str| {
+            let url = format!("{}/api/v4/{}", server.uri(), list_path("group/repo", kind));
+            async move { gl_get_url(&url, "test-token").await.unwrap() }
+        };
+        let page = read("issues").await;
+        assert_eq!((page.body.as_array().map(Vec::len), page.total), (Some(10), Some(14)));
+        assert_eq!(list_header("Open Issues", "group/repo", 10, page.total), "=== Open Issues: group/repo (10 of 14 shown) ===\n");
+        let page = read("merge_requests").await;
+        assert_eq!((page.body.as_array().map(Vec::len), page.total), (Some(3), None), "no count sent: the page's own");
+    }
 
     /// #19: a list is a page, and the server's `x-total` is how many there
     /// are. A page shorter than the total says so; a whole page reads as it
