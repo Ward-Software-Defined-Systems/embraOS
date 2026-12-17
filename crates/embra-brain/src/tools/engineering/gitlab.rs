@@ -94,10 +94,25 @@ async fn gitlab_host_token(
     }
 }
 
-/// GET a GitLab API path and decode JSON. `path` is everything after
-/// `/api/v4/`. Shared by the read-side `gl_*` tools so the client, headers,
-/// and error shape stay in one place.
-async fn gl_get(host: &str, token: &str, path: &str) -> Result<serde_json::Value, String> {
+/// A page read from the API: the JSON the server answered, and the number
+/// it put in its `x-total` header when it sent one. That number is what the
+/// server holds, not what this page carries; the header is read before the
+/// body is taken, and `None` when the server sends no such header.
+struct GlPage {
+    body: serde_json::Value,
+    total: Option<usize>,
+}
+
+/// The count in an `x-total` header, when it reads as one.
+fn parse_x_total(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+/// GET a GitLab API path and decode JSON, with the server's `x-total` when
+/// it sends one. `path` is everything after `/api/v4/`. Shared by the
+/// read-side `gl_*` tools so the client, headers, and error shape stay in
+/// one place.
+async fn gl_get_page(host: &str, token: &str, path: &str) -> Result<GlPage, String> {
     let url = format!("https://{}/api/v4/{}", host, path);
     let resp = gitlab_client()
         .get(&url)
@@ -111,7 +126,15 @@ async fn gl_get(host: &str, token: &str, path: &str) -> Result<serde_json::Value
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("GitLab API error {}: {}", status, body));
     }
-    resp.json().await.map_err(|e| format!("GitLab response decode failed: {}", e))
+    let total = parse_x_total(resp.headers().get("x-total").and_then(|value| value.to_str().ok()));
+    let body = resp.json().await.map_err(|e| format!("GitLab response decode failed: {}", e))?;
+    Ok(GlPage { body, total })
+}
+
+/// GET a GitLab API path and decode JSON: the page's body alone, for a
+/// caller that asks for one record or does not need the server's count.
+async fn gl_get(host: &str, token: &str, path: &str) -> Result<serde_json::Value, String> {
+    Ok(gl_get_page(host, token, path).await?.body)
 }
 
 /// POST/PUT a JSON body to a GitLab API path and decode the result.
@@ -164,26 +187,47 @@ fn render_gl_notes(notes: &serde_json::Value) -> String {
     out
 }
 
+/// The path of a project's open issues or merge requests: one full page.
+/// `per_page=100` is the server's largest page; a page still short of the
+/// server's `x-total` says how many it did not list (#19).
+fn list_path(project: &str, kind: &str) -> String {
+    format!(
+        "projects/{}/{}?state=opened&per_page=100",
+        encode_gitlab_project(project),
+        kind
+    )
+}
+
+/// The header line of a list: the rows this page holds, and, when the
+/// server's `x-total` is larger, how many there are. The count was the
+/// page's own before, and a list of ten read as a list of ten (#19).
+fn list_header(label: &str, project: &str, shown: usize, total: Option<usize>) -> String {
+    match total {
+        Some(total) if total > shown => format!("=== {}: {} ({} of {} shown) ===\n", label, project, shown, total),
+        _ => format!("=== {}: {} ({}) ===\n", label, project, shown),
+    }
+}
+
 /// List open GitLab issues for a project on a configured host.
 pub async fn gl_issues(db: &WardsonDbClient, host: Option<&str>, project: &str) -> String {
     let (host, token) = match gitlab_host_token(db, host).await {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let path = format!("projects/{}/issues?state=opened&per_page=10", encode_gitlab_project(project));
     // Through the shared read plumbing (#47): a failed read or decode is
-    // reported as itself, never as "no issues" (#60).
-    let issues = match gl_get(&host, &token, &path).await {
-        Ok(v) => v,
+    // reported as itself, never as "no issues" (#60). The page asks for the
+    // server's largest, and says how many it did not list (#19).
+    let page = match gl_get_page(&host, &token, &list_path(project, "issues")).await {
+        Ok(page) => page,
         Err(e) => return e,
     };
-    let Some(issues) = issues.as_array() else {
+    let Some(issues) = page.body.as_array() else {
         return "Failed to parse GitLab response: expected a list of issues".into();
     };
     if issues.is_empty() {
         return format!("No open issues for {} on {}.", project, host);
     }
-    let mut output = format!("=== Open Issues: {} ({}) ===\n", project, issues.len());
+    let mut output = list_header("Open Issues", project, issues.len(), page.total);
     for issue in issues {
         let iid = issue.get("iid").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("?");
@@ -209,18 +253,17 @@ pub async fn gl_mrs(db: &WardsonDbClient, host: Option<&str>, project: &str) -> 
         Ok(t) => t,
         Err(e) => return e,
     };
-    let path = format!("projects/{}/merge_requests?state=opened&per_page=10", encode_gitlab_project(project));
-    let mrs = match gl_get(&host, &token, &path).await {
-        Ok(v) => v,
+    let page = match gl_get_page(&host, &token, &list_path(project, "merge_requests")).await {
+        Ok(page) => page,
         Err(e) => return e,
     };
-    let Some(mrs) = mrs.as_array() else {
+    let Some(mrs) = page.body.as_array() else {
         return "Failed to parse GitLab response: expected a list of merge requests".into();
     };
     if mrs.is_empty() {
         return format!("No open merge requests for {} on {}.", project, host);
     }
-    let mut output = format!("=== Open MRs: {} ({}) ===\n", project, mrs.len());
+    let mut output = list_header("Open MRs", project, mrs.len(), page.total);
     for mr in mrs {
         let iid = mr.get("iid").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = mr.get("title").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1290,5 +1333,55 @@ mod git_token_tests {
         // Leading/trailing slashes are trimmed, not encoded.
         assert_eq!(encode_gitlab_project("/group/repo/"), "group%2Frepo");
         assert_eq!(encode_gitlab_project("répo"), "r%C3%A9po");
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// #19: a list is a page, and the server's `x-total` is how many there
+    /// are. A page shorter than the total says so; a whole page reads as it
+    /// did; a server that sends no total cannot be second-guessed; and a
+    /// total below the rows the server returned cannot un-report them.
+    #[test]
+    fn a_short_page_says_how_many_the_server_holds() {
+        assert_eq!(
+            list_header("Open Issues", "group/repo", 10, Some(14)),
+            "=== Open Issues: group/repo (10 of 14 shown) ===\n"
+        );
+        assert_eq!(
+            list_header("Open Issues", "group/repo", 14, Some(14)),
+            "=== Open Issues: group/repo (14) ===\n"
+        );
+        assert_eq!(
+            list_header("Open MRs", "group/repo", 3, None),
+            "=== Open MRs: group/repo (3) ===\n"
+        );
+        assert_eq!(
+            list_header("Open Issues", "group/repo", 14, Some(9)),
+            "=== Open Issues: group/repo (14) ===\n",
+            "the rows the server returned are never un-reported"
+        );
+    }
+
+    /// The lists ask for the server's largest page, and the count they
+    /// print is the server's: `x-total` read as a number or not at all.
+    #[test]
+    fn the_lists_ask_for_a_full_page_and_read_the_servers_count() {
+        assert_eq!(
+            list_path("group/repo", "issues"),
+            "projects/group%2Frepo/issues?state=opened&per_page=100"
+        );
+        assert_eq!(
+            list_path("group/repo", "merge_requests"),
+            "projects/group%2Frepo/merge_requests?state=opened&per_page=100"
+        );
+        assert_eq!(parse_x_total(Some("14")), Some(14));
+        assert_eq!(parse_x_total(Some(" 19 ")), Some(19));
+        assert_eq!(parse_x_total(None), None);
+        for bad in ["", "many", "-1", "1.4"] {
+            assert_eq!(parse_x_total(Some(bad)), None, "{bad:?}");
+        }
     }
 }

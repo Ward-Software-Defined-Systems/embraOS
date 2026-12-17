@@ -131,8 +131,8 @@ For the data model, edge taxonomy, density rationale, promotion path, auto-enric
 | **gh_pr_comment** | Post a comment on a GitHub pull request — `repo` (`owner/repo`), `number`, `body` |
 | **gh_project_list** | List GitHub projects for a user or org |
 | **gh_project_view** | View a GitHub project board |
-| **gl_issues** | List open issues on a self-hosted GitLab instance (the first 10 the server lists) — `host` + full `group/repo` project path; auth = the per-host token from `/git-token`, sent as `PRIVATE-TOKEN`; the HTTP client trusts operator CA drop-ins (`/embra/state/ca-certificates/`) and the certificate authorities the image was built with, so private-CA instances verify |
-| **gl_mrs** | List open merge requests on a self-hosted GitLab instance (GitLab's pull requests; the first 10 the server lists) — shows `!iid`, title, author, `source → target` branches |
+| **gl_issues** | List open issues on a self-hosted GitLab instance (a page of up to 100, with how many the server holds when there are more) — `host` + full `group/repo` project path; auth = the per-host token from `/git-token`, sent as `PRIVATE-TOKEN`; the HTTP client trusts operator CA drop-ins (`/embra/state/ca-certificates/`) and the certificate authorities the image was built with, so private-CA instances verify |
+| **gl_mrs** | List open merge requests on a self-hosted GitLab instance (GitLab's pull requests; a page of up to 100, with how many the server holds when there are more) — shows `!iid`, title, author, `source → target` branches |
 | **gl_issue_create** | Create an issue on a self-hosted GitLab instance (title + optional Markdown description) |
 | **gl_mr_create** | Create a merge request on a self-hosted GitLab instance (`source_branch` → `target_branch`) |
 | **gl_issue_view** | View one GitLab issue — description plus its comment thread (the first 100 notes, with GitLab's *system* notes ("changed the description") filtered out of them) |
