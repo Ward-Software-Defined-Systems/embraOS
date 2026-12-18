@@ -942,9 +942,15 @@ impl Listed {
     }
 }
 
-/// The newest messages of the work before `before`, newest first.
-fn recent(view: &View, before: Option<MsgId>) -> Vec<Listed> {
-    view.work().rev().filter(|entry| entry.at.as_ref().map(MsgId::of) != before).take(texts::RECENT_MAX + 1).filter_map(|entry| Listed::of_entry(view, entry)).collect()
+/// The newest messages of the work, newest first, without those in
+/// `but` (the work itself, and what a block lists beside it): as many as
+/// a block lists, and how many earlier ones the view holds. The count is
+/// the real one: with one entry more than a block lists, every block said
+/// that one earlier message was not listed.
+fn recent(view: &View, but: &[MsgId]) -> (Vec<Listed>, usize) {
+    let others = || view.work().filter(|entry| entry.at.as_ref().map(MsgId::of).is_none_or(|id| !but.contains(&id)));
+    let listed: Vec<Listed> = others().rev().take(texts::RECENT_MAX).filter_map(|entry| Listed::of_entry(view, entry)).collect();
+    (listed, others().count().saturating_sub(texts::RECENT_MAX))
 }
 
 /// The tasks not every member they asked has answered, each with whom it
@@ -987,8 +993,9 @@ enum Work {
     /// with it than one turn takes.
     Reports { batch: Vec<Arrival>, waiting: usize },
     /// One piece of work at a member, and what else arrived for it that
-    /// starts no turn of its own.
-    Task { arrival: Arrival, beside: Vec<MsgId> },
+    /// starts no turn of its own and is taken with this turn: what the
+    /// turn's block lists, oldest first. `later` more wait for the next.
+    Task { arrival: Arrival, beside: Vec<Arrival>, later: usize },
 }
 
 impl Work {
@@ -1170,8 +1177,15 @@ impl Runner {
         match place.role {
             Role::Member => {
                 let at = owed.iter().position(|arrival| kinds::wakes(&frame, &arrival.kind, Role::Member))?;
-                let beside = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).map(|arrival| arrival.id).collect();
-                Some(Work::Task { arrival: owed[at].clone(), beside })
+                // What arrived beside the work is taken with the turn that
+                // shows it, as many as its block lists; the rest waits for
+                // the next. Taken whole, an answer to a message of this
+                // instance's own was acknowledged without the intelligence
+                // ever being shown it: the block listed the epoch's twelve
+                // newest messages, whoever they were for.
+                let others: Vec<&Arrival> = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).collect();
+                let beside: Vec<Arrival> = others.iter().take(texts::BESIDE_MAX).map(|arrival| (*arrival).clone()).collect();
+                Some(Work::Task { arrival: owed[at].clone(), later: others.len() - beside.len(), beside })
             }
             Role::Leader => {
                 let term = term?;
@@ -1425,12 +1439,16 @@ impl Runner {
             let epoch = view.epoch.as_ref()?;
             let frame = crate::swarm::frame::render(&view.frame);
             let told = match work {
-                Work::Task { arrival, .. } => {
-                    let before = recent(view, Some(arrival.id));
+                Work::Task { arrival, beside, later } => {
+                    let shown: Vec<MsgId> = std::iter::once(arrival.id).chain(beside.iter().map(|arrival| arrival.id)).collect();
+                    let (before, earlier) = recent(view, &shown);
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
+                    let beside: Vec<Listed> = beside.iter().map(|arrival| Listed::of_arrival(view, arrival)).collect();
+                    let beside: Vec<texts::Msg> = beside.iter().map(Listed::msg).collect();
+                    let (beside_later, beside) = (*later, beside.as_slice());
                     let it = Listed::of_arrival(view, arrival);
                     let body_max = rules::rule(&view.frame, &arrival.kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
-                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, recent: &before, body_max });
+                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, beside, beside_later, recent: &before, earlier, body_max });
                     (block, texts::work_row(&it.msg()), key_of(work, &epoch.goal))
                 }
                 Work::Reports { batch, waiting } => {
@@ -1460,7 +1478,7 @@ impl Runner {
                     let members: Vec<(&str, &str)> = members.iter().map(|(name, state)| (name.as_str(), *state)).collect();
                     let open = open_tasks(view);
                     let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
-                    let before = recent(view, None);
+                    let (before, _) = recent(view, &[]);
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
                     let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
                     (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal))
@@ -1512,9 +1530,9 @@ impl Runner {
             return;
         }
         match work {
-            Work::Task { arrival, beside } => {
+            Work::Task { arrival, beside, .. } => {
                 let saved = report.as_ref().is_some_and(|report| report.saved);
-                let beside = if saved { beside } else { Vec::new() };
+                let beside: Vec<MsgId> = if saved { beside.iter().map(|arrival| arrival.id).collect() } else { Vec::new() };
                 // What the turn comes to for whoever asked: its kind and its
                 // text. `None`: the turn is run once more, or the
                 // intelligence sent its answer itself.
@@ -3047,6 +3065,49 @@ mod tests {
         assert!(brain.sent().is_empty(), "and its answer is not sent into the next one");
     }
 
+    /// What arrived for a member beside its work is taken with the turn
+    /// that shows it: its block lists it, apart from the epoch's recent
+    /// messages. An answer to a question of this instance's own was taken
+    /// with the next turn whether that turn's block held it or not, and
+    /// the block listed the epoch's twelve newest messages, whoever they
+    /// were for: with twenty newer ones the intelligence never saw its
+    /// answer. More than one block lists wait for the next turn, and the
+    /// count of the messages not listed is the real one.
+    #[tokio::test]
+    async fn what_arrived_beside_a_members_work_is_shown_in_the_turn_that_takes_it() {
+        use crate::swarm::hub::test_support::event as seen;
+        use crate::swarm::view::test_support::entry;
+        use wire::watch_event::Change;
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 3, "atlas", "answer", &[1], Some((1, 2)), "The copy of March is the one to use."));
+        for n in 0..20u64 {
+            brain.hub.told(seen(20 + n, Change::Entry(entry(2, 10 + n, "finding", &[0], None, &format!("Note {n} for the leader.")))));
+        }
+        assert_eq!(runner.step().await, Next::Wait, "an answer starts no turn of a member's");
+        brain.hub.told(delivery(0, 40, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped with the copy of March."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[0], "user");
+        assert!(told.contains("\nArrived for this instance since its last swarm turn, oldest first:\n- answer 0.3 from atlas, answering 1.2:\nThe copy of March is the one to use.\nRecent messages, newest first"), "{told}");
+        assert_eq!(told.matches("\n- finding 2.").count(), texts::RECENT_MAX);
+        assert!(told.contains("\n(8 earlier ones are not listed here.)\n"), "twenty findings, twelve of them listed: {told}");
+        assert_eq!(brain.acked(), ["0.40", "0.3"], "taken with the turn that showed it");
+
+        // Fifteen findings for every member, then a task: twelve are shown and taken, three wait.
+        for n in 0..15u64 {
+            brain.hub.told(delivery(2, 50 + n, "cirrus", "finding", &[], None, &format!("Shelf {n} is empty.")));
+        }
+        brain.hub.told(delivery(0, 70, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped again."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[1], "user");
+        assert_eq!(told.matches(":\nShelf ").count(), texts::BESIDE_MAX);
+        assert!(told.contains("\n- finding 2.61 from cirrus:\nShelf 11 is empty.\n(3 more arrived and come with your next swarm turn.)\n"), "{told}");
+        assert_eq!(brain.acked().len(), 2 + 1 + texts::BESIDE_MAX, "the task and the twelve that were shown");
+        assert_eq!(brain.hub.owed().iter().map(|arrival| arrival.id.to_string()).collect::<Vec<_>>(), ["2.62", "2.63", "2.64"], "the three that were not are owed still");
+    }
+
     /// An answer the intelligence sends itself is its own word: a decline
     /// with `swarm_send`, on the hub of the turn it runs in. The turn's
     /// final text then stays on the instance, and nothing is sent twice.
@@ -3934,7 +3995,7 @@ mod tests {
     fn the_key_of_a_swarm_turns_retrieval_is_its_works_own_text() {
         let arrival = |seq: u64, body: &str| Arrival { id: MsgId { author: 1, seq }, kind: "task".into(), from: 1, from_name: "boreas".into(), to: vec![0], re: None, body: body.into(), frame_version: 1, at_ms: 0 };
         let goal = "Map the three archives.";
-        assert_eq!(key_of(&Work::Task { arrival: arrival(3, "Compare the K7 archive with the cache."), beside: Vec::new() }, goal), "Compare the K7 archive with the cache.");
+        assert_eq!(key_of(&Work::Task { arrival: arrival(3, "Compare the K7 archive with the cache."), beside: Vec::new(), later: 0 }, goal), "Compare the K7 archive with the cache.");
         assert_eq!(key_of(&Work::Reports { batch: vec![arrival(4, "K7 holds the maps."), arrival(5, "The cache is stale.")], waiting: 0 }, goal), "K7 holds the maps.\nThe cache is stale.");
         assert_eq!(key_of(&Work::Lead { term: 1 }, goal), goal);
 
