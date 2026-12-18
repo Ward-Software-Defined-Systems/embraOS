@@ -165,6 +165,13 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me, tls: Arc<embra_common::tls::
     let mut reported: Option<wire::BrainReport> = None;
     let mut me = me.clone();
     loop {
+        // Registered before the looks below, so that a stir between a look
+        // and the wait wakes this: a turn that began or ended in that
+        // moment was otherwise told to the service at the loop's next
+        // wake, the rest's seconds later.
+        let stirred = hub.stirred();
+        tokio::pin!(stirred);
+        stirred.as_mut().enable();
         // What the brain does, said when it changed.
         let now = report(hub);
         if reported.as_ref() != Some(&now) {
@@ -181,7 +188,6 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me, tls: Arc<embra_common::tls::
             }
             named = open;
         }
-        let stirred = hub.stirred();
         tokio::select! {
             message = down.message() => match message {
                 Ok(Some(message)) => match hub.told(message) {
@@ -205,7 +211,7 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me, tls: Arc<embra_common::tls::
                 }
             },
             // The brain's state moved: looked at again above.
-            () = stirred => {}
+            () = &mut stirred => {}
             // Who this instance is may have changed: a soul that was sealed again, a new name.
             () = tokio::time::sleep(env.rest) => {
                 match (env.me)().await {
@@ -512,6 +518,22 @@ mod tests {
 
     /// A record of embrad's that does not read is no service to dial: the
     /// standing says why.
+    /// The stream's loop registers at the hub before it looks at what the
+    /// brain does and at which session is open, as the hub's other waiters
+    /// do (`Hub::wait`, the runner's loop): a stir between a look and the
+    /// wait wakes it. It looked first and registered after, and what moved
+    /// in between was told to the service when the loop next woke.
+    #[test]
+    fn the_streams_loop_registers_at_the_hub_before_it_looks() {
+        let source = include_str!("link.rs");
+        let body = &source[source.find("async fn stream(").expect("the stream")..];
+        let body = &body[body.find("    loop {").expect("its loop")..];
+        let registered = body.find("stirred.as_mut().enable();").expect("it registers");
+        let looks = [body.find("let now = report(hub);").expect("what the brain does"), body.find("let open = hub.open();").expect("the open session")];
+        assert!(looks.iter().all(|look| registered < *look), "registered at {registered}, looked at {looks:?}");
+        assert!(body[..body.find("\n}\n").expect("the function's end")].contains("() = &mut stirred => {}"), "and waits on what it registered");
+    }
+
     #[tokio::test]
     async fn a_record_that_does_not_read_is_no_service_to_dial() {
         let dir = std::env::temp_dir().join(format!("embra-brain-swarm-record-{}", std::process::id()));

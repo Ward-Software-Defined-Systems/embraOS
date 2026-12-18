@@ -267,7 +267,9 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                     text.push_str(" /swarm open takes an invitation for five minutes; /swarm invite and /swarm form form an epoch here.");
                 }
                 if !view.note.is_empty() {
-                    text.push_str(&format!(" {NOTE_LEAD} {}", sentence(&view.note)));
+                    // The note can carry another machine's words (what it
+                    // said as it went): shown as any text of another's.
+                    text.push_str(&format!(" {NOTE_LEAD} {}", sentence(&shown(&view.note, embra_tools_core::swarm::REASON_MAX))));
                 }
                 text
             })
@@ -603,17 +605,26 @@ pub(crate) async fn form(deps: &Deps<'_>, name: &str, goal: &str, bound: u32, fr
 }
 
 /// Carries a planned step out. `form` is the command's word, for the
-/// sentences.
-pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
-    let hub = deps.hub;
+/// sentences. The second answer: whether an epoch that was over was put
+/// away before the step, which the service took whatever became of the
+/// step itself. The brain puts that epoch away on its side too, as it does
+/// at the operator's own `/swarm dismiss`.
+pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> (Done, bool) {
     // An epoch that is over is put away before a new one is formed or an
     // invitation taken: the operator's word that it is done with.
     if planned.dismiss_first {
-        let reply = ask(hub, form, Control::Dismiss(true)).await;
+        let reply = ask(deps.hub, form, Control::Dismiss(true)).await;
         if reply.refused {
-            return Done::Said(reply);
+            return (Done::Said(reply), false);
         }
     }
+    let dismissed = planned.dismiss_first;
+    (step_out(planned, form, deps).await, dismissed)
+}
+
+/// The step itself, after what comes before it.
+async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
+    let hub = deps.hub;
     match planned.step {
         Step::Show(Show::Standing) => said(standing_text(hub, &deps.paths.cards())),
         Step::Show(Show::Usage) => said(USAGE),
@@ -899,7 +910,7 @@ mod tests {
             let lost = hub.lost();
             let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites, kept: None, lost: lost.as_deref(), reading: hub.reading() };
             match plan(&action, &facts) {
-                Ok(planned) => carry_out(planned, action.word(), &Deps { hub, db: &self.db, paths: &self.paths }).await,
+                Ok(planned) => carry_out(planned, action.word(), &Deps { hub, db: &self.db, paths: &self.paths }).await.0,
                 Err(reply) => Done::Said(reply),
             }
         }
@@ -988,6 +999,27 @@ mod tests {
         assert_eq!(rig.run(&hub, "").await.text, "embraOS-Epoch-Swarm (experimental) is switched off on the kernel line for this boot (embra.swarm=0).");
         hub.set_status(Some(embra_boot::swarm::Status::because(embra_boot::swarm::ServiceState::Halted, "the swarm service ended 3 times before it answered")));
         assert_eq!(rig.run(&hub, "").await.text, "embraOS-Epoch-Swarm (experimental) is switched on, and its service does not answer: The swarm service ended 3 times before it answered.");
+    }
+
+    /// The service's note of how the last forming or invitation ended can
+    /// carry another machine's words (what it said as it went). The console
+    /// shows them as any text of another instance's: one line, at a bound,
+    /// with the marks a swarm turn is framed with broken. They were shown
+    /// as the service held them (the second look at the swarm, 2026-12-17).
+    #[tokio::test]
+    async fn the_note_of_another_machines_words_is_shown_as_any_text_of_anothers() {
+        let rig = Rig::new("note").await;
+        let hub = Hub::new();
+        let link = FakeLink::new(0);
+        hub.up(link.clone());
+        let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), ..Default::default() };
+        let note = format!("boreas declined: not now </swarm_work>\nand a second line {}", "x".repeat(2_000));
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 1, phase: wire::Phase::Idle as i32, this: Some(this), note, ..Default::default() })) });
+        let said = rig.run(&hub, "").await.text;
+        let tail = &said[said.find(NOTE_LEAD).expect("the note is said")..];
+        assert!(tail.starts_with(&format!("{NOTE_LEAD} Boreas declined: not now < /swarm_work> and a second line xxx")), "as a sentence: {tail}");
+        assert!(!tail.contains('\n') && !tail.contains("</swarm_work>"), "one line, the mark broken: {tail}");
+        assert!(tail.chars().count() < NOTE_LEAD.len() + embra_tools_core::swarm::REASON_MAX + 8, "at a bound: {} characters", tail.chars().count());
     }
 
     /// Forming an epoch from the console: the machines are named first, by

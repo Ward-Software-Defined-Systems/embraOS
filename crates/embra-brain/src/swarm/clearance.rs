@@ -80,7 +80,7 @@ impl Checked {
         } else {
             Verdict::Allow
         };
-        Checked::Judged { verdict: word, lines: verdict.touched_lines.clone(), rationale: sealed_reason(&verdict.rationale), judge, at_ms }
+        Checked::Judged { verdict: word, lines: sealed_lines(&verdict.touched_lines), rationale: sealed_reason(&verdict.rationale), judge, at_ms }
     }
 
     /// The record of the judgment as the charter's acceptance carries it.
@@ -128,6 +128,29 @@ fn sealed_reason(rationale: &str) -> String {
     sealed
 }
 
+/// The most characters of one soul line a judgment seals: what a console
+/// shows of one ([`said`]).
+const SOUL_LINE_MAX: usize = 200;
+
+/// The soul lines a judge names as an acceptance seals them: as many as a
+/// page shows (`embra_tools_core::swarm::SOUL_LINES_MAX`), each whole up to
+/// [`SOUL_LINE_MAX`] characters and cut there with an ellipsis. The charter
+/// every member holds carries no more of them.
+fn sealed_lines(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .take(embra_tools_core::swarm::SOUL_LINES_MAX)
+        .map(|line| {
+            if line.chars().count() <= SOUL_LINE_MAX {
+                return line.clone();
+            }
+            let mut sealed: String = line.chars().take(SOUL_LINE_MAX - 1).collect();
+            sealed.push('\u{2026}');
+            sealed
+        })
+        .collect()
+}
+
 /// What follows from a judgment without the operator: a refusal declines,
 /// and the instance that forms the epoch accepts what its soul allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,11 +193,15 @@ pub(crate) fn row(charter: &CharterView) -> String {
     format!("{} charter of epoch {}: this instance's soul is asked]", super::texts::ROW_PREFIX, shown(&charter.epoch, 40))
 }
 
+/// What follows a judgment on the consoles when its charter left while the
+/// soul was asked: nothing is answered with it.
+pub(crate) const NO_LONGER_BEFORE: &str = "That charter is no longer before this instance: the judgment answers for nothing.";
+
 /// What every console is told of the judgment, and what follows from it.
 pub(crate) fn said(checked: &Checked, charter: &CharterView, leads: bool) -> String {
     let epoch = format!("epoch \"{}\" ({})", shown(&charter.name, 64), shown(&charter.epoch, 40));
     let of = if leads { format!("the charter of the {epoch} it forms") } else { format!("the charter of {epoch}, which {} leads", shown(charter.name_of(charter.leader()), 64)) };
-    let named = |lines: &[String]| if lines.is_empty() { String::new() } else { format!(" The soul lines it names: {}.", lines.iter().map(|line| format!("\"{}\"", shown(line, 200))).collect::<Vec<_>>().join("; ")) };
+    let named = |lines: &[String]| if lines.is_empty() { String::new() } else { format!(" The soul lines it names: {}.", lines.iter().map(|line| format!("\"{}\"", shown(line, SOUL_LINE_MAX))).collect::<Vec<_>>().join("; ")) };
     match checked {
         Checked::Judged { verdict, lines, rationale, judge, .. } => {
             let why = format!("{}{}", super::act::sentence(&shown(rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)), named(lines));
@@ -224,6 +251,29 @@ mod tests {
         assert_eq!(judge_for(&config("native", Some("gemini"))), Judge::Provider(gemini));
         assert_eq!(judge_for(&config("native", Some("native"))), Judge::Nobody);
         assert_eq!(judge_for(&config("native", Some("no-such-provider"))), Judge::Nobody);
+    }
+
+    /// A judgment's soul lines are sealed as a page shows them and no
+    /// further: twelve of them, each as long as a console shows one. The
+    /// judge's reason was sealed to a bound and its lines were not: a judge
+    /// that named every line of a soul, or one long text as a line, wrote
+    /// all of it into the acceptance, which every member's charter holds
+    /// from then on (the second look at the swarm, 2026-12-17).
+    #[test]
+    fn a_judgments_soul_lines_are_sealed_as_few_and_as_short_as_they_are_shown() {
+        let mut lines: Vec<String> = (0..40).map(|n| format!("Line {n} of the soul.")).collect();
+        lines[1] = "x".repeat(5_000);
+        let verdict = crate::guardian::replicant::ReplicantVerdict { verdict: "escalate".to_string(), touched_lines: lines.clone(), rationale: "it names much".to_string() };
+        let checked = Checked::judged(&verdict, "Anthropic · opus-5".to_string(), 7);
+        let Checked::Judged { lines: sealed, .. } = &checked else { panic!("{checked:?}") };
+        assert_eq!(sealed.len(), embra_tools_core::swarm::SOUL_LINES_MAX, "the lines a page shows");
+        assert_eq!(sealed[0], "Line 0 of the soul.", "a line that fits is whole");
+        assert_eq!((sealed[1].chars().count(), sealed[1].ends_with('\u{2026}')), (SOUL_LINE_MAX, true), "a longer one is cut, and marked");
+        assert_eq!(checked.record(9).unwrap().soul_lines, *sealed, "the acceptance carries what was sealed");
+        assert_eq!(checked.noted(9).soul_lines, *sealed, "and so does the note for the page");
+        let few = crate::guardian::replicant::ReplicantVerdict { touched_lines: lines[..3].iter().step_by(2).cloned().collect(), ..verdict };
+        let Checked::Judged { lines: kept, .. } = Checked::judged(&few, String::new(), 7) else { panic!() };
+        assert_eq!(kept, ["Line 0 of the soul.", "Line 2 of the soul."]);
     }
 
     /// What a judgment does by itself, and what the operator's word does
