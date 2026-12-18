@@ -269,15 +269,27 @@ impl Responder {
         }
     }
 
-    /// The cards and their addresses changed: a card that came or whose
-    /// addresses changed is announced to again, twice.
+    /// The cards and their addresses changed. A card that came, or whose
+    /// addresses changed, never heard this machine ask for its names as it
+    /// holds them now: the responder goes back to its start, asks three
+    /// times on every card after a random moment within a quarter second,
+    /// and announces when nobody answered (RFC 6762, 8: at a change of a
+    /// link the two startup steps are taken again). Until then it answers
+    /// for nothing, as at its start. An announcement carries the flush bit:
+    /// sent unasked on a link where another machine holds the name, it put
+    /// that machine's records out of its neighbours' caches, and a
+    /// responder that started before the machine had a card had asked
+    /// nobody at all. A card that left changes nothing.
     pub fn set_cards(&mut self, now: Time, cards: Vec<Card>) {
         let changed = cards.iter().any(|card| !self.cards.contains(card));
         self.cards = cards;
-        if changed && self.state == State::Running {
+        if changed && matches!(self.state, State::Probing | State::Running) {
+            self.state = State::Probing;
+            self.probes = 0;
             self.announcements = 0;
-            self.next = Some(now);
+            self.next = Some(now.after(self.jitter.next(0, PROBE_EVERY_MS)));
             self.multicast_at.clear();
+            self.pending.clear();
         }
     }
 
@@ -712,19 +724,117 @@ mod tests {
         assert_eq!(r.arrived(Time(11_100), 2, asker(40_000), &query(vec![(host(), TYPE_A, false)])).len(), 1);
     }
 
+    /// A card whose addresses changed is probed on again, with the records
+    /// as they are now, and then announced to twice; the same cards again
+    /// change nothing.
     #[test]
-    fn a_card_that_came_or_changed_is_announced_to_again() {
+    fn a_card_that_changed_is_probed_again_and_then_announced_to() {
         let mut r = running();
         let mut changed = cards();
         changed[1].v4.push(Ipv4Addr::new(192, 0, 2, 18));
         r.set_cards(Time(5_000), changed);
-        let sent = run(&mut r, 5_000, 7_000);
-        let on_three: Vec<&Send> = sent.iter().map(|(_, s)| s).filter(|s| s.card == 3 && s.message.response).collect();
-        assert_eq!(on_three.len(), 2);
-        assert!(on_three[0].message.answers.iter().any(|r| r.data == Rdata::A(Ipv4Addr::new(192, 0, 2, 18))));
+        let sent = run(&mut r, 5_000, 8_000);
+        let on_three: Vec<&(u64, Send)> = sent.iter().filter(|(_, s)| s.card == 3).collect();
+        let probes: Vec<&&(u64, Send)> = on_three.iter().filter(|(_, s)| !s.message.response).collect();
+        assert_eq!(probes.len(), PROBES as usize);
+        assert!(probes[0].1.message.authority.iter().any(|r| r.data == Rdata::A(Ipv4Addr::new(192, 0, 2, 18))), "the records it proposes now");
+        let announced: Vec<&&(u64, Send)> = on_three.iter().filter(|(_, s)| s.message.response).collect();
+        assert_eq!(announced.len(), ANNOUNCEMENTS as usize);
+        assert!(announced[0].0 >= probes[2].0 + PROBE_EVERY_MS, "after the third probe went unanswered");
+        assert!(announced[0].1.message.answers.iter().any(|r| r.data == Rdata::A(Ipv4Addr::new(192, 0, 2, 18))));
         // The same cards again: nothing.
         let mut r = running();
         r.set_cards(Time(5_000), cards());
+        assert_eq!(r.state(), State::Running);
         assert!(run(&mut r, 5_000, 7_000).is_empty());
+        // A card that left: nothing either.
+        let mut r = running();
+        r.set_cards(Time(5_000), cards()[..1].to_vec());
+        assert_eq!(r.state(), State::Running);
+        assert!(run(&mut r, 5_000, 7_000).is_empty());
+    }
+
+    /// A card that comes after the responder started never heard this
+    /// machine ask for its names: the responder goes back to its start,
+    /// asks three times on every card and announces when nobody answered
+    /// (RFC 6762, 8: at a change of a link the two startup steps are taken
+    /// again). An announcement carries the flush bit: sent unasked on a
+    /// link where another machine holds the name, it put that machine's
+    /// records out of its neighbours' caches. A responder that started
+    /// before the machine had a card had asked nobody at all.
+    #[test]
+    fn a_card_that_comes_later_is_probed_before_anything_is_announced_on_it() {
+        // Started with no card: it runs, and nothing was sent.
+        let mut r = Responder::new(host(), consoles(), Vec::new(), Time(0), 0x5eed);
+        assert!(run(&mut r, 0, 3_000).is_empty());
+        assert_eq!(r.state(), State::Running);
+        r.set_cards(Time(5_000), cards());
+        assert_eq!(r.state(), State::Probing, "back at its start");
+        assert!(r.arrived(Time(5_000), 2, asker(5353), &query(vec![(host(), TYPE_A, false)])).is_empty(), "asked meanwhile: not answered yet");
+        let sent = run(&mut r, 5_000, 8_000);
+        for card in [2, 3] {
+            let on: Vec<&(u64, Send)> = sent.iter().filter(|(_, s)| s.card == card).collect();
+            let probes: Vec<u64> = on.iter().filter(|(_, s)| !s.message.response).map(|(at, _)| *at).collect();
+            assert_eq!(probes.len(), PROBES as usize, "card {card}: {probes:?}");
+            assert!(probes[0] <= 5_000 + PROBE_EVERY_MS && probes.windows(2).all(|pair| pair[1] - pair[0] == PROBE_EVERY_MS), "card {card}: {probes:?}");
+            let announced: Vec<u64> = on.iter().filter(|(_, s)| s.message.response).map(|(at, _)| *at).collect();
+            assert_eq!(announced.len(), ANNOUNCEMENTS as usize, "card {card}: {announced:?}");
+            assert!(announced[0] >= probes[2] + PROBE_EVERY_MS, "card {card}: nothing is announced before the third probe went unanswered");
+        }
+        assert_eq!(r.state(), State::Running);
+        assert_eq!(r.arrived(Time(9_000), 2, asker(5353), &query(vec![(host(), TYPE_A, false)])).len(), 1, "and answered for from then on");
+
+        // Another machine holds the name on the card that came: it answers
+        // the probe, and nothing was announced there.
+        let mut r = running();
+        let mut more = cards();
+        more.push(Card { index: 4, v4: vec![Ipv4Addr::new(192, 0, 2, 33)], v6: vec![] });
+        r.set_cards(Time(5_000), more);
+        let mut sent = run(&mut r, 5_000, 5_300);
+        let theirs = Message { response: true, answers: vec![Record { name: host(), class: CLASS_IN, flush: true, ttl: HOST_TTL, data: Rdata::A(Ipv4Addr::new(192, 0, 2, 99)) }], ..Message::default() };
+        r.arrived(Time(5_310), 4, asker(5353), &wire::write(&theirs));
+        assert_eq!(r.state(), State::Conflict);
+        sent.extend(run(&mut r, 5_310, 9_000));
+        assert!(sent.iter().any(|(_, s)| s.card == 4 && !s.message.response), "it asked on the card that came");
+        assert!(!sent.iter().any(|(_, s)| s.card == 4 && s.message.response), "and announced nothing there");
+    }
+
+    /// A responder that met a conflict, or was stopped, stays so when a
+    /// card comes: the name is another machine's until the operator names
+    /// this one, and nothing is asked or announced meanwhile.
+    #[test]
+    fn a_card_that_comes_starts_nothing_after_a_conflict_or_a_stop() {
+        let theirs = Message { response: true, answers: vec![Record { name: host(), class: CLASS_IN, flush: true, ttl: HOST_TTL, data: Rdata::A(Ipv4Addr::new(192, 0, 2, 99)) }], ..Message::default() };
+        let mut more = cards();
+        more.push(Card { index: 4, v4: vec![Ipv4Addr::new(192, 0, 2, 33)], v6: vec![] });
+        let mut r = running();
+        r.arrived(Time(4_000), 2, asker(5353), &wire::write(&theirs));
+        assert_eq!(r.state(), State::Conflict);
+        r.set_cards(Time(5_000), more.clone());
+        assert_eq!(r.state(), State::Conflict);
+        assert!(run(&mut r, 5_000, 8_000).is_empty());
+        let mut r = running();
+        r.stop();
+        assert_eq!(r.state(), State::Stopped);
+        r.set_cards(Time(5_000), more);
+        assert_eq!(r.state(), State::Stopped);
+        assert!(run(&mut r, 5_000, 8_000).is_empty());
+    }
+
+    /// A card that comes while the name is being probed hears three probes
+    /// of its own before the name is announced on it.
+    #[test]
+    fn a_card_that_comes_while_the_name_is_probed_hears_three_probes_too() {
+        let mut r = Responder::new(host(), consoles(), cards()[..1].to_vec(), Time(0), 0x5eed);
+        let mut sent = run(&mut r, 0, 400);
+        assert!(sent.iter().any(|(_, s)| s.card == 2 && !s.message.response), "the first card was asked on");
+        r.set_cards(Time(410), cards());
+        sent.extend(run(&mut r, 410, 4_000));
+        let on_three: Vec<&(u64, Send)> = sent.iter().filter(|(_, s)| s.card == 3).collect();
+        let probes: Vec<u64> = on_three.iter().filter(|(_, s)| !s.message.response).map(|(at, _)| *at).collect();
+        assert_eq!(probes.len(), PROBES as usize, "{probes:?}");
+        let announced: Vec<u64> = on_three.iter().filter(|(_, s)| s.message.response).map(|(at, _)| *at).collect();
+        assert!(!announced.is_empty() && announced[0] >= probes[2] + PROBE_EVERY_MS, "{probes:?} {announced:?}");
+        assert_eq!(r.state(), State::Running);
     }
 }
