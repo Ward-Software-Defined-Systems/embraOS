@@ -12,8 +12,8 @@ use embra_boot::swarm::SERVICE_NAME;
 use embra_common::proto::common::{HealthCheckRequest, HealthCheckResponse, HealthStatus};
 use embra_swarm::proto::swarm_service_server::SwarmService;
 use embra_swarm::proto::{
-    BrainDown, BrainUp, ControlReply, ControlRequest, Phase, ReadReply, ReadRequest, SendReply, SendRequest, Snapshot, StatusRequest, WatchFrame, WatchRequest,
-    brain_up, watch_frame,
+    BrainDown, BrainUp, ControlReply, ControlRequest, LedgerAnswer, LedgerAsk, Phase, ReadReply, ReadRequest, SendReply, SendRequest, Snapshot, StatusRequest, WatchFrame,
+    WatchRequest, brain_up, watch_frame,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -146,6 +146,13 @@ impl SwarmService for Service {
         Ok(Response::new(self.ask(|reply| Ask::Status { reply }).await?))
     }
 
+    /// The epoch's ledger: a record written, records read, where it stands.
+    async fn ledger(&self, request: Request<LedgerAsk>) -> Result<Response<LedgerAnswer>, Status> {
+        admitted(&request, Asked::Brains)?;
+        let ask = request.into_inner();
+        Ok(Response::new(self.ask(|reply| Ask::Ledger { ask, reply }).await?))
+    }
+
     type WatchStream = Down<WatchFrame>;
 
     /// A snapshot, then every change. A watcher that falls behind is sent
@@ -234,13 +241,15 @@ mod caller_tests {
         assert_eq!([Asked::Brains, Asked::Watch, Asked::Health].map(|asked| may_ask(None, asked)), [false, false, true]);
         assert_eq!([Asked::Brains, Asked::Watch].map(|asked| may_ask(Some("embra-console"), asked)), [false, false]);
         let code = include_str!("service.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
-        for (method, asked) in [("attach", "Brains"), ("send", "Brains"), ("control", "Brains"), ("read", "Brains"), ("status", "Brains"), ("watch", "Watch"), ("health_check", "Health")] {
+        let methods = [("attach", "Brains"), ("send", "Brains"), ("control", "Brains"), ("read", "Brains"), ("status", "Brains"), ("ledger", "Brains"), ("watch", "Watch"), ("health_check", "Health")];
+        assert_eq!(code.matches("\n    async fn ").count(), methods.len() + 1, "every call of the service is in the list (and `ask`, which is none)");
+        for (method, asked) in methods {
             let at = code.find(&format!("    async fn {method}(")).unwrap_or_else(|| panic!("{method}"));
             let first = code[at..].lines().nth(1).unwrap_or_default().trim();
             assert_eq!(first, format!("admitted(&request, Asked::{asked})?;"), "{method} asks the rule first");
         }
         let web = include_str!("../../embra-web/src/swarm_feed.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
-        let asked: Vec<&str> = ["attach(", "send(", "control(", "read(", "status(", "watch(", "health_check("].into_iter().filter(|call| web.contains(&format!("client.{call}"))).collect();
+        let asked: Vec<&str> = ["attach(", "send(", "control(", "read(", "status(", "ledger(", "watch(", "health_check("].into_iter().filter(|call| web.contains(&format!("client.{call}"))).collect();
         assert_eq!(asked, ["watch("], "the web console's feed watches and asks nothing else");
     }
 }

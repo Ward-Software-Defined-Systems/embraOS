@@ -11,6 +11,7 @@ mod bus;
 mod config;
 mod driver;
 mod epoch_log;
+mod ledger;
 mod link;
 mod mdns;
 mod service;
@@ -75,13 +76,34 @@ type Loopback = tokio_stream::wrappers::ReceiverStream<std::io::Result<embra_com
 /// its connections.
 async fn serve(config: Config, links: TcpListener, grpc: Loopback, leaf: LeafFrom, mdns: watch::Receiver<Option<mdns::sockets::Says>>, written: oneshot::Sender<()>) -> anyhow::Result<()> {
     let inputs = mpsc::channel(1024);
+    // The ledger's keeper, where embrad runs a ledger database beside this
+    // service: it asks the database on loopback, under the machine's CA.
+    let ledger = config.ledger.clone().map(|at| {
+        let port = at.replication_port;
+        ledger::spawn(ledger::HttpDb::new(std::path::PathBuf::from(embra_common::tls::CA_PATH), at), port, inputs.0.clone(), driver::Input::Ledger)
+    });
+    serve_with(config, links, grpc, leaf, mdns, written, inputs, ledger).await
+}
+
+/// [`serve`], with the service's inputs and its ledger's keeper as given.
+#[expect(clippy::too_many_arguments, reason = "the service's parts, each made by its caller: the tests give a ledger's keeper of their own")]
+async fn serve_with(
+    config: Config,
+    links: TcpListener,
+    grpc: Loopback,
+    leaf: LeafFrom,
+    mdns: watch::Receiver<Option<mdns::sockets::Says>>,
+    written: oneshot::Sender<()>,
+    inputs: (mpsc::Sender<driver::Input>, mpsc::Receiver<driver::Input>),
+    ledger: Option<mpsc::UnboundedSender<ledger::Cmd>>,
+) -> anyhow::Result<()> {
     let service = service::Service::new(inputs.0.clone(), mdns);
     tokio::spawn(async move {
         if let Err(e) = Server::builder().add_service(SwarmServiceServer::new(service)).serve_with_incoming(grpc).await {
             tracing::error!(error = %e, "the loopback service ended");
         }
     });
-    driver::run(Sources { config, links, leaf, inputs, written }).await
+    driver::run(Sources { config, links, leaf, inputs, written, ledger }).await
 }
 
 /// The service with the swarm off: its loopback gRPC alone, for mDNS's
@@ -186,8 +208,9 @@ mod tests {
     use crate::tls::test_support::Ca;
     use embra_swarm::proto::swarm_service_client::SwarmServiceClient;
     use embra_swarm::proto::{
-        AnswerCharter, BrainDown, BrainHello, BrainReport, BrainState, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, MemberLink, Outcome, Phase,
-        SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom, watch_event, watch_frame,
+        AnswerCharter, BrainDown, BrainHello, BrainReport, BrainState, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, LedgerAnswer, LedgerAsk,
+        LedgerQuery, LedgerRecord, LedgerStand, MemberLink, Outcome, Phase, SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom,
+        ledger_ask, watch_event, watch_frame,
     };
     use std::net::Ipv6Addr;
     use std::path::PathBuf;
@@ -276,6 +299,17 @@ mod tests {
         /// The same, with the certificate this start shows, its links taken
         /// on `bind`.
         async fn start_leaf(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>, bind: IpAddr) -> Self {
+            Self::start_whole(dir, name, leaf, link_port, epoch_open, bind, None).await
+        }
+
+        /// A service that keeps the epoch's ledger in the database `net`
+        /// has for the machine of this CA, with its links on `link_port`
+        /// (any free one when 0).
+        async fn start_with_ledger(dir: PathBuf, name: &str, ca: &Ca, link_port: u16, net: &crate::ledger::fake::Net) -> Self {
+            Self::start_whole(dir, name, ca.peer(), link_port, Vec::new(), Ipv4Addr::LOCALHOST.into(), Some(net.db(&ca.der()))).await
+        }
+
+        async fn start_whole(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>, bind: IpAddr, ledger: Option<crate::ledger::fake::FakeDb>) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let leaf = Arc::new(leaf);
             let data_dir = dir.clone();
@@ -313,8 +347,11 @@ mod tests {
                     bus_port: embra_boot::swarm::BUS_PORT,
                     // A member whose call is refused is handed its charter back after two seconds here.
                     handed_back_after_ms: 2_000,
+                    ledger: None,
                 };
-                tokio::spawn(serve(config, links, grpc, LeafFrom::Given(leaf), watch::channel(None).1, written));
+                let inputs = mpsc::channel(1024);
+                let keeper = ledger.map(|db| crate::ledger::spawn(db, LEDGER_PORT, inputs.0.clone(), driver::Input::Ledger));
+                tokio::spawn(serve_with(config, links, grpc, LeafFrom::Given(leaf), watch::channel(None).1, written, inputs, keeper));
                 (link_port, grpc_at)
             });
             let (link_port, grpc_at): (u16, SocketAddr) = bound.await.unwrap();
@@ -355,6 +392,25 @@ mod tests {
             if reply.ok { Ok(reply.message) } else { Err(reply.message) }
         }
 
+        /// What the brain asks of the epoch's ledger.
+        async fn ledger(&mut self, ask: ledger_ask::Ask) -> LedgerAnswer {
+            self.client.ledger(LedgerAsk { ask: Some(ask) }).await.unwrap().into_inner()
+        }
+
+        async fn append(&mut self, kind: &str, title: &str, body: &str) -> Result<LedgerRecord, String> {
+            let record = LedgerRecord { kind: kind.to_string(), title: title.to_string(), body: body.to_string(), ..LedgerRecord::default() };
+            let answer = self.ledger(ledger_ask::Ask::Append(record)).await;
+            if answer.ok { Ok(answer.record.expect("the record that was written")) } else { Err(answer.said) }
+        }
+
+        /// The intelligence's records of the epoch's ledger, as this
+        /// machine's service answers them.
+        async fn records(&mut self) -> Vec<LedgerRecord> {
+            let answer = self.ledger(ledger_ask::Ask::Query(LedgerQuery { limit: 100, ..LedgerQuery::default() })).await;
+            assert!(answer.ok, "{}", answer.said);
+            answer.records
+        }
+
         /// Waits until the machine's state is as asked, within the
         /// deadline.
         async fn until(&mut self, what: &str, mut is: impl FnMut(&Snapshot) -> bool) -> Snapshot {
@@ -385,6 +441,20 @@ mod tests {
             });
             waited.await.unwrap_or_else(|_| panic!("{what}: not within the deadline"))
         }
+    }
+
+    /// The port the tests' ledger databases are read at: no socket is bound
+    /// to it, the stand-ins know each other by their machines' CAs.
+    const LEDGER_PORT: u16 = 3348;
+
+    /// Waits until `is`, within the deadline.
+    async fn eventually(what: &str, mut is: impl FnMut() -> bool) {
+        let waited = tokio::time::timeout(WITHIN, async {
+            while !is() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        waited.await.unwrap_or_else(|_| panic!("{what}: not within the deadline"));
     }
 
     fn allow() -> Clearance {
@@ -426,6 +496,321 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    /// Three machines that keep the ledger, in one epoch, with the
+    /// databases of the test's own.
+    async fn formed_with_ledgers(tag: &str, net: &crate::ledger::fake::Net) -> (Vec<Ca>, Vec<Machine>) {
+        let names = ["Embra", "Aspen", "Cerulean"];
+        let cas: Vec<Ca> = names.iter().map(|name| Ca::new(name)).collect();
+        let mut machines = Vec::new();
+        for (name, ca) in names.iter().zip(&cas) {
+            let dir = std::env::temp_dir().join(format!("embra-swarmd-{tag}-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            machines.push(Machine::start_with_ledger(dir, name, ca, 0, net).await);
+        }
+        form(&mut machines).await;
+        (cas, machines)
+    }
+
+    fn ledger_of(snapshot: &Snapshot) -> embra_swarm::proto::LedgerInfo {
+        snapshot.epoch.clone().expect("an epoch").ledger.expect("the service keeps a ledger")
+    }
+
+    fn end(note: &str) -> Control {
+        Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: note.to_string(), ..Default::default() })
+    }
+
+    /// Machines whose services keep the ledger form an epoch: each makes
+    /// the epoch's collection in its database, names the others' databases
+    /// as its peers by their CA certificates, and binds its stream to its
+    /// member. A record one intelligence writes is read at every member,
+    /// with the member that wrote it and how many hold it. A paused epoch's
+    /// ledger takes none. The leader's word closes it: every database is
+    /// sealed with one digest and holds the same records, and takes none
+    /// after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_epochs_ledger_is_kept_by_every_member_and_sealed_where_the_leader_declares() {
+        use crate::ledger::{collection_of, peer_name, statement_of};
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+
+        // The collection, the peers, and every stream's binding, at each.
+        for (machine, der) in ders.iter().enumerate() {
+            eventually("every stream's binding is in the machine's database", || {
+                net.of(der, |db| db.collections.get(&collection).is_some_and(|held| held.documents().iter().filter(|document| document["kind"] == crate::ledger::KIND_BINDING).count() == 3))
+            })
+            .await;
+            net.of(der, |db| {
+                assert_eq!(db.collections.keys().collect::<Vec<_>>(), [&collection]);
+                assert_eq!(db.peers.len(), 2, "the two other members");
+                for other in (0..3).filter(|other| *other != machine) {
+                    let (wanted, _) = &db.peers[&peer_name(&ders[other])];
+                    let anchor = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(wanted.anchor.as_bytes()).unwrap();
+                    assert_eq!(anchor.as_ref(), ders[other].as_slice(), "known by its machine's CA certificate");
+                    assert_eq!(wanted.addresses, [format!("127.0.0.1:{LEDGER_PORT}")], "read where the member was reached, on the ledger's port");
+                    assert_eq!(wanted.shares[&collection], (true, true), "served, and read");
+                }
+                assert!(db.made.is_empty(), "an open ledger is asked to be nothing else");
+            });
+            assert_eq!(ledger_of(&machines[machine].snapshot().await).stand(), LedgerStand::Open);
+        }
+        // The machine that formed the epoch wrote the charter's record.
+        let charters: Vec<serde_json::Value> = net.of(&ders[2], |db| db.collections[&collection].documents().into_iter().filter(|document| document["kind"] == crate::ledger::KIND_CHARTER).collect());
+        assert_eq!(charters.len(), 1);
+        assert_eq!((charters[0]["title"].as_str(), charters[0]["body"].as_str()), (Some("atlas"), Some("Map the archives and say where they disagree.")));
+        // A stream's first record is its binding: the charter's comes after.
+        assert_eq!(charters[0]["_oseq"].as_u64(), Some(2));
+        let bindings: Vec<serde_json::Value> = net.of(&ders[2], |db| db.collections[&collection].documents().into_iter().filter(|document| document["kind"] == crate::ledger::KIND_BINDING).collect());
+        assert!(bindings.iter().all(|binding| binding["_oseq"].as_u64() == Some(1)), "{bindings:?}");
+
+        // A record of the second machine's intelligence.
+        assert!(machines[1].append("Decision", "x", "y").await.unwrap_err().starts_with("a record's kind is a lowercase letter"));
+        let written = machines[1].append("decision", "Where the archives disagree", "The third archive names another year.").await.unwrap();
+        assert_eq!((written.kind.as_str(), written.title.as_str(), written.body.as_str()), ("decision", "Where the archives disagree", "The third archive names another year."));
+        assert!(written.bound && written.member == 1 && written.oseq == 2 && written.id.starts_with(&format!("{}.", hex_of(&written.origin))), "{written:?}");
+        for (machine, asked) in machines.iter_mut().enumerate() {
+            let mut read = Vec::new();
+            for _ in 0..600 {
+                read = asked.records().await;
+                if read.len() == 1 && read[0].settled && read[0].held_by == 3 && read[0].bound {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(read.len(), 1, "machine {machine} reads the record, and none of the service's own");
+            let found = &read[0];
+            assert_eq!((found.id.as_str(), found.title.as_str(), found.member, found.oseq), (written.id.as_str(), "Where the archives disagree", 1, 2));
+            assert!(found.settled && found.held_by == 3 && found.bound, "every member holds it: {found:?}");
+        }
+        // With the service's own records, and one kind alone.
+        let all = machines[0].ledger(ledger_ask::Ask::Query(LedgerQuery { with_the_services_own: true, limit: 100, ..LedgerQuery::default() })).await;
+        assert_eq!(all.records.len(), 5, "three bindings, the charter's record, the decision");
+        let charter = machines[0].ledger(ledger_ask::Ask::Query(LedgerQuery { kind: crate::ledger::KIND_CHARTER.to_string(), limit: 100, ..LedgerQuery::default() })).await;
+        assert_eq!(charter.records.iter().map(|record| (record.title.as_str(), record.member, record.bound)).collect::<Vec<_>>(), [("atlas", 0, true)]);
+        // A page at a time.
+        let first = machines[0].ledger(ledger_ask::Ask::Query(LedgerQuery { with_the_services_own: true, limit: 2, ..LedgerQuery::default() })).await;
+        assert!(first.records.len() == 2 && !first.next.is_empty());
+        let rest = machines[0].ledger(ledger_ask::Ask::Query(LedgerQuery { with_the_services_own: true, limit: 100, after: first.next, ..LedgerQuery::default() })).await;
+        assert!(rest.records.len() == 3 && rest.next.is_empty());
+
+        // Where the ledger stands, as a member's service sees it.
+        let status = machines[2].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
+        assert!(status.kept && status.database.is_empty() && status.collection == collection && status.epoch_id == epoch.id);
+        assert_eq!(status.held, std::slice::from_ref(&epoch.id));
+        let mut members: Vec<(u32, u64, u64)> = status.streams.iter().map(|stream| (stream.member, stream.held, stream.settled)).collect();
+        members.sort();
+        assert_eq!(members, [(0, 2, 2), (1, 2, 2), (2, 1, 1)], "each member's stream, as far as it is held and settled");
+        assert!(status.streams.iter().all(|stream| stream.bound));
+        assert_eq!(status.peers.iter().map(|peer| (peer.member, peer.answers, peer.behind)).collect::<Vec<_>>(), [(0, true, 0), (1, true, 0)]);
+        assert!(status.frozen.is_empty() && status.seal_digest.is_empty() && !status.sealed);
+
+        // The leader's next version of the frame is a record of the ledger
+        // too, in the leader's stream.
+        let mut next = machines[0].snapshot().await.frame.expect("the epoch's frame");
+        next.kinds.push(embra_swarm::proto::KindDecl { name: "challenge".to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
+        machines[0].control(Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })).await.unwrap();
+        let mut logged = Vec::new();
+        for _ in 0..600 {
+            let asked = machines[2].ledger(ledger_ask::Ask::Query(LedgerQuery { kind: crate::ledger::KIND_LOG.to_string(), limit: 100, ..LedgerQuery::default() })).await;
+            logged = asked.records;
+            if logged.len() == 1 && logged[0].settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(logged.iter().map(|record| (record.title.as_str(), record.member, record.bound, record.settled)).collect::<Vec<_>>(), [("ratify", 0, true, true)], "{logged:?}");
+        assert!(logged[0].body.contains("challenge"), "what the version changed: {}", logged[0].body);
+        assert_eq!(machines[1].records().await.len(), 1, "no record of the intelligence's");
+
+        // A paused epoch's ledger takes no record.
+        machines[0].control(Control::Pause(true)).await.unwrap();
+        machines[1].until("the ledger is paused", |s| ledger_of(s).stand() == LedgerStand::Paused).await;
+        eventually("the database is frozen", || net.of(&ders[1], |db| db.collections[&collection].frozen.is_some())).await;
+        assert_eq!(machines[1].append("decision", "Too late", "").await.unwrap_err(), "the epoch is paused: its ledger takes no record until it is resumed");
+        machines[0].control(Control::Pause(false)).await.unwrap();
+        machines[1].until("the ledger is open again", |s| ledger_of(s).stand() == LedgerStand::Open).await;
+        eventually("the database is thawed", || net.of(&ders[1], |db| db.collections[&collection].frozen.is_none())).await;
+        machines[1].append("finding", "In time", "").await.unwrap();
+
+        // The leader's word: the ledger is closed first.
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        for machine in machines.iter_mut() {
+            let over = machine.until("the epoch ended and its ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+            let said = ledger_of(&over);
+            assert_eq!(said.heads.len(), 3, "a head a stream");
+            assert!(!said.closing && said.refused.is_empty());
+            assert_eq!(over.epoch.unwrap().end(), Outcome::Satisfied);
+        }
+        for der in &ders {
+            eventually("the database took the seal", || net.of(der, |db| db.collections[&collection].sealed.is_some())).await;
+        }
+        let sealed: Vec<(String, Vec<serde_json::Value>, usize)> =
+            ders.iter().map(|der| net.of(der, |db| (db.collections[&collection].sealed.clone().unwrap().digest, db.collections[&collection].documents(), db.collections[&collection].discarded.len()))).collect();
+        assert!(sealed.iter().all(|(digest, documents, set_aside)| *digest == sealed[0].0 && *documents == sealed[0].1 && *set_aside == 0), "one digest, the same records, nothing set aside");
+        assert_eq!(sealed[0].1.len(), 7, "three bindings, the charter's record, the frame's version and the two records");
+        // What the seal says of itself is the leader's declare, with the key that signed it.
+        let statement = net.of(&ders[1], |db| statement_of(&db.collections[&collection].sealed.as_ref().unwrap().statement)).expect("the seal carries the protocol's statement");
+        assert_eq!(statement.epoch_id, epoch.id);
+        assert!(statement.declare.is_some() && statement.key.is_some());
+        // What each database was asked to be: frozen, thawed, frozen under the close's pause, sealed.
+        for der in &ders {
+            let made = net.of(der, |db| db.made.clone());
+            assert!(matches!(made.as_slice(), [first, thaw, second, seal] if first.starts_with("freeze pause 1.") && thaw == "thaw" && second.starts_with("freeze pause 1.") && first != second && seal == "seal"), "{made:?}");
+        }
+        assert_eq!(machines[2].append("finding", "After the end", "").await.unwrap_err(), "the epoch has ended and its ledger is sealed: it takes no record");
+        let status = machines[1].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
+        assert!(status.sealed && status.seal_digest == sealed[0].0 && status.set_aside == 0, "{status:?}");
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A machine that was away while the epoch ended learns the end when
+    /// it is back, seals where the others sealed, and sets aside the record
+    /// it wrote that reached none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_was_away_seals_where_the_others_did_and_sets_its_late_record_aside() {
+        use crate::ledger::collection_of;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-away", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        // A record in the epoch's first moment waits for its stream's
+        // binding: the binding is the stream's first record.
+        let mut first = machines[2].append("finding", "Read by all", "").await;
+        for _ in 0..600 {
+            if first.as_ref().is_err_and(|why| why == crate::ledger::NOT_BOUND) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                first = machines[2].append("finding", "Read by all", "").await;
+            }
+        }
+        let first = first.unwrap();
+        assert_eq!(first.oseq, 2, "after its stream's binding");
+        eventually("the record reached every database", || {
+            ders.iter().all(|der| net.of(der, |db| db.collections.get(&collection).is_some_and(|held| held.documents().iter().any(|document| document["_id"] == first.id.as_str()))))
+        })
+        .await;
+
+        // The third machine's database reaches no other, its intelligence
+        // writes a record, and its service stops.
+        net.cut(&ders[2], &ders[0], true);
+        net.cut(&ders[2], &ders[1], true);
+        let late = machines[2].append("finding", "Read by none", "").await.unwrap();
+        let away = machines.pop().unwrap();
+        let (port, dir) = (away.link_port, away.stop().await);
+        machines[0].until("the third machine is not linked", |s| s.members[2].link != MemberLink::Up as i32).await;
+
+        // The two that are left end the epoch. The leader waits until it
+        // hears the third no longer, and is asked again until then.
+        let mut asked = 0;
+        loop {
+            asked += 1;
+            assert!(asked < 30, "the close was refused every time");
+            assert_eq!(machines[0].control(end("Two archives are mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+            // The end is written and settled, or the close is refused.
+            let said = machines[0].until("the close is over", |s| s.phase == Phase::Ended as i32 || !ledger_of(s).refused.is_empty()).await;
+            if said.phase == Phase::Ended as i32 {
+                break;
+            }
+            assert!(ledger_of(&said).refused.contains("Cerulean"), "the member it waited for is named: {}", ledger_of(&said).refused);
+        }
+        for machine in machines.iter_mut() {
+            machine.until("the ledger is sealed", |s| ledger_of(s).stand() == LedgerStand::Sealed).await;
+        }
+        eventually("the two databases took the seal", || ders[..2].iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+        let digest = net.of(&ders[0], |db| db.collections[&collection].sealed.clone().unwrap().digest);
+        assert!(net.of(&ders[0], |db| db.collections[&collection].documents().iter().all(|document| document["_id"] != late.id.as_str())), "the late record reached nobody");
+        assert!(net.of(&ders[2], |db| db.collections[&collection].sealed.is_none() && db.collections[&collection].sealing.is_none()));
+
+        // The third machine is back, and its database reaches the others.
+        net.cut(&ders[2], &ders[0], false);
+        net.cut(&ders[2], &ders[1], false);
+        let mut back = Machine::start_with_ledger(dir, "Cerulean", &cas[2], port, &net).await;
+        back.until("the machine that was away holds the epoch as over, its ledger sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        eventually("its database took the seal", || net.of(&ders[2], |db| db.collections[&collection].sealed.is_some())).await;
+        net.of(&ders[2], |db| {
+            let held = &db.collections[&collection];
+            assert_eq!(held.sealed.as_ref().unwrap().digest, digest, "the same seal");
+            assert_eq!(held.discarded.iter().map(|document| document["_id"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>(), std::slice::from_ref(&late.id), "its late record is set aside, and kept");
+        });
+        let all: Vec<Vec<serde_json::Value>> = ders.iter().map(|der| net.of(der, |db| db.collections[&collection].documents())).collect();
+        assert!(all[1] == all[0] && all[2] == all[0], "every database holds the same records");
+        assert_eq!(back.ledger(ledger_ask::Ask::Status(true)).await.status.unwrap().set_aside, 1);
+    }
+
+    /// A member whose ledger database does not answer holds the close: the
+    /// leader's word is not written, the epoch's line names the member,
+    /// and the epoch stays paused. With the database back, the leader ends
+    /// the epoch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_whose_ledger_database_does_not_answer_is_named_and_the_epoch_stays_paused() {
+        use crate::ledger::collection_of;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-down", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        eventually("every database has the collection", || ders.iter().all(|der| net.of(der, |db| db.collections.contains_key(&collection)))).await;
+        net.of(&ders[2], |db| db.down = Some("the test stopped it".to_string()));
+        let status = machines[2].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
+        assert!(status.kept && status.database.contains("the test stopped it"), "its own service says why: {status:?}");
+
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap_err(), "the epoch's end is on its way: its ledger is closed first");
+        let refused = machines[0].until("the close is refused", |s| !ledger_of(s).refused.is_empty()).await;
+        assert_eq!(ledger_of(&refused).refused, "The epoch's end was not written: the ledger of Cerulean was not gathered in time. The epoch stays paused: end it again, or resume it.");
+        let line = refused.epoch.unwrap();
+        assert!(line.paused && line.end() == Outcome::Unspecified && refused.phase == Phase::Paused as i32);
+        // A database that does not answer is asked how it stands at each
+        // look, and is asked to be nothing: what it is is not known.
+        let asked = net.of(&ders[2], |db| db.asked_while_down.clone());
+        assert!(asked.len() >= 10 && asked.iter().all(|call| *call == "replica" || *call == "collections"), "{asked:?}");
+        assert!(net.of(&ders[0], |db| db.collections[&collection].sealed.is_none()));
+
+        net.of(&ders[2], |db| db.down = None);
+        eventually("the database that is back is frozen under the pause", || net.of(&ders[2], |db| db.collections[&collection].frozen.is_some())).await;
+
+        // The leader's own database stops answering: what it held when it
+        // was last seen is no ground for an end. The leader names itself.
+        net.of(&ders[0], |db| db.down = Some("the test stopped it".to_string()));
+        tokio::time::sleep(crate::ledger::LOOK_EVERY * 3).await;
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        let refused = machines[0].until("the close is refused again", |s| !ledger_of(s).refused.is_empty()).await;
+        assert_eq!(ledger_of(&refused).refused, "The epoch's end was not written: the ledger of Embra was not gathered in time. The epoch stays paused: end it again, or resume it.");
+        net.of(&ders[0], |db| db.down = None);
+        eventually("the leader's service sees its database again", || net.of(&ders[0], |db| db.asked_while_down.len() >= 2)).await;
+        tokio::time::sleep(crate::ledger::LOOK_EVERY * 3).await;
+
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        for machine in machines.iter_mut() {
+            machine.until("the epoch ended and its ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        }
+        eventually("every database took the seal", || ders.iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+    }
+
+    /// A service that keeps no ledger says so, and ends its epoch as
+    /// before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_that_keeps_no_ledger_says_so_and_writes_no_record() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("no-ledger", name, ca).await);
+        }
+        form(&mut machines).await;
+        assert!(machines[0].snapshot().await.epoch.unwrap().ledger.is_none(), "the epoch's line says nothing of a ledger");
+        assert_eq!(machines[0].append("decision", "x", "").await.unwrap_err(), "this instance's swarm service keeps no ledger");
+        let asked = machines[0].ledger(ledger_ask::Ask::Query(LedgerQuery::default())).await;
+        assert!(!asked.ok && asked.said == "this instance's swarm service keeps no ledger");
+        let status = machines[0].ledger(ledger_ask::Ask::Status(true)).await;
+        assert!(status.ok && !status.status.unwrap().kept);
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), "The epoch ends once a majority holds this.");
     }
 
     #[derive(Clone)]
@@ -834,6 +1219,7 @@ mod tests {
             bus_group_v6: embra_boot::swarm::BUS_GROUP_V6,
             bus_port: embra_boot::swarm::BUS_PORT,
             handed_back_after_ms: 2_000,
+            ledger: None,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd(trust::Link::at("127.0.0.1:1".parse().unwrap())), async move {

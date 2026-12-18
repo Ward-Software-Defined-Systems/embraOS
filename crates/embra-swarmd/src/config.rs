@@ -78,6 +78,9 @@ pub struct Config {
     /// charter back: the protocol's own time, by no flag; the service's
     /// tests give a shorter one.
     pub handed_back_after_ms: u64,
+    /// The ledger's database, where one runs beside this service
+    /// (`--ledger on`: embrad says so while it keeps one).
+    pub ledger: Option<crate::ledger::At>,
 }
 
 impl Config {
@@ -91,7 +94,7 @@ impl Config {
     /// flag without its value, or with one that does not read, is a
     /// configuration error, and the service stops there rather than guess.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I) -> Self {
-        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles"];
+        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles", "--ledger", "--ledger-addr", "--ledger-key-file", "--ledger-replication-port"];
         let flags = Flags::parse(args.into_iter().skip(1), &known).unwrap_or_else(|e| panic!("{e}"));
         let bus = match flags.value("--bus") {
             None | Some("cards") => BusCards::Leased,
@@ -102,6 +105,15 @@ impl Config {
             None | Some("on") => true,
             Some("off") => false,
             Some(other) => panic!("--swarm is on or off, not {other}"),
+        };
+        let ledger = match flags.value("--ledger") {
+            None | Some("off") => None,
+            Some("on") => Some(crate::ledger::At {
+                address: flags.value("--ledger-addr").map_or(embra_common::tls::LEDGER_ADDRESS, |v| v.parse().expect("--ledger-addr is an address and a port")),
+                key_file: flags.value("--ledger-key-file").map_or_else(|| PathBuf::from(embra_common::tls::LEDGER_API_KEY), PathBuf::from),
+                replication_port: flags.value("--ledger-replication-port").map_or(swarm::LEDGER_REPLICATION_PORT, |v| v.parse().expect("--ledger-replication-port is a port")),
+            }),
+            Some(other) => panic!("--ledger is on or off, not {other}"),
         };
         let mdns = flags.value("--mdns-name").map(|name| {
             assert!(embra_boot::names::local_name_ok(name), "--mdns-name is a name under .local, not {name}");
@@ -124,6 +136,7 @@ impl Config {
             bus_group_v6: flags.value("--bus-group-v6").map_or(swarm::BUS_GROUP_V6, |v| v.parse().expect("--bus-group-v6 is an IPv6 group")),
             bus_port: flags.value("--bus-port").map_or(swarm::BUS_PORT, |v| v.parse().expect("--bus-port is a port")),
             handed_back_after_ms: embra_swarm::time::HANDED_BACK_AFTER_MS,
+            ledger,
         }
     }
 }
@@ -151,6 +164,23 @@ mod tests {
         assert_eq!(config.bus_group_v6.to_string(), "ff12::8000:3346");
         assert_eq!(config.handed_back_after_ms, 300_000, "the protocol's own absence time: no flag changes it");
         assert!(config.swarm && config.mdns.is_none(), "the swarm on, no mDNS");
+        assert_eq!(config.ledger, None, "no ledger is kept unless embrad says a database runs for it");
+    }
+
+    /// The ledger's database is where the contract says, asked with the
+    /// key embrad wrote for it, and every member's is read on the
+    /// contract's port.
+    #[test]
+    fn the_ledgers_database_is_the_contracts_and_kept_only_when_said() {
+        assert_eq!(parse(&[]).ledger, None, "said by no flag, none is kept");
+        let at = parse(&["--ledger", "on"]).ledger.expect("a ledger is kept");
+        assert_eq!((at.address.to_string().as_str(), at.replication_port), ("127.0.0.1:8092", 3348));
+        assert_eq!(at.key_file, PathBuf::from("/run/embra/ledger/api.key"));
+        assert!(at.address.ip().is_loopback());
+        assert_eq!(parse(&["--ledger", "off"]).ledger, None);
+        let other = parse(&["--ledger", "on", "--ledger-addr", "127.0.0.1:4003", "--ledger-key-file", "/x/key", "--ledger-replication-port", "4004"]).ledger.unwrap();
+        assert_eq!((other.address.port(), other.key_file, other.replication_port), (4003, PathBuf::from("/x/key"), 4004));
+        assert!(std::panic::catch_unwind(|| parse(&["--ledger", "maybe"])).is_err());
     }
 
     /// mDNS's flags: the name, its port, the consoles; the swarm off.

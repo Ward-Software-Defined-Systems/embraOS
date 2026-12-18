@@ -153,7 +153,7 @@ fn has_control(text: &str) -> bool {
 
 /// A declared kind's name: a lowercase letter, then lowercase letters,
 /// digits, `_` and `-`.
-fn kind_name_ok(name: &str) -> bool {
+pub fn kind_name_ok(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')

@@ -457,7 +457,84 @@ service SwarmService {
   rpc Status(StatusRequest) returns (Snapshot);
   // A snapshot, then every change.
   rpc Watch(WatchRequest) returns (stream WatchFrame);
+  // The epoch's ledger: a record written, records read, where it stands.
+  rpc Ledger(LedgerAsk) returns (LedgerAnswer);
   rpc HealthCheck(embra.common.HealthCheckRequest) returns (embra.common.HealthCheckResponse);
+}
+
+// What the brain asks of the epoch's ledger (crates/embra-swarmd/src/ledger.rs).
+message LedgerAsk {
+  oneof ask {
+    LedgerRecord append = 1;    // write a record: its kind, its title, its body and the records it names
+    LedgerQuery query = 2;
+    bool status = 3;
+  }
+}
+
+// A record of the ledger. An append carries its kind, title, body and refs;
+// the rest is the service's answer.
+message LedgerRecord {
+  string id = 1;
+  string kind = 2;
+  string title = 3;
+  string body = 4;
+  repeated string refs = 5;     // the records it speaks of, by their ids
+  bool bound = 6;               // its stream is bound to a member: `member` is that member
+  uint32 member = 7;
+  uint64 at_ms = 8;             // its writer's clock
+  bytes origin = 9;             // its stream
+  uint64 oseq = 10;             // its number in the stream
+  uint32 held_by = 11;          // how many members in effect tell it as held
+  bool settled = 12;            // a majority of them
+}
+
+message LedgerQuery {
+  bytes epoch_id = 1;           // empty: the epoch this instance is in
+  string kind = 2;              // records of this kind alone
+  string id = 3;                // one record
+  bool with_the_services_own = 4; // the bindings, the charter's record and the log's too
+  uint32 limit = 5;
+  string after = 6;             // where the answer before ended
+}
+
+message LedgerAnswer {
+  bool ok = 1;
+  string said = 2;              // why not, when it is not
+  LedgerRecord record = 3;      // the record an append wrote
+  repeated LedgerRecord records = 4;
+  string next = 5;              // where the next page begins, when there is more
+  LedgerStatus status = 6;
+}
+
+// The ledger as this instance's service sees its database.
+message LedgerStatus {
+  bool kept = 1;                // this instance's service keeps a ledger
+  string database = 2;          // why the ledger's database does not answer, when it does not
+  bytes epoch_id = 3;
+  string collection = 4;
+  string frozen = 5;            // the label it is frozen under
+  string seal_digest = 6;       // the seal's digest, once a seal was asked of it
+  bool sealed = 7;              // the seal is taken; unset while it waits for its changes
+  uint64 set_aside = 8;         // the changes the seal set aside
+  repeated LedgerStream streams = 9;
+  repeated LedgerPeer peers = 10;
+  repeated bytes held = 11;     // the epochs whose ledgers this machine's database holds
+}
+
+message LedgerStream {
+  bytes origin = 1;
+  bool bound = 2;
+  uint32 member = 3;
+  uint64 held = 4;              // how far this machine holds it
+  uint64 settled = 5;           // how far a majority of the members in effect tells it
+}
+
+message LedgerPeer {
+  uint32 member = 1;
+  bool answers = 2;
+  string error = 3;             // why its database did not answer at the last try
+  string frozen = 4;
+  uint64 behind = 5;            // the changes this machine holds that the member does not tell
 }
 
 // Where the swarm stands on this instance.

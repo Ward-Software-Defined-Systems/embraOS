@@ -439,6 +439,10 @@ mod tests {
             Err(tonic::Status::unimplemented("not in this stand-in"))
         }
 
+        async fn ledger(&self, _request: tonic::Request<wire::LedgerAsk>) -> Result<tonic::Response<wire::LedgerAnswer>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not in this stand-in"))
+        }
+
         async fn read(&self, _request: tonic::Request<wire::ReadRequest>) -> Result<tonic::Response<wire::ReadReply>, tonic::Status> {
             Err(tonic::Status::unimplemented("not in this stand-in"))
         }

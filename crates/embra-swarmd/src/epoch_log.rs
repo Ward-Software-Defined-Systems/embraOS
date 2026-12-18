@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use embra_swarm::proto::watch_event::Change;
-use embra_swarm::proto::{EpochInfo, MemberLink, Outcome, Phase, WatchEvent};
+use embra_swarm::proto::{EpochInfo, LedgerStand, MemberLink, Outcome, Phase, WatchEvent};
 
 /// How a line is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,9 @@ pub(crate) struct EpochLog {
     drafting: bool,
     /// The note of the last forming or invitation that ended without one.
     note: String,
+    /// What was said of the epoch's ledger: where it stands, whether this
+    /// instance closes it, and why its last close was not written.
+    ledger: (Option<LedgerStand>, bool, String),
 }
 
 /// Text another machine wrote, as one line of the log holds it: no control
@@ -81,6 +84,36 @@ impl EpochLog {
                     self.said.clear();
                     self.term = 0;
                     self.frame = None;
+                    self.ledger = (None, false, String::new());
+                }
+                // The epoch's ledger, where this service keeps one: where
+                // it stands, and what became of the leader's close.
+                if let Some(ledger) = info.and_then(|info| info.ledger.as_ref()) {
+                    let stand = ledger.stand();
+                    if self.ledger.0 != Some(stand) {
+                        let was = self.ledger.0.replace(stand);
+                        let line = match stand {
+                            LedgerStand::Open if was.is_some() => Some("the epoch's ledger takes records again".to_string()),
+                            LedgerStand::Paused => Some("the epoch's ledger takes no record while the epoch is paused".to_string()),
+                            LedgerStand::Sealed => Some(format!("the epoch's ledger is sealed, at the last record of {}", counted(ledger.heads.len(), "stream", "streams"))),
+                            LedgerStand::NotClosed => Some("the epoch's ledger takes no record more and is not closed".to_string()),
+                            LedgerStand::Open | LedgerStand::Unspecified => None,
+                        };
+                        lines.extend(line.map(|line| (Level::Info, line)));
+                    }
+                    if ledger.closing != self.ledger.1 {
+                        self.ledger.1 = ledger.closing;
+                        if ledger.closing {
+                            lines.push((Level::Info, "this instance closes the epoch's ledger: the end is written once the members' ledgers are gathered".to_string()));
+                        }
+                    }
+                    if ledger.refused != self.ledger.2 {
+                        self.ledger.2.clone_from(&ledger.refused);
+                        let refused = plain(&ledger.refused, TEXT_MAX);
+                        if !refused.is_empty() {
+                            lines.push((Level::Warn, refused));
+                        }
+                    }
                 }
                 let phase = change.phase();
                 if phase == Phase::Idle {
@@ -205,6 +238,59 @@ mod tests {
 
     fn entry(author: u32, seq: u64, kind: &str, work: bool, preview: &str, refused: &str) -> Change {
         Change::Entry(WireEntry { at: Some(EntryRef { author, seq }), kind: kind.into(), work, preview: preview.as_bytes().to_vec(), refused: refused.into(), ..Default::default() })
+    }
+
+    /// Where the epoch's ledger stands, as the service's log says it: each
+    /// change once, the leader's close when it begins, and why a close was
+    /// not written, as a warning. A service that keeps no ledger says
+    /// nothing of one.
+    #[test]
+    fn the_ledgers_stand_and_a_close_that_was_refused_are_said_in_the_services_log() {
+        use embra_swarm::proto::{LedgerHead, LedgerInfo};
+        let mut log = EpochLog::default();
+        let with = |ledger: Option<LedgerInfo>| {
+            let info = EpochInfo { id: vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0], name: "survey".into(), term: 1, leader: 0, ledger, ..Default::default() };
+            event(Change::Epoch(EpochChange { phase: Phase::Running as i32, epoch: Some(info), ..Default::default() }))
+        };
+        let stands = |stand: LedgerStand| LedgerInfo { stand: stand as i32, ..LedgerInfo::default() };
+        let info = |text: &str| (Level::Info, text.to_string());
+        // The epoch's own lines first; an open ledger at the start says nothing.
+        let first = log.lines(&with(Some(stands(LedgerStand::Open))));
+        assert!(first.iter().all(|(_, line)| !line.contains("ledger")), "{first:?}");
+        assert_eq!(log.lines(&with(Some(stands(LedgerStand::Open)))), []);
+        assert_eq!(log.lines(&with(Some(stands(LedgerStand::Paused)))), [info("the epoch's ledger takes no record while the epoch is paused")]);
+        assert_eq!(log.lines(&with(Some(stands(LedgerStand::Paused)))), [], "said once");
+        assert_eq!(log.lines(&with(Some(stands(LedgerStand::Open)))), [info("the epoch's ledger takes records again")]);
+        // The leader's close, and its refusal.
+        let closing = LedgerInfo { closing: true, ..stands(LedgerStand::Paused) };
+        assert_eq!(
+            log.lines(&with(Some(closing.clone()))),
+            [info("the epoch's ledger takes no record while the epoch is paused"), info("this instance closes the epoch's ledger: the end is written once the members' ledgers are gathered")]
+        );
+        assert_eq!(log.lines(&with(Some(closing))), []);
+        let refused = LedgerInfo { refused: "The epoch's end was not written: the ledger of boreas was not gathered in time.\nThe epoch stays paused.".into(), ..stands(LedgerStand::Paused) };
+        assert_eq!(
+            log.lines(&with(Some(refused.clone()))),
+            [(Level::Warn, "The epoch's end was not written: the ledger of boreas was not gathered in time. The epoch stays paused.".to_string())],
+            "a warning, on one line"
+        );
+        assert_eq!(log.lines(&with(Some(refused))), []);
+        // Sealed at the end, or not closed.
+        let head = LedgerHead { origin: vec![1; 32], oseq: 3, hash: vec![2; 32] };
+        let sealed = LedgerInfo { heads: vec![head.clone(), head.clone(), head], ..stands(LedgerStand::Sealed) };
+        assert_eq!(log.lines(&with(Some(sealed))), [info("the epoch's ledger is sealed, at the last record of 3 streams")]);
+        assert_eq!(log.lines(&with(Some(stands(LedgerStand::NotClosed)))), [info("the epoch's ledger takes no record more and is not closed")]);
+        // Another epoch: what was said of the last one's ledger is not held against it.
+        let another = |ledger: LedgerInfo| {
+            let info = EpochInfo { id: vec![0x11; 6], name: "census".into(), term: 1, leader: 0, ledger: Some(ledger), ..Default::default() };
+            event(Change::Epoch(EpochChange { phase: Phase::Running as i32, epoch: Some(info), ..Default::default() }))
+        };
+        let next = log.lines(&another(stands(LedgerStand::NotClosed)));
+        assert!(next.contains(&info("the epoch's ledger takes no record more and is not closed")), "{next:?}");
+        // No ledger kept: nothing.
+        let mut none = EpochLog::default();
+        assert!(none.lines(&with(None)).iter().all(|(_, line)| !line.contains("ledger")));
+        assert_eq!(none.lines(&with(None)), []);
     }
 
     /// An epoch's life, as its service's log says it: each change once, the

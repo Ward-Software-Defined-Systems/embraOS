@@ -173,7 +173,28 @@ pub(crate) fn swarm_args(paths: &Paths, swarm: bool, local: Option<&str>) -> Vec
         }
         args.extend(["--mdns-name".to_string(), name.to_string(), "--mdns-port".to_string(), mdns::PORT.to_string(), "--consoles".to_string(), consoles]);
     }
+    if swarm {
+        args.extend(ledger_flags(&paths.ledger));
+    }
     args
+}
+
+/// What the service is told of the ledger's database while the swarm is
+/// on: that one runs beside it, where its API is on loopback, the key it
+/// is asked with, and the port every member's is read at. The service asks
+/// the database at each look, so it is told so whether the database
+/// answers yet or not.
+pub(crate) fn ledger_flags(ledger: &LedgerPaths) -> Vec<String> {
+    vec![
+        "--ledger".to_string(),
+        "on".to_string(),
+        "--ledger-addr".to_string(),
+        format!("127.0.0.1:{}", ledger.port),
+        "--ledger-key-file".to_string(),
+        ledger.files.api_key.display().to_string(),
+        "--ledger-replication-port".to_string(),
+        ledger.replication_port.to_string(),
+    ]
 }
 
 /// The address the ledger's database's replication port is bound to: every
@@ -882,21 +903,40 @@ mod tests {
     /// ports, the trust service beside it, its directory on DATA, whether
     /// the swarm is on, and while mDNS is on its name, its port and the
     /// consoles it announces, the swarm page only while the swarm is on. No
-    /// flag names an address for the gRPC but loopback.
+    /// flag names an address for the gRPC but loopback. While the swarm is
+    /// on it is told of the ledger's database: on loopback, with the key
+    /// embrad wrote for it, and the port every member's is read at. Every
+    /// flag is one the service knows.
     #[test]
     fn the_swarm_service_is_told_to_serve_this_machine_on_loopback_alone() {
         let common = ["--grpc", "127.0.0.1:50003", "--link-port", "3347", "--bus-port", "3346", "--trust-addr", "127.0.0.1:50001", "--data-dir", "/embra/data/swarm"];
+        let ledger = ["--ledger", "on", "--ledger-addr", "127.0.0.1:8092", "--ledger-key-file", "/run/embra/ledger/api.key", "--ledger-replication-port", "3348"];
         let args = |swarm: bool, local: Option<&str>| {
             let args = swarm_args(&Paths::os(), swarm, local);
             assert_eq!(args[..10], common);
             args[10..].to_vec()
         };
-        assert_eq!(args(true, None), ["--swarm", "on"]);
+        assert_eq!(args(true, None), [&["--swarm", "on"][..], &ledger].concat());
         assert_eq!(args(false, Some("orrery.local")), ["--swarm", "off", "--mdns-name", "orrery.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS"]);
         assert_eq!(
             args(true, Some("orrery.local")),
-            ["--swarm", "on", "--mdns-name", "orrery.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm"]
+            [&["--swarm", "on", "--mdns-name", "orrery.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm"][..], &ledger].concat()
         );
+        assert_eq!(ledger_flags(&Paths::os().ledger), ledger);
+        // The ledger's database is the one embrad starts, and its key the one embrad writes.
+        let database = ledger_args(&Paths::os().ledger, "::");
+        let told = |flag: &str| database.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone()).unwrap_or_else(|| panic!("{flag}"));
+        assert_eq!((told("--port").as_str(), told("--api-key-file").as_str(), told("--replication-port").as_str()), ("8092", "/run/embra/ledger/api.key", "3348"));
+        assert_eq!(embra_common::tls::LEDGER_API_KEY, "/run/embra/ledger/api.key");
+        // Every flag is the service's own.
+        let service = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-swarmd/src/config.rs")).expect("the service's flags");
+        let known = service.lines().find(|line| line.trim_start().starts_with("let known = [")).expect("the list of the service's flags");
+        let all = swarm_args(&Paths::os(), true, Some("orrery.local"));
+        let flags: Vec<&String> = all.iter().filter(|word| word.starts_with("--")).collect();
+        assert_eq!(flags.len(), 13, "{flags:?}");
+        for flag in flags {
+            assert!(known.contains(&format!("\"{flag}\"")), "the service knows no {flag}");
+        }
     }
 
     /// A scratch directory with a stand-in service and the keeper's paths
@@ -1577,6 +1617,9 @@ mod tests {
         async fn status(&self, _: Request<embra_common::proto::swarm::StatusRequest>) -> Reply<embra_common::proto::swarm::Snapshot> {
             Err(GrpcStatus::unimplemented("a stand-in"))
         }
+        async fn ledger(&self, _: Request<embra_common::proto::swarm::LedgerAsk>) -> Reply<embra_common::proto::swarm::LedgerAnswer> {
+            Err(GrpcStatus::unimplemented("a stand-in"))
+        }
         async fn watch(&self, _: Request<embra_common::proto::swarm::WatchRequest>) -> Reply<Self::WatchStream> {
             Err(GrpcStatus::unimplemented("a stand-in"))
         }
@@ -1626,9 +1669,10 @@ mod tests {
         keeper.tick().await;
         rig.started(2).await;
         assert_eq!(
-            rig.args()[10..],
+            rig.args()[10..18],
             ["--swarm", "on", "--mdns-name", "embraos-1a2b.local", "--mdns-port", "5353", "--consoles", "console:3345:/embraOS,swarm page:3346:/embraOS_Epoch_Swarm"]
         );
+        assert_eq!(rig.args()[18..], ledger_flags(&rig.paths.ledger), "and of the ledger's database");
         // The operator names the machine: started again, answering to the name.
         rig.network(true, Some("orrery"));
         keeper.tick().await;
@@ -1638,7 +1682,8 @@ mod tests {
         rig.network(false, Some("orrery"));
         keeper.tick().await;
         rig.started(4).await;
-        assert_eq!(rig.args()[10..], ["--swarm", "on"]);
+        assert_eq!(rig.args()[10..12], ["--swarm", "on"]);
+        assert_eq!(rig.args()[12..], ledger_flags(&rig.paths.ledger));
         assert_eq!(rig.mdns_status(), mdns::Status::of(mdns::State::Off));
         // Both off: ended, and nothing more is started.
         rig.switch(Switch::Off);

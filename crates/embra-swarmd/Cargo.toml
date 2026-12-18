@@ -10,7 +10,8 @@ license-file.workspace = true
 # store, and the loopback gRPC the brain and the web console use.
 [dependencies]
 embra-swarm = { path = "../embra-swarm" }
-embra-common = { workspace = true }
+# The client of the ledger's database is the shared one (`tls::ledger_client`).
+embra-common = { workspace = true, features = ["database-client"] }
 embra-boot = { path = "../embra-boot" }
 tokio = { workspace = true }
 tonic = { workspace = true }
@@ -19,6 +20,11 @@ tokio-stream = "0.1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+# The ledger's database speaks JSON over HTTPS on loopback. reqwest's TLS is
+# the configuration `embra_common::tls` hands it, on ring like the links'.
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 # Links are TLS 1.3 on the ring provider, named in every config: ring is
 # what the protocol signs and seals with, so one library does the bus and
 # the link. No other provider is in this crate's own graph.

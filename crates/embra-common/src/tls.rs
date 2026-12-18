@@ -114,10 +114,23 @@ pub const LEDGER_CLIENT_CERT_KEY: &str = "/run/embra/ledger/client.key";
 /// when one is given, in a header marked sensitive.
 #[cfg(feature = "database-client")]
 pub fn database_client(authority: &Authority, address: std::net::IpAddr, api_key: Option<&str>) -> Result<reqwest::ClientBuilder, TlsError> {
+    client_of_a_database(DATABASE_SERVICE, authority, address, api_key)
+}
+
+/// A client of the ledger's database: as [`database_client`], under the
+/// ledger's own name. Each database shows a certificate for its own name,
+/// so a client of one is refused by the other, whatever port it dials.
+#[cfg(feature = "database-client")]
+pub fn ledger_client(authority: &Authority, address: std::net::IpAddr, api_key: Option<&str>) -> Result<reqwest::ClientBuilder, TlsError> {
+    client_of_a_database(LEDGER_SERVICE, authority, address, api_key)
+}
+
+#[cfg(feature = "database-client")]
+fn client_of_a_database(service: &str, authority: &Authority, address: std::net::IpAddr, api_key: Option<&str>) -> Result<reqwest::ClientBuilder, TlsError> {
     let config = client_config(authority, None, ALPN_HTTP11)?;
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls((*config).clone())
-        .resolve(&name_of(DATABASE_SERVICE), SocketAddr::new(address, 0))
+        .resolve(&name_of(service), SocketAddr::new(address, 0))
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());

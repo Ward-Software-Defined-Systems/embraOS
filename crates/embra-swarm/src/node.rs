@@ -203,6 +203,30 @@ struct Run {
     close_refused: String,
 }
 
+/// A machine of an epoch's charter, as the ledger's keeper needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgerMachine {
+    pub name: String,
+    /// Its CA certificate, DER.
+    pub ca_certificate: Vec<u8>,
+    /// Where it was reached.
+    pub reach: Vec<Endpoint>,
+}
+
+/// The epoch a machine holds, as its ledger's keeper needs it
+/// ([`Node::ledger_epoch`]).
+#[derive(Clone, Debug)]
+pub struct LedgerEpoch {
+    pub id: Vec<u8>,
+    pub me: usize,
+    /// Bit `i`: machine `i` is a member in effect.
+    pub members: u32,
+    pub machines: Vec<LedgerMachine>,
+    pub sealed: Sealed,
+    /// This machine led the first term: it formed the epoch.
+    pub formed_here: bool,
+}
+
 /// What the leader's intelligence is told when it ends an epoch that has a
 /// ledger.
 pub const CLOSING: &str = "The epoch's work pauses and its ledger is closed first: the epoch ends once the members' ledgers are gathered and a majority holds the end.";
@@ -1471,6 +1495,35 @@ impl Node {
     }
 
     // ----- the epoch's ledger
+
+    /// The epoch this machine holds, as its ledger's keeper needs it: the
+    /// machines of its charter, who of them is a member now, and where
+    /// each was reached. An epoch that is over and not put away is still
+    /// held.
+    pub fn ledger_epoch(&self) -> Option<LedgerEpoch> {
+        let run = self.run.as_ref()?;
+        let sealed = run.member.sealed();
+        let machines = sealed
+            .view
+            .charter
+            .members
+            .iter()
+            .enumerate()
+            .map(|(machine, of)| LedgerMachine {
+                name: of.instance.clone(),
+                ca_certificate: of.ca_certificate.clone(),
+                reach: run.fps.get(machine).and_then(|fp| self.reach.get(fp)).cloned().unwrap_or_default(),
+            })
+            .collect();
+        Some(LedgerEpoch {
+            id: run.member.epoch().0.to_vec(),
+            me: run.member.me(),
+            members: run.member.state().current().members,
+            machines,
+            sealed: sealed.clone(),
+            formed_here: sealed.view.leader_of(1) == run.member.me(),
+        })
+    }
 
     /// What this machine's service saw of the ledgers: its own database,
     /// and what each member's told it. Said before a tick.

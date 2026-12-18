@@ -328,6 +328,10 @@ mod tests {
             Ok(tonic::Response::new(wire::ControlReply { ok: true, message: "This instance takes an invitation for the next five minutes.".into(), at: None }))
         }
 
+        async fn ledger(&self, _request: tonic::Request<wire::LedgerAsk>) -> Result<tonic::Response<wire::LedgerAnswer>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not in this stand-in"))
+        }
+
         async fn read(&self, request: tonic::Request<wire::ReadRequest>) -> Result<tonic::Response<wire::ReadReply>, tonic::Status> {
             Ok(tonic::Response::new(wire::ReadReply { entries: Vec::new(), head: request.into_inner().to_seq }))
         }

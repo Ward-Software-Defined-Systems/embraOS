@@ -24,8 +24,9 @@ use embra_swarm::lobby::{Known, LinkId, Machine, Shown};
 use embra_swarm::member::BrainReport;
 use embra_swarm::node::{DialTo, Do, Node, Parts, Stored};
 use embra_swarm::proto::{
-    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest,
-    SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down, brain_up, control_request::Control, invite_whom,
+    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, LedgerAnswer, LedgerAsk, LedgerPeer, LedgerRecord,
+    LedgerStatus, LedgerStream, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest, SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down,
+    brain_up, control_request::Control, invite_whom, ledger_ask, watch_event,
 };
 use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
 use prost::Message as _;
@@ -35,6 +36,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::config::Config;
 use crate::epoch_log::{EpochLog, Level};
+use crate::ledger;
 use crate::link::{self, LinkCmd, LinkEvent};
 use crate::store::Store;
 use crate::tls::{Leaf, Peer, Tls};
@@ -82,6 +84,8 @@ pub enum Ask {
     Control { request: ControlRequest, reply: oneshot::Sender<ControlReply> },
     Read { request: ReadRequest, reply: oneshot::Sender<ReadReply> },
     Status { reply: oneshot::Sender<Snapshot> },
+    /// The epoch's ledger: a record written, records read, where it stands.
+    Ledger { ask: LedgerAsk, reply: oneshot::Sender<LedgerAnswer> },
     /// Why the store writes nothing now, when it does not.
     Store { reply: oneshot::Sender<Option<String>> },
     Watch { reply: oneshot::Sender<(Snapshot, broadcast::Receiver<WatchEvent>)> },
@@ -105,6 +109,8 @@ pub enum Input {
     StoreWrites,
     /// This start's certificate, and when it ends.
     Leaf(Arc<Leaf>, Option<i64>),
+    /// What the ledger's keeper says of the databases.
+    Ledger(ledger::Said),
     Ask(Ask),
 }
 
@@ -384,7 +390,16 @@ struct Driver {
     random: SystemRandom,
     /// What the log said of the epoch so far.
     epoch_log: EpochLog,
+    /// The ledger's keeper, where a ledger database runs beside this
+    /// service, and what it was last told of the epoch: its id, its
+    /// members and where they are reached.
+    ledger: Option<mpsc::UnboundedSender<ledger::Cmd>>,
+    ledger_told: Option<(Vec<u8>, u32, Vec<Vec<Endpoint>>)>,
+    ledger_looked: Instant,
 }
+
+/// How often the ledger's keeper is told the epoch anew when it changed.
+const LEDGER_TOLD_EVERY: Duration = Duration::from_secs(1);
 
 /// Whether one more machine that is no member is linked by its own call
 /// from `caller`, beside the `callers` that are: fewer than
@@ -440,9 +455,8 @@ impl Driver {
             tracing::error!("the system gives no random bytes: no start of the swarm");
             return;
         }
-        // No ledger database is kept beside this service yet: the node's
-        // members end their epochs as before and are told nothing of one.
-        let parts = || Parts { trust: Arc::new(X509), leaf: leaf.clone(), entropy: Box::new(|| Box::new(SystemEntropy(SystemRandom::new()))), ledger: false };
+        let keeps_a_ledger = self.ledger.is_some();
+        let parts = || Parts { trust: Arc::new(X509), leaf: leaf.clone(), entropy: Box::new(|| Box::new(SystemEntropy(SystemRandom::new()))), ledger: keeps_a_ledger };
         let Some(stored) = self.stored.take() else { return };
         let had_an_epoch = stored.sealed.is_some();
         let (now, wall) = (self.now(), wall_ms());
@@ -590,9 +604,9 @@ impl Driver {
                     }
                     self.hand_the_brain(brain_down::Down::Withdrawn(at));
                 }
-                // Said only by a node that was made with a ledger.
-                Do::Ledger(_) => {}
+                Do::Ledger(stand) => self.tell_the_ledger(ledger::Cmd::Make(stand)),
                 Do::Watch(event) => {
+                    self.mirror(&event);
                     if let Some(view) = self.node.as_ref().and_then(Node::member).map(|member| &member.sealed().view) {
                         self.epoch_log.know((0..view.len()).map(|member| (member as u32, view.name(member).to_string())));
                     }
@@ -617,6 +631,156 @@ impl Driver {
     fn store(&mut self, cmd: StoreCmd) {
         if self.store.send(cmd).is_err() {
             tracing::error!("the swarm's store is gone");
+        }
+    }
+
+    // ----- the epoch's ledger
+
+    fn tell_the_ledger(&mut self, cmd: ledger::Cmd) {
+        if let Some(keeper) = &self.ledger
+            && keeper.send(cmd).is_err()
+        {
+            tracing::error!("the ledger's keeper is gone");
+            self.ledger = None;
+        }
+    }
+
+    /// The ledger's keeper is told the epoch this machine holds when its
+    /// members or the places they are reached at changed, and that it
+    /// holds none when it put its epoch away.
+    fn tell_the_ledger_its_epoch(&mut self) {
+        if self.ledger.is_none() || self.ledger_looked.elapsed() < LEDGER_TOLD_EVERY {
+            return;
+        }
+        self.tell_the_ledger_its_epoch_now();
+    }
+
+    fn tell_the_ledger_its_epoch_now(&mut self) {
+        self.ledger_looked = Instant::now();
+        let epoch = self.node.as_ref().and_then(Node::ledger_epoch);
+        let now = epoch.as_ref().map(|epoch| (epoch.id.clone(), epoch.members, epoch.machines.iter().map(|machine| machine.reach.clone()).collect::<Vec<_>>()));
+        if now != self.ledger_told {
+            self.ledger_told = now;
+            self.tell_the_ledger(ledger::Cmd::Epoch(epoch.map(Box::new)));
+        }
+    }
+
+    /// An entry of this machine's own log that took effect and changed the
+    /// epoch (a version of the frame, a removal, a term) is a record of
+    /// the ledger too.
+    fn mirror(&mut self, event: &WatchEvent) {
+        if self.ledger.is_none() {
+            return;
+        }
+        let Some(watch_event::Change::Entry(row)) = &event.change else { return };
+        let Some(me) = self.node.as_ref().and_then(Node::member).map(|member| member.me()) else { return };
+        let mine = row.at.as_ref().is_some_and(|at| at.author as usize == me);
+        if mine && !row.work && row.refused.is_empty() && [embra_swarm::frame::RATIFY, embra_swarm::frame::REMOVE, embra_swarm::frame::CLAIM].contains(&row.kind.as_str()) {
+            let entry = ledger::Mirrored { seq: row.at.as_ref().map_or(0, |at| at.seq), kind: row.kind.clone(), term: row.term, at_ms: row.at_ms, said: String::from_utf8_lossy(&row.preview).into_owned() };
+            self.tell_the_ledger(ledger::Cmd::Mirror(vec![entry]));
+        }
+    }
+
+    fn ledger_said(&mut self, said: ledger::Said) {
+        match said {
+            ledger::Said::Seen(seen) => {
+                if let Some(node) = &mut self.node {
+                    node.ledger_seen(seen);
+                }
+            }
+            ledger::Said::Unbound(origin) => {
+                if let Some(binding) = self.node.as_ref().and_then(|node| node.ledger_binding(&origin)) {
+                    self.tell_the_ledger(ledger::Cmd::Bound(binding));
+                }
+            }
+            // A member that returns to an epoch the others ended and put
+            // away: not taken yet.
+            ledger::Said::SealedElsewhere(_) => {}
+        }
+    }
+
+    /// What the brain asks of the ledger. A record is written where the
+    /// epoch's state says the ledger is open; the database refuses it
+    /// where it is not, and this says why in the epoch's words.
+    fn ask_the_ledger(&mut self, ask: LedgerAsk, reply: oneshot::Sender<LedgerAnswer>) {
+        let not = |why: &str| LedgerAnswer { ok: false, said: why.to_string(), ..LedgerAnswer::default() };
+        let Some(keeper) = self.ledger.clone() else {
+            let _ = reply.send(match ask.ask {
+                Some(ledger_ask::Ask::Status(_)) => LedgerAnswer { ok: true, status: Some(LedgerStatus::default()), ..LedgerAnswer::default() },
+                _ => not("this instance's swarm service keeps no ledger"),
+            });
+            return;
+        };
+        // The keeper knows the epoch this machine is in before it is asked
+        // of it: an epoch that began a moment ago too.
+        self.tell_the_ledger_its_epoch_now();
+        let gone = "the ledger's keeper is gone";
+        match ask.ask {
+            Some(ledger_ask::Ask::Append(record)) => {
+                let stand = self.node.as_ref().and_then(Node::member).map(|member| member.ledger_stand());
+                let why_not = match stand {
+                    None => Some("this instance is in no epoch"),
+                    Some(embra_swarm::ledger::Stand::Open) => None,
+                    Some(embra_swarm::ledger::Stand::Frozen(label)) if embra_swarm::ledger::pause_of(&label).is_some() => Some("the epoch is paused: its ledger takes no record until it is resumed"),
+                    Some(embra_swarm::ledger::Stand::Frozen(_)) => Some("the epoch is over for this instance: its ledger takes no record"),
+                    Some(embra_swarm::ledger::Stand::Sealed { .. }) => Some("the epoch has ended and its ledger is sealed: it takes no record"),
+                };
+                if let Some(why) = why_not {
+                    let _ = reply.send(not(why));
+                    return;
+                }
+                let (answer, answered) = oneshot::channel();
+                let record = ledger::Record { kind: record.kind, title: record.title, body: record.body, refs: record.refs };
+                if keeper.send(ledger::Cmd::Ask(ledger::Ask::Append { record, reply: answer })).is_err() {
+                    let _ = reply.send(not(gone));
+                    return;
+                }
+                tokio::spawn(async move {
+                    let _ = reply.send(match answered.await {
+                        Ok(Ok(found)) => LedgerAnswer { ok: true, record: Some(record_of(found)), ..LedgerAnswer::default() },
+                        Ok(Err(why)) => LedgerAnswer { ok: false, said: why, ..LedgerAnswer::default() },
+                        Err(_) => LedgerAnswer { ok: false, said: gone.to_string(), ..LedgerAnswer::default() },
+                    });
+                });
+            }
+            Some(ledger_ask::Ask::Query(query)) => {
+                let (answer, answered) = oneshot::channel();
+                let query = ledger::Query {
+                    epoch: query.epoch_id,
+                    kind: query.kind,
+                    id: query.id,
+                    with_the_services_own: query.with_the_services_own,
+                    limit: u64::from(query.limit),
+                    after: query.after,
+                };
+                if keeper.send(ledger::Cmd::Ask(ledger::Ask::Query { query, reply: answer })).is_err() {
+                    let _ = reply.send(not(gone));
+                    return;
+                }
+                tokio::spawn(async move {
+                    let _ = reply.send(match answered.await {
+                        Ok(Ok(page)) => LedgerAnswer { ok: true, records: page.records.into_iter().map(record_of).collect(), next: page.next, ..LedgerAnswer::default() },
+                        Ok(Err(why)) => LedgerAnswer { ok: false, said: why, ..LedgerAnswer::default() },
+                        Err(_) => LedgerAnswer { ok: false, said: gone.to_string(), ..LedgerAnswer::default() },
+                    });
+                });
+            }
+            Some(ledger_ask::Ask::Status(_)) => {
+                let (answer, answered) = oneshot::channel();
+                if keeper.send(ledger::Cmd::Ask(ledger::Ask::Status { reply: answer })).is_err() {
+                    let _ = reply.send(not(gone));
+                    return;
+                }
+                tokio::spawn(async move {
+                    let _ = reply.send(match answered.await {
+                        Ok(status) => LedgerAnswer { ok: true, status: Some(status_of(status)), ..LedgerAnswer::default() },
+                        Err(_) => LedgerAnswer { ok: false, said: gone.to_string(), ..LedgerAnswer::default() },
+                    });
+                });
+            }
+            None => {
+                let _ = reply.send(not("nothing was asked of the ledger"));
+            }
         }
     }
 
@@ -852,6 +1016,7 @@ impl Driver {
             Ask::Status { reply } => {
                 let _ = reply.send(self.snapshot());
             }
+            Ask::Ledger { ask, reply } => self.ask_the_ledger(ask, reply),
             Ask::Store { reply } => {
                 let _ = reply.send(self.store_fault.clone());
             }
@@ -917,6 +1082,7 @@ impl Driver {
                 self.take_calls();
                 self.make_the_node_when_it_can_be();
             }
+            Input::Ledger(said) => self.ledger_said(said),
             Input::Ask(ask) => self.ask(ask),
         }
     }
@@ -940,6 +1106,7 @@ impl Driver {
     /// good at the time a clock that was set shows ([`stops_for`]).
     fn tick(&mut self) -> bool {
         self.with_node(|node, now, wall, outs| node.tick(now, wall, outs));
+        self.tell_the_ledger_its_epoch();
         if self.brain_gone.is_some_and(|since| since.elapsed() >= Duration::from_millis(AWAY_AFTER_MS)) {
             self.brain_gone = None;
             self.with_node(|node, now, wall, outs| node.brain(None, now, wall, outs));
@@ -953,6 +1120,49 @@ impl Driver {
             tracing::info!("{why}: the service stops, and is started with a new one");
         }
         why.is_none()
+    }
+}
+
+/// A record of the ledger as the brain is answered it.
+fn record_of(found: ledger::Found) -> LedgerRecord {
+    LedgerRecord {
+        id: found.id,
+        kind: found.kind,
+        title: found.title,
+        body: found.body,
+        refs: found.refs,
+        bound: found.member.is_some(),
+        member: found.member.unwrap_or_default() as u32,
+        at_ms: found.at_ms,
+        origin: found.origin.to_vec(),
+        oseq: found.oseq,
+        held_by: found.held_by as u32,
+        settled: found.settled,
+    }
+}
+
+/// The ledger's status as the brain is answered it.
+fn status_of(status: ledger::Status) -> LedgerStatus {
+    LedgerStatus {
+        kept: true,
+        database: status.database,
+        epoch_id: status.epoch,
+        collection: status.collection,
+        frozen: status.frozen.unwrap_or_default(),
+        seal_digest: status.seal.as_ref().map(|(digest, _)| digest.clone()).unwrap_or_default(),
+        sealed: status.seal.is_some_and(|(_, taken)| taken),
+        set_aside: status.set_aside,
+        streams: status
+            .streams
+            .into_iter()
+            .map(|stream| LedgerStream { origin: stream.origin.to_vec(), bound: stream.member.is_some(), member: stream.member.unwrap_or_default() as u32, held: stream.held, settled: stream.settled })
+            .collect(),
+        peers: status
+            .peers
+            .into_iter()
+            .map(|peer| LedgerPeer { member: peer.member as u32, answers: peer.answers, error: peer.error, frozen: peer.frozen.unwrap_or_default(), behind: peer.behind })
+            .collect(),
+        held: status.held,
     }
 }
 
@@ -1029,11 +1239,14 @@ pub struct Sources {
     /// Sent once the store has written all it was handed, after the
     /// service's work ended or was dropped ([`spawn_store`]).
     pub written: oneshot::Sender<()>,
+    /// The ledger's keeper, where a ledger database runs beside this
+    /// service ([`ledger::spawn`]).
+    pub ledger: Option<mpsc::UnboundedSender<ledger::Cmd>>,
 }
 
 /// Runs the service until it is to be started again.
 pub async fn run(sources: Sources) -> anyhow::Result<()> {
-    let Sources { config, links, leaf, inputs: (inputs, mut arriving), written } = sources;
+    let Sources { config, links, leaf, inputs: (inputs, mut arriving), written, ledger } = sources;
     let (store, stored) = Store::open(&config.data_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     let (store_cmds, store_rx) = std::sync::mpsc::channel();
     spawn_store(store, store_rx, inputs.clone(), written)?;
@@ -1084,6 +1297,9 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         store_fault: None,
         random: SystemRandom::new(),
         epoch_log: EpochLog::default(),
+        ledger,
+        ledger_told: None,
+        ledger_looked: Instant::now(),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1216,6 +1432,34 @@ mod tests {
     /// address, and so many in all, whatever addresses they call from (a
     /// machine on the segment has as many link-local addresses as it
     /// likes).
+    /// A record is answered with the member its stream is bound to, or as
+    /// bound to none; the ledger's status with what the keeper saw.
+    #[test]
+    fn a_record_and_the_ledgers_status_are_answered_as_the_keeper_found_them() {
+        let found = ledger::Found { id: "aa.r1".into(), kind: "decision".into(), title: "t".into(), body: "b".into(), refs: vec!["aa.r0".into()], member: Some(2), at_ms: 7, origin: [9; 32], oseq: 4, held_by: 3, settled: true };
+        let bound = record_of(found.clone());
+        assert_eq!((bound.id.as_str(), bound.kind.as_str(), bound.title.as_str(), bound.body.as_str(), bound.refs.as_slice()), ("aa.r1", "decision", "t", "b", &["aa.r0".to_string()][..]));
+        assert_eq!((bound.bound, bound.member, bound.at_ms, bound.origin.as_slice(), bound.oseq, bound.held_by, bound.settled), (true, 2, 7, &[9u8; 32][..], 4, 3, true));
+        let unbound = record_of(ledger::Found { member: None, settled: false, ..found });
+        assert!(!unbound.bound && unbound.member == 0 && !unbound.settled, "a stream no member's binding names");
+
+        let status = status_of(ledger::Status {
+            database: String::new(),
+            epoch: vec![1; 16],
+            collection: "epoch_01".into(),
+            frozen: Some("pause 1.4".into()),
+            seal: Some(("d1".into(), false)),
+            set_aside: 2,
+            streams: vec![ledger::StreamSaid { origin: [9; 32], member: None, held: 5, settled: 3 }],
+            peers: vec![ledger::PeerSaid { member: 1, answers: false, error: "refused".into(), frozen: None, behind: 4 }],
+            held: vec![vec![1; 16]],
+        });
+        assert!(status.kept && status.frozen == "pause 1.4" && status.seal_digest == "d1" && !status.sealed && status.set_aside == 2);
+        assert_eq!(status.streams.iter().map(|stream| (stream.bound, stream.held, stream.settled)).collect::<Vec<_>>(), [(false, 5, 3)]);
+        assert_eq!(status.peers.iter().map(|peer| (peer.member, peer.answers, peer.error.as_str(), peer.frozen.as_str(), peer.behind)).collect::<Vec<_>>(), [(1, false, "refused", "", 4)]);
+        assert!(status_of(ledger::Status { seal: Some(("d1".into(), true)), ..ledger::Status::default() }).sealed);
+    }
+
     #[test]
     fn callers_that_are_no_members_are_bounded_from_one_address_and_in_all() {
         let address = |n: usize| vec![192, 0, 2, n as u8];
