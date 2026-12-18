@@ -261,10 +261,45 @@ enum Outcome {
   OUTCOME_VOIDED = 3;
 }
 
+// A stream of an epoch's ledger as far as a machine holds it: the stream's
+// name (the key its changes are signed with), the number of its last change
+// and that change's hash, as the ledger's database tells them.
+message LedgerHead {
+  bytes origin = 1;             // 32 bytes
+  uint64 oseq = 2;
+  bytes hash = 3;               // 32 bytes
+}
+
 // `declare` (the leader's) and `void` (any member's operator): the epoch ends.
+// The leader's `declare` of an epoch with a ledger says where the ledger
+// ends: each stream's last change that belongs to it. Every member seals
+// its ledger at exactly these, and sets aside what it holds past them.
 message Declare {
   Outcome outcome = 1;
   string note = 2;
+  repeated LedgerHead ledger = 3;
+  bool ledger_sealed = 4;       // `ledger` is the ledger's end; unset by a leader that keeps none, and in a `void`
+}
+
+// What a sealed ledger says of its end, for a machine that holds the
+// charter and not the logs: the leader's `declare` as it was written and
+// signed, and the `key` entry of the start it was written in, which binds
+// the key that signed it to its author's certificate.
+message LedgerStatement {
+  bytes epoch_id = 1;
+  Envelope declare = 2;
+  Envelope key = 3;
+}
+
+// A stream of an epoch's ledger is a member's: the member says so with the
+// key of one of its starts, over the epoch, its number and the stream's
+// name. `key` is that start's `key` entry.
+message LedgerBinding {
+  bytes epoch_id = 1;
+  uint32 member = 2;
+  bytes origin = 3;             // 32 bytes: the stream's name
+  Envelope key = 4;
+  bytes signature = 5;
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +523,24 @@ message EpochInfo {
   uint32 frame_version = 13;
   bool left = 14;               // this instance is no member any more
   TakenBack taken_back = 15;    // this machine took the epoch back after its swarm directory was lost
+  LedgerInfo ledger = 16;       // unset where this instance's service keeps no ledger
+}
+
+// Where the epoch's ledger stands, as this instance's swarm service knows
+// it from the epoch's state (crates/embra-swarm/src/ledger.rs).
+message LedgerInfo {
+  LedgerStand stand = 1;
+  bool closing = 2;             // this instance leads and closes the ledger on its way to the epoch's end
+  string refused = 3;           // why the end this instance last asked for was not written
+  repeated LedgerHead heads = 4; // sealed: where it ends
+}
+
+enum LedgerStand {
+  LEDGER_STAND_UNSPECIFIED = 0;
+  LEDGER_STAND_OPEN = 1;        // it takes this instance's records
+  LEDGER_STAND_PAUSED = 2;      // the epoch is paused: it takes none
+  LEDGER_STAND_SEALED = 3;      // the epoch ended, and its ledger at `heads`
+  LEDGER_STAND_NOT_CLOSED = 4;  // it takes none and has no end: the epoch was voided, ended with no end of the ledger named, or this machine was removed
 }
 
 // An epoch a member handed back to a machine that had lost its swarm

@@ -41,6 +41,8 @@ pub const CTX_PULSE: &[u8] = b"embra-swarm pulse v1\0";
 pub const CTX_BEACON: &[u8] = b"embra-swarm beacon v1\0";
 pub const CTX_ACCEPTANCE: &[u8] = b"embra-swarm acceptance v1\0";
 pub const CTX_BUS_KEY: &[u8] = b"embra-swarm bus key v1\0";
+/// What a member signs when it says that a stream of the ledger is its own.
+pub const CTX_LEDGER_STREAM: &[u8] = b"embra-swarm ledger stream v1\0";
 
 const TYPE_BEACON: u8 = 1;
 const TYPE_SEALED: u8 = 2;
@@ -259,7 +261,7 @@ mod tests {
     #[test]
     fn a_datagram_holds_what_the_manual_says_and_no_context_is_the_start_of_another() {
         assert_eq!(SEALED_PLAIN_MAX, 1144);
-        let contexts = [CTX_ENTRY, CTX_PULSE, CTX_BEACON, CTX_ACCEPTANCE, CTX_BUS_KEY];
+        let contexts = [CTX_ENTRY, CTX_PULSE, CTX_BEACON, CTX_ACCEPTANCE, CTX_BUS_KEY, CTX_LEDGER_STREAM];
         for (i, a) in contexts.iter().enumerate() {
             assert!(a.ends_with(b"\0"), "a context ends where the body begins");
             for b in &contexts[i + 1..] {

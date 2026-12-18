@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod failover;
 pub mod frame;
 pub mod id;
+pub mod ledger;
 pub mod lobby;
 pub mod log;
 pub mod member;

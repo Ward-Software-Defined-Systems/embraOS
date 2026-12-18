@@ -684,7 +684,7 @@ mod tests {
             machines.push(Machine::start("over", name, ca).await);
         }
         form(&mut machines).await;
-        machines[0].control(Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".to_string() })).await.unwrap();
+        machines[0].control(Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".to_string(), ..Default::default() })).await.unwrap();
         for machine in machines.iter_mut() {
             machine.until("the epoch is over", |s| s.phase == Phase::Ended as i32).await;
         }

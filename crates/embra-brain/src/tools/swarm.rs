@@ -235,7 +235,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
         }
         Route::Declare => {
             let (outcome, note) = declared(&args.body).map_err(refused)?;
-            let request = wire::ControlRequest { control: Some(wire::control_request::Control::Declare(wire::Declare { outcome: outcome as i32, note })) };
+            let request = wire::ControlRequest { control: Some(wire::control_request::Control::Declare(wire::Declare { outcome: outcome as i32, note, ..Default::default() })) };
             let reply = link.control(request).await.map_err(|why| refused(format!("the epoch's end was not sent: {why}")))?;
             if !reply.ok {
                 return Err(refused(format!("refused: {}", reply.message)));
@@ -499,8 +499,8 @@ mod tests {
         assert_eq!(said(send(Some(&hub), false, message("declare", None, None, "Satisfied: the map is whole.")).await), "declared satisfied. done");
         assert_eq!(said(send(Some(&hub), false, message("declare", None, None, "broken - two archives are lost")).await), "declared broken. done");
         let controls = link.controls.lock().unwrap().clone();
-        assert_eq!(controls[1].control, Some(wire::control_request::Control::Declare(wire::Declare { outcome: wire::Outcome::Satisfied as i32, note: "the map is whole.".into() })));
-        assert_eq!(controls[2].control, Some(wire::control_request::Control::Declare(wire::Declare { outcome: wire::Outcome::Broken as i32, note: "two archives are lost".into() })));
+        assert_eq!(controls[1].control, Some(wire::control_request::Control::Declare(wire::Declare { outcome: wire::Outcome::Satisfied as i32, note: "the map is whole.".into(), ..Default::default() })));
+        assert_eq!(controls[2].control, Some(wire::control_request::Control::Declare(wire::Declare { outcome: wire::Outcome::Broken as i32, note: "two archives are lost".into(), ..Default::default() })));
         for body in ["done", "satisfied", "voided: I say so", ""] {
             assert!(said(send(Some(&hub), false, message("declare", None, None, body)).await).starts_with("ERR refused: a declare's body begins with satisfied or broken and then says why"), "{body}");
         }

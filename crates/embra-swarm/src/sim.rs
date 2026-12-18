@@ -18,6 +18,7 @@ use crate::charter::test_support::{answer_of, charter_of};
 use crate::charter::{CharterView, Sealed};
 use crate::crypto::{BusKey, Entropy};
 use crate::id::StartId;
+use crate::ledger::{self, Head, Own, Seen, Stand, Told};
 use crate::log::Entry;
 use crate::member::{BrainReport, Event, Identity, LinkId, Member, Out};
 use crate::proto::{BrainState, EntryRef, Envelope, Fence, KeyRecord, LinkFrame, SealedCharter, Verdict as Clearance};
@@ -74,6 +75,153 @@ enum What {
     Synced { node: usize, life: u64, author: usize, seq: u64, envelope: Envelope },
 }
 
+/// What a ledger database last heard of another is given up as stale when
+/// that one has not answered for this long: a reader's wait, and a little.
+const LEDGER_LINK_STALE_MS: u64 = 25_000;
+
+/// The head of a machine's stream at its change `oseq`, as a simulated
+/// ledger names it: a stream a machine, a change a number.
+pub(crate) fn ledger_head(stream: usize, oseq: u64) -> Head {
+    let mut hash = [stream as u8 + 1; ledger::NAME_LEN];
+    hash[..8].copy_from_slice(&oseq.to_be_bytes());
+    Head { origin: [stream as u8 + 1; ledger::NAME_LEN], oseq, hash }
+}
+
+fn ledger_heads(held: &[u64]) -> Vec<Head> {
+    held.iter().enumerate().filter(|(_, oseq)| **oseq > 0).map(|(stream, oseq)| ledger_head(stream, *oseq)).collect()
+}
+
+fn ledger_numbers(heads: &[Head], machines: usize) -> Vec<u64> {
+    let mut numbers = vec![0; machines];
+    for head in heads {
+        assert_eq!(*head, ledger_head(head.origin[0] as usize - 1, head.oseq), "a head is of a change that was written");
+        numbers[head.origin[0] as usize - 1] = head.oseq;
+    }
+    numbers
+}
+
+/// One machine's ledger database, as far as a close needs it: what the
+/// vendored database's replication does (`crates/wardsondb/src/replication`),
+/// with a stream a machine and a change a number.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SimLedger {
+    /// Whether the database runs.
+    pub(crate) up: bool,
+    /// How many changes of each machine's stream are on the disk here.
+    pub(crate) held: Vec<u64>,
+    /// The label it is frozen under, and what it held when it froze: what
+    /// it tells from then on.
+    pub(crate) frozen: Option<(String, Vec<u64>)>,
+    /// The heads of a seal that waits for its changes, and of one taken.
+    pub(crate) sealing: Option<Vec<u64>>,
+    pub(crate) sealed: Option<Vec<u64>>,
+    /// What a seal set aside: the stream and the change's number.
+    pub(crate) discarded: Vec<(usize, u64)>,
+    /// What each machine's database told this one when it last answered,
+    /// and when that was.
+    links: Vec<Option<(Told, u64)>>,
+    /// The most this database ever told of each stream.
+    pub(crate) told_most: Vec<u64>,
+    /// How often it was thawed, and under which labels it was frozen.
+    pub(crate) thaws: u64,
+    pub(crate) labels: Vec<String>,
+}
+
+impl SimLedger {
+    fn new(machines: usize) -> Self {
+        Self { up: true, held: vec![0; machines], links: vec![None; machines], told_most: vec![0; machines], ..Self::default() }
+    }
+
+    /// What it tells as held: the seal's heads once it is sealed, what it
+    /// froze with while it is frozen, what is on its disk otherwise.
+    fn tells(&self) -> &[u64] {
+        match (&self.sealed, &self.frozen) {
+            (Some(heads), _) => heads,
+            (None, Some((_, pin))) => pin,
+            (None, None) => &self.held,
+        }
+    }
+
+    fn told(&self) -> Told {
+        Told { frozen: self.frozen.as_ref().map(|(label, _)| label.clone()), heads: ledger_heads(self.tells()) }
+    }
+
+    fn own(&self) -> Own {
+        Own {
+            frozen: self.frozen.as_ref().map(|(label, _)| label.clone()),
+            heads: ledger_heads(&self.held),
+            seal: self.sealed.as_ref().or(self.sealing.as_ref()).map(|heads| ledger_heads(heads)),
+        }
+    }
+
+    /// Whether it takes a record of its own machine.
+    pub(crate) fn takes_records(&self) -> bool {
+        self.up && self.frozen.is_none() && self.sealing.is_none() && self.sealed.is_none()
+    }
+
+    fn freeze(&mut self, label: &str) {
+        let so_already = self.frozen.as_ref().is_some_and(|(under, _)| under == label);
+        if self.sealed.is_none() && self.sealing.is_none() && !so_already {
+            self.frozen = Some((label.to_string(), self.held.clone()));
+            self.labels.push(label.to_string());
+        }
+    }
+
+    fn thaw(&mut self) {
+        assert!(self.sealed.is_none(), "a sealed ledger is not thawed");
+        if self.frozen.is_some() || self.sealing.is_some() {
+            self.thaws += 1;
+        }
+        self.frozen = None;
+        self.sealing = None;
+    }
+
+    fn seal(&mut self, heads: Vec<u64>) {
+        if let Some(sealed) = &self.sealed {
+            assert_eq!(*sealed, heads, "a sealed ledger is sealed with no other seal");
+            return;
+        }
+        if self.frozen.is_none() {
+            self.frozen = Some((String::new(), self.held.clone()));
+        }
+        self.sealing = Some(heads);
+        self.complete();
+    }
+
+    /// A seal that waits is taken once every change it names is here:
+    /// what lies past its heads is set aside.
+    fn complete(&mut self) {
+        let Some(heads) = self.sealing.clone().filter(|heads| heads.iter().zip(&self.held).all(|(named, held)| held >= named)) else { return };
+        for (stream, named) in heads.iter().enumerate() {
+            for oseq in named + 1..=self.held[stream] {
+                self.discarded.push((stream, oseq));
+            }
+            self.held[stream] = *named;
+        }
+        self.sealing = None;
+        self.sealed = Some(heads);
+    }
+
+    /// Reads a page of another database's journal: what that one tells,
+    /// and the changes it holds that this one lacks, `page` of a stream at
+    /// most, but what a seal that waits here does not name. A sealed one
+    /// takes nothing.
+    fn pull(&mut self, from: usize, source: &SimLedger, now: u64, page: u64) {
+        self.links[from] = Some((source.told(), now));
+        if self.sealed.is_some() {
+            return;
+        }
+        for stream in 0..self.held.len() {
+            let upto = match &self.sealing {
+                Some(heads) => source.held[stream].min(heads[stream]),
+                None => source.held[stream],
+            };
+            self.held[stream] = self.held[stream].max(upto.min(self.held[stream].saturating_add(page)));
+        }
+        self.complete();
+    }
+}
+
 /// One machine: the member while its service runs, and what outlives it.
 pub(crate) struct Node {
     pub(crate) member: Option<Member>,
@@ -102,6 +250,9 @@ pub(crate) struct Node {
     pub(crate) delivered: Vec<Entry>,
     pub(crate) withdrawn: Vec<EntryRef>,
     pub(crate) events: Vec<Event>,
+    /// Its ledger database, where its service keeps one: a program of its
+    /// own, which runs on when the service stops.
+    pub(crate) ledger: Option<SimLedger>,
 }
 
 pub(crate) struct World {
@@ -139,6 +290,10 @@ pub(crate) struct World {
     pub(crate) datagrams: Vec<(usize, Vec<u8>)>,
     /// How many times a member asked another for entries of a log.
     pub(crate) fetches: u64,
+    /// A ledger database reads each other one every so many ticks, and
+    /// so many changes of a stream at a time.
+    pub(crate) ledger_every: u64,
+    pub(crate) ledger_page: u64,
 }
 
 /// The charter of `machines` machines, all of which accepted, the first
@@ -153,10 +308,22 @@ impl World {
     /// `machines` instances in one epoch on a network that loses nothing,
     /// all started at once with their brains attached.
     pub(crate) fn new(seed: u64, machines: usize) -> Self {
+        Self::made(seed, machines, &vec![false; machines])
+    }
+
+    /// As [`World::new`], with a ledger database beside every machine's
+    /// service.
+    pub(crate) fn with_ledgers(seed: u64, machines: usize) -> Self {
+        Self::made(seed, machines, &vec![true; machines])
+    }
+
+    /// As [`World::new`], with a ledger database beside the service of
+    /// each machine `ledgers` names.
+    pub(crate) fn made(seed: u64, machines: usize, ledgers: &[bool]) -> Self {
         let mut world = Self {
             sealed: sealed_of(machines),
             nodes: (0..machines)
-                .map(|_| Node {
+                .map(|node| Node {
                     member: None,
                     disk: vec![Vec::new(); machines],
                     unsynced: Vec::new(),
@@ -170,6 +337,7 @@ impl World {
                     delivered: Vec::new(),
                     withdrawn: Vec::new(),
                     events: Vec::new(),
+                    ledger: ledgers[node].then(|| SimLedger::new(machines)),
                 })
                 .collect(),
             now: 0,
@@ -192,6 +360,8 @@ impl World {
             record: false,
             datagrams: Vec::new(),
             fetches: 0,
+            ledger_every: 1,
+            ledger_page: u64::MAX,
         };
         for node in 0..machines {
             world.start(node);
@@ -250,6 +420,9 @@ impl World {
             Member::new(self.sealed.clone(), identity, self.nodes[node].disk.clone(), &self.nodes[node].acked, self.nodes[node].lost, Box::new(FakeTrust), Box::new(entropy));
         if self.nodes[node].brain {
             member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }));
+        }
+        if self.nodes[node].ledger.is_some() {
+            member.with_ledger();
         }
         // A start takes up what its store kept of what is settled.
         let mut outs = Vec::new();
@@ -461,6 +634,21 @@ impl World {
                     }
                 }
                 Out::Withdrawn(at) => self.nodes[node].withdrawn.push(at),
+                Out::Ledger(stand) => {
+                    let machines = self.machines();
+                    let Some(ledger) = self.nodes[node].ledger.as_mut().filter(|ledger| ledger.up) else { continue };
+                    match stand {
+                        Stand::Open => ledger.thaw(),
+                        Stand::Frozen(label) => ledger.freeze(&label),
+                        Stand::Sealed { heads, statement } => {
+                            // What the seal says of itself is read by a
+                            // machine that holds the charter alone.
+                            let closed = ledger::read_statement(&self.sealed, &FakeTrust, &statement).expect("a seal's statement reads");
+                            assert_eq!(closed.heads, heads, "the statement names the heads it is sealed at");
+                            ledger.seal(ledger_numbers(&heads, machines));
+                        }
+                    }
+                }
                 Out::Event(event) => {
                     if event == Event::Recovered {
                         self.nodes[node].lost = false;
@@ -478,6 +666,47 @@ impl World {
                 node.kept = Some(known);
             }
         }
+    }
+
+    /// The ledger database of `node` reads the others it reaches, each
+    /// every `ledger_every` ticks, and the machine's service looks at it.
+    fn ledgers_move(&mut self, node: usize) -> Option<Seen> {
+        let machines = self.machines();
+        let (now, tick) = (self.now, self.now / TICK_MS);
+        if self.nodes[node].ledger.as_ref()?.up {
+            for from in (0..machines).filter(|from| *from != node) {
+                let reaches = self.link_reach[node][from] && self.link_reach[from][node];
+                let source = self.nodes[from].ledger.as_ref().filter(|source| source.up && reaches).cloned();
+                let ledger = self.nodes[node].ledger.as_mut()?;
+                match source {
+                    Some(source) if (tick + node as u64 * 7 + from as u64 * 3).is_multiple_of(self.ledger_every.max(1)) => ledger.pull(from, &source, now, self.ledger_page),
+                    Some(_) => {}
+                    None => {
+                        if ledger.links[from].as_ref().is_some_and(|(_, at)| now.saturating_sub(*at) > LEDGER_LINK_STALE_MS) {
+                            ledger.links[from] = None;
+                        }
+                    }
+                }
+            }
+        }
+        let ledger = self.nodes[node].ledger.as_mut()?;
+        for stream in 0..machines {
+            ledger.told_most[stream] = ledger.told_most[stream].max(ledger.tells()[stream]);
+        }
+        Some(Seen { own: ledger.up.then(|| ledger.own()), members: ledger.links.iter().map(|link| link.as_ref().map(|(told, _)| told.clone())).collect() })
+    }
+
+    /// The intelligence of `node` writes a record into the epoch's ledger.
+    /// Returns whether its database took it.
+    pub(crate) fn record(&mut self, node: usize) -> bool {
+        let up = self.is_up(node);
+        let Some(ledger) = self.nodes[node].ledger.as_mut().filter(|ledger| up && ledger.takes_records()) else { return false };
+        ledger.held[node] += 1;
+        true
+    }
+
+    pub(crate) fn ledger(&self, node: usize) -> &SimLedger {
+        self.nodes[node].ledger.as_ref().expect("the machine keeps a ledger")
     }
 
     /// The brain of `node` acknowledges an entry it was handed.
@@ -520,7 +749,11 @@ impl World {
                     return;
                 }
                 let wall = wall.saturating_add_signed(self.nodes[node].skew);
+                let seen = self.ledgers_move(node);
                 let Some(member) = self.nodes[node].member.as_mut() else { return };
+                if let Some(seen) = seen {
+                    member.ledger_seen(seen);
+                }
                 member.tick(now, wall, &mut outs);
                 self.schedule(at + TICK_MS, What::Tick { node, life });
                 node
@@ -2620,6 +2853,8 @@ mod chaos {
         /// How many claims and words were written that name more of a log
         /// than their author held.
         pub(super) overstated: usize,
+        /// What a run with ledgers did beside.
+        pub(super) ledgers: Ledgers,
     }
 
     fn leaders(world: &World) -> Vec<usize> {
@@ -2785,11 +3020,11 @@ mod chaos {
                     let _ = world.with(node, |member, wall, outs| member.promote(wall, outs));
                 } else if world.is_up(node) && rng.chance(120) {
                     // One run in some ends: by the leader's word, or by any member's operator.
-                    let _ = if world.member(node).leads() {
-                        world.with(node, |member, wall, outs| member.declare(wall, crate::proto::Outcome::Satisfied, "done", outs))
+                    if world.member(node).leads() {
+                        let _ = world.with(node, |member, wall, outs| member.declare(wall, crate::proto::Outcome::Satisfied, "done", outs));
                     } else {
-                        world.with(node, |member, wall, outs| member.void(wall, "enough", outs))
-                    };
+                        let _ = world.with(node, |member, wall, outs| member.void(wall, "enough", outs));
+                    }
                 }
             }
         }
@@ -2861,15 +3096,86 @@ mod chaos {
     /// seed's choice, misbehaves ([`overstate`]). A run without draws
     /// nothing more of its seed.
     pub(super) fn run_with(seed: u64, promotes: bool, loses: bool, overstates: bool) -> Run {
+        run_all(seed, promotes, loses, overstates, false)
+    }
+
+    /// A run in which the machines keep the epoch's ledger: a database
+    /// beside each service (one machine in some runs has none), records
+    /// written at any moment, databases that stop and come back, services
+    /// that start again without what their store kept of what is settled,
+    /// and leaders that close the ledger. The rules of the close are
+    /// checked while it runs ([`ledgers_hold`]).
+    pub(super) fn run_with_ledgers(seed: u64) -> Run {
+        run_all(seed, false, false, false, true)
+    }
+
+    /// What the machines of a run with ledgers do beside what every run
+    /// does.
+    fn act_on_ledgers(world: &mut World, rng: &mut Rng, counts: &mut Ledgers) {
+        let machines = world.machines();
+        for node in 0..machines {
+            if rng.chance(450) {
+                for _ in 0..1 + rng.below(3) {
+                    counts.records += usize::from(world.record(node));
+                }
+            }
+        }
+        if rng.chance(80) {
+            let node = rng.below(machines as u64) as usize;
+            if let Some(ledger) = world.nodes[node].ledger.as_mut() {
+                ledger.up = !ledger.up;
+            }
+        }
+        if rng.chance(120) {
+            // A service stops before its store kept what it knew settled:
+            // what it kept a while ago is there, or nothing is.
+            let node = rng.below(machines as u64) as usize;
+            if world.is_up(node) {
+                world.crash(node, rng.chance(500));
+                world.nodes[node].kept = if rng.chance(600) { counts.kept_before.get(node).copied().flatten() } else { None };
+                counts.marks_lost += 1;
+            }
+        }
+        counts.kept_before = world.nodes.iter().map(|node| node.kept).collect();
+        if rng.chance(160) {
+            for node in leaders(world) {
+                let asked = world.with(node, |member, wall, outs| member.declare(wall, crate::proto::Outcome::Satisfied, "done", outs));
+                counts.closes += usize::from(asked == Ok(crate::member::Declared::Closing));
+            }
+        }
+    }
+
+    /// What the runs with ledgers did, so that they are known to be runs
+    /// of what they are meant to be of.
+    #[derive(Default)]
+    pub(super) struct Ledgers {
+        pub(super) records: usize,
+        pub(super) marks_lost: usize,
+        pub(super) closes: usize,
+        /// What each machine's store kept of what is settled a round ago.
+        kept_before: Vec<Option<(u64, u64)>>,
+    }
+
+    fn run_all(seed: u64, promotes: bool, loses: bool, overstates: bool, ledgers: bool) -> Run {
         let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x00C0_FFEE);
         let machines = 3 + rng.below(3) as usize;
-        let mut world = World::new(seed, machines);
+        let mut world = if ledgers {
+            // One machine in some runs keeps no ledger.
+            let without = rng.chance(150).then(|| rng.below(machines as u64) as usize);
+            let mut world = World::made(seed, machines, &(0..machines).map(|node| Some(node) != without).collect::<Vec<_>>());
+            world.ledger_every = [1, 5, 30][rng.below(3) as usize];
+            world.ledger_page = [u64::MAX, 1, 2][rng.below(3) as usize];
+            world
+        } else {
+            World::new(seed, machines)
+        };
         world.loss = rng.below(4) * 30;
         world.twice = rng.below(3) * 20;
         world.delay = (1, [5, 40, 300][rng.below(3) as usize]);
         let mut settled = BTreeMap::new();
         let mut lost = 0;
         let mut overstated = 0;
+        let mut counts = Ledgers::default();
         let misbehaves = overstates.then(|| rng.below(machines as u64) as usize);
         world.run(4_000);
         for _ in 0..22 {
@@ -2879,11 +3185,17 @@ mod chaos {
             {
                 overstated += usize::from(overstate(&mut world, &mut rng, node));
             }
+            if ledgers {
+                act_on_ledgers(&mut world, &mut rng, &mut counts);
+            }
             let mut left = 300 + rng.below(9_000);
             while left > 0 {
                 let step = left.min(400);
                 world.run(step);
                 note(&world, &mut settled);
+                if ledgers {
+                    ledgers_hold(seed, &world);
+                }
                 left -= step;
             }
         }
@@ -2893,22 +3205,140 @@ mod chaos {
         world.loss = 0;
         world.twice = 0;
         world.delay = (1, 5);
+        world.ledger_every = 1;
+        world.ledger_page = u64::MAX;
         for node in 0..machines {
             if !world.is_up(node) {
                 world.start(node);
             }
             world.set_brain(node, true);
+            if let Some(ledger) = world.nodes[node].ledger.as_mut() {
+                ledger.up = true;
+            }
         }
         let mut rested = false;
         for _ in 0..600 {
             world.run(500);
             note(&world, &mut settled);
-            if at_rest(&world) {
+            if ledgers {
+                ledgers_hold(seed, &world);
+            }
+            if at_rest(&world) && !(ledgers && leaders(&world).iter().any(|node| world.member(*node).is_closing())) {
                 rested = true;
                 break;
             }
         }
-        Run { world, settled, at_rest: rested, lost, overstated }
+        if ledgers {
+            // The databases read each other, and each service looks at its own.
+            world.run(30_000);
+            ledgers_hold(seed, &world);
+        }
+        Run { world, settled, at_rest: rested, lost, overstated, ledgers: counts }
+    }
+
+    /// The members in effect where the epoch ended by its leader's word,
+    /// as a running machine whose state ended so has them.
+    fn members_at_the_end(world: &World) -> Option<crate::state::View> {
+        world.up().into_iter().map(|node| world.member(node).state()).find(|state| state.ended_at().is_some()).map(EpochState::current)
+    }
+
+    /// What holds of the ledgers at every moment of a run.
+    ///
+    /// - Every seal that was asked of a database names the same heads, and
+    ///   a database that took its seal holds exactly them.
+    /// - No change that a majority of the members in effect at the end
+    ///   ever told as held lies past those heads.
+    pub(super) fn ledgers_hold(seed: u64, world: &World) {
+        let machines = world.machines();
+        let kept: Vec<(usize, &SimLedger)> = (0..machines).filter_map(|node| world.nodes[node].ledger.as_ref().map(|ledger| (node, ledger))).collect();
+        let seals: Vec<(usize, &Vec<u64>)> = kept.iter().filter_map(|(node, ledger)| ledger.sealed.as_ref().or(ledger.sealing.as_ref()).map(|heads| (*node, heads))).collect();
+        let Some((first, heads)) = seals.first().copied() else { return };
+        for (node, other) in &seals {
+            assert_eq!(*other, heads, "seed {seed}: machines {first} and {node} seal at other heads\n{}", describe_ledgers(world));
+        }
+        for (node, ledger) in &kept {
+            if ledger.sealed.is_some() {
+                assert_eq!(&ledger.held, heads, "seed {seed}: machine {node} took its seal and holds other changes\n{}", describe_ledgers(world));
+            }
+        }
+        let Some(view) = members_at_the_end(world) else { return };
+        for (stream, head) in heads.iter().enumerate() {
+            let told_past = kept.iter().filter(|(node, ledger)| view.is_member(*node) && ledger.told_most[stream] > *head).count();
+            assert!(
+                told_past < view.majority(),
+                "seed {seed}: change {} of machine {stream}'s stream was told as held by {told_past} of {} members and lies outside the seal\n{}",
+                head + 1,
+                view.count(),
+                describe_ledgers(world)
+            );
+        }
+    }
+
+    /// What holds of the ledgers at the end of a run: the databases are
+    /// what the epoch's state says. An epoch that ended by its leader's
+    /// word with an end of the ledger: every member's database took the
+    /// seal. Any other: none was asked to seal, and a member's database is
+    /// open or frozen as the state says.
+    pub(super) fn check_ledgers(seed: u64, run: &Run) -> Closed {
+        let world = &run.world;
+        ledgers_hold(seed, world);
+        let members = members(world);
+        let stand = world.member(members[0]).ledger_stand();
+        let said = describe_ledgers(world);
+        let with_ledgers: Vec<usize> = members.iter().copied().filter(|node| world.nodes[*node].ledger.is_some()).collect();
+        for node in &with_ledgers {
+            assert_eq!(world.member(*node).ledger_stand(), stand, "seed {seed}: machine {node} says another stand\n{said}");
+            assert!(world.member(*node).state_is_final(), "seed {seed}: machine {node} holds its state for one that may be undone\n{said}");
+        }
+        let (mut sealed, mut set_aside) = (0, 0);
+        for node in (0..world.machines()).filter(|node| world.nodes[*node].ledger.is_some()) {
+            let ledger = world.ledger(node);
+            let member = members.contains(&node);
+            match &stand {
+                Stand::Sealed { heads, .. } if member => {
+                    assert_eq!(ledger.sealed.as_ref().map(|numbers| ledger_heads(numbers)), Some(heads.clone()), "seed {seed}: machine {node} did not take the seal\n{said}");
+                    sealed += 1;
+                    set_aside += ledger.discarded.len();
+                }
+                Stand::Sealed { .. } => {}
+                _ => {
+                    assert!(ledger.sealed.is_none() && ledger.sealing.is_none(), "seed {seed}: machine {node} was asked to seal an epoch that did not end so\n{said}");
+                    if member {
+                        match &stand {
+                            Stand::Open => assert!(ledger.takes_records(), "seed {seed}: machine {node}'s ledger takes no record in a running epoch\n{said}"),
+                            Stand::Frozen(label) if ledger::pause_of(label).is_some() => {
+                                assert_eq!(ledger.frozen.as_ref().map(|(under, _)| under), Some(label), "seed {seed}: machine {node}'s ledger is not frozen under the pause\n{said}")
+                            }
+                            _ => assert!(!ledger.takes_records(), "seed {seed}: machine {node}'s ledger takes records in an epoch that is over\n{said}"),
+                        }
+                    }
+                }
+            }
+        }
+        Closed { sealed, set_aside }
+    }
+
+    /// What a run's ledgers came to.
+    pub(super) struct Closed {
+        /// The members whose database took the epoch's seal.
+        pub(super) sealed: usize,
+        /// The records those databases set aside.
+        pub(super) set_aside: usize,
+    }
+
+    fn describe_ledgers(world: &World) -> String {
+        let mut text = describe(world);
+        for node in 0..world.machines() {
+            let Some(ledger) = world.nodes[node].ledger.as_ref() else {
+                text.push_str(&format!("  ledger {node}: none\n"));
+                continue;
+            };
+            text.push_str(&format!(
+                "  ledger {node}: up {} held {:?} frozen {:?} sealing {:?} sealed {:?} told most {:?} set aside {:?} labels {:?} thaws {}\n",
+                ledger.up, ledger.held, ledger.frozen, ledger.sealing, ledger.sealed, ledger.told_most, ledger.discarded, ledger.labels, ledger.thaws
+            ));
+        }
+        text
     }
 
     fn describe(world: &World) -> String {
@@ -3089,6 +3519,37 @@ mod chaos {
         assert!(overstated >= 300 && not_judged >= 40 && takeovers >= 60, "{overstated} claims and words that overstate, {not_judged} claims judged by nobody, {takeovers} takeovers");
     }
 
+    /// Across two hundred runs in which the machines keep the epoch's
+    /// ledger, write records at any moment and close it: every seal names
+    /// the same heads, no change that a majority of the members in effect
+    /// at the end ever told as held lies outside them, nothing is sealed
+    /// where the epoch did not end by its leader's word, and at the end
+    /// each database is what the epoch's state says. Everything the runs
+    /// without a ledger show holds as well.
+    #[test]
+    fn across_two_hundred_seeds_every_ledger_is_sealed_at_the_same_heads_and_nothing_a_majority_held_is_outside() {
+        let (mut records, mut marks_lost, mut closes, mut sealed_runs, mut sealed, mut set_aside, mut refused, mut takeovers) = (0, 0, 0, 0, 0, 0, 0, 0);
+        for seed in 4_001..=4_200 {
+            let run = run_with_ledgers(seed);
+            check(seed, &run, true);
+            let closed = check_ledgers(seed, &run);
+            records += run.ledgers.records;
+            marks_lost += run.ledgers.marks_lost;
+            closes += run.ledgers.closes;
+            sealed_runs += usize::from(closed.sealed > 0);
+            sealed += closed.sealed;
+            set_aside += closed.set_aside;
+            refused += run.world.nodes.iter().map(|node| node.events.iter().filter(|event| matches!(event, Event::CloseRefused(_))).count()).sum::<usize>();
+            takeovers += run.world.member(members(&run.world)[0]).state().former_leaders().len() - 1;
+        }
+        let said = format!(
+            "{records} records, {closes} closes begun, {marks_lost} starts without what was settled, {sealed_runs} epochs sealed at {sealed} machines, {set_aside} records set aside, {refused} closes refused, {takeovers} takeovers"
+        );
+        // The runs are of what they are meant to be of.
+        assert!(records >= 4_000 && closes >= 120 && marks_lost >= 250, "{said}");
+        assert!(sealed_runs >= 50 && sealed >= 200 && set_aside >= 40 && refused >= 50 && takeovers >= 60, "{said}");
+    }
+
     /// Across a hundred runs in which machines also lose their swarm
     /// directory and come back: each reads its own log back from its
     /// members, no log has two histories, and everything the runs without
@@ -3104,5 +3565,741 @@ mod chaos {
             back += run.world.nodes.iter().map(|node| node.events.iter().filter(|event| **event == Event::Recovered).count()).sum::<usize>();
         }
         assert!(lost >= 50 && back == lost, "{lost} directories lost, {back} starts back");
+    }
+}
+
+/// The epoch's ledger and its close, with a ledger database beside each
+/// machine's service ([`SimLedger`]): the leader pauses, gathers and
+/// declares; the members seal where the `declare` says.
+#[cfg(test)]
+mod ledgers {
+    use super::*;
+    use crate::frame;
+    use crate::id::Generation;
+    use crate::member::{CloseFault, Declared};
+    use crate::proto::{Declare, LedgerStatement, Outcome};
+    use crate::time::{FAILOVER_AFTER_MS, HEARD_WITHIN_MS, LEASE_MS, LEDGER_AGAIN_MS};
+
+    /// A world whose members have met and agree, each with a ledger
+    /// database beside its service (or the machines `ledgers` names).
+    fn met(mut world: World) -> World {
+        let first = Generation { term: 1, n: 1 };
+        let ready = world.run_until(10_000, |world| world.agree() && world.up().iter().all(|node| world.member(*node).sealing() == Some(first)));
+        assert!(ready, "the members meet and the leader gives the bus its first key");
+        world
+    }
+
+    fn world(seed: u64, machines: usize) -> World {
+        met(World::with_ledgers(seed, machines))
+    }
+
+    fn close(world: &mut World, node: usize) -> Result<Declared, String> {
+        world.with(node, |member, wall, outs| member.declare(wall, Outcome::Satisfied, "the archives agree", outs))
+    }
+
+    fn refusals(world: &World, node: usize) -> Vec<CloseFault> {
+        world.nodes[node].events.iter().filter_map(|event| if let Event::CloseRefused(why) = event { Some(why.clone()) } else { None }).collect()
+    }
+
+    /// The places of the entries of `kind` in the log of `author`, as
+    /// `node` holds it.
+    fn places(world: &World, node: usize, author: usize, kind: &str) -> Vec<u64> {
+        (1..=world.member(node).heads()[author]).filter(|seq| world.member(node).entry(author, *seq).is_some_and(|entry| entry.body.kind == kind)).collect()
+    }
+
+    fn ended(world: &World, nodes: &[usize]) -> bool {
+        nodes.iter().all(|node| world.member(*node).state().ended() == Some(Outcome::Satisfied))
+    }
+
+    /// Each machine writes `counts[machine]` records, and every database
+    /// holds them all.
+    fn written(world: &mut World, counts: &[u64]) {
+        for (node, count) in counts.iter().enumerate() {
+            for _ in 0..*count {
+                assert!(world.record(node), "machine {node} takes a record");
+            }
+        }
+        let all = counts.to_vec();
+        assert!(world.run_until(5_000, |world| (0..counts.len()).all(|node| world.ledger(node).held == all)), "the databases carry the records to each other");
+    }
+
+    /// The leader ends an epoch that has a ledger by closing the ledger
+    /// first: it pauses the epoch, every member's ledger is frozen under
+    /// the pause's label, and the `declare` names the leader's heads.
+    /// Every member seals at exactly those, and no record is taken after.
+    #[test]
+    fn the_leader_closes_the_ledger_before_it_ends_the_epoch() {
+        let mut world = world(41, 3);
+        written(&mut world, &[2, 1, 3]);
+        assert_eq!(close(&mut world, 1).unwrap_err(), "the kind \"declare\" is the leader's, and this instance does not lead");
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.member(0).is_closing() && world.nodes[0].events.contains(&Event::Closing));
+        assert_eq!(close(&mut world, 0).unwrap_err(), "the epoch's end is on its way: its ledger is closed first");
+        assert!(places(&world, 0, 0, frame::DECLARE).is_empty(), "nothing ends before the ledgers are gathered");
+        assert!(world.run_until(5_000, |world| ended(world, &[0, 1, 2])), "the epoch ends");
+        assert!(!world.member(0).is_closing() && refusals(&world, 0).is_empty());
+
+        // The log: one pause, and the declare after it with the heads.
+        let pause = places(&world, 1, 0, frame::PAUSE);
+        let declare = places(&world, 1, 0, frame::DECLARE);
+        assert_eq!((pause.len(), declare.len()), (1, 1));
+        assert!(pause[0] < declare[0]);
+        let said = Declare::decode(world.member(1).entry(0, declare[0]).unwrap().body.payload.as_slice()).unwrap();
+        assert_eq!(ledger::heads_of(&said), Some(vec![ledger_head(0, 2), ledger_head(1, 1), ledger_head(2, 3)]));
+        assert_eq!((said.outcome, said.note.as_str()), (Outcome::Satisfied as i32, "the archives agree"));
+
+        let label = ledger::pause_label(1, pause[0]);
+        assert!(world.run_until(2_000, |world| (0..3).all(|node| world.ledger(node).sealed.is_some())));
+        for node in 0..3 {
+            let db = world.ledger(node);
+            assert_eq!(db.sealed, Some(vec![2, 1, 3]), "machine {node} sealed where the declare says");
+            assert_eq!(db.held, vec![2, 1, 3]);
+            assert_eq!((db.labels.clone(), db.thaws), (vec![label.clone()], 0), "frozen once, under the pause's label");
+            assert!(db.discarded.is_empty() && db.sealing.is_none());
+            assert!(!world.record(node), "a sealed ledger takes no record");
+            assert!(matches!(world.member(node).ledger_stand(), Stand::Sealed { .. }));
+        }
+        let stands: Vec<Stand> = (0..3).map(|node| world.member(node).ledger_stand()).collect();
+        assert!(stands.iter().all(|stand| *stand == stands[0]), "every member says the same seal, statement and all");
+    }
+
+    /// A ledger takes no record while its epoch is paused, the leader's
+    /// operator's pause included, and takes records again once the epoch
+    /// is resumed.
+    #[test]
+    fn a_paused_epochs_ledger_takes_no_record_until_the_epoch_is_resumed() {
+        let mut world = world(42, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).frozen.is_some())));
+        let label = ledger::pause_label(1, places(&world, 0, 0, frame::PAUSE)[0]);
+        for node in 0..3 {
+            assert_eq!(world.ledger(node).frozen, Some((label.clone(), vec![1, 1, 1])));
+            assert!(!world.record(node), "machine {node} takes no record while the epoch is paused");
+            assert_eq!(world.member(node).ledger_stand(), Stand::Frozen(label.clone()));
+        }
+        world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).frozen.is_none())));
+        for node in 0..3 {
+            assert_eq!(world.ledger(node).thaws, 1);
+            assert!(world.record(node));
+        }
+        assert!(world.ledger(0).sealed.is_none() && places(&world, 0, 0, frame::DECLARE).is_empty());
+    }
+
+    /// A record that reached no member the leader gathered is outside the
+    /// seal: the machine that wrote it sets it aside when it learns where
+    /// the ledger ended. A member that is not heard is not waited for.
+    #[test]
+    fn a_record_that_reached_no_gathered_member_is_set_aside_by_the_close() {
+        let mut world = world(43, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.isolate(2);
+        assert!(world.record(2) && world.record(2), "the machine that is cut off writes on");
+        assert!(world.record(0));
+        world.run(HEARD_WITHIN_MS + 500);
+        assert!(!world.member(0).hears(2, world.time()));
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(5_000, |world| ended(world, &[0, 1])), "the two that hear each other end the epoch");
+        assert!(world.run_until(2_000, |world| world.ledger(0).sealed.is_some() && world.ledger(1).sealed.is_some()));
+        assert_eq!(world.ledger(0).sealed, Some(vec![2, 1, 1]));
+        assert!(world.ledger(2).sealed.is_none() && world.ledger(2).held == vec![1, 1, 3], "the third knows nothing of it yet");
+
+        world.heal_all();
+        assert!(world.run_until(20_000, |world| world.ledger(2).sealed.is_some()), "it learns the end and seals");
+        assert_eq!(world.ledger(2).sealed, Some(vec![2, 1, 1]));
+        assert_eq!(world.ledger(2).held, vec![2, 1, 1], "it holds what the others hold");
+        assert_eq!(world.ledger(2).discarded, vec![(2, 2), (2, 3)], "its two late records are set aside, not dropped");
+    }
+
+    /// A member that is heard and whose ledger is not gathered holds the
+    /// close: past the leader's lease the end is not written, the member
+    /// is named, and the epoch stays paused. Asked again once that
+    /// member's database answers, the leader ends the epoch.
+    #[test]
+    fn a_heard_member_whose_ledger_is_not_gathered_holds_the_close_and_is_named() {
+        let mut world = world(44, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.nodes[2].ledger.as_mut().unwrap().up = false;
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        world.run(LEASE_MS - 500);
+        assert!(world.member(0).is_closing() && refusals(&world, 0).is_empty(), "it waits for its lease's length");
+        world.run(1_000);
+        assert_eq!(refusals(&world, 0), vec![CloseFault::Waits(vec![2])]);
+        assert!(!world.member(0).is_closing());
+        world.run(3_000);
+        assert!(places(&world, 0, 0, frame::DECLARE).is_empty(), "no end is written afterwards");
+        assert!(world.member(0).state().current().paused && world.member(0).state().ended().is_none(), "the epoch stays paused");
+        assert!(world.ledger(0).sealed.is_none() && world.ledger(0).frozen.is_some() && world.ledger(2).frozen.is_none());
+
+        // The database is back: its service sees it and freezes it, and
+        // the leader gathers it.
+        world.nodes[2].ledger.as_mut().unwrap().up = true;
+        world.run(LEDGER_AGAIN_MS + 500);
+        assert!(world.ledger(2).frozen.is_some(), "seen again, the database is frozen");
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(5_000, |world| ended(world, &[0, 1, 2])));
+        assert!(world.run_until(2_000, |world| (0..3).all(|node| world.ledger(node).sealed == Some(vec![1, 1, 1]))));
+        assert_eq!(places(&world, 0, 0, frame::PAUSE).len(), 1, "the epoch was paused already: no second pause");
+    }
+
+    /// A member that tells a head the leader's database does not hold is
+    /// waited for, and counts once the leader's holds it.
+    #[test]
+    fn the_leader_declares_no_end_before_it_holds_what_a_gathered_member_tells() {
+        let mut world = world(45, 3);
+        written(&mut world, &[1, 1, 1]);
+        // The databases read each other one change at a time from here on:
+        // the leader reads what the second machine froze with before it
+        // holds it.
+        world.ledger_page = 1;
+        world.ledger_every = 2;
+        world.run(100);
+        assert!((0..20).all(|_| world.record(1)));
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(3_000, |world| world.ledger(1).frozen.is_some() && world.ledger(0).links[1].as_ref().is_some_and(|(told, _)| told.frozen.is_some())));
+        assert!(world.ledger(0).held[1] < 21 && places(&world, 0, 0, frame::DECLARE).is_empty(), "the leader knows that it froze, holds less, and declares nothing");
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1, 2])), "the epoch ends once the leader read the second machine's records");
+        assert!(world.run_until(12_000, |world| (0..3).all(|node| world.ledger(node).sealed.is_some())));
+        for node in 0..3 {
+            assert_eq!(world.ledger(node).sealed, Some(vec![1, 21, 1]), "machine {node}: what the second machine held when it froze is inside");
+            assert!(world.ledger(node).discarded.is_empty());
+        }
+    }
+
+    /// The leader's operator resumes the epoch while its ledger is closed:
+    /// the end is not written, the ledgers take records again, and a later
+    /// close is under the later pause.
+    #[test]
+    fn a_resume_ends_the_close_and_nothing_is_sealed() {
+        let mut world = world(46, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.nodes[2].ledger.as_mut().unwrap().up = false;
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        world.run(2_000);
+        assert!(world.ledger(0).frozen.is_some() && world.ledger(1).frozen.is_some());
+        world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert_eq!(refusals(&world, 0), vec![CloseFault::Resumed]);
+        world.nodes[2].ledger.as_mut().unwrap().up = true;
+        world.run(LEASE_MS + 2_000);
+        assert_eq!(refusals(&world, 0).len(), 1, "it is refused once");
+        assert!(places(&world, 0, 0, frame::DECLARE).is_empty() && world.member(0).state().ended().is_none());
+        for node in 0..3 {
+            assert!(world.ledger(node).frozen.is_none() && world.ledger(node).sealed.is_none());
+            assert!(world.record(node), "machine {node} takes records again");
+        }
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1, 2])));
+        assert!(world.run_until(2_000, |world| (0..3).all(|node| world.ledger(node).sealed == Some(vec![2, 2, 2]))));
+        let pauses = places(&world, 0, 0, frame::PAUSE);
+        assert_eq!(pauses.len(), 2);
+        assert_eq!(world.ledger(0).labels, vec![ledger::pause_label(1, pauses[0]), ledger::pause_label(1, pauses[1])]);
+    }
+
+    /// The lead passes while the ledger is closed: the machine that led
+    /// gives the close up, and writes no end. A leader that counts no
+    /// majority begins none.
+    #[test]
+    fn a_close_is_given_up_when_the_lead_passes_and_not_begun_by_a_leader_that_counts_no_majority() {
+        let mut world = world(58, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.nodes[2].ledger.as_mut().unwrap().up = false;
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        world.run(1_000);
+        world.with(1, |member, wall, outs| member.promote(wall, outs)).unwrap();
+        assert!(world.run_until(5_000, |world| world.member(0).state().term() == 2), "the first machine follows the claim");
+        world.run(200);
+        assert_eq!(refusals(&world, 0), vec![CloseFault::NotLeading]);
+        assert!(!world.member(0).is_closing());
+        world.run(LEASE_MS + 1_000);
+        assert_eq!(refusals(&world, 0).len(), 1);
+        assert!(places(&world, 1, 0, frame::DECLARE).is_empty() && world.member(1).state().ended().is_none());
+
+        let mut world = self::world(59, 3);
+        world.isolate(0);
+        world.run(HEARD_WITHIN_MS + LEASE_MS + 2_000);
+        assert!(world.member(0).leads() && world.member(0).is_held());
+        assert_eq!(
+            close(&mut world, 0).unwrap_err(),
+            "this instance leads and counts no majority of the members: it sends nothing a leader alone may send until it does"
+        );
+        assert!(!world.member(0).is_closing() && !world.nodes[0].events.contains(&Event::Closing));
+        assert_eq!(world.with(0, |member, wall, outs| member.declare(wall, Outcome::Voided, "", outs)).unwrap_err(), "the leader declares an epoch satisfied or broken");
+
+        // A leader that is cut off as it begins: no majority holds its
+        // pause, and it gives the close up at its lease's end.
+        let mut world = self::world(60, 3);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        world.isolate(0);
+        world.run(LEASE_MS - 500);
+        assert!(world.member(0).is_closing());
+        world.run(1_000);
+        assert_eq!(refusals(&world, 0), vec![CloseFault::NoMajority]);
+        assert_eq!(places(&world, 0, 0, frame::PAUSE).len(), 1, "the pause was written once");
+    }
+
+    /// Nothing the leader wrote and that is not applied yet lies between
+    /// the pause a ledger was gathered under and the `declare`: a close
+    /// asked for right after a resume waits for the resume, pauses anew
+    /// and gathers under that pause. (Gathered under the first pause, the
+    /// members would open their ledgers at the resume and seal at heads
+    /// that were counted before.)
+    #[test]
+    fn a_close_asked_for_after_a_resume_is_under_a_pause_of_its_own() {
+        let mut world = world(47, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).frozen.is_some())));
+        world.run(500);
+        // Every ledger is frozen under the first pause, and the leader's
+        // database has read that: a close would be gathered at once.
+        world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(places(&world, 0, 0, frame::DECLARE).is_empty());
+        assert!(world.run_until(3_000, |world| world.ledger(1).takes_records()), "the resume is applied first");
+        assert!(world.record(1), "a record between the resume and the next pause");
+        assert!(world.run_until(8_000, |world| ended(world, &[0, 1, 2])));
+        assert!(world.run_until(2_000, |world| (0..3).all(|node| world.ledger(node).sealed.is_some())));
+        let (pauses, resumes, declares) = (places(&world, 0, 0, frame::PAUSE), places(&world, 0, 0, frame::RESUME), places(&world, 0, 0, frame::DECLARE));
+        assert_eq!((pauses.len(), resumes.len(), declares.len()), (2, 1, 1));
+        assert!(pauses[0] < resumes[0] && resumes[0] < pauses[1] && pauses[1] < declares[0], "pause, resume, pause, declare");
+        for node in 0..3 {
+            assert_eq!(world.ledger(node).sealed, Some(vec![1, 2, 1]), "machine {node}: the record written in between is inside");
+            assert_eq!(world.ledger(node).labels, vec![ledger::pause_label(1, pauses[0]), ledger::pause_label(1, pauses[1])]);
+            assert_eq!(world.ledger(node).thaws, 1);
+        }
+    }
+
+    /// A service that starts again knows less than it knew, until its
+    /// leader's pulses tell it again how far the log is settled: its state
+    /// says the epoch runs, and its ledger stays frozen as the pause it
+    /// has not reached again left it. (Opened, it would tell more than it
+    /// froze with while a close under that pause can still be written.)
+    #[test]
+    fn a_service_that_starts_again_knowing_less_leaves_its_ledger_frozen() {
+        let mut world = world(48, 3);
+        written(&mut world, &[1, 1, 1]);
+        let before = world.nodes[1].kept;
+        assert!(before.is_some_and(|(term, mark)| term == 1 && mark >= 1), "something was settled before the pause");
+        world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).frozen.is_some())));
+        let label = ledger::pause_label(1, places(&world, 0, 0, frame::PAUSE)[0]);
+        // The second machine stops with what its store kept before the
+        // pause was settled, and starts where nobody reaches it.
+        world.crash(1, true);
+        world.nodes[1].kept = before;
+        world.isolate(1);
+        world.start(1);
+        world.run(5_000);
+        assert!(world.member(1).state_is_final(), "what it knows is final, and is less than it knew");
+        assert_eq!(world.member(1).ledger_stand(), Stand::Open, "by what it knows now, the epoch runs");
+        assert_eq!(world.ledger(1).frozen, Some((label.clone(), vec![1, 1, 1])), "its ledger stays frozen");
+        assert_eq!(world.ledger(1).thaws, 0);
+        assert!(!world.record(1));
+        // Back among the members it knows the pause again: nothing changes.
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| world.member(1).ledger_stand() == Stand::Frozen(label.clone())));
+        world.run(LEDGER_AGAIN_MS * 2);
+        assert_eq!((world.ledger(1).thaws, world.ledger(1).labels.len()), (0, 1), "frozen once, and never opened");
+        // The leader resumes the epoch: a state that reached the pause
+        // opens the ledger.
+        world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).takes_records())));
+        assert_eq!(world.ledger(1).thaws, 1);
+    }
+
+    /// A seal that waits for its changes is given up for no other stand: a
+    /// service that starts again knowing less leaves it waiting, and it is
+    /// taken once the changes are here.
+    #[test]
+    fn a_seal_that_waits_is_not_given_up_by_a_service_that_starts_again_knowing_less() {
+        let mut world = world(49, 3);
+        written(&mut world, &[1, 1, 1]);
+        // The third machine is cut off while the first writes a record and
+        // the epoch ends.
+        world.isolate(2);
+        assert!(world.record(0));
+        world.run(HEARD_WITHIN_MS + 500);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1])));
+        // It is back, and learns the end before its database read the
+        // others': the seal names a record it does not hold.
+        world.ledger_every = 1_000_000;
+        world.heal_all();
+        assert!(world.run_until(20_000, |world| world.member(2).state().ended().is_some()));
+        world.run(500);
+        assert_eq!(world.ledger(2).sealing, Some(vec![2, 1, 1]), "it waits for the record it does not hold");
+        assert_eq!(world.ledger(2).held, vec![1, 1, 1]);
+        world.crash(2, true);
+        world.nodes[2].kept = None;
+        world.isolate(2);
+        world.start(2);
+        world.run(5_000);
+        assert!(world.member(2).state().ended().is_none(), "by what it knows now, the epoch runs");
+        assert_eq!((world.ledger(2).sealing.clone(), world.ledger(2).thaws), (Some(vec![2, 1, 1]), 0), "the seal still waits");
+        world.heal_all();
+        world.ledger_every = 1;
+        assert!(world.run_until(20_000, |world| world.ledger(2).sealed == Some(vec![2, 1, 1])), "the changes come, and the seal is taken");
+        assert_eq!(world.ledger(2).thaws, 0);
+    }
+
+    /// A `declare` that only its author held is in effect nowhere and
+    /// seals nothing: the members that take over find the epoch paused,
+    /// and their leader resumes it or ends it with a `declare` of its own.
+    #[test]
+    fn a_close_that_only_its_leader_held_seals_nothing() {
+        let mut world = World::with_ledgers(50, 3);
+        world.bus = false;
+        let mut world = met_without_a_bus(world);
+        written(&mut world, &[1, 1, 1]);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        // The moment the declare is in the leader's log, the leader is cut off.
+        assert!(world.run_until(5_000, |world| !world.member(0).is_closing()), "the leader wrote its declare");
+        world.isolate(0);
+        assert!(refusals(&world, 0).is_empty());
+        let label = world.ledger(1).frozen.clone().expect("the pause froze it").0;
+        world.run(FAILOVER_AFTER_MS + 10_000);
+        assert_eq!(world.member(1).state().term(), 2, "the second machine leads the next term");
+        assert!(world.member(1).leads() && world.member(2).state().term() == 2);
+        for node in 0..3 {
+            assert!(world.member(node).state().ended().is_none(), "machine {node}: the epoch has not ended");
+            assert!(world.ledger(node).sealed.is_none() && world.ledger(node).sealing.is_none(), "machine {node}: nothing is sealed");
+            assert_eq!(world.ledger(node).frozen.as_ref().map(|(under, _)| under.clone()), Some(label.clone()), "the pause is in effect");
+        }
+        // The new leader resumes: records are written again.
+        world.with(1, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| world.ledger(1).takes_records() && world.ledger(2).takes_records()));
+        assert!(world.record(1) && world.record(2));
+        // The former leader is back: its declare is no entry in effect, its
+        // ledger opens with the others' and takes what they wrote.
+        world.heal_all();
+        assert!(world.run_until(20_000, |world| world.member(0).state().term() == 2 && world.ledger(0).takes_records()));
+        assert!(world.run_until(3_000, |world| world.ledger(0).held == vec![1, 2, 2]));
+        assert!(world.member(0).state().ended().is_none() && world.ledger(0).sealed.is_none());
+        // The new leader ends the epoch: every member seals at its heads.
+        assert_eq!(close(&mut world, 1), Ok(Declared::Closing));
+        assert!(world.run_until(8_000, |world| ended(world, &[0, 1, 2])));
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).sealed == Some(vec![1, 2, 2]))));
+        let stands: Vec<Stand> = (0..3).map(|node| world.member(node).ledger_stand()).collect();
+        assert!(matches!(&stands[0], Stand::Sealed { .. }) && stands.iter().all(|stand| *stand == stands[0]));
+    }
+
+    fn met_without_a_bus(mut world: World) -> World {
+        let ready = world.run_until(20_000, |world| world.agree() && world.up().iter().all(|node| !world.member(*node).state().rekey_owed()));
+        assert!(ready, "the members meet over their links");
+        world
+    }
+
+    /// A `declare` that a majority holds ends the epoch though its leader
+    /// stops before it says so: the member that takes over has it in its
+    /// claim, and every member seals at its heads.
+    #[test]
+    fn a_close_that_a_majority_held_outlives_its_leader() {
+        let mut world = World::with_ledgers(51, 3);
+        world.bus = false;
+        let mut world = met_without_a_bus(world);
+        written(&mut world, &[2, 1, 1]);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        // The declare is on the second machine's disk, and the leader stops.
+        assert!(world.run_until(5_000, |world| !places(world, 1, 0, frame::DECLARE).is_empty()), "the second machine holds the declare");
+        world.crash(0, true);
+        assert!(world.run_until(FAILOVER_AFTER_MS + 20_000, |world| ended(world, &[1, 2])), "the epoch ends without its leader");
+        assert!(world.run_until(3_000, |world| world.ledger(1).sealed == Some(vec![2, 1, 1]) && world.ledger(2).sealed == Some(vec![2, 1, 1])));
+        world.start(0);
+        assert!(world.run_until(20_000, |world| ended(world, &[0]) && world.ledger(0).sealed == Some(vec![2, 1, 1])), "the former leader seals as they did");
+    }
+
+    /// An end that came to a machine inside a claim nobody else took is no
+    /// end yet: a later claim passes that one by, and the epoch goes on
+    /// from the term before. The machine seals nothing on it, and seals
+    /// with the others when the epoch does end. (Sealed on the first end,
+    /// its ledger could take no other seal: a database does not take one
+    /// back.)
+    #[test]
+    fn an_end_that_came_with_a_claim_nobody_took_seals_nothing() {
+        let mut world = World::with_ledgers(57, 5);
+        world.bus = false;
+        let mut world = met_without_a_bus(world);
+        written(&mut world, &[1, 1, 1, 1, 1]);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        // The declare is in the leader's log: the second machine alone is
+        // handed it, and is cut off with it as the leader stops.
+        assert!(world.run_until(5_000, |world| !world.member(0).is_closing()), "the leader wrote its declare");
+        for other in 2..5 {
+            world.cut(0, other);
+            world.cut(1, other);
+        }
+        assert!(world.run_until(3_000, |world| !places(world, 1, 0, frame::DECLARE).is_empty()), "the second machine holds the declare");
+        world.crash(0, true);
+        world.isolate(1);
+        let label = world.ledger(1).frozen.clone().expect("the pause froze it").0;
+        // Its operator makes it the leader: a claim of the next term, with
+        // the declare inside its fence, that nobody else holds.
+        world.with(1, |member, wall, outs| member.promote(wall, outs)).unwrap();
+        world.run(1_000);
+        assert_eq!((world.member(1).state().term(), world.member(1).state().ended()), (2, Some(Outcome::Satisfied)), "by its own claim, the epoch is over there");
+        assert!(!world.member(1).state_is_final(), "nobody took its claim");
+        assert!(matches!(world.member(1).ledger_stand(), Stand::Sealed { .. }));
+        world.run(LEDGER_AGAIN_MS * 2);
+        assert!(world.ledger(1).sealed.is_none() && world.ledger(1).sealing.is_none(), "it seals nothing on that");
+        assert_eq!(world.ledger(1).frozen.as_ref().map(|(under, _)| under.clone()), Some(label.clone()), "its ledger stays as the pause froze it");
+
+        // The other three take the term after, from the term before that
+        // claim: the pause is in effect and the end is not.
+        assert!(world.run_until(120_000, |world| (2..5).all(|node| world.member(node).state().term() == 3)), "the third machine leads the term after");
+        assert!((2..5).all(|node| world.member(node).state().ended().is_none() && world.member(node).state().current().paused));
+        world.with(2, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (2..5).all(|node| world.ledger(node).takes_records())));
+        assert!(world.record(2) && world.record(3));
+        world.run(1_000);
+        assert_eq!(close(&mut world, 2), Ok(Declared::Closing));
+        assert!(world.run_until(8_000, |world| ended(world, &[2, 3, 4])));
+        assert!(world.run_until(3_000, |world| (2..5).all(|node| world.ledger(node).sealed == Some(vec![1, 1, 2, 2, 1]))));
+
+        // The second machine is back: its claim was passed by, it judges
+        // every entry again, and seals where the others did.
+        world.heal_all();
+        world.start(0);
+        assert!(world.run_until(60_000, |world| ended(world, &[0, 1]) && world.member(1).state().term() == 3), "the two follow the term that was taken");
+        assert!(world.nodes[1].events.contains(&Event::Rebuilt), "the second machine judged every entry again");
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.ledger(node).sealed == Some(vec![1, 1, 2, 2, 1]))), "every machine seals at the same heads");
+        assert_eq!(world.ledger(1).held, vec![1, 1, 2, 2, 1]);
+    }
+
+    /// An operator's promotion can pass an end by that a majority held:
+    /// the operator's word is taken as it is, and the epoch goes on. The
+    /// ledgers that were sealed stay sealed, whatever the state says then;
+    /// a database takes no seal back. The epoch that goes on cannot close
+    /// its ledger with them: its leader's word names them, and an
+    /// operator's void ends it.
+    #[test]
+    fn a_promotion_that_passes_a_settled_end_by_leaves_the_sealed_ledgers_sealed() {
+        let mut world = world(61, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.isolate(2);
+        world.run(HEARD_WITHIN_MS + 500);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1])));
+        assert!(world.run_until(2_000, |world| world.ledger(0).sealed.is_some() && world.ledger(1).sealed.is_some()));
+        // The third machine's operator makes it the leader. It holds
+        // nothing of the end, and its claim's fence is before it.
+        world.with(2, |member, wall, outs| member.promote(wall, outs)).unwrap();
+        world.heal_all();
+        assert!(world.run_until(20_000, |world| (0..3).all(|node| world.member(node).state().term() == 3)), "every machine follows the operator's claim");
+        world.run(LEDGER_AGAIN_MS * 3);
+        for node in 0..2 {
+            assert!(world.member(node).state().ended().is_none() && world.member(node).state_is_final(), "machine {node}: the epoch goes on");
+            assert!(!matches!(world.member(node).ledger_stand(), Stand::Sealed { .. }));
+            assert_eq!(world.ledger(node).sealed, Some(vec![1, 1, 1]), "machine {node}: its ledger stays sealed");
+            assert!(!world.record(node));
+        }
+        assert!(world.ledger(2).sealed.is_none() && world.ledger(2).sealing.is_none());
+        // The new leader's close waits for the two, and names them.
+        if world.member(2).state().current().paused {
+            world.with(2, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+            world.run(2_000);
+        }
+        assert_eq!(close(&mut world, 2), Ok(Declared::Closing));
+        world.run(LEASE_MS + 1_000);
+        assert_eq!(refusals(&world, 2), vec![CloseFault::Waits(vec![0, 1])]);
+        assert!(world.member(2).state().ended().is_none() && world.ledger(2).sealed.is_none());
+    }
+
+    /// A leader whose service keeps no ledger ends the epoch at once, as
+    /// before, and names no end of a ledger: the members' ledgers take
+    /// nothing more and are not closed.
+    #[test]
+    fn a_leader_that_keeps_no_ledger_ends_the_epoch_and_closes_none() {
+        let mut world = met(World::made(52, 3, &[false, true, true]));
+        assert!(world.record(1) && world.record(2) && !world.record(0));
+        world.run(1_000);
+        assert!(matches!(close(&mut world, 0), Ok(Declared::Written(_))));
+        assert!(world.run_until(3_000, |world| ended(world, &[0, 1, 2])));
+        world.run(1_000);
+        assert!(places(&world, 0, 0, frame::PAUSE).is_empty(), "the epoch was not paused for it");
+        for node in [1, 2] {
+            assert_eq!(world.member(node).ledger_stand(), Stand::Frozen(ledger::ENDED.to_string()));
+            let db = world.ledger(node);
+            assert_eq!(db.frozen.as_ref().map(|(label, _)| label.as_str()), Some(ledger::ENDED));
+            assert!(db.sealed.is_none() && db.sealing.is_none() && !world.record(node));
+        }
+    }
+
+    /// An operator's void freezes the ledgers and seals none; a ledger
+    /// that a pause froze keeps what it froze with.
+    #[test]
+    fn a_voided_epochs_ledgers_are_frozen_and_not_closed() {
+        let mut world = world(53, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.with(2, |member, wall, outs| member.void(wall, "enough", outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.member(node).state().ended() == Some(Outcome::Voided))));
+        world.run(1_000);
+        for node in 0..3 {
+            assert_eq!(world.ledger(node).frozen, Some((ledger::VOIDED.to_string(), vec![1, 1, 1])));
+            assert!(world.ledger(node).sealed.is_none() && world.ledger(node).sealing.is_none() && !world.record(node));
+        }
+
+        let mut world = self::world(54, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).frozen.is_some())));
+        let label = ledger::pause_label(1, places(&world, 0, 0, frame::PAUSE)[0]);
+        world.with(1, |member, wall, outs| member.void(wall, "enough", outs)).unwrap();
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.member(node).state().ended() == Some(Outcome::Voided))));
+        world.run(LEDGER_AGAIN_MS * 2);
+        for node in 0..3 {
+            assert_eq!(world.member(node).ledger_stand(), Stand::Frozen(ledger::VOIDED.to_string()));
+            assert_eq!(world.ledger(node).labels, vec![label.clone()], "machine {node}: frozen by the pause, and not anew");
+        }
+    }
+
+    /// A machine that is removed keeps its ledger frozen and is no part of
+    /// the close: the members in effect seal without it.
+    #[test]
+    fn a_machine_that_was_removed_is_no_part_of_the_close() {
+        let mut world = world(55, 4);
+        written(&mut world, &[1, 1, 1, 1]);
+        world.with(0, |member, _, _| member.expel(3, "the operator's word")).unwrap();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| !world.member(node).state().current().is_member(3))), "the removal is settled");
+        assert!(world.run_until(10_000, |world| world.ledger(3).frozen.is_some()), "the machine learns that it is removed");
+        assert_eq!(world.ledger(3).frozen.as_ref().map(|(label, _)| label.as_str()), Some(ledger::REMOVED));
+        assert!(!world.record(3));
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1, 2])));
+        assert!(world.run_until(3_000, |world| (0..3).all(|node| world.ledger(node).sealed == Some(vec![1, 1, 1, 1]))));
+        assert!(world.ledger(3).sealed.is_none() && world.ledger(3).sealing.is_none());
+        assert_eq!(world.ledger(3).labels, vec![ledger::REMOVED.to_string()]);
+    }
+
+    /// What a sealed ledger says of its end is read with the charter
+    /// alone, and so is a member's word that a stream is its own. Neither
+    /// reads when it was changed, is of another machine, or is a
+    /// `declare` of a machine that could not lead the term it names.
+    #[test]
+    fn a_seals_statement_and_a_streams_binding_are_read_with_the_charter_alone() {
+        let mut world = world(56, 3);
+        written(&mut world, &[2, 1, 3]);
+        let origin = [9u8; ledger::NAME_LEN];
+        let binding = world.member(1).ledger_binding(&origin).expect("its key is written");
+        let stray = world.with(1, |member, wall, outs| member.write_unchecked(frame::DECLARE, &[], ledger::declare_with(Outcome::Satisfied, "mine", &[]).encode_to_vec(), wall, outs)).unwrap();
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(5_000, |world| ended(world, &[0, 1, 2])));
+        let Stand::Sealed { heads, statement } = world.member(2).ledger_stand() else { panic!("the ledger is sealed") };
+        let sealed = &world.sealed;
+        let closed = ledger::read_statement(sealed, &FakeTrust, &statement).unwrap();
+        assert_eq!((closed.outcome, closed.note.as_str(), closed.author, closed.term), (Outcome::Satisfied, "the archives agree", 0, 1));
+        assert_eq!(closed.heads, heads);
+        assert_eq!(heads, vec![ledger_head(0, 2), ledger_head(1, 1), ledger_head(2, 3)]);
+        assert!(closed.wall_ms >= WALL0);
+
+        let refused = |statement: &LedgerStatement| ledger::read_statement(sealed, &FakeTrust, statement).unwrap_err();
+        // Another epoch's, and one with a part missing.
+        assert_eq!(refused(&LedgerStatement { epoch_id: vec![7; 16], ..statement.clone() }), "it is of another epoch");
+        assert_eq!(refused(&LedgerStatement { key: None, ..statement.clone() }), "it carries no declare, or no key entry");
+        assert_eq!(refused(&LedgerStatement { declare: None, ..statement.clone() }), "it carries no declare, or no key entry");
+        // A declare whose body was changed after it was signed.
+        let mut changed = statement.clone();
+        let envelope = changed.declare.as_mut().unwrap();
+        let mut body = crate::proto::EnvelopeBody::decode(envelope.body.as_slice()).unwrap();
+        body.payload = ledger::declare_with(Outcome::Satisfied, "the archives agree", &[ledger_head(0, 9)]).encode_to_vec();
+        envelope.body = body.encode_to_vec();
+        assert_eq!(refused(&changed), "its declare is not signed with its author's key");
+        // The key entry of another machine's start, and of another start
+        // of the same machine.
+        let first_keys: Vec<crate::proto::Envelope> = (0..3).map(|node| world.member(2).entry(node, 1).unwrap().envelope.clone()).collect();
+        let key_of = |node: usize| first_keys[node].clone();
+        assert_eq!(refused(&LedgerStatement { key: Some(key_of(1)), ..statement.clone() }), "its key entry is of another start than its declare");
+        // A declare signed with the leader's key that names another start
+        // than the key entry's, or another machine as its author.
+        let leaders_start = first_keys[0].clone();
+        let leaders_start = Entry::read(leaders_start).unwrap().body.start_id;
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&leaders_start.to_le_bytes());
+        seed[8..16].copy_from_slice(&world.seed.to_le_bytes());
+        let leaders_key = BusKey::from_seed(&seed);
+        let resigned = |change: &dyn Fn(&mut crate::proto::EnvelopeBody)| {
+            let mut body = crate::proto::EnvelopeBody::decode(statement.declare.as_ref().unwrap().body.as_slice()).unwrap();
+            change(&mut body);
+            let body = body.encode_to_vec();
+            LedgerStatement { declare: Some(crate::proto::Envelope { signature: leaders_key.sign(crate::wire::CTX_ENTRY, &body), body }), ..statement.clone() }
+        };
+        assert!(ledger::read_statement(sealed, &FakeTrust, &resigned(&|_| {})).is_ok(), "signed again as it was, it reads");
+        assert_eq!(refused(&resigned(&|body| body.start_id += 1)), "its key entry is of another start than its declare");
+        assert_eq!(refused(&resigned(&|body| body.author = 1)), "its key entry is of another start than its declare");
+        // A key entry that is no key entry, and parts that do not read.
+        assert_eq!(refused(&LedgerStatement { key: statement.declare.clone(), ..statement.clone() }), "its key entry is no start's key");
+        let unread = crate::proto::Envelope { body: vec![1, 2, 3], signature: Vec::new() };
+        assert_eq!(refused(&LedgerStatement { key: Some(unread.clone()), ..statement.clone() }), "its key entry does not read");
+        assert_eq!(refused(&LedgerStatement { declare: Some(unread), ..statement.clone() }), "its declare does not read");
+        // An entry of the leader's that is no declare.
+        let pause = world.member(2).entry(0, places(&world, 2, 0, frame::PAUSE)[0]).unwrap().envelope.clone();
+        assert_eq!(refused(&LedgerStatement { declare: Some(pause), ..statement.clone() }), "its declare is no declare of this epoch");
+        // A declare that its author signed and could not lead the term of.
+        let strays = world.member(2).entry(1, stray.seq).expect("the stray declare is held").envelope.clone();
+        assert_eq!(
+            refused(&LedgerStatement { epoch_id: statement.epoch_id.clone(), declare: Some(strays), key: Some(key_of(1)) }),
+            "its declare was written by a machine that cannot lead term 1"
+        );
+        // A declare of the leader's own that says no end, or names no end
+        // of the ledger: what a service that misbehaves would write.
+        let mut world = world;
+        let sealed = world.sealed.clone();
+        let refused = |statement: &LedgerStatement| ledger::read_statement(&sealed, &FakeTrust, statement).unwrap_err();
+        let voided = Declare { outcome: Outcome::Voided as i32, ledger_sealed: true, ..Default::default() };
+        let no_end = Declare { outcome: Outcome::Satisfied as i32, ..Default::default() };
+        let strays: Vec<EntryRef> = [voided, no_end].iter().map(|said| world.with(0, |member, wall, outs| member.write_unchecked(frame::DECLARE, &[], said.encode_to_vec(), wall, outs)).unwrap()).collect();
+        world.run(100);
+        let leaders = |world: &World, at: EntryRef| LedgerStatement { declare: Some(world.member(0).entry(0, at.seq).expect("it is on the leader's disk").envelope.clone()), ..statement.clone() };
+        assert_eq!(refused(&leaders(&world, strays[0])), "its declare says neither satisfied nor broken");
+        assert_eq!(refused(&leaders(&world, strays[1])), "its declare names no end of the ledger");
+
+        // A key entry is its start's when its certificate vouches for it:
+        // one that names another start or another charter, whose
+        // certificate is another machine's, whose voucher is over another
+        // key, or that is not signed with the key it brings, is none.
+        let whole = crate::proto::KeyRecord::decode(world.member(1).entry(1, 1).unwrap().body.payload.as_slice()).unwrap();
+        let start = whole.start_id;
+        let another = crate::crypto::BusKey::from_seed(&[5; 32]).public().to_vec();
+        let others_leaf = fake::leaf(NAMES[2], start);
+        let not_keys = [
+            crate::proto::KeyRecord { start_id: start + 1, ..whole.clone() },
+            crate::proto::KeyRecord { charter_sha256: vec![7; 32], ..whole.clone() },
+            crate::proto::KeyRecord { voucher: fake::sign(&others_leaf, &voucher_message(&sealed.view.epoch, StartId(start), &whole.bus_public_key)), leaf_certificate: others_leaf, ..whole.clone() },
+            crate::proto::KeyRecord { voucher: fake::sign(&whole.leaf_certificate, &voucher_message(&sealed.view.epoch, StartId(start), &another)), ..whole.clone() },
+            crate::proto::KeyRecord { voucher: fake::sign(&whole.leaf_certificate, &voucher_message(&sealed.view.epoch, StartId(start), &another)), bus_public_key: another.clone(), ..whole.clone() },
+        ];
+        for (case, record) in not_keys.iter().enumerate() {
+            let at = world.with(1, |member, wall, outs| member.write_unchecked(frame::KEY, &[], record.encode_to_vec(), wall, outs)).unwrap();
+            world.run(50);
+            let key = world.member(1).entry(1, at.seq).expect("it is on its author's disk").envelope.clone();
+            let binding = crate::proto::LedgerBinding { key: Some(key.clone()), ..binding.clone() };
+            assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &binding).unwrap_err(), "its key entry is not vouched for by a certificate of a machine of this epoch", "case {case}");
+            assert_eq!(refused(&LedgerStatement { key: Some(key), ..statement.clone() }), "its key entry is not vouched for by a certificate of a machine of this epoch", "case {case}");
+            assert!(world.member(2).heads()[1] < at.seq, "case {case}: no member takes it into its log");
+        }
+        // The same record, whole, is one: the cases above fail for what
+        // each of them changed.
+        let again = world.with(1, |member, wall, outs| member.write_unchecked(frame::KEY, &[], whole.encode_to_vec(), wall, outs)).unwrap();
+        world.run(50);
+        let key = world.member(1).entry(1, again.seq).unwrap().envelope.clone();
+        assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &crate::proto::LedgerBinding { key: Some(key), ..binding.clone() }), Ok((1, origin)));
+        let sealed = &sealed;
+
+        // The binding: the second machine's word for a stream.
+        assert_eq!(ledger::read_binding(sealed, &FakeTrust, &binding), Ok((1, origin)));
+        let not = |binding: &crate::proto::LedgerBinding| ledger::read_binding(sealed, &FakeTrust, binding).unwrap_err();
+        assert_eq!(not(&crate::proto::LedgerBinding { member: 2, ..binding.clone() }), "it names another member than its key entry's author");
+        assert_eq!(not(&crate::proto::LedgerBinding { origin: vec![8; ledger::NAME_LEN], ..binding.clone() }), "it is not signed with its member's key");
+        assert_eq!(not(&crate::proto::LedgerBinding { origin: vec![9; 31], ..binding.clone() }), "it names no stream");
+        assert_eq!(not(&crate::proto::LedgerBinding { epoch_id: vec![7; 16], ..binding.clone() }), "it is of another epoch");
+        assert_eq!(not(&crate::proto::LedgerBinding { key: None, ..binding.clone() }), "it carries no key entry");
+        assert_eq!(not(&crate::proto::LedgerBinding { key: Some(key_of(0)), ..binding.clone() }), "it names another member than its key entry's author");
+        let mut resigned = binding.clone();
+        resigned.signature[0] ^= 1;
+        assert_eq!(not(&resigned), "it is not signed with its member's key");
+        // A declare's signature is no binding's, and a binding's no entry's.
+        let Stand::Sealed { statement, .. } = world.member(2).ledger_stand() else { unreachable!() };
+        let declare = statement.declare.unwrap();
+        assert_eq!(not(&crate::proto::LedgerBinding { signature: declare.signature.clone(), ..binding.clone() }), "it is not signed with its member's key");
     }
 }

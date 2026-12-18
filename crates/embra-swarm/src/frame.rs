@@ -366,8 +366,8 @@ mod tests {
         let frame = Frame { version: 3, terms: vec![FrameTerm { term: "K7".into(), meaning: "m".into(), by: 0 }], kinds: vec![KindDecl { name: "challenge".into(), ..Default::default() }] };
         assert_eq!(record_said(RATIFY, &Ratify { proposal: Some(EntryRef { author: 1, seq: 4 }), frame: Some(frame) }.encode_to_vec(), None, name), "frame version 3: terms K7; kinds challenge; taking proposal 1.4");
         assert_eq!(record_said(RATIFY, &Ratify { proposal: None, frame: Some(Frame::default()) }.encode_to_vec(), None, name), "frame version 0: terms none; kinds none");
-        assert_eq!(record_said(DECLARE, &Declare { outcome: Outcome::Satisfied as i32, note: "the map is whole".into() }.encode_to_vec(), None, name), "the epoch ends: satisfied: the map is whole");
-        assert_eq!(record_said(VOID, &Declare { outcome: Outcome::Voided as i32, note: String::new() }.encode_to_vec(), None, name), "the epoch ends: voided");
+        assert_eq!(record_said(DECLARE, &Declare { outcome: Outcome::Satisfied as i32, note: "the map is whole".into(), ..Default::default() }.encode_to_vec(), None, name), "the epoch ends: satisfied: the map is whole");
+        assert_eq!(record_said(VOID, &Declare { outcome: Outcome::Voided as i32, note: String::new(), ..Default::default() }.encode_to_vec(), None, name), "the epoch ends: voided");
         assert_eq!(record_said(REMOVE, &Remove { member: 1, reason: "it answers nothing".into() }.encode_to_vec(), None, name), "boreas is out of the epoch: it answers nothing");
         assert_eq!(record_said(CLAIM, &Claim { term: 2, by_operator: true, ..Default::default() }.encode_to_vec(), None, name), "takes the lead of term 2, on its operator's word");
         assert_eq!([record_said(PAUSE, &[], None, name), record_said(RESUME, &[], None, name), record_said(REKEY, &[], None, name)], ["the epoch's work pauses", "the epoch's work resumes", "the bus takes a new key"]);

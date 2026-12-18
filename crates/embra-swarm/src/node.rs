@@ -16,12 +16,14 @@ use crate::charter::Sealed;
 use crate::crypto::{BusKey, Entropy};
 use crate::frame::{self, Class};
 use crate::id::{KeyFp, StartId};
+use crate::ledger::{self, Stand};
 use crate::lobby::{Beacons, Form, Invite, Known, LinkId, Lobby, LobbyEvent, LobbyOut, LobbyPhase, Machine, Owed, Row, Shown, Standing, same_place};
-use crate::member::{BrainReport, Event, Identity, Member, Out};
+use crate::member::{BrainReport, CloseFault, Declared, Event, Identity, Member, Out};
 use crate::proto::{
     BrainState, Bye, CanList, CharterBefore, ControlRequest, Declare, Delivery, Endpoint, EntryRef, Envelope, EpochChange, EpochInfo, FoundPeer, InvitationRow,
-    InviteStanding, KeyRecord, LinkFrame, MemberLink, MemberRow, Outcome, PairHello, PairedMachine, PeerEndpoints, Peers, Pending, Phase, ReadEntry, ReadReply,
-    Role, SealedCharter, SendRequest, Snapshot, TakenBack, ThisMachine, WatchEvent, WireEntry, control_request::Control, invite_whom, link_frame, watch_event::Change,
+    InviteStanding, KeyRecord, LedgerBinding, LedgerInfo, LedgerStand, LinkFrame, MemberLink, MemberRow, Outcome, PairHello, PairedMachine, PeerEndpoints, Peers,
+    Pending, Phase, ReadEntry, ReadReply, Role, SealedCharter, SendRequest, Snapshot, TakenBack, ThisMachine, WatchEvent, WireEntry, control_request::Control,
+    invite_whom, link_frame, watch_event::Change,
 };
 use crate::state::Verdict;
 use crate::time::{BEACON_EVERY_MS, HANDED_BACK_AFTER_MS, Time};
@@ -55,6 +57,9 @@ pub struct Parts {
     pub leaf: Arc<dyn LeafKey + Send + Sync>,
     /// A source of random bytes, for each part that needs one.
     pub entropy: Box<dyn FnMut() -> Box<dyn Entropy + Send> + Send>,
+    /// This machine's service keeps a ledger database beside it: an
+    /// epoch's member is told so ([`Member::with_ledger`]).
+    pub ledger: bool,
 }
 
 /// What the store held when the service started.
@@ -137,6 +142,9 @@ pub enum Do {
     /// For the brain.
     Deliver(Delivery),
     Withdrawn(EntryRef),
+    /// What to make of the epoch's ledger database: open it, freeze it
+    /// under a label, or seal it at these heads with this statement.
+    Ledger(Stand),
     /// For every watcher.
     Watch(WatchEvent),
     /// The members changed: the keys a member's link is verified to are
@@ -191,6 +199,27 @@ struct Run {
     /// The members this machine's last call to failed on their
     /// certificate's dates by this machine's clock.
     dates: BTreeSet<usize>,
+    /// Why the epoch's end this machine last asked for was not written.
+    close_refused: String,
+}
+
+/// What the leader's intelligence is told when it ends an epoch that has a
+/// ledger.
+pub const CLOSING: &str = "The epoch's work pauses and its ledger is closed first: the epoch ends once the members' ledgers are gathered and a majority holds the end.";
+
+/// Why the epoch's end was not written, in a sentence for the operator and
+/// the leader's intelligence.
+fn close_refused(why: &CloseFault, name: impl Fn(usize) -> String) -> String {
+    let stays = "The epoch stays paused: end it again, or resume it.";
+    match why {
+        CloseFault::NotLeading => "The epoch's end was not written: this instance leads no longer.".to_string(),
+        CloseFault::Resumed => "The epoch's end was not written: the epoch was resumed.".to_string(),
+        CloseFault::NoMajority => format!("The epoch's end was not written: this instance counted no majority of the members in time. {stays}"),
+        CloseFault::Waits(members) => {
+            let names: Vec<String> = members.iter().map(|member| name(*member)).collect();
+            format!("The epoch's end was not written: the ledger of {} was not gathered in time. {stays}", names.join(", "))
+        }
+    }
 }
 
 /// The words an epoch ended with, as the watchers are handed them: on one
@@ -479,6 +508,9 @@ impl Node {
         let identity = Identity { member: index, start: self.start, bus, key };
         let mut member = Member::new(read, identity, logs, acked, recovering, Box::new(self.parts.trust.clone()), (self.parts.entropy)());
         member.set_brain(self.brain);
+        if self.parts.ledger {
+            member.with_ledger();
+        }
         let hands: Vec<Hand> = owed.into_iter().map(|owed| Hand { owed, called_at: None, dial: None }).collect();
         for hand in &hands {
             if let (Some(fp), Some(reach)) = (fps.get(hand.owed.member), &hand.owed.reach) {
@@ -498,6 +530,7 @@ impl Node {
             kept: (0, 0),
             taken_back: None,
             returns: BTreeMap::new(),
+            close_refused: String::new(),
             dates: BTreeSet::new(),
         }));
         Ok(())
@@ -1043,6 +1076,7 @@ impl Node {
                     out.push(Do::Deliver(Delivery { at: Some(EntryRef { author: entry.body.author, seq: entry.body.seq }), body: Some(entry.body), author }));
                 }
                 Out::Withdrawn(at) => out.push(Do::Withdrawn(at)),
+                Out::Ledger(stand) => out.push(Do::Ledger(stand)),
                 Out::Event(event) => {
                     trust_changed |= matches!(event, Event::Removed(_) | Event::Rebuilt | Event::Term { .. });
                     self.member_event(event, wall_ms, out);
@@ -1129,10 +1163,22 @@ impl Node {
                 self.watch(wall_ms, Change::Frame(frame), out);
             }
             Event::Ended(_) => {
-                if let Some(run) = &mut self.run
-                    && run.ended_ms == 0
-                {
-                    run.ended_ms = wall_ms;
+                if let Some(run) = &mut self.run {
+                    run.close_refused.clear();
+                    if run.ended_ms == 0 {
+                        run.ended_ms = wall_ms;
+                    }
+                }
+            }
+            Event::Closing => {
+                if let Some(run) = &mut self.run {
+                    run.close_refused.clear();
+                }
+            }
+            Event::CloseRefused(why) => {
+                if let Some(run) = &mut self.run {
+                    let view = &run.member.sealed().view;
+                    run.close_refused = close_refused(&why, |member| view.name(member).to_string());
                 }
             }
             // What the rows and the epoch's line say: told by what changed.
@@ -1274,7 +1320,10 @@ impl Node {
             }
             (Control::Declare(declare), Some(run)) => {
                 let outcome = Outcome::try_from(declare.outcome).unwrap_or(Outcome::Unspecified);
-                run.member.declare(wall_ms, outcome, &declare.note, &mut member_outs).map(|at| ("The epoch ends once a majority holds this.".to_string(), Some(at)))
+                run.member.declare(wall_ms, outcome, &declare.note, &mut member_outs).map(|declared| match declared {
+                    Declared::Written(at) => ("The epoch ends once a majority holds this.".to_string(), Some(at)),
+                    Declared::Closing => (CLOSING.to_string(), None),
+                })
             }
             (Control::Ratify(ratify), Some(run)) => run
                 .member
@@ -1409,7 +1458,32 @@ impl Node {
             frame_version: view.frame,
             left: !view.is_member(run.member.me()),
             taken_back: run.taken_back.map(|from| TakenBack { from, whole: !run.member.is_recovering() }),
+            ledger: run.member.keeps_ledger().then(|| {
+                let (stand, heads) = match run.member.ledger_stand() {
+                    Stand::Open => (LedgerStand::Open, Vec::new()),
+                    Stand::Frozen(label) if ledger::pause_of(&label).is_some() => (LedgerStand::Paused, Vec::new()),
+                    Stand::Frozen(_) => (LedgerStand::NotClosed, Vec::new()),
+                    Stand::Sealed { heads, .. } => (LedgerStand::Sealed, heads.iter().map(ledger::Head::to_wire).collect()),
+                };
+                LedgerInfo { stand: stand as i32, closing: run.member.is_closing(), refused: run.close_refused.clone(), heads }
+            }),
         })
+    }
+
+    // ----- the epoch's ledger
+
+    /// What this machine's service saw of the ledgers: its own database,
+    /// and what each member's told it. Said before a tick.
+    pub fn ledger_seen(&mut self, seen: ledger::Seen) {
+        if let Some(run) = &mut self.run {
+            run.member.ledger_seen(seen);
+        }
+    }
+
+    /// This member's word that a stream of the epoch's ledger is its own;
+    /// `None` in no epoch, and before this start wrote its key.
+    pub fn ledger_binding(&self, origin: &[u8; ledger::NAME_LEN]) -> Option<LedgerBinding> {
+        self.run.as_ref().and_then(|run| run.member.ledger_binding(origin))
     }
 
     /// The charter that is before this instance: the one proposed while an
@@ -1664,6 +1738,44 @@ mod tests {
         put_away: Vec<Vec<u8>>,
     }
 
+    thread_local! {
+        /// Whether the machines of the towns this test makes keep a ledger
+        /// database beside their services.
+        static LEDGERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// While it lives, the towns this test makes are of machines that keep
+    /// a ledger.
+    struct WithLedgers;
+
+    impl WithLedgers {
+        fn on() -> Self {
+            LEDGERS.with(|ledgers| ledgers.set(true));
+            Self
+        }
+    }
+
+    impl Drop for WithLedgers {
+        fn drop(&mut self) {
+            LEDGERS.with(|ledgers| ledgers.set(false));
+        }
+    }
+
+    /// A machine's ledger database, as far as its node is told of it: the
+    /// label it is frozen under and the heads of the seal asked of it. It
+    /// holds no record.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct LedgerDb {
+        frozen: Option<String>,
+        seal: Option<Vec<ledger::Head>>,
+        /// It answers its service and the other databases.
+        answers: bool,
+        /// It does what its service tells it; a call to one that does not
+        /// fails.
+        obeys: bool,
+        told: Vec<Stand>,
+    }
+
     /// Machines with their nodes on a network that carries everything at
     /// once and in order.
     struct Town {
@@ -1702,6 +1814,9 @@ mod tests {
         /// Where the members are, as each machine told another on a link:
         /// from, to, what.
         peers_told: Vec<(usize, usize, Peers)>,
+        /// Each machine's ledger database, where the test's machines keep
+        /// one ([`LEDGERS`]).
+        ledgers: Vec<LedgerDb>,
     }
 
     impl Town {
@@ -1715,6 +1830,7 @@ mod tests {
                     stream += 1;
                     Box::new(Rng(stream))
                 }),
+                ledger: LEDGERS.with(std::cell::Cell::get),
             };
             let mut seed = [0u8; 32];
             seed[0] = machine as u8 + 1;
@@ -1753,11 +1869,27 @@ mod tests {
                 heard_at: BTreeMap::new(),
                 sent: vec![0; machines],
                 peers_told: Vec::new(),
+                ledgers: vec![LedgerDb { answers: true, obeys: true, ..LedgerDb::default() }; machines],
             };
             for machine in 0..machines {
                 town.start(machine);
             }
             town
+        }
+
+        /// What a machine's service sees of the ledgers: its own database,
+        /// and every other machine's that answers.
+        fn ledgers_seen(&self, machine: usize) -> ledger::Seen {
+            let own = &self.ledgers[machine];
+            ledger::Seen {
+                own: own.answers.then(|| ledger::Own { frozen: own.frozen.clone(), heads: Vec::new(), seal: own.seal.clone() }),
+                members: (0..self.ledgers.len())
+                    .map(|other| {
+                        let theirs = &self.ledgers[other];
+                        (other != machine && theirs.answers).then(|| ledger::Told { frozen: theirs.frozen.clone(), heads: Vec::new() })
+                    })
+                    .collect(),
+            }
         }
 
         fn start(&mut self, machine: usize) {
@@ -1944,6 +2076,17 @@ mod tests {
                     }
                     Do::Deliver(delivery) => self.delivered[machine].push(delivery),
                     Do::Withdrawn(_) => {}
+                    Do::Ledger(stand) => {
+                        let db = &mut self.ledgers[machine];
+                        db.told.push(stand.clone());
+                        if db.answers && db.obeys {
+                            match stand {
+                                Stand::Open => db.frozen = None,
+                                Stand::Frozen(label) => db.frozen = Some(label),
+                                Stand::Sealed { heads, .. } => db.seal = Some(heads),
+                            }
+                        }
+                    }
                     Do::Watch(event) => self.watched[machine].push(event),
                     Do::Trust => self.trust_told[machine] += 1,
                 }
@@ -1957,7 +2100,9 @@ mod tests {
                 for machine in 0..self.nodes.len() {
                     let (now, wall) = (Time(self.now), self.wall().saturating_add_signed(self.skews[machine]));
                     let mut outs = Vec::new();
+                    let seen = self.ledgers_seen(machine);
                     if let Some(node) = self.nodes[machine].as_mut() {
+                        node.ledger_seen(seen);
                         node.tick(now, wall, &mut outs);
                     }
                     self.act(machine, outs);
@@ -2231,11 +2376,123 @@ mod tests {
         // What every member's watchers are handed when the leader declares.
         let mut town = Town::formed_among(3, 3);
         town.run(5_000);
-        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: words.clone() })).unwrap();
+        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: words.clone(), ..Default::default() })).unwrap();
         town.run(5_000);
         for machine in 0..3 {
             assert_eq!(town.snapshot(machine).epoch.unwrap().reason, words, "machine {machine}");
         }
+    }
+
+    /// A machine whose service keeps a ledger hands its driver what to
+    /// make of the database, and its epoch's line says where the ledger
+    /// stands: open, closing at the leader, and sealed where the epoch
+    /// ended. A machine whose service keeps none says nothing of one and
+    /// ends its epoch as before.
+    #[test]
+    fn the_leaders_word_closes_the_ledger_and_the_epochs_line_says_where_it_stands() {
+        let line = |town: &Town, machine: usize| town.snapshot(machine).epoch.unwrap().ledger;
+        let end = || Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into(), ..Default::default() });
+        {
+            let mut town = Town::formed_among(3, 3);
+            town.run(5_000);
+            assert!((0..3).all(|machine| line(&town, machine).is_none()), "no ledger is kept: the line says nothing of one");
+            assert_eq!(town.control(0, end()).unwrap().0, "The epoch ends once a majority holds this.");
+            town.run(5_000);
+            assert!((0..3).all(|machine| town.ledgers[machine].told.is_empty() && line(&town, machine).is_none()));
+            assert!((0..3).all(|machine| town.snapshot(machine).epoch.unwrap().end() == Outcome::Satisfied && !town.snapshot(machine).epoch.unwrap().paused));
+        }
+        let _ledgers = WithLedgers::on();
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        for machine in 0..3 {
+            assert_eq!(line(&town, machine), Some(LedgerInfo { stand: LedgerStand::Open as i32, ..LedgerInfo::default() }), "machine {machine}");
+            assert!(town.ledgers[machine].told.is_empty(), "an open ledger is told nothing");
+        }
+        assert_eq!(town.control(0, end()).unwrap(), (CLOSING.to_string(), None));
+        assert!(line(&town, 0).unwrap().closing && !line(&town, 1).unwrap().closing, "the leader closes it");
+        town.run(5_000);
+        for machine in 0..3 {
+            let epoch = town.snapshot(machine).epoch.unwrap();
+            assert_eq!((epoch.end(), epoch.reason.as_str(), epoch.paused), (Outcome::Satisfied, "Every archive is mapped.", true), "machine {machine}");
+            assert_eq!(epoch.ledger, Some(LedgerInfo { stand: LedgerStand::Sealed as i32, ..LedgerInfo::default() }), "sealed, at no head: the databases held no record");
+            let told = &town.ledgers[machine].told;
+            assert!(
+                matches!(told.as_slice(), [Stand::Frozen(label), Stand::Sealed { heads, statement }] if ledger::pause_of(label).is_some() && heads.is_empty() && statement.declare.is_some()),
+                "machine {machine} was told to freeze under the pause and then to seal: {told:?}"
+            );
+        }
+    }
+
+    /// The leader's word is not written while a member that is heard has
+    /// a ledger that is not gathered: the epoch's line says why and names
+    /// the member, and the epoch stays paused until its operator resumes
+    /// it or the leader ends it again.
+    #[test]
+    fn a_close_that_is_refused_is_said_on_the_epochs_line_with_the_member_it_waited_for() {
+        let _ledgers = WithLedgers::on();
+        let line = |town: &Town, machine: usize| town.snapshot(machine).epoch.unwrap().ledger.unwrap();
+        let end = || Control::Declare(Declare { outcome: Outcome::Broken as i32, note: "No way on.".into(), ..Default::default() });
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        town.ledgers[2].obeys = false;
+        assert_eq!(town.control(0, end()).unwrap().0, CLOSING);
+        assert_eq!(town.control(0, end()).unwrap_err(), "the epoch's end is on its way: its ledger is closed first");
+        town.run(crate::time::LEASE_MS + 1_000);
+        let refused = format!("The epoch's end was not written: the ledger of {} was not gathered in time. The epoch stays paused: end it again, or resume it.", NAMES[2]);
+        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Paused as i32, closing: false, refused: refused.clone(), heads: Vec::new() });
+        assert_eq!(line(&town, 1), LedgerInfo { stand: LedgerStand::Paused as i32, ..LedgerInfo::default() }, "a member says nothing of the leader's close");
+        let epoch = town.snapshot(0).epoch.unwrap();
+        assert!(epoch.paused && epoch.end() == Outcome::Unspecified && epoch.ended_ms == 0);
+        // The machine whose database did not do it was told to freeze it,
+        // again and again.
+        let again = town.ledgers[2].told.len();
+        assert!((3..=8).contains(&again), "every two seconds while it is otherwise: {again} times in eleven seconds");
+        assert!(town.ledgers[2].told.iter().all(|stand| matches!(stand, Stand::Frozen(label) if ledger::pause_of(label).is_some())));
+        assert_eq!(town.ledgers[0].told.len(), 1, "a database that did what it was told is told once");
+
+        // The operator resumes the epoch: the ledgers open.
+        town.control(0, Control::Pause(false)).unwrap();
+        town.run(2_000);
+        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Open as i32, closing: false, refused: refused.clone(), heads: Vec::new() });
+        assert_eq!(town.ledgers[1].told.last(), Some(&Stand::Open));
+        // The database does what it is told again, and the leader ends the
+        // epoch.
+        town.ledgers[2].obeys = true;
+        assert_eq!(town.control(0, end()).unwrap().0, CLOSING);
+        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Open as i32, closing: true, ..LedgerInfo::default() }, "a close that begins says nothing of the one before");
+        town.run(5_000);
+        for machine in 0..3 {
+            assert_eq!(line(&town, machine), LedgerInfo { stand: LedgerStand::Sealed as i32, ..LedgerInfo::default() }, "machine {machine}");
+            assert_eq!(town.snapshot(machine).epoch.unwrap().end(), Outcome::Broken);
+        }
+
+        // A close that was refused is said no longer once the epoch ended
+        // another way, and a voided epoch's ledger is not closed.
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        town.ledgers[2].obeys = false;
+        assert_eq!(town.control(0, end()).unwrap().0, CLOSING);
+        town.run(crate::time::LEASE_MS + 1_000);
+        assert_eq!(line(&town, 0).refused, refused);
+        town.control(1, Control::Void("enough".into())).unwrap();
+        town.run(3_000);
+        for machine in 0..3 {
+            assert_eq!(line(&town, machine), LedgerInfo { stand: LedgerStand::NotClosed as i32, ..LedgerInfo::default() }, "machine {machine}");
+            assert_eq!(town.snapshot(machine).epoch.unwrap().end(), Outcome::Voided);
+        }
+
+        // The other reasons, in the words the line says them in.
+        let name = |member: usize| NAMES[member].to_string();
+        assert_eq!(close_refused(&CloseFault::NotLeading, name), "The epoch's end was not written: this instance leads no longer.");
+        assert_eq!(close_refused(&CloseFault::Resumed, name), "The epoch's end was not written: the epoch was resumed.");
+        assert_eq!(
+            close_refused(&CloseFault::NoMajority, name),
+            "The epoch's end was not written: this instance counted no majority of the members in time. The epoch stays paused: end it again, or resume it."
+        );
+        assert_eq!(
+            close_refused(&CloseFault::Waits(vec![1, 2]), name),
+            format!("The epoch's end was not written: the ledger of {}, {} was not gathered in time. The epoch stays paused: end it again, or resume it.", NAMES[1], NAMES[2])
+        );
     }
 
     /// The words an operator declines an invitation with reach the
@@ -3341,7 +3598,7 @@ mod tests {
         let earlier = vec![0x5a; 16];
         // The machine that was the member, under another CA key.
         let me = Machine { instance: NAMES[3].to_string(), ca_certificate: fake::ca(NAMES[3]), soul_sha256: vec![10; 32], release: "0.33.0".to_string(), link_port: 3347 };
-        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[3], 9))), entropy: Box::new(|| Box::new(Rng(77))) };
+        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[3], 9))), entropy: Box::new(|| Box::new(Rng(77))), ledger: false };
         let stored = || Stored { sealed: Some(sealed.clone()), logs: town.disks[1].logs.clone(), put_away: vec![earlier.clone()], ..Stored::default() };
         assert!(Node::new(me.clone(), StartId(9), [9; 32], parts(), stored(), Time(0), WALL0).is_err(), "the stored epoch is not this machine's");
 
@@ -3353,7 +3610,7 @@ mod tests {
         }
         // An epoch that is taken up is held as before, and nothing is added.
         let member = Machine { instance: NAMES[1].to_string(), ca_certificate: fake::ca(NAMES[1]), soul_sha256: vec![8; 32], release: "0.33.0".to_string(), link_port: 3347 };
-        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[1], 9))), entropy: Box::new(|| Box::new(Rng(78))) };
+        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[1], 9))), entropy: Box::new(|| Box::new(Rng(78))), ledger: false };
         let Made { node, not_taken_up: why, .. } = Node::new_or_in_none(member, StartId(9), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
         assert!(why.is_none() && node.run.is_some());
         assert!(node.put_away.contains(&earlier) && !node.put_away.contains(&epoch));
@@ -3455,7 +3712,7 @@ mod tests {
         for holder in [2, 0] {
             let mut town = Town::formed(3);
             town.run(4_000);
-            town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into() })).unwrap();
+            town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into(), ..Default::default() })).unwrap();
             let declared_ms = town.wall();
             town.run(2_000);
             for machine in 0..3 {
@@ -3540,7 +3797,7 @@ mod tests {
         town.run(4_000);
         town.send(2, frame::FINDING, &[], b"What the third archive holds.").unwrap();
         town.run(1_000);
-        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into() })).unwrap();
+        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into(), ..Default::default() })).unwrap();
         town.run(2_000);
         assert_eq!(town.phase(2), Phase::Ended);
         town.control(0, Control::Dismiss(true)).unwrap();

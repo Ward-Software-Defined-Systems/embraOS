@@ -21,20 +21,22 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prost::Message as _;
 
-use crate::chain::{Trust, voucher_message};
+use crate::chain::{self, Trust};
 use crate::charter::Sealed;
 use crate::crypto::{self, BusKey, Entropy, EpochKey, ReplayWindow, Sealer};
 use crate::failover::{Ground, Judged, Standing, Unjudged, gone_upto, judge_claim, named, next_term_of, reaches, settled_mark};
 use crate::frame::{self, Class, Who};
 use crate::id::{EpochId, Generation, StartId};
+use crate::ledger::{self, Gathered, Stand};
 use crate::log::{AuthorLog, Entry, Offered};
 use crate::proto::{
-    BrainState, BusMessage, Claim, Declare, Entries, EntryRef, Envelope, Fence, Fetch, Frame, Gone, Hello, KeyAsk, KeyGrant, KeyRecord, LinkFrame,
-    Outcome, Pulse, Ratify, Rekey, Remove, Signed, bus_message, link_frame,
+    BrainState, BusMessage, Claim, Declare, Entries, EntryRef, Envelope, Fence, Fetch, Frame, Gone, Hello, KeyAsk, KeyGrant, KeyRecord,
+    LedgerBinding, LedgerStatement, LinkFrame, Outcome, Pulse, Ratify, Rekey, Remove, Signed, bus_message, link_frame,
 };
 use crate::state::{Applied, EpochState, Verdict, View};
 use crate::time::{
-    BUS_QUIET_MS, FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, KEY_GRACE_MS, LEASE_MS, PULSE_EVERY_MS, REJOIN_WAIT_MS, Time,
+    BUS_QUIET_MS, FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, KEY_GRACE_MS, LEASE_MS, LEDGER_AGAIN_MS, PULSE_EVERY_MS, REJOIN_WAIT_MS,
+    Time,
 };
 use crate::wire::{self, BUS_PAYLOAD_MAX, CTX_ENTRY, CTX_PULSE, Datagram, Header, SEALED_PLAIN_MAX};
 
@@ -89,7 +91,57 @@ pub enum Out {
     /// An entry the brain was handed is not in effect after all: the term
     /// it was written in ended before it.
     Withdrawn(EntryRef),
+    /// What the driver is to make of the epoch's ledger database: open it,
+    /// freeze it under a label, or seal it. Said again every
+    /// `LEDGER_AGAIN_MS` while the database is seen to be otherwise.
+    Ledger(Stand),
     Event(Event),
+}
+
+/// What became of the leader's word that the epoch ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Declared {
+    /// The `declare` is written: the epoch ends once a majority holds it.
+    Written(EntryRef),
+    /// The epoch has a ledger, which is closed first: the epoch is paused,
+    /// and the `declare` is written once the members' ledgers are
+    /// gathered, or not at all ([`Event::CloseRefused`]).
+    Closing,
+}
+
+/// Why the epoch's end was not written after all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseFault {
+    /// The lead passed, or the epoch ended another way.
+    NotLeading,
+    /// The leader's operator resumed the epoch.
+    Resumed,
+    /// The leader counted no majority within its lease: for the pause, for
+    /// something it wrote before it, or when the end was to be written.
+    NoMajority,
+    /// The ledgers of these members were not gathered within the lease:
+    /// each is heard and its ledger is not frozen under the pause, tells
+    /// more than the leader's holds, or does not answer; or, where the
+    /// members that are gathered are no majority, is not heard.
+    Waits(Vec<usize>),
+}
+
+/// The leader was asked to end the epoch and closes its ledger first.
+#[derive(Clone, Debug, PartialEq)]
+struct Closing {
+    outcome: Outcome,
+    note: String,
+    since: Time,
+}
+
+/// The epoch's ledger as the member knows it, when its service keeps one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LedgerSide {
+    /// What the driver saw of the ledgers when it last looked.
+    seen: ledger::Seen,
+    /// What the driver was last told to make of the database, and when.
+    told: Option<(Stand, Time)>,
+    closing: Option<Closing>,
 }
 
 /// What happened, for the page and the brain.
@@ -115,6 +167,11 @@ pub enum Event {
     Heard { member: usize, heard: bool },
     /// A state entry of the leader's did not hold and changed nothing.
     Void { seq: u64, why: String },
+    /// The leader closes the epoch's ledger before it ends the epoch: the
+    /// epoch is paused, and the members' ledgers are gathered.
+    Closing,
+    /// The epoch's end was not written after all. The epoch stays paused.
+    CloseRefused(CloseFault),
     /// The epoch follows other claims than it did here: the state is the
     /// one of those, and every entry is judged again.
     Rebuilt,
@@ -239,6 +296,10 @@ pub struct Member {
     /// measured against this machine's by them.
     clocks: Option<(Time, u64)>,
     wrote_key: bool,
+    /// Where this start's `key` entry is in this machine's own log. (The
+    /// keys of earlier starts, and of other machines, are noted as their
+    /// entries are read: `vouched_at`.)
+    key_at: Option<u64>,
     last_pulse: Option<Time>,
     /// This member counts for no leader of a term up to this one: what its
     /// `gone` entries and its claims say.
@@ -282,6 +343,11 @@ pub struct Member {
     /// what was handed is never handed again: an answer written then needs
     /// no note.)
     answered: HashSet<(u32, u64)>,
+    /// The epoch's ledger, when this machine's service keeps one beside
+    /// it: the close waits for it, and the driver is told where it stands.
+    /// Without one the leader's `declare` is written at once and names no
+    /// end of a ledger.
+    ledger: Option<LedgerSide>,
 }
 
 fn link(frame: link_frame::Frame) -> LinkFrame {
@@ -352,6 +418,7 @@ impl Member {
             first_tick: None,
             clocks: None,
             wrote_key: false,
+            key_at: None,
             last_pulse: None,
             promised: 0,
             claiming: 0,
@@ -369,6 +436,7 @@ impl Member {
             first_heard: None,
             bus: identity.bus,
             sealed,
+            ledger: None,
         };
         for (author, envelopes) in held.into_iter().enumerate().take(n) {
             for envelope in envelopes {
@@ -384,6 +452,166 @@ impl Member {
             member.durable[author] = member.logs[author].head();
         }
         member
+    }
+
+    // ----- the epoch's ledger
+
+    /// This machine's service keeps the epoch's ledger: said once, before
+    /// the first tick. From then on the driver is told what to make of its
+    /// database ([`Out::Ledger`]), and the leader's `declare` closes the
+    /// ledger first.
+    pub fn with_ledger(&mut self) {
+        self.ledger.get_or_insert_with(LedgerSide::default);
+    }
+
+    pub fn keeps_ledger(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    /// What the driver saw of the ledgers: this machine's own database,
+    /// and what each member's told it.
+    pub fn ledger_seen(&mut self, seen: ledger::Seen) {
+        if let Some(side) = &mut self.ledger {
+            side.seen = seen;
+        }
+    }
+
+    /// Whether the leader closes the ledger now, on its way to the end.
+    pub fn is_closing(&self) -> bool {
+        self.ledger.as_ref().is_some_and(|side| side.closing.is_some())
+    }
+
+    /// Where the epoch's ledger stands by the epoch's state: a function of
+    /// the logs, the same at every member that read them as far.
+    pub fn ledger_stand(&self) -> Stand {
+        // The leader's `declare` that is in effect ends the ledger where
+        // it says, an operator's void here or not: every member that
+        // applied it holds the same ledger then.
+        if let Some((term, seq)) = self.state.ended_at() {
+            let leader = self.state.leader_of(term);
+            let sealed = self.logs[leader].get(seq).and_then(|entry| {
+                let heads = Declare::decode(entry.body.payload.as_slice()).ok().and_then(|declare| ledger::heads_of(&declare))?;
+                let key = self.key_entry(leader, entry.body.start_id)?;
+                let statement = LedgerStatement { epoch_id: self.epoch.0.to_vec(), declare: Some(entry.envelope.clone()), key: Some(key.envelope.clone()) };
+                Some(Stand::Sealed { heads, statement })
+            });
+            // A leader that keeps no ledger named no end of one: the
+            // ledger takes nothing more and is not closed.
+            return sealed.unwrap_or_else(|| Stand::Frozen(ledger::ENDED.to_string()));
+        }
+        if self.state.is_voided() {
+            return Stand::Frozen(ledger::VOIDED.to_string());
+        }
+        if !self.is_member() {
+            return Stand::Frozen(ledger::REMOVED.to_string());
+        }
+        match self.state.paused_at() {
+            Some((term, seq)) => Stand::Frozen(ledger::pause_label(term, seq)),
+            None => Stand::Open,
+        }
+    }
+
+    /// Whether this machine's state reached the entry at `seq` of the log
+    /// of `term`'s leader: it applied that log as far, or is in a later
+    /// term, whose claim settled what of that log is in effect.
+    fn state_reached(&self, term: u64, seq: u64) -> bool {
+        self.state.term() > term || (self.state.term() == term && self.state.applied() >= seq)
+    }
+
+    /// Whether what this machine's state says of the epoch is final: no
+    /// later claim undoes it. A state is its term's start (the claims the
+    /// term's own is built on, and the logs of the leaders before as far
+    /// as their fences) and what was applied of the term's leader's log
+    /// since, each entry settled when it was applied. The start is final
+    /// once the term's claim is settled: a majority took it, and no later
+    /// claim passes it by (`failover`). Until then a later claim may be
+    /// built on the term before and take another fence, and everything
+    /// this state took from the claim's fence is judged again
+    /// ([`Event::Rebuilt`]). The first term starts with the charter, and is
+    /// final once its leader's first entry is settled.
+    pub fn state_is_final(&self) -> bool {
+        self.settled_known().1 >= self.state.term_from()
+    }
+
+    /// Tells the driver what to make of the ledger database, when the
+    /// database is seen to be otherwise ([`ledger::instruction`]): once,
+    /// and again every `LEDGER_AGAIN_MS` while it stays otherwise.
+    fn tell_the_ledger(&mut self, now: Time, out: &mut Vec<Out>) {
+        let Some(own) = self.ledger.as_ref().and_then(|side| side.seen.own.as_ref()) else { return };
+        let by = ledger::ByState { stand: self.ledger_stand(), paused: self.state.paused_at(), is_final: self.state_is_final() };
+        let Some(todo) = ledger::instruction(&by, own, |term, seq| self.state_reached(term, seq)) else { return };
+        let Some(side) = &mut self.ledger else { return };
+        if side.told.as_ref().is_some_and(|(told, at)| *told == todo && now.since(*at) < LEDGER_AGAIN_MS) {
+            return;
+        }
+        side.told = Some((todo.clone(), now));
+        out.push(Out::Ledger(todo));
+    }
+
+    /// A stream of the epoch's ledger is this member's: its word for it,
+    /// signed with this start's key, once this start's `key` entry is
+    /// written.
+    pub fn ledger_binding(&self, origin: &[u8; ledger::NAME_LEN]) -> Option<LedgerBinding> {
+        let key = self.key_entry(self.me, self.start.0)?;
+        Some(ledger::bind(key, &self.bus, origin))
+    }
+
+    /// Whether an entry this machine wrote as leader and that is not
+    /// applied yet changes whether the epoch is paused: what a close
+    /// rests on.
+    fn close_would_move(&self) -> bool {
+        self.pending_of_mine(frame::PAUSE) || self.pending_of_mine(frame::RESUME)
+    }
+
+    /// The leader closes the ledger on its way to the epoch's end: it
+    /// pauses the epoch when it is not paused, waits until the ledgers are
+    /// gathered ([`ledger::gathered`]) and writes `declare` with its own
+    /// heads. Nothing of its own that is not applied yet lies between the
+    /// pause and the `declare`: the members that apply the `declare` are
+    /// the ones that were counted, frozen as they were counted. Past the
+    /// leader's lease the end is not written, and the members waited for
+    /// are named.
+    fn close_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
+        let Some(closing) = self.ledger.as_ref().and_then(|side| side.closing.clone()) else { return };
+        let give_up = |member: &mut Self, why: CloseFault, out: &mut Vec<Out>| {
+            if let Some(side) = &mut member.ledger {
+                side.closing = None;
+            }
+            out.push(Out::Event(Event::CloseRefused(why)));
+        };
+        if !self.leads() {
+            return give_up(self, CloseFault::NotLeading, out);
+        }
+        // What a leader that counts no majority may not write is refused
+        // where it is written, and tried again at the next tick.
+        let mut why = CloseFault::NoMajority;
+        if !self.close_would_move() {
+            match self.state.paused_at() {
+                None => {
+                    let _ = self.act(frame::PAUSE, &[], None, Vec::new(), wall_ms, out);
+                }
+                Some((term, seq)) => {
+                    let view = self.view();
+                    let gathered = self.ledger.as_ref().map(|side| ledger::gathered(&view, self.me, &ledger::pause_label(term, seq), &side.seen, |member| self.hears(member, now)));
+                    match gathered {
+                        Some(Gathered::Ready(heads)) => {
+                            let declare = ledger::declare_with(closing.outcome, &closing.note, &heads);
+                            if self.act(frame::DECLARE, &[], None, declare.encode_to_vec(), wall_ms, out).is_ok() {
+                                if let Some(side) = &mut self.ledger {
+                                    side.closing = None;
+                                }
+                                return;
+                            }
+                        }
+                        Some(Gathered::Waits(members)) => why = CloseFault::Waits(members),
+                        None => {}
+                    }
+                }
+            }
+        }
+        if now.since(closing.since) >= LEASE_MS {
+            give_up(self, why, out);
+        }
     }
 
     // ----- what the shell asks
@@ -572,6 +800,7 @@ impl Member {
             self.gone_when_due(now, wall_ms, out);
             self.claim_when_due(now, wall_ms, out);
             self.remove_when_due(wall_ms, out);
+            self.close_when_due(now, wall_ms, out);
             self.keep_a_key(now, wall_ms, out);
         }
         if self.is_member() {
@@ -583,6 +812,7 @@ impl Member {
         }
         self.fetch_what_it_lacks(now, out);
         self.progress(now, out);
+        self.tell_the_ledger(now, out);
     }
 
     /// The first entry of a start is its key. Before it is written this
@@ -607,7 +837,15 @@ impl Member {
         }
         self.wrote_key = true;
         let payload = self.key_record.encode_to_vec();
-        self.write(frame::KEY, &[], None, payload, wall_ms, out);
+        self.key_at = self.write(frame::KEY, &[], None, payload, wall_ms, out).map(|at| at.seq);
+    }
+
+    /// The `key` entry of a start of `author`, as this machine holds it:
+    /// the entry that binds the start's key to its machine's certificate.
+    fn key_entry(&self, author: usize, start: u64) -> Option<&Entry> {
+        let own = (author == self.me && start == self.start.0).then_some(self.key_at).flatten();
+        let at = self.vouched_at[author].get(&start).copied().or(own)?;
+        self.logs[author].get(at)
     }
 
     fn brain_state(&self) -> BrainState {
@@ -1198,14 +1436,7 @@ impl Member {
         }
         let start = entry.body.start_id;
         if entry.body.kind == frame::KEY {
-            let Ok(record) = KeyRecord::decode(entry.body.payload.as_slice()) else { return false };
-            let machine = &self.sealed.view.charter.members[author];
-            let vouched = voucher_message(&self.epoch, StartId(start), &record.bus_public_key);
-            return record.start_id == start
-                && record.charter_sha256 == self.sealed.view.sha256
-                && self.trust.chains(&record.leaf_certificate, &machine.ca_certificate, entry.body.wall_ms / 1000)
-                && self.trust.leaf_signed(&record.leaf_certificate, &vouched, &record.voucher)
-                && crypto::verify(&record.bus_public_key, CTX_ENTRY, &entry.envelope.body, &entry.envelope.signature);
+            return chain::start_key(&self.sealed, self.trust.as_ref(), entry).is_some();
         }
         self.vouched[author].get(&start).is_some_and(|key| crypto::verify(key, CTX_ENTRY, &entry.envelope.body, &entry.envelope.signature))
     }
@@ -1545,9 +1776,17 @@ impl Member {
         self.act(frame::RATIFY, &[], None, Ratify { proposal, frame: Some(next) }.encode_to_vec(), wall_ms, out).map(|at| (at, version))
     }
 
-    /// The leader pauses the epoch's work, or resumes it.
+    /// The leader pauses the epoch's work, or resumes it. A resume while
+    /// the ledger is closed ends that: the epoch's end is not written.
     pub fn pause(&mut self, wall_ms: u64, paused: bool, out: &mut Vec<Out>) -> Result<EntryRef, String> {
-        self.act(if paused { frame::PAUSE } else { frame::RESUME }, &[], None, Vec::new(), wall_ms, out)
+        let at = self.act(if paused { frame::PAUSE } else { frame::RESUME }, &[], None, Vec::new(), wall_ms, out)?;
+        if !paused
+            && let Some(side) = &mut self.ledger
+            && side.closing.take().is_some()
+        {
+            out.push(Out::Event(Event::CloseRefused(CloseFault::Resumed)));
+        }
+        Ok(at)
     }
 
     /// This member leaves the epoch: its own word, which the leader makes
@@ -1578,17 +1817,43 @@ impl Member {
 
     /// The operator ends the epoch from this instance.
     pub fn void(&mut self, wall_ms: u64, note: &str, out: &mut Vec<Out>) -> Result<EntryRef, String> {
-        let declare = Declare { outcome: Outcome::Voided as i32, note: note.to_string() };
+        let declare = Declare { outcome: Outcome::Voided as i32, note: note.to_string(), ..Default::default() };
         self.act(frame::VOID, &[], None, declare.encode_to_vec(), wall_ms, out)
     }
 
-    /// The leader ends the epoch: satisfied, or broken.
-    pub fn declare(&mut self, wall_ms: u64, outcome: Outcome, note: &str, out: &mut Vec<Out>) -> Result<EntryRef, String> {
+    /// The leader ends the epoch: satisfied, or broken. Where the epoch
+    /// has a ledger it is closed first ([`Declared::Closing`]): the epoch
+    /// is paused, the members' ledgers are gathered, and the `declare`
+    /// that is written then names where the ledger ends.
+    pub fn declare(&mut self, wall_ms: u64, outcome: Outcome, note: &str, out: &mut Vec<Out>) -> Result<Declared, String> {
         if !matches!(outcome, Outcome::Satisfied | Outcome::Broken) {
             return Err("the leader declares an epoch satisfied or broken".to_string());
         }
-        let declare = Declare { outcome: outcome as i32, note: note.to_string() };
-        self.act(frame::DECLARE, &[], None, declare.encode_to_vec(), wall_ms, out)
+        if self.ledger.is_none() {
+            let declare = Declare { outcome: outcome as i32, note: note.to_string(), ..Default::default() };
+            return self.act(frame::DECLARE, &[], None, declare.encode_to_vec(), wall_ms, out).map(Declared::Written);
+        }
+        if let Some(why) = self.cannot_write() {
+            return Err(why);
+        }
+        if !self.leads() {
+            return Err(format!("the kind \"{}\" is the leader's, and this instance does not lead", frame::DECLARE));
+        }
+        if self.leader_held {
+            return Err("this instance leads and counts no majority of the members: it sends nothing a leader alone may send until it does".to_string());
+        }
+        if self.is_closing() {
+            return Err("the epoch's end is on its way: its ledger is closed first".to_string());
+        }
+        let Some((now, _)) = self.clocks else {
+            return Err("the service has just started; try again in a moment".to_string());
+        };
+        if let Some(side) = &mut self.ledger {
+            side.closing = Some(Closing { outcome, note: note.to_string(), since: now });
+        }
+        out.push(Out::Event(Event::Closing));
+        self.close_when_due(now, wall_ms, out);
+        Ok(Declared::Closing)
     }
 
     /// The operator makes this member the leader: a claim for the next
@@ -2078,6 +2343,7 @@ impl Member {
             moved |= if self.leads() {
                 self.settle(now, kept, out)
             } else {
+                self.count_an_ended_terms_claim(now, kept);
                 self.settled_seen = self.settled_seen.max(kept);
                 self.apply_leader_upto(now, self.settled_seen, out)
             };
@@ -2091,6 +2357,20 @@ impl Member {
             }
         }
         self.use_the_key_in_effect(now);
+    }
+
+    /// The leader of a term that began with the epoch over (the leader's
+    /// `declare` before it lay inside its claim's fence) writes nothing
+    /// more, and still counts who took its claim. Until a majority did, a
+    /// later claim may pass this one by, and the end with it; once one
+    /// did, the members are told so in its pulses, and the end is final
+    /// for each of them ([`Self::state_is_final`]). Nothing is applied by
+    /// it: the term's start is the whole of its state.
+    fn count_an_ended_terms_claim(&mut self, now: Time, kept: u64) {
+        if self.state.leader() == self.me && self.state.ended_at().is_some() {
+            let mark = self.majority_mark(now).max(kept).min(self.durable[self.me]).min(self.state.applied());
+            self.settled = self.settled.max(mark);
+        }
     }
 
     /// The leader applies its own entries as far as a majority holds them,

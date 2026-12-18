@@ -124,6 +124,9 @@ pub struct EpochState {
     rekey_owed: bool,
     /// The leader declared the epoch's end: part of the fold.
     ended: Option<Outcome>,
+    /// The entry that declared it: the term, and the place in that term's
+    /// leader's log.
+    ended_at: Option<(u64, u64)>,
     /// A member's operator ended the epoch, and the word is held here. It
     /// is no part of the fold: the leaders' logs are applied as before, so
     /// that the members agree on everything else whenever the word
@@ -157,6 +160,7 @@ impl EpochState {
             check: Vec::new(),
             rekey_owed: true,
             ended: None,
+            ended_at: None,
             voided: false,
         }
     }
@@ -225,6 +229,30 @@ impl EpochState {
     /// held, else what the leader declared.
     pub fn ended(&self) -> Option<Outcome> {
         if self.voided { Some(Outcome::Voided) } else { self.ended }
+    }
+
+    /// The leader's `declare` that ended the epoch, when one did: the term
+    /// it was written in and its place in that term's leader's log. An
+    /// operator's void is no entry of the fold and has no place here.
+    pub fn ended_at(&self) -> Option<(u64, u64)> {
+        self.ended_at
+    }
+
+    /// The entry that paused the epoch, while it is paused: the term it
+    /// was written in and its place in that term's leader's log. The same
+    /// at every member that applied it.
+    pub fn paused_at(&self) -> Option<(u64, u64)> {
+        if !self.current().paused {
+            return None;
+        }
+        let (mut at, mut before) = (None, self.initial.paused);
+        for change in &self.changes {
+            if change.view.paused && !before {
+                at = Some((change.term, change.seq));
+            }
+            before = change.view.paused;
+        }
+        at
     }
 
     /// This state without the operator's void: what the leaders' logs
@@ -344,6 +372,7 @@ impl EpochState {
             frame::DECLARE => match Declare::decode(entry.body.payload.as_slice()).map(|declare| Outcome::try_from(declare.outcome)) {
                 Ok(Ok(outcome @ (Outcome::Satisfied | Outcome::Broken))) => {
                     self.ended = Some(outcome);
+                    self.ended_at = Some((term, entry.body.seq));
                     Applied::Ended(outcome)
                 }
                 _ => Applied::Void("the leader declares an epoch satisfied or broken".to_string()),
@@ -641,6 +670,40 @@ mod tests {
         assert_eq!(state.verdict(&during), Verdict::Refused("the epoch's work was paused there".into()), "the verdict is of where it was written");
     }
 
+    /// The pause in effect is named by the entry that paused the epoch: a
+    /// second pause while it is paused names no other, a resume ends it,
+    /// and it stays the same through a later term. The end is named by
+    /// the leader's `declare`; an operator's void names none.
+    #[test]
+    fn a_pause_and_the_end_are_named_by_the_entries_that_made_them() {
+        let mut state = EpochState::new(&sealed_of_three());
+        assert_eq!((state.paused_at(), state.ended_at()), (None, None));
+        state.apply(&entry_at(0, 1, 1, 0, 0, frame::KEY, Vec::new()));
+        assert_eq!(state.apply(&entry_at(0, 2, 1, 1, 0, frame::PAUSE, Vec::new())), Applied::Paused(true));
+        assert_eq!(state.paused_at(), Some((1, 2)));
+        state.apply(&entry_at(0, 3, 1, 2, 0, frame::PAUSE, Vec::new()));
+        assert_eq!(state.paused_at(), Some((1, 2)), "paused already: the first pause names it");
+        state.apply(&entry_at(0, 4, 1, 3, 0, frame::RESUME, Vec::new()));
+        assert_eq!(state.paused_at(), None);
+        state.apply(&entry_at(0, 5, 1, 4, 0, frame::PAUSE, Vec::new()));
+        assert_eq!(state.paused_at(), Some((1, 5)));
+        // A member is removed while the epoch is paused: the members
+        // change, and the pause is the one it was.
+        let remove = Remove { member: 1, reason: String::new() }.encode_to_vec();
+        assert_eq!(state.apply(&entry_at(0, 6, 1, 5, 0, frame::REMOVE, remove)), Applied::Removed(1));
+        assert!(!state.current().is_member(1) && state.current().paused);
+        assert_eq!(state.paused_at(), Some((1, 5)));
+        assert!(state.adopt(3, 7));
+        assert_eq!(state.paused_at(), Some((1, 5)), "a later term changes nothing of it");
+        let declare = Declare { outcome: Outcome::Satisfied as i32, note: "done".into(), ..Default::default() }.encode_to_vec();
+        assert_eq!(state.apply(&entry_at(2, 8, 3, 7, 0, frame::DECLARE, declare)), Applied::Ended(Outcome::Satisfied));
+        assert_eq!((state.ended_at(), state.paused_at()), (Some((3, 8)), Some((1, 5))));
+
+        let mut voided = EpochState::new(&sealed_of_three());
+        voided.void();
+        assert_eq!((voided.ended(), voided.ended_at()), (Some(Outcome::Voided), None));
+    }
+
     /// The next key generation takes effect, and no other does: not the
     /// one in effect again, not one further on in the term, and not one of
     /// another term. Any later one was taken, and a leader's entry that
@@ -668,7 +731,7 @@ mod tests {
         );
         assert_eq!(state.generation(), Generation { term: 1, n: 2 });
 
-        let declare = |outcome: Outcome| Declare { outcome: outcome as i32, note: "done".into() }.encode_to_vec();
+        let declare = |outcome: Outcome| Declare { outcome: outcome as i32, note: "done".into(), ..Default::default() }.encode_to_vec();
         assert!(matches!(state.apply(&entry_at(0, 3, 1, 2, 0, frame::DECLARE, declare(Outcome::Voided))), Applied::Void(_)));
         assert_eq!(state.apply(&entry_at(0, 4, 1, 3, 0, frame::DECLARE, declare(Outcome::Satisfied))), Applied::Ended(Outcome::Satisfied));
         assert_eq!(state.ended(), Some(Outcome::Satisfied));

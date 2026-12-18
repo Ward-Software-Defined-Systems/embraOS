@@ -524,6 +524,7 @@ pub(crate) mod tests {
                 frame_version: 1,
                 left: false,
                 taken_back: None,
+                ledger: None,
             }),
             members: vec![
                 member(0, "Embra", wire::MemberLink::Own, wire::BrainState::Turn),

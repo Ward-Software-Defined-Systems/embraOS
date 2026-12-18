@@ -440,7 +440,9 @@ impl Driver {
             tracing::error!("the system gives no random bytes: no start of the swarm");
             return;
         }
-        let parts = || Parts { trust: Arc::new(X509), leaf: leaf.clone(), entropy: Box::new(|| Box::new(SystemEntropy(SystemRandom::new()))) };
+        // No ledger database is kept beside this service yet: the node's
+        // members end their epochs as before and are told nothing of one.
+        let parts = || Parts { trust: Arc::new(X509), leaf: leaf.clone(), entropy: Box::new(|| Box::new(SystemEntropy(SystemRandom::new()))), ledger: false };
         let Some(stored) = self.stored.take() else { return };
         let had_an_epoch = stored.sealed.is_some();
         let (now, wall) = (self.now(), wall_ms());
@@ -588,6 +590,8 @@ impl Driver {
                     }
                     self.hand_the_brain(brain_down::Down::Withdrawn(at));
                 }
+                // Said only by a node that was made with a ledger.
+                Do::Ledger(_) => {}
                 Do::Watch(event) => {
                     if let Some(view) = self.node.as_ref().and_then(Node::member).map(|member| &member.sealed().view) {
                         self.epoch_log.know((0..view.len()).map(|member| (member as u32, view.name(member).to_string())));

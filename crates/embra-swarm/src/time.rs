@@ -29,6 +29,10 @@ pub const HEARD_WITHIN_MS: u64 = 3_500;
 /// A leader that has not heard a majority for this long sends nothing a
 /// leader alone may send.
 pub const LEASE_MS: u64 = 10_000;
+/// A member's service is told again what to make of its ledger database
+/// while the database is seen to be otherwise: a call that failed, a
+/// database that was started again.
+pub const LEDGER_AGAIN_MS: u64 = 2_000;
 /// The next member in the order takes over when the leader has been unable
 /// for this long; each member further down the order waits one step more.
 pub const FAILOVER_AFTER_MS: u64 = 15_000;

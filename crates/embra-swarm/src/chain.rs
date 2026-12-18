@@ -19,8 +19,10 @@ use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use sha2::{Digest, Sha256};
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
+use crate::charter::Sealed;
 use crate::id::{EpochId, KeyFp, StartId};
-use crate::wire::CTX_BUS_KEY;
+use crate::log::Entry;
+use crate::wire::{CTX_BUS_KEY, CTX_ENTRY};
 
 /// Why a certificate is not taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +170,30 @@ pub fn voucher_message(epoch: &EpochId, start: StartId, bus_public_key: &[u8]) -
     message.extend_from_slice(&start.0.to_be_bytes());
     message.extend_from_slice(bus_public_key);
     message
+}
+
+/// The key a start's first entry vouches for, when the entry holds: it is
+/// the `key` entry of a machine of this epoch, names its own start and
+/// this charter, its certificate chains to its machine's CA at the time
+/// the entry names, the certificate's key signed the voucher, and the
+/// entry is signed with the key it brings. It is read from the entry and
+/// the charter alone, so it holds the same whenever and wherever it is
+/// read: by a member that takes the entry into a log, and by a machine
+/// that reads a sealed ledger's statement.
+pub fn start_key(sealed: &Sealed, trust: &dyn Trust, entry: &Entry) -> Option<Vec<u8>> {
+    let author = entry.body.author as usize;
+    if entry.body.epoch_id != sealed.view.epoch.0 || entry.body.kind != crate::frame::KEY || author >= sealed.view.len() {
+        return None;
+    }
+    let record = <crate::proto::KeyRecord as prost::Message>::decode(entry.body.payload.as_slice()).ok()?;
+    let machine = &sealed.view.charter.members[author];
+    let vouched = voucher_message(&sealed.view.epoch, StartId(entry.body.start_id), &record.bus_public_key);
+    let holds = record.start_id == entry.body.start_id
+        && record.charter_sha256 == sealed.view.sha256
+        && trust.chains(&record.leaf_certificate, &machine.ca_certificate, entry.body.wall_ms / 1000)
+        && trust.leaf_signed(&record.leaf_certificate, &vouched, &record.voucher)
+        && crate::crypto::verify(&record.bus_public_key, CTX_ENTRY, &entry.envelope.body, &entry.envelope.signature);
+    holds.then_some(record.bus_public_key)
 }
 
 /// The swarm's questions of X.509 as the protocol asks them. The service
