@@ -140,6 +140,14 @@ An epoch begins from its charter and the answers of the machines that were invit
 
 **Still open.** Nothing fixes the answers as a set: a sealed charter with an answer left out verifies as the same charter with fewer members, as one does whose machine never answered. A machine that is handed such a one by a member that misbehaves holds fewer members than the others do, refuses the links and the entries of the machines it lacks, and counts its majorities over fewer. Fixing the set takes a word of the leader's over all the answers that every member checks, which changes what the machines exchange and store.
 
+## What a host on the swarm's segment can do
+
+The bus and mDNS are multicast on one segment, and a host there that is no member reads both and sends on both.
+
+**What exists.** A link is made only with the machine whose CA key the charter names or the operators paired, and a datagram of the epoch counts only under the epoch's key, for a message that is its author's own and new. A beacon is signed by a key it carries itself: what a machine learns from beacons is where to call, and a call that reaches another machine fails on the key. A place is kept for a machine while it is heard, while it is a member of the epoch, and while the two are paired (`Node::tick`). mDNS takes an answer to its question from any address on the link and checks the id and the name; what a name led to is confirmed by the pairing code. A responder stops when another machine answers to its name.
+
+**Still open.** A host on the segment can announce another machine's key at its own address, so that the machine is called there first, and reached later or not at all while the host goes on; it can answer to a name before the machine does; and one answer to a probe stops a machine's name until its operator changes it. Binding a beacon to the CA key it names needs the certificate in the beacon. Nothing bounds what a member makes the others keep: an entry is up to 1 MiB, every member holds each log in memory and on its disk, and the reserve the store leaves on DATA (256 MiB) is the one limit.
+
 ## Two histories of a machine: what the members fold
 
 The members find a machine with two histories, every member is shown both, and that machine writes nothing more (`Member::take_entry`, `two_histories`). The fold of the epoch's state reads each member's own copy of every log, and does not look at whether an author was found with two.

@@ -24,7 +24,7 @@ use embra_swarm::lobby::{Known, LinkId, Machine, Shown};
 use embra_swarm::member::BrainReport;
 use embra_swarm::node::{DialTo, Do, Node, Parts, Stored};
 use embra_swarm::proto::{
-    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Endpoint, EntryRef, Envelope, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest,
+    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest,
     SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down, brain_up, control_request::Control, invite_whom,
 };
 use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
@@ -133,6 +133,46 @@ struct Up {
 struct Brain {
     id: u64,
     down: mpsc::Sender<BrainDown>,
+    /// The deliveries this brain was handed on this stream and has not
+    /// acknowledged: each is handed once.
+    handed: HashSet<(u32, u64)>,
+    /// Deliveries wait for room in the queue: they are handed, in their
+    /// order, as the brain takes what is before them.
+    waits: bool,
+}
+
+/// How many places of a brain's queue are kept for what is no delivery: a
+/// snapshot, a change, a word of the epoch's.
+const BRAIN_QUEUE_RESERVE: usize = 128;
+
+/// Hands a brain the deliveries of `owed` it was not handed yet, in their
+/// order, while its queue has room beside [`BRAIN_QUEUE_RESERVE`]: whether
+/// some wait for room, or an error when its stream is gone. A brain that
+/// attached was handed all it was owed at once, into a queue of 1024
+/// places, and one that was owed more was taken for a brain that does not
+/// read: it was let go, attached again and was let go again, for good (the
+/// second look at the swarm, 2026-12-17). A delivery is one message of the
+/// work its intelligence has not taken: an instance whose swarm turns were
+/// held, or whose provider did not answer, for hours of a busy epoch is
+/// owed that many.
+fn hand_owed(down: &mpsc::Sender<BrainDown>, handed: &mut HashSet<(u32, u64)>, owed: impl IntoIterator<Item = Delivery>) -> Result<bool, ()> {
+    for delivery in owed {
+        let Some(at) = delivery.at.map(|at| (at.author, at.seq)) else { continue };
+        if handed.contains(&at) {
+            continue;
+        }
+        if down.capacity() <= BRAIN_QUEUE_RESERVE {
+            return Ok(true);
+        }
+        match down.try_send(BrainDown { down: Some(brain_down::Down::Delivery(delivery)) }) {
+            Ok(()) => {
+                handed.insert(at);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => return Ok(true),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+        }
+    }
+    Ok(false)
 }
 
 /// Where this start's certificate comes from.
@@ -404,12 +444,15 @@ impl Driver {
         let Some(stored) = self.stored.take() else { return };
         let had_an_epoch = stored.sealed.is_some();
         let (now, wall) = (self.now(), wall_ms());
-        let made = Node::new(machine.clone(), StartId(u64::from_le_bytes(start)), seed, parts(), stored, now, wall).or_else(|why| {
-            // The epoch the store holds is not this machine's any more (its
-            // CA key is another one): it is left where it is, and the
-            // instance is in none.
-            tracing::error!(%why, had_an_epoch, "the stored epoch cannot be taken up; the instance is in no epoch");
-            Node::new(machine, StartId(u64::from_le_bytes(start)), seed, parts(), Stored::default(), now, wall)
+        // An epoch the store holds that is not this machine's any more (its
+        // CA key is another one) is left where it is: the instance is in
+        // none, and still holds it and the epochs put away
+        // (`Node::new_or_in_none`).
+        let made = Node::new_or_in_none(machine, StartId(u64::from_le_bytes(start)), seed, parts, stored, now, wall).map(|made| {
+            if let Some(why) = &made.not_taken_up {
+                tracing::error!(%why, had_an_epoch, "the stored epoch cannot be taken up; the instance is in no epoch");
+            }
+            (made.node, made.outs)
         });
         seed.fill(0);
         match made {
@@ -469,12 +512,43 @@ impl Driver {
     }
 
     /// What a brain that attached is told first: the whole state, and what
-    /// it was handed and did not acknowledge.
+    /// it was handed and did not acknowledge, as far as its queue has room
+    /// ([`hand_owed`]); the rest follows as it takes them.
     fn greet_the_brain(&mut self) {
         let snapshot = self.snapshot();
         self.hand_the_brain(brain_down::Down::Snapshot(snapshot));
-        for delivery in self.node.as_ref().map(Node::owed).unwrap_or_default() {
-            self.hand_the_brain(brain_down::Down::Delivery(delivery));
+        self.hand_what_is_owed();
+    }
+
+    /// Hands the brain what it is owed and was not handed yet.
+    fn hand_what_is_owed(&mut self) {
+        let owed = self.node.as_ref().map(Node::owed).unwrap_or_default();
+        let Some(brain) = &mut self.brain else { return };
+        match hand_owed(&brain.down, &mut brain.handed, owed) {
+            Ok(waits) => brain.waits = waits,
+            Err(()) => {
+                self.brain = None;
+                self.brain_gone = Some(Instant::now());
+            }
+        }
+    }
+
+    /// A delivery the node asks for now. While earlier ones wait for room
+    /// it waits behind them: it is among what the node says is owed.
+    fn deliver(&mut self, delivery: Delivery) {
+        if self.brain.as_ref().is_some_and(|brain| !brain.waits) {
+            self.hand_what_is_owed_of(vec![delivery]);
+        }
+    }
+
+    fn hand_what_is_owed_of(&mut self, owed: Vec<Delivery>) {
+        let Some(brain) = &mut self.brain else { return };
+        match hand_owed(&brain.down, &mut brain.handed, owed) {
+            Ok(waits) => brain.waits = waits,
+            Err(()) => {
+                self.brain = None;
+                self.brain_gone = Some(Instant::now());
+            }
         }
     }
 
@@ -507,8 +581,13 @@ impl Driver {
                 Do::Reach(reach) => self.store(StoreCmd::Reach(reach)),
                 Do::Settled { term, mark } => self.store(StoreCmd::Settled { term, mark }),
                 Do::Closed => self.store(StoreCmd::Close),
-                Do::Deliver(delivery) => self.hand_the_brain(brain_down::Down::Delivery(delivery)),
-                Do::Withdrawn(at) => self.hand_the_brain(brain_down::Down::Withdrawn(at)),
+                Do::Deliver(delivery) => self.deliver(delivery),
+                Do::Withdrawn(at) => {
+                    if let Some(brain) = &mut self.brain {
+                        brain.handed.remove(&(at.author, at.seq));
+                    }
+                    self.hand_the_brain(brain_down::Down::Withdrawn(at));
+                }
                 Do::Watch(event) => {
                     if let Some(view) = self.node.as_ref().and_then(Node::member).map(|member| &member.sealed().view) {
                         self.epoch_log.know((0..view.len()).map(|member| (member as u32, view.name(member).to_string())));
@@ -680,14 +759,18 @@ impl Driver {
     fn ask(&mut self, ask: Ask) {
         match ask {
             Ask::Attach { id, hello, down } => {
-                self.brain = Some(Brain { id, down });
+                self.brain = Some(Brain { id, down, handed: HashSet::new(), waits: false });
                 self.brain_gone = None;
                 self.brain_report = IDLE;
                 let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
                 let named = hello.epoch_open.clone();
+                let who = who_the_brain_is(&hello);
                 self.hello = Some(hello);
                 if self.node.is_some() {
                     self.with_node(|node, now, wall, outs| {
+                        if let Some((instance, soul)) = who {
+                            node.brain_is(instance, soul);
+                        }
                         node.known(known);
                         node.brain(Some(IDLE), now, wall, outs);
                         node.brain_names(&named, now, wall, outs);
@@ -708,8 +791,12 @@ impl Driver {
                     brain_up::Up::Hello(hello) => {
                         let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
                         let named = hello.epoch_open.clone();
+                        let who = who_the_brain_is(&hello);
                         self.hello = Some(hello);
                         self.with_node(|node, now, wall, outs| {
+                            if let Some((instance, soul)) = who {
+                                node.brain_is(instance, soul);
+                            }
                             node.known(known);
                             node.brain_names(&named, now, wall, outs);
                         });
@@ -722,6 +809,14 @@ impl Driver {
                     }
                     brain_up::Up::Ack(at) => {
                         self.with_node(|node, _, _, outs| node.ack(at, outs));
+                        // What it took makes room for what waits.
+                        let waits = self.brain.as_mut().is_some_and(|brain| {
+                            brain.handed.remove(&(at.author, at.seq));
+                            brain.waits
+                        });
+                        if waits {
+                            self.hand_what_is_owed();
+                        }
                     }
                 }
             }
@@ -845,6 +940,9 @@ impl Driver {
             self.brain_gone = None;
             self.with_node(|node, now, wall, outs| node.brain(None, now, wall, outs));
         }
+        if self.brain.as_ref().is_some_and(|brain| brain.waits) {
+            self.hand_what_is_owed();
+        }
         let Some(leaf) = &self.leaf else { return true };
         let why = self.leaf_watch.look((wall_ms() / 1000) as i64, Instant::now(), |at| good_at(leaf, at));
         if let Some(why) = why {
@@ -872,6 +970,15 @@ impl LeafWatch {
         self.seen = Some((wall, now));
         stops_for(self.ends, wall, expected, good_at)
     }
+}
+
+/// Who a brain's greeting says this instance is, when it says it in a way
+/// the swarm can take: its name and its soul's seal. The node takes them
+/// once it is in no epoch (`Node::brain_is`); one that was made from a
+/// stored epoch's charter ran under that charter's name and seal for its
+/// whole run, whatever a later greeting said.
+fn who_the_brain_is(hello: &BrainHello) -> Option<(String, Vec<u8>)> {
+    (instance_name_ok(&hello.instance) && hello.soul_sha256.len() == 32).then(|| (hello.instance.clone(), hello.soul_sha256.clone()))
 }
 
 /// How far the wall clock may move against the steady one between two
@@ -1237,6 +1344,99 @@ mod tests {
         let source = include_str!("driver.rs");
         assert!(source.contains("self.leaf_watch = LeafWatch { ends, seen: None };"), "a certificate that arrives has not been looked at");
         assert!(source.contains("self.leaf_watch.look((wall_ms() / 1000) as i64, Instant::now(), |at| good_at(leaf, at));"), "and every tick looks");
+    }
+
+    /// A brain is handed what it is owed as its queue has room, in its
+    /// order, each delivery once, with places kept for what is no delivery;
+    /// a brain whose stream is gone is told from one that has not read yet.
+    #[test]
+    fn a_brain_that_is_owed_more_than_its_queue_holds_is_handed_it_as_it_reads() {
+        let delivery = |seq: u64| Delivery { at: Some(EntryRef { author: 2, seq }), ..Delivery::default() };
+        let owed = |from: u64| (from..=3_000).map(delivery);
+        let seq_of = |down: BrainDown| match down.down {
+            Some(brain_down::Down::Delivery(delivery)) => delivery.at.map(|at| at.seq),
+            _ => None,
+        };
+        let (down, mut taken) = mpsc::channel(1024);
+        let mut handed = HashSet::new();
+        // The first lot: what fits beside the reserve, and the rest waits.
+        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Ok(true));
+        assert_eq!(handed.len(), 1024 - BRAIN_QUEUE_RESERVE);
+        // A snapshot still fits.
+        assert!(down.try_send(BrainDown { down: Some(brain_down::Down::Snapshot(Snapshot::default())) }).is_ok());
+        // Nothing is read: nothing more is handed, and nothing twice.
+        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Ok(true));
+        assert_eq!(handed.len(), 1024 - BRAIN_QUEUE_RESERVE);
+        {
+            // With room to spare as well: what was handed and is not
+            // acknowledged is still owed, and is handed no second time.
+            let (down, mut taken) = mpsc::channel(1024);
+            let mut handed = HashSet::new();
+            let few = || (1..=10).map(delivery);
+            assert_eq!(hand_owed(&down, &mut handed, few()), Ok(false));
+            assert_eq!(hand_owed(&down, &mut handed, few()), Ok(false));
+            assert_eq!(hand_owed(&down, &mut handed, (1..=12).map(delivery)), Ok(false));
+            let mut read = Vec::new();
+            while let Ok(next) = taken.try_recv() {
+                read.extend(seq_of(next));
+            }
+            assert_eq!(read, (1..=12).collect::<Vec<u64>>());
+        }
+        // The brain reads, acknowledges, and is handed on, until it has all of it in its order.
+        let mut read = Vec::new();
+        let mut acked = 0;
+        for _ in 0..40 {
+            while let Ok(next) = taken.try_recv() {
+                if let Some(seq) = seq_of(next) {
+                    read.push(seq);
+                }
+            }
+            // It acknowledges what it read: the node owes it the rest.
+            for seq in &read[acked..] {
+                handed.remove(&(2, *seq));
+            }
+            acked = read.len();
+            let waits = hand_owed(&down, &mut handed, owed(acked as u64 + 1)).unwrap();
+            if !waits && taken.is_empty() {
+                break;
+            }
+        }
+        while let Ok(next) = taken.try_recv() {
+            if let Some(seq) = seq_of(next) {
+                read.push(seq);
+            }
+        }
+        assert_eq!(read, (1..=3_000).collect::<Vec<u64>>(), "all of it, once, in its order");
+        // A stream that is gone is an error: its queue is empty again, and the next delivery finds it shut.
+        let (down, taken) = mpsc::channel(1024);
+        let mut handed = HashSet::new();
+        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Ok(true));
+        drop(taken);
+        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Err(()));
+        let (down, taken) = mpsc::channel(1024);
+        drop(taken);
+        assert_eq!(hand_owed(&down, &mut HashSet::new(), owed(1)), Err(()));
+        // Nothing owed: nothing waits.
+        let (down, _taken) = mpsc::channel(1024);
+        assert_eq!(hand_owed(&down, &mut HashSet::new(), Vec::new()), Ok(false));
+        // Every place a delivery is handed goes through it.
+        let source = include_str!("driver.rs");
+        let direct = ["hand_the_brain(brain_down::Down::", "Delivery("].concat();
+        assert!(!source.contains(&direct), "no delivery is handed past the queue's rule");
+    }
+
+    /// A greeting says who the instance is when its name is one the swarm
+    /// takes and its seal is a seal; and each greeting is told to the node.
+    #[test]
+    fn a_greeting_that_names_the_instance_is_told_to_the_node() {
+        let hello = |instance: &str, soul: usize| BrainHello { instance: instance.into(), soul_sha256: vec![7; soul], ..BrainHello::default() };
+        assert_eq!(who_the_brain_is(&hello("orrery", 32)), Some(("orrery".to_string(), vec![7; 32])));
+        assert_eq!(who_the_brain_is(&hello("two words", 32)), None);
+        assert_eq!(who_the_brain_is(&hello("orrery", 31)), None);
+        assert_eq!(who_the_brain_is(&hello("", 32)), None);
+        let source = include_str!("driver.rs");
+        let told = ["node.brain_is", "(instance, soul);"].concat();
+        assert_eq!(source.matches(&told).count(), 2, "at a brain's attach and at a greeting that follows it");
     }
 
     fn link_local(last: u16, card: u32) -> Endpoint {

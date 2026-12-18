@@ -80,6 +80,14 @@ pub struct Stored {
     pub put_away: Vec<Vec<u8>>,
 }
 
+/// A node as [`Node::new_or_in_none`] made it, with what it asks for first
+/// and why the stored epoch was not taken up, when it was not.
+pub struct Made {
+    pub node: Node,
+    pub outs: Vec<Do>,
+    pub not_taken_up: Option<String>,
+}
+
 /// Whom a call goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialTo {
@@ -243,6 +251,10 @@ pub struct Node {
     /// How long a member is absent before it is handed its charter back
     /// ([`HANDED_BACK_AFTER_MS`]; shorter in the service's own tests).
     handed_back_after_ms: u64,
+    /// The name and the soul's seal the brain says this instance has now,
+    /// where they are not the ones the node runs under yet
+    /// ([`Self::brain_is`]).
+    said: Option<(String, Vec<u8>)>,
 }
 
 impl Drop for Node {
@@ -356,6 +368,7 @@ impl Node {
             put_away: stored.put_away.iter().cloned().collect(),
             let_go: Vec::new(),
             handed_back_after_ms: HANDED_BACK_AFTER_MS,
+            said: None,
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
@@ -547,6 +560,55 @@ impl Node {
         self.tell(now, wall_ms, out);
     }
 
+    /// The brain says who this instance is: its name and its soul's seal.
+    /// In an epoch the instance is what its charter says, and what is being
+    /// formed was begun under the earlier ones: the node takes the new ones
+    /// once it is in no epoch, forms none and has no invitation before it
+    /// (here, or at a later tick). A node kept the name and the seal of its
+    /// start for its whole run: one that started in an epoch attested that
+    /// epoch's seal in the next one it formed or accepted, though its soul
+    /// had been sealed again since (the second look at the swarm,
+    /// 2026-12-17).
+    pub fn brain_is(&mut self, instance: String, soul_sha256: Vec<u8>) {
+        self.said = Some((instance, soul_sha256));
+        self.take_what_the_brain_said();
+    }
+
+    fn take_what_the_brain_said(&mut self) {
+        let Some((instance, soul)) = &self.said else { return };
+        if self.machine.instance == *instance && self.machine.soul_sha256 == *soul {
+            self.said = None;
+            return;
+        }
+        if self.run.is_some() || !self.lobby.identify(instance, soul) {
+            return;
+        }
+        if let Some((instance, soul)) = self.said.take() {
+            self.machine.instance = instance;
+            self.machine.soul_sha256 = soul;
+        }
+    }
+
+    /// [`Self::new`]; and where the stored epoch cannot be taken up (it is
+    /// not this machine's any more: its CA key is another one), a node in
+    /// no epoch, with why. That epoch is left where it is on the disk, so
+    /// the node holds it among the epochs put away, with the ones the store
+    /// read: none of them is taken back, and no charter begins an epoch in
+    /// the place of one. The node that was made in its place started from
+    /// nothing and knew none of them (the second look at the swarm,
+    /// 2026-12-17).
+    pub fn new_or_in_none(machine: Machine, start: StartId, bus_seed: [u8; 32], parts: impl Fn() -> Parts, stored: Stored, now: Time, wall_ms: u64) -> Result<Made, String> {
+        let mut held = stored.put_away.clone();
+        let stored_epoch = stored.sealed.as_ref().and_then(|sealed| <crate::proto::Charter as prost::Message>::decode(sealed.charter.as_slice()).ok()).map(|charter| charter.epoch_id);
+        if let Some(id) = stored_epoch.filter(|id| id.len() == 16 && !held.contains(id)) {
+            held.push(id);
+        }
+        match Self::new(machine.clone(), start, bus_seed, parts(), stored, now, wall_ms) {
+            Ok((node, outs)) => Ok(Made { node, outs, not_taken_up: None }),
+            Err(why) => Self::new(machine, start, bus_seed, parts(), Stored { put_away: held, ..Stored::default() }, now, wall_ms).map(|(node, outs)| Made { node, outs, not_taken_up: Some(why) }),
+        }
+    }
+
     /// The epoch the brain says goes on, when this machine is in no epoch
     /// and holds nothing of it: its swarm directory was lost.
     fn lost_epoch(&self) -> Option<&[u8]> {
@@ -557,11 +619,20 @@ impl Node {
     // ----- time
 
     pub fn tick(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        self.take_what_the_brain_said();
         if self.last_beacon.is_none_or(|last| now.since(last) >= BEACON_EVERY_MS) {
             self.last_beacon = Some(now);
             let tag = self.run.as_ref().map(|run| run.member.epoch().tag().to_vec()).unwrap_or_default();
             out.push(Do::Datagram(Beacons::datagram(&self.machine, &self.me, self.start, &self.bus, now, &tag, self.lobby.is_open(now))));
             for fp in self.beacons.expire(now) {
+                // Where it was heard goes with it, unless this machine
+                // still calls it: a member of its epoch, or a machine it is
+                // paired with. A place was kept for every key a beacon ever
+                // named, for as long as the service ran.
+                let member = self.run.as_ref().is_some_and(|run| run.fps.contains(&fp));
+                if !member && !self.lobby.knows(&fp) {
+                    self.reach.remove(&fp);
+                }
                 self.watch(wall_ms, Change::PeerGone(fp.0.to_vec()), out);
             }
         }
@@ -1732,9 +1803,14 @@ mod tests {
             (0..self.nodes.len()).find(|machine| reach.contains(&reach_of(*machine)))
         }
 
+        /// What the machines ask for is done in the order it was asked: a
+        /// link carries its frames in the order they were sent. Done newest
+        /// first, a frame overtook an earlier one of its own link (a
+        /// charter's proposal the verdict of the pairing it follows, between
+        /// machines paired before), which no stream does.
         fn act(&mut self, machine: usize, outs: Vec<Do>) {
-            let mut todo: Vec<(usize, Do)> = outs.into_iter().map(|out| (machine, out)).rev().collect();
-            while let Some((machine, done)) = todo.pop() {
+            let mut todo: std::collections::VecDeque<(usize, Do)> = outs.into_iter().map(|out| (machine, out)).collect();
+            while let Some((machine, done)) = todo.pop_front() {
                 let (now, wall) = (Time(self.now), self.wall());
                 let mut made = Vec::new();
                 let mut at = machine;
@@ -1751,7 +1827,7 @@ mod tests {
                                     node.datagram(now, wall, place, &bytes, &mut outs);
                                 }
                             }
-                            todo.extend(outs.into_iter().map(|out| (to, out)).rev());
+                            todo.extend(outs.into_iter().map(|out| (to, out)));
                         }
                     }
                     Do::Dial { to: DialTo::Candidate(token), reach } if self.hold_calls => {
@@ -1787,7 +1863,7 @@ mod tests {
                                         let mut outs = Vec::new();
                                         let index = self.identities[peer];
                                         self.nodes[end].as_mut().unwrap().member_link_up(now, wall, link, index, &reach_of(peer), &mut outs);
-                                        todo.extend(outs.into_iter().map(|out| (end, out)).rev());
+                                        todo.extend(outs.into_iter().map(|out| (end, out)));
                                     }
                                     made = true;
                                     break;
@@ -1807,7 +1883,7 @@ mod tests {
                                     let mut outs = Vec::new();
                                     let shown = shown(peer, self.starts[peer]);
                                     self.nodes[end].as_mut().unwrap().candidate_link_up(now, wall, link, shown, dialled, &mut outs);
-                                    todo.extend(outs.into_iter().map(|out| (end, out)).rev());
+                                    todo.extend(outs.into_iter().map(|out| (end, out)));
                                 }
                             }
                             (to, _) => {
@@ -1871,7 +1947,7 @@ mod tests {
                     Do::Watch(event) => self.watched[machine].push(event),
                     Do::Trust => self.trust_told[machine] += 1,
                 }
-                todo.extend(made.into_iter().map(|out| (at, out)).rev());
+                todo.extend(made.into_iter().map(|out| (at, out)));
             }
         }
 
@@ -3078,6 +3154,12 @@ mod tests {
         town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
         let rows = town.snapshot(0).invitations;
         assert_eq!((rows.len(), InviteStanding::try_from(rows[0].standing)), (1, Ok(InviteStanding::Proposed)), "paired with no code, and the charter is proposed");
+        // And it is before the invited machine, which answers it: the
+        // proposal follows the pairing's last frame on the link.
+        let rows = town.snapshot(1).invitations;
+        assert_eq!((rows.len(), InviteStanding::try_from(rows[0].standing)), (1, Ok(InviteStanding::Proposed)));
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
+        town.control(1, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow) })).unwrap();
     }
 
     /// The node says each epoch it put away to its lobby: what the store
@@ -3146,6 +3228,138 @@ mod tests {
         let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
         let form = FormEpoch { name: "atlas".into(), goal: "Again.".into(), bound: 6, frame: None, invite };
         assert_eq!(town.control(0, Control::Form(form)).unwrap_err(), "the id drawn for the epoch is one this machine held before: nothing is formed");
+    }
+
+    /// Where a machine was heard is kept while it is heard, while it is a
+    /// member of this machine's epoch, and while the two are paired: a
+    /// place was kept for every key a beacon ever named, so a host on the
+    /// segment that names key after key grew the table for as long as the
+    /// service ran (the second look at the swarm, 2026-12-17).
+    #[test]
+    fn where_a_machine_was_heard_is_forgotten_with_it() {
+        // Machines in no epoch, never paired: heard, then gone.
+        let lost = crate::lobby::FOUND_FOR_MS + crate::lobby::SHOWN_WHILE_HEARD_MS + BEACON_EVERY_MS * 2;
+        let mut town = Town::new(4);
+        town.run(BEACON_EVERY_MS * 2);
+        assert_eq!(town.node(0).reach.len(), 3);
+        for machine in 1..4 {
+            town.stop(machine);
+        }
+        town.run(lost);
+        assert!(town.node(0).reach.is_empty(), "{:?}", town.node(0).reach.keys().collect::<Vec<_>>());
+        // A member of its epoch that is not heard is still dialled where it
+        // was: one the machine is not paired with too (two invited machines
+        // are members of one epoch and were never paired with each other).
+        let mut town = Town::formed_among(4, 3);
+        town.run(4_000);
+        let (leader, fellow, outsider) = (town.node(0).me(), town.node(2).me(), town.node(3).me());
+        assert!(!town.node(1).lobby.knows(&fellow), "the two invited machines are not paired");
+        for fp in [&leader, &fellow, &outsider] {
+            assert!(town.node(1).reach.contains_key(fp));
+        }
+        town.stop(2);
+        town.stop(3);
+        town.run(lost);
+        assert!(town.node(1).reach.contains_key(&fellow), "a member's place is kept");
+        assert!(!town.node(1).reach.contains_key(&outsider), "a machine that is neither a member nor paired is forgotten");
+        // And a machine it was paired with, once the epoch is put away: it is no member then.
+        town.control(0, Control::Void("enough".into())).unwrap();
+        town.run(1_000);
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.run(BEACON_EVERY_MS);
+        assert!(town.node(1).run.is_none() && town.node(1).lobby.knows(&leader));
+        town.stop(0);
+        town.run(lost);
+        assert!(town.node(1).reach.contains_key(&leader), "a machine it is paired with is called where it was");
+    }
+
+    /// The node runs under the name and the soul's seal its brain says, once
+    /// it is in no epoch: in one it is what the charter says, and what is
+    /// being formed goes on as it began. It kept those of its start: a
+    /// machine whose soul was sealed again while its service ran attested
+    /// the earlier seal in its next epoch (the second look at the swarm,
+    /// 2026-12-17).
+    #[test]
+    fn the_next_epoch_is_formed_under_the_name_and_seal_the_brain_says_now() {
+        let seal_of = |town: &Town, holder: usize, member: usize| -> (String, Vec<u8>) {
+            let sealed = Sealed::read(town.disks[holder].sealed.as_ref().unwrap(), &FakeTrust).unwrap();
+            let row = &sealed.view.charter.members[sealed.view.index_of(&town.node(member).me()).unwrap()];
+            (row.instance.clone(), row.soul_sha256.clone())
+        };
+        let mut town = Town::formed(2);
+        town.run(4_000);
+        let (was_called, sealed_then) = seal_of(&town, 0, 1);
+        // Its soul is sealed again while the epoch runs: the epoch's charter is as it was.
+        town.nodes[1].as_mut().unwrap().brain_is("Aspen-2".into(), vec![42; 32]);
+        town.run(2_000);
+        assert_eq!(seal_of(&town, 0, 1), (was_called.clone(), sealed_then.clone()));
+        assert_eq!(town.snapshot(1).this.unwrap().name, was_called, "in its epoch it is what the charter calls it");
+        assert_eq!((town.node(1).machine.instance.as_str(), &town.node(1).machine.soul_sha256), (was_called.as_str(), &sealed_then), "and it runs under the charter's name and seal");
+        town.control(0, Control::Void("enough".into())).unwrap();
+        town.run(1_000);
+        for machine in 0..2 {
+            town.control(machine, Control::Dismiss(true)).unwrap();
+        }
+        town.run(BEACON_EVERY_MS);
+        assert_eq!(town.snapshot(1).this.unwrap().name, "Aspen-2", "in no epoch it is what its brain says");
+        // The next epoch is formed with it under the new name and seal.
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
+        // What is being formed goes on as it began, whatever the brain says meanwhile.
+        assert_eq!(town.snapshot(1).invitations.len(), 1, "the invitation is before it");
+        town.nodes[1].as_mut().unwrap().brain_is("Aspen-3".into(), vec![43; 32]);
+        town.run(1_000);
+        assert_eq!((town.node(1).machine.instance.as_str(), &town.node(1).machine.soul_sha256), ("Aspen-2", &vec![42; 32]), "it answers under the name it was invited by");
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
+        for machine in 0..2 {
+            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        }
+        town.control(0, Control::Start(true)).unwrap();
+        town.run(4_000);
+        assert_eq!(seal_of(&town, 1, 1), ("Aspen-2".to_string(), vec![42; 32]), "the seal its soul had when the epoch was formed");
+        assert_ne!(sealed_then, vec![42; 32]);
+        // That epoch over and put away, it is what its brain said last.
+        town.control(0, Control::Void("enough".into())).unwrap();
+        town.run(1_000);
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.run(BEACON_EVERY_MS);
+        assert_eq!(town.snapshot(1).this.unwrap().name, "Aspen-3");
+    }
+
+    /// A stored epoch that is not this machine's any more (the charter
+    /// names another CA key at its place: the machine's CA was made again)
+    /// is left where it is, and the node is in no epoch. It still holds
+    /// that epoch and every epoch the store listed as put away: the node
+    /// made in its place started from nothing and knew none of them, so an
+    /// epoch that was put away could be taken back, and a charter could
+    /// name one again (the second look at the swarm, 2026-12-17).
+    #[test]
+    fn a_stored_epoch_that_cannot_be_taken_up_is_held_as_put_away() {
+        let town = Town::formed(2);
+        let sealed = town.disks[1].sealed.clone().unwrap();
+        let epoch = Sealed::read(&sealed, &FakeTrust).unwrap().view.epoch.0.to_vec();
+        let earlier = vec![0x5a; 16];
+        // The machine that was the member, under another CA key.
+        let me = Machine { instance: NAMES[3].to_string(), ca_certificate: fake::ca(NAMES[3]), soul_sha256: vec![10; 32], release: "0.33.0".to_string(), link_port: 3347 };
+        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[3], 9))), entropy: Box::new(|| Box::new(Rng(77))) };
+        let stored = || Stored { sealed: Some(sealed.clone()), logs: town.disks[1].logs.clone(), put_away: vec![earlier.clone()], ..Stored::default() };
+        assert!(Node::new(me.clone(), StartId(9), [9; 32], parts(), stored(), Time(0), WALL0).is_err(), "the stored epoch is not this machine's");
+
+        let Made { node, not_taken_up: why, .. } = Node::new_or_in_none(me.clone(), StartId(9), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
+        assert!(why.is_some_and(|why| !why.is_empty()), "why the epoch was not taken up");
+        assert!(node.run.is_none(), "the instance is in no epoch");
+        for id in [&earlier, &epoch] {
+            assert!(node.put_away.contains(id) && node.lobby.was_held(id), "held, and not begun again: {id:?}");
+        }
+        // An epoch that is taken up is held as before, and nothing is added.
+        let member = Machine { instance: NAMES[1].to_string(), ca_certificate: fake::ca(NAMES[1]), soul_sha256: vec![8; 32], release: "0.33.0".to_string(), link_port: 3347 };
+        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[1], 9))), entropy: Box::new(|| Box::new(Rng(78))) };
+        let Made { node, not_taken_up: why, .. } = Node::new_or_in_none(member, StartId(9), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
+        assert!(why.is_none() && node.run.is_some());
+        assert!(node.put_away.contains(&earlier) && !node.put_away.contains(&epoch));
+        // A machine whose own CA certificate does not read has no node at all.
+        let unread = Machine { ca_certificate: vec![1, 2, 3], ..me };
+        assert!(Node::new_or_in_none(unread, StartId(9), [9; 32], parts, Stored::default(), Time(0), WALL0).is_err());
     }
 
     /// The sealed charter names the members, the goal and what each soul

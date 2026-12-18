@@ -608,6 +608,24 @@ impl Lobby {
         self.put_away.insert(epoch);
     }
 
+    /// The name and the soul's seal this instance is formed and invited
+    /// under from here on: its intelligence's own, said by its brain. Taken
+    /// while nothing is formed and no invitation is before it; what is
+    /// being formed was begun under the earlier ones. Whether it was taken.
+    pub fn identify(&mut self, instance: &str, soul_sha256: &[u8]) -> bool {
+        if self.phase() != LobbyPhase::Idle {
+            return false;
+        }
+        self.machine.instance = instance.to_string();
+        self.machine.soul_sha256 = soul_sha256.to_vec();
+        true
+    }
+
+    /// Whether this machine held the epoch of this id and put it away.
+    pub fn was_held(&self, epoch: &[u8]) -> bool {
+        self.put_away.contains(epoch)
+    }
+
     pub fn phase(&self) -> LobbyPhase {
         if self.draft.is_some() {
             LobbyPhase::Forming
