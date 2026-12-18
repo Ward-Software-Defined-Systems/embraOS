@@ -124,14 +124,15 @@ pub(super) async fn handle_provider_command(
     let action = args.trim();
 
     // /provider --setup <kind> — multi-turn flow.
-    // - <anthropic|gemini>: single-step API-key add via pending_key_setup;
-    //   handle_pending_key_setup intercepts the next user message.
+    // - <anthropic|gemini|openai>: the API key via pending_key_setup;
+    //   handle_pending_key_setup intercepts the next user message, and
+    //   the model step follows.
     // - <ollama|lm_studio>: 4-step reconfigure (Endpoint → Bearer →
     //   Model) via pending_openai_compat_setup; intercepted N user
     //   messages by handle_pending_openai_compat_step.
-    // No-arg form auto-targets between Anthropic/Gemini only (see
-    // auto-target match below). OpenAI-compat presets must be
-    // specified explicitly.
+    // No-arg form auto-targets the one keyed provider whose key is
+    // missing (see the auto-target match below). OpenAI-compat presets
+    // must be specified explicitly.
     if let Some(rest) = action.strip_prefix("--setup") {
         let cfg = match config::load_config(db).await {
             Ok(c) => c,
@@ -222,25 +223,12 @@ pub(super) async fn handle_provider_command(
                 enter_openai_compat_setup(preset, tx, db, pending_openai_compat_setup).await;
                 return;
             }
-            Wire::Anthropic => "Enter your Anthropic API key (next message):",
-            Wire::Gemini => "Enter your Gemini API key (next message):",
-            Wire::OpenAi => "Enter your OpenAI API key (next message):",
+            Wire::Anthropic | Wire::Gemini | Wire::OpenAi => key_prompt(target),
         };
         // Clear any in-flight OpenAI-compat reconfigure too.
         *pending_openai_compat_setup.lock().await = None;
         *pending_key_setup.lock().await = Some(KeySetupStep::Key(target));
-        let _ = tx
-            .send(Ok(ConversationResponse {
-                response_type: Some(conversation_response::ResponseType::Setup(
-                    SetupPrompt {
-                        field_type: SetupFieldType::Secret as i32,
-                        prompt: prompt_text.to_string(),
-                        options: vec![],
-                        default_value: String::new(),
-                    },
-                )),
-            }))
-            .await;
+        let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt_text)) })).await;
         return;
     }
 
@@ -1438,12 +1426,26 @@ pub(super) async fn complete_openai_compat_setup(
     SetupStepOutcome::Complete
 }
 
+/// The prompt of the key step: a secret field, so that no console shows
+/// what is typed. It is sent when the step is armed and again after
+/// every key that was refused: a console masks the answer to a prompt,
+/// and a key typed again after a refusal was shown as it was typed.
+pub(super) fn key_prompt(target: ProviderKind) -> SetupPrompt {
+    SetupPrompt {
+        field_type: SetupFieldType::Secret as i32,
+        prompt: format!("Enter your {} API key (next message):", cloud_provider_name(target)),
+        options: vec![],
+        default_value: String::new(),
+    }
+}
+
 /// Validate + persist a candidate API key submitted via the
 /// `/provider --setup` multi-turn flow. On valid, writes the per-
 /// provider config field and STATE file, clears the pending flag,
 /// and acknowledges. On invalid, leaves the flag set so the next
 /// message is re-intercepted (the operator can retype without
-/// re-running --setup).
+/// re-running --setup), and asks for the key again as a secret. A
+/// command other than `/provider` ends the step (`key_setup_after_slash`).
 pub(super) async fn handle_pending_key_setup(
     target: ProviderKind,
     candidate: String,
@@ -1467,6 +1469,9 @@ pub(super) async fn handle_pending_key_setup(
         }
     };
 
+    let ask_again = || async {
+        let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(key_prompt(target))) })).await;
+    };
     if candidate.is_empty() {
         send_msg(
             format!(
@@ -1476,6 +1481,7 @@ pub(super) async fn handle_pending_key_setup(
             SystemMessageType::Error,
         )
         .await;
+        ask_again().await;
         return;
     }
 
@@ -1507,6 +1513,7 @@ pub(super) async fn handle_pending_key_setup(
             SystemMessageType::Error,
         )
         .await;
+        ask_again().await;
         return;
     }
     match target {
@@ -1753,15 +1760,17 @@ pub(super) async fn handle_setup_model_pick(
     }
 }
 
-/// What a slash command leaves of the key setup: the key step stays
-/// armed, as it always has; the model step ends, and the provider whose
-/// step ended is returned so the cancel can be said.
-pub(super) fn key_setup_after_slash(
-    step: Option<KeySetupStep>,
-) -> (Option<KeySetupStep>, Option<ProviderKind>) {
+/// What a slash command leaves of the key setup, and the step it ended,
+/// so that the cancel can be said. The model step ends at any command.
+/// The key step ends at any command but `/provider`, as its own words
+/// say ("use a non-/provider command to abort"): it stayed armed at every
+/// command, so the one way out of it was a key the provider took, and
+/// while it is armed the instance runs no swarm turn and no trigger. A
+/// `/provider` command looks at the providers, or starts the setup again.
+pub(super) fn key_setup_after_slash(step: Option<KeySetupStep>, command: &str) -> (Option<KeySetupStep>, Option<KeySetupStep>) {
     match step {
-        Some(KeySetupStep::Model(target)) => (None, Some(target)),
-        other => (other, None),
+        Some(KeySetupStep::Key(_)) if command == "/provider" => (step, None),
+        ended => (None, ended),
     }
 }
 

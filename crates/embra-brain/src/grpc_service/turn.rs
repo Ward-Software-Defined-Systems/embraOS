@@ -1901,29 +1901,25 @@ async fn run_request(
                     }
                 }
             }
-            // A slash command ends the model step of the key setup; the
-            // key step stays armed, as before. A `/provider --setup`
-            // re-entry starts a new flow and needs no word.
+            // A slash command ends the key setup: its model step at any
+            // command, its key step at any command but `/provider`
+            // (`key_setup_after_slash`). A `/provider --setup` re-entry
+            // starts a new flow and needs no word.
             {
                 let mut guard = pending_key_setup.lock().await;
-                let (kept, ended) = key_setup_after_slash(*guard);
+                let (kept, ended) = key_setup_after_slash(*guard, &cmd.command);
                 *guard = kept;
                 drop(guard);
                 let is_reentry = cmd.command == "/provider" && cmd.args.contains("--setup");
-                if let Some(target) = ended
-                    && !is_reentry
-                {
+                let said = match ended {
+                    Some(KeySetupStep::Model(target)) if !is_reentry => Some(format!("Model choice cancelled; the {} model is unchanged.", cloud_provider_name(target))),
+                    Some(KeySetupStep::Key(target)) => Some(format!("The {} key setup is cancelled: no key was stored.", cloud_provider_name(target))),
+                    _ => None,
+                };
+                if let Some(content) = said {
                     let _ = tx
                         .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!(
-                                        "Model choice cancelled; the {} model is unchanged.",
-                                        cloud_provider_name(target)
-                                    ),
-                                    msg_type: SystemMessageType::Info as i32,
-                                },
-                            )),
+                            response_type: Some(conversation_response::ResponseType::System(SystemMessage { content, msg_type: SystemMessageType::Info as i32 })),
                         }))
                         .await;
                 }

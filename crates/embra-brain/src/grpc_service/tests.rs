@@ -2572,15 +2572,45 @@ mod key_setup_model_step_tests {
         assert_eq!(model_alias_for_pick(g, "hello there"), None);
     }
 
+    /// A slash command ends the key setup: its model step at any command,
+    /// its key step at any command but `/provider`, as the step's own
+    /// words say. The key step stayed armed at every command: no way led
+    /// out of it but a key the provider took, and the instance ran no
+    /// swarm turn and no trigger meanwhile.
     #[test]
-    fn a_slash_command_cancels_the_model_step_but_not_the_key_step() {
-        let key = Some(KeySetupStep::Key(ProviderKind::Gemini));
-        assert_eq!(key_setup_after_slash(key), (key, None));
-        assert_eq!(
-            key_setup_after_slash(Some(KeySetupStep::Model(ProviderKind::Anthropic))),
-            (None, Some(ProviderKind::Anthropic))
-        );
-        assert_eq!(key_setup_after_slash(None), (None, None));
+    fn a_slash_command_ends_the_key_setup_and_a_provider_command_leaves_its_key_step() {
+        let key = Some(KeySetupStep::Key(ProviderKind::OpenAi));
+        assert_eq!(key_setup_after_slash(key, "/status"), (None, key));
+        assert_eq!(key_setup_after_slash(key, "/swarm"), (None, key));
+        assert_eq!(key_setup_after_slash(key, "/provider"), (key, None), "a look at the providers, or the setup started again");
+        let model = Some(KeySetupStep::Model(ProviderKind::Anthropic));
+        assert_eq!(key_setup_after_slash(model, "/status"), (None, model));
+        assert_eq!(key_setup_after_slash(model, "/provider"), (None, model));
+        assert_eq!(key_setup_after_slash(None, "/status"), (None, None));
+    }
+
+    /// A key that is refused is asked for again as a secret: a console
+    /// masks the answer to a prompt, and without a new prompt the key
+    /// typed again was shown as it was typed. The step stays armed.
+    #[tokio::test]
+    async fn a_refused_key_is_asked_for_again_as_a_secret() {
+        let db_server = config_db("gemini").await;
+        let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
+        let pending = Arc::new(Mutex::new(Some(KeySetupStep::Key(ProviderKind::OpenAi))));
+        let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+        handle_pending_key_setup(ProviderKind::OpenAi, String::new(), &tx, &db, &pending).await;
+        drop(tx);
+        let mut frames = Vec::new();
+        while let Some(Ok(frame)) = rx.recv().await {
+            frames.push(frame.response_type.expect("a frame"));
+        }
+        assert_eq!(frames.len(), 2, "what was wrong, then the prompt again");
+        assert!(matches!(&frames[0], conversation_response::ResponseType::System(said) if said.content.starts_with("Empty key") && said.content.contains("use a non-/provider command to abort")));
+        let conversation_response::ResponseType::Setup(prompt) = &frames[1] else { panic!("the key's prompt") };
+        assert_eq!((prompt.field_type, prompt.prompt.as_str()), (SetupFieldType::Secret as i32, "Enter your OpenAI API key (next message):"));
+        assert_eq!(*pending.lock().await, Some(KeySetupStep::Key(ProviderKind::OpenAi)));
+        assert_eq!(key_prompt(ProviderKind::Anthropic).prompt, "Enter your Anthropic API key (next message):");
+        assert_eq!(key_prompt(ProviderKind::Gemini).prompt, "Enter your Gemini API key (next message):");
     }
 
     /// A WardSONDB that holds a config on `provider` and accepts a save.

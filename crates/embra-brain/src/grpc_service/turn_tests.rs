@@ -1203,11 +1203,12 @@ async fn continue_is_refused_on_another_model_and_runs_back_on_its_own() {
     assert_eq!(dones(&frames), ["Four."]);
 }
 
-/// An armed key step takes the operator's next message as an API key. The
-/// row a continued turn is saved under is the brain's own and is never
-/// read as one: the turn runs, and the step stays armed.
+/// An armed key step takes the operator's next message as an API key. A
+/// command other than `/provider` ends the step, `/continue` among them,
+/// and says so; the row the continued turn is saved under is the brain's
+/// own and is never read as a key: the turn runs.
 #[tokio::test]
-async fn the_row_of_a_continued_turn_is_never_read_as_a_key() {
+async fn a_continued_turn_ends_an_armed_key_step_and_its_row_is_never_read_as_a_key() {
     let rig = Rig::new().await;
     rig.then(refuses(400, "busy")).then(says("Four."));
 
@@ -1216,7 +1217,8 @@ async fn the_row_of_a_continued_turn_is_never_read_as_a_key() {
     let frames = rig.command("/continue", "").await;
 
     assert_eq!(dones(&frames), ["Four."]);
-    assert_eq!(*rig.ctx.pending_key_setup.lock().await, Some(KeySetupStep::Key(ProviderKind::Anthropic)));
+    assert!(said(&frames).contains(&"The Anthropic key setup is cancelled: no key was stored."), "{:?}", said(&frames));
+    assert_eq!(*rig.ctx.pending_key_setup.lock().await, None);
 }
 
 const META: &str = "/sessions.main.meta/docs/m1";
