@@ -691,6 +691,13 @@ impl Mover {
 
 // ----- swarm turns
 
+/// Whether this instance's operator set its swarm turns to run no tool
+/// that changes something (`/swarm tools`); the default where nothing is
+/// set. Read from a configuration that was read: never a guess.
+fn read_only(cfg: &crate::config::SystemConfig) -> bool {
+    cfg.swarm.as_ref().map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly
+}
+
 /// A swarm turn, as the turn handler is handed it (`turn::Handed::Swarm`):
 /// a turn of the intelligence's that nobody typed.
 pub(super) struct Job {
@@ -1359,12 +1366,39 @@ impl Runner {
                 }
             }
         }
+        // What this instance's swarm turns may do, and the secrets no
+        // answer of theirs carries, are in the stored configuration. A turn
+        // that could not read it ran with every tool, whatever the operator
+        // had set, and its answer left with the stored secrets in it. No
+        // turn runs before the configuration reads, and no slot of the
+        // bound is spent on one that does not run.
+        let cfg = match crate::config::load_config(&self.mover.db).await {
+            Ok(cfg) => cfg,
+            Err(why) => {
+                drop(pass);
+                return Next::At(self.not_read(&why.to_string()));
+            }
+        };
         if !hub.take_turn(std::time::Instant::now()) {
             return Next::Again;
         }
-        self.run_one(&place, &seat, work).await;
+        self.run_one(&place, &seat, work, &cfg).await;
         drop(pass);
         Next::Again
+    }
+
+    /// The stored configuration could not be read: no swarm turn runs for
+    /// a while, the work stays owed, and why is said for the first of a
+    /// run of them. Until when.
+    fn not_read(&mut self, why: &str) -> tokio::time::Instant {
+        let until = tokio::time::Instant::now() + self.stall_retry;
+        self.stalled = Some(until);
+        if !self.stall_said {
+            self.stall_said = true;
+            warn!("swarm: no swarm turn runs while the stored configuration cannot be read ({why})");
+            self.mover.bus.notice(SystemMessageType::Warning, format!("No swarm turn runs on this instance while its stored configuration cannot be read: {} The work stays owed, and the swarm tries again in a while.", act::sentence(why)));
+        }
+        until
     }
 
     /// The size this instance's operator set for an epoch's session
@@ -1442,11 +1476,10 @@ impl Runner {
 
     /// One swarm turn for `work`, and what it comes to. The caller holds
     /// the gate and counted the turn.
-    async fn run_one(&mut self, place: &Place, seat: &Seat, work: Work) {
+    async fn run_one(&mut self, place: &Place, seat: &Seat, work: Work, cfg: &crate::config::SystemConfig) {
         let hub = self.mover.hub.clone();
-        let cfg = crate::config::load_config(&self.mover.db).await.ok();
-        let provider = cfg.as_ref().and_then(|cfg| ProviderKind::from_str(&cfg.api_provider)).unwrap_or(ProviderKind::Anthropic);
-        let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
+        let provider = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
+        let read_only = read_only(cfg);
         let attempt = self.tries.get(&work.key()).copied().unwrap_or(0) + 1;
         self.tries.insert(work.key(), attempt);
 
@@ -1457,7 +1490,7 @@ impl Runner {
             None => {
                 let Some((block, row, key)) = self.told(place, &work, read_only) else { return };
                 let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key);
-                let said = self.turn(&job, row, cfg.as_ref()).await;
+                let said = self.turn(&job, row, cfg).await;
                 (job.report(), said, hub.turn_untold())
             }
         };
@@ -1505,7 +1538,7 @@ impl Runner {
                     hub.ack(&[&[arrival.id], beside.as_slice()].concat());
                     return;
                 };
-                match self.answer(&arrival, &kind, text.clone(), cfg.as_ref()).await {
+                match self.answer(&arrival, &kind, text.clone(), cfg).await {
                     Taken::Yes => hub.ack(&[&[arrival.id], beside.as_slice()].concat()),
                     // Kept, and the work stays owed: an answer that did not
                     // leave is no answer, and running the turn again for it
@@ -1557,7 +1590,7 @@ impl Runner {
     /// One turn for `job`, saved under `row`, from its start to its save.
     /// Nobody reads a swarm turn's own sink but this: the last error it
     /// was sent is returned, which is why a turn could not be run.
-    async fn turn(&self, job: &Job, row: String, cfg: Option<&crate::config::SystemConfig>) -> Option<String> {
+    async fn turn(&self, job: &Job, row: String, cfg: &crate::config::SystemConfig) -> Option<String> {
         let (tx, mut frames) = mpsc::channel::<Result<ConversationResponse, Status>>(100);
         let reader = tokio::spawn(async move {
             let mut said = None;
@@ -1570,7 +1603,7 @@ impl Runner {
             }
             said
         });
-        let tz = cfg.map_or(self.mover.config_tz.as_str(), |cfg| cfg.timezone.as_str());
+        let tz = cfg.timezone.as_str();
         let stop = self.ctx.turns.stop.subscribe();
         if let Err(why) = super::swarm_turn(job, row, &tx, &self.ctx, tz, &self.api_key, &stop).await {
             warn!("swarm: a swarm turn ended with an error of its own: {why}");
@@ -1590,15 +1623,20 @@ impl Runner {
     async fn kick_off(&mut self, kickoff: Kickoff) {
         let hub = self.mover.hub.clone();
         let _pass = self.mover.gate.enter(Holder::Swarm).await;
-        let cfg = crate::config::load_config(&self.mover.db).await.ok();
-        let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
         let name = texts::shown(&kickoff.name, 64);
-        let row = texts::kickoff(&kickoff.name, &kickoff.goal, hub.invites().len());
-        let job = Job::new(row.clone(), SwarmTurn { read_only, closing: false }, false).keyed(kickoff.goal.clone());
-        hub.begin_draft();
-        let said = self.turn(&job, row, cfg.as_ref()).await;
-        let frame = hub.end_draft();
-        let why_not = match job.report() {
+        // The turn that drafts the frame is a swarm turn like any other: it
+        // does not run on a configuration that could not be read.
+        let (report, said, frame) = match crate::config::load_config(&self.mover.db).await {
+            Ok(cfg) => {
+                let row = texts::kickoff(&kickoff.name, &kickoff.goal, hub.invites().len());
+                let job = Job::new(row.clone(), SwarmTurn { read_only: read_only(&cfg), closing: false }, false).keyed(kickoff.goal.clone());
+                hub.begin_draft();
+                let said = self.turn(&job, row, &cfg).await;
+                (job.report(), said, hub.end_draft())
+            }
+            Err(why) => (None, Some(format!("the stored configuration could not be read ({why}). /swarm form forms it again")), None),
+        };
+        let why_not = match report {
             None => Some(format!("the turn that drafts its frame could not be run. {}", act::sentence(said.as_deref().unwrap_or("no reason was given")))),
             Some(report) => match report.outcome {
                 TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => Some("the turn that drafts its frame was stopped.".to_string()),
@@ -1677,7 +1715,17 @@ impl Runner {
             Some((how, epoch.name.clone(), epoch.goal.clone(), epoch.reason.clone(), with))
         });
         let Some((how, name, goal, reason, with)) = ended.flatten() else { return };
-        let cfg = crate::config::load_config(&self.mover.db).await.ok();
+        // The closing turn and the epoch's record both read the stored
+        // configuration: while it does not read, the end is seen to later,
+        // and neither is done without it.
+        let cfg = match crate::config::load_config(&self.mover.db).await {
+            Ok(cfg) => cfg,
+            Err(why) => {
+                self.closed.remove(&place.epoch);
+                self.not_read(&why.to_string());
+                return;
+            }
+        };
 
         // The closing turn, where the consoles are still in the epoch's session.
         let since = chrono::Utc::now();
@@ -1686,9 +1734,8 @@ impl Runner {
         // end's words whole, was saved: the record points at it.
         let mut closing_row = false;
         if in_its_session {
-            let read_only = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map(|settings| settings.tool_policy()).unwrap_or(crate::swarm::DEFAULT_TOOL_POLICY) == ToolPolicy::ReadOnly;
-            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only, closing: true }, false).keyed(goal.clone());
-            let failed = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), cfg.as_ref()).await;
+            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only: read_only(&cfg), closing: true }, false).keyed(goal.clone());
+            let failed = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), &cfg).await;
             // The turn's report is taken once: a second read finds none, and
             // a turn that sent an error and saved its row read as unsaved.
             let report = job.report();
@@ -1701,14 +1748,10 @@ impl Runner {
         }
 
         // The record is the brain's, whatever became of the turn.
-        if let Some(cfg) = &cfg {
-            let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
-            let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, session: &session, closing_row };
-            let record = crate::swarm::record::record_epoch(&self.mover.db, &epoch, since, &when, cfg).await;
-            info!(target: "swarm", epoch = %place.epoch, how = how.as_str(), links = record.links, recorded = ?record.recorded, "the epoch's record");
-        } else {
-            warn!("swarm: the record of epoch {} is not written: the stored configuration could not be read", place.epoch);
-        }
+        let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
+        let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, session: &session, closing_row };
+        let record = crate::swarm::record::record_epoch(&self.mover.db, &epoch, since, &when, &cfg).await;
+        info!(target: "swarm", epoch = %place.epoch, how = how.as_str(), links = record.links, recorded = ?record.recorded, "the epoch's record");
 
         // Every session of the epoch says how it ended, and is closed.
         for n in 1.. {
@@ -1780,7 +1823,7 @@ impl Runner {
             let gone = self.answered_to(&kept.arrival).and_then(|to| hub.with_view(|view| view.members.iter().find(|row| row.member == to && row.link() == wire::MemberLink::Out).map(|row| row.name.clone())).flatten());
             if let Some(gone) = gone {
                 self.mover.bus.notice(SystemMessageType::Warning, format!("The answer to {} is not sent: {} is no member of the epoch any more.", kept.arrival.id, texts::shown(&gone, 64)));
-            } else if let Taken::No(why) = self.answer(&kept.arrival, &kept.kind, kept.text.clone(), Some(&cfg)).await {
+            } else if let Taken::No(why) = self.answer(&kept.arrival, &kept.kind, kept.text.clone(), &cfg).await {
                 tracing::debug!("swarm: the answer to {} is still not taken by the service ({why})", kept.arrival.id);
                 return;
             }
@@ -1793,9 +1836,9 @@ impl Runner {
     /// secret, and within what a message of its kind holds. A task's
     /// answer is for whoever leads the epoch now; any other answer for
     /// whoever asked.
-    async fn answer(&self, arrival: &Arrival, kind: &str, text: String, cfg: Option<&crate::config::SystemConfig>) -> Taken {
+    async fn answer(&self, arrival: &Arrival, kind: &str, text: String, cfg: &crate::config::SystemConfig) -> Taken {
         let hub = &self.mover.hub;
-        let secrets = crate::secrets::collect(cfg);
+        let secrets = crate::secrets::collect(Some(cfg));
         let text = match secrets.redact(&text) {
             Some(clean) => {
                 warn!("swarm: a stored secret in a swarm turn's answer was redacted before it left");
@@ -2860,6 +2903,9 @@ mod tests {
     /// What a leader's service answers a member's work with while the
     /// epoch is paused.
     const PAUSED: &str = "the epoch's work was paused there";
+    /// How many times a step reads the stored configuration before the read
+    /// at a turn's start: the session's size (`size_reached`).
+    const CONFIG_READS_BEFORE_A_TURN: u64 = 1;
 
     /// A finished answer that the swarm service does not take is kept and
     /// sent once the service takes work again. Its turn is not run a second
@@ -3032,6 +3078,89 @@ mod tests {
         let refused = last_of(&asked[1], "tool");
         assert!(refused.contains("refused: remember changes something, and on this instance a swarm turn runs no tool that does"), "{refused}");
         assert_eq!(brain.sent()[0].3, "I would have kept a memory of the rooms.");
+    }
+
+    /// No swarm turn runs on a configuration that was not read. The
+    /// configuration says what this instance's swarm turns may do and names
+    /// the secrets no answer carries; a read of it that failed at a turn's
+    /// start left the turn with every tool, whatever the operator had set,
+    /// and its answer left with a stored secret in it. The work stays
+    /// owed, no slot of the bound is spent, the operator is told once, and
+    /// the turn runs when the configuration reads: without the tool, and
+    /// its answer without the secret.
+    #[tokio::test]
+    async fn no_swarm_turn_runs_on_a_configuration_that_was_not_read() {
+        const TOKEN: &str = "a-stored-token-of-the-test-0001";
+        let (mut brain, model) = Brain::scripted_with(1, json!({"swarm": {"tools": "read-only"}, "github_token": TOKEN})).await;
+        let mut runner = brain.runner();
+        runner.stall_retry = Duration::ZERO;
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(calls("", "remember", json!({"content": "The east wing has three rooms.", "category": "fact"}))).then(says(&format!("Three rooms. The token is {TOKEN}.")));
+        // The read at the turn's start fails, by its id and by the query it
+        // falls back to; the reads before it and after it do not.
+        brain.mem.fail_calls("config.system", CONFIG_READS_BEFORE_A_TURN, 2);
+        assert!(matches!(runner.step().await, Next::At(_)));
+        assert_eq!(brain.mem.refused(), 2, "one read failed: the one at the turn's start");
+        assert!(model.asked().await.is_empty(), "no turn ran");
+        assert!(brain.sent().is_empty() && brain.acked().is_empty());
+        assert_eq!((brain.hub.owed().len(), brain.hub.next_slot(std::time::Instant::now())), (1, None), "the work is owed, and no slot of the bound is spent");
+        let said: Vec<String> = brain.on_the_bus().into_iter().filter(|word| word.starts_with("notice:")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("notice:No swarm turn runs on this instance while its stored configuration cannot be read: "), "{said:?}");
+        assert!(said[0].ends_with(" The work stays owed, and the swarm tries again in a while."), "{said:?}");
+
+        // The configuration reads: the turn runs as its operator set it.
+        assert_eq!(runner.step().await, Next::Again);
+        let asked = model.asked().await;
+        assert!(last_of(&asked[1], "tool").contains("refused: remember changes something, and on this instance a swarm turn runs no tool that does"));
+        let sent = brain.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].3.starts_with("Three rooms. The token is ") && !sent[0].3.contains(TOKEN), "the stored secret is taken out: {}", sent[0].3);
+        assert_eq!(brain.acked(), ["0.4"]);
+    }
+
+    /// A kept answer is not sent while the configuration that names the
+    /// stored secrets cannot be read, and leaves when it reads.
+    #[tokio::test]
+    async fn a_kept_answer_waits_for_a_configuration_that_reads() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped: three rooms."));
+        *brain.link.refuse.lock().unwrap() = Some(PAUSED.to_string());
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty(), "the answer is kept");
+
+        brain.mem.fail("config.system", true);
+        assert!(matches!(runner.step().await, Next::At(_)));
+        assert!(brain.sent().is_empty() && brain.acked().is_empty(), "nothing leaves while the secrets cannot be named");
+        brain.mem.fail("config.system", false);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent().len(), 1);
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert_eq!(model.asked().await.len(), 1, "its turn ran once");
+    }
+
+    /// An epoch's end is seen to when the configuration reads: the closing
+    /// turn and the epoch's record both need it, and an end that was seen
+    /// to without it ran neither, for good.
+    #[tokio::test]
+    async fn an_epochs_end_is_seen_to_when_the_configuration_reads() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        runner.stall_retry = Duration::ZERO;
+        brain.hub.told(over(1, wire::Outcome::Satisfied, "the map is whole"));
+        brain.settle().await;
+        model.script.then(says("Nothing more to keep."));
+        brain.mem.fail("config.system", true);
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(model.asked().await.is_empty(), "no closing turn without the configuration");
+        assert!(!nodes(&brain).iter().any(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")), "and no record yet");
+
+        brain.mem.fail("config.system", false);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 1, "the closing turn ran");
+        assert!(nodes(&brain).iter().any(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")), "and the epoch has its record");
     }
 
     /// The leader's turns. One is run when this instance comes to lead: at

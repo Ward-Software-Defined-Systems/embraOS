@@ -26,6 +26,9 @@ pub(crate) struct MemDb {
     failing: Arc<Mutex<Vec<String>>>,
     /// The calls answered 500 so far.
     refused: Arc<Mutex<u64>>,
+    /// Collections whose calls are let through and then answered 500, by
+    /// count: how many more are let through, how many after them fail.
+    failing_some: Arc<Mutex<Vec<(String, u64, u64)>>>,
     written: Arc<Mutex<u64>>,
 }
 
@@ -118,6 +121,15 @@ impl MemDb {
         }
     }
 
+    /// The next `skip` calls that name `collection` are answered, the
+    /// `count` after them are answered 500, and those after that again: a
+    /// read that fails once, at one place of several.
+    pub(crate) fn fail_calls(&self, collection: &str, skip: u64, count: u64) {
+        let mut held = self.failing_some.lock().unwrap();
+        held.retain(|(name, _, _)| name != collection);
+        held.push((collection.to_string(), skip, count));
+    }
+
     /// How many calls were answered 500 so far.
     pub(crate) fn refused(&self) -> u64 {
         *self.refused.lock().unwrap()
@@ -134,6 +146,17 @@ impl Respond for MemDb {
         {
             *self.refused.lock().unwrap() += 1;
             return ResponseTemplate::new(500).set_body_string("the stand-in was told to fail this collection");
+        }
+        if let Some(collection) = parts.first()
+            && let Some((_, skip, count)) = self.failing_some.lock().unwrap().iter_mut().find(|(name, _, count)| name == collection && *count > 0)
+        {
+            if *skip > 0 {
+                *skip -= 1;
+            } else {
+                *count -= 1;
+                *self.refused.lock().unwrap() += 1;
+                return ResponseTemplate::new(500).set_body_string("the stand-in was told to fail this call");
+            }
         }
         let mut collections = self.collections.lock().unwrap();
         match (request.method.as_str(), parts.as_slice()) {
