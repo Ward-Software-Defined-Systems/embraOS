@@ -361,3 +361,118 @@ async fn the_replication_routes_are_behind_the_api_keys() {
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{url}");
     }
 }
+
+/// The database's own program, killed without a word after its last write
+/// was answered, and its directory opened again: every change that was
+/// answered is in the journal with its document, the stream's head is its
+/// last change, and the next write continues the stream. On both engines.
+#[tokio::test]
+async fn a_database_that_is_killed_holds_every_write_it_answered() {
+    use wardsondb::replication::change::Hash;
+    for engine in ["fjall", "rocksdb"] {
+        let tmp = TempDir::new().unwrap();
+        let client = Client::new();
+        // A port of its own: taken, let go, and given to the program, which
+        // is started again on another when something else took it meanwhile.
+        let mut started = None;
+        for _ in 0..5 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_wardsondb"))
+                .args([
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                    "--storage-engine",
+                    engine,
+                    "--replication",
+                    "--no-bitmap",
+                ])
+                .arg("--data-dir")
+                .arg(tmp.path())
+                .arg("--log-file")
+                .arg(tmp.path().join("wardsondb.log"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let base = format!("http://127.0.0.1:{port}");
+            let mut up = false;
+            for _ in 0..100 {
+                if client
+                    .get(format!("{base}/_health"))
+                    .send()
+                    .await
+                    .is_ok_and(|answer| answer.status().is_success())
+                {
+                    up = true;
+                    break;
+                }
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if up {
+                started = Some((child, base));
+                break;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (mut child, base) = started.expect("the program came up on a port");
+        let origin = enabled(&client, &base).await["origin"].clone();
+        for n in 0..20 {
+            let (status, _) = post(
+                &client,
+                format!("{base}/ledger/docs"),
+                json!({"_id": format!("k{n}"), "n": n}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let (status, _) = body(
+            client
+                .delete(format!("{base}/ledger/docs/k3"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // No shutdown: the process is gone between two instructions.
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let storage =
+            Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+        storage.replication.set_on(true);
+        let status = storage.replication_status("ledger").unwrap();
+        assert_eq!(
+            (status.journal, status.synced, status.origin.to_hex()),
+            (21, 21, origin.as_str().unwrap().to_string()),
+            "{engine}"
+        );
+        let page = storage.changes_after("ledger", 0, 1_000).unwrap();
+        assert_eq!(page.changes.len(), 21);
+        let mut prev = Hash::NONE;
+        for (at, one) in page.changes.iter().enumerate() {
+            assert_eq!((one.change.oseq, one.change.prev), (at as u64 + 1, prev));
+            assert_eq!(one.change.verify("ledger"), Ok(()));
+            prev = one.change.hash;
+        }
+        assert_eq!(storage.scan_all_documents("ledger").unwrap().len(), 19);
+        assert!(
+            storage.get_document("ledger", "k3").is_err()
+                && storage.get_document("ledger", "k19").is_ok()
+        );
+        let next = storage
+            .insert_document("ledger", json!({"_id": "after"}))
+            .unwrap();
+        assert_eq!(next["_oseq"], 22, "the stream goes on where it ended");
+    }
+}
