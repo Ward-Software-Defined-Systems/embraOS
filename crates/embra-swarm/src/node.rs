@@ -354,7 +354,7 @@ impl Node {
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
-            node.begin(sealed, Vec::new(), stored.logs, &stored.acked, stored.taking_back.is_some(), wall_ms)?;
+            node.begin(sealed, Vec::new(), stored.logs, &stored.acked, stored.taking_back.is_some())?;
             if let Some(run) = &mut node.run {
                 run.taken_back = stored.taking_back;
             }
@@ -381,7 +381,7 @@ impl Node {
             out.push(Do::Trust);
         } else if let Some(pending) = &stored.pending {
             // What cannot be taken up is forgotten: the operator forms again.
-            if node.lobby.resume(pending, now, wall_ms).is_err() {
+            if node.lobby.resume(pending, now).is_err() {
                 out.push(Do::Keep(None));
             }
         }
@@ -443,8 +443,8 @@ impl Node {
     /// The epoch begins, or is taken up after a restart of the service, or
     /// is taken back after this machine's swarm directory was lost
     /// (`recovering`: the member reads its own log back before it writes).
-    fn begin(&mut self, sealed: SealedCharter, owed: Vec<Owed>, logs: Vec<Vec<Envelope>>, acked: &[EntryRef], recovering: bool, wall_ms: u64) -> Result<(), String> {
-        let read = Sealed::read(&sealed, self.parts.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0)?;
+    fn begin(&mut self, sealed: SealedCharter, owed: Vec<Owed>, logs: Vec<Vec<Envelope>>, acked: &[EntryRef], recovering: bool) -> Result<(), String> {
+        let read = Sealed::read(&sealed, self.parts.trust.as_ref()).map_err(|fault| fault.0)?;
         let Some(index) = read.view.index_of(&self.me).filter(|index| read.is_member(*index)) else {
             return Err("this machine is no member of the epoch that is stored here".to_string());
         };
@@ -494,9 +494,9 @@ impl Node {
     fn take_back(&mut self, link: LinkId, fp: KeyFp, sealed: SealedCharter, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
         // The link is the lobby's until it is down.
         out.push(Do::LinkClose { link, reason: "a sealed charter was handed over".to_string() });
-        let Some(from) = self.taken_back_from(&fp, &sealed, wall_ms) else { return };
+        let Some(from) = self.taken_back_from(&fp, &sealed) else { return };
         out.push(Do::SealAgain { sealed: sealed.clone(), from: from as u32 });
-        match self.begin(sealed, Vec::new(), Vec::new(), &[], true, wall_ms) {
+        match self.begin(sealed, Vec::new(), Vec::new(), &[], true) {
             Ok(()) => {
                 if let Some(run) = &mut self.run {
                     run.taken_back = Some(from as u32);
@@ -517,11 +517,11 @@ impl Node {
     /// The lobby hands nothing over while this machine is in an epoch (its
     /// candidate links are the node's then), and closes a link that shows
     /// this machine's own key.
-    fn taken_back_from(&self, fp: &KeyFp, sealed: &SealedCharter, wall_ms: u64) -> Option<usize> {
+    fn taken_back_from(&self, fp: &KeyFp, sealed: &SealedCharter) -> Option<usize> {
         if self.named.len() != 6 || self.named == self.let_go {
             return None;
         }
-        let read = Sealed::read(sealed, self.parts.trust.as_ref(), wall_ms / 1000).ok()?;
+        let read = Sealed::read(sealed, self.parts.trust.as_ref()).ok()?;
         let id = read.view.epoch.0;
         if !id.starts_with(&self.named) || self.put_away.contains(id.as_slice()) {
             return None;
@@ -922,7 +922,7 @@ impl Node {
                 LobbyOut::Handed { link, fp, sealed } => self.take_back(link, fp, sealed, now, wall_ms, out),
                 LobbyOut::Sealed { sealed, owed } => {
                     out.push(Do::Seal(sealed.clone()));
-                    match self.begin(sealed, owed, Vec::new(), &[], false, wall_ms) {
+                    match self.begin(sealed, owed, Vec::new(), &[], false) {
                         Ok(()) => {
                             self.note.clear();
                             out.push(Do::Trust);
@@ -1160,9 +1160,9 @@ impl Node {
             }
             (Control::Answer(answer), None) => self
                 .lobby
-                .answer(wall_ms, answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs)
+                .answer(answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs)
                 .map(|()| (if answer.accept { "This instance accepted the charter." } else { "This instance declined." }.to_string(), None)),
-            (Control::Start(_), None) => self.lobby.start(wall_ms, &mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
+            (Control::Start(_), None) => self.lobby.start(&mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
             (Control::Void(note), None) => self.lobby.void(wall_ms, &note, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
             // The brain formed nothing after all (its turn that drafts the
             // frame was stopped, cut, or could not be run): why is the note of
@@ -1831,12 +1831,12 @@ mod tests {
                         }
                     }
                     Do::Seal(sealed) => {
-                        let members = Sealed::read(&sealed, &FakeTrust, wall / 1000).unwrap().view.len();
+                        let members = Sealed::read(&sealed, &FakeTrust).unwrap().view.len();
                         let put_away = std::mem::take(&mut self.disks[machine].put_away);
                         self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], put_away, ..Disk::default() };
                     }
                     Do::SealAgain { sealed, from } => {
-                        let members = Sealed::read(&sealed, &FakeTrust, wall / 1000).unwrap().view.len();
+                        let members = Sealed::read(&sealed, &FakeTrust).unwrap().view.len();
                         let put_away = std::mem::take(&mut self.disks[machine].put_away);
                         self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], taking_back: Some(from), put_away, ..Disk::default() };
                     }
@@ -1849,7 +1849,7 @@ mod tests {
                         // The directory stays, as the record: an epoch put away.
                         let mut put_away = std::mem::take(&mut self.disks[machine].put_away);
                         if let Some(sealed) = &self.disks[machine].sealed {
-                            put_away.push(Sealed::read(sealed, &FakeTrust, wall / 1000).unwrap().view.epoch.0.to_vec());
+                            put_away.push(Sealed::read(sealed, &FakeTrust).unwrap().view.epoch.0.to_vec());
                         }
                         self.disks[machine] = Disk { put_away, ..Disk::default() };
                     }

@@ -736,7 +736,7 @@ impl Lobby {
 
     /// This instance's answer to the charter before it: its soul's
     /// judgment and its operator's word, signed by its certificate's key.
-    pub fn answer(&mut self, wall_ms: u64, accept: bool, clearance: Clearance, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+    pub fn answer(&mut self, accept: bool, clearance: Clearance, out: &mut Vec<LobbyOut>) -> Result<(), String> {
         let (view, member, answered) = match (&self.draft, &self.invited) {
             (Some(draft), _) => (draft.charter.as_ref(), 0, draft.own.is_some()),
             (None, Some(invited)) => (invited.charter.as_ref(), invited.member, invited.own.is_some()),
@@ -760,7 +760,7 @@ impl Lobby {
         let signature = self.leaf.sign(&acceptance_message(&signed)).ok_or("this machine's certificate key did not sign")?;
         let acceptance = Acceptance { signed, signature };
         // What is written here is what every member will verify.
-        read_acceptance(view, &acceptance, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0)?;
+        read_acceptance(view, &acceptance, self.trust.as_ref()).map_err(|fault| fault.0)?;
 
         if let Some(draft) = &mut self.draft {
             draft.own = Some(acceptance);
@@ -795,14 +795,14 @@ impl Lobby {
 
     /// The operator starts the epoch: the charter and the answers are
     /// sealed, and every machine that accepted is handed them.
-    pub fn start(&mut self, wall_ms: u64, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+    pub fn start(&mut self, out: &mut Vec<LobbyOut>) -> Result<(), String> {
         let Some(draft) = &self.draft else { return Err("this instance forms no epoch".to_string()) };
         let Some(view) = &draft.charter else { return Err("the machines that were invited are not all paired yet".to_string()) };
         let Some(own) = &draft.own else { return Err("this instance has not answered its own charter yet".to_string()) };
         let mut acceptances = vec![own.clone()];
         acceptances.extend(draft.invited.iter().filter_map(|relation| relation.answer.clone()));
         let sealed = SealedCharter { charter: view.bytes.clone(), acceptances };
-        Sealed::read(&sealed, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0)?;
+        Sealed::read(&sealed, self.trust.as_ref()).map_err(|fault| fault.0)?;
         let mut owed = Vec::new();
         for (place, relation) in draft.invited.iter().enumerate().filter(|(_, relation)| relation.standing == Standing::Accepted) {
             if let Some(link) = relation.link {
@@ -849,7 +849,7 @@ impl Lobby {
         }
         if invited.charter.is_some() {
             let clearance = declined_by_its_operator(invited.inviter.clearance.clone(), note, wall_ms);
-            return self.answer(wall_ms, false, clearance, out);
+            return self.answer(false, clearance, out);
         }
         if let Some(link) = invited.inviter.link {
             bye(link, "its operator declined", out);
@@ -1104,8 +1104,8 @@ impl Lobby {
                 }
             }
             Some(link_frame::Frame::CharterProposal(proposal)) => self.proposed(link, &fp, &proposal, out),
-            Some(link_frame::Frame::Acceptance(acceptance)) => self.answered_by(link, &acceptance, wall_ms, out),
-            Some(link_frame::Frame::SealedCharter(sealed)) => self.sealed(link, &fp, sealed, wall_ms, out),
+            Some(link_frame::Frame::Acceptance(acceptance)) => self.answered_by(link, &acceptance, out),
+            Some(link_frame::Frame::SealedCharter(sealed)) => self.sealed(link, &fp, sealed, out),
             Some(link_frame::Frame::Bye(said)) => {
                 let why = format!("the other machine ended it, saying: {}", said.reason.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
                 self.links.remove(&link);
@@ -1342,7 +1342,7 @@ impl Lobby {
     }
 
     /// An invited machine's answer arrived at the inviter.
-    fn answered_by(&mut self, link: LinkId, acceptance: &Acceptance, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+    fn answered_by(&mut self, link: LinkId, acceptance: &Acceptance, out: &mut Vec<LobbyOut>) {
         let Some(draft) = &mut self.draft else { return };
         let Some(place) = draft.invited.iter().position(|relation| relation.link == Some(link)) else { return };
         let (Some(view), Some(member)) = (&draft.charter, draft.places[place]) else { return };
@@ -1350,7 +1350,7 @@ impl Lobby {
         if relation.answer.is_some() {
             return;
         }
-        match read_acceptance(view, acceptance, self.trust.as_ref(), wall_ms / 1000) {
+        match read_acceptance(view, acceptance, self.trust.as_ref()) {
             Ok(answer) if answer.member == member => {
                 relation.standing = if answer.accepted { Standing::Accepted } else { Standing::Declined };
                 relation.clearance = Some(answer.clearance);
@@ -1376,7 +1376,7 @@ impl Lobby {
     /// The sealed charter arrived at a machine that accepted, or at one
     /// that forms nothing and holds no invitation: that one is handed to
     /// the node.
-    fn sealed(&mut self, link: LinkId, fp: &KeyFp, sealed: SealedCharter, wall_ms: u64, out: &mut Vec<LobbyOut>) {
+    fn sealed(&mut self, link: LinkId, fp: &KeyFp, sealed: SealedCharter, out: &mut Vec<LobbyOut>) {
         if self.invited.is_none() && self.draft.is_none() {
             out.push(LobbyOut::Handed { link, fp: *fp, sealed });
             return;
@@ -1390,7 +1390,7 @@ impl Lobby {
         // have started again since and forgotten whom it owed, and another
         // member hands it. The charter is the one accepted here, with this
         // machine's own answer in it, whoever brings it.
-        let holds = Sealed::read(&sealed, self.trust.as_ref(), wall_ms / 1000).map_err(|fault| fault.0).and_then(|read| {
+        let holds = Sealed::read(&sealed, self.trust.as_ref()).map_err(|fault| fault.0).and_then(|read| {
             if read.view.sha256 != view.sha256 {
                 Err("it is of another charter than the one this machine accepted".to_string())
             } else if !sealed.acceptances.contains(own) {
@@ -1511,7 +1511,7 @@ impl Lobby {
 
     /// Takes up what was kept before the service was restarted. The links
     /// are gone: the machines are called again.
-    pub fn resume(&mut self, pending: &Pending, now: Time, wall_ms: u64) -> Result<(), String> {
+    pub fn resume(&mut self, pending: &Pending, now: Time) -> Result<(), String> {
         let view = CharterView::read(&pending.charter, self.trust.as_ref()).map_err(|fault| fault.0)?;
         let member = pending.member as usize;
         if view.fps.get(member) != Some(&self.me) {
@@ -1536,7 +1536,7 @@ impl Lobby {
             for other in (0..view.len()).filter(|other| *other != member) {
                 let mut relation = relation_of(other, other);
                 for acceptance in &pending.answers {
-                    if let Ok(answer) = read_acceptance(&view, acceptance, self.trust.as_ref(), wall_ms / 1000)
+                    if let Ok(answer) = read_acceptance(&view, acceptance, self.trust.as_ref())
                         && answer.member == other
                     {
                         relation.standing = if answer.accepted { Standing::Accepted } else { Standing::Declined };
@@ -1974,26 +1974,26 @@ mod tests {
         }
         assert!(room.events[0].iter().filter(|event| matches!(event, LobbyEvent::Paired { .. })).count() == 2);
 
-        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap_err(), "this instance has not answered its own charter yet");
-        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap_err(), "this instance has not answered its own charter yet");
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
         assert_eq!(
-            room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap_err(),
+            room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap_err(),
             "1 machine accepted; an epoch has 2 members at the least"
         );
-        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
         let escalated = Clearance { verdict: Verdict::Escalate as i32, rationale: "The goal touches what I keep for my operator.".into(), ..allow() };
-        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, escalated.clone(), outs)).unwrap();
+        room.with(2, |lobby, _, _, outs| lobby.answer(true, escalated.clone(), outs)).unwrap();
         assert_eq!((room.row(0, 1).standing, room.row(0, 2).standing), (Standing::Accepted, Standing::Accepted));
         assert_eq!(room.row(0, 2).clearance, Some(escalated), "the inviter's page shows each soul's judgment");
-        assert_eq!(room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap_err(), "this instance answered the charter already");
+        assert_eq!(room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap_err(), "this instance answered the charter already");
 
-        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
         let sealed = room.sealed[0].clone().expect("the inviter's epoch begins");
         for machine in [1, 2] {
             assert_eq!(room.sealed[machine].as_ref(), Some(&sealed), "machine {machine} holds the same sealed charter");
             assert_eq!(room.lobbies[machine].phase(), LobbyPhase::Idle, "the lobby's part is over");
         }
-        let read = Sealed::read(&sealed, &FakeTrust, WALL / 1000).unwrap();
+        let read = Sealed::read(&sealed, &FakeTrust).unwrap();
         assert_eq!(read.members().collect::<Vec<_>>(), [0, 1, 2]);
         assert!(room.kept.iter().all(Option::is_none), "nothing is kept of what was formed once it began");
         // The inviter goes on handing the charter to each machine that accepted, until it is a member.
@@ -2137,18 +2137,18 @@ mod tests {
         room.confirm_both(0, 1);
         room.confirm_both(0, 2);
         let refuse = Clearance { verdict: Verdict::Refuse as i32, rationale: "It asks for my operator's data.".into(), soul_lines: vec!["I keep what my operator tells me.".into()], ..allow() };
-        assert_eq!(room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, refuse.clone(), outs)).unwrap_err(), "Aspen accepted a charter its soul did not clear");
+        assert_eq!(room.with(1, |lobby, _, _, outs| lobby.answer(true, refuse.clone(), outs)).unwrap_err(), "Aspen accepted a charter its soul did not clear");
         room.with(1, |lobby, _, _, outs| lobby.note(refuse.clone(), outs));
         assert_eq!(room.row(1, 0).clearance, Some(refuse.clone()), "the page shows the judgment before the answer is given");
-        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, false, refuse.clone(), outs)).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.answer(false, refuse.clone(), outs)).unwrap();
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
         let declined = room.row(0, 1);
         assert_eq!((declined.standing, declined.clearance), (Standing::Declined, Some(refuse.clone())));
 
-        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
-        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
-        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
-        let read = Sealed::read(room.sealed[0].as_ref().unwrap(), &FakeTrust, WALL / 1000).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(2, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
+        let read = Sealed::read(room.sealed[0].as_ref().unwrap(), &FakeTrust).unwrap();
         assert_eq!(read.members().collect::<Vec<_>>(), [0, 2], "the charter names three machines and two are its members");
         assert!(room.sealed[1].is_none());
 
@@ -2157,7 +2157,7 @@ mod tests {
         room.with(1, |lobby, _, now, _| lobby.open(now));
         room.form(&[1]).unwrap();
         room.confirm_both(0, 1);
-        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, false, refuse, outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.answer(false, refuse, outs)).unwrap();
         assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
         assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("this instance did not accept its own charter"))));
     }
@@ -2327,7 +2327,7 @@ mod tests {
         room.with(1, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
         assert_eq!(room.row(0, 1).standing, Standing::Declined, "a void at an invited instance is its decline");
-        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(2, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
         assert_eq!(room.with(2, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap_err(), "this instance accepted and waits for the epoch to begin: it leaves it once it has");
 
         room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
@@ -2349,14 +2349,14 @@ mod tests {
         room.form(&[1, 2]).unwrap();
         room.confirm_both(0, 1);
         room.confirm_both(0, 2);
-        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
         assert!(room.kept.iter().all(Option::is_some), "the charter is proposed: each machine keeps its place");
 
         // The invited machine that answered is restarted, and so is the inviter.
         for machine in [1, 0] {
             room.cut(machine);
             let (mut lobby, bus) = Room::lobby_of(machine, 2);
-            lobby.resume(room.kept[machine].as_ref().unwrap(), room.time(), WALL).unwrap();
+            lobby.resume(room.kept[machine].as_ref().unwrap(), room.time()).unwrap();
             room.lobbies[machine] = lobby;
             room.bus[machine] = bus;
         }
@@ -2367,18 +2367,18 @@ mod tests {
         assert!(room.links.len() >= 2, "the machines called each other again");
 
         // The third machine answers now, to an inviter that was restarted.
-        room.with(2, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(2, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
         assert_eq!(room.row(0, 2).standing, Standing::Accepted);
-        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
-        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
         let sealed = room.sealed[0].clone().unwrap();
         assert_eq!((room.sealed[1].as_ref(), room.sealed[2].as_ref()), (Some(&sealed), Some(&sealed)));
-        assert_eq!(Sealed::read(&sealed, &FakeTrust, WALL / 1000).unwrap().members().count(), 3);
+        assert_eq!(Sealed::read(&sealed, &FakeTrust).unwrap().members().count(), 3);
 
         // What was kept is of the machine it was kept on.
         let (mut other, _) = Room::lobby_of(3, 1);
         let kept = Pending { leads: false, charter: sealed.charter.clone(), member: 1, ..Pending::default() };
-        assert_eq!(other.resume(&kept, Time(0), WALL).unwrap_err(), "what was kept is of another machine");
+        assert_eq!(other.resume(&kept, Time(0)).unwrap_err(), "what was kept is of another machine");
     }
 
     /// A machine that accepted and did not get the sealed charter (its
@@ -2393,13 +2393,13 @@ mod tests {
         room.confirm_both(0, 1);
         room.cut(1);
         room.down[0] = true;
-        room.with(1, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
         assert_eq!(room.row(0, 1).standing, Standing::Proposed, "the answer did not arrive");
         room.down[0] = false;
         room.run(RECALL_EVERY_MS + 200);
         assert_eq!(room.row(0, 1).standing, Standing::Accepted, "it called again and gave its answer");
-        room.with(0, |lobby, _, _, outs| lobby.answer(WALL, true, allow(), outs)).unwrap();
-        room.with(0, |lobby, _, _, outs| lobby.start(WALL, outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
         assert!(room.sealed[1].is_some());
     }
 }

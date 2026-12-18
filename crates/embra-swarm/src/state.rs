@@ -419,7 +419,7 @@ pub(crate) mod test_support {
     pub(crate) fn sealed_of_three() -> Sealed {
         let view = CharterView::read(&charter_of(&NAMES).encode_to_vec(), &FakeTrust).unwrap();
         let acceptances = (0..3).map(|member| answer_of(&view, member, true, Clearance::Allow)).collect();
-        Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances }, &FakeTrust, 0).unwrap()
+        Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances }, &FakeTrust).unwrap()
     }
 
     /// The next entry of `log`, naming the one before it, written in `term`

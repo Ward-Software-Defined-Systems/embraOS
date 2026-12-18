@@ -175,7 +175,16 @@ pub struct Answer {
 /// certificate chains to its CA key, and the certificate's key signed the
 /// answer and vouched for the start's bus key), it is of this charter, and
 /// a machine whose soul refused did not accept.
-pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn Trust, wall_secs: u64) -> Result<Answer, CharterFault> {
+///
+/// The certificate is read at the time the charter says it was formed, as
+/// an entry's is at the time the entry names: an answer verifies the same
+/// whenever it is read. Read at the reader's own clock, a sealed charter
+/// stopped reading the day an answer's certificate ended, a year after it
+/// was made at the most: the service of a member that started again was
+/// in no epoch, and an epoch that was over could not be read back. That a
+/// certificate is good now is what the link it is shown on checks.
+pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn Trust) -> Result<Answer, CharterFault> {
+    let formed_secs = view.charter.formed_wall_ms / 1000;
     let body = AcceptanceBody::decode(acceptance.signed.as_slice()).map_err(|e| CharterFault(format!("an answer does not read: {e}")))?;
     let member = body.member as usize;
     let Some(machine) = view.charter.members.get(member) else {
@@ -191,7 +200,7 @@ pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn 
     if key.bus_public_key.len() != PUBLIC_KEY_LEN || key.charter_sha256 != view.sha256 {
         return fault(format!("{name}'s key record is not of this charter"));
     }
-    if !trust.chains(&key.leaf_certificate, &machine.ca_certificate, wall_secs) {
+    if !trust.chains(&key.leaf_certificate, &machine.ca_certificate, formed_secs) {
         return fault(format!("{name}'s certificate does not chain to the CA key the charter names for it"));
     }
     if !trust.leaf_signed(&key.leaf_certificate, &acceptance_message(&acceptance.signed), &acceptance.signature) {
@@ -218,11 +227,14 @@ pub struct Sealed {
 }
 
 impl Sealed {
-    pub fn read(sealed: &SealedCharter, trust: &dyn Trust, wall_secs: u64) -> Result<Self, CharterFault> {
+    /// Reads a sealed charter: the charter, and every answer to it
+    /// ([`read_acceptance`]: at the time the charter was formed, so the
+    /// same charter reads the same at every start, whatever the clock).
+    pub fn read(sealed: &SealedCharter, trust: &dyn Trust) -> Result<Self, CharterFault> {
         let view = CharterView::read(&sealed.charter, trust)?;
         let mut answers: Vec<Option<Answer>> = vec![None; view.len()];
         for acceptance in &sealed.acceptances {
-            let answer = read_acceptance(&view, acceptance, trust, wall_secs)?;
+            let answer = read_acceptance(&view, acceptance, trust)?;
             let member = answer.member;
             if answers[member].is_some() {
                 return fault(format!("{} answered twice", view.name(member)));
@@ -397,7 +409,7 @@ mod tests {
     fn a_machines_answer_is_its_own_over_this_charter() {
         let view = view();
         let good = answer_of(&view, 1, true, Verdict::Allow);
-        let answer = read_acceptance(&view, &good, &FakeTrust, 0).expect("Aspen's answer");
+        let answer = read_acceptance(&view, &good, &FakeTrust).expect("Aspen's answer");
         assert_eq!((answer.member, answer.accepted), (1, true));
         assert_eq!(answer.clearance.judge, "anthropic fable-5.2");
 
@@ -409,7 +421,7 @@ mod tests {
                 Some(machine) => fake::sign(&fake::leaf(machine, 2), &acceptance_message(&signed)),
                 None => good.signature.clone(),
             };
-            read_acceptance(&view, &Acceptance { signed, signature }, &FakeTrust, 0).unwrap_err().0
+            read_acceptance(&view, &Acceptance { signed, signature }, &FakeTrust).unwrap_err().0
         };
         assert_eq!(change(&|b| b.accepted = false, None), "Aspen's answer is not signed by its certificate's key", "altered after it was signed");
         assert_eq!(change(&|b| b.charter_sha256 = vec![0; 32], Some("Aspen")), "Aspen's answer is to another charter");
@@ -430,9 +442,9 @@ mod tests {
             "Aspen accepted a charter its soul did not clear"
         );
         let refused = answer_of(&view, 1, false, Verdict::Refuse);
-        assert!(!read_acceptance(&view, &refused, &FakeTrust, 0).unwrap().accepted, "a refusal is an answer too");
+        assert!(!read_acceptance(&view, &refused, &FakeTrust).unwrap().accepted, "a refusal is an answer too");
         for joins in [Verdict::Escalate, Verdict::Unjudged] {
-            assert!(read_acceptance(&view, &answer_of(&view, 1, true, joins), &FakeTrust, 0).unwrap().accepted, "{joins:?}");
+            assert!(read_acceptance(&view, &answer_of(&view, 1, true, joins), &FakeTrust).unwrap().accepted, "{joins:?}");
         }
     }
 
@@ -442,7 +454,7 @@ mod tests {
     #[test]
     fn a_sealed_charter_has_its_leader_and_one_more_and_who_refused_is_no_member() {
         let view = view();
-        let seal = |answers: Vec<Acceptance>| Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: answers }, &FakeTrust, 0);
+        let seal = |answers: Vec<Acceptance>| Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: answers }, &FakeTrust);
 
         let sealed = seal(vec![
             answer_of(&view, 0, true, Verdict::Allow),
@@ -500,12 +512,11 @@ mod tests {
             order: vec![0, 1],
             turn_bound: 12,
             frame: Some(Frame::default()),
-            formed_wall_ms: 0,
+            formed_wall_ms: NOW * 1000,
         };
         let view = CharterView::read(&charter.encode_to_vec(), &X509).expect("a charter of two real machines");
 
-        let answer_by = |ca: &Ca, member: u32| {
-            let (leaf, key) = ca.peer();
+        let answer_with = |view: &CharterView, (leaf, key): (Vec<u8>, rcgen::KeyPair), member: u32| {
             let bus = BusKey::from_seed(&[5; 32]).public();
             let record = KeyRecord {
                 start_id: 9,
@@ -524,11 +535,27 @@ mod tests {
             .encode_to_vec();
             Acceptance { signature: sign(&key, &acceptance_message(&signed)), signed }
         };
-        assert!(read_acceptance(&view, &answer_by(&cas[1], 1), &X509, NOW).is_ok(), "Aspen's own certificate");
+        let answer_by = |ca: &Ca, member: u32| answer_with(&view, ca.peer(), member);
+        assert!(read_acceptance(&view, &answer_by(&cas[1], 1), &X509).is_ok(), "Aspen's own certificate");
         assert_eq!(
-            read_acceptance(&view, &answer_by(&cas[0], 1), &X509, NOW).unwrap_err().0,
+            read_acceptance(&view, &answer_by(&cas[0], 1), &X509).unwrap_err().0,
             "Aspen's certificate does not chain to the CA key the charter names for it",
             "Embra's certificate answers in Aspen's place"
+        );
+
+        // An answer's certificate is read at the time the charter was
+        // formed, and no reader's clock is asked: a certificate of one year,
+        // as a link's is, answers the charter formed within it, at whatever
+        // moment the charter is read afterwards. A charter that says it was
+        // formed after the certificate ended is not answered by it.
+        let a_year = || cas[1].peer_dated((2026, 1, 1), (2027, 1, 1));
+        assert!(read_acceptance(&view, &answer_with(&view, a_year(), 1), &X509).is_ok(), "formed in the middle of 2026");
+        let later = Charter { formed_wall_ms: (NOW + 2 * 365 * 86_400) * 1000, ..charter.clone() };
+        let later = CharterView::read(&later.encode_to_vec(), &X509).unwrap();
+        assert_eq!(
+            read_acceptance(&later, &answer_with(&later, a_year(), 1), &X509).unwrap_err().0,
+            "Aspen's certificate does not chain to the CA key the charter names for it",
+            "formed in 2028, with a certificate that ended in 2027"
         );
     }
 }

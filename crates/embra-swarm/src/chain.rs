@@ -363,6 +363,11 @@ pub(crate) mod test_support {
         pub(crate) fn peer(&self) -> (Vec<u8>, KeyPair) {
             self.leaf(&[ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth], &["localhost"])
         }
+
+        /// The same, good from one day to another.
+        pub(crate) fn peer_dated(&self, from: (i32, u8, u8), to: (i32, u8, u8)) -> (Vec<u8>, KeyPair) {
+            self.leaf_dated(&[ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth], &["localhost"], from, to)
+        }
     }
 
     fn clone_key(key: &KeyPair) -> KeyPair {
