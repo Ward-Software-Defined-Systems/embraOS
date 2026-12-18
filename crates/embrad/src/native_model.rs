@@ -1107,10 +1107,14 @@ impl Keeper {
     /// End the server, if one runs: SIGTERM, then the grace every service
     /// gets.
     pub(crate) async fn stop(&mut self) {
-        if let Some(mut server) = self.server.take() {
+        // In place, as the swarm service's keeper stops its own: a tick
+        // that is dropped while this waits leaves the child with the
+        // keeper, where one taken out first was killed with the tick.
+        if let Some(server) = self.server.as_mut() {
             info!("native model: stopping the model server ({})", server.wanted.model.id);
             crate::supervisor::stop_one(&mut server.child, "the model server", crate::supervisor::STOP_GRACE).await;
         }
+        self.server = None;
     }
 
     /// Write the status when it is not what was written last
@@ -1468,6 +1472,34 @@ mod tests {
         assert!(ended_words(std::process::ExitStatus::from_raw(9)).starts_with("signal 9: killed"));
         assert!(ended_words(std::process::ExitStatus::from_raw(4)).contains("this processor does not have"));
         assert_eq!(ended_words(std::process::ExitStatus::from_raw(11)), "signal 11");
+    }
+
+    /// The keeper stops the model server in place, as the swarm service's
+    /// keeper stops its own: a tick that is dropped while the stop waits
+    /// leaves the child with the keeper, and the shutdown's own stop gives
+    /// it the rest of its grace. Taken out first, the child was dropped
+    /// with the tick and killed at once (the second look, 2026-12-17).
+    #[tokio::test]
+    async fn a_stop_that_is_dropped_midway_leaves_the_model_server_its_grace() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let dir = std::env::temp_dir().join(format!("embrad-native-stop-midway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ended = dir.join("ended");
+        let script = format!("trap 'sleep 0.4; echo by-itself > {}; exit 0' TERM; echo ready; while :; do sleep 0.05; done", ended.display());
+        let mut child = Command::new("/bin/sh").arg("-c").arg(script).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(said.next_line().await.unwrap().as_deref(), Some("ready"));
+        let mut keeper = Keeper::new(true, false);
+        keeper.server = Some(Server { child, wanted: Wanted { model: MODEL, context: 4_096 }, images: false, ready: true, device: None });
+
+        assert!(tokio::time::timeout(Duration::from_millis(100), keeper.stop()).await.is_err(), "the server takes longer than that to end");
+        assert!(keeper.server.is_some(), "the child is the keeper's still");
+        keeper.stop().await;
+        assert!(keeper.server.is_none());
+        assert_eq!(std::fs::read_to_string(&ended).unwrap_or_default().trim(), "by-itself", "it ended by itself, inside its grace");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

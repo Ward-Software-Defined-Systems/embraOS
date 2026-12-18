@@ -919,6 +919,23 @@ impl Supervisor {
                     Err(e2) => crate::console::emit(&format!("[embrad] DIAG: {} could not check process status: {}", name, e2)),
                 }
             }
+            // A database that did not pass its check is not left running:
+            // its key was not proven in force, and without its key it
+            // answers every program of the machine. At boot this error
+            // halts the boot; at a later start it was logged, the process
+            // went on, and the next look took the live process for the
+            // database. Ended in place (a tick that is dropped here leaves
+            // the child the supervisor's), it stands as failed and is
+            // started and checked again under its budget.
+            if matches!(self.services[index].def.health_check, HealthCheck::Database { .. }) {
+                if let Some(child) = self.services[index].child.as_mut() {
+                    stop_one(child, &name, STOP_GRACE).await;
+                }
+                let svc = &mut self.services[index];
+                svc.child = None;
+                svc.pid = None;
+                svc.status = ServiceStatus::Failed(e.to_string());
+            }
             return Err(e);
         }
 
@@ -1499,7 +1516,7 @@ fn dump_log_tail(name: &str, lines: usize) {
     match std::fs::read_to_string(&log_path) {
         Ok(log_content) if !log_content.is_empty() => {
             crate::console::emit(&format!("[embrad] DIAG: {} log tail:", name));
-            for line in log_content.lines().rev().take(lines).collect::<Vec<_>>().into_iter().rev() {
+            for line in tail_without_tokens(&log_content, lines) {
                 crate::console::emit(&format!("  {}", line));
             }
         }
@@ -1510,6 +1527,29 @@ fn dump_log_tail(name: &str, lines: usize) {
             crate::console::emit(&format!("[embrad] DIAG: {} could not read log file {}: {}", name, log_path, log_err));
         }
     }
+}
+
+/// The last `lines` of a log as they are copied elsewhere, with what
+/// follows every `token=` taken out. The display console's log is root's
+/// alone and no tool reads it, because the launcher logs the address it
+/// loads, which carries the web console's access token; a tail of it copied
+/// as it was put that token into embrad's own log, which the intelligence's
+/// tools read, and onto both consoles.
+fn tail_without_tokens(log: &str, lines: usize) -> Vec<String> {
+    const MARK: &str = "token=";
+    let masked = |line: &str| {
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        while let Some(at) = rest.find(MARK) {
+            out.push_str(&rest[..at + MARK.len()]);
+            out.push_str("[not copied]");
+            let after = &rest[at + MARK.len()..];
+            rest = &after[after.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'))).unwrap_or(after.len())..];
+        }
+        out.push_str(rest);
+        out
+    };
+    log.lines().rev().take(lines).collect::<Vec<_>>().into_iter().rev().map(masked).collect()
 }
 
 /// Whether an HTTP response begins with a 200 status line. The substring
@@ -3547,6 +3587,80 @@ mod launch_argument_tests {
             let url = args.windows(2).find(|w| w[0] == "--wardsondb-url").map(|w| w[1].clone());
             assert_eq!(url.as_deref(), Some("https://wardsondb.localhost:8090"), "{service}");
         }
+    }
+
+    /// A log's tail is copied without what follows a `token=`. The display
+    /// console's launcher logs the address it loads, with the web console's
+    /// access token: its log is root's alone and refused to every tool. A
+    /// display console that ended at once had the tail of that log copied
+    /// into embrad's own, which the tools do read, and onto both consoles
+    /// (the second look, 2026-12-17).
+    #[test]
+    fn a_logs_tail_is_copied_without_the_tokens_it_carries() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let log = format!("first\nsecond\nLoading https://127.0.0.1:3345/embraOS?token={token}&kiosk=1\nfailed: https://127.0.0.1:3345/embraOS?kiosk=1&token={token}\ntoken={token} token={token}.\nno secret here");
+        let tail = tail_without_tokens(&log, 4);
+        assert_eq!(
+            tail,
+            [
+                "Loading https://127.0.0.1:3345/embraOS?token=[not copied]&kiosk=1",
+                "failed: https://127.0.0.1:3345/embraOS?kiosk=1&token=[not copied]",
+                "token=[not copied] token=[not copied]",
+                "no secret here",
+            ]
+        );
+        assert!(tail_without_tokens(&log, 40).iter().all(|line| !line.contains(token)));
+        assert_eq!(tail_without_tokens("a\nb\nc", 2), ["b", "c"], "the last lines, in their order");
+        // The one place a tail is copied goes through it.
+        let source = include_str!("supervisor.rs");
+        let dump = source.split("fn dump_log_tail(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("dump_log_tail's body");
+        assert!(dump.contains("tail_without_tokens(&log_content, lines)") && !dump.contains("log_content.lines()"), "{dump}");
+    }
+
+    /// A database that does not pass its check is not left running: its
+    /// key was not proven in force, and a database without its key answers
+    /// every program of the machine. At boot the failed check halts the
+    /// boot. A database started again while the OS runs failed the same
+    /// check, which was logged, and went on running: the next look found a
+    /// live process and took it for the database, for the rest of the boot
+    /// (the second look, 2026-12-17). The process is ended and the service
+    /// stands as failed, so that it is started and checked again under its
+    /// budget.
+    #[tokio::test]
+    async fn a_database_that_fails_its_check_is_ended_and_not_left_running() {
+        use embra_common::tls::test_support::{StandInDatabase, TestCa};
+        let _children = test_support::CHILDREN.lock().await;
+        let dir = std::env::temp_dir().join(format!("embrad-database-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = TestCa::new();
+        std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+        // What answers at the database's address answers a request without its key.
+        let open = StandInDatabase::start(&ca, "wardsondb.localhost", |_, _| (200, "{}".into())).await;
+        let mut sup = Supervisor::new();
+        sup.trust_dir = dir.clone();
+        sup.services.push(ServiceState {
+            def: ServiceDef {
+                name: "wardsondb".into(),
+                binary: "/bin/sh".into(),
+                args: vec!["-c".into(), "exec sleep 600".into()],
+                env: vec![],
+                health_check: HealthCheck::Database { address: open.address, timeout: Duration::from_secs(2) },
+                restart_policy: RestartPolicy::default(),
+                essential: true,
+            },
+            child: None,
+            pid: None,
+            started_at: None,
+            restart_count: 0,
+            status: ServiceStatus::Stopped,
+        });
+        let refused = sup.start_service(0).await.expect_err("its key is not in force");
+        assert!(refused.to_string().contains("its key file is not in force"), "{refused}");
+        assert!(sup.services[0].child.is_none(), "the process was ended");
+        assert!(matches!(&sup.services[0].status, ServiceStatus::Failed(why) if why.contains("its key file is not in force")), "and the service stands as failed");
+        assert!(!sup.check_service(0).await, "the next look finds no database to take for one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A database whose key is not in force (its key file fails open: one

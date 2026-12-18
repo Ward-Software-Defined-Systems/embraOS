@@ -492,12 +492,16 @@ impl Keeper {
     }
 
     /// Ends the service, if it runs: SIGTERM, then the grace every service
-    /// gets.
+    /// gets. In place: a tick that is dropped while this waits (the loop
+    /// answers a shutdown signal at once) leaves the child with the keeper,
+    /// and the shutdown's own stop gives it the rest of its grace. A child
+    /// taken out first was dropped with the tick, which kills it.
     pub(crate) async fn stop(&mut self) {
-        if let Some(mut service) = self.service.take() {
+        if let Some(service) = self.service.as_mut() {
             info!("swarm: stopping the swarm service");
             crate::supervisor::stop_one(&mut service.child, "the swarm service", crate::supervisor::STOP_GRACE).await;
         }
+        self.service = None;
     }
 
     /// Writes the status when it is not what was written last.
@@ -728,6 +732,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// The keeper stops its service in place. A tick that is dropped while
+    /// the stop waits for the service to end (a shutdown signal arrived
+    /// meanwhile) leaves the child with the keeper, and the shutdown's own
+    /// stop gives it the rest of its grace. Taken out of the keeper first,
+    /// the child was dropped with the tick and killed at once, and what
+    /// its store had not written yet was lost (the second look,
+    /// 2026-12-17).
+    #[tokio::test]
+    async fn a_stop_that_is_dropped_midway_leaves_the_service_its_grace() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let dir = std::env::temp_dir().join(format!("embrad-swarm-stop-midway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ended = dir.join("ended");
+        // A service that takes a moment to end on SIGTERM, and says that it ended by itself.
+        let script = format!("trap 'sleep 0.4; echo by-itself > {}; exit 0' TERM; echo ready; while :; do sleep 0.05; done", ended.display());
+        let mut child = Command::new("/bin/sh").arg("-c").arg(script).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(said.next_line().await.unwrap().as_deref(), Some("ready"));
+        let mut keeper = Keeper::with_paths(true, Paths::os());
+        keeper.service = Some(Service { child, ready: true });
+
+        // The tick is dropped a moment into the stop.
+        assert!(tokio::time::timeout(Duration::from_millis(100), keeper.stop()).await.is_err(), "the service takes longer than that to end");
+        assert!(keeper.service.is_some(), "the child is the keeper's still");
+        // The shutdown's own stop.
+        keeper.stop().await;
+        assert!(keeper.service.is_none());
+        assert_eq!(std::fs::read_to_string(&ended).unwrap_or_default().trim(), "by-itself", "it ended by itself, inside its grace");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With no setting, and with the setting off, nothing is started and
