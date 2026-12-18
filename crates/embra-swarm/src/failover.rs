@@ -199,6 +199,15 @@ pub fn judge_claim(ground: &Ground<'_>, author: usize, seq: u64, claim: &Claim, 
     if claim.term <= claimed_before {
         return refused(format!("its author claimed term {claimed_before} before it"));
     }
+    // Its machine's next term and no later one: a machine leads one term
+    // in every round of the order. An operator's claim rests on no member's
+    // word, and any later term its machine leads was taken: after a claim
+    // of a term near the top of the range no machine had a term to claim,
+    // and the lead could not pass again.
+    let after = claim.left.max(claimed_before);
+    if claim.term - after > order.len() as u64 {
+        return refused(format!("it names term {}, more than a round after term {after}: a machine claims its next term", claim.term));
+    }
 
     // What the claimant held: its own log to the entry before the claim,
     // and every other log as far as the claim says.

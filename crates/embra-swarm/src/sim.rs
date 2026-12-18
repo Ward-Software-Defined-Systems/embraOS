@@ -1573,6 +1573,41 @@ mod tests {
         }
     }
 
+    /// A claim names its machine's next term and no later one: a machine
+    /// leads one term in every round of the order. An operator's claim
+    /// rests on no member's word, and any later term its machine leads was
+    /// taken: a claim of a term near the top of the range held on every
+    /// machine, and no machine had a term to claim after it, so the lead
+    /// could not pass again for the rest of the epoch (the second look at
+    /// the swarm, 2026-12-17). Such a claim is refused everywhere, and the
+    /// lead passes afterwards as before.
+    #[test]
+    fn a_claim_names_its_machines_next_term_and_no_later_one() {
+        let mut world = settled_world(44, 5);
+        // The fifth machine leads terms 5, 10, 15 and so on: one near the top of the range is its to claim.
+        let far = 5 * (u64::MAX / 5 - 1);
+        let crafted = Claim { term: far, left: 1, fences: world.fences_of(4), gone: Vec::new(), by_operator: true };
+        let at = world.with(4, |member, wall, outs| member.write_unchecked(frame::CLAIM, &[], crafted.encode_to_vec(), wall, outs)).unwrap();
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.verdict(node, at).is_some())));
+        for node in 0..5 {
+            assert_eq!(refusal(&world, node, at), format!("it names term {far}, more than a round after term 1: a machine claims its next term"), "machine {node}");
+            assert_eq!(world.member(node).state().term(), 1, "machine {node}");
+        }
+        // The lead passes as before: the second machine's operator promotes it.
+        world.with(1, |member, wall, outs| member.promote(wall, outs)).unwrap();
+        assert!(world.run_until(20_000, |world| (0..5).all(|node| world.member(node).state().term() == 2)), "the second machine leads term 2");
+        assert_eq!(world.leader(), Some(1));
+
+        // A machine's next term after a claim of its own that did not hold is a whole round later, and it is taken.
+        let mut world = settled_world(45, 5);
+        let unfounded = Claim { term: 5, left: 1, fences: world.fences_of(4), gone: Vec::new(), by_operator: false };
+        let first = world.with(4, |member, wall, outs| member.write_unchecked(frame::CLAIM, &[], unfounded.encode_to_vec(), wall, outs)).unwrap();
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.verdict(node, first).is_some_and(|verdict| verdict.is_some()))), "a claim that rests on nobody's word is refused");
+        let next = Claim { term: 10, left: 1, fences: world.fences_of(4), gone: Vec::new(), by_operator: true };
+        world.with(4, |member, wall, outs| member.write_unchecked(frame::CLAIM, &[], next.encode_to_vec(), wall, outs)).unwrap();
+        assert!(world.run_until(20_000, |world| (0..5).all(|node| world.member(node).state().term() == 10)), "term 10 is its next, a round after the one it claimed before");
+    }
+
     /// A member's next pulse says the term it took: the term's leader
     /// counts a member once its pulse says the leader's term, and a pulse
     /// goes out every second. The leader's claim is settled within a few

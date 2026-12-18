@@ -318,13 +318,21 @@ impl EpochState {
             frame::REKEY => match Rekey::decode(entry.body.payload.as_slice()) {
                 Ok(rekey) => {
                     let generation = Generation { term: rekey.key_term, n: rekey.key_generation };
-                    if generation > self.generation {
+                    // The next generation and no other: this term's first,
+                    // or the one after the generation in effect, which is
+                    // what a leader writes. Any later one was taken: after
+                    // a generation at the top of the range no leader's next
+                    // one was later, and no key could follow a removal for
+                    // the rest of the epoch.
+                    let term = self.term();
+                    let next = if self.generation.term == term { Generation { term, n: self.generation.n + 1 } } else { Generation { term, n: 1 } };
+                    if generation == next {
                         self.generation = generation;
                         self.check.clone_from(&rekey.check);
                         self.rekey_owed = false;
                         Applied::Rekeyed { generation, check: rekey.check }
                     } else {
-                        Applied::Void("a key generation that is not later than the one in effect".to_string())
+                        Applied::Void("a key generation that is not the next one after the one in effect".to_string())
                     }
                 }
                 Err(e) => Applied::Void(format!("a rekey that does not read: {e}")),
@@ -633,18 +641,31 @@ mod tests {
         assert_eq!(state.verdict(&during), Verdict::Refused("the epoch's work was paused there".into()), "the verdict is of where it was written");
     }
 
-    /// A later key generation takes effect; one that is not later changes
-    /// nothing. The leader's declaration ends the epoch, and nothing is
-    /// applied after it.
+    /// The next key generation takes effect, and no other does: not the
+    /// one in effect again, not one further on in the term, and not one of
+    /// another term. Any later one was taken, and a leader's entry that
+    /// named a generation at the top of the range left no next one for any
+    /// leader after it (the second look at the swarm, 2026-12-17). The
+    /// leader's declaration ends the epoch, and nothing is applied after
+    /// it.
     #[test]
     fn a_rekey_and_the_end_are_the_leaders() {
         let mut state = EpochState::new(&sealed_of_three());
         let rekey = |n: u64| Rekey { key_term: 1, key_generation: n, check: vec![1; 8] }.encode_to_vec();
+        let void = |applied: Applied| matches!(applied, Applied::Void(why) if why == "a key generation that is not the next one after the one in effect");
+        assert!(void(state.apply(&entry_at(0, 1, 1, 0, 0, frame::REKEY, rekey(2)))), "the term's first generation is its first");
         assert_eq!(
-            state.apply(&entry_at(0, 1, 1, 0, 0, frame::REKEY, rekey(2))),
+            state.apply(&entry_at(0, 1, 1, 0, 0, frame::REKEY, rekey(1))),
+            Applied::Rekeyed { generation: Generation { term: 1, n: 1 }, check: vec![1; 8] }
+        );
+        assert!(void(state.apply(&entry_at(0, 2, 1, 1, 0, frame::REKEY, rekey(1)))), "the one in effect again");
+        assert!(void(state.apply(&entry_at(0, 2, 1, 1, 0, frame::REKEY, rekey(3)))), "one further on");
+        let far = Rekey { key_term: u64::MAX, key_generation: 1, check: vec![1; 8] }.encode_to_vec();
+        assert!(void(state.apply(&entry_at(0, 2, 1, 1, 0, frame::REKEY, far))), "one of a term at the top of the range");
+        assert_eq!(
+            state.apply(&entry_at(0, 2, 1, 1, 0, frame::REKEY, rekey(2))),
             Applied::Rekeyed { generation: Generation { term: 1, n: 2 }, check: vec![1; 8] }
         );
-        assert!(matches!(state.apply(&entry_at(0, 2, 1, 1, 0, frame::REKEY, rekey(2))), Applied::Void(_)));
         assert_eq!(state.generation(), Generation { term: 1, n: 2 });
 
         let declare = |outcome: Outcome| Declare { outcome: outcome as i32, note: "done".into() }.encode_to_vec();
