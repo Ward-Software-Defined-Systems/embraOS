@@ -453,7 +453,7 @@ fn charter_text(hub: &Hub) -> String {
                 "Epoch \"{}\" ({})\nGoal: {}\nLeader: {}\nMembers, in the order the lead passes in: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nThis instance: {}\nCharter sha256: {}\n{}",
                 shown(&view.name, 64),
                 view.epoch,
-                shown(&view.goal, super::texts::GOAL_SHOWN),
+                shown(&view.goal, super::texts::WHOLE_GOAL),
                 shown(view.name_of(view.leader()), 64),
                 names.join(", "),
                 view.bound,

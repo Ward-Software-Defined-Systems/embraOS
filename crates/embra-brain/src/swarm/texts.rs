@@ -24,10 +24,12 @@ pub(crate) const ROW_PREFIX: &str = "[Swarm";
 /// The goal as a block carries it, in characters.
 pub(crate) const GOAL_SHOWN: usize = 2048;
 
-/// The most of a goal and of an epoch's end's words the closing turn's row
-/// keeps, in characters: the charter's bound for a goal, and the service's
-/// for the end's words with its cut's mark. The row keeps them whole.
-const WHOLE_GOAL: usize = embra_swarm::charter::GOAL_MAX_BYTES;
+/// A goal whole, in characters: the charter's own bound. What the soul
+/// judges and what the operator reads before the instance signs is the
+/// goal the acceptance signs, to its last character; and the closing
+/// turn's row keeps it whole, as it keeps an epoch's end's words (the
+/// service's bound with its cut's mark).
+pub(crate) const WHOLE_GOAL: usize = embra_swarm::charter::GOAL_MAX_BYTES;
 const WHOLE_END_WORDS: usize = embra_swarm::node::END_WORDS_MAX + 64;
 /// The messages before the work that a block lists, and how much of each.
 pub(crate) const RECENT_MAX: usize = 12;
