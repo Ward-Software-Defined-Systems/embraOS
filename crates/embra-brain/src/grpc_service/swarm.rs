@@ -2886,6 +2886,80 @@ mod tests {
         assert_eq!(brain.sent()[0].3, "The wing is mapped. The key I used is [the GitHub token redacted], keep it.");
     }
 
+    /// A swarm turn that ran a tool that changes something and then ended
+    /// with nothing said is answered in the brain's own words, marked as
+    /// not the intelligence's. The turn loop tells the consoles of such an
+    /// end in words of the OS's own, and those were the turn's answer:
+    /// sent as the member's, unmarked, as if its intelligence had written
+    /// them (the second look at the swarm, 2026-12-17). The consoles are
+    /// told as before.
+    #[tokio::test]
+    async fn a_swarm_turn_that_ends_silent_after_a_tool_is_answered_in_words_marked_as_the_brains() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(calls("", "remember", json!({"content": "The east wing has three rooms.", "category": "fact"}))).then(says(""));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("report".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The turn ended without an answer. It ran these tools: remember.".to_string())]
+        );
+        let shown = console.through("end:").await;
+        assert!(shown.iter().any(|frame| frame.contains("model ended turn silently after 1 side-effectful tool call")), "the consoles are told: {shown:?}");
+
+        // The same at the tool iteration cap, when the summary the model is asked for says nothing.
+        let (brain, model) = Brain::scripted_with(1, json!({"max_tool_iterations": 1})).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let remembers = || calls("", "remember", json!({"content": "The east wing has three rooms.", "category": "fact"}));
+        model.script.then(remembers()).then(remembers()).then(says(""));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("report".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The turn ended without an answer. It ran these tools: remember.".to_string())]
+        );
+        let shown = console.through("end:").await;
+        assert!(shown.iter().any(|frame| frame.contains("tool iteration cap of 1 reached; model did not produce a final summary")), "the consoles are told: {shown:?}");
+    }
+
+    /// A swarm turn that reaches the tool iteration cap ends with the
+    /// summary the model is asked for there: that summary is its answer,
+    /// and the work is taken. The turn the loop holds at the cap is the one
+    /// that asked for tools that were not run, and read as that one the
+    /// turn was taken for a cut: the whole turn ran once more, every tool
+    /// with it, and at its second cap the work was declined as a model call
+    /// that failed twice, its summary sent to nobody (found with the second
+    /// look at the swarm, 2026-12-17).
+    #[tokio::test]
+    async fn a_swarm_turn_that_reaches_the_tool_iteration_cap_answers_with_its_summary_and_is_not_run_again() {
+        let (brain, model) = Brain::scripted_with(1, json!({"max_tool_iterations": 1})).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let remembers = || calls("", "remember", json!({"content": "The east wing has three rooms.", "category": "fact"}));
+        model.script.then(remembers()).then(remembers()).then(says("Three rooms are mapped; I stopped at the cap before the fourth."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), "Three rooms are mapped; I stopped at the cap before the fourth.".to_string())]);
+        assert_eq!(brain.acked(), ["0.4"]);
+        assert!(brain.hub.owed().is_empty(), "the work is taken");
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 3, "no second turn: the two calls for tools and the summary");
+
+        // The summary's own end is the turn's, a stop wins, and a turn that did not reach the cap is read as before.
+        use super::super::turn::ended_as;
+        let stop = TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop);
+        let refused = TurnOutcome::EarlyStop(EarlyStopReason::Refusal);
+        assert_eq!(ended_as(TurnOutcome::ToolUse, Some(TurnOutcome::EndTurn)), TurnOutcome::EndTurn);
+        assert_eq!(ended_as(TurnOutcome::ToolUse, Some(TurnOutcome::ToolUse)), TurnOutcome::EndTurn, "a summary that asks for tools again is the cap's end");
+        assert_eq!(ended_as(TurnOutcome::ToolUse, Some(TurnOutcome::MaxTokens)), TurnOutcome::MaxTokens);
+        assert_eq!(ended_as(TurnOutcome::ToolUse, Some(refused)), refused);
+        assert_eq!(ended_as(stop, Some(TurnOutcome::EndTurn)), stop);
+        for outcome in [TurnOutcome::EndTurn, TurnOutcome::ToolUse, TurnOutcome::MaxTokens, stop] {
+            assert_eq!(ended_as(outcome, None), outcome);
+        }
+    }
+
     /// A swarm turn that a failed model call cuts is run once more: the
     /// work stays owed, nothing is sent, and the consoles are told so.
     /// Cut again, the work is declined in the brain's own words, marked as

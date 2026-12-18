@@ -917,6 +917,15 @@ async fn run_request(
             // `[SESSION_DELETE_READY]` the model wrote in an earlier
             // iteration must never delete a session.
             let mut last_response_text: String;
+            // The model's own text of this turn, taken at the moment the OS
+            // wrote the turn's last words itself (a silent end, said to the
+            // consoles in the OS's words): a swarm turn's answer is the
+            // intelligence's, and never those words.
+            let mut the_models_own: Option<String> = None;
+            // How the summary ended that the model is asked for at the tool
+            // iteration cap, and the provider's word for it: that call is
+            // the turn's last, and nothing was cut ([`ended_as`]).
+            let mut summary: Option<(TurnOutcome, Option<String>)> = None;
             // Transcript accumulator — every iteration's operator-visible
             // text, not just the last (multi-tool turns previously
             // persisted only the final segment; narration the operator
@@ -1057,6 +1066,7 @@ async fn run_request(
                                     }))
                                     .await;
                                 undelivered = Some(diagnostic.clone());
+                                the_models_own = Some(persisted_segments.joined());
                                 last_response_text = diagnostic;
                                 persisted_segments.push(&last_response_text);
                                 warn!(
@@ -1160,6 +1170,7 @@ async fn run_request(
                                 break;
                             }
                             let final_text = turn_text(&final_turn);
+                            summary = Some((final_turn.outcome, final_turn.stop_details.as_ref().and_then(|details| details.category.clone())));
                             let stopped_in_stream = final_turn.outcome
                                 == TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop);
                             reasoning_segments.push(&turn_reasoning(&final_turn));
@@ -1188,6 +1199,7 @@ async fn run_request(
                                         ),
                                     }))
                                     .await;
+                                the_models_own = Some(persisted_segments.joined());
                                 persisted_segments.push(&fallback);
                                 undelivered = Some(fallback.clone());
                                 last_response_text = fallback;
@@ -1776,9 +1788,16 @@ async fn run_request(
             // what its answer is, and what the intelligence sent itself.
             if let Some(job) = job {
                 job.ended(super::swarm::Report {
-                    outcome: current_turn.outcome,
-                    category: current_turn.stop_details.as_ref().and_then(|details| details.category.clone()),
-                    answer: if last_response_text.trim().is_empty() { persisted_segments.joined() } else { last_response_text.clone() },
+                    outcome: ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)),
+                    category: match summary {
+                        Some((_, category)) => category,
+                        None => current_turn.stop_details.as_ref().and_then(|details| details.category.clone()),
+                    },
+                    answer: match the_models_own {
+                        Some(own) => own,
+                        None if last_response_text.trim().is_empty() => persisted_segments.joined(),
+                        None => last_response_text.clone(),
+                    },
                     tools: tool_names_in_turn.clone(),
                     saved: on_the_hub.was_saved(),
                     sent: swarm.sent_in_turn(),
@@ -2814,6 +2833,22 @@ fn goes_on(turn: &AssistantTurn) -> bool {
 /// closed before it said why the model stopped (a parser's `StreamEnded`).
 /// Either way the reply is not known to be whole, and the call can be sent
 /// again.
+/// How a turn ended, for the runner of a swarm turn. At the tool iteration
+/// cap the turn's last call is the summary the model was asked for
+/// (`summary`, how that call ended), while the turn the loop holds is the
+/// one that asked for the tools that were not run: read as that one, a
+/// swarm turn that reached the cap was taken for a cut, run once more with
+/// every tool it had run, and then declined as a failed model call, and its
+/// summary went to nobody. A summary that asks for tools again is the cap's
+/// end all the same. A stop wins: the loop wrote it into `current` itself.
+pub(super) fn ended_as(current: TurnOutcome, summary: Option<TurnOutcome>) -> TurnOutcome {
+    match (current, summary) {
+        (TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop), _) | (_, None) => current,
+        (_, Some(TurnOutcome::ToolUse | TurnOutcome::Pause)) => TurnOutcome::EndTurn,
+        (_, Some(summary)) => summary,
+    }
+}
+
 pub(super) fn is_cut(turn: &AssistantTurn) -> bool {
     matches!(
         turn.outcome,
