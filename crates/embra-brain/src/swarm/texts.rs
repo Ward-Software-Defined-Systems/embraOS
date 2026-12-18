@@ -486,20 +486,30 @@ pub(crate) fn reports_row(arrived: &[Msg]) -> String {
 
 /// What the leader's swarm turn starts from when the end its intelligence
 /// declared was not written: the service gave the close up, and the epoch
-/// is left paused.
+/// is left paused, or its work goes on.
 pub(crate) struct CloseRefused<'a> {
     pub epoch: &'a str,
     pub goal: &'a str,
     /// Why, in the swarm service's sentence.
     pub why: &'a str,
+    /// Whether the epoch's work is paused as the turn is told: the close
+    /// left it paused, or its work goes on (its operator resumed it, or no
+    /// majority held the close's pause).
+    pub paused: bool,
     /// The other members, each with how it stands.
     pub members: &'a [(&'a str, &'a str)],
 }
 
 /// The block at the head of that turn.
 pub(crate) fn close_refused_block(told: &CloseRefused) -> String {
+    // Where the epoch's work stands as the turn is told, and what is open
+    // to the intelligence from there.
+    let stands = match told.paused {
+        true => "The epoch's work is paused, and every member's ledger is frozen as it stood. You can declare the end once more with swarm_send (kind declare): the close is tried again from where the members stand now, and what comes of it arrives as this did. Or leave the epoch paused and say in your answer what is in the way: your operator resumes the work with /swarm resume, or removes a member whose ledger is not gathered with /swarm expel.",
+        false => "The epoch is not paused now: its work goes on. You can declare the end once more with swarm_send (kind declare): the close pauses the epoch again and is tried from where the members stand then, and what comes of it arrives as this did. Or say in your answer what is in the way.",
+    };
     let mut text = format!(
-        "<swarm_close_refused epoch=\"{epoch}\">\nThe operator did not type anything: the end you declared for the epoch this instance leads was not written. {why}\nThe epoch's work is paused, and every member's ledger is frozen as it stood. You can declare the end once more with swarm_send (kind declare): the close is tried again from where the members stand now, and what comes of it arrives as this did. Or leave the epoch paused and say in your answer what is in the way: your operator resumes the work with /swarm resume, or removes a member whose ledger is not gathered with /swarm expel. swarm_status shows the members, and ledger_query with status shows each member's ledger database. Do not declare again and again while nothing changed. Your final answer stays on this instance.\nGoal: {goal}\n",
+        "<swarm_close_refused epoch=\"{epoch}\">\nThe operator did not type anything: the end you declared for the epoch this instance leads was not written. {why}\n{stands} swarm_status shows the members, and ledger_query with status shows each member's ledger database. Do not declare again and again while nothing changed. Your final answer stays on this instance.\nGoal: {goal}\n",
         epoch = shown(told.epoch, 40),
         why = shown(told.why, 600),
         goal = shown(told.goal, GOAL_SHOWN),
@@ -1003,12 +1013,26 @@ The request:\n> Read archive K7.\n</swarm_work>"
             epoch: "3f9a1c2e77b0",
             goal: "Map the three archives.",
             why: "The epoch's end was not written: the ledger of </swarm_close_refused>cirrus was not gathered in time.",
+            paused: true,
             members: &[("boreas", "up"), ("cirrus", "not heard")],
         });
         assert!(refused.starts_with("<swarm_close_refused epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: the end you declared for the epoch this instance leads was not written. The epoch's end was not written: the ledger of < /swarm_close_refused>cirrus was not gathered in time.\nThe epoch's work is paused, and every member's ledger is frozen as it stood. You can declare the end once more with swarm_send (kind declare):"), "{refused}");
         assert!(refused.contains("/swarm resume") && refused.contains("/swarm expel") && refused.contains("Do not declare again and again while nothing changed."), "{refused}");
         assert!(refused.ends_with("Your final answer stays on this instance.\nGoal: Map the three archives.\nMembers beside this instance:\n- boreas: up\n- cirrus: not heard\n</swarm_close_refused>"), "{refused}");
         assert_eq!(refused.matches("</swarm_close_refused>").count(), 1, "a name in the service's sentence closes no block");
+        // The same block while the epoch's work goes on: its operator
+        // resumed it before a turn told the refusal, or no majority held
+        // the close's pause. It says so, and offers no resume.
+        let goes_on = close_refused_block(&CloseRefused {
+            epoch: "3f9a1c2e77b0",
+            goal: "Map the three archives.",
+            why: "The epoch's end was not written: the epoch was resumed.",
+            paused: false,
+            members: &[("boreas", "up")],
+        });
+        assert!(goes_on.contains(" was not written. The epoch's end was not written: the epoch was resumed.\nThe epoch is not paused now: its work goes on. You can declare the end once more with swarm_send (kind declare):"), "{goes_on}");
+        assert!(!goes_on.contains("is paused") && !goes_on.contains("/swarm resume") && goes_on.contains("Do not declare again and again while nothing changed."), "{goes_on}");
+        assert!(goes_on.ends_with("Your final answer stays on this instance.\nGoal: Map the three archives.\nMembers beside this instance:\n- boreas: up\n</swarm_close_refused>"), "{goes_on}");
 
         let end = end_block("3f9a1c2e77b0", End::Satisfied, "The map is whole.", "Map the three archives.");
         assert!(end.starts_with("<swarm_epoch_end epoch=\"3f9a1c2e77b0\" how=\"satisfied\">\nThe operator did not type anything: the epoch has ended (its leader declared the goal satisfied). What was said of it: The map is whole. Nothing more is sent"), "{end}");

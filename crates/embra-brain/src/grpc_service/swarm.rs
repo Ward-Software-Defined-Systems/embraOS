@@ -997,8 +997,9 @@ enum Work {
     /// turn's block lists, oldest first. `later` more wait for the next.
     Task { arrival: Arrival, beside: Vec<Arrival>, later: usize },
     /// The leader's turn when the end its intelligence declared was not
-    /// written: why, in the service's sentence. The epoch is paused.
-    CloseRefused { why: String },
+    /// written: which refusal (`Hub::close_refused`), and why, in the
+    /// service's sentence. The epoch is paused, or its work goes on.
+    CloseRefused { which: u64, why: String },
 }
 
 impl Work {
@@ -1324,9 +1325,12 @@ impl Runner {
         let to_close = matches!(&standing, Standing::Ended(place) if !self.closed.contains(&place.epoch));
         // The end this instance's intelligence declared was not written:
         // the consoles are told once, and the intelligence in a turn of
-        // its own, in the epoch the close left paused.
+        // its own, whether the close left the epoch paused or its work
+        // goes on (its operator resumed it, or no majority held the
+        // pause). While its operator holds this instance's swarm turns,
+        // that turn waits: there is no place for it below.
         let refused = match &standing {
-            Standing::Paused(..) => hub.close_refused(),
+            Standing::Paused(..) | Standing::Running(_) => hub.close_refused(),
             _ => None,
         };
         match &refused {
@@ -1346,10 +1350,10 @@ impl Runner {
             }
             self.stalled = None;
         }
-        // The intelligence is told of a refused close in the epoch's
-        // session, where the consoles stay while the leader's epoch is
-        // paused; the brain is not seated then, and takes no work.
-        if let (Some((which, why)), Standing::Paused(place, _)) = (&refused, &standing) {
+        // In a paused epoch the intelligence is told of a refused close in
+        // the epoch's session, where the consoles stay while the leader's
+        // epoch is paused; the brain is not seated then, and takes no work.
+        if let (Some((which, why)), Standing::Paused(place, Pause::Epoch)) = (&refused, &standing) {
             let place = place.clone();
             self.keep_for(Some(&place.epoch));
             return self.tell_the_refusal(&place, *which, why.clone()).await;
@@ -1376,7 +1380,15 @@ impl Runner {
             return if self.unsent.is_empty() { Next::Again } else { Next::At(tokio::time::Instant::now() + self.look_again) };
         }
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
-        let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
+        // In an epoch whose work goes on, a refused close is the leader's
+        // next turn, before the work that is owed.
+        let work = match refused {
+            Some((which, why)) => Work::CloseRefused { which, why },
+            None => {
+                let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
+                work
+            }
+        };
         // A console that was asked something is answered first: its next
         // message is that answer, and a provider's setup is not run across.
         let ctx = &self.ctx;
@@ -1463,7 +1475,7 @@ impl Runner {
             Ok((session, true)) => session,
             // No turn of the epoch ran here: there is no session to tell it in.
             Ok((_, false)) => {
-                hub.close_refused_told();
+                hub.close_refused_told(which);
                 return Next::Again;
             }
             Err(why) => {
@@ -1502,7 +1514,7 @@ impl Runner {
             return Next::Again;
         }
         let seat = Seat { epoch: place.epoch.clone(), session };
-        self.run_one(place, &seat, Work::CloseRefused { why }, &cfg).await;
+        self.run_one(place, &seat, Work::CloseRefused { which, why }, &cfg).await;
         drop(pass);
         Next::Again
     }
@@ -1585,7 +1597,7 @@ impl Runner {
                     let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
                     (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal))
                 }
-                Work::CloseRefused { why } => {
+                Work::CloseRefused { why, .. } => {
                     let members: Vec<(String, &str)> = view
                         .members
                         .iter()
@@ -1593,7 +1605,7 @@ impl Runner {
                         .map(|row| (row.name.clone(), if row.link() == wire::MemberLink::Up { "up" } else { "not heard" }))
                         .collect();
                     let members: Vec<(&str, &str)> = members.iter().map(|(name, state)| (name.as_str(), *state)).collect();
-                    let block = texts::close_refused_block(&texts::CloseRefused { epoch: &place.epoch, goal: &epoch.goal, why, members: &members });
+                    let block = texts::close_refused_block(&texts::CloseRefused { epoch: &place.epoch, goal: &epoch.goal, why, paused: view.phase == wire::Phase::Paused, members: &members });
                     (block, texts::close_refused_row(&place.epoch), key_of(work, &epoch.goal))
                 }
             };
@@ -1722,12 +1734,12 @@ impl Runner {
                     self.tries.remove(&MsgId { author: u32::MAX, seq: term });
                 }
             }
-            Work::CloseRefused { .. } => {
+            Work::CloseRefused { which, .. } => {
                 // Told once: after the second try whatever became of the
                 // turn, as the consoles were told when it was refused.
                 let again = report.is_none() || matches!(verdict, Verdict::Again | Verdict::RollOver);
                 if !again || attempt > 1 {
-                    hub.close_refused_told();
+                    hub.close_refused_told(which);
                     self.tries.remove(&MsgId { author: u32::MAX, seq: u64::MAX });
                 }
             }
@@ -3607,6 +3619,88 @@ mod tests {
         member.hub.told(refused(1, 20, WHY));
         assert_eq!(members_runner.step().await, Next::Wait);
         assert!(members_model.asked().await.is_empty() && notices(&mut member).is_empty());
+    }
+
+    /// A refusal the epoch's work goes on past is told all the same: the
+    /// operator resumed the epoch before a turn told it, or no majority
+    /// held the close's pause, and the intelligence would believe the end
+    /// it declared was written. The consoles are told once, also while the
+    /// operator holds this instance's swarm turns; the intelligence in a
+    /// turn of its own once the turns run, before the work that is owed,
+    /// in a block that says the epoch is not paused. A refusal that comes
+    /// while that turn runs (the intelligence declared again in it) is the
+    /// next one told, not lost with the turn that told the one before.
+    #[tokio::test]
+    async fn a_close_refused_while_the_epochs_work_goes_on_is_told_before_the_work() {
+        const WHY: &str = "The epoch's end was not written: the ledger of cirrus was not gathered in time. The epoch stays paused: end it again, or resume it.";
+        const AGAIN: &str = "The epoch's end was not written: this instance counted no majority of the members in time. The epoch is not paused: its work goes on.";
+        let line = |seq: u64, phase: wire::Phase, why: &str| {
+            let mut said = running(0);
+            said.seq = seq;
+            said.phase = phase as i32;
+            said.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { refused: why.to_string(), ..Default::default() });
+            wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) }
+        };
+        let notices = |brain: &mut Brain| brain.on_the_bus().into_iter().filter(|word| word.starts_with("notice:")).collect::<Vec<_>>();
+
+        let (mut brain, model) = Brain::scripted(0).await;
+        let mut runner = brain.runner();
+        runner.stall_retry = Duration::ZERO;
+        model.script.then(says("I asked each member for its part."));
+        assert_eq!(runner.step().await, Next::Again);
+        brain.on_the_bus();
+        // The close was refused, and the operator resumed the epoch before a
+        // turn told it; a member's report waits for the leader meanwhile.
+        brain.hub.told(line(20, wire::Phase::Paused, WHY));
+        brain.hub.told(line(21, wire::Phase::Running, WHY));
+        brain.hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
+        // The operator holds this instance's swarm turns: the consoles are
+        // told, and no turn runs.
+        brain.hub.set_paused_here(true);
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(notices(&mut brain), [format!("notice:{WHY}")]);
+        assert_eq!(model.asked().await.len(), 1);
+        brain.hub.set_paused_here(false);
+        brain.settle().await;
+        model.script.then(says("The end was not written. The work goes on, and I declare it again once the map is whole."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[1], "user");
+        assert!(
+            told.starts_with("<swarm_close_refused epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: the end you declared for the epoch this instance leads was not written. The epoch's end was not written: the ledger of cirrus was not gathered in time."),
+            "{told}"
+        );
+        assert!(told.contains("\nThe epoch is not paused now: its work goes on.") && !told.contains("The epoch's work is paused"), "{told}");
+        assert_eq!(brain.saved(SESSION).await[2], row("user", "[Swarm epoch 3f9a1c2e77b0 was not ended]"));
+        assert!(notices(&mut brain).is_empty(), "the consoles were told once");
+        assert!(brain.acked().is_empty(), "the report waits for the next turn");
+        // The work that was owed comes next, and then nothing more.
+        model.script.then(says("One list is in."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(last_of(&model.asked().await[2], "user").starts_with("<swarm_reports epoch=\"3f9a1c2e77b0\">"));
+        assert_eq!(brain.acked(), ["1.2"]);
+        assert_eq!(runner.step().await, Next::Wait);
+
+        // Another close is refused. The turn that tells it declares the end
+        // again, and that close is refused before the turn ends.
+        brain.hub.told(line(30, wire::Phase::Running, ""));
+        brain.hub.told(line(31, wire::Phase::Running, WHY));
+        let hub = brain.hub.clone();
+        model.script.then(calls("", "swarm_send", json!({"kind": "declare", "body": "satisfied: the map is whole"}))).then_after(
+            move || {
+                hub.told(line(32, wire::Phase::Running, ""));
+                hub.told(line(33, wire::Phase::Running, AGAIN));
+            },
+            says("I declared the end once more."),
+        );
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(notices(&mut brain), [format!("notice:{WHY}")]);
+        model.script.then(says("No majority is heard: I wait for the members."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(&model.asked().await[5], "user");
+        assert!(told.contains(&format!("was not written. {AGAIN}\nThe epoch is not paused now")), "{told}");
+        assert_eq!(notices(&mut brain), [format!("notice:{AGAIN}")]);
+        assert_eq!(runner.step().await, Next::Wait);
     }
 
     /// A leader in whose epoch no turn ran here has no session of it to

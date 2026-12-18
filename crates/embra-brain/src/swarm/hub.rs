@@ -551,10 +551,13 @@ impl Hub {
 
     /// The service's line of the epoch says why a close was refused, at
     /// the instance that leads. A sentence that is new is kept for its
-    /// intelligence; one the line says no more (another close began) is
-    /// told no more. It is told while the epoch stays paused: once its
-    /// work goes on, its operator's resume answered it. The line keeps the
-    /// sentence after a resume, and it is no new refusal then.
+    /// intelligence until a turn told it, whether the epoch's work is
+    /// paused or goes on: no majority may have held the close's pause,
+    /// and an operator's resume before the turn would leave the
+    /// intelligence believing the end it declared was written. One the
+    /// line says no more (another close began) is told no more, and
+    /// neither is one of an epoch that ended. The line keeps the sentence
+    /// after a resume, and it is no new refusal then.
     fn note_close(inner: &mut Inner) {
         let Some(view) = &inner.view else { return };
         let said = match view.role() {
@@ -571,7 +574,7 @@ impl Hub {
             };
             inner.close_refused_said = said;
         }
-        if view.phase != wire::Phase::Paused {
+        if !matches!(view.phase, wire::Phase::Paused | wire::Phase::Running | wire::Phase::Suspended) {
             inner.close_refused = None;
         }
     }
@@ -582,9 +585,14 @@ impl Hub {
         self.lock().close_refused.clone()
     }
 
-    /// A turn told the intelligence of the refused close.
-    pub(crate) fn close_refused_told(&self) {
-        self.lock().close_refused = None;
+    /// A turn told the intelligence of the refused close `which`. One that
+    /// came while the turn ran (the intelligence declared again in it) is
+    /// still to be told.
+    pub(crate) fn close_refused_told(&self, which: u64) {
+        let mut inner = self.lock();
+        if inner.close_refused.as_ref().is_some_and(|(kept, _)| *kept == which) {
+            inner.close_refused = None;
+        }
     }
 
     /// The service's word, read under the lock.
@@ -1488,9 +1496,10 @@ mod tests {
 
     /// A close that was refused is kept for the leader's intelligence
     /// from the moment the service's line of the epoch says why, until a
-    /// turn told it. The line's same word again is the same refusal; the
-    /// word gone and said again is another; a word the line says no more
-    /// is told no more. A member keeps none.
+    /// turn told it, whether the epoch's work is paused or goes on. The
+    /// line's same word again is the same refusal; the word gone and said
+    /// again is another; a word the line says no more is told no more, and
+    /// neither is one of an epoch that ended. A member keeps none.
     #[test]
     fn a_refused_close_is_kept_for_the_leaders_intelligence_until_it_is_told() {
         let said = |me: u32, seq: u64, why: &str| {
@@ -1506,7 +1515,7 @@ mod tests {
         assert_eq!(hub.close_refused(), Some((1, "The end was not written: a.".to_string())));
         hub.told(said(0, 12, "The end was not written: a."));
         assert_eq!(hub.close_refused().map(|(which, _)| which), Some(1), "the same word is the same refusal");
-        hub.close_refused_told();
+        hub.close_refused_told(1);
         assert_eq!(hub.close_refused(), None);
         hub.told(said(0, 13, "The end was not written: a."));
         assert_eq!(hub.close_refused(), None, "told, and still the line's word: nothing new");
@@ -1518,8 +1527,10 @@ mod tests {
         hub.told(said(0, 16, "The end was not written: b."));
         assert_eq!(hub.close_refused(), Some((3, "The end was not written: b.".to_string())));
         // The operator resumes the epoch before a turn told the refusal:
-        // the resume answered it. The line still says the sentence, and a
-        // pause of the operator's later is no new refusal.
+        // it is told all the same, in the epoch whose work goes on (its
+        // intelligence would believe the end it declared was written).
+        // Told, the line still says the sentence, and a pause of the
+        // operator's later is no new refusal.
         let resumed = |seq: u64| {
             let mut snapshot = running(0);
             snapshot.seq = seq;
@@ -1527,7 +1538,9 @@ mod tests {
             wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) }
         };
         hub.told(resumed(17));
-        assert_eq!(hub.close_refused(), None, "the work goes on: nothing to tell");
+        assert_eq!(hub.close_refused(), Some((3, "The end was not written: b.".to_string())), "the work goes on: told all the same");
+        hub.close_refused_told(3);
+        assert_eq!(hub.close_refused(), None);
         hub.told(said(0, 18, "The end was not written: b."));
         assert_eq!(hub.close_refused(), None, "paused again by the operator: the same sentence is no new refusal");
         // A change of the epoch's line carries it as a snapshot does.
@@ -1535,6 +1548,17 @@ mod tests {
         epoch.ledger = Some(wire::LedgerInfo { refused: "The end was not written: c.".into(), ..Default::default() });
         hub.told(event(40, Change::Epoch(wire::EpochChange { phase: wire::Phase::Paused as i32, this: running(0).this, epoch: Some(epoch), charter: Vec::new(), note: String::new() })));
         assert_eq!(hub.close_refused(), Some((4, "The end was not written: c.".to_string())));
+        // A turn that told an earlier refusal leaves a later one, which
+        // came while it ran, to be told.
+        hub.close_refused_told(3);
+        assert_eq!(hub.close_refused(), Some((4, "The end was not written: c.".to_string())), "told the third, the fourth is still to tell");
+        // An epoch that ended has no refusal to tell.
+        let mut ended = running(0);
+        ended.seq = 41;
+        ended.phase = wire::Phase::Ended as i32;
+        ended.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { refused: "The end was not written: c.".to_string(), ..Default::default() });
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(ended)) });
+        assert_eq!(hub.close_refused(), None, "the epoch ended: nothing to tell");
 
         let (member, _link) = hub_in_epoch(1);
         member.told(said(1, 11, "The end was not written: a."));

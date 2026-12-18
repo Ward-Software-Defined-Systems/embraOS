@@ -244,10 +244,32 @@ pub struct LedgerEpoch {
 /// ledger.
 pub const CLOSING: &str = "The epoch's work pauses and its ledger is closed first: the epoch ends once the members' ledgers are gathered and a majority holds the end.";
 
+/// What the epoch's work does while the leader's pause waits for a
+/// majority, said after why its close was refused.
+const PAUSE_WAITS: &str = "The pause it wrote is not held by a majority yet: the epoch's work goes on, and once a majority holds the pause the epoch stays paused: end it again then, or resume it.";
+
+/// Where the epoch's pause stands when its close is given up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseStands {
+    /// The epoch is paused.
+    Holds,
+    /// The leader's pause is written, and no majority holds it yet.
+    Waits,
+    /// The epoch is not paused, and no pause of the leader's waits.
+    No,
+}
+
 /// Why the epoch's end was not written, in a sentence for the operator and
-/// the leader's intelligence.
-fn close_refused(why: &CloseFault, name: impl Fn(usize) -> String) -> String {
-    let stays = "The epoch stays paused: end it again, or resume it.";
+/// the leader's intelligence, with where the epoch's work stands: paused,
+/// going on until a majority holds the leader's pause, or going on. A
+/// leader that stopped hearing a majority as the end was declared wrote a
+/// pause that no majority holds: the epoch is not paused then.
+fn close_refused(why: &CloseFault, pause: PauseStands, name: impl Fn(usize) -> String) -> String {
+    let stays = match pause {
+        PauseStands::Holds => "The epoch stays paused: end it again, or resume it.",
+        PauseStands::Waits => PAUSE_WAITS,
+        PauseStands::No => "The epoch is not paused: its work goes on.",
+    };
     match why {
         CloseFault::NotLeading => "The epoch's end was not written: this instance leads no longer.".to_string(),
         CloseFault::Resumed => "The epoch's end was not written: the epoch was resumed.".to_string(),
@@ -1231,8 +1253,13 @@ impl Node {
             }
             Event::CloseRefused(why) => {
                 if let Some(run) = &mut self.run {
+                    let pause = match (run.member.state().paused_at(), run.member.pause_waits()) {
+                        (Some(_), _) => PauseStands::Holds,
+                        (None, true) => PauseStands::Waits,
+                        (None, false) => PauseStands::No,
+                    };
                     let view = &run.member.sealed().view;
-                    run.close_refused = close_refused(&why, |member| view.name(member).to_string());
+                    run.close_refused = close_refused(&why, pause, |member| view.name(member).to_string());
                 }
             }
             // What the rows and the epoch's line say: told by what changed.
@@ -2719,18 +2746,54 @@ mod tests {
             assert_eq!(town.snapshot(machine).epoch.unwrap().end(), Outcome::Voided);
         }
 
-        // The other reasons, in the words the line says them in.
+        // The other reasons, in the words the line says them in, with where
+        // the epoch's work stands: paused, going on until a majority holds
+        // the leader's pause, or going on with no pause of its waiting.
         let name = |member: usize| NAMES[member].to_string();
-        assert_eq!(close_refused(&CloseFault::NotLeading, name), "The epoch's end was not written: this instance leads no longer.");
-        assert_eq!(close_refused(&CloseFault::Resumed, name), "The epoch's end was not written: the epoch was resumed.");
+        assert_eq!(close_refused(&CloseFault::NotLeading, PauseStands::Holds, name), "The epoch's end was not written: this instance leads no longer.");
+        assert_eq!(close_refused(&CloseFault::Resumed, PauseStands::No, name), "The epoch's end was not written: the epoch was resumed.");
         assert_eq!(
-            close_refused(&CloseFault::NoMajority, name),
+            close_refused(&CloseFault::NoMajority, PauseStands::Holds, name),
             "The epoch's end was not written: this instance counted no majority of the members in time. The epoch stays paused: end it again, or resume it."
         );
         assert_eq!(
-            close_refused(&CloseFault::Waits(vec![1, 2]), name),
+            close_refused(&CloseFault::NoMajority, PauseStands::Waits, name),
+            "The epoch's end was not written: this instance counted no majority of the members in time. The pause it wrote is not held by a majority yet: the epoch's work goes on, and once a majority holds the pause the epoch stays paused: end it again then, or resume it."
+        );
+        assert_eq!(
+            close_refused(&CloseFault::NoMajority, PauseStands::No, name),
+            "The epoch's end was not written: this instance counted no majority of the members in time. The epoch is not paused: its work goes on."
+        );
+        assert_eq!(
+            close_refused(&CloseFault::Waits(vec![1, 2]), PauseStands::Holds, name),
             format!("The epoch's end was not written: the ledger of {}, {} was not gathered in time. The epoch stays paused: end it again, or resume it.", NAMES[1], NAMES[2])
         );
+    }
+
+    /// A leader that stops hearing a majority as its end is declared
+    /// writes a pause no majority holds: past the lease the line says the
+    /// close was refused and that the epoch's work goes on, never that it
+    /// stays paused (it is not paused). Once the members are back and hold
+    /// the pause, the epoch is paused, as the line said it would be.
+    #[test]
+    fn a_close_whose_pause_no_majority_holds_says_the_epochs_work_goes_on() {
+        let _ledgers = WithLedgers::on();
+        let line = |town: &Town| town.snapshot(0).epoch.unwrap().ledger.unwrap();
+        let end = || Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Done.".into(), ..Default::default() });
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        town.stop(1);
+        town.stop(2);
+        assert_eq!(town.control(0, end()).unwrap().0, CLOSING);
+        town.run(crate::time::LEASE_MS + 1_000);
+        let refused = format!("The epoch's end was not written: this instance counted no majority of the members in time. {PAUSE_WAITS}");
+        assert_eq!(line(&town).refused, refused);
+        assert!(!line(&town).closing && !town.snapshot(0).epoch.unwrap().paused, "the epoch is not paused");
+        town.start(1);
+        town.start(2);
+        town.run(20_000);
+        assert!(town.snapshot(0).epoch.unwrap().paused, "the pause holds once a majority holds it");
+        assert_eq!(line(&town).refused, refused, "the line keeps its sentence");
     }
 
     /// The words an operator declines an invitation with reach the

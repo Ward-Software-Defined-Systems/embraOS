@@ -761,6 +761,12 @@ impl Member {
         self.leader_held
     }
 
+    /// Whether a pause this leader wrote waits for a majority to hold it:
+    /// the epoch is not paused before one does.
+    pub fn pause_waits(&self) -> bool {
+        self.pending_of_mine(frame::PAUSE)
+    }
+
     /// The key generation datagrams are sealed with here, when one is held.
     pub fn sealing(&self) -> Option<Generation> {
         self.sealing
