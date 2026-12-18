@@ -1966,6 +1966,76 @@ mod tests {
         assert!(world.run_until(5_000, |world| world.member(1).hears(2, world.time())), "met over a link, it is heard");
     }
 
+    /// A member that holds the epoch's key moves no other member's replay
+    /// window and keeps no member heard that is gone. Every holder of a
+    /// generation's key derives every member's key of it, so it can seal
+    /// a message another member signed again, under a counter of its
+    /// choosing. One old pulse or entry sealed so with a counter at the
+    /// top of the range was taken, and every later datagram of that
+    /// member's start was refused there as seen before; and with the
+    /// pulses of two starts of a leader that was started again, sealed
+    /// again by turns, each replaced the other as that leader's newest
+    /// word, so that a leader that had stopped was heard for as long as
+    /// they came and nobody found it gone (the second look at the swarm,
+    /// 2026-12-17). A message the bus brought before, or one of a start
+    /// before the member's newest, moves nothing.
+    #[test]
+    fn a_holder_of_the_key_moves_no_other_members_window_and_keeps_no_member_heard() {
+        // What the leader sealed while `ms` went by: a pulse and an entry of it, as the third machine holds them.
+        fn of_the_leader(world: &mut World, ms: u64) -> (Vec<u8>, Vec<u8>) {
+            world.datagrams.clear();
+            world.record = true;
+            world.send(0, frame::FINDING, &[], b"a finding of the leader's").unwrap();
+            world.run(ms);
+            world.record = false;
+            let mut found = (None, None);
+            for (from, bytes) in world.datagrams.iter().filter(|(from, _)| *from == 0) {
+                let _ = from;
+                match world.member(2).sealed_again(bytes, 0) {
+                    Some((_, true)) => found.0 = Some(bytes.clone()),
+                    Some((_, false)) => found.1 = Some(bytes.clone()),
+                    None => {}
+                }
+            }
+            (found.0.expect("a pulse of the leader's"), found.1.expect("an entry of the leader's"))
+        }
+        let mut world = settled_world(42, 3);
+        world.run(3_000);
+        let (first_pulse, first_entry) = of_the_leader(&mut world, 2_500);
+
+        // An old pulse and an old entry, sealed again far ahead: neither is taken, and the leader's own datagrams still are.
+        let top = u64::MAX - 8;
+        for (n, old) in [&first_pulse, &first_entry].into_iter().enumerate() {
+            let (forged, _) = world.member(2).sealed_again(old, top + n as u64).unwrap();
+            assert!(!world.inject(1, &forged), "what the bus brought before is taken from no datagram");
+        }
+        world.run(3_000);
+        assert!(world.member(1).heard_on_the_bus(0).is_some_and(|at| world.time().since(at) < 1_500), "the leader's own datagrams are taken as before");
+
+        // Another epoch. Its leader is started again: a second start, with pulses of its own.
+        let mut world = settled_world(43, 3);
+        world.run(3_000);
+        let (first_pulse, _) = of_the_leader(&mut world, 2_500);
+        world.crash(0, true);
+        world.start(0);
+        assert!(world.run_until(20_000, |world| world.member(1).hears(0, world.time()) && world.member(0).may_write()), "the leader is back");
+        world.run(2_000);
+        let (second_pulse, _) = of_the_leader(&mut world, 2_500);
+        // Then it stops for good, and the third machine seals its old pulses again by turns.
+        world.crash(0, true);
+        let mut counter = 1 << 40;
+        for _ in 0..40 {
+            for old in [&first_pulse, &second_pulse] {
+                counter += 1;
+                let (forged, _) = world.member(2).sealed_again(old, counter).unwrap();
+                world.inject(1, &forged);
+            }
+            world.run(250);
+        }
+        assert!(!world.member(1).hears(0, world.time()), "a leader that stopped is not heard for the pulses it sent before");
+        assert!(world.member(1).heard_on_the_bus(0).is_none_or(|at| world.time().since(at) > 5_000), "nor on the bus");
+    }
+
     /// A member leaves. The leader removes it and gives the bus a key
     /// generation the member is never handed: what the others send from
     /// then on does not open there.

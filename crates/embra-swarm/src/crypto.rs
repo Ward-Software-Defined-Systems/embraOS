@@ -181,9 +181,11 @@ impl ReplayWindow {
         }
     }
 
-    /// Marks `counter` as seen. Called only once the datagram's seal and
-    /// signature held: a member that holds the epoch's key cannot move
-    /// another member's window with a datagram it made up.
+    /// Marks `counter` as seen. Called only once the datagram's seal held
+    /// and its message is its author's own and new on the bus
+    /// (`Member::datagram`): a member that holds the epoch's key moves
+    /// another member's window neither with a datagram it made up nor with
+    /// one it sealed again around a message that member sent before.
     pub fn accept(&mut self, counter: u64) {
         match self.top {
             None => {

@@ -205,7 +205,13 @@ pub struct Member {
     /// Each member's bus keys, by start: those its log vouches for, which
     /// its entries are verified with, and those it named on a link.
     vouched: Vec<HashMap<u64, Vec<u8>>>,
+    /// Where each vouched start stands among its member's starts: the
+    /// place of the start's first entry in that member's log.
+    vouched_at: Vec<HashMap<u64, u64>>,
     greeted_keys: Vec<HashMap<u64, Vec<u8>>>,
+    /// The newest pulse the bus brought of each member: its start, and its
+    /// time in that start.
+    bus_pulses: Vec<Option<(u64, u64)>>,
     /// Each member's starts that were met over a link.
     met: Vec<HashSet<u64>>,
     heard: Vec<Option<Heard>>,
@@ -324,7 +330,9 @@ impl Member {
             forked: vec![false; n],
             two_histories: vec![None; n],
             vouched: vec![HashMap::new(); n],
+            vouched_at: vec![HashMap::new(); n],
             greeted_keys: vec![HashMap::new(); n],
+            bus_pulses: vec![None; n],
             met: vec![HashSet::new(); n],
             heard: (0..n).map(|_| None).collect(),
             heard_on_bus: vec![None; n],
@@ -801,15 +809,25 @@ impl Member {
             return false;
         };
         let Ok(message) = BusMessage::decode(plain.as_slice()) else { return false };
-        // The window moves once the seal held and the message is the
-        // author's own: a member that holds the epoch's key cannot move
-        // another member's window with a datagram it made up.
+        // The window moves, and the member is heard on the bus, once the
+        // seal held and the message is the author's own and new on the bus:
+        // a pulse newer than every one the bus brought of it, an entry not
+        // held yet. A member that holds the epoch's key derives every
+        // member's key of it, and seals a message another member signed
+        // again under any counter: taken for being that member's own, one
+        // old message under a counter at the top of the range shut that
+        // member's later datagrams out of its window, and old pulses kept
+        // a member that had stopped heard on the bus.
         let taken = match message.message {
-            Some(bus_message::Message::Pulse(signed)) => self.take_pulse(now, &signed, author, false) != Pulsed::NotTheirs,
+            Some(bus_message::Message::Pulse(signed)) => {
+                self.take_pulse(now, &signed, author, false) != Pulsed::NotTheirs
+                    && Pulse::decode(signed.body.as_slice()).is_ok_and(|pulse| self.newer_on_the_bus(author, pulse.start_id, pulse.session_ms))
+            }
             Some(bus_message::Message::Entry(envelope)) => match Entry::read(envelope) {
                 Ok(entry) if entry.body.author as usize == author && self.verifies(&entry) => {
+                    let held = self.logs[author].offered(&entry) == Offered::Held;
                     self.take_entry(entry, out);
-                    true
+                    !held
                 }
                 _ => false,
             },
@@ -835,7 +853,14 @@ impl Member {
         if pulse.epoch_id != self.epoch.0 || member != author || member == self.me || !self.view().is_member(member) {
             return Pulsed::NotTheirs;
         }
-        let known = self.heard[member].as_ref().is_some_and(|last| last.pulse.start_id == pulse.start_id && pulse.session_ms <= last.pulse.session_ms);
+        // No newer than the last one taken: of the same start and no later
+        // in it, or of a start before that one. A pulse of an earlier start
+        // is no word of where the member is now; taken as its newest, the
+        // old pulses of two starts, sent again by turns, each replaced the
+        // other and kept a member that had stopped heard.
+        let known = self.heard[member].as_ref().is_some_and(|last| {
+            if last.pulse.start_id == pulse.start_id { pulse.session_ms <= last.pulse.session_ms } else { self.start_place(member, pulse.start_id) < self.start_place(member, last.pulse.start_id) }
+        });
         let Some(key) = self.vouched[member].get(&pulse.start_id).or_else(|| self.greeted_keys[member].get(&pulse.start_id)) else {
             return Pulsed::NotTheirs;
         };
@@ -1192,7 +1217,30 @@ impl Member {
             && let Ok(record) = KeyRecord::decode(entry.body.payload.as_slice())
         {
             self.vouched[entry.body.author as usize].insert(entry.body.start_id, record.bus_public_key);
+            self.vouched_at[entry.body.author as usize].insert(entry.body.start_id, entry.body.seq);
         }
+    }
+
+    /// Where a start of `member` stands among that member's starts: the
+    /// place of its first entry in the member's log. A start known from a
+    /// link's greeting alone has no entry here yet, and is its newest.
+    fn start_place(&self, member: usize, start: u64) -> u64 {
+        self.vouched_at[member].get(&start).copied().unwrap_or(u64::MAX)
+    }
+
+    /// Whether a pulse of `member` that the bus brought is newer than every
+    /// one it brought before, and noted as the newest when it is: of a
+    /// later start, or later in the same one.
+    fn newer_on_the_bus(&mut self, member: usize, start: u64, session_ms: u64) -> bool {
+        let newer = match self.bus_pulses[member] {
+            None => true,
+            Some((last, session)) if last == start => session_ms > session,
+            Some((last, _)) => self.start_place(member, start) > self.start_place(member, last),
+        };
+        if newer {
+            self.bus_pulses[member] = Some((start, session_ms));
+        }
+        newer
     }
 
     /// An entry that arrived, from the bus or a link: taken as its
@@ -2252,6 +2300,23 @@ impl Member {
     /// When this machine last asked its links for the key in effect.
     pub(crate) fn asked_for_the_key(&self) -> Option<Time> {
         self.key_asked
+    }
+
+    /// What a holder of the epoch's key can make of a datagram another
+    /// member sealed: the same message under a counter of its choosing,
+    /// sealed as that member seals, since every holder of a generation's
+    /// key derives every member's key of it. With what the message is: a
+    /// pulse, or an entry.
+    pub(crate) fn sealed_again(&self, datagram: &[u8], counter: u64) -> Option<(Vec<u8>, bool)> {
+        let Ok(Datagram::Sealed { header, associated, sealed }) = wire::read(datagram) else { return None };
+        let generation = Generation { term: u64::from(header.key_term), n: u64::from(header.key_generation) };
+        let sealer = self.sealer_made(generation, usize::from(header.member), header.start_id)?;
+        let plain = sealer.open(header.counter, associated, sealed)?;
+        let is_pulse = matches!(BusMessage::decode(plain.as_slice()).ok()?.message, Some(bus_message::Message::Pulse(_)));
+        let again = Header { counter, ..header }.encode();
+        let mut out = again.to_vec();
+        out.extend(sealer.seal(counter, &again, &plain));
+        Some((out, is_pulse))
     }
 
     /// How far this member holds `author`'s log, on disk or not yet.
