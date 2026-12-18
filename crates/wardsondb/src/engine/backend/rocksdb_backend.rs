@@ -362,6 +362,11 @@ impl StorageBackend for RocksDbBackend {
         self.db.flush_wal(false).map_err(rocks_err)
     }
 
+    fn sync(&self) -> BackendResult<()> {
+        // The write-ahead log, with an fsync: every commit so far.
+        self.db.flush_wal(true).map_err(rocks_err)
+    }
+
     fn engine_name(&self) -> &'static str {
         "rocksdb"
     }

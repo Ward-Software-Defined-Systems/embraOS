@@ -175,6 +175,10 @@ impl Storage {
         // the collection is gone (embraOS Embra#15).
         let ttl_key = format!("ttl:{name}");
         batch.remove(&self.meta, ttl_key.as_bytes())?;
+        // And its replication: the journal, the streams' heads, the
+        // stream's key. A collection of this name that is made again is
+        // one that was never replicated.
+        let replicated = self.stage_replication_drop(name, &mut batch)?;
         // Uncache BEFORE the commit (re-cache if it fails): once the commit
         // lands, no writer may slip a doc into the dropped collection via a
         // stale existence hit. NOTE the partition itself is never dropped —
@@ -184,6 +188,9 @@ impl Storage {
         self.collections.write().remove(name);
         if let Err(e) = self.commit_batch(batch) {
             self.collections.write().insert(name.to_string());
+            if let Some(replicated) = replicated {
+                self.replication.put_back(replicated);
+            }
             return Err(e);
         }
 

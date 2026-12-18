@@ -23,6 +23,13 @@ impl Storage {
     ) -> Result<TtlConfig, AppError> {
         self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
+        // A TTL sweep deletes by itself, on every replica at its own time:
+        // a replicated collection's deletes are changes, written once.
+        if self.replication.get(collection).is_some() {
+            return Err(AppError::InvalidReplication(format!(
+                "collection '{collection}' is replicated: it takes no TTL policy"
+            )));
+        }
 
         let config = TtlConfig {
             retention_days,

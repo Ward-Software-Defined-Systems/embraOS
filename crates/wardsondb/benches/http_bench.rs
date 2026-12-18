@@ -72,6 +72,7 @@ fn bench_config(tmp: &TempDir, port: u16) -> Config {
         bitmap_sample_size: 100,
         bitmap_memory_mb: 0,
         no_bitmap: false,
+        replication: false,
     }
 }
 

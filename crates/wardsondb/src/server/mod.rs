@@ -96,6 +96,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/{collection}/storage",
             get(routes::collections::get_storage_info),
         )
+        // Replication (404 without --replication)
+        .route("/_replication", get(routes::replication::overview))
+        .route(
+            "/{collection}/replication",
+            get(routes::replication::status).put(routes::replication::enable),
+        )
+        .route(
+            "/{collection}/replication/changes",
+            get(routes::replication::changes),
+        )
+        .route(
+            "/{collection}/replication/apply",
+            post(routes::replication::apply),
+        )
+        .route(
+            "/{collection}/replication/conflicts",
+            get(routes::replication::conflicts),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::middleware::from_fn(request_logger))
         .layer(axum::middleware::from_fn(request_id_middleware))

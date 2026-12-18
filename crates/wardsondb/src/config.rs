@@ -124,6 +124,12 @@ pub struct Config {
     /// Disable the scan accelerator entirely
     #[arg(long, default_value_t = false)]
     pub no_bitmap: bool,
+
+    /// Enable replication: a collection can be replicated, and the
+    /// replication routes answer. Without it they answer 404, and a
+    /// collection that was replicated before takes no write.
+    #[arg(long, default_value_t = false)]
+    pub replication: bool,
 }
 
 #[cfg(test)]
@@ -148,5 +154,15 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.bind, "127.0.0.1");
         assert_eq!(cfg.port, 8090);
+    }
+
+    #[test]
+    fn replication_is_off_unless_the_flag_is_given() {
+        let cfg = Config::try_parse_from(["wardsondb", "--storage-engine", "fjall"]).unwrap();
+        assert!(!cfg.replication);
+        let cfg =
+            Config::try_parse_from(["wardsondb", "--storage-engine", "fjall", "--replication"])
+                .unwrap();
+        assert!(cfg.replication);
     }
 }

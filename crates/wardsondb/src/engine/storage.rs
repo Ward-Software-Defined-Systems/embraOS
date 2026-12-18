@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
@@ -14,6 +14,7 @@ use crate::engine::backend::{
 use crate::engine::bitmap::{AcceleratorConfig, ScanAccelerator};
 use crate::error::AppError;
 use crate::index::IndexManager;
+use crate::replication::Replication;
 
 /// Memory configuration for the storage backend.
 /// Prevents unbounded memory growth under sustained write load.
@@ -135,6 +136,12 @@ pub struct Storage {
     /// in index order, each once (`lock_documents`), so no two holders wait
     /// on each other in a cycle.
     pub(crate) write_shards: Vec<Mutex<()>>,
+    /// The replicated collections (`replication`): empty unless one was
+    /// enabled, and then what every write to such a collection goes through.
+    pub replication: Replication,
+    /// How often commits were put on the disk (`sync`): each write to a
+    /// replicated collection does it once before it is answered.
+    pub(crate) syncs: AtomicU64,
 }
 
 impl Storage {
@@ -190,12 +197,15 @@ impl Storage {
             collections: RwLock::new(HashSet::new()),
             partitions: RwLock::new(HashMap::new()),
             write_shards: (0..WRITE_SHARDS).map(|_| Mutex::new(())).collect(),
+            replication: Replication::new(),
+            syncs: AtomicU64::new(0),
         };
 
         storage
             .index_manager
             .load_indexes(&storage.engine, &storage.meta)?;
         storage.initialize_doc_counts()?;
+        storage.load_replication()?;
 
         Ok(storage)
     }
@@ -332,6 +342,19 @@ impl Storage {
     pub fn persist(&self) -> Result<(), AppError> {
         self.engine.flush()?;
         Ok(())
+    }
+
+    /// Put every commit made so far on the disk (`StorageBackend::sync`).
+    pub fn sync(&self) -> Result<(), AppError> {
+        self.engine.sync()?;
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// How often `sync` ran.
+    #[cfg(test)]
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
     }
 }
 

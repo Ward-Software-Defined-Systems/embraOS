@@ -49,6 +49,17 @@ pub enum AppError {
     )]
     StoragePoisoned,
 
+    /// The server runs without `--replication`: nothing of replication is
+    /// answered, and a collection that was replicated takes no write.
+    #[error("Replication is off: the server was started without --replication")]
+    ReplicationOff,
+
+    #[error("Collection is not replicated: {0}")]
+    NotReplicated(String),
+
+    #[error("Invalid replication request: {0}")]
+    InvalidReplication(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -70,6 +81,9 @@ impl AppError {
             AppError::DocumentTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "DOCUMENT_TOO_LARGE"),
             AppError::QueryTimeout(_) => (StatusCode::REQUEST_TIMEOUT, "QUERY_TIMEOUT"),
             AppError::StoragePoisoned => (StatusCode::SERVICE_UNAVAILABLE, "STORAGE_POISONED"),
+            AppError::ReplicationOff => (StatusCode::NOT_FOUND, "REPLICATION_OFF"),
+            AppError::NotReplicated(_) => (StatusCode::NOT_FOUND, "NOT_REPLICATED"),
+            AppError::InvalidReplication(_) => (StatusCode::BAD_REQUEST, "INVALID_REPLICATION"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         }
     }

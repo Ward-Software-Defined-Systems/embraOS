@@ -7,6 +7,7 @@ mod engine;
 mod error;
 mod index;
 mod query;
+mod replication;
 mod schema;
 mod server;
 
@@ -97,6 +98,19 @@ async fn main() {
     let storage = Storage::open_with_config(data_dir, &config.storage_engine, mem_config)
         .expect("Failed to open database");
     info!(data_dir = %config.data_dir, engine = storage.engine_name, "Database opened");
+
+    // Replication is off unless asked for. A collection that was replicated
+    // under an earlier start is then read as before and takes no write.
+    storage.replication.set_on(config.replication);
+    let replicated = storage.replication.names();
+    if config.replication {
+        info!(collections = replicated.len(), "Replication enabled");
+    } else if !replicated.is_empty() {
+        warn!(
+            collections = ?replicated,
+            "Replicated collections take no write: the server was started without --replication"
+        );
+    }
 
     // Configure scan accelerator
     if !config.no_bitmap {

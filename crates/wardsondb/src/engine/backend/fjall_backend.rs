@@ -247,6 +247,12 @@ impl StorageBackend for FjallBackend {
             .map_err(|e| BackendError::Internal(format!("persist failed: {e}")))
     }
 
+    fn sync(&self) -> BackendResult<()> {
+        self.db
+            .persist(PersistMode::SyncAll)
+            .map_err(|e| BackendError::Internal(format!("sync failed: {e}")))
+    }
+
     fn engine_name(&self) -> &'static str {
         "fjall"
     }

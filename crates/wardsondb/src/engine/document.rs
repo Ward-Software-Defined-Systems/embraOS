@@ -5,10 +5,12 @@ use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::engine::backend::{PartitionId, StorageBackend};
+use crate::engine::backend::{PartitionId, StorageBackend, WriteBatchWrapper};
 use crate::error::AppError;
 use crate::query::cancel;
 use crate::query::filter::FilterNode;
+use crate::replication::change::Version;
+use crate::replication::journal::{JournalWriter, version_of_doc};
 
 use super::storage::Storage;
 
@@ -74,10 +76,44 @@ fn validate_custom_id(value: &Value) -> Result<String, AppError> {
     Ok(s.clone())
 }
 
+/// The version a stored document of a replicated collection carries. Every
+/// document of one has it: the collection was enabled while it was empty.
+fn stored_version(id: &str, doc: &Value) -> Result<Version, AppError> {
+    version_of_doc(doc).ok_or_else(|| {
+        AppError::Internal(format!(
+            "replication: document '{id}' of a replicated collection carries no version"
+        ))
+    })
+}
+
+/// A document's bytes as they are stored, within the size a document has.
+fn stored_bytes(doc: &Value) -> Result<Vec<u8>, AppError> {
+    let bytes = serde_json::to_vec(doc)?;
+    if bytes.len() > MAX_DOCUMENT_SIZE {
+        return Err(AppError::DocumentTooLarge);
+    }
+    Ok(bytes)
+}
+
 impl Storage {
+    /// Commit a batch of document writes: through the collection's journal
+    /// when it is replicated, which puts the batch on the disk before it
+    /// returns, and as it is otherwise.
+    fn commit_with(
+        &self,
+        batch: WriteBatchWrapper,
+        journal: Option<JournalWriter<'_>>,
+    ) -> Result<(), AppError> {
+        match journal {
+            Some(journal) => journal.commit(self, batch),
+            None => self.commit_batch(batch),
+        }
+    }
+
     pub fn insert_document(&self, collection: &str, mut doc: Value) -> Result<Value, AppError> {
         self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
+        let replicated = self.journal_of(collection)?;
 
         let obj = doc
             .as_object_mut()
@@ -116,16 +152,27 @@ impl Storage {
         obj.insert("_updated_at".to_string(), Value::String(now.clone()));
         obj.insert("_received_at".to_string(), Value::String(now));
 
-        let bytes = serde_json::to_vec(&doc)?;
-        if bytes.len() > MAX_DOCUMENT_SIZE {
-            return Err(AppError::DocumentTooLarge);
-        }
-
         let mut batch = self.write_batch();
+        let (bytes, journal) = match &replicated {
+            Some(replicated) => {
+                // An id the client chose may be one that was deleted here:
+                // the put is written over that deletion. Read under the
+                // id's shard, before the journal's lock.
+                let deleted = match _shard {
+                    Some(_) => replicated.tomb(self, &id)?,
+                    None => None,
+                };
+                let mut journal = replicated.write();
+                let bytes =
+                    journal.local_put(&mut batch, &id, &mut doc, deleted, deleted.is_some())?;
+                (bytes, Some(journal))
+            }
+            None => (stored_bytes(&doc)?, None),
+        };
         batch.insert(&docs_partition, id.as_bytes(), &bytes)?;
         self.index_manager
             .add_index_entries_to_batch(&mut batch, collection, &id, &doc)?;
-        self.commit_batch(batch)?;
+        self.commit_with(batch, journal)?;
 
         self.doc_counts.increment(collection, 1);
         self.scan_accelerator.on_insert(collection, &id, &doc);
@@ -218,12 +265,17 @@ impl Storage {
         obj.insert("_updated_at".to_string(), Value::String(now));
         obj.insert("_received_at".to_string(), Value::String(received_at));
 
-        let bytes = serde_json::to_vec(&doc)?;
-        if bytes.len() > MAX_DOCUMENT_SIZE {
-            return Err(AppError::DocumentTooLarge);
-        }
-
+        let replicated = self.journal_of(collection)?;
         let mut batch = self.write_batch();
+        let (bytes, journal) = match &replicated {
+            Some(replicated) => {
+                let base = stored_version(id, &existing_doc)?;
+                let mut journal = replicated.write();
+                let bytes = journal.local_put(&mut batch, id, &mut doc, Some(base), false)?;
+                (bytes, Some(journal))
+            }
+            None => (stored_bytes(&doc)?, None),
+        };
         self.index_manager.remove_index_entries_from_batch(
             &mut batch,
             collection,
@@ -233,7 +285,7 @@ impl Storage {
         batch.insert(docs_partition, id.as_bytes(), &bytes)?;
         self.index_manager
             .add_index_entries_to_batch(&mut batch, collection, id, &doc)?;
-        self.commit_batch(batch)?;
+        self.commit_with(batch, journal)?;
 
         self.scan_accelerator
             .on_update(collection, id, &existing_doc, &doc);
@@ -270,7 +322,17 @@ impl Storage {
         let _shard = self.lock_document(collection, id);
         let existing_doc = self.read_existing(&docs_partition, id)?;
 
+        let replicated = self.journal_of(collection)?;
         let mut batch = self.write_batch();
+        let journal = match &replicated {
+            Some(replicated) => {
+                let base = stored_version(id, &existing_doc)?;
+                let mut journal = replicated.write();
+                journal.local_delete(&mut batch, id, base)?;
+                Some(journal)
+            }
+            None => None,
+        };
         self.index_manager.remove_index_entries_from_batch(
             &mut batch,
             collection,
@@ -278,7 +340,7 @@ impl Storage {
             &existing_doc,
         )?;
         batch.remove(&docs_partition, id.as_bytes())?;
-        self.commit_batch(batch)?;
+        self.commit_with(batch, journal)?;
 
         self.doc_counts.increment(collection, -1);
         self.scan_accelerator
@@ -299,6 +361,7 @@ impl Storage {
         }
         self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
+        let replicated = self.journal_of(collection)?;
 
         let docs_partition = self.get_docs_partition(collection)?;
         // (document index, message): reported in document order whichever
@@ -412,14 +475,46 @@ impl Storage {
             }
             to_write.retain(|(i, ..)| !existing.contains(i));
 
+            let mut batch = self.write_batch();
+            let mut journal = None;
+            if let Some(replicated) = &replicated
+                && !to_write.is_empty()
+            {
+                // Each document is a change of this replica's stream: it
+                // gets the change's version, which is in its bytes. An id
+                // the client chose may be one that was deleted here; that
+                // is read before the journal's lock, under the id's shard.
+                let mut deleted = Vec::with_capacity(to_write.len());
+                for (_, id, _, _, custom) in &to_write {
+                    deleted.push(if *custom {
+                        replicated.tomb(self, id)?
+                    } else {
+                        None
+                    });
+                }
+                let mut writer = replicated.write();
+                let mut too_large: HashSet<usize> = HashSet::new();
+                for ((i, id, bytes, doc, _), deleted) in to_write.iter_mut().zip(deleted) {
+                    match writer.local_put(&mut batch, id, doc, deleted, deleted.is_some()) {
+                        Ok(stamped) => *bytes = stamped,
+                        Err(AppError::DocumentTooLarge) => {
+                            errors.push((*i, format!("Document {i}: exceeds 16 MB size limit")));
+                            too_large.insert(*i);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                to_write.retain(|(i, ..)| !too_large.contains(i));
+                journal = Some(writer);
+            }
+
             if !to_write.is_empty() {
-                let mut batch = self.write_batch();
                 for (_, id, bytes, doc, _) in &to_write {
                     batch.insert(&docs_partition, id.as_bytes(), bytes.as_slice())?;
                     self.index_manager
                         .add_index_entries_to_batch(&mut batch, collection, id, doc)?;
                 }
-                self.commit_batch(batch)?;
+                self.commit_with(batch, journal)?;
                 inserted = to_write.len() as u64;
                 self.doc_counts.increment(collection, inserted as i64);
 
@@ -493,11 +588,13 @@ impl Storage {
             return Ok(0);
         }
 
+        let replicated = self.journal_of(collection)?;
         let docs_partition = self.get_docs_partition(collection)?;
         let mut deleted = 0u64;
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let mut batch = self.write_batch();
+            let mut journal = replicated.as_ref().map(|replicated| replicated.write());
             let mut removed: Vec<(&str, Value)> = Vec::new();
             for id in chunk {
                 let Some(bytes) = self.engine.get(&docs_partition, id.as_bytes())? else {
@@ -507,6 +604,9 @@ impl Storage {
                 if !filter.matches(&doc) {
                     continue;
                 }
+                if let Some(journal) = journal.as_mut() {
+                    journal.local_delete(&mut batch, id, stored_version(id, &doc)?)?;
+                }
                 self.index_manager
                     .remove_index_entries_from_batch(&mut batch, collection, id, &doc)?;
                 batch.remove(&docs_partition, id.as_bytes())?;
@@ -515,7 +615,7 @@ impl Storage {
             if removed.is_empty() {
                 continue;
             }
-            self.commit_batch(batch)?;
+            self.commit_with(batch, journal)?;
             self.doc_counts
                 .increment(collection, -(removed.len() as i64));
             for (id, doc) in &removed {
@@ -563,6 +663,7 @@ impl Storage {
             return Ok(0);
         }
 
+        let replicated = self.journal_of(collection)?;
         let docs_partition = self.get_docs_partition(collection)?;
         let now = Utc::now().to_rfc3339();
         let mut updated = 0u64;
@@ -570,6 +671,7 @@ impl Storage {
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let mut batch = self.write_batch();
+            let mut journal = replicated.as_ref().map(|replicated| replicated.write());
             // (id, old_doc, new_doc) for the accelerator hooks after the commit
             let mut update_pairs: Vec<(&str, Value, Value)> = Vec::new();
 
@@ -595,7 +697,13 @@ impl Storage {
                     obj.insert("_updated_at".to_string(), Value::String(now.clone()));
                 }
 
-                let bytes = serde_json::to_vec(&new_doc)?;
+                let bytes = match journal.as_mut() {
+                    Some(journal) => {
+                        let base = stored_version(id, &old_doc)?;
+                        journal.local_put(&mut batch, id, &mut new_doc, Some(base), false)?
+                    }
+                    None => serde_json::to_vec(&new_doc)?,
+                };
                 batch.insert(&docs_partition, id.as_bytes(), bytes.as_slice())?;
 
                 self.index_manager
@@ -607,7 +715,7 @@ impl Storage {
                 continue;
             }
 
-            self.commit_batch(batch)?;
+            self.commit_with(batch, journal)?;
 
             for (id, old_doc, new_doc) in &update_pairs {
                 self.scan_accelerator

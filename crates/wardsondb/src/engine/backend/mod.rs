@@ -259,6 +259,11 @@ pub trait StorageBackend: Send + Sync {
     fn commit_batch(&self, batch: WriteBatchWrapper) -> BackendResult<()>;
     fn is_poisoned(&self) -> bool;
     fn flush(&self) -> BackendResult<()>;
+    /// Put every commit made so far on the disk: when this returns, a power
+    /// cut loses none of them. `flush` hands them to the operating system
+    /// and stops there. A write that another database is told of (a change
+    /// of a replicated collection) is answered after this.
+    fn sync(&self) -> BackendResult<()>;
     fn engine_name(&self) -> &'static str;
 }
 
@@ -438,6 +443,14 @@ impl StorageBackend for Engine {
             Engine::Fjall(b) => b.flush(),
             #[cfg(feature = "rocksdb")]
             Engine::RocksDb(b) => b.flush(),
+        }
+    }
+    fn sync(&self) -> BackendResult<()> {
+        match self {
+            #[cfg(feature = "fjall")]
+            Engine::Fjall(b) => b.sync(),
+            #[cfg(feature = "rocksdb")]
+            Engine::RocksDb(b) => b.sync(),
         }
     }
     fn engine_name(&self) -> &'static str {

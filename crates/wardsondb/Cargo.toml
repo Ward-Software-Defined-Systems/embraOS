@@ -39,6 +39,10 @@ rustls = "0.23"
 
 # Crypto
 subtle = "2"
+# Replication signs each change of a stream (Ed25519) and chains the changes
+# by their hashes (SHA-256). The crate is the one rustls already builds its
+# TLS on: a direct dependency, and no new crate in the tree.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 
 # Bitmap
 roaring = "0.10"

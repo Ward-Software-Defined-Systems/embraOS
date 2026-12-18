@@ -6034,6 +6034,7 @@ dependencies = [
 name = "wardsondb"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "axum-server",
  "base64 0.22.1",

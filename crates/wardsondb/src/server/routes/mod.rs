@@ -2,6 +2,7 @@ pub mod collections;
 pub mod documents;
 pub mod indexes;
 pub mod query;
+pub mod replication;
 pub mod system;
 
 use crate::error::AppError;
