@@ -1610,8 +1610,18 @@ async fn run_ws_once(mut rx: mpsc::UnboundedReceiver<ClientMsg>, chat: Chat, sea
     ExitReason::Ok
 }
 
+/// Whether an offered file's download starts by itself on this page: where
+/// its operator writes, and never on the machine's own display, where a
+/// file has nowhere to go. It is the terminal page's rule (the writer tab
+/// fetches it, the others keep the link). A page that reads, as a member's
+/// pane reads its swarm turns, keeps the card with its link: every browser
+/// that showed the pane saved the file by itself before.
+fn offer_downloads_by_itself(writes: bool, kiosk: bool) -> bool {
+    writes && !kiosk
+}
+
 fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bool) {
-    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, .. } = chat;
+    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, writes, .. } = chat;
     // The transcript-reset frame heads every history replay (an attach, a
     // /switch, a /new) and names the session. Another session than the one
     // shown: the timeline starts over and the replay that follows renders.
@@ -1810,9 +1820,10 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bo
             if replay && *had_content_at_connect {
                 return;
             }
-            // A live offer starts its download by itself; the card keeps
-            // the link for fetching it again. A replay never does.
-            if !replay && origin == "offered" && !url.is_empty() {
+            // A live offer starts its download by itself where the page's
+            // operator writes; the card keeps the link for fetching it
+            // again, and is all a reading page gets. A replay never does.
+            if !replay && origin == "offered" && !url.is_empty() && offer_downloads_by_itself(writes.get_untracked(), crate::kiosk()) {
                 start_download(&url, &name);
             }
             messages.update(|m| {
@@ -2490,6 +2501,25 @@ mod seat_tests {
         assert_eq!(attach(Seat::READING), r#"{"t":"attach","session":"","mirror":true}"#);
         assert_eq!((Seat::CONSOLE.path(), Seat::PANE.path(), Seat::READING.path()), ("/ws/chat", "/ws/chat", "/ws/chat?read=1"));
         assert_eq!([Seat::CONSOLE, Seat::PANE, Seat::READING].map(|seat| seat.reading), [false, false, true]);
+    }
+
+    /// An offered file is fetched by itself where the page's operator
+    /// writes, and nowhere else: a page that reads keeps the card's link,
+    /// and so does the machine's own display. Every page that showed a
+    /// turn saved its file before: a member's reading pane a swarm turn's,
+    /// in each browser that had it open (the second look at the swarm,
+    /// 2026-12-17).
+    #[test]
+    fn an_offered_file_is_fetched_by_itself_only_where_the_operator_writes() {
+        assert!(offer_downloads_by_itself(true, false), "the page that writes");
+        assert!(!offer_downloads_by_itself(false, false), "a page that reads, or observes");
+        assert!(!offer_downloads_by_itself(true, true) && !offer_downloads_by_itself(false, true), "the display console");
+        // The one place a download is started by itself asks.
+        let source = include_str!("chat.rs");
+        let arm = source.split("ServerMsg::File { path, name, byte_size, media_type, origin, caption, replay, url, .. } => {").nth(1).and_then(|rest| rest.split("messages.update").next()).expect("the file frame's arm");
+        assert!(arm.contains("&& offer_downloads_by_itself(writes.get_untracked(), crate::kiosk()) {"), "{arm}");
+        let call = ["start_download", "(&"].concat();
+        assert_eq!(source.matches(&call).count(), 1, "and no other place starts one");
     }
 }
 

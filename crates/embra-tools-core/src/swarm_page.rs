@@ -97,6 +97,21 @@ pub struct Standing {
     pub role: Role,
     /// The epoch's id, or nothing in none.
     pub epoch: String,
+    /// This instance's operator holds its swarm turns (`/swarm pause` at a
+    /// member): its own row of the epoch says so.
+    pub paused_here: bool,
+}
+
+impl Standing {
+    /// Of the feed's state.
+    pub fn of(state: &crate::swarm::Snapshot) -> Self {
+        Self {
+            phase: state.phase,
+            role: state.this.role,
+            epoch: state.epoch.as_ref().map(|epoch| epoch.id.clone()).unwrap_or_default(),
+            paused_here: state.epoch.is_some() && state.members.iter().any(|member| member.n == state.this.n && member.paused),
+        }
+    }
 }
 
 /// Where the display console's page goes by itself.
@@ -115,35 +130,78 @@ fn in_epoch(phase: Phase) -> bool {
     matches!(phase, Phase::Running | Phase::Paused | Phase::Suspended)
 }
 
+/// Whether this instance's console takes no message of an operator's: it
+/// is a member, and its epoch's work goes on here. This is the brain's own
+/// gate (`grpc_service/swarm.rs::hold`), which holds a message only while
+/// the epoch runs for the instance: a pause of the epoch gives the console
+/// back, and so does the operator's own hold of its swarm turns. The
+/// service says "suspended" of an instance whose operator holds its turns
+/// and of one whose intelligence has not reported yet: the first is told
+/// by the instance's own row, and in the second the brain still holds.
+pub fn console_is_the_swarms(standing: &Standing) -> bool {
+    standing.role == Role::Member && matches!(standing.phase, Phase::Running | Phase::Suspended) && !standing.paused_here
+}
+
 /// The display console on the console's page. It goes to the swarm page
-/// while this instance is a member of an epoch, which is when its console
-/// takes no message of an operator's: unless the operator came back from
-/// that epoch's page by hand (`held`: the epoch's id), which is kept for
-/// that epoch and no other. An invitation takes the display from nobody,
-/// and the leader's display stays where its operator works.
+/// while its console takes no message of an operator's
+/// ([`console_is_the_swarms`]): unless the operator came back from that
+/// epoch's page by hand (`held`: the epoch's id), which is kept for that
+/// epoch and no other. An invitation takes the display from nobody, the
+/// leader's display stays where its operator works, and so does a
+/// member's while its console is its operator's.
 pub fn console_display_goes(standing: Option<&Standing>, held: Option<&str>) -> Go {
     match standing {
-        Some(standing) if standing.role == Role::Member && in_epoch(standing.phase) && held != Some(standing.epoch.as_str()) => Go::ToSwarm,
+        Some(standing) if console_is_the_swarms(standing) && held != Some(standing.epoch.as_str()) => Go::ToSwarm,
         _ => Go::Stay,
     }
 }
 
 /// The display console on the swarm page. Where it came by itself it
 /// goes back by itself once this instance is no member of an epoch any
-/// more: it took the lead, or the epoch is put away. An epoch that ended
-/// stays shown until its operator puts it away, and while the swarm
-/// service does not answer nothing is concluded. A display its operator
+/// more (it took the lead, or the epoch is put away), and when its
+/// operator holds its swarm turns: the console is the operator's then, and
+/// the page's pane takes no message. A pause of the epoch moves nothing:
+/// the leader's to end, and often a moment. An epoch that ended stays
+/// shown until its operator puts it away; while the swarm service does not
+/// answer, or is starting, nothing is concluded. A display its operator
 /// brought here stays.
-pub fn swarm_display_goes(came_by_itself: bool, live: bool, phase: Phase, role: Role) -> Go {
+pub fn swarm_display_goes(came_by_itself: bool, live: bool, standing: &Standing) -> Go {
     if !came_by_itself || !live {
         return Go::Stay;
     }
-    match phase {
-        Phase::Ended => Go::Stay,
-        phase if in_epoch(phase) && role == Role::Member => Go::Stay,
-        // An epoch it leads, or none: forming, invited, idle, starting.
+    match standing.phase {
+        Phase::Ended | Phase::Starting => Go::Stay,
+        phase if in_epoch(phase) && standing.role == Role::Member => {
+            if standing.paused_here {
+                Go::ToConsole
+            } else {
+                Go::Stay
+            }
+        }
+        // An epoch it leads, or none: forming, invited, idle, off.
         _ => Go::ToConsole,
     }
+}
+
+/// The port of this machine's other door, as the browser reaches it. A
+/// page knows the two doors by the ports the OS listens on (`here` its
+/// own, `there` the other's) and the port it was itself reached at
+/// (`reached`: the URL's, empty where it names none). Reached at its own
+/// port, the other door is at its own too. Reached at another (one a
+/// hypervisor or a router forwards: the launcher's second instance is on
+/// 3445 and 3446 of its host), the other door is taken to be forwarded the
+/// same distance away, which is the launcher's rule and the one guess a
+/// page can make: the OS's own port there is another machine's door, or
+/// nobody's. A URL without a port says nothing of a distance.
+pub fn other_door_port(here: u16, there: u16, reached: &str) -> Option<u16> {
+    if there == 0 {
+        return None;
+    }
+    if reached.is_empty() {
+        return Some(there);
+    }
+    let reached: u16 = reached.parse().ok()?;
+    u16::try_from(i32::from(there) + i32::from(reached) - i32::from(here)).ok().filter(|port| *port != 0)
 }
 
 /// What the display's page was told when it was sent here, in its URL's
@@ -562,6 +620,20 @@ pub fn task_word(state: TaskState) -> &'static str {
     }
 }
 
+/// The tasks of an epoch that is over, counted by how each stood: every
+/// state has its count, so the counts are the tasks listed. A task whose
+/// answers differ (`answered`) was in none of them.
+pub fn tasks_line(tasks: &[Task]) -> String {
+    let count = |state: TaskState| tasks.iter().filter(|task| task.state == state).count();
+    format!(
+        "{} reported, {} declined, {} answered in more than one way, {} open, of the ones the last entries tell of",
+        count(TaskState::Reported),
+        count(TaskState::Declined),
+        count(TaskState::Answered),
+        count(TaskState::Open)
+    )
+}
+
 /// What became of a task with each member it was given to, in a line:
 /// "boreas reported, cirrus declined; waiting for dogwood". None for a task
 /// given to one member that has nothing more to say than its state.
@@ -776,38 +848,82 @@ mod tests {
     /// The display console of a member goes to the swarm page by itself
     /// and comes back by itself; an operator's own way back is kept for
     /// that epoch; an invitation and the leader's display move nothing.
+    /// Both pages follow the brain's gate: the console takes no message
+    /// while the epoch runs for the instance, and a pause gives it back.
+    /// The display went to the swarm page in a paused epoch too, and the
+    /// console's page said there that a message is not taken, while the
+    /// brain took it (the second look at the swarm, 2026-12-17).
     #[test]
     fn a_members_display_goes_to_the_swarm_page_and_comes_back_with_the_epoch() {
-        let standing = |phase: Phase, role: Role| Standing { phase, role, epoch: "3f9a1c2e77b0".into() };
+        let standing = |phase: Phase, role: Role| Standing { phase, role, epoch: "3f9a1c2e77b0".into(), paused_here: false };
+        let held_here = |phase: Phase| Standing { paused_here: true, ..standing(phase, Role::Member) };
+        // Whose the console is.
+        for phase in [Phase::Running, Phase::Suspended] {
+            assert!(console_is_the_swarms(&standing(phase, Role::Member)), "{phase:?}: the brain holds a message");
+            assert!(!console_is_the_swarms(&held_here(phase)), "{phase:?}: its operator holds its turns");
+            assert!(!console_is_the_swarms(&standing(phase, Role::Leader)), "{phase:?}: the leader's operator works at the console");
+        }
+        assert!(!console_is_the_swarms(&standing(Phase::Paused, Role::Member)), "a pause of the epoch gives the console back");
+        for phase in [Phase::Off, Phase::Starting, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Ended] {
+            assert!(!console_is_the_swarms(&standing(phase, Role::Member)), "{phase:?}");
+        }
         // The console's page.
         assert_eq!(console_display_goes(None, None), Go::Stay, "nothing is known of the swarm");
-        for phase in [Phase::Running, Phase::Paused, Phase::Suspended] {
+        for phase in [Phase::Running, Phase::Suspended] {
             assert_eq!(console_display_goes(Some(&standing(phase, Role::Member)), None), Go::ToSwarm, "{phase:?}");
+            assert_eq!(console_display_goes(Some(&held_here(phase)), None), Go::Stay, "its console is its operator's: {phase:?}");
             assert_eq!(console_display_goes(Some(&standing(phase, Role::Leader)), None), Go::Stay, "the leader's operator works at the console: {phase:?}");
             assert_eq!(console_display_goes(Some(&standing(phase, Role::Member)), Some("3f9a1c2e77b0")), Go::Stay, "its operator came back by hand: {phase:?}");
             assert_eq!(console_display_goes(Some(&standing(phase, Role::Member)), Some("0000aaaa0000")), Go::ToSwarm, "that was another epoch: {phase:?}");
         }
-        for phase in [Phase::Off, Phase::Starting, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Ended] {
+        for phase in [Phase::Off, Phase::Starting, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Paused, Phase::Ended] {
             for role in [Role::None, Role::Member, Role::Leader] {
                 assert_eq!(console_display_goes(Some(&standing(phase, role)), None), Go::Stay, "{phase:?} {role:?}");
             }
         }
         // The swarm page, where the display came by itself.
         for phase in [Phase::Running, Phase::Paused, Phase::Suspended] {
-            assert_eq!(swarm_display_goes(true, true, phase, Role::Member), Go::Stay, "{phase:?}");
-            assert_eq!(swarm_display_goes(true, true, phase, Role::Leader), Go::ToConsole, "it took the lead: {phase:?}");
+            assert_eq!(swarm_display_goes(true, true, &standing(phase, Role::Member)), Go::Stay, "{phase:?}");
+            assert_eq!(swarm_display_goes(true, true, &standing(phase, Role::Leader)), Go::ToConsole, "it took the lead: {phase:?}");
         }
-        assert_eq!(swarm_display_goes(true, true, Phase::Ended, Role::Member), Go::Stay, "an epoch that ended stays shown until it is put away");
-        for phase in [Phase::Idle, Phase::Forming, Phase::Invited, Phase::Starting, Phase::Off] {
-            assert_eq!(swarm_display_goes(true, true, phase, Role::None), Go::ToConsole, "the epoch is gone: {phase:?}");
+        for phase in [Phase::Running, Phase::Suspended] {
+            assert_eq!(swarm_display_goes(true, true, &held_here(phase)), Go::ToConsole, "its operator holds its turns, and types at the console: {phase:?}");
+        }
+        assert_eq!(swarm_display_goes(true, true, &standing(Phase::Ended, Role::Member)), Go::Stay, "an epoch that ended stays shown until it is put away");
+        assert_eq!(swarm_display_goes(true, true, &standing(Phase::Starting, Role::None)), Go::Stay, "a service that is starting says nothing of an epoch");
+        for phase in [Phase::Idle, Phase::Forming, Phase::Invited, Phase::Off] {
+            assert_eq!(swarm_display_goes(true, true, &standing(phase, Role::None)), Go::ToConsole, "the epoch is gone: {phase:?}");
         }
         // Brought here by its operator, or with a service that does not answer: it stays, whatever else is so.
         for phase in [Phase::Idle, Phase::Running, Phase::Ended] {
             for role in [Role::None, Role::Member, Role::Leader] {
-                assert_eq!(swarm_display_goes(false, true, phase, role), Go::Stay);
-                assert_eq!(swarm_display_goes(true, false, phase, role), Go::Stay);
+                assert_eq!(swarm_display_goes(false, true, &standing(phase, role)), Go::Stay);
+                assert_eq!(swarm_display_goes(true, false, &standing(phase, role)), Go::Stay);
             }
         }
+        // The two pages never send the display to each other in turn.
+        for phase in [Phase::Off, Phase::Starting, Phase::Idle, Phase::Forming, Phase::Invited, Phase::Running, Phase::Paused, Phase::Suspended, Phase::Ended] {
+            for role in [Role::None, Role::Member, Role::Leader] {
+                for paused_here in [false, true] {
+                    let standing = Standing { paused_here, ..standing(phase, role) };
+                    let both = (console_display_goes(Some(&standing), None), swarm_display_goes(true, true, &standing));
+                    assert_ne!(both, (Go::ToSwarm, Go::ToConsole), "{standing:?}");
+                }
+            }
+        }
+        // A standing is read off the feed's state: the instance's own row says its operator's hold.
+        let member = |n: u32, paused: bool| Member { n, paused, ..Member::default() };
+        let state = crate::swarm::Snapshot {
+            phase: Phase::Suspended,
+            this: This { role: Role::Member, n: 2, ..This::default() },
+            epoch: Some(crate::swarm::Epoch { id: "3f9a1c2e77b0".into(), ..Default::default() }),
+            members: vec![member(1, false), member(2, true), member(3, false)],
+            ..Default::default()
+        };
+        assert_eq!(Standing::of(&state), held_here(Phase::Suspended));
+        let other = crate::swarm::Snapshot { members: vec![member(1, true), member(2, false)], ..state.clone() };
+        assert_eq!(Standing::of(&other), standing(Phase::Suspended, Role::Member), "another member's hold is not this one's");
+        assert_eq!(Standing::of(&crate::swarm::Snapshot::default()), Standing::default());
         // What one page tells the other in the URL.
         assert!(came_by_itself("?kiosk=1&auto=1") && came_by_itself("?auto=1") && !came_by_itself("?kiosk=1") && !came_by_itself("?auto=10") && !came_by_itself(""));
         assert_eq!(held_epoch("?kiosk=1&held=3f9a1c2e77b0"), Some("3f9a1c2e77b0".to_string()));
@@ -818,8 +934,51 @@ mod tests {
         assert_eq!(held_epoch(&format!("?kiosk=1{}", display_extra(false, "3f9a1c2e77b0"))).as_deref(), Some("3f9a1c2e77b0"), "what one page writes the other reads");
         // The status answer's JSON.
         let read: Standing = serde_json::from_str(r#"{"phase":"suspended","role":"member","epoch":"3f9a1c2e77b0"}"#).unwrap();
-        assert_eq!(read, standing(Phase::Suspended, Role::Member));
-        assert_eq!(serde_json::to_string(&read).unwrap(), r#"{"phase":"suspended","role":"member","epoch":"3f9a1c2e77b0"}"#);
+        assert_eq!(read, standing(Phase::Suspended, Role::Member), "a status answer without the field says no hold");
+        assert_eq!(serde_json::to_string(&held_here(Phase::Suspended)).unwrap(), r#"{"phase":"suspended","role":"member","epoch":"3f9a1c2e77b0","paused_here":true}"#);
+    }
+
+    /// The ended view counts every task it lists. A task whose answers
+    /// differ was counted nowhere: one task reported and two with a report
+    /// and a decline each read "1 reported, 0 declined, 0 open" (the second
+    /// look at the swarm, 2026-12-17).
+    #[test]
+    fn the_ended_views_counts_are_the_tasks_it_lists() {
+        let task = |state: TaskState| Task { state, ..Task::default() };
+        let tasks = [task(TaskState::Reported), task(TaskState::Answered), task(TaskState::Answered), task(TaskState::Open), task(TaskState::Declined), task(TaskState::Reported)];
+        assert_eq!(tasks_line(&tasks), "2 reported, 1 declined, 2 answered in more than one way, 1 open, of the ones the last entries tell of");
+        assert_eq!(tasks_line(&[]), "0 reported, 0 declined, 0 answered in more than one way, 0 open, of the ones the last entries tell of");
+        // Whatever states a task may stand in, the counts are all of them.
+        for state in [TaskState::Open, TaskState::Reported, TaskState::Declined, TaskState::Answered] {
+            let line = tasks_line(&[task(state)]);
+            let counted: usize = line.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok()).sum();
+            assert_eq!(counted, 1, "{state:?}: {line}");
+        }
+    }
+
+    /// A page links this machine's other door at the port the browser
+    /// reaches it at. The link named the port the OS listens on: on the
+    /// launcher's second instance, whose doors are 3445 and 3446 of the
+    /// host, the swarm page's link to its console opened the first
+    /// instance's (the second look at the swarm, 2026-12-17).
+    #[test]
+    fn the_other_door_is_linked_at_the_port_the_browser_reaches_it_at() {
+        // Reached at the OS's own ports, from either door.
+        assert_eq!(other_door_port(3346, 3345, "3346"), Some(3345));
+        assert_eq!(other_door_port(3345, 3346, "3345"), Some(3346));
+        // The launcher's second and third instances.
+        assert_eq!(other_door_port(3346, 3345, "3446"), Some(3445));
+        assert_eq!(other_door_port(3345, 3346, "3445"), Some(3446));
+        assert_eq!(other_door_port(3345, 3346, "3545"), Some(3546));
+        // Forwarded down as well as up.
+        assert_eq!(other_door_port(3346, 3345, "346"), Some(345));
+        // A URL without a port: the OS's own.
+        assert_eq!(other_door_port(3346, 3345, ""), Some(3345));
+        // No door, and nothing that is no port.
+        assert_eq!(other_door_port(3346, 0, "3346"), None);
+        assert_eq!(other_door_port(3346, 3345, "https"), None);
+        assert_eq!(other_door_port(3345, 3346, "65535"), None, "past the last port");
+        assert_eq!(other_door_port(3346, 3345, "1"), None, "port 0 is none");
     }
 
     /// The page's controls are the service's words, each a button that

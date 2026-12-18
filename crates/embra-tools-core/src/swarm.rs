@@ -976,12 +976,14 @@ pub const BUILT_IN_KINDS: [&str; 8] = ["task", "ask", "poll", "answer", "report"
 
 /// A kind's number, which is the same on every page of every instance:
 /// a built-in kind's place, and after those the number the leader gave a
-/// kind when the frame took it (from 1, never given twice).
+/// kind when the frame took it (from 1, never given twice). A number that
+/// has no place after the built-in kinds is none: the kind is drawn as
+/// one the frame does not declare.
 pub fn kind_number(name: &str, declared: Option<u32>) -> Option<u32> {
     if let Some(place) = BUILT_IN_KINDS.iter().position(|kind| *kind == name) {
         return Some(place as u32);
     }
-    declared.filter(|ordinal| *ordinal > 0).map(|ordinal| BUILT_IN_KINDS.len() as u32 + ordinal - 1)
+    declared.filter(|ordinal| *ordinal > 0).and_then(|ordinal| (BUILT_IN_KINDS.len() as u32 - 1).checked_add(ordinal))
 }
 
 /// The colours a kind can have, as tokens of the theme. None is the red
@@ -1691,6 +1693,14 @@ mod tests {
         assert_eq!(kind_number("task", Some(4)), Some(0), "a built-in kind is itself under every frame");
         assert_eq!(kind_number("challenge", Some(1)), Some(8));
         assert_eq!(kind_number("yield", Some(2)), Some(9));
+        // A number is a leader's to give, and one that has no place after
+        // the built-in kinds is no number: the sum wrapped to a built-in
+        // kind's look, and where sums are checked it ended the feed's task
+        // (the second look at the swarm, 2026-12-17).
+        assert_eq!(kind_number("yield", Some(u32::MAX - 7)), Some(u32::MAX));
+        for past in [u32::MAX - 6, u32::MAX - 1, u32::MAX] {
+            assert_eq!(kind_number("yield", Some(past)), None, "{past}");
+        }
         assert_eq!(kind_number("challenge", None), None);
         assert_eq!(kind_number("challenge", Some(0)), None, "a frame's numbers start at one");
 

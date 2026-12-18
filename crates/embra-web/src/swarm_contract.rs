@@ -64,8 +64,10 @@ fn declared(declarations: &str, property: &str) -> Option<String> {
 fn the_swarm_pages_path_is_one_word_in_the_banner_the_server_and_the_page() {
     let page = sources().into_iter().find(|(name, _)| name == "swarm/mod.rs").expect("the page's root").1;
     assert!(page.contains(&format!("pub const PATH: &str = \"{}\";", embra_boot::web::SWARM_PATH)), "the page's own path is the contract's");
-    // The link back names the console's path, and each link is built from this machine's own host and the door's port.
-    assert!(page.contains(&format!("other_door(status.console_page.as_ref()?.port, \"{}\")", embra_boot::web::CONSOLE_PATH)), "the console's path is the contract's");
+    // The link back names the console's path, and each link is built from this machine's own host and the two doors' ports:
+    // the page's own first, the other door's second (`other_door_port` says where the browser reaches it).
+    assert!(page.contains(&format!("other_door(status.swarm_page.as_ref()?.port, status.console_page.as_ref()?.port, \"{}\")", embra_boot::web::CONSOLE_PATH)), "the console's path is the contract's");
+    assert!(page.contains("other_door(status.console_page.as_ref()?.port, door.port, PATH)"), "and the console's page links the swarm page from its own door");
     assert_eq!(crate::assets::Door::Swarm.page().path(), embra_boot::web::SWARM_PATH);
     assert_eq!(embra_boot::web::swarm_urls("t", &[], None)[0].url, format!("https://localhost:{}{}?token=t", embra_boot::web::SWARM_PORT, embra_boot::web::SWARM_PATH));
 }
@@ -100,9 +102,11 @@ fn the_swarm_page_writes_what_other_machines_sent_as_text() {
         ],
         "every address the page loads or links to"
     );
-    // That link's URL is this machine's host and the status answer's port, and nothing else is made into one.
+    // That link's URL is this machine's host and a port made of the status answer's two and this page's own
+    // (`other_door_port`, numbers alone), and nothing else is made into one.
     let page = sources().into_iter().find(|(name, _)| name == "swarm/mod.rs").unwrap().1;
-    assert!(page.contains("let host = web_sys::window()?.location().hostname().ok()?;"));
+    assert!(page.contains("let host = location.hostname().ok()?;"));
+    assert!(page.contains("let port = embra_tools_core::swarm_page::other_door_port(here, there, &location.port().ok()?)?;"));
     assert!(page.contains("Some(format!(\"https://{host}:{port}{path}\"))"));
     assert_eq!(code(&page).matches("other_door(").count(), 3, "its definition, the console's page and the swarm page's own");
 }

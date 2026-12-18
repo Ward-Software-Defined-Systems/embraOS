@@ -360,11 +360,7 @@ pub fn Ended() -> impl IntoView {
                         <dd>{move || members.with(|members| members.iter().map(|member| format!("{} ({})", member.name, role_word(member.role))).collect::<Vec<_>>().join(", "))}</dd>
                         <dt>"Tasks"</dt>
                         <dd>
-                            {move || tasks.with(|tasks| {
-                                let count = |state| tasks.iter().filter(|task| task.state == state).count();
-                                use embra_tools_core::swarm::TaskState::{Declined, Open, Reported};
-                                format!("{} reported, {} declined, {} open, of the ones the last entries tell of", count(Reported), count(Declined), count(Open))
-                            })}
+                            {move || tasks.with(|tasks| embra_tools_core::swarm_page::tasks_line(tasks))}
                         </dd>
                         <dt>"Frame"</dt>
                         <dd>{move || frame.with(|frame| format!("version {}: {} shared terms, {} kinds of message beyond the built-in ones", frame.version, frame.terms.len(), frame.kinds.len()))}</dd>

@@ -394,13 +394,26 @@ mod tests {
             epoch: Some(embra_tools_core::swarm::Epoch { id: "3f9a1c2e77b0".into(), ..Default::default() }),
             ..Default::default()
         };
-        state.swarm.publish(embra_tools_core::swarm::SwarmMsg::Snapshot(Box::new(snapshot)));
+        state.swarm.publish(embra_tools_core::swarm::SwarmMsg::Snapshot(Box::new(snapshot.clone())));
         let said = pages(&state);
         assert_eq!(said["swarm_page"], json!({"port": 3346, "open": true}));
-        assert_eq!(said["swarm"], json!({"phase": "suspended", "role": "member", "epoch": "3f9a1c2e77b0"}));
+        assert_eq!(said["swarm"], json!({"phase": "suspended", "role": "member", "epoch": "3f9a1c2e77b0", "paused_here": false}));
         // What the page reads it with is the type that wrote it.
         let read: embra_tools_core::swarm_page::Standing = serde_json::from_value(said["swarm"].clone()).unwrap();
         assert_eq!(embra_tools_core::swarm_page::console_display_goes(Some(&read), None), embra_tools_core::swarm_page::Go::ToSwarm);
+        // Its operator holds its swarm turns: its own row says so, and its console is its operator's.
+        let held = embra_tools_core::swarm::Snapshot {
+            seq: snapshot.seq + 1,
+            this: embra_tools_core::swarm::This { n: 2, ..snapshot.this.clone() },
+            members: vec![embra_tools_core::swarm::Member { n: 2, paused: true, ..Default::default() }],
+            ..snapshot
+        };
+        state.swarm.publish(embra_tools_core::swarm::SwarmMsg::Snapshot(Box::new(held)));
+        let said = pages(&state);
+        assert_eq!(said["swarm"]["paused_here"], json!(true));
+        let read: embra_tools_core::swarm_page::Standing = serde_json::from_value(said["swarm"].clone()).unwrap();
+        assert!(!embra_tools_core::swarm_page::console_is_the_swarms(&read));
+        assert_eq!(embra_tools_core::swarm_page::console_display_goes(Some(&read), None), embra_tools_core::swarm_page::Go::Stay);
         state.swarm.publish(embra_tools_core::swarm::SwarmMsg::Offline { service: "off".into(), reason: String::new() });
         assert_eq!(pages(&state)["swarm"], Value::Null);
     }

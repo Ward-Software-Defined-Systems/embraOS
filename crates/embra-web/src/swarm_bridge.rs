@@ -78,10 +78,12 @@ pub fn address(reach: Option<&wire::Endpoint>, cards: &[Card]) -> String {
 /// best route first, then its link-local addresses, each without a card (a
 /// card names one of the machine that types it), with the port its links
 /// listen on when that is not the links' own. Whole addresses only, within
-/// a name's room.
+/// a name's room. The address QEMU's user network gives every VM is left
+/// out, as the banner leaves it out of its URLs: no other machine reaches a
+/// VM at it, and on another VM it is that VM's own.
 pub fn this_address(leases: &[Lease], link_locals: &[LinkLocal], link_port: u32) -> String {
     let port = if link_port == 0 { u32::from(embra_boot::swarm::LINK_PORT) } else { link_port };
-    let leased = leases.iter().filter_map(|lease| lease.ip.parse::<std::net::IpAddr>().ok());
+    let leased = leases.iter().filter(|lease| lease.ip != embra_boot::net_lease::QEMU_USER_IP).filter_map(|lease| lease.ip.parse::<std::net::IpAddr>().ok());
     let local = link_locals.iter().map(|address| std::net::IpAddr::V6(address.address));
     let mut out = String::new();
     for ip in leased.chain(local) {
@@ -931,6 +933,15 @@ pub(crate) mod tests {
         assert_eq!(this_address(&[], &[link_local("eth0", 2, 1)], 3347), "fe80::200:5eff:fe00:5301", "a cable and no lease");
         assert_eq!(this_address(&leases[..1], &[link_local("eth0", 2, 1)], 3447), "192.0.2.5:3447, [fe80::200:5eff:fe00:5301]:3447");
         assert_eq!(this_address(&[], &[link_local("eth0", 2, 1), link_local("eth1", 3, 1)], 3347), "fe80::200:5eff:fe00:5301", "one address on two cards is said once");
+        // QEMU's user network gives every VM one address, at which no other
+        // machine reaches it: the banner prints no URL for it and mDNS
+        // answers nothing on its card. It was listed here, first, and typed
+        // after `/swarm invite` on another VM it is that VM's own address
+        // (the second look at the swarm, 2026-12-17).
+        let qemus = [lease("eth0", embra_boot::net_lease::QEMU_USER_IP), lease("eth1", "192.0.2.5")];
+        assert_eq!(this_address(&qemus, &[], 3347), "192.0.2.5");
+        assert_eq!(this_address(&qemus[..1], &[link_local("eth1", 3, 1)], 3347), "fe80::200:5eff:fe00:5301");
+        assert_eq!(this_address(&qemus[..1], &[], 3347), "", "nothing another machine reaches it at");
         let many: Vec<_> = (0..9).map(|n| lease(&format!("eth{n}"), &format!("203.0.113.10{n}"))).collect();
         let shown = this_address(&many, &[link_local("eth0", 2, 1)], 3347);
         assert!(shown.chars().count() <= NAME_MAX && shown.ends_with("203.0.113.103"), "whole addresses only: {shown}");

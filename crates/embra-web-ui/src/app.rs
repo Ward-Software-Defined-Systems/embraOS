@@ -601,10 +601,9 @@ fn load_pill(load1: f64, load5: f64, load15: f64, cpu_count: Option<u32>) -> imp
     }
 }
 
-/// Whether a standing is a member's in an epoch that takes its turns.
+/// Whether a standing is a member's whose console takes no message.
 fn member_in_epoch(standing: &embra_tools_core::swarm_page::Standing) -> bool {
-    use embra_tools_core::swarm_page::{Go, console_display_goes};
-    console_display_goes(Some(standing), None) == Go::ToSwarm
+    embra_tools_core::swarm_page::console_is_the_swarms(standing)
 }
 
 #[component]
@@ -1052,13 +1051,15 @@ pub fn App() -> impl IntoView {
                         Some(view! { <>{cpu}{mem}{gpus}{data}{state_fs}{load}</> })
                     }}
                                 </div>
-                // This instance is a member of an epoch: its conversation is
-                // the swarm's, and the console takes no message until the
-                // epoch is over. Said here, where a message would be typed.
+                // This instance is a member of an epoch whose work goes on
+                // here: its conversation is the swarm's, and the console
+                // takes no message. Said here, where a message would be
+                // typed, and only while the brain holds one: not while the
+                // epoch is paused or this instance's swarm turns are held.
                 {move || status.with(|status| status.swarm.as_ref().is_some_and(member_in_epoch)).then(|| view! {
                     <div class="banner">
                         <span>
-                            "This instance is a member of an epoch (embraOS-Epoch-Swarm, experimental): its conversation is the epoch's and                              the swarm writes it. A message typed here is not taken until the epoch is over; commands still run.                              /swarm pause holds this instance's swarm turns, and the Epoch Swarm page shows the epoch."
+                            "This instance is a member of an epoch (embraOS-Epoch-Swarm, experimental): its conversation is the epoch's and                              the swarm writes it. A message typed here is not taken while the epoch's work goes on here; commands still run.                              /swarm pause holds this instance's swarm turns, and the Epoch Swarm page shows the epoch."
                         </span>
                     </div>
                 })}

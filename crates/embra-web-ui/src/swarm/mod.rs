@@ -159,14 +159,18 @@ fn layout_now() -> Layout {
     layout_for(width, embra_tools_core::font::page_scale(crate::font::shown().size))
 }
 
-/// A page of this machine's other door: the same host, that door's port.
-/// No token is in it: the cookie the web console set is this host's,
-/// whatever the port. The host is the one this page was reached at, and
-/// the port and the path are the web console's own: nothing of the feed
-/// is in the URL.
-fn other_door(port: u16, path: &str) -> Option<String> {
-    let host = web_sys::window()?.location().hostname().ok()?;
-    if host.is_empty() || port == 0 {
+/// A page of this machine's other door: the same host, that door's port
+/// as the browser reaches it (`other_door_port`: `here` and `there` are
+/// the ports the OS listens on, and this page's own URL says how far a
+/// forwarded port is from them). No token is in it: the cookie the web
+/// console set is this host's, whatever the port. The host is the one
+/// this page was reached at, and the path is the web console's own:
+/// nothing of the feed is in the URL.
+fn other_door(here: u16, there: u16, path: &str) -> Option<String> {
+    let location = web_sys::window()?.location();
+    let host = location.hostname().ok()?;
+    let port = embra_tools_core::swarm_page::other_door_port(here, there, &location.port().ok()?)?;
+    if host.is_empty() {
         return None;
     }
     // An IPv6 literal keeps its brackets in a URL; `hostname` has them.
@@ -175,14 +179,14 @@ fn other_door(port: u16, path: &str) -> Option<String> {
 
 /// The console's page, for the swarm page's link back to it.
 fn console_url(status: &crate::status::StatusData) -> Option<String> {
-    other_door(status.console_page.as_ref()?.port, "/embraOS")
+    other_door(status.swarm_page.as_ref()?.port, status.console_page.as_ref()?.port, "/embraOS")
 }
 
 /// The swarm page, for a console page's link to it. None where the web
 /// console names no such door, or says that the door is shut.
 pub fn url_from_console(status: &crate::status::StatusData) -> Option<String> {
     let door = status.swarm_page.as_ref().filter(|door| door.open)?;
-    other_door(door.port, PATH)
+    other_door(status.console_page.as_ref()?.port, door.port, PATH)
 }
 
 /// A button for one control. One that asks twice shows what it will do
@@ -250,7 +254,7 @@ fn display_console(page: Page) {
     let going = StoredValue::new(false);
     Effect::new(move |_| {
         let goes = page.feed.with(|feed| match feed {
-            Some(feed) => swarm_display_goes(by_itself, feed.live, feed.state.phase, feed.state.this.role),
+            Some(feed) => swarm_display_goes(by_itself, feed.live, &embra_tools_core::swarm_page::Standing::of(&feed.state)),
             None => Go::Stay,
         });
         if goes == Go::ToConsole && !going.get_value() {

@@ -79,7 +79,7 @@ The page shows one of these, by where the swarm stands on the instance:
 
 **Text from other machines** (a name, a goal, a charter, a message) is shown as text, cut to a bound and stripped of control and direction-changing characters. The page builds no link and no markup from it.
 
-On a machine with a display, the display console of a member goes to the swarm page by itself and comes back when the epoch is put away or the instance takes the lead ([BUILD/QUICK-START.md](../BUILD/QUICK-START.md), The display console).
+On a machine with a display, the display console of a member goes to the swarm page by itself while the epoch's work goes on there, and comes back when the epoch is put away, when the instance takes the lead, and when its operator holds its swarm turns ([BUILD/QUICK-START.md](../BUILD/QUICK-START.md), The display console). The console's page says that a message typed there is not taken only while that is so: a pause of the epoch and the operator's own hold give the console back.
 
 ## The work
 
