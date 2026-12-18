@@ -2177,6 +2177,55 @@ mod tests {
         assert!(world.was_handed(1, task));
     }
 
+    /// Five machines; the fifth writes findings, the last of which the
+    /// fourth does not get (it is cut off meanwhile). Then the fifth
+    /// machine's disk goes back and it writes alone: two histories, which
+    /// every member finds. The members hold its first history, the fourth
+    /// one entry short of the others.
+    fn two_histories_with_one_member_an_entry_short(seed: u64) -> (World, u64) {
+        let mut world = settled_world(seed, 5);
+        for n in 0..2 {
+            world.send(4, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(1_000);
+        world.isolate(3);
+        world.send(4, frame::FINDING, &[], b"the finding the fourth machine misses").unwrap();
+        world.run(1_000);
+        world.crash(4, true);
+        let held = world.nodes[4].disk[4].len();
+        world.nodes[4].disk[4].truncate(held - 2);
+        world.isolate(4);
+        world.start(4);
+        world.run(REJOIN_WAIT_MS + 3_000);
+        assert_eq!(world.member(4).heads()[4], held as u64 - 1, "alone, it wrote its key where its peers hold a finding");
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| (0..5).all(|node| world.member(node).is_forked(4))), "every member finds the two histories");
+        world.run(2_000);
+        (world, held as u64)
+    }
+
+    /// After two histories of a machine are found, the lead still passes
+    /// to every member. A member takes nothing more of such a machine's
+    /// log, and the members hold it to different places: a claim names it
+    /// as far as its author holds it, so a member that held less could
+    /// never judge the claim and stayed in the term before, for good. What
+    /// a claim names of such a log is still fetched, where it continues
+    /// the history held here.
+    #[test]
+    fn after_two_histories_are_found_the_lead_still_passes_to_every_member() {
+        let (mut world, held) = two_histories_with_one_member_an_entry_short(61);
+        assert_eq!((world.member(1).heads()[4], world.member(3).heads()[4]), (held, held - 1), "the fourth machine holds one entry less of it");
+        world.crash(0, true);
+        let followed = |world: &World| world.member(1).leads() && [2, 3].iter().all(|node| world.member(*node).state().term() == 2);
+        let taken = world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 2 * FETCH_WAIT_MS + 10_000, followed);
+        assert!(taken, "the second machine leads term 2 and the others follow it: the fourth holds {:?} in term {}", world.member(3).heads(), world.member(3).state().term());
+        assert_eq!(world.member(3).heads()[4], held, "the entry the claim names was fetched");
+        assert!(!world.member(1).is_held());
+        let task = world.send(1, frame::TASK, &[3], b"carry on").unwrap();
+        world.run(500);
+        assert!(world.was_handed(3, task));
+    }
+
     /// A machine whose disk went back by one entry, and that wrote its key
     /// alone, holds a log as long as its peers' copies: a pulse's heads say
     /// nothing of it. The first link it makes shows the member the entry at

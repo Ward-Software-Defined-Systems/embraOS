@@ -1080,7 +1080,13 @@ impl Member {
     fn fetch(&mut self, now: Time, author: usize, over: LinkId, out: &mut Vec<Out>) {
         let from = self.logs[author].head() + 1;
         let of_its_author = self.links.get(&over).is_some_and(|state| state.member == author);
-        let to = if of_its_author { self.want[author] } else { self.want[author].max(self.sought[author]) };
+        let to = if self.forked[author] {
+            self.sought[author]
+        } else if of_its_author {
+            self.want[author]
+        } else {
+            self.want[author].max(self.sought[author])
+        };
         if to < from {
             return;
         }
@@ -1095,12 +1101,14 @@ impl Member {
     /// any member, one after another. An answer is waited for, and one that
     /// brought nothing is like none (`link_frame`): the next member is
     /// asked after the wait. A member that holds more is asked at once
-    /// when the one asked last holds no more.
+    /// when the one asked last holds no more. Of a machine with two
+    /// histories the log is asked for as far as a claim or a word names
+    /// it and no further, and never of the machine itself (`take_entry`).
     fn fetch_what_it_lacks(&mut self, now: Time, out: &mut Vec<Out>) {
         for author in 0..self.n() {
             let head = self.logs[author].head();
-            let exists = self.want[author] > head;
-            if self.forked[author] || !(exists || self.sought[author] > head) {
+            let exists = !self.forked[author] && self.want[author] > head;
+            if !(exists || self.sought[author] > head) {
                 continue;
             }
             let asked = self.fetching[author];
@@ -1192,7 +1200,17 @@ impl Member {
     /// and told as a fork when its author has two histories.
     fn take_entry(&mut self, entry: Entry, out: &mut Vec<Out>) {
         let author = entry.body.author as usize;
-        if entry.body.epoch_id != self.epoch.0 || author >= self.n() || self.forked[author] {
+        if entry.body.epoch_id != self.epoch.0 || author >= self.n() {
+            return;
+        }
+        // Of a machine with two histories nothing more is taken, but for
+        // what a claim or a word names of its log, where that continues
+        // the history held here. The members hold such a log to different
+        // places (each stopped where it was when the two histories were
+        // found), and a claim names it as far as its author holds it: a
+        // member that held less could never judge the claim, and stayed in
+        // the term before when the lead passed.
+        if self.forked[author] && !(entry.body.seq <= self.sought[author] && self.logs[author].offered(&entry) == Offered::Next) {
             return;
         }
         self.want[author] = self.want[author].max(entry.body.seq);
