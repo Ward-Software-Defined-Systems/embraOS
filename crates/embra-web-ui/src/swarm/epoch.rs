@@ -214,7 +214,7 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                     <button type="button" class="sw-tab" role="tab" aria-selected=move || (shown() == each).to_string() on:click=move |_| tab.set(each)>
                         {each.label()}
                         {move || match each {
-                            Tab::Members => Some(members.with(Vec::len)),
+                            Tab::Members => Some(members.with(|members| embra_tools_core::swarm_page::members_in(members))),
                             Tab::Tasks => Some(tasks.with(|tasks| tasks.0.iter().filter(|task| task.state == embra_tools_core::swarm::TaskState::Open).count())),
                             _ => None,
                         }
@@ -357,7 +357,7 @@ pub fn Ended() -> impl IntoView {
                     <h2>"As it stood"</h2>
                     <dl class="sw-facts">
                         <dt>"Members"</dt>
-                        <dd>{move || members.with(|members| members.iter().map(|member| format!("{} ({})", member.name, role_word(member.role))).collect::<Vec<_>>().join(", "))}</dd>
+                        <dd>{move || members.with(|members| embra_tools_core::swarm_page::members_line(members))}</dd>
                         <dt>"Tasks"</dt>
                         <dd>
                             {move || tasks.with(|tasks| embra_tools_core::swarm_page::tasks_line(tasks))}

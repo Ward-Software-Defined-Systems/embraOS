@@ -620,6 +620,31 @@ pub fn task_word(state: TaskState) -> &'static str {
     }
 }
 
+/// How many of the charter's machines are in the epoch: a row whose link
+/// is out is a machine that left, was removed or never accepted, and is
+/// counted with the members no longer.
+pub fn members_in(members: &[Member]) -> usize {
+    members.iter().filter(|member| member.link != Link::Out).count()
+}
+
+/// The members of an epoch that is over, each with its role, and after
+/// them the machines the charter names that were out of it at the end. A
+/// machine that never joined was listed as a member.
+pub fn members_line(members: &[Member]) -> String {
+    let named = |out: bool| -> Vec<String> {
+        members
+            .iter()
+            .filter(|member| (member.link == Link::Out) == out)
+            .map(|member| if out { member.name.clone() } else { format!("{} ({})", member.name, role_word(member.role)) })
+            .collect()
+    };
+    match (named(false).join(", "), named(true).join(", ")) {
+        (inside, out) if out.is_empty() => inside,
+        (inside, out) if inside.is_empty() => format!("out of it at the end: {out}"),
+        (inside, out) => format!("{inside}; out of it at the end: {out}"),
+    }
+}
+
 /// The tasks of an epoch that is over, counted by how each stood: every
 /// state has its count, so the counts are the tasks listed. A task whose
 /// answers differ (`answered`) was in none of them.
@@ -936,6 +961,21 @@ mod tests {
         let read: Standing = serde_json::from_str(r#"{"phase":"suspended","role":"member","epoch":"3f9a1c2e77b0"}"#).unwrap();
         assert_eq!(read, standing(Phase::Suspended, Role::Member), "a status answer without the field says no hold");
         assert_eq!(serde_json::to_string(&held_here(Phase::Suspended)).unwrap(), r#"{"phase":"suspended","role":"member","epoch":"3f9a1c2e77b0","paused_here":true}"#);
+    }
+
+    /// The members' count and the ended view's list are of the machines in
+    /// the epoch: a machine that declined, left or was removed has a row
+    /// (its link is out), and was counted and listed as a member (the
+    /// second look at the swarm, 2026-12-17).
+    #[test]
+    fn a_machine_that_is_out_is_not_counted_or_listed_as_a_member() {
+        let member = |name: &str, role: Role, link: Link| Member { name: name.into(), role, link, ..Member::default() };
+        let rows = [member("Embra", Role::Leader, Link::Own), member("Aspen", Role::Member, Link::Up), member("Cerulean", Role::Member, Link::Lost), member("Dorado", Role::Member, Link::Out)];
+        assert_eq!(members_in(&rows), 3);
+        assert_eq!(members_line(&rows), "Embra (leader), Aspen (member), Cerulean (member); out of it at the end: Dorado");
+        assert_eq!(members_line(&rows[..3]), "Embra (leader), Aspen (member), Cerulean (member)");
+        assert_eq!(members_line(&rows[3..]), "out of it at the end: Dorado");
+        assert_eq!((members_in(&[]), members_line(&[])), (0, String::new()));
     }
 
     /// The ended view counts every task it lists. A task whose answers
