@@ -578,12 +578,16 @@ impl Node {
 
     /// A machine that accepted is handed the sealed charter until it is
     /// seen as a member: it may not have been reached when the epoch
-    /// began.
+    /// began. One that is no member any more (removed since, as the logs
+    /// say now, whatever the charter's list says) is called no longer:
+    /// handed the charter, a machine that was removed began an epoch every
+    /// member refused it in.
     fn hand_the_charter(&mut self, now: Time, out: &mut Vec<Do>) {
         let mut next_token = self.next_token;
         let Some(run) = &mut self.run else { return };
         let member = &run.member;
-        run.hands.retain(|hand| !member.is_linked(hand.owed.member));
+        let view = member.state().current();
+        run.hands.retain(|hand| view.is_member(hand.owed.member) && !member.is_linked(hand.owed.member));
         for hand in &mut run.hands {
             let Some(reach) = &hand.owed.reach else { continue };
             if hand.dial.is_some() || hand.called_at.is_some_and(|at| now.since(at) < HAND_EVERY_MS) {
@@ -852,7 +856,10 @@ impl Node {
                 // A machine that is linked or heard holds the epoch already:
                 // one that asks in its name is a copy of it.
                 let absent = |member: usize| !run.member.is_linked(member) && !run.member.hears(member, now);
-                let accepted = !hello.leads && sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member) && absent(member));
+                // And a member still, as the logs say now: the charter's
+                // list holds a machine that was removed since.
+                let still = |member: usize| run.member.state().current().is_member(member);
+                let accepted = !hello.leads && sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member) && still(member) && absent(member));
                 if accepted {
                     out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
                     out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
@@ -2743,6 +2750,49 @@ mod tests {
         town.run(HANDED_BACK_AFTER_MS + 30_000);
         assert!(town.node(2).member().is_some_and(|member| !member.is_recovering()), "the second machine handed it the charter");
         assert!(town.snapshot(2).epoch.is_some_and(|epoch| epoch.taken_back.is_none()), "an epoch it begins, not one it takes back");
+    }
+
+    /// A machine that accepted, was not reached when the epoch began and
+    /// was removed since is handed nothing: its inviter calls it no more,
+    /// and a member it asks tells it where that member stands. Both ways
+    /// of handing looked at the charter's members, among which the machine
+    /// still stands: it was handed the charter with every member's
+    /// judgment and began the epoch, every member refused its calls, and
+    /// it stayed a member in its own eyes until its operator voided (the
+    /// second look at the swarm, 2026-12-17).
+    #[test]
+    fn a_machine_that_was_removed_before_it_joined_is_handed_no_charter() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        for machine in 1..3 {
+            town.control(machine, Control::Open(true)).unwrap();
+        }
+        let invite = (1..3).map(|machine| InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(machine).me().0.to_vec())) }).collect();
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        for machine in 1..3 {
+            let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(machine).me().0.to_vec());
+            town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+            town.control(machine, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        }
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        for machine in 0..3 {
+            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        }
+        // The third machine accepted and stops before the epoch begins; its leader's operator then removes it.
+        town.stop(2);
+        assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
+        town.run(20_000);
+        town.control(0, Control::Expel(crate::proto::ExpelMember { member: 2, reason: "it never came".into() })).unwrap();
+        town.run(10_000);
+        for member in 0..2 {
+            assert!(!town.node(member).member().unwrap().state().current().is_member(2), "it was removed, as machine {member} holds it");
+        }
+        let sent = town.charters_sent.len();
+        town.start(2);
+        assert_eq!(town.phase(2), Phase::Invited, "it waits for the charter it accepted");
+        town.run(HANDED_BACK_AFTER_MS + 60_000);
+        assert!(town.node(2).member().is_none(), "it is handed nothing, and begins no epoch");
+        assert_eq!(town.charters_sent.len(), sent, "no member sent it the charter: {:?}", town.charters_sent.iter().skip(sent).map(|(from, to, _)| (*from, *to)).collect::<Vec<_>>());
     }
 
     /// A member hands a charter back again at intervals that double, up

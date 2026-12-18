@@ -2125,6 +2125,42 @@ mod tests {
         assert_eq!(world.member(0).state().generation(), next, "no new generation for one restart");
     }
 
+    /// A leader that lost the bus's key and is answered by nobody makes the
+    /// next generation, and a removal it wrote that is not settled is
+    /// waited for first, as it is where a key is owed: the key goes to the
+    /// members that remain. That branch had no such wait: the machine being
+    /// removed was handed the key that was then in effect, and the removal
+    /// that settled after it owed no further one (the second look at the
+    /// swarm, 2026-12-17).
+    #[test]
+    fn a_leader_that_lost_the_key_waits_for_a_removal_it_wrote_before_it_makes_the_next() {
+        let mut world = settled_world(41, 5);
+        for node in 0..5 {
+            world.crash(node, true);
+        }
+        for node in 0..5 {
+            world.start(node);
+        }
+        // The leader asks its members for the key, and none holds one.
+        assert!(world.run_until(20_000, |world| world.member(0).asked_for_the_key().is_some() && world.member(0).may_write()), "the leader asks for the key");
+        let asked = world.member(0).asked_for_the_key().unwrap();
+        // A store that takes a moment: an entry is not settled at once.
+        world.sync = (300, 400);
+        // Just before the leader gives its wait up, its operator removes a member.
+        world.run(FETCH_WAIT_MS - 150 - world.time().since(asked));
+        world.with(0, |member, _, _| member.expel(3, "it is not wanted")).unwrap();
+        let remain = [0, 1, 2, 4];
+        let done = world.run_until(40_000, |world| {
+            let leader = world.member(0);
+            leader.state().current().members == 0b10111 && leader.sealing().is_some_and(|key| key != FIRST_KEY) && remain.iter().all(|node| world.member(*node).sealing() == leader.sealing())
+        });
+        assert!(done, "the machine is removed, and the members that remain seal with a new key");
+        let in_effect = world.member(0).state().generation();
+        assert_eq!(world.member(0).sealing(), Some(in_effect));
+        assert!(!world.member(3).holds_key(in_effect), "the machine that was removed was never handed the key in effect");
+        assert!(world.nodes[3].events.contains(&Event::Removed(3)), "it knows it is out");
+    }
+
     /// A machine whose disk went back in time finds that its peers hold
     /// more of its own log than it does, and fetches its own entries
     /// before it writes anything beside them.

@@ -1987,7 +1987,11 @@ impl Member {
         if greeted.is_empty() || self.key_asked.is_some_and(|at| now.since(at) < FETCH_WAIT_MS) {
             return;
         }
-        if leads && self.key_asked.is_some() && !self.pending_of_mine(frame::REKEY) {
+        // Nobody answered: the leader makes the next key. A removal that
+        // is written and not settled is waited for here too: a key made
+        // before it goes to the machine that is being removed, and is the
+        // key in effect after it.
+        if leads && self.key_asked.is_some() && !self.pending_of_mine(frame::REKEY) && !self.pending_of_mine(frame::REMOVE) {
             self.rekey(wall_ms, out);
         } else {
             for id in greeted {
@@ -2243,6 +2247,11 @@ impl Member {
 
     pub(crate) fn holds_key(&self, generation: Generation) -> bool {
         self.keys.contains_key(&generation)
+    }
+
+    /// When this machine last asked its links for the key in effect.
+    pub(crate) fn asked_for_the_key(&self) -> Option<Time> {
+        self.key_asked
     }
 
     /// How far this member holds `author`'s log, on disk or not yet.
