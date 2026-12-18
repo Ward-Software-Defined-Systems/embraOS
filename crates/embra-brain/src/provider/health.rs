@@ -867,9 +867,11 @@ mod tests {
         assert!(n[0].message.contains("run /model to pick"), "{}", n[0].message);
         assert!(!n[0].message.contains("--setup"), "{}", n[0].message);
 
-        // Gemini, Ollama, LM Studio and a native model pick their model
-        // with `/model` too.
-        for kind in [ProviderKind::Gemini, ProviderKind::Ollama, ProviderKind::LmStudio, ProviderKind::Native] {
+        // Gemini, OpenAI, Ollama, LM Studio and a native model pick their
+        // model with `/model` too: every provider there is.
+        let others: Vec<ProviderKind> = ProviderKind::ALL.into_iter().filter(|kind| *kind != ProviderKind::Anthropic).collect();
+        assert!(others.contains(&ProviderKind::OpenAi) && others.len() == 5);
+        for kind in others {
             let mut absent = ProviderProbe::base(&target(kind, "m", ""), "host".into());
             absent.reachable = true;
             absent.model_present = Some(false);
@@ -938,6 +940,19 @@ mod tests {
         let p = probe(Some(&gemini)).await;
         assert!(p.reachable && p.model_present == Some(true), "{p:?}");
         assert_eq!(p.endpoint, gateway_host);
+        // OpenAI's, under the gateway's prefix for it, with its key as a bearer.
+        let astra = crate::provider::openai::DEFAULT_MODEL;
+        Mock::given(method("GET"))
+            .and(path(format!("/openai/v1/models/{astra}")))
+            .and(wiremock::matchers::header("authorization", "Bearer sk-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let openai = target(ProviderKind::OpenAi, astra, &format!("{}/openai", server.uri()));
+        let p = probe(Some(&openai)).await;
+        assert!(p.reachable && p.model_present == Some(true), "{p:?}");
+        assert_eq!((p.endpoint.as_str(), p.kind.as_str()), (gateway_host.as_str(), "openai"));
     }
 
     /// A gateway toggle changes the host reached, so the probe that follows
@@ -995,6 +1010,29 @@ mod tests {
         assert!(!p.reachable && p.model_present.is_none() && p.key_state.is_none());
         assert!(p.error.is_some());
         assert_eq!(p.state(), "down");
+
+        // OpenAI: the same three answers, its key as a bearer and in no
+        // header of another provider's. Its arm was run by the live test
+        // alone, which is ignored (the second look, 2026-12-17).
+        let astra = crate::provider::openai::DEFAULT_MODEL;
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path(format!("/v1/models/{astra}"))).respond_with(ResponseTemplate::new(200).set_body_string("{}")).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/models/gpt-nope")).respond_with(ResponseTemplate::new(404).set_body_string("{}")).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/models/gpt-denied")).respond_with(ResponseTemplate::new(401).set_body_string("{}")).mount(&server).await;
+        let t = target(ProviderKind::OpenAi, astra, &server.uri());
+        let p = probe(Some(&t)).await;
+        assert!(p.reachable && p.model_present == Some(true) && p.key_state.as_deref() == Some("valid"), "{p:?}");
+        assert_eq!(p.kind, "openai");
+        let req = &server.received_requests().await.unwrap()[0];
+        assert_eq!(req.headers.get("authorization").unwrap(), "Bearer sk-test");
+        assert!(req.headers.get("x-api-key").is_none() && req.headers.get("x-goog-api-key").is_none() && req.headers.get("anthropic-version").is_none());
+        assert_eq!(req.headers.get("user-agent").unwrap(), embra_tools_core::USER_AGENT);
+        let p = probe(Some(&target(ProviderKind::OpenAi, "gpt-nope", &server.uri()))).await;
+        assert!(p.reachable && p.model_present == Some(false), "{p:?}");
+        let p = probe(Some(&target(ProviderKind::OpenAi, "gpt-denied", &server.uri()))).await;
+        assert!(p.reachable && p.key_state.as_deref() == Some("invalid"), "{p:?}");
+        let p = probe(Some(&target(ProviderKind::OpenAi, astra, "http://127.0.0.1:1"))).await;
+        assert!(!p.reachable && p.error.is_some() && p.state() == "down");
     }
 
     #[tokio::test]

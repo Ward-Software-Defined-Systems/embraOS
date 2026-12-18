@@ -19,6 +19,16 @@ pub(super) async fn handle_request(
     handle_turn(req, Handed::Nothing, tx, ctx, config_tz, api_key, stop_rx).await
 }
 
+/// Why a message was not sent on, said to the console that sent it: the
+/// stored configuration could not be read (`failed`: the read's own
+/// words), or the database holds none this build reads.
+pub(super) fn no_configuration_notice(failed: Option<&str>) -> String {
+    match failed {
+        Some(why) => format!("This message was not sent on: the stored configuration could not be read ({why}). Nothing was asked of a model. Send it again."),
+        None => "This message was not sent on: this instance holds no configuration this build reads. Nothing was asked of a model.".to_string(),
+    }
+}
+
 /// What a turn is handed with its request, when it is more than a message
 /// a console sent. It reaches the turn in-band, never by a marker a
 /// console's next message would take.
@@ -278,8 +288,23 @@ async fn run_request(
             };
             let tx = tee.sender();
 
-            // Load config — api_key is the boot key embrad handed the brain (EMBRA_API_KEY) or a development host's env, not WardSONDB
-            let loaded_config = config::load_config(db).await.unwrap_or_else(|_| config::SystemConfig::boot_fallback(api_key.to_string(), config_tz.to_string()));
+            // Load config — api_key is the boot key embrad handed the brain (EMBRA_API_KEY) or a development host's env, not WardSONDB.
+            // A turn runs on the stored configuration or not at all: the
+            // boot's defaults in its place name Anthropic whatever provider
+            // that key is of, and know no gateway, no tool policy and no
+            // stored secret (`config::stored_config`).
+            let loaded_config = match config::stored_config(db).await {
+                Ok(config::Stored::Config(stored)) => *stored,
+                other => {
+                    let _ = tx.send(Ok(ConversationResponse {
+                        response_type: Some(conversation_response::ResponseType::System(SystemMessage {
+                            content: no_configuration_notice(other.err().map(|e| e.to_string()).as_deref()),
+                            msg_type: SystemMessageType::Error as i32,
+                        })),
+                    })).await;
+                    return Ok(());
+                }
+            };
             let config_name = loaded_config.name.clone();
 
             // Provider-aware credential precheck. For Anthropic/Gemini,
@@ -2666,9 +2691,15 @@ pub(super) fn terminal_outcome_notice(
             SystemMessageType::Warning,
             "Turn stopped by operator — any partial response above is incomplete.".to_string(),
         )),
+        // The provider's own word for it, where the turn carries one (an
+        // incomplete response of OpenAI's for a reason this build names no
+        // outcome for).
         TurnOutcome::EarlyStop(reason) => Some((
             SystemMessageType::Error,
-            format!("Provider stopped this response early ({reason:?})."),
+            match stop_details.and_then(|d| d.category.as_deref()) {
+                Some(said) => format!("Provider stopped this response early ({reason:?}: {said})."),
+                None => format!("Provider stopped this response early ({reason:?})."),
+            },
         )),
     }
 }

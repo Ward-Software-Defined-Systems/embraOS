@@ -229,11 +229,12 @@ pub struct SystemConfig {
 }
 
 impl SystemConfig {
-    /// The configuration a boot runs on when `load_config` fails (the
-    /// first boot, before the wizard): the defaults, with the key embrad
-    /// handed over and the timezone STATE holds. The one literal the three
-    /// boot paths shared (#38); no `Default` is derived, so a new field is
-    /// still named here and at every other construction.
+    /// The defaults, with a key and a timezone: what a test builds a
+    /// configuration from, and what the cron tick reads the timezone of
+    /// when the stored one does not read. No turn runs on it: it names
+    /// Anthropic whatever provider the key is of ([`stored_config`]). No
+    /// `Default` is derived, so a new field is still named here and at
+    /// every other construction (#38).
     pub fn boot_fallback(api_key: String, timezone: String) -> Self {
         SystemConfig {
             name: "Embra".to_string(),
@@ -850,22 +851,63 @@ pub fn validate_intelligence_name(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-pub async fn load_config(db: &WardsonDbClient) -> Result<SystemConfig> {
+/// What the database holds of the configuration.
+#[derive(Debug)]
+pub enum Stored {
+    Config(Box<SystemConfig>),
+    /// The database answers, and holds none: a first boot.
+    Absent,
+    /// It holds a document this build does not read, and why.
+    Unread(String),
+}
+
+/// The stored configuration, as the database holds it. An error is a read
+/// that failed, and says nothing of what is stored: it is no first boot,
+/// and nothing runs on the boot's defaults in its place. A turn that did
+/// went to Anthropic with the key embrad handed the brain, which is the
+/// active provider's (OpenAI's on an instance OpenAI leads), and a console
+/// that attached while the database did not answer was shown the first
+/// boot's setup (the second look, 2026-12-17).
+pub async fn stored_config(db: &WardsonDbClient) -> Result<Stored> {
+    use crate::db::error::is_not_found;
     // Try direct GET by well-known ID first
-    let mut config = match db.read("config.system", "config").await {
-        Ok(doc) => serde_json::from_value::<SystemConfig>(doc)?,
-        Err(_) => {
-            // Fallback: query pattern (pre-migration data)
-            let results = db
-                .query("config.system", &crate::db::client::first_doc_query_body())
-                .await?;
-            let doc = results
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("No system config found"))?;
-            serde_json::from_value::<SystemConfig>(doc)?
+    let doc = match db.read("config.system", "config").await {
+        Ok(doc) => doc,
+        Err(direct) => {
+            // Fallback: query pattern (pre-migration data). It also tells
+            // a collection that answers and is empty from a read that failed.
+            match db.query("config.system", &crate::db::client::first_doc_query_body()).await {
+                Ok(results) => match results.into_iter().next() {
+                    Some(doc) => doc,
+                    None => return Ok(Stored::Absent),
+                },
+                // No such collection: a database that was never configured.
+                Err(e) if is_not_found(&e) && is_not_found(&direct) => return Ok(Stored::Absent),
+                // The read by its id failed, and the collection says only
+                // that it is not there: the first failure is the telling one.
+                Err(e) if is_not_found(&e) => return Err(direct),
+                Err(e) => return Err(e),
+            }
         }
     };
+    let mut config = match serde_json::from_value::<SystemConfig>(doc) {
+        Ok(config) => config,
+        Err(e) => return Ok(Stored::Unread(e.to_string())),
+    };
+    refresh_build_facts(&mut config);
+    Ok(Stored::Config(Box::new(config)))
+}
+
+pub async fn load_config(db: &WardsonDbClient) -> Result<SystemConfig> {
+    match stored_config(db).await? {
+        Stored::Config(config) => Ok(*config),
+        Stored::Absent => Err(anyhow::anyhow!("No system config found")),
+        Stored::Unread(why) => Err(anyhow::anyhow!(why)),
+    }
+}
+
+/// What a loaded configuration says of the build it runs under.
+fn refresh_build_facts(config: &mut SystemConfig) {
     // Always resolve timezone abbreviations (PDT → America/Los_Angeles) so chrono-tz can parse
     config.timezone = crate::tools::resolve_timezone(&config.timezone);
     // F-7: `version` is the build the config runs under, not the build that
@@ -877,7 +919,6 @@ pub async fn load_config(db: &WardsonDbClient) -> Result<SystemConfig> {
     // The phase is a fact of the build as well: every stored document said
     // `phase1`, the literal its first boot wrote.
     config.deployment_mode = DEPLOYMENT_MODE.into();
-    Ok(config)
 }
 
 enum ApiKeyCheck {
@@ -2042,17 +2083,20 @@ mod provider_label_tests {
     }
 
     /// The setup flow's model step offers the per-provider lists; they
-    /// must stay the wizard's cloud labels, in its order.
+    /// must stay the wizard's cloud labels, in its order: Anthropic's,
+    /// Gemini's and OpenAI's. OpenAI's list was held to the wizard's by
+    /// nothing (the second look, 2026-12-17).
     #[test]
     fn every_wizard_label_is_in_its_providers_setup_list() {
         let cloud: Vec<&str> = PROVIDER_WIZARD_LABELS
             .iter()
             .copied()
-            .filter(|l| matches!(provider_from_label(l), ProviderKind::Anthropic | ProviderKind::Gemini))
+            .filter(|l| matches!(provider_from_label(l), ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::OpenAi))
             .collect();
         let lists: Vec<&str> = ANTHROPIC_WIZARD_LABELS
             .iter()
             .chain(GEMINI_WIZARD_LABELS.iter())
+            .chain(super::OPENAI_WIZARD_LABELS.iter())
             .copied()
             .collect();
         assert_eq!(cloud, lists);
@@ -2062,6 +2106,14 @@ mod provider_label_tests {
         for label in GEMINI_WIZARD_LABELS {
             assert_eq!(provider_from_label(label), ProviderKind::Gemini, "{label}");
         }
+        for label in super::OPENAI_WIZARD_LABELS {
+            assert_eq!(provider_from_label(label), ProviderKind::OpenAi, "{label}");
+            assert!(super::openai_model_from_label(label).is_some(), "a label of the list names a model: {label}");
+            assert!(super::anthropic_model_from_label(label).is_none() && super::gemini_model_from_label(label).is_none(), "and no other provider's: {label}");
+        }
+        // What is left of the wizard's list is the two presets, which take no key.
+        let rest: Vec<ProviderKind> = PROVIDER_WIZARD_LABELS.iter().map(|l| provider_from_label(l)).filter(|kind| !cloud.iter().any(|l| provider_from_label(l) == *kind)).collect();
+        assert_eq!(rest, [ProviderKind::Ollama, ProviderKind::LmStudio]);
     }
 
     #[test]
@@ -2444,6 +2496,75 @@ mod redact_tests {
         assert_eq!(key_summary("ключ"), "4 characters, ending …ключ");
         assert_eq!(key_summary("é"), "1 characters, ending …é");
         assert_eq!(key_summary(""), "0 characters, ending …");
+    }
+}
+
+#[cfg(test)]
+mod stored_config_tests {
+    use super::{load_config, stored_config, Stored};
+    use crate::db::WardsonDbClient;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const DOC: &str = "/config.system/docs/config";
+    const QUERY: &str = "/config.system/query";
+
+    fn stored() -> serde_json::Value {
+        serde_json::json!({"name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "api_provider": "openai", "openai_api_key": "sk-made-up"})
+    }
+
+    async fn database(doc: ResponseTemplate, query: ResponseTemplate) -> (MockServer, WardsonDbClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path(DOC)).respond_with(doc).mount(&server).await;
+        Mock::given(method("POST")).and(path(QUERY)).respond_with(query).mount(&server).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        (server, db)
+    }
+
+    fn data(value: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": value, "meta": {}}))
+    }
+
+    /// The stored configuration is one of three things, and a read that
+    /// failed is none of them. Any failure read as "no configuration": a
+    /// console that attached while the database did not answer was shown
+    /// the first boot's setup, and a turn ran on the boot's defaults, which
+    /// name Anthropic whatever provider the boot's key is of (the second
+    /// look, 2026-12-17).
+    #[tokio::test]
+    async fn a_read_that_failed_is_no_first_boot() {
+        // It is there.
+        let (_server, db) = database(data(stored()), ResponseTemplate::new(500)).await;
+        let Stored::Config(config) = stored_config(&db).await.unwrap() else { panic!("the configuration") };
+        assert_eq!((config.api_provider.as_str(), config.version.as_str()), ("openai", env!("CARGO_PKG_VERSION")), "read, with the build's own facts");
+        // Under its older shape: no document of that id, and the collection's first.
+        let (_server, db) = database(ResponseTemplate::new(404), data(serde_json::json!([stored()]))).await;
+        assert!(matches!(stored_config(&db).await.unwrap(), Stored::Config(_)));
+        // The database answers and holds none: its collection is empty, or is not there.
+        let (_server, db) = database(ResponseTemplate::new(404), data(serde_json::json!([]))).await;
+        assert!(matches!(stored_config(&db).await.unwrap(), Stored::Absent));
+        let (_server, db) = database(ResponseTemplate::new(404), ResponseTemplate::new(404).set_body_string("COLLECTION_NOT_FOUND")).await;
+        assert!(matches!(stored_config(&db).await.unwrap(), Stored::Absent));
+        assert_eq!(load_config(&db).await.unwrap_err().to_string(), "No system config found");
+        // A read that failed says nothing of what is stored.
+        let (_server, db) = database(ResponseTemplate::new(503).set_body_string("busy"), ResponseTemplate::new(503).set_body_string("busy")).await;
+        let failed = stored_config(&db).await.expect_err("the database did not answer");
+        assert!(failed.to_string().contains("503"), "{failed}");
+        let (_server, db) = database(ResponseTemplate::new(404), ResponseTemplate::new(500).set_body_string("broken")).await;
+        assert!(stored_config(&db).await.is_err(), "no document of that id, and the collection could not be asked");
+        let (_server, db) = database(ResponseTemplate::new(503).set_body_string("busy"), ResponseTemplate::new(404)).await;
+        let failed = stored_config(&db).await.expect_err("the document could not be read, whatever the collection's answer");
+        assert!(failed.to_string().contains("503") && failed.to_string().contains("busy"), "the read's own failure is the one said: {failed}");
+        let nowhere = WardsonDbClient::from_url("http://127.0.0.1:9");
+        assert!(stored_config(&nowhere).await.is_err(), "nothing answers at all");
+        // A read that failed and then a collection that answers: what the collection says.
+        let (_server, db) = database(ResponseTemplate::new(503), data(serde_json::json!([stored()]))).await;
+        assert!(matches!(stored_config(&db).await.unwrap(), Stored::Config(_)));
+        // A document this build does not read is neither absent nor a failed read.
+        let (_server, db) = database(data(serde_json::json!({"name": 7})), ResponseTemplate::new(500)).await;
+        let Stored::Unread(why) = stored_config(&db).await.unwrap() else { panic!("a document that does not read") };
+        assert!(!why.is_empty());
+        assert!(load_config(&db).await.is_err());
     }
 }
 

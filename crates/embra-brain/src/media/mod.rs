@@ -273,9 +273,12 @@ mod tests {
     #[test]
     fn each_provider_replays_images_under_its_request_cap() {
         assert_eq!(history_image_bytes_for(ProviderKind::Gemini), MEDIA_HISTORY_MAX_BYTES_GEMINI);
-        for kind in [ProviderKind::Anthropic, ProviderKind::Ollama, ProviderKind::LmStudio] {
+        // Every other provider, by the list of them all: one that is added
+        // is asked here. OpenAI and a native model were named by nothing.
+        for kind in ProviderKind::ALL.into_iter().filter(|kind| *kind != ProviderKind::Gemini) {
             assert_eq!(history_image_bytes_for(kind), MEDIA_HISTORY_MAX_BYTES, "{kind:?}");
         }
+        assert!([ProviderKind::OpenAi, ProviderKind::Native].iter().all(|kind| ProviderKind::ALL.contains(kind)));
         assert!(history_image_bytes_for(ProviderKind::Gemini) * 4 / 3 < GEMINI_INLINE_REQUEST_MAX);
     }
 }

@@ -399,22 +399,25 @@ const GIT_LOG_COUNT: u32 = 20;
 /// git whole (`--grep=the docs`); a flag is one of [`GIT_LOG_FLAGS`] by
 /// name; the paths go after `--`, so one no longer in the tree is named
 /// too. Any other flag, a count of 0, and a revision or a path that begins
-/// with `-` are refused before git runs.
+/// with `-` are refused before git runs. A value that is empty or blank was
+/// not given: git lists nothing after `--since=` and prints nothing for
+/// `--format=`, which reads as a repository without commits.
 fn git_log_argv(q: &GitLogArgs, listing: bool) -> Result<Vec<String>, String> {
     let count = q.count.unwrap_or(GIT_LOG_COUNT);
     if count == 0 {
         return Err("Denied: git_log's count is 1 or more.".to_string());
     }
+    let given = |value: &Option<String>| value.clone().filter(|value| !value.trim().is_empty());
     let mut argv = Vec::new();
     if !listing {
-        argv.push(q.format.as_ref().map_or_else(|| "--oneline".to_string(), |format| format!("--format={format}")));
+        argv.push(given(&q.format).map_or_else(|| "--oneline".to_string(), |format| format!("--format={format}")));
     }
     argv.push(format!("--max-count={}", if listing { count.saturating_add(1) } else { count }));
     if let Some(skip) = q.skip {
         argv.push(format!("--skip={skip}"));
     }
     for (flag, value) in [("--author=", &q.author), ("--grep=", &q.grep), ("--since=", &q.since), ("--until=", &q.until)] {
-        if let Some(value) = value {
+        if let Some(value) = given(value) {
             argv.push(format!("{flag}{value}"));
         }
     }
@@ -2015,6 +2018,25 @@ mod argument_tests {
     fn a_value_with_spaces_reaches_git_as_one_argument() {
         let asked = GitLogArgs { format: Some("%h %H %s".into()), grep: Some("the docs".into()), author: Some("Embra Operator".into()), until: Some("2 weeks ago".into()), ..Default::default() };
         assert_eq!(git_log_argv(&asked, false).unwrap(), ["--format=%h %H %s", "--max-count=20", "--author=Embra Operator", "--grep=the docs", "--until=2 weeks ago", "--"]);
+    }
+
+    /// A value that is empty is one that was not given, as an empty
+    /// revision and an empty path already are. A model that fills its
+    /// optional strings with `""` got `--since=` and `--format=` passed on:
+    /// git lists nothing after an empty date and prints nothing for an
+    /// empty format, and the tool answered its header over an empty body,
+    /// which reads as a repository without commits (the second look,
+    /// 2026-12-17).
+    #[test]
+    fn a_value_that_is_empty_was_not_given() {
+        let blank = || Some(" ".to_string());
+        let asked = GitLogArgs { format: Some(String::new()), grep: blank(), author: Some(String::new()), since: Some(String::new()), until: blank(), ..Default::default() };
+        assert_eq!(git_log_argv(&asked, false).unwrap(), ["--oneline", "--max-count=20", "--"]);
+        assert_eq!(git_log_argv(&asked, true).unwrap(), ["--max-count=21", "HEAD", "--"]);
+        assert_eq!(git_log_argv(&asked, false).unwrap(), git_log_argv(&GitLogArgs::default(), false).unwrap());
+        // A value's own spaces are kept.
+        let asked = GitLogArgs { grep: Some(" the docs".into()), ..Default::default() };
+        assert_eq!(git_log_argv(&asked, false).unwrap(), ["--oneline", "--max-count=20", "--grep= the docs", "--"]);
     }
 
     /// The paths go after `--`, so a path no longer in the tree is named:

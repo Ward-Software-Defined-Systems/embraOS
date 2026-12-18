@@ -307,8 +307,26 @@ impl BrainService for BrainGrpcService {
             // where a machine that was installed again is restored.
             let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login);
 
-            // Check for first-run: no config in WardSONDB
-            let is_first_run = config::load_config(&db).await.is_err();
+            // Check for first-run: no config in WardSONDB. A read that
+            // failed is no first run: the setup is never run over a
+            // configuration that is there, and this console attaches again
+            // once the database answers. A stored document this build does
+            // not read is set up again, as before.
+            let is_first_run = match first_stage(&db).await {
+                FirstStage::Configured => false,
+                FirstStage::Setup => true,
+                FirstStage::NotAttached(notice) => {
+                    let _ = tx
+                        .send(Ok(ConversationResponse {
+                            response_type: Some(conversation_response::ResponseType::System(SystemMessage {
+                                content: notice,
+                                msg_type: SystemMessageType::Error as i32,
+                            })),
+                        }))
+                        .await;
+                    return;
+                }
+            };
 
             if is_first_run {
                 info!("First run detected — starting config wizard via gRPC");
@@ -354,7 +372,23 @@ impl BrainService for BrainGrpcService {
             let soul_sealed = learning::is_soul_sealed(&db).await.unwrap_or(false);
             if !soul_sealed {
                 info!("Soul not sealed — entering Learning Mode");
-                let loaded_config = config::load_config(&db).await.unwrap_or_else(|_| config::SystemConfig::boot_fallback(api_key.clone(), config_tz.clone()));
+                // Learning Mode runs on the configuration the setup wrote,
+                // or not at all (`config::stored_config`).
+                let loaded_config = match config::load_config(&db).await {
+                    Ok(config) => config,
+                    Err(e) => {
+                        error!("The stored configuration could not be read ({e}): Learning Mode is not entered");
+                        let _ = tx
+                            .send(Ok(ConversationResponse {
+                                response_type: Some(conversation_response::ResponseType::System(SystemMessage {
+                                    content: configuration_unread_notice(&e.to_string()),
+                                    msg_type: SystemMessageType::Error as i32,
+                                })),
+                            }))
+                            .await;
+                        return;
+                    }
+                };
                 match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
                     // The console closed its stream in the middle of
                     // Learning Mode. Nothing is complete: no session is
@@ -1131,6 +1165,42 @@ pub(super) enum WizardEnd {
     ConsoleLeft,
     /// The wizard ended without a configuration.
     Failed(String),
+}
+
+/// What a console's attach begins with, by what the database holds of the
+/// configuration.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FirstStage {
+    /// A configuration is stored: the setup is not run.
+    Configured,
+    /// None is stored, or one this build does not read: the first-run
+    /// setup writes it.
+    Setup,
+    /// The read failed: the console is told so and is not attached. The
+    /// setup is never run over a configuration that is there.
+    NotAttached(String),
+}
+
+pub(super) async fn first_stage(db: &WardsonDbClient) -> FirstStage {
+    match config::stored_config(db).await {
+        Ok(config::Stored::Config(_)) => FirstStage::Configured,
+        Ok(config::Stored::Absent) => FirstStage::Setup,
+        Ok(config::Stored::Unread(why)) => {
+            warn!("The stored configuration does not read ({why}): the first-run setup writes it again");
+            FirstStage::Setup
+        }
+        Err(e) => {
+            error!("The stored configuration could not be read ({e}): this console is not attached");
+            FirstStage::NotAttached(configuration_unread_notice(&e.to_string()))
+        }
+    }
+}
+
+/// What a console is told when the stored configuration could not be read
+/// as it attached: it is neither set up again nor attached, and the console
+/// attaches again by itself.
+pub(super) fn configuration_unread_notice(why: &str) -> String {
+    format!("The stored configuration could not be read ({why}). Nothing was changed, and this console is not attached: reconnect once the database answers.")
 }
 
 /// What a console is told when its wizard ended without a configuration.

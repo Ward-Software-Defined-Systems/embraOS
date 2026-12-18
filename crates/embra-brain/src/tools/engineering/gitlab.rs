@@ -101,6 +101,19 @@ async fn gitlab_host_token(
 struct GlPage {
     body: serde_json::Value,
     total: Option<usize>,
+    /// The server names a next page (`x-next-page`, or a `Link` of
+    /// `rel="next"`): what tells a first page from a whole list where it
+    /// sends no `x-total`, as GitLab does for a query of more than 10,000
+    /// records.
+    more: bool,
+}
+
+/// Whether the server's headers name a next page: a page number in
+/// `x-next-page` (empty on the last page), or a `Link` whose `rel` is
+/// `next`.
+fn names_a_next_page(next_page: Option<&str>, link: Option<&str>) -> bool {
+    next_page.is_some_and(|page| !page.trim().is_empty())
+        || link.is_some_and(|link| link.split(',').any(|part| part.split(';').skip(1).any(|param| param.trim() == "rel=\"next\"")))
 }
 
 /// The count in an `x-total` header, when it reads as one.
@@ -131,9 +144,11 @@ async fn gl_get_url(url: &str, token: &str) -> Result<GlPage, String> {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("GitLab API error {}: {}", status, body));
     }
-    let total = parse_x_total(resp.headers().get("x-total").and_then(|value| value.to_str().ok()));
+    let said = |name: &str| resp.headers().get(name).and_then(|value| value.to_str().ok());
+    let total = parse_x_total(said("x-total"));
+    let more = names_a_next_page(said("x-next-page"), said("link"));
     let body = resp.json().await.map_err(|e| format!("GitLab response decode failed: {}", e))?;
-    Ok(GlPage { body, total })
+    Ok(GlPage { body, total, more })
 }
 
 /// GET a GitLab API path and decode JSON: the page's body alone, for a
@@ -205,10 +220,13 @@ fn list_path(project: &str, kind: &str) -> String {
 
 /// The header line of a list: the rows this page holds, and, when the
 /// server's `x-total` is larger, how many there are. The count was the
-/// page's own before, and a list of ten read as a list of ten (#19).
-fn list_header(label: &str, project: &str, shown: usize, total: Option<usize>) -> String {
+/// page's own before, and a list of ten read as a list of ten (#19). A
+/// server that sends no total and names a next page has more than this
+/// page: the line says so, as the GitHub lists do.
+fn list_header(label: &str, project: &str, shown: usize, total: Option<usize>, more: bool) -> String {
     match total {
         Some(total) if total > shown => format!("=== {}: {} ({} of {} shown) ===\n", label, project, shown, total),
+        _ if more => format!("=== {}: {} ({} shown, the first page: GitLab has more) ===\n", label, project, shown),
         _ => format!("=== {}: {} ({}) ===\n", label, project, shown),
     }
 }
@@ -232,7 +250,7 @@ pub async fn gl_issues(db: &WardsonDbClient, host: Option<&str>, project: &str) 
     if issues.is_empty() {
         return format!("No open issues for {} on {}.", project, host);
     }
-    let mut output = list_header("Open Issues", project, issues.len(), page.total);
+    let mut output = list_header("Open Issues", project, issues.len(), page.total, page.more);
     for issue in issues {
         let iid = issue.get("iid").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("?");
@@ -268,7 +286,7 @@ pub async fn gl_mrs(db: &WardsonDbClient, host: Option<&str>, project: &str) -> 
     if mrs.is_empty() {
         return format!("No open merge requests for {} on {}.", project, host);
     }
-    let mut output = list_header("Open MRs", project, mrs.len(), page.total);
+    let mut output = list_header("Open MRs", project, mrs.len(), page.total, page.more);
     for mr in mrs {
         let iid = mr.get("iid").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = mr.get("title").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1367,9 +1385,43 @@ mod list_tests {
         };
         let page = read("issues").await;
         assert_eq!((page.body.as_array().map(Vec::len), page.total), (Some(10), Some(14)));
-        assert_eq!(list_header("Open Issues", "group/repo", 10, page.total), "=== Open Issues: group/repo (10 of 14 shown) ===\n");
+        assert_eq!(list_header("Open Issues", "group/repo", 10, page.total, page.more), "=== Open Issues: group/repo (10 of 14 shown) ===\n");
         let page = read("merge_requests").await;
-        assert_eq!((page.body.as_array().map(Vec::len), page.total), (Some(3), None), "no count sent: the page's own");
+        assert_eq!((page.body.as_array().map(Vec::len), page.total, page.more), (Some(3), None, false), "no count sent and no next page named: the page's own");
+    }
+
+    /// GitLab sends no `x-total` for a query of more than 10,000 records,
+    /// and still names the next page. The list read "(100)" then, the
+    /// page's own length as the count (the second look, 2026-12-17): a
+    /// page the server names a next one after says that there is more.
+    #[tokio::test]
+    async fn a_page_without_a_count_says_when_the_server_names_a_next_page() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let rows: Vec<serde_json::Value> = (1..=100).map(|iid| serde_json::json!({"iid": iid, "title": format!("Issue {iid}")})).collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/group%2Frepo/issues"))
+            .respond_with(ResponseTemplate::new(200).insert_header("x-next-page", "2").insert_header("x-page", "1").set_body_json(&rows))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/group%2Frepo/merge_requests"))
+            .respond_with(ResponseTemplate::new(200).insert_header("x-next-page", "").insert_header("link", "<https://gitlab.example/x?page=1>; rel=\"first\"").set_body_json(&rows[..3]))
+            .mount(&server)
+            .await;
+        let read = |kind: &'static str| {
+            let url = format!("{}/api/v4/{}", server.uri(), list_path("group/repo", kind));
+            async move { gl_get_url(&url, "test-token").await.unwrap() }
+        };
+        let page = read("issues").await;
+        assert_eq!((page.total, page.more), (None, true));
+        assert_eq!(list_header("Open Issues", "group/repo", 100, page.total, page.more), "=== Open Issues: group/repo (100 shown, the first page: GitLab has more) ===\n");
+        let page = read("merge_requests").await;
+        assert_eq!((page.total, page.more), (None, false), "the last page: an empty next page, and no link to one");
+        // The two headers that name a next page, each alone.
+        assert!(names_a_next_page(Some("2"), None) && names_a_next_page(None, Some("<https://gitlab.example/x?page=2>; rel=\"next\", <https://gitlab.example/x?page=1>; rel=\"first\"")));
+        assert!(!names_a_next_page(Some(" "), None) && !names_a_next_page(None, None) && !names_a_next_page(None, Some("<https://gitlab.example/x?page=9>; rel=\"last\"")));
     }
 
     /// #19: a list is a page, and the server's `x-total` is how many there
@@ -1379,19 +1431,19 @@ mod list_tests {
     #[test]
     fn a_short_page_says_how_many_the_server_holds() {
         assert_eq!(
-            list_header("Open Issues", "group/repo", 10, Some(14)),
+            list_header("Open Issues", "group/repo", 10, Some(14), true),
             "=== Open Issues: group/repo (10 of 14 shown) ===\n"
         );
         assert_eq!(
-            list_header("Open Issues", "group/repo", 14, Some(14)),
+            list_header("Open Issues", "group/repo", 14, Some(14), false),
             "=== Open Issues: group/repo (14) ===\n"
         );
         assert_eq!(
-            list_header("Open MRs", "group/repo", 3, None),
+            list_header("Open MRs", "group/repo", 3, None, false),
             "=== Open MRs: group/repo (3) ===\n"
         );
         assert_eq!(
-            list_header("Open Issues", "group/repo", 14, Some(9)),
+            list_header("Open Issues", "group/repo", 14, Some(9), false),
             "=== Open Issues: group/repo (14) ===\n",
             "the rows the server returned are never un-reported"
         );

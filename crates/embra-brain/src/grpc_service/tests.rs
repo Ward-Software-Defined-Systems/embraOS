@@ -2386,12 +2386,17 @@ mod gemini_model_tests {
 
     /// A WardSONDB that holds a Gemini config and accepts a save.
     async fn gemini_config_db() -> MockServer {
+        config_db_on("gemini").await
+    }
+
+    /// A WardSONDB that holds a config on `provider` and accepts a save.
+    async fn config_db_on(provider: &str) -> MockServer {
         let db_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/config.system/docs/config"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {
                 "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
-                "created_at": "", "version": "test", "api_provider": "gemini",
+                "created_at": "", "version": "test", "api_provider": provider,
             }})))
             .mount(&db_server)
             .await;
@@ -2440,6 +2445,72 @@ mod gemini_model_tests {
             .map(|r| serde_json::from_slice(&r.body).expect("a config document"))
             .collect();
         (said, status, saved)
+    }
+
+    /// On OpenAI, `/model` names OpenAI's model and stores a pick in
+    /// OpenAI's own field, and `/effort` stores the level there and says
+    /// what is sent. No test ran these arms (the second look, 2026-12-17).
+    #[tokio::test]
+    async fn openais_model_and_effort_commands_are_its_own() {
+        let astra = crate::provider::openai::DEFAULT_MODEL;
+        let db_server = config_db_on("openai").await;
+        let (said, _, saved) = run_model_command(&db_server, "").await;
+        assert!(said[0].starts_with(&format!("OpenAI model: {astra}. Options: {astra}.")), "{}", said[0]);
+        assert!(saved.is_empty());
+        let db_server = config_db_on("openai").await;
+        let (said, status, saved) = run_model_command(&db_server, "astra").await;
+        assert_eq!(said, vec![format!("OpenAI model set to {astra}. Takes effect on your next message.")]);
+        assert!(status[0].contains(&format!("Brain: {astra}")), "{}", status[0]);
+        assert_eq!((saved.len(), saved[0]["openai_model"].as_str(), saved[0]["api_provider"].as_str()), (1, Some(astra), Some("openai")));
+        assert!(saved[0].get("anthropic_model").is_none() && saved[0].get("gemini_model").is_none(), "{}", saved[0]);
+        // Another provider's model is none of OpenAI's.
+        let db_server = config_db_on("openai").await;
+        let (said, _, saved) = run_model_command(&db_server, "opus-5.5").await;
+        assert!(said[0].contains("opus-5.5") && saved.is_empty(), "{}", said[0]);
+
+        // /effort: what is in force, a level stored, and the default again.
+        async fn effort(db_server: &MockServer, args: &str) -> (Vec<String>, Vec<serde_json::Value>) {
+            let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
+            let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+            handle_effort_command(args, &tx, &db).await;
+            drop(tx);
+            let mut said = Vec::new();
+            while let Some(Ok(r)) = rx.recv().await {
+                if let Some(conversation_response::ResponseType::System(m)) = r.response_type {
+                    said.push(m.content);
+                }
+            }
+            let saved = db_server.received_requests().await.unwrap_or_default().iter().filter(|r| r.method.as_str() == "POST" && r.url.path() == "/config.system/docs").map(|r| serde_json::from_slice(&r.body).expect("a config document")).collect();
+            (said, saved)
+        }
+        let db_server = config_db_on("openai").await;
+        let (said, saved) = effort(&db_server, "").await;
+        assert!(said[0].starts_with("OpenAI effort: max — sent as reasoning.effort=max."), "{}", said[0]);
+        assert!(saved.is_empty());
+        let db_server = config_db_on("openai").await;
+        let (said, saved) = effort(&db_server, "low").await;
+        assert!(said[0].contains("OpenAI") && said[0].contains("low"), "{}", said[0]);
+        assert_eq!(saved[0]["openai_effort"], "low");
+        assert!(saved[0].get("anthropic_effort").is_none() && saved[0].get("gemini_effort").is_none(), "the level is OpenAI's alone: {}", saved[0]);
+        let db_server = config_db_on("openai").await;
+        let (said, saved) = effort(&db_server, "reset").await;
+        assert_eq!(said, vec!["OpenAI effort reset to the default. Takes effect on your next message.".to_string()]);
+        assert!(saved[0].get("openai_effort").is_none_or(serde_json::Value::is_null), "{}", saved[0]);
+
+        // The level a turn sends: the stored one, the default without one.
+        let stored = |effort: Option<&str>| -> config::SystemConfig {
+            let mut v = json!({"name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1", "created_at": "", "version": "test", "api_provider": "openai", "anthropic_effort": "medium", "gemini_effort": "medium"});
+            if let Some(effort) = effort {
+                v["openai_effort"] = json!(effort);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        assert_eq!(resolve_provider_effort(ProviderKind::OpenAi, &stored(None)).as_deref(), Some(crate::provider::openai::DEFAULT_EFFORT));
+        assert_eq!(resolve_provider_effort(ProviderKind::OpenAi, &stored(Some("low"))).as_deref(), Some("low"));
+        assert_eq!(resolve_provider_effort(ProviderKind::OpenAi, &stored(Some("not a level"))).as_deref(), Some(crate::provider::openai::DEFAULT_EFFORT));
+        let mut cfg = stored(None);
+        set_effort_field(&mut cfg, ProviderKind::OpenAi, Some("high".into()));
+        assert_eq!((cfg.openai_effort.as_deref(), cfg.anthropic_effort.as_deref(), cfg.gemini_effort.as_deref()), (Some("high"), Some("medium"), Some("medium")));
     }
 
     #[tokio::test]
@@ -2523,11 +2594,14 @@ mod key_setup_model_step_tests {
 
     #[test]
     fn a_saved_key_leads_to_the_model_step_on_both_cloud_providers() {
-        for kind in [ProviderKind::Anthropic, ProviderKind::Gemini] {
+        // Every provider whose setup takes a key: OpenAI with the two the
+        // test was written for.
+        for kind in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::OpenAi] {
             assert_eq!(step_after_saved_key(kind), Some(KeySetupStep::Model(kind)));
         }
-        assert_eq!(step_after_saved_key(ProviderKind::Ollama), None);
-        assert_eq!(step_after_saved_key(ProviderKind::LmStudio), None);
+        for kind in [ProviderKind::Ollama, ProviderKind::LmStudio, ProviderKind::Native] {
+            assert_eq!(step_after_saved_key(kind), None, "{kind:?}");
+        }
     }
 
     #[test]
@@ -2546,6 +2620,15 @@ mod key_setup_model_step_tests {
         // No stored choice: the default is current, and it leads already.
         let p = cloud_model_selection(ProviderKind::Gemini, &cfg("gemini", None, None));
         assert_eq!(p.options, labels(&["Google Gemini 3.1 Pro", "Google Gemini 4 Carbon"]));
+
+        // OpenAI: its own labels, its own name in the question, and the
+        // model it stores first.
+        let astra = crate::provider::openai::DEFAULT_MODEL;
+        let p = cloud_model_selection(ProviderKind::OpenAi, &cfg("openai", None, None));
+        assert_eq!(p.field_type, SetupFieldType::Selector as i32);
+        assert_eq!(p.options, labels(&config::OPENAI_WIZARD_LABELS));
+        assert_eq!((p.default_value.as_str(), p.prompt.as_str()), (config::OPENAI_WIZARD_LABELS[0], format!("Which OpenAI model? Current: {astra}.").as_str()));
+        assert_eq!(model_alias_for_label(ProviderKind::OpenAi, &p.options[0]).as_deref(), Some(astra));
 
         // A current model that no label names keeps the wizard order and
         // is named in the prompt.
@@ -2570,6 +2653,15 @@ mod key_setup_model_step_tests {
         assert_eq!(model_alias_for_pick(g, "3.1-pro").as_deref(), Some("gemini-3.1-pro"));
         assert_eq!(model_alias_for_pick(g, "Anthropic Claude Opus 5"), None);
         assert_eq!(model_alias_for_pick(g, "hello there"), None);
+        // OpenAI: its label, its id and its short name, and no other provider's.
+        let (o, astra) = (ProviderKind::OpenAi, crate::provider::openai::DEFAULT_MODEL);
+        for answer in [config::OPENAI_WIZARD_LABELS[0], astra, " Astra "] {
+            assert_eq!(model_alias_for_pick(o, answer).as_deref(), Some(astra), "{answer}");
+        }
+        assert_eq!(model_alias_for_pick(o, "Anthropic Claude Opus 5"), None);
+        assert_eq!(model_alias_for_pick(o, "Google Gemini 4 Carbon"), None);
+        assert_eq!(model_alias_for_pick(a, config::OPENAI_WIZARD_LABELS[0]), None);
+        assert_eq!(model_alias_for_pick(g, config::OPENAI_WIZARD_LABELS[0]), None);
     }
 
     /// A slash command ends the key setup: its model step at any command,
@@ -2697,6 +2789,22 @@ mod key_setup_model_step_tests {
         assert!(status.is_empty());
         assert_eq!(saved[0]["anthropic_model"], "opus-5.5");
         assert_eq!(left, None);
+
+        // OpenAI set up while Gemini is active: saved in its own field, for a later switch.
+        let astra = crate::provider::openai::DEFAULT_MODEL;
+        let db_server = config_db("gemini").await;
+        let (said, status, saved, left) = run_pick(&db_server, ProviderKind::OpenAi, config::OPENAI_WIZARD_LABELS[0]).await;
+        assert_eq!(said, vec![format!("OpenAI model set to {astra}. Use /provider openai to switch, or stay on the current provider.")]);
+        assert!(status.is_empty());
+        assert_eq!(saved[0]["openai_model"], astra);
+        assert!(saved[0].get("anthropic_model").is_none() && saved[0].get("gemini_model").is_none(), "no other provider's model is written: {}", saved[0]);
+        assert_eq!(left, None);
+        // And where OpenAI is active, the pick takes effect at once.
+        let db_server = config_db("openai").await;
+        let (said, status, saved, left) = run_pick(&db_server, ProviderKind::OpenAi, "astra").await;
+        assert_eq!(said, vec![format!("OpenAI model set to {astra}. Takes effect on your next message.")]);
+        assert!(status[0].contains(&format!("Brain: {astra}")), "{}", status[0]);
+        assert_eq!((saved[0]["openai_model"].as_str(), left), (Some(astra), None));
     }
 
     /// #20: `/provider --setup anthropic|gemini` asks for the key with the
@@ -2706,6 +2814,7 @@ mod key_setup_model_step_tests {
         for (target, arg, word) in [
             (ProviderKind::Anthropic, "--setup anthropic", "Anthropic"),
             (ProviderKind::Gemini, "--setup gemini", "Gemini"),
+            (ProviderKind::OpenAi, "--setup openai", "OpenAI"),
         ] {
             let db_server = config_db("gemini").await;
             let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
@@ -3047,6 +3156,14 @@ mod terminal_outcome_tests {
                 .expect("frame");
         assert_eq!(kind, SystemMessageType::Error);
         assert!(msg.contains("Safety"), "{msg}");
+        assert_eq!(msg, "Provider stopped this response early (Safety).");
+
+        // A reason the provider gave in its own word is in the notice: an
+        // incomplete response of OpenAI's read "(Other)" whatever it was.
+        let details = StopDetails { category: Some("max_messages".to_string()), explanation: None };
+        let (kind, msg) = terminal_outcome_notice(TurnOutcome::EarlyStop(EarlyStopReason::Other), Some(&details), ProviderKind::OpenAi).expect("frame");
+        assert_eq!((kind, msg.as_str()), (SystemMessageType::Error, "Provider stopped this response early (Other: max_messages)."));
+        assert_eq!(terminal_outcome_notice(TurnOutcome::EarlyStop(EarlyStopReason::Other), None, ProviderKind::OpenAi).expect("frame").1, "Provider stopped this response early (Other).");
     }
 
     /// A turn sends a native model's server no `max_tokens`, and llama.cpp's
@@ -4353,6 +4470,43 @@ mod wizard_stage_tests {
         assert_eq!(ended, WizardEnd::Configured { api_key: "sk-test".into(), timezone: "Europe/Berlin".into() });
         assert!(woken.has_changed().unwrap());
         assert_eq!(*woken.borrow_and_update(), OperatingMode::Learning as i32);
+    }
+
+    /// A console's attach runs the first-run setup where the database holds
+    /// no configuration, and never because a read failed: any failure of
+    /// the read was taken for a first run, so a console that attached while
+    /// the database did not answer (it was being started again) was shown
+    /// the first boot's setup on an instance that is set up, and an
+    /// operator who went through it wrote a new configuration over the
+    /// stored one (the second look, 2026-12-17).
+    #[tokio::test]
+    async fn the_first_run_setup_is_for_a_database_that_holds_no_configuration() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        async fn stage(doc: ResponseTemplate, query: ResponseTemplate) -> FirstStage {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/config.system/docs/config")).respond_with(doc).mount(&server).await;
+            Mock::given(method("POST")).and(path("/config.system/query")).respond_with(query).mount(&server).await;
+            first_stage(&crate::db::WardsonDbClient::from_url(&server.uri())).await
+        }
+        let data = |value: serde_json::Value| ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": value, "meta": {}}));
+        let stored = serde_json::json!({"name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "api_provider": "gemini"});
+        assert_eq!(stage(data(stored), ResponseTemplate::new(500)).await, FirstStage::Configured);
+        assert_eq!(stage(ResponseTemplate::new(404), data(serde_json::json!([]))).await, FirstStage::Setup, "a database that holds none");
+        assert_eq!(stage(ResponseTemplate::new(404), ResponseTemplate::new(404)).await, FirstStage::Setup, "a database that was never configured");
+        assert_eq!(stage(data(serde_json::json!({"name": 7})), ResponseTemplate::new(500)).await, FirstStage::Setup, "a document this build does not read is written again");
+        let FirstStage::NotAttached(notice) = stage(ResponseTemplate::new(503).set_body_string("busy"), ResponseTemplate::new(503).set_body_string("busy")).await else {
+            panic!("a read that failed is no first run");
+        };
+        assert_eq!(notice, configuration_unread_notice("WardSONDB returned error 503: busy"));
+        assert!(notice.starts_with("The stored configuration could not be read (") && notice.ends_with("reconnect once the database answers."), "{notice}");
+        // The stage is what the attach asks, and Learning Mode runs on no defaults either.
+        let source = include_str!("mod.rs");
+        assert!(source.contains("let is_first_run = match first_stage(&db).await {"));
+        let fallback = ["boot", "_fallback("].concat();
+        for file in [source, include_str!("turn.rs"), include_str!("learning_loop.rs"), include_str!("swarm.rs").split("#[cfg(test)]").next().unwrap()] {
+            assert!(!file.contains(&fallback), "no turn and no setup stage runs on the boot's defaults");
+        }
     }
 
     /// A wizard that ends without a configuration ends the stage as failed,

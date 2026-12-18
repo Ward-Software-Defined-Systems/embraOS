@@ -140,6 +140,13 @@ struct ParserState {
     items: BTreeMap<u64, Item>,
     /// The items whose summary came as it was written.
     summary_streamed: std::collections::BTreeSet<u64>,
+    /// The part of a summary the last reasoning shown was of: its item and
+    /// its place in that item's summary. Another part begins after a blank
+    /// line ([`APART`]), as the item's own list is joined.
+    summary_at: Option<(u64, u64)>,
+    /// The message item the last text sent was of: another item's text
+    /// begins after a blank line.
+    text_at: Option<u64>,
     terminal: Option<Terminal>,
     /// Whether `Complete` went out, so that it goes out once.
     completed: bool,
@@ -167,6 +174,9 @@ impl ParserState {
                 if let Item::Partial(text) = self.items.entry(at).or_insert_with(|| Item::Partial(String::new())) {
                     text.push_str(delta);
                 }
+                if self.text_at.replace(at).is_some_and(|before| before != at) {
+                    self.send(tx, StreamEvent::TextDelta(APART.to_string())).await;
+                }
                 self.send(tx, StreamEvent::TextDelta(delta.to_string())).await;
             }
             "response.reasoning_summary_text.delta" => {
@@ -175,6 +185,10 @@ impl ParserState {
                 {
                     if let Some(at) = output_index {
                         self.summary_streamed.insert(at);
+                        let part = (at, event.get("summary_index").and_then(JsonValue::as_u64).unwrap_or(0));
+                        if self.summary_at.replace(part).is_some_and(|before| before != part) {
+                            self.send(tx, StreamEvent::ReasoningDelta(APART.to_string())).await;
+                        }
                     }
                     self.send(tx, StreamEvent::ReasoningDelta(delta.to_string())).await;
                 }
@@ -193,7 +207,8 @@ impl ParserState {
                             .filter(|text| !text.is_empty())
                             .collect();
                         if !summary.is_empty() {
-                            self.send(tx, StreamEvent::ReasoningDelta(summary.join("\n\n"))).await;
+                            let apart = if self.summary_at.replace((at, u64::MAX)).is_some() { APART } else { "" };
+                            self.send(tx, StreamEvent::ReasoningDelta(format!("{apart}{}", summary.join(APART)))).await;
                         }
                     }
                     self.items.insert(at, Item::Done(item.clone()));
@@ -250,16 +265,35 @@ impl ParserState {
                 Item::Done(item) => item_to_blocks(item, &mut content, &mut refusal),
             }
         }
+        // The texts of two message items are kept as they were shown: with
+        // a blank line between them. The items themselves go back as they
+        // came.
+        for text in content.iter_mut().filter_map(|block| if let Block::Text(text) = block { Some(text) } else { None }).skip(1) {
+            text.insert_str(0, APART);
+        }
         let has_tool_call = content.iter().any(|b| matches!(b, Block::ToolCall { .. }));
+        // A reason this build has no outcome for, in the provider's own
+        // word: the turn carries it, so the notice and the log name it.
+        let mut unnamed = None;
         let outcome = match &self.terminal {
             Some(Terminal::Completed) if refusal.is_some() => TurnOutcome::EarlyStop(EarlyStopReason::Refusal),
             Some(Terminal::Completed) if has_tool_call => TurnOutcome::ToolUse,
             Some(Terminal::Completed) => TurnOutcome::EndTurn,
-            Some(Terminal::Incomplete(reason)) => match reason.as_deref() {
-                Some("max_output_tokens") => TurnOutcome::MaxTokens,
-                Some("content_filter") => TurnOutcome::EarlyStop(EarlyStopReason::Safety),
-                _ => TurnOutcome::EarlyStop(EarlyStopReason::Other),
-            },
+            Some(Terminal::Incomplete(reason)) => {
+                tracing::warn!(
+                    target: "openai::streaming",
+                    reason = reason.as_deref().unwrap_or("none given"),
+                    "the response ended incomplete: the reply is cut short"
+                );
+                match reason.as_deref() {
+                    Some("max_output_tokens") => TurnOutcome::MaxTokens,
+                    Some("content_filter") => TurnOutcome::EarlyStop(EarlyStopReason::Safety),
+                    other => {
+                        unnamed = other.and_then(reason_shown);
+                        TurnOutcome::EarlyStop(EarlyStopReason::Other)
+                    }
+                }
+            }
             None => {
                 tracing::warn!(
                     target: "openai::streaming",
@@ -269,12 +303,30 @@ impl ParserState {
                 TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded)
             }
         };
-        let stop_details = (outcome == TurnOutcome::EarlyStop(EarlyStopReason::Refusal))
-            .then_some(StopDetails { category: None, explanation: refusal });
+        let stop_details = if outcome == TurnOutcome::EarlyStop(EarlyStopReason::Refusal) {
+            Some(StopDetails { category: None, explanation: refusal })
+        } else {
+            unnamed.map(|reason| StopDetails { category: Some(reason), explanation: None })
+        };
         // The last send of the stream: nothing follows that a dropped
         // receiver would have to stop.
         let _ = tx.send(StreamEvent::Complete(AssistantTurn { content, outcome, stop_details })).await;
     }
+}
+
+/// What stands between two parts the model wrote separately: the parts of
+/// a reasoning summary, and the texts of two message items.
+const APART: &str = "\n\n";
+
+/// The most characters of a provider's reason that are shown.
+const REASON_MAX: usize = 80;
+
+/// A provider's reason as it is shown and logged: its printable characters,
+/// [`REASON_MAX`] of them at most; none when nothing is left.
+fn reason_shown(reason: &str) -> Option<String> {
+    let shown: String = reason.chars().filter(|c| !c.is_control()).take(REASON_MAX).collect();
+    let shown = shown.trim().to_string();
+    (!shown.is_empty()).then_some(shown)
 }
 
 /// One finished output item as neutral blocks. A message is its text,
@@ -510,6 +562,63 @@ mod tests {
         assert_eq!(texts(&hidden), ["Done."]);
     }
 
+    /// What the model wrote as separate parts is shown and kept with a
+    /// blank line between them: the parts of a reasoning summary, the
+    /// summaries of two reasoning items, and the texts of two message
+    /// items. The pieces went out bare, so a summary of two parts read
+    /// "…the first part.The second…" where the item's own list is joined
+    /// with a blank line, and two message items were shown and saved as one
+    /// run of text (the second look, 2026-12-17). The pieces of one part
+    /// are joined as they come.
+    #[tokio::test]
+    async fn what_was_written_as_separate_parts_is_shown_apart() {
+        let summary = |at: u64, part: u64, delta: &str| json!({"type": "response.reasoning_summary_text.delta", "output_index": at, "summary_index": part, "delta": delta});
+        let (first, second) = (message("msg_t1", "The first answer."), message("msg_t2", "The second answer."));
+        let mut events = vec![
+            json!({"type": "response.reasoning_summary_part.added", "output_index": 0, "summary_index": 0}),
+            summary(0, 0, "Reading"),
+            summary(0, 0, " the file."),
+            json!({"type": "response.reasoning_summary_part.added", "output_index": 0, "summary_index": 1}),
+            summary(0, 1, "Comparing."),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning_item("rs_t1")}),
+            summary(1, 0, "A second thought."),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": reasoning_item("rs_t2")}),
+        ];
+        events.extend(text_events(2, &first, &["The first", " answer."]));
+        events.extend(text_events(3, &second, &["The second", " answer."]));
+        events.push(completed(vec![reasoning_item("rs_t1"), reasoning_item("rs_t2"), first.clone(), second.clone()]));
+        let out = run(&events, true).await;
+        assert_eq!(reasoning(&out).concat(), "Reading the file.\n\nComparing.\n\nA second thought.");
+        assert_eq!(texts(&out).concat(), "The first answer.\n\nThe second answer.");
+        // What is kept of the turn is what was shown.
+        let turn = turn(&out);
+        let kept: String = turn.content.iter().filter_map(|block| if let Block::Text(text) = block { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(kept, "The first answer.\n\nThe second answer.");
+        // The items go back as they came: the blank line is in no item.
+        let items: Vec<&JsonValue> = turn.content.iter().filter_map(|block| if let Block::ProviderOpaque(o) = block { item_of(o) } else { None }).collect();
+        assert!(items.contains(&&first) && items.contains(&&second));
+
+        // A stream that ends before its items are done keeps the same text.
+        let mut cut = text_events(0, &first, &["The first", " answer."]);
+        cut.pop();
+        cut.push(json!({"type": "response.output_text.delta", "item_id": "msg_t2", "output_index": 1, "content_index": 0, "delta": "The second"}));
+        let out = run(&cut, false).await;
+        assert_eq!(texts(&out).concat(), "The first answer.\n\nThe second");
+        let kept: String = turn_of_cut(&out).content.iter().filter_map(|block| if let Block::Text(text) = block { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(kept, "The first answer.\n\nThe second");
+
+        // One message alone, and one part alone, get nothing added.
+        let mut one = vec![summary(0, 0, "Only"), summary(0, 0, " this.")];
+        one.extend(text_events(1, &first, &["The first", " answer."]));
+        one.push(completed(vec![first.clone()]));
+        let out = run(&one, true).await;
+        assert_eq!((reasoning(&out).concat(), texts(&out).concat()), ("Only this.".to_string(), "The first answer.".to_string()));
+    }
+
+    fn turn_of_cut(out: &[StreamEvent]) -> AssistantTurn {
+        turn(out)
+    }
+
     /// A summary that only the finished reasoning item carries is shown once,
     /// as it finishes; one that streamed is not shown again; none is shown
     /// while the operator hides reasoning.
@@ -542,14 +651,18 @@ mod tests {
     }
 
     /// An incomplete response says why: the output limit, the content
-    /// filter, or a reason of its own.
+    /// filter, or a reason of its own, which the turn carries in its own
+    /// words. Any other reason ended as "(Other)" and was named nowhere,
+    /// not in the notice and not in the log (the second look, 2026-12-17).
     #[tokio::test]
     async fn an_incomplete_response_ends_as_its_reason_says() {
-        for (reason, outcome) in [
-            (json!("max_output_tokens"), TurnOutcome::MaxTokens),
-            (json!("content_filter"), TurnOutcome::EarlyStop(EarlyStopReason::Safety)),
-            (json!("max_messages"), TurnOutcome::EarlyStop(EarlyStopReason::Other)),
-            (json!(null), TurnOutcome::EarlyStop(EarlyStopReason::Other)),
+        for (reason, outcome, said) in [
+            (json!("max_output_tokens"), TurnOutcome::MaxTokens, None),
+            (json!("content_filter"), TurnOutcome::EarlyStop(EarlyStopReason::Safety), None),
+            (json!("max_messages"), TurnOutcome::EarlyStop(EarlyStopReason::Other), Some("max_messages")),
+            (json!("a reason\u{1b}[31m of forty and more characters, far more than a word"), TurnOutcome::EarlyStop(EarlyStopReason::Other), Some("a reason[31m of forty and more characters, far more than a word")),
+            (json!(""), TurnOutcome::EarlyStop(EarlyStopReason::Other), None),
+            (json!(null), TurnOutcome::EarlyStop(EarlyStopReason::Other), None),
         ] {
             let item = message("msg_t1", "Partly");
             let mut events = text_events(0, &item, &["Partly"]);
@@ -558,8 +671,11 @@ mod tests {
             let out = run(&events, false).await;
             let turn = turn(&out);
             assert_eq!(turn.outcome, outcome, "{reason}");
+            assert_eq!(turn.stop_details.as_ref().and_then(|details| details.category.as_deref()), said, "{reason}");
             assert!(matches!(&turn.content[0], Block::Text(t) if t == "Partly"));
         }
+        let long = "x".repeat(400);
+        assert_eq!(reason_shown(&long).map(|said| said.chars().count()), Some(REASON_MAX), "a reason is a word or a few");
     }
 
     /// A body that ends before the response says it ended is a cut reply:

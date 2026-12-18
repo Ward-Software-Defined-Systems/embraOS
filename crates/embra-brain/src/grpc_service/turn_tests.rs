@@ -560,6 +560,75 @@ fn last_of(request: &Value, role: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A turn is not run on a configuration that could not be read. It ran on
+/// the boot's defaults, which name Anthropic whatever the instance is on:
+/// the conversation went to Anthropic's own address with the key embrad
+/// handed the brain, which is the active provider's (OpenAI's on an
+/// instance OpenAI leads), past the operator's gateway (the second look,
+/// 2026-12-17). The turn is refused with why, nothing is asked of a model
+/// and nothing is saved; the next message, once the database answers, is a
+/// turn like any other.
+#[tokio::test]
+async fn a_turn_is_not_run_on_a_configuration_that_could_not_be_read() {
+    /// The configuration's document, which the database does not answer
+    /// for while `down` is set.
+    struct Unanswered {
+        down: Arc<AtomicBool>,
+        config: Config,
+    }
+    impl Respond for Unanswered {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            if self.down.load(Ordering::SeqCst) { ResponseTemplate::new(503).set_body_string("busy") } else { self.config.respond(request) }
+        }
+    }
+    let rig = Rig::on("openai").await;
+    let down = Arc::new(AtomicBool::new(true));
+    Mock::given(method("GET"))
+        .and(path("/config.system/docs/config"))
+        .respond_with(Unanswered { down: down.clone(), config: rig.config.clone() })
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    let frames = rig.say("two plus two?").await;
+    assert_eq!(dones(&frames), [] as [&str; 0]);
+    let said = complaints(&frames);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("This message was not sent on: the stored configuration could not be read (") && said[0].ends_with("Nothing was asked of a model. Send it again."), "{}", said[0]);
+    assert_eq!(said[0], no_configuration_notice(Some(said[0].split_once('(').unwrap().1.rsplit_once(')').unwrap().0)), "the read's own words, in the notice");
+    assert!(rig.asked().await.is_empty() && rig.asked_at("/openai/").await.is_empty() && rig.asked_at("/anthropic/").await.is_empty(), "no model was asked");
+    assert!(said[0].contains("503") && said[0].contains("busy"), "{}", said[0]);
+    assert_eq!(rig.saved(), [], "and nothing is saved of it");
+    down.store(false, Ordering::SeqCst);
+
+    rig.then(openai_says("Four.", true));
+    let frames = rig.say("two plus two?").await;
+    assert_eq!((dones(&frames), complaints(&frames)), (vec!["Four."], Vec::<&str>::new()));
+    assert_eq!(rig.asked_at("/openai/").await.len(), 1, "asked of the instance's own provider, through its gateway");
+}
+
+/// The effort stored for OpenAI is what a turn on OpenAI sends, and the
+/// default where none is stored: the stored level reached the provider by a
+/// path no test ran (the second look, 2026-12-17).
+#[tokio::test]
+async fn a_turn_on_openai_sends_the_effort_stored_for_openai() {
+    let rig = Rig::on("openai").await;
+    rig.then(openai_says("Four.", true));
+    rig.say("two plus two?").await;
+    {
+        let mut config = rig.config.0.lock().unwrap();
+        config["openai_effort"] = json!("low");
+        config["anthropic_effort"] = json!("medium");
+        config["gemini_effort"] = json!("medium");
+    }
+    rig.then(openai_says("Four.", true));
+    rig.say("and again?").await;
+    let asked = rig.asked_at("/openai/").await;
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["reasoning"]["effort"], crate::provider::openai::DEFAULT_EFFORT, "none stored: the default");
+    assert_eq!(asked[1]["reasoning"]["effort"], "low", "the level stored for OpenAI, and no other provider's");
+    assert_eq!(asked[1]["model"], crate::provider::openai::DEFAULT_MODEL);
+}
+
 #[tokio::test]
 async fn an_ordinary_turn_asks_the_model_once_and_saves_the_message_with_the_reply() {
     let rig = Rig::new().await;
