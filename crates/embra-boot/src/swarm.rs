@@ -10,7 +10,8 @@
 //! speaks on, where its files are, and two records with one strict parser
 //! each: the operator's setting, which the brain writes and embrad follows,
 //! and what embrad made of the service, which the brain and the web console
-//! read.
+//! read. It holds the same of the ledger's database, which embrad keeps
+//! beside the service while the swarm is on.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
@@ -71,6 +72,48 @@ pub const LINK_PORT: u16 = 3347;
 
 /// The service's gRPC port for the brain and the web console, on loopback.
 pub const LOOPBACK_PORT: u16 = 50003;
+
+/// The ledger's database: a second instance of the OS's database program,
+/// for the epochs' ledgers alone. It is the swarm's own: started with the
+/// swarm service while the swarm is on, as the same user, with a directory
+/// of its own on DATA. The knowledge graph's database is another process
+/// with other files, and neither reads the other's.
+pub const LEDGER_PROGRAM: &str = "/usr/bin/wardsondb";
+
+/// The name the ledger's database has in every list of the OS's services:
+/// its log, its certificates' common name, its record.
+pub const LEDGER_SERVICE_NAME: &str = "wardsondb-ledger";
+
+/// The ledger's database's log.
+pub const LEDGER_LOG_PATH: &str = "/embra/ephemeral/wardsondb-ledger.log";
+
+/// Where the ledger's database keeps its collections, on DATA. The
+/// machine's own, as the swarm service's directory is: in no snapshot, and
+/// no tool reads it.
+pub const LEDGER_DATA_DIR: &str = "/embra/data/ledger";
+
+/// What embrad makes for the ledger's database before it starts it: its
+/// API key and its certificates with their keys. The directory is root's;
+/// each file is the swarm service's user's to read and nobody else's.
+pub const LEDGER_FILES_DIR: &str = "/run/embra/ledger";
+
+/// What embrad made of the ledger's database, for the brain: the record
+/// has the swarm's own shape ([`Status`]).
+pub const LEDGER_STATUS_PATH: &str = "/run/embra/ledger-status";
+
+/// The ledger's database's API, on loopback: the swarm service is its one
+/// caller.
+pub const LEDGER_PORT: u16 = 8092;
+
+/// The TCP port the ledger's database serves its journals on to the
+/// ledger's databases of an epoch's other members, on every interface, and
+/// to nobody else: a caller shows a certificate of a member's machine or
+/// its handshake ends.
+pub const LEDGER_REPLICATION_PORT: u16 = 3348;
+
+/// The ledger's database's API as a client dials it, over TLS under the
+/// database's own name (`embra_common::tls`).
+pub const LEDGER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, LEDGER_PORT));
 
 /// The members an epoch has at most.
 pub const MAX_MEMBERS: usize = 16;
@@ -496,6 +539,8 @@ mod tests {
     #[test]
     fn the_swarms_ports_and_group_are_the_ones_the_manual_names() {
         assert_eq!((BUS_PORT, LINK_PORT, LOOPBACK_PORT), (3346, 3347, 50003));
+        assert_eq!((LEDGER_PORT, LEDGER_REPLICATION_PORT), (8092, 3348));
+        assert_eq!(LEDGER.to_string(), "127.0.0.1:8092");
         assert_eq!(BUS_PORT, crate::web::SWARM_PORT, "one number: the page on TCP, the bus on UDP");
         assert_eq!(BUS_GROUP_V4.to_string(), "239.255.33.46");
         assert!(BUS_GROUP_V4.is_multicast() && BUS_GROUP_V4.octets()[..2] == [239, 255], "the IPv4 Local Scope");

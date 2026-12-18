@@ -542,6 +542,38 @@ mod minting_gate_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The ledger's database is minted two certificates and no other, each
+    /// naming it under `localhost` and nothing the machine is reached at: a
+    /// server's for its ports and a client's for its pullers. One of both
+    /// usages under this machine's CA is the machine's swarm identity
+    /// (`embra_swarm::chain`), and is not minted for it.
+    #[tokio::test]
+    async fn the_ledgers_database_is_minted_a_servers_and_a_clients_certificate_and_no_other() {
+        let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &[]);
+        for (role, asked) in [(CertRole::Peer, "peer"), (CertRole::Unspecified, "no")] {
+            assert_eq!(
+                gate(&request_as(tls::LEDGER_SERVICE, role), &own),
+                Err(format!("common name \"wardsondb-ledger\" is minted for the server and client roles alone; the request asks for {asked} role"))
+            );
+        }
+        for role in [CertRole::Server, CertRole::Client] {
+            assert_eq!(gate(&tls::loopback_request(tls::LEDGER_SERVICE, role), &own), Ok((vec!["wardsondb-ledger.localhost".to_string()], Vec::new())));
+        }
+        // A name of the machine is not put on either.
+        let naming = GenerateCertRequest { san_dns: vec!["embraos".to_string()], ..request_as(tls::LEDGER_SERVICE, CertRole::Server) };
+        assert!(gate(&naming, &own).is_err(), "{:?}", gate(&naming, &own));
+        let (service, dir) = service_on("ledger", seen(Some("embraos"), None, &[]));
+        let ca = service.pki.read().await.ca_cert_pem().unwrap();
+        let server = service.generate_certificate(asked(tls::loopback_request(tls::LEDGER_SERVICE, CertRole::Server))).await.unwrap().into_inner();
+        assert!(verifies(&ca, &server.cert_pem, "wardsondb-ledger.localhost") && !verifies(&ca, &server.cert_pem, "embraos"));
+        assert!(!is_a_clients(&ca, &server.cert_pem), "a server's certificate is no client's");
+        let client = service.generate_certificate(asked(tls::loopback_request(tls::LEDGER_SERVICE, CertRole::Client))).await.unwrap().into_inner();
+        assert!(is_a_clients(&ca, &client.cert_pem) && !verifies(&ca, &client.cert_pem, "wardsondb-ledger.localhost"), "a client's alone");
+        let refused = service.generate_certificate(asked(request_as(tls::LEDGER_SERVICE, CertRole::Peer))).await.expect_err("both usages");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn seen(hostname: Option<&str>, operator: Option<&str>, addresses: &[&str]) -> Seen {
         Seen { hostname: hostname.map(str::to_string), operator: operator.map(str::to_string), addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(), mdns: false }
     }

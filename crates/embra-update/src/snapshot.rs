@@ -1146,8 +1146,15 @@ mod tests {
     fn the_epoch_a_machine_is_in_is_in_no_snapshot_and_a_restore_leaves_it() {
         let own = Path::new(embra_boot::swarm::DATA_DIR).file_name().and_then(|name| name.to_str()).expect("the swarm's directory on DATA");
         assert_eq!(embra_boot::swarm::DATA_DIR, format!("/embra/data/{own}"));
+        // The ledger's database's directory is the machine's own the same
+        // way: its streams are numbered and signed here, once.
+        let ledger = Path::new(embra_boot::swarm::LEDGER_DATA_DIR).file_name().and_then(|name| name.to_str()).expect("the ledger's database's directory on DATA");
+        assert_eq!(embra_boot::swarm::LEDGER_DATA_DIR, format!("/embra/data/{ledger}"));
+        assert!(!DATA_TAKEN.iter().any(|taken| Path::new(taken).file_name().and_then(|name| name.to_str()) == Some(ledger) || Path::new(taken).file_name().and_then(|name| name.to_str()) == Some(own)));
         let roots = temp_roots("swarm");
         populate(&roots);
+        fs::create_dir_all(roots.data().join(ledger).join("journal")).unwrap();
+        fs::write(roots.data().join(ledger).join("journal/0"), "CHANGE-1").unwrap();
         let epoch = roots.data().join(own).join("1f2e3d4c");
         fs::create_dir_all(epoch.join("log")).unwrap();
         fs::write(epoch.join("charter"), "CHARTER").unwrap();
@@ -1165,10 +1172,12 @@ mod tests {
         let mut ar = tar::Archive::new(GzDecoder::new(File::open(roots.backups.join(&record.name).join(ARCHIVE)).unwrap()));
         let names: Vec<String> = ar.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string()).collect();
         assert!(!names.iter().any(|name| name.starts_with(&format!("data/{own}"))), "nothing of the epoch is in a snapshot: {names:?}");
+        assert!(!names.iter().any(|name| name.starts_with(&format!("data/{ledger}"))), "nothing of the ledger's database is in a snapshot: {names:?}");
         assert!(names.iter().any(|name| name == "state/swarm/settings") && names.iter().any(|name| name == "state/swarm/known"), "the switch and the paired machines are: {names:?}");
 
         // The machine goes on in its epoch, the operator switches the swarm off, and the snapshot is restored.
         fs::write(epoch.join("log/0.log"), "ENTRY-1ENTRY-2").unwrap();
+        fs::write(roots.data().join(ledger).join("journal/0"), "CHANGE-1CHANGE-2").unwrap();
         fs::write(on_state.join("settings"), "swarm=off\n").unwrap();
         fs::remove_file(on_state.join("known")).unwrap();
         let mut out = Vec::new();
@@ -1176,6 +1185,7 @@ mod tests {
         let files = tree_files(&roots.parent);
         assert_eq!(files.get(&format!("data/{own}/1f2e3d4c/log/0.log")).map(String::as_str), Some("ENTRY-1ENTRY-2"), "the log is as the machine left it, never an earlier one");
         assert_eq!(files.get(&format!("data/{own}/1f2e3d4c/charter")).map(String::as_str), Some("CHARTER"));
+        assert_eq!(files.get(&format!("data/{ledger}/journal/0")).map(String::as_str), Some("CHANGE-1CHANGE-2"), "the ledger is as the machine left it");
         assert_eq!(files.get("state/swarm/settings").map(String::as_str), Some("swarm=on\n"), "the switch is the snapshot's");
         assert_eq!(files.get("state/swarm/known").map(String::as_str), Some("KNOWN"));
         assert!(!state_excluded(Path::new("swarm/known")) && !STATE_KEPT_BY_RESTORE.contains(&"swarm"));
@@ -1186,6 +1196,7 @@ mod tests {
         let list = |name: &str| script.lines().find(|l| l.starts_with(&format!("{name}=("))).unwrap_or_else(|| panic!("the script's {name}")).to_string();
         let words = |line: &str| line.split(['(', ')', ' ']).map(str::to_string).collect::<Vec<_>>();
         assert!(words(&list("DATA_MACHINE_OWN")).iter().any(|word| word == own), "{}", list("DATA_MACHINE_OWN"));
+        assert!(words(&list("DATA_MACHINE_OWN")).iter().any(|word| word == ledger), "{}", list("DATA_MACHINE_OWN"));
         assert!(!words(&list("STATE_MACHINE_OWN")).iter().any(|word| word == "swarm"), "{}", list("STATE_MACHINE_OWN"));
     }
 

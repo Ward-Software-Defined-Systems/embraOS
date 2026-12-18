@@ -86,6 +86,26 @@ pub const DATABASE_API_KEY: &str = "/run/embra/keys/wardsondb-api.key";
 pub const DATABASE_CERT: &str = "/run/embra/keys/wardsondb.crt";
 pub const DATABASE_CERT_KEY: &str = "/run/embra/keys/wardsondb.key";
 
+/// The ledger's database (embraOS-Epoch-Swarm, experimental): the second
+/// instance of the database, the swarm service's own. Its name, where its
+/// API answers on loopback, the URL its one client asks at, and the files
+/// embrad makes for it before each of its starts, in a directory that is
+/// root's, each the swarm service's user's to read and nobody else's: its
+/// API key, the certificate it shows on its API and on its replication
+/// port with that certificate's key, and the certificate its pullers show
+/// to the other members' databases with its key. The second is a client's
+/// and the first a server's: no certificate of this machine but the swarm
+/// links' own is good for both ends ([`IDENTITIES`]). embrad holds the
+/// same places from the boot contract (`embra_boot::swarm::LEDGER_*`).
+pub const LEDGER_SERVICE: &str = "wardsondb-ledger";
+pub const LEDGER_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 8092));
+pub const LEDGER_URL: &str = "https://wardsondb-ledger.localhost:8092";
+pub const LEDGER_API_KEY: &str = "/run/embra/ledger/api.key";
+pub const LEDGER_CERT: &str = "/run/embra/ledger/server.crt";
+pub const LEDGER_CERT_KEY: &str = "/run/embra/ledger/server.key";
+pub const LEDGER_CLIENT_CERT: &str = "/run/embra/ledger/client.crt";
+pub const LEDGER_CLIENT_CERT_KEY: &str = "/run/embra/ledger/client.key";
+
 /// A client of the database, to be given its bounds and built: it reaches
 /// the database at its own name under `localhost`, resolved to `address`
 /// here (a URL's own port is the one dialled), over TLS that verifies that
@@ -149,7 +169,11 @@ pub const LINK_NAME: &str = "swarm-link.localhost";
 /// swarm service's link certificate: another machine takes a certificate of
 /// both usages under this machine's CA for this machine's swarm identity,
 /// whatever it names (`embra_swarm::chain`), so no other certificate of the
-/// machine may be one.
+/// machine may be one. The ledger's database, which other machines'
+/// databases call and which calls theirs, therefore has two rows: a
+/// server's for its ports and a client's for its pullers. Another member's
+/// database takes either under this machine's CA, for the use it is shown
+/// for, and reads no name.
 pub const IDENTITIES: &[(&str, CertRole, Reach)] = &[
     (TRUST_SERVICE, CertRole::Server, Reach::Loopback),
     ("wardsondb", CertRole::Server, Reach::Loopback),
@@ -162,6 +186,8 @@ pub const IDENTITIES: &[(&str, CertRole, Reach)] = &[
     ("embra-console", CertRole::Client, Reach::Loopback),
     ("embra-swarmd", CertRole::Server, Reach::Loopback),
     ("embra-swarmd", CertRole::Peer, Reach::Links),
+    (LEDGER_SERVICE, CertRole::Server, Reach::Loopback),
+    (LEDGER_SERVICE, CertRole::Client, Reach::Loopback),
 ];
 
 /// Where a service's certificate in a role is used: its row of
@@ -1506,7 +1532,7 @@ mod tests {
     /// the CA certificate is in the tokens' directory.
     #[test]
     fn every_service_but_the_trust_service_holds_a_token_and_the_cas_copy_is_beside_them() {
-        assert_eq!(token_holders(), ["wardsondb", "embra-apid", "embra-brain", "embra-web", "embra-console", "embra-swarmd"]);
+        assert_eq!(token_holders(), ["wardsondb", "embra-apid", "embra-brain", "embra-web", "embra-console", "embra-swarmd", "wardsondb-ledger"]);
         assert_eq!(IDENTITIES[0], (TRUST_SERVICE, CertRole::Server, Reach::Loopback));
         assert_eq!(Path::new(TOKENS_DIR).join(CA_FILE), Path::new(CA_PATH));
         assert_eq!(TRUST_ADDRESS.to_string(), "127.0.0.1:50001");
@@ -1523,6 +1549,16 @@ mod tests {
             assert_eq!(Path::new(file).parent(), Some(Path::new("/run/embra/keys")), "{file}");
         }
         assert_eq!(reach_of(DATABASE_SERVICE, CertRole::Server), Some(Reach::Loopback));
+        // The ledger's database: the same of its API, its files in a
+        // directory of their own, and a server's and a client's
+        // certificate, neither of them good for both ends.
+        assert_eq!(LEDGER_URL, format!("https://{}:{}", name_of(LEDGER_SERVICE), LEDGER_ADDRESS.port()));
+        assert_eq!(LEDGER_ADDRESS.to_string(), "127.0.0.1:8092");
+        for file in [LEDGER_API_KEY, LEDGER_CERT, LEDGER_CERT_KEY, LEDGER_CLIENT_CERT, LEDGER_CLIENT_CERT_KEY] {
+            assert_eq!(Path::new(file).parent(), Some(Path::new("/run/embra/ledger")), "{file}");
+        }
+        assert_eq!(roles_of(LEDGER_SERVICE), [CertRole::Server, CertRole::Client]);
+        assert_eq!(reach_of(LEDGER_SERVICE, CertRole::Peer), None);
     }
 
     /// One row of the table alone is good for both ends of a connection:

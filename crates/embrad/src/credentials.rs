@@ -12,7 +12,8 @@
 //! database is started with: its API key, and its certificate with that
 //! certificate's key, which the trust service mints for the database's
 //! token. The model server's key is made here too, before each of its
-//! starts.
+//! starts, and so is what the ledger's database is started with
+//! ([`prepare_ledger`]), whose files are the swarm service's user's.
 
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -131,6 +132,67 @@ pub(crate) async fn prepare_database(trust_dir: &Path, trust: std::net::SocketAd
     Ok(())
 }
 
+/// Where the ledger's database's files are made: a directory that is
+/// root's, and in it its API key, the certificate its ports show with that
+/// certificate's key, and the certificate its pullers show with its key.
+#[derive(Clone, Debug)]
+pub(crate) struct LedgerFiles {
+    pub dir: PathBuf,
+    pub api_key: PathBuf,
+    pub cert: PathBuf,
+    pub cert_key: PathBuf,
+    pub client_cert: PathBuf,
+    pub client_cert_key: PathBuf,
+}
+
+impl LedgerFiles {
+    /// The contract's (`tls::LEDGER_*`), in the ledger's own directory
+    /// (`embra_boot::swarm::LEDGER_FILES_DIR`).
+    pub(crate) fn os() -> LedgerFiles {
+        LedgerFiles::named(Path::new(embra_boot::swarm::LEDGER_FILES_DIR))
+    }
+
+    /// The same names in `dir`.
+    pub(crate) fn named(dir: &Path) -> LedgerFiles {
+        let name = |path: &str| dir.join(Path::new(path).file_name().expect("a file's name"));
+        LedgerFiles {
+            dir: dir.to_path_buf(),
+            api_key: name(tls::LEDGER_API_KEY),
+            cert: name(tls::LEDGER_CERT),
+            cert_key: name(tls::LEDGER_CERT_KEY),
+            client_cert: name(tls::LEDGER_CLIENT_CERT),
+            client_cert_key: name(tls::LEDGER_CLIENT_CERT_KEY),
+        }
+    }
+}
+
+/// What the ledger's database is started with, made before each of its
+/// starts: a new API key, and the two certificates the trust service at
+/// `trust` mints for its name under `localhost` with its token, a server's
+/// for its ports and a client's for its pullers, each with its key. The
+/// directory is root's and every user may enter it; each file is `owner`'s
+/// to read (the swarm service's user, where embrad is root) and nobody
+/// else's. The database reads each by its path: no secret is an argument.
+pub(crate) async fn prepare_ledger(trust_dir: &Path, trust: std::net::SocketAddr, files: &LedgerFiles, owner: Option<u32>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    make_dir(&files.dir, owner.is_some()).with_context(|| format!("its files' directory could not be made at {}", files.dir.display()))?;
+    let key = embra_boot::web_token::mint().context("its key could not be made")?;
+    write_whole(&files.api_key, key.as_bytes(), 0o400, owner).with_context(|| format!("its key could not be written at {}", files.api_key.display()))?;
+    let token = tls::read_token(&tls::token_path(trust_dir, tls::LEDGER_SERVICE)).context("its token for embra-trustd could not be read")?;
+    let channel = tls::trust_channel(&trust_dir.join(tls::CA_FILE), trust, Some(std::time::Duration::from_secs(10)))?;
+    let mut client = TrustServiceClient::new(channel);
+    for (role, cert, cert_key) in [(CertRole::Server, &files.cert, &files.cert_key), (CertRole::Client, &files.client_cert, &files.client_cert_key)] {
+        let minted = client
+            .generate_certificate(tls::with_token(tls::loopback_request(tls::LEDGER_SERVICE, role), &token))
+            .await
+            .context("embra-trustd minted no certificate for it")?
+            .into_inner();
+        write_whole(cert, &minted.cert_pem, 0o400, owner)?;
+        write_whole(cert_key, &minted.key_pem, 0o400, owner)?;
+    }
+    Ok(())
+}
+
 /// Every service's token for this boot, made new and written where that
 /// service's user alone reads it. `as_root` gives each file to its user
 /// ([`owner_of`]); an embrad that is not root (a test's) keeps them.
@@ -185,12 +247,15 @@ mod tests {
         }
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, ["embra-apid.token", "embra-brain.token", "embra-console.token", "embra-swarmd.token", "embra-web.token", "wardsondb.token"], "nothing else, the trust service's least");
+        assert_eq!(names, ["embra-apid.token", "embra-brain.token", "embra-console.token", "embra-swarmd.token", "embra-web.token", "wardsondb-ledger.token", "wardsondb.token"], "nothing else, the trust service's least");
         // The next boot's are new.
         let first = tls::read_token(&tls::token_path(&dir, "embra-web")).unwrap();
         make_tokens(&dir, false).unwrap();
         assert_ne!(tls::read_token(&tls::token_path(&dir, "embra-web")).unwrap(), first);
         assert_eq!((owner_of("embra-swarmd"), owner_of("embra-web"), owner_of("wardsondb")), (embra_boot::swarm::SERVICE_ID, 0, 0));
+        // The ledger's database's token is embrad's to ask with, as the
+        // database's is: its program never sees it.
+        assert_eq!(owner_of(tls::LEDGER_SERVICE), 0);
         assert_eq!(embra_boot::swarm::SERVICE_NAME, "embra-swarmd", "the table's name for the swarm service");
         // The code before its tests, which name the same words.
         let code = include_str!("credentials.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -255,6 +320,63 @@ mod tests {
         assert!(!root.join("other").join("wardsondb.crt").exists());
         let os = DatabaseFiles::os();
         assert_eq!((os.api_key.parent(), os.cert.parent(), os.cert_key.parent()), (Some(Path::new(embra_boot::native_model::KEYS_DIR)), Some(Path::new(embra_boot::native_model::KEYS_DIR)), Some(Path::new(embra_boot::native_model::KEYS_DIR))), "the keys' directory, the model server's");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The ledger's database's files are made before it starts: its API
+    /// key, and a server's and a client's certificate the trust service
+    /// mints for its name under `localhost` with its token, each with its
+    /// key, in a directory that is root's and that every user may enter,
+    /// each file its user's alone to read. Without its token nothing is
+    /// asked. The places are the boot contract's and the TLS contract's.
+    #[tokio::test]
+    async fn the_ledgers_databases_files_are_made_from_the_trust_service_with_its_token() {
+        use embra_common::tls::test_support::{StandInTrust, TestCa, TrustAsked};
+        let root = scratch("ledger");
+        let trust_dir = root.join("trust");
+        std::fs::create_dir(&trust_dir).unwrap();
+        let token = "fedcba9876543210fedcba9876543210";
+        let trust = StandInTrust::start(TestCa::new(), &trust_dir, &[("wardsondb-ledger", token)]).await;
+        std::fs::write(tls::token_path(&trust_dir, "wardsondb-ledger"), format!("{token}\n")).unwrap();
+        let files = LedgerFiles::named(&root.join("ledger"));
+        prepare_ledger(&trust_dir, trust.address, &files, None).await.expect("made");
+        let asked = |role| TrustAsked { service: "wardsondb-ledger".into(), role, dns: vec!["wardsondb-ledger.localhost".into()], ips: vec![], token: Some(token.into()) };
+        assert_eq!(trust.asked(), [asked(CertRole::Server), asked(CertRole::Client)]);
+        assert_eq!(std::fs::metadata(&files.dir).unwrap().mode() & 0o7777, 0o755);
+        for file in [&files.api_key, &files.cert, &files.cert_key, &files.client_cert, &files.client_cert_key] {
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o400, "{}", file.display());
+        }
+        assert!(tls::read_token(&files.api_key).is_some(), "a key the database and its client read");
+        for (cert, key) in [(&files.cert, &files.cert_key), (&files.client_cert, &files.client_cert_key)] {
+            assert!(tls::Identity::from_pem(&std::fs::read(cert).unwrap(), &std::fs::read(key).unwrap()).is_ok(), "{}: the certificate with its key", cert.display());
+        }
+        assert_ne!(std::fs::read(&files.cert).unwrap(), std::fs::read(&files.client_cert).unwrap());
+        // The next start's are new.
+        let first = std::fs::read(&files.api_key).unwrap();
+        prepare_ledger(&trust_dir, trust.address, &files, None).await.expect("made again");
+        assert_ne!(std::fs::read(&files.api_key).unwrap(), first);
+        // A link in the directory's place is refused, and nothing is written through it.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("linked")).unwrap();
+        let refused = prepare_ledger(&trust_dir, trust.address, &LedgerFiles::named(&root.join("linked")), None).await.expect_err("a link in its place");
+        assert!(format!("{refused:#}").contains("a link in its place is refused"), "{refused:#}");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        // Without its token: nothing asked.
+        std::fs::remove_file(tls::token_path(&trust_dir, "wardsondb-ledger")).unwrap();
+        let asked_before = trust.asked().len();
+        let refused = prepare_ledger(&trust_dir, trust.address, &LedgerFiles::named(&root.join("other")), None).await.expect_err("no token");
+        assert!(format!("{refused:#}").contains("its token for embra-trustd could not be read"), "{refused:#}");
+        assert_eq!(trust.asked().len(), asked_before);
+        assert!(!root.join("other").join("server.crt").exists());
+        // The OS's places.
+        let os = LedgerFiles::os();
+        assert_eq!(os.dir, Path::new(embra_boot::swarm::LEDGER_FILES_DIR));
+        assert_eq!(
+            [&os.api_key, &os.cert, &os.cert_key, &os.client_cert, &os.client_cert_key].map(|path| path.to_str().unwrap()),
+            [tls::LEDGER_API_KEY, tls::LEDGER_CERT, tls::LEDGER_CERT_KEY, tls::LEDGER_CLIENT_CERT, tls::LEDGER_CLIENT_CERT_KEY]
+        );
+        assert_eq!((tls::LEDGER_SERVICE, tls::LEDGER_ADDRESS), (embra_boot::swarm::LEDGER_SERVICE_NAME, embra_boot::swarm::LEDGER));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

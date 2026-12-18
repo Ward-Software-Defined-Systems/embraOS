@@ -2054,8 +2054,9 @@ mod tests {
 
     /// The two launchers with stand-ins on `PATH` for QEMU and for
     /// `qemu-img` (scripts/lib/instances.sh). Without the two options a
-    /// launch is what it was and two forwards more: the swarm page and the
-    /// swarm's links, on every host interface like the web console's.
+    /// launch is what it was and three forwards more: the swarm page, the
+    /// swarm's links and the ledger's database, on every host interface
+    /// like the web console's.
     /// `EMBRA_INSTANCE=<n>` moves every forward up by 100 for each and the
     /// VNC display to `:<n>`, and gives the VM a disk of its own, an overlay
     /// of the image that is made once: set, even to 0, the VM never writes
@@ -2123,11 +2124,12 @@ mod tests {
         };
         let forwards = |shift: u32| {
             format!(
-                "user,hostfwd=tcp:127.0.0.1:{}-:8443,hostfwd=tcp::{}-:3345,hostfwd=tcp::{}-:3346,hostfwd=tcp::{}-:3347",
+                "user,hostfwd=tcp:127.0.0.1:{}-:8443,hostfwd=tcp::{}-:3345,hostfwd=tcp::{}-:3346,hostfwd=tcp::{}-:3347,hostfwd=tcp::{}-:3348",
                 8443 + shift,
                 3345 + shift,
                 3346 + shift,
-                3347 + shift
+                3347 + shift,
+                3348 + shift
             )
         };
         let at = |file: &str| root.join(file).display().to_string();
@@ -2145,7 +2147,7 @@ mod tests {
             assert_eq!(values(&args, "-nic"), [forwards(0)], "{launcher}: one card, its forwards");
             assert_eq!(drive_of(&args), format!("file={},format=raw", at("disk.img")), "{launcher}: the image itself");
             assert!(img.is_none(), "{launcher}: no disk is made without an instance");
-            assert!(said.contains("*:3346→3346 (the swarm page), *:3347→3347 (the swarm's links)"), "{launcher}: {said}");
+            assert!(said.contains("*:3346→3346 (the swarm page), *:3347→3347 (the swarm's links), *:3348→3348 (the ledger's database)"), "{launcher}: {said}");
             assert!(!said.contains("Instance "), "{launcher}: {said}");
 
             // An instance: every forward 100 higher for each, a disk of its own made once, the image never written.

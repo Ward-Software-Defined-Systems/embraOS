@@ -291,8 +291,7 @@ impl Supervisor {
         // rocksdb for a dev build that bypasses the script. WardSONDB itself
         // has both engines compiled in and takes the choice as a flag when
         // it starts.
-        let storage_engine: &'static str =
-            option_env!("EMBRA_STORAGE_ENGINE").unwrap_or("rocksdb");
+        let storage_engine = storage_engine();
         info!("WardSONDB storage engine: {}", storage_engine);
         // 1. embra-trustd — no dependencies: every other service's identity
         // comes from it, the database's among them, and it touches no
@@ -1594,6 +1593,13 @@ fn banner_url_lines(urls: &[embra_boot::net_lease::ConsoleUrl<'_>], no_address: 
 /// The banner's lines for the swarm page (embraOS-Epoch-Swarm,
 /// experimental): a heading, then its URL at every address the console is
 /// reached at, on the page's own port and path.
+/// The storage engine the image was built with, fixed in this binary
+/// (`crates/embrad/build.rs`): the knowledge graph's database's, and the
+/// ledger's.
+pub(crate) fn storage_engine() -> &'static str {
+    option_env!("EMBRA_STORAGE_ENGINE").unwrap_or("rocksdb")
+}
+
 fn banner_swarm_lines(token: &str, leases: &[embra_boot::net_lease::Lease], local: Option<&str>) -> Vec<String> {
     let mut lines = vec!["    \x1b[2mThe swarm page (embraOS-Epoch-Swarm, experimental):\x1b[0m".to_string()];
     lines.extend(banner_url_lines(&embra_boot::web::swarm_urls(token, leases, local), false));
@@ -2667,8 +2673,9 @@ mod web_token_tests {
     /// A supervisor in web mode over a token directory of the test's own.
     /// Every port a service is started on or a health check dials is one
     /// the kernel gives no client (`boot::LISTENED_PORTS`), the native
-    /// model's server's too and those the swarm service is started with
-    /// (its page's port is its bus's), and the list names no other.
+    /// model's server's too, those the swarm service is started with (its
+    /// page's port is its bus's) and the two the ledger's database is
+    /// started with, and the list names no other.
     #[test]
     fn every_port_a_service_listens_on_is_given_to_no_clients_connection() {
         let mut sup = web_mode("ports");
@@ -2698,6 +2705,12 @@ mod web_token_tests {
                 "--grpc" => ports.insert(pair[1].parse::<std::net::SocketAddr>().unwrap_or_else(|_| panic!("embra-swarmd: --grpc {}", pair[1])).port()),
                 _ => false,
             };
+        }
+        let ledger = crate::swarm::ledger_args(&crate::swarm::Paths::os().ledger, "::");
+        for pair in ledger.windows(2) {
+            if matches!(pair[0].as_str(), "--port" | "--replication-port") {
+                ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("wardsondb-ledger: {} {}", pair[0], pair[1])));
+            }
         }
         assert_eq!(embra_boot::web::SWARM_PORT, embra_boot::swarm::BUS_PORT, "the swarm page's port is the bus's number");
         assert_eq!(ports, crate::boot::LISTENED_PORTS.into_iter().collect(), "the ports the services listen on");

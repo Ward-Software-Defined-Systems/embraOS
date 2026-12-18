@@ -58,7 +58,8 @@
 # scripts/lib/instances.sh):
 #   EMBRA_INSTANCE=<0..9>       this VM is instance <n> of this host: every forwarded port moves up
 #       by 100 for each (REST 8443+100n on the loopback, the web console 3345+100n, the swarm page
-#       3346+100n, the swarm's links 3347+100n), the VNC display is :<n>, and the disk is the
+#       3346+100n, the swarm's links 3347+100n, the ledger's database 3348+100n), the VNC display
+#       is :<n>, and the disk is the
 #       instance's own, embraos-instance-<n>.qcow2 beside the image: an overlay of the built image,
 #       made when it is not there. Set, even to 0, the VM never writes the built image.
 #   EMBRA_SWARM_NET=1|<group>:<port>   a second card on a segment every instance of this host
@@ -224,17 +225,20 @@ REST_PORT=$((8443 + PORT_SHIFT))
 WEB_PORT=$((3345 + PORT_SHIFT))
 SWARM_PAGE_PORT=$((3346 + PORT_SHIFT))
 SWARM_LINK_PORT=$((3347 + PORT_SHIFT))
+SWARM_LEDGER_PORT=$((3348 + PORT_SHIFT))
 VNC_DISPLAY="${INSTANCE:-0}"
 VNC_PORT=$((5900 + VNC_DISPLAY))
 
 # The user-mode network. QEMU forwards the REST port (8443) to the host's
-# loopback, and the web console (3345), the swarm page (3346) and the swarm's
-# links (3347) to every host interface: the page is behind the console's
-# access token, and a link answers a TLS client that shows a certificate
-# (embraOS-Epoch-Swarm, experimental; nothing listens on 3347 while the swarm
-# is off). The gRPC ports (50000 to 50003) bind the guest's loopback and are
-# not forwarded. An instance's forwards are 100 higher for each.
-NIC="user,hostfwd=tcp:127.0.0.1:${REST_PORT}-:8443,hostfwd=tcp::${WEB_PORT}-:3345,hostfwd=tcp::${SWARM_PAGE_PORT}-:3346,hostfwd=tcp::${SWARM_LINK_PORT}-:3347"
+# loopback, and the web console (3345), the swarm page (3346), the swarm's
+# links (3347) and the ledger's database (3348) to every host interface: the
+# page is behind the console's access token, and a link and the ledger's
+# database answer a TLS client that shows a certificate of a member's
+# machine (embraOS-Epoch-Swarm, experimental; nothing listens on 3347 or
+# 3348 while the swarm is off). The gRPC ports (50000 to 50003) and the two
+# databases' APIs (8090, 8092) bind the guest's loopback and are not
+# forwarded. An instance's forwards are 100 higher for each.
+NIC="user,hostfwd=tcp:127.0.0.1:${REST_PORT}-:8443,hostfwd=tcp::${WEB_PORT}-:3345,hostfwd=tcp::${SWARM_PAGE_PORT}-:3346,hostfwd=tcp::${SWARM_LINK_PORT}-:3347,hostfwd=tcp::${SWARM_LEDGER_PORT}-:3348"
 if [ -n "${EMBRA_DHCP_START:-}" ]; then
     if ! [[ "$EMBRA_DHCP_START" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
         echo "ERROR: EMBRA_DHCP_START must be an IPv4 address, got '$EMBRA_DHCP_START'" >&2; exit 2
@@ -400,10 +404,10 @@ echo "  Acceleration: $ACCEL_NAME"
 echo "  Serial console: this terminal"
 if [ "${EMBRA_TUI:-}" = "1" ]; then
     echo "  UI mode: serial TUI (EMBRA_TUI=1) — embra-web not started"
-    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${SWARM_LINK_PORT}→3347 (the swarm's links)"
+    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${SWARM_LINK_PORT}→3347 (the swarm's links), *:${SWARM_LEDGER_PORT}→3348 (the ledger's database)"
 else
     echo "  UI mode: web console (default) — set EMBRA_TUI=1 for the serial TUI"
-    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${WEB_PORT}→3345 (HTTPS web), *:${SWARM_PAGE_PORT}→3346 (the swarm page), *:${SWARM_LINK_PORT}→3347 (the swarm's links)"
+    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${WEB_PORT}→3345 (HTTPS web), *:${SWARM_PAGE_PORT}→3346 (the swarm page), *:${SWARM_LINK_PORT}→3347 (the swarm's links), *:${SWARM_LEDGER_PORT}→3348 (the ledger's database)"
     echo "  Web console: the URL embraOS prints below at boot (it carries the access token, the same at every boot; accept the embraOS-CA cert)"
     if [ -n "$INSTANCE" ] && [ "$PORT_SHIFT" != 0 ]; then
         echo "  Instance $INSTANCE: the OS prints its own ports (3345, 3346). From this host its web console is on port ${WEB_PORT} and its swarm page on ${SWARM_PAGE_PORT}"

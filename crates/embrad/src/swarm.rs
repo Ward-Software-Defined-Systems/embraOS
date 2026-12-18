@@ -41,6 +41,9 @@ use tracing::{info, warn};
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How often the service may end before it answered.
 const UNREADY_EXITS_MAX: u32 = 3;
+/// How long the making of what the ledger's database is started with may
+/// take: its key, and two certificates the trust service mints.
+const LEDGER_FILES_WITHIN: Duration = Duration::from_secs(15);
 
 const SWITCHED_OFF: &str = "the swarm is switched off on the kernel line (embra.swarm=0)";
 const MDNS_SWITCHED_OFF: &str = "the swarm service, which answers for mDNS, is switched off on the kernel line (embra.swarm=0)";
@@ -70,8 +73,37 @@ pub(crate) struct Paths {
     /// mDNS's record.
     pub mdns_status: PathBuf,
     /// The copy of the machine's CA certificate the service's loopback is
-    /// verified under (`embra_common::tls::CA_PATH`).
+    /// verified under (`embra_common::tls::CA_PATH`), and the ledger's
+    /// database's API.
     pub ca: PathBuf,
+    /// The ledger's database, which runs beside the service while the
+    /// swarm is on.
+    pub ledger: LedgerPaths,
+}
+
+/// The ledger's database (`embra_boot::swarm::LEDGER_*`): the second
+/// instance of the database's program, the swarm's own, started as the
+/// service's user.
+#[derive(Clone, Debug)]
+pub(crate) struct LedgerPaths {
+    pub program: PathBuf,
+    /// Its directory on DATA: made before a start, and its own.
+    pub data_dir: PathBuf,
+    pub log: PathBuf,
+    /// What the keeper made of it, for the brain.
+    pub status: PathBuf,
+    /// Its API key and its certificates, made before each start.
+    pub files: crate::credentials::LedgerFiles,
+    /// Its API on loopback, and the port it serves the other members'
+    /// databases on.
+    pub port: u16,
+    pub replication_port: u16,
+    /// The engine the image was built with.
+    pub engine: &'static str,
+    /// The tokens' directory and the trust service: what its certificates
+    /// are asked with, and of whom.
+    pub trust_dir: PathBuf,
+    pub trust: std::net::SocketAddr,
 }
 
 impl Paths {
@@ -88,6 +120,18 @@ impl Paths {
             pki: PathBuf::from(names::PKI_DIR),
             mdns_status: PathBuf::from(mdns::STATUS_PATH),
             ca: PathBuf::from(embra_common::tls::CA_PATH),
+            ledger: LedgerPaths {
+                program: PathBuf::from(swarm::LEDGER_PROGRAM),
+                data_dir: PathBuf::from(swarm::LEDGER_DATA_DIR),
+                log: PathBuf::from(swarm::LEDGER_LOG_PATH),
+                status: PathBuf::from(swarm::LEDGER_STATUS_PATH),
+                files: crate::credentials::LedgerFiles::os(),
+                port: swarm::LEDGER_PORT,
+                replication_port: swarm::LEDGER_REPLICATION_PORT,
+                engine: crate::supervisor::storage_engine(),
+                trust_dir: PathBuf::from(embra_common::tls::TOKENS_DIR),
+                trust: embra_common::tls::TRUST_ADDRESS,
+            },
         }
     }
 }
@@ -130,6 +174,67 @@ pub(crate) fn swarm_args(paths: &Paths, swarm: bool, local: Option<&str>) -> Vec
         args.extend(["--mdns-name".to_string(), name.to_string(), "--mdns-port".to_string(), mdns::PORT.to_string(), "--consoles".to_string(), consoles]);
     }
     args
+}
+
+/// The address the ledger's database's replication port is bound to: every
+/// interface, of both families where the kernel has IPv6 and of IPv4 where
+/// it has none.
+fn replication_bind() -> &'static str {
+    if Path::new("/proc/net/if_inet6").exists() { "::" } else { "0.0.0.0" }
+}
+
+/// What the ledger's database is told: the image's engine, its API on
+/// loopback alone over TLS with a key on every request, its directory, its
+/// replication port on every interface, and its files by their paths. The
+/// certificate its API shows is the one its replication port shows; its
+/// pullers show the client's. What it says goes to the log embrad opened
+/// for it: the log file of its own is the null device. The flags are the
+/// fork's (`crates/wardsondb/API.md`).
+pub(crate) fn ledger_args(ledger: &LedgerPaths, bind: &str) -> Vec<String> {
+    let files = &ledger.files;
+    let at = |path: &Path| path.display().to_string();
+    [
+        ("--storage-engine", ledger.engine.to_string()),
+        ("--bind", "127.0.0.1".to_string()),
+        ("--port", ledger.port.to_string()),
+        ("--data-dir", at(&ledger.data_dir)),
+        ("--log-file", "/dev/null".to_string()),
+        ("--tls-cert", at(&files.cert)),
+        ("--tls-key", at(&files.cert_key)),
+        ("--api-key-file", at(&files.api_key)),
+        ("--replication-bind", bind.to_string()),
+        ("--replication-port", ledger.replication_port.to_string()),
+        ("--replication-cert", at(&files.cert)),
+        ("--replication-key", at(&files.cert_key)),
+        ("--replication-client-cert", at(&files.client_cert)),
+        ("--replication-client-key", at(&files.client_cert_key)),
+    ]
+    .into_iter()
+    .flat_map(|(flag, value)| [flag.to_string(), value])
+    .chain(["--tls".to_string(), "--replication".to_string()])
+    .collect()
+}
+
+/// A directory on DATA that is a service's own and nobody else's to read:
+/// this one directory is made, never one above it (DATA is there, and a
+/// directory above made here would be closed to the service that has to
+/// pass it), and what is there by that name is a directory itself (a link
+/// would hand the service whatever it leads to).
+fn own_directory(dir: &Path, id: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("it is no directory"));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    match id {
+        Some(id) => std::os::unix::fs::chown(dir, Some(id), Some(id)),
+        None => Ok(()),
+    }
 }
 
 /// The service's program: without an environment, as the service's own
@@ -238,6 +343,47 @@ pub(crate) struct Keeper {
     last_end: String,
     published: Option<Status>,
     published_mdns: Option<mdns::Status>,
+    /// The ledger's database, counted and recorded as the service is.
+    ledger: Option<Service>,
+    ledger_unready: u32,
+    ledger_last_end: String,
+    published_ledger: Option<Status>,
+}
+
+/// What a look at the ledger's database's API found.
+enum LedgerSays {
+    /// No answer yet.
+    Nothing,
+    /// Its health, and a refusal of a request without its key.
+    Keyed,
+    /// An answer to a request without its key: this status code.
+    Unkeyed(u16),
+}
+
+/// One look at the ledger's database's API over TLS, its own name verified
+/// under the copy of the machine's CA: its health, and then a request
+/// without its key, which it must refuse. The database's key file fails
+/// open (an unreadable one is a warning there and no authentication), and
+/// a ledger that answers without its key would take a record from every
+/// program of the machine.
+async fn ledger_says(port: u16, ca: &Path) -> LedgerSays {
+    use embra_common::tls;
+    let Ok(config) = tls::Authority::from_file(ca).and_then(|authority| tls::client_config(&authority, None, tls::ALPN_HTTP11)) else {
+        return LedgerSays::Nothing;
+    };
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let asked = |path: &'static str| {
+        let config = config.clone();
+        async move { tokio::time::timeout(PROBE_TIMEOUT, tls::http_get(config, address, tls::LEDGER_SERVICE, path, &[])).await }
+    };
+    if !matches!(asked("/_health").await, Ok(Ok((200, _)))) {
+        return LedgerSays::Nothing;
+    }
+    match asked("/").await {
+        Ok(Ok((401, _))) => LedgerSays::Keyed,
+        Ok(Ok((code, _))) => LedgerSays::Unkeyed(code),
+        _ => LedgerSays::Nothing,
+    }
 }
 
 /// Whether something answers on the service's port. A connection that
@@ -266,12 +412,26 @@ impl Keeper {
     }
 
     pub(crate) fn with_paths(enabled: bool, paths: Paths) -> Self {
-        Keeper { enabled, paths, followed: None, service: None, unready_exits: 0, last_end: String::new(), published: None, published_mdns: None }
+        Keeper {
+            enabled,
+            paths,
+            followed: None,
+            service: None,
+            unready_exits: 0,
+            last_end: String::new(),
+            published: None,
+            published_mdns: None,
+            ledger: None,
+            ledger_unready: 0,
+            ledger_last_end: String::new(),
+            published_ledger: None,
+        }
     }
 
-    /// The service's process, for the reaper to leave alone.
+    /// The service's process and the ledger's database's, for the reaper
+    /// to leave alone.
     pub(crate) fn pids(&self) -> Vec<u32> {
-        self.service.as_ref().and_then(|service| service.child.id()).into_iter().collect()
+        [&self.service, &self.ledger].into_iter().flatten().filter_map(|kept| kept.child.id()).collect()
     }
 
     fn follow(&self) -> Followed {
@@ -319,16 +479,19 @@ impl Keeper {
     pub(crate) fn announce(&mut self) {
         if !self.enabled {
             self.publish(Status::because(ServiceState::Disabled, SWITCHED_OFF));
+            self.publish_ledger(Status::because(ServiceState::Disabled, SWITCHED_OFF));
             let record = self.held_off();
             self.publish_mdns(record);
             return;
         }
         let followed = self.follow();
-        self.publish(match &followed.swarm {
+        let record = match &followed.swarm {
             Swarm::Refused(reason) => swarm_refused(reason),
             Swarm::Off => Status::of(ServiceState::Off),
             Swarm::On => Status::because(ServiceState::Starting, BEFORE_THE_SERVICES),
-        });
+        };
+        self.publish(record.clone());
+        self.publish_ledger(record);
         let record = match &followed.mdns {
             Mdns::Off => mdns::Status::of(mdns::State::Off),
             Mdns::Nameless => self.nameless(),
@@ -342,6 +505,7 @@ impl Keeper {
     pub(crate) async fn tick(&mut self) {
         if !self.enabled {
             self.publish(Status::because(ServiceState::Disabled, SWITCHED_OFF));
+            self.publish_ledger(Status::because(ServiceState::Disabled, SWITCHED_OFF));
             let record = self.held_off();
             self.publish_mdns(record);
             return;
@@ -353,8 +517,20 @@ impl Keeper {
             self.stop().await;
             self.unready_exits = 0;
             self.last_end.clear();
+            self.ledger_unready = 0;
+            self.ledger_last_end.clear();
             self.followed = Some(followed.clone());
         }
+        // The ledger's database runs while the swarm is on, and for mDNS
+        // alone it does not. It is started before the service, which is
+        // its one client; the service is not held back for it, and asks
+        // again for as long as it does not answer.
+        let ledger = if followed.swarm == Swarm::On { Some(self.keep_ledger().await) } else { None };
+        self.publish_ledger(match (&followed.swarm, ledger) {
+            (Swarm::Refused(reason), _) => swarm_refused(reason),
+            (Swarm::On, Some(status)) => status,
+            (Swarm::On | Swarm::Off, _) => Status::of(ServiceState::Off),
+        });
         let service = if followed.runs() { Some(self.keep(&followed).await) } else { None };
         // The swarm's record says the swarm's state, never the service's
         // that runs for mDNS alone.
@@ -440,29 +616,7 @@ impl Keeper {
         if !self.paths.program.exists() {
             return Err(format!("this image has no swarm service ({})", self.paths.program.display()));
         }
-        // The service's directory on DATA: its own, and nobody else's to
-        // read. This one directory is made, never one above it: DATA is
-        // there, and a directory above made here would be closed to the
-        // service that has to pass it.
-        let made = (|| {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            match std::fs::DirBuilder::new().mode(0o700).create(&self.paths.data_dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-            // What is there by that name is a directory itself: a link
-            // would hand the service whatever it leads to.
-            if !std::fs::symlink_metadata(&self.paths.data_dir)?.is_dir() {
-                return Err(std::io::Error::other("it is no directory"));
-            }
-            std::fs::set_permissions(&self.paths.data_dir, std::fs::Permissions::from_mode(0o700))?;
-            match self.paths.id {
-                Some(id) => std::os::unix::fs::chown(&self.paths.data_dir, Some(id), Some(id)),
-                None => Ok(()),
-            }
-        })();
-        if let Err(e) = made {
+        if let Err(e) = own_directory(&self.paths.data_dir, self.paths.id) {
             return Err(format!("the swarm's directory could not be made ready ({}: {e})", self.paths.data_dir.display()));
         }
         // embrad opens the log and hands it over: the service has no place
@@ -502,6 +656,129 @@ impl Keeper {
             crate::supervisor::stop_one(&mut service.child, "the swarm service", crate::supervisor::STOP_GRACE).await;
         }
         self.service = None;
+        // After the service, which is its one client; in place as well.
+        if let Some(ledger) = self.ledger.as_mut() {
+            info!("swarm: stopping the ledger's database");
+            crate::supervisor::stop_one(&mut ledger.child, "the ledger's database", crate::supervisor::STOP_GRACE).await;
+        }
+        self.ledger = None;
+    }
+
+    /// One look at the ledger's database, which runs while the swarm is
+    /// on: found ended, found answering with its key in force, or started.
+    /// What it came to, in the words its record carries.
+    async fn keep_ledger(&mut self) -> Status {
+        self.look_at_the_ledger().await;
+        crate::native_model::trim_log(&self.paths.ledger.log);
+        let mut cannot = None;
+        if self.ledger.is_none() && self.ledger_unready < UNREADY_EXITS_MAX {
+            cannot = self.start_ledger().await.err();
+        }
+        match (&self.ledger, cannot) {
+            (Some(ledger), _) if ledger.ready => Status::of(ServiceState::Running),
+            (Some(_), _) if self.ledger_last_end.is_empty() => Status::of(ServiceState::Starting),
+            (Some(_), _) => Status::because(ServiceState::Starting, self.ledger_last_end.clone()),
+            (None, Some(why)) => Status::because(ServiceState::Unavailable, why),
+            (None, None) => Status::because(
+                ServiceState::Halted,
+                format!("the ledger's database ended {} times before it answered ({}); nothing more is tried until the setting changes", self.ledger_unready, self.ledger_last_end),
+            ),
+        }
+    }
+
+    async fn look_at_the_ledger(&mut self) {
+        let Some(ledger) = &mut self.ledger else { return };
+        match ledger.child.try_wait() {
+            Ok(Some(status)) => {
+                self.ledger_last_end = ended_words(status);
+                warn!("swarm: the ledger's database is gone: {}", self.ledger_last_end);
+                self.ledger_unready = if ledger.ready { 0 } else { self.ledger_unready + 1 };
+                self.ledger = None;
+            }
+            Ok(None) if !ledger.ready => match ledger_says(self.paths.ledger.port, &self.paths.ca).await {
+                LedgerSays::Keyed => {
+                    ledger.ready = true;
+                    info!("swarm: the ledger's database answers on its loopback port, and refuses a request without its key");
+                }
+                // Not left running: ended in place, and counted as a start
+                // that did not answer.
+                LedgerSays::Unkeyed(code) => {
+                    self.ledger_last_end = format!("it answered a request without its key ({code}): its key file is not in force");
+                    warn!("swarm: the ledger's database: {}", self.ledger_last_end);
+                    crate::supervisor::stop_one(&mut ledger.child, "the ledger's database", crate::supervisor::STOP_GRACE).await;
+                    self.ledger = None;
+                    self.ledger_unready += 1;
+                }
+                LedgerSays::Nothing => {}
+            },
+            Ok(None) => {}
+            Err(e) => warn!("swarm: the ledger's database could not be looked at ({e})"),
+        }
+    }
+
+    /// Starts the ledger's database: its directory, its key and its
+    /// certificates new for this start, its log, and the program as the
+    /// service's user. The error is the sentence its record carries.
+    async fn start_ledger(&mut self) -> Result<(), String> {
+        let ledger = &self.paths.ledger;
+        if !ledger.program.exists() {
+            return Err(format!("this image has no database program ({})", ledger.program.display()));
+        }
+        if let Err(e) = own_directory(&ledger.data_dir, self.paths.id) {
+            return Err(format!("the ledger's directory could not be made ready ({}: {e})", ledger.data_dir.display()));
+        }
+        let made = tokio::time::timeout(LEDGER_FILES_WITHIN, crate::credentials::prepare_ledger(&ledger.trust_dir, ledger.trust, &ledger.files, self.paths.id)).await;
+        let cannot = match made {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("what it is started with could not be made: {e:#}")),
+            Err(_) => Some(format!("what it is started with was not made within {LEDGER_FILES_WITHIN:?}")),
+        };
+        if let Some(why) = cannot {
+            return Err(self.ledger_not_started(why));
+        }
+        let ledger = &self.paths.ledger;
+        // As the service's: embrad opens the log and hands it over, the run
+        // before kept beside it, opened to append so that it can be cut
+        // back while the database writes.
+        let log = crate::supervisor::service_log(&ledger.log).and_then(|_| crate::supervisor::log_again().append(true).open(&ledger.log));
+        let (out, err) = match log.and_then(|file| Ok((file.try_clone()?, file))) {
+            Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
+            Err(_) => (Stdio::null(), Stdio::null()),
+        };
+        let mut command = swarm_program(&self.paths.ledger.program, self.paths.id);
+        command.args(ledger_args(ledger, replication_bind())).stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
+        match command.spawn() {
+            Ok(child) => {
+                info!("swarm: started the ledger's database, {} (pid {})", ledger.program.display(), child.id().map_or_else(|| "unknown".to_string(), |pid| pid.to_string()));
+                self.ledger = Some(Service { child, ready: false });
+                Ok(())
+            }
+            Err(e) => {
+                let why = format!("it could not be started, {}: {e}", ledger.program.display());
+                Err(self.ledger_not_started(why))
+            }
+        }
+    }
+
+    /// A start of the ledger's database that came to nothing: counted, and
+    /// its reason kept.
+    fn ledger_not_started(&mut self, why: String) -> String {
+        warn!("swarm: the ledger's database: {why}");
+        self.ledger_last_end = why;
+        self.ledger_unready += 1;
+        self.ledger_last_end.clone()
+    }
+
+    /// Writes the ledger's database's record when it is not what was
+    /// written last.
+    fn publish_ledger(&mut self, status: Status) {
+        if self.published_ledger.as_ref() == Some(&status) {
+            return;
+        }
+        if let Err(e) = swarm::write_status(&self.paths.ledger.status, &status) {
+            warn!("swarm: the ledger's database's record could not be written to {} ({e})", self.paths.ledger.status.display());
+        }
+        self.published_ledger = Some(status);
     }
 
     /// Writes the status when it is not what was written last.
@@ -548,6 +825,10 @@ mod tests {
         assert!(made.contains("command.uid(id).gid(id);"), "as the service's own user and group");
         assert!(made.contains("libc::prctl(libc::PR_SET_NO_NEW_PRIVS, set, none, none, none) != 0") && made.contains("return Err(std::io::Error::last_os_error());"), "and a program that could gain a privilege is not started");
         assert_eq!(code.matches("swarm_program(&self.paths.program, self.paths.id)").count(), 1);
+        // The ledger's database is started through the same place, as the
+        // same user.
+        assert_eq!(code.matches("swarm_program(&self.paths.ledger.program, self.paths.id)").count(), 1);
+        assert_eq!(code.matches("swarm_program(").count(), 3, "the place itself, the service and the ledger's database");
         // On the OS embrad is root, and the id is the service's own.
         assert!(code.contains("\n            id: service_id(),\n"), "the OS's paths take the id from service_id");
         assert!(code.contains("(unsafe { libc::geteuid() } == 0).then_some(swarm::SERVICE_ID)\n"), "root's embrad gives the service its own id");
@@ -631,10 +912,13 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("embrad-swarm-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            // A port nobody listens on until a test does.
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            drop(listener);
+            // Two ports nobody listens on until a test does: the service's
+            // and the ledger's database's.
+            let free = || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            let (port, ledger_port) = (free(), free());
             let paths = Paths {
                 settings: dir.join("state/swarm/settings"),
                 status: dir.join("run/swarm-status"),
@@ -647,6 +931,20 @@ mod tests {
                 pki: dir.join("state/pki"),
                 mdns_status: dir.join("run/mdns-status"),
                 ca: dir.join("run/trust/ca.crt"),
+                // No database program is there until a test makes one:
+                // the ledger's database is then not started, and says so.
+                ledger: LedgerPaths {
+                    program: dir.join("wardsondb"),
+                    data_dir: dir.join("data/ledger"),
+                    log: dir.join("wardsondb-ledger.log"),
+                    status: dir.join("run/ledger-status"),
+                    files: crate::credentials::LedgerFiles::named(&dir.join("run/ledger")),
+                    port: ledger_port,
+                    replication_port: 3348,
+                    engine: "fjall",
+                    trust_dir: dir.join("run/trust"),
+                    trust: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                },
             };
             // DATA is there, as on the OS: the keeper makes the service's directory in it.
             std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -657,13 +955,55 @@ mod tests {
 
         fn service_does(&self, behaviour: &str) {
             let script =
-                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env'\necho started >> '{dir}/starts'\n{behaviour}\n", dir = self.dir.display());
+                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env'\necho service >> '{dir}/order'\necho started >> '{dir}/starts'\n{behaviour}\n", dir = self.dir.display());
             std::fs::write(&self.paths.program, script).unwrap();
             std::fs::set_permissions(&self.paths.program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         fn switch(&self, switch: Switch) {
             swarm::write_settings(&self.paths.settings, switch).unwrap();
+        }
+
+        /// A stand-in for the database's program, which writes its
+        /// arguments down and then does what `behaviour` says, and a trust
+        /// service that mints what the ledger's database is started with.
+        async fn with_ledger(&mut self, behaviour: &str) -> embra_common::tls::test_support::StandInTrust {
+            use embra_common::tls::test_support::{StandInTrust, TestCa};
+            let trust_dir = self.paths.ledger.trust_dir.clone();
+            std::fs::create_dir_all(&trust_dir).unwrap();
+            let token = "0123456789abcdef0123456789abcdef";
+            let trust = StandInTrust::start(TestCa::new(), &trust_dir, &[(embra_common::tls::LEDGER_SERVICE, token)]).await;
+            std::fs::write(embra_common::tls::token_path(&trust_dir, embra_common::tls::LEDGER_SERVICE), format!("{token}\n")).unwrap();
+            self.paths.ledger.trust = trust.address;
+            self.ledger_does(behaviour);
+            trust
+        }
+
+        fn ledger_does(&self, behaviour: &str) {
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/ledger-args'\necho ledger >> '{dir}/order'\necho started >> '{dir}/ledger-starts'\n{behaviour}\n",
+                dir = self.dir.display()
+            );
+            std::fs::write(&self.paths.ledger.program, script).unwrap();
+            std::fs::set_permissions(&self.paths.ledger.program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn ledger_status(&self) -> Status {
+            swarm::read_status(&self.paths.ledger.status).unwrap().expect("the ledger's database's record was written")
+        }
+
+        fn ledger_starts(&self) -> usize {
+            std::fs::read_to_string(self.dir.join("ledger-starts")).map(|s| s.lines().count()).unwrap_or(0)
+        }
+
+        /// What the two stand-ins said, in the order they said it.
+        fn order(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("order")).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
+        }
+
+        /// A stand-in that says when it is told to end, and ends.
+        fn says_its_end(&self, name: &str) -> String {
+            format!("trap 'echo \"{name} ended\" >> {dir}/order; exit 0' TERM\nwhile :; do sleep 0.02; done", dir = self.dir.display())
         }
 
         fn keeper(&self) -> Keeper {
@@ -732,6 +1072,236 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// What the ledger's database is told: the image's engine, its API on
+    /// loopback alone over TLS with its key's file, its directory, its
+    /// replication port on every interface, the certificate its ports show
+    /// and the one its pullers show, each by its path, and the null device
+    /// for a log of its own. Every flag is one the fork's program takes.
+    #[test]
+    fn the_ledgers_database_is_told_its_ports_its_files_and_the_images_engine() {
+        let args = ledger_args(&Paths::os().ledger, "::");
+        let expected = [
+            ("--storage-engine", crate::supervisor::storage_engine()),
+            ("--bind", "127.0.0.1"),
+            ("--port", "8092"),
+            ("--data-dir", "/embra/data/ledger"),
+            ("--log-file", "/dev/null"),
+            ("--tls-cert", "/run/embra/ledger/server.crt"),
+            ("--tls-key", "/run/embra/ledger/server.key"),
+            ("--api-key-file", "/run/embra/ledger/api.key"),
+            ("--replication-bind", "::"),
+            ("--replication-port", "3348"),
+            ("--replication-cert", "/run/embra/ledger/server.crt"),
+            ("--replication-key", "/run/embra/ledger/server.key"),
+            ("--replication-client-cert", "/run/embra/ledger/client.crt"),
+            ("--replication-client-key", "/run/embra/ledger/client.key"),
+        ];
+        let flat: Vec<&str> = expected.iter().flat_map(|(flag, value)| [*flag, *value]).chain(["--tls", "--replication"]).collect();
+        assert_eq!(args, flat);
+        // A kernel without IPv6 is given IPv4's every interface.
+        assert!(["::", "0.0.0.0"].contains(&replication_bind()));
+        assert!(ledger_args(&Paths::os().ledger, "0.0.0.0").windows(2).any(|pair| pair == ["--replication-bind", "0.0.0.0"]));
+        // The knowledge graph's database is another process: another port,
+        // another directory, other files.
+        let ledger = Paths::os().ledger;
+        assert_ne!(ledger.port, embra_common::tls::DATABASE_ADDRESS.port());
+        assert_ne!(ledger.data_dir, Path::new(crate::supervisor::DATABASE_DIR));
+        assert_eq!(ledger.program, Path::new("/usr/bin/wardsondb"));
+        for file in [embra_common::tls::DATABASE_API_KEY, embra_common::tls::DATABASE_CERT, embra_common::tls::DATABASE_CERT_KEY] {
+            assert!(!args.iter().any(|arg| arg == file), "{file}");
+        }
+        // The fork's own flags, read from its configuration.
+        let fork = include_str!("../../wardsondb/src/config.rs");
+        for flag in args.iter().filter(|arg| arg.starts_with("--")) {
+            let field = flag.trim_start_matches("--").replace('-', "_");
+            assert!(fork.contains(&format!("    pub {field}: ")), "{flag} is no flag of the database's program");
+        }
+    }
+
+    /// The ledger's database runs while the swarm is on: started before
+    /// the service, through the same place, with a key and certificates
+    /// made for that start, in a directory of its own. Its record says
+    /// starting until it answers with its key in force, and running then.
+    /// For mDNS alone it does not run, and when the swarm is switched off
+    /// it is ended after the service.
+    #[tokio::test]
+    async fn the_ledgers_database_runs_while_the_swarm_is_on_and_is_started_before_the_service() {
+        use embra_common::tls::test_support::StandInDatabase;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let mut rig = Rig::new("ledger", "exec sleep 30");
+        rig.service_does(&rig.says_its_end("service"));
+        let behaviour = rig.says_its_end("ledger");
+        let trust = rig.with_ledger(&behaviour).await;
+        // What stands in for its API answers nothing until the test says so.
+        let up = std::sync::Arc::new(AtomicBool::new(false));
+        let said = up.clone();
+        let api = StandInDatabase::start(&trust.ca, "wardsondb-ledger.localhost", move |path, _| match (said.load(Ordering::SeqCst), path) {
+            (false, _) => (503, "{}".into()),
+            (true, "/_health") => (200, "{}".into()),
+            (true, _) => (401, "{}".into()),
+        })
+        .await;
+        rig.paths.ledger.port = api.address.port();
+
+        // mDNS alone: the service, and no database.
+        rig.network(true, Some("orrery"));
+        let mut keeper = rig.keeper();
+        keeper.announce();
+        assert_eq!(rig.ledger_status(), Status::of(ServiceState::Off));
+        keeper.tick().await;
+        rig.started(1).await;
+        assert_eq!((rig.ledger_starts(), rig.ledger_status(), keeper.pids().len()), (0, Status::of(ServiceState::Off), 1));
+
+        // The swarm on: the service that ran for mDNS ends, then the
+        // database is started, then the service.
+        rig.switch(Switch::On);
+        keeper.tick().await;
+        rig.started(2).await;
+        rig.ticked_until(&mut keeper, "the ledger's database was not started", |rig, _| rig.order().len() >= 4).await;
+        assert_eq!(rig.order(), ["service", "service ended", "ledger", "service"]);
+        assert_eq!(rig.ledger_status(), Status::of(ServiceState::Starting));
+        assert_eq!(keeper.pids().len(), 2);
+        let args: Vec<String> = std::fs::read_to_string(rig.dir.join("ledger-args")).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(args, ledger_args(&rig.paths.ledger, replication_bind()));
+        let files = &rig.paths.ledger.files;
+        for file in [&files.api_key, &files.cert, &files.cert_key, &files.client_cert, &files.client_cert_key] {
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o400, "{}", file.display());
+        }
+        assert_eq!(std::fs::metadata(&rig.paths.ledger.data_dir).unwrap().mode() & 0o7777, 0o700, "its directory is its own");
+        assert_eq!(trust.asked().len(), 2, "a server's certificate and a client's");
+
+        // It answers, and refuses a request without its key: running.
+        up.store(true, Ordering::SeqCst);
+        rig.ticked_until(&mut keeper, "the ledger's database was not found running", |rig, _| rig.ledger_status() == Status::of(ServiceState::Running)).await;
+        assert_eq!(api.seen.lock().unwrap().last().map(|(path, key)| (path.as_str(), key.is_none())), Some(("/", true)), "asked without its key");
+        assert_eq!(rig.ledger_starts(), 1);
+
+        // Switched off: the service ends, then the database, and the
+        // service is started again for mDNS alone.
+        rig.switch(Switch::Off);
+        keeper.tick().await;
+        rig.started(3).await;
+        assert_eq!(rig.order()[4..], ["service ended", "ledger ended", "service"]);
+        assert_eq!((rig.ledger_status(), keeper.pids().len()), (Status::of(ServiceState::Off), 1));
+        // On again: files made anew for the new start.
+        let first_key = std::fs::read(&files.api_key).unwrap();
+        rig.switch(Switch::On);
+        rig.ticked_until(&mut keeper, "the ledger's database was not started again", |rig, _| rig.ledger_starts() == 2).await;
+        assert_ne!(std::fs::read(&files.api_key).unwrap(), first_key);
+        keeper.stop().await;
+        assert!(keeper.pids().is_empty());
+        assert_eq!(rig.order().iter().rev().take(2).map(String::as_str).collect::<Vec<_>>(), ["ledger ended", "service ended"], "the database after the service");
+    }
+
+    /// A ledger's database that answers a request without its key is not
+    /// left running: it is ended, counted as a start that did not answer,
+    /// and after three such starts nothing more is tried. The service is
+    /// not held back by it.
+    #[tokio::test]
+    async fn a_ledgers_database_that_answers_without_its_key_is_ended_and_tried_three_times() {
+        use embra_common::tls::test_support::StandInDatabase;
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let mut rig = Rig::new("ledger-open", "exec sleep 30");
+        let behaviour = rig.says_its_end("ledger");
+        let trust = rig.with_ledger(&behaviour).await;
+        let open = StandInDatabase::start(&trust.ca, "wardsondb-ledger.localhost", |_, _| (200, "{}".into())).await;
+        rig.paths.ledger.port = open.address.port();
+        rig.switch(Switch::On);
+        let mut keeper = rig.keeper();
+        rig.ticked_until(&mut keeper, "the ledger's database was not given up", |rig, _| rig.ledger_status().state == ServiceState::Halted).await;
+        let said = rig.ledger_status().reason.unwrap_or_default();
+        assert!(said.contains("the ledger's database ended 3 times before it answered") && said.contains("it answered a request without its key (200): its key file is not in force"), "{said}");
+        assert_eq!(rig.ledger_starts(), 3);
+        assert_eq!(rig.order().iter().filter(|line| *line == "ledger ended").count(), 3, "each was ended");
+        assert_eq!(keeper.pids().len(), 1, "the service runs");
+        rig.started(1).await;
+        // Nothing more is tried until the setting changes.
+        keeper.tick().await;
+        keeper.tick().await;
+        assert_eq!(rig.ledger_starts(), 3);
+        rig.switch(Switch::Off);
+        keeper.tick().await;
+        rig.switch(Switch::On);
+        rig.ticked_until(&mut keeper, "the count did not begin again", |rig, _| rig.ledger_starts() == 4).await;
+        keeper.stop().await;
+    }
+
+    /// Where what the ledger's database is started with cannot be made
+    /// (the trust service does not answer, or its token is not there), the
+    /// database is not started and its record says why; an image without
+    /// the program says that, at every look. The service is started all
+    /// the same.
+    #[tokio::test]
+    async fn without_its_files_the_ledgers_database_is_not_started_and_the_service_is() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("ledger-none", "exec sleep 30");
+        rig.switch(Switch::On);
+        let mut keeper = rig.keeper();
+        for _ in 0..5 {
+            keeper.tick().await;
+            let record = rig.ledger_status();
+            assert_eq!(record.state, ServiceState::Unavailable);
+            assert!(record.reason.as_deref().is_some_and(|why| why.starts_with("this image has no database program (")), "{record:?}");
+        }
+        rig.started(1).await;
+        // The program is there, and nothing mints its files.
+        rig.ledger_does("exec sleep 30");
+        keeper.tick().await;
+        let record = rig.ledger_status();
+        assert_eq!(record.state, ServiceState::Unavailable);
+        assert!(record.reason.as_deref().is_some_and(|why| why.starts_with("what it is started with could not be made: ")), "{record:?}");
+        rig.ticked_until(&mut keeper, "it was tried without end", |rig, _| rig.ledger_status().state == ServiceState::Halted).await;
+        assert_eq!(rig.ledger_starts(), 0, "the program was never started");
+        assert!(std::fs::metadata(&rig.paths.ledger.data_dir).is_ok_and(|dir| dir.is_dir()), "its directory was made");
+        assert_eq!((rig.starts(), keeper.pids().len()), (1, 1));
+        // A link in its directory's place is refused.
+        let rig = Rig::new("ledger-link", "exec sleep 30");
+        rig.ledger_does("exec sleep 30");
+        std::fs::create_dir_all(rig.dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(rig.dir.join("elsewhere"), &rig.paths.ledger.data_dir).unwrap();
+        rig.switch(Switch::On);
+        let mut linked = rig.keeper();
+        linked.tick().await;
+        let record = rig.ledger_status();
+        assert!(record.reason.as_deref().is_some_and(|why| why.starts_with("the ledger's directory could not be made ready (") && why.contains("it is no directory")), "{record:?}");
+        assert_eq!(std::fs::read_dir(rig.dir.join("elsewhere")).unwrap().count(), 0);
+        keeper.stop().await;
+        linked.stop().await;
+    }
+
+    /// Under `embra.swarm=0`, and with a setting that does not read, the
+    /// ledger's database's record says what the swarm's says.
+    #[tokio::test]
+    async fn the_ledgers_databases_record_says_disabled_and_refused_as_the_swarms_does() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("ledger-record", "exec sleep 30");
+        rig.ledger_does("exec sleep 30");
+        rig.switch(Switch::On);
+        let mut disabled = Keeper::with_paths(false, rig.paths.clone());
+        disabled.announce();
+        assert_eq!(rig.ledger_status(), Status::because(ServiceState::Disabled, SWITCHED_OFF));
+        disabled.tick().await;
+        assert_eq!((rig.ledger_status().state, rig.ledger_starts()), (ServiceState::Disabled, 0));
+        // A look says so by itself, where nothing was announced before it.
+        std::fs::remove_file(&rig.paths.ledger.status).unwrap();
+        let mut looked = Keeper::with_paths(false, rig.paths.clone());
+        looked.tick().await;
+        assert_eq!(rig.ledger_status(), Status::because(ServiceState::Disabled, SWITCHED_OFF));
+        std::fs::write(&rig.paths.settings, "swarm=sideways\n").unwrap();
+        let mut keeper = rig.keeper();
+        keeper.announce();
+        assert_eq!(rig.ledger_status(), rig.status());
+        assert_eq!(rig.ledger_status().state, ServiceState::Unavailable);
+        keeper.tick().await;
+        assert_eq!((rig.ledger_status(), rig.ledger_starts()), (rig.status(), 0));
+        rig.switch(Switch::On);
+        let mut on = rig.keeper();
+        on.announce();
+        assert_eq!(rig.ledger_status(), Status::because(ServiceState::Starting, BEFORE_THE_SERVICES));
     }
 
     /// The keeper stops its service in place. A tick that is dropped while

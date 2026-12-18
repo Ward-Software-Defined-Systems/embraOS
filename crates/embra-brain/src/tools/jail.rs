@@ -308,6 +308,7 @@ const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider
 /// STATE except the operator's drop-ins and four plain files, the
 /// database's own files, the backups on DATA (each a copy of STATE), the
 /// swarm service's files on DATA (what other instances wrote, raw), the
+/// ledger's database's files on DATA and its keys on the tmpfs, the
 /// services' keys and their tokens for the trust service on the tmpfs, and
 /// the workspace SSH key, the Wi-Fi passphrases as the supplicant is given
 /// them, and the display console's log and profile, which carry the web
@@ -337,6 +338,16 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     // instance's text is shown as such.
     if canonical.starts_with(embra_boot::swarm::DATA_DIR) {
         return Some("the swarm service's own files (swarm_status shows the epoch)");
+    }
+    // The epochs' ledgers as their database stores them: the records of
+    // other instances, raw, and each stream's signing key.
+    if canonical.starts_with(embra_boot::swarm::LEDGER_DATA_DIR) {
+        return Some("the ledger's database's own files");
+    }
+    // What the ledger's database is started with: its API key and its
+    // certificates' keys.
+    if canonical.starts_with(embra_boot::swarm::LEDGER_FILES_DIR) {
+        return Some("the ledger's database's keys");
     }
     if canonical == Path::new("/embra/workspace/.ssh/id_ed25519") {
         return Some("the workspace SSH key");
@@ -672,6 +683,11 @@ mod read_tests {
             ("/embra/data/backups/2026-11-05_101200_manual/backup.tar.gz", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/swarm", "the swarm service's own files (swarm_status shows the epoch)"),
             ("/embra/data/swarm/3f9a1c2e77b00102030405060708090a/log/1.log", "the swarm service's own files (swarm_status shows the epoch)"),
+            ("/embra/data/ledger", "the ledger's database's own files"),
+            ("/embra/data/ledger/fjall/journal", "the ledger's database's own files"),
+            ("/run/embra/ledger", "the ledger's database's keys"),
+            ("/run/embra/ledger/api.key", "the ledger's database's keys"),
+            ("/run/embra/ledger/server.key", "the ledger's database's keys"),
             ("/embra/workspace/.ssh/id_ed25519", "the workspace SSH key"),
             ("/embra/state/network/wifi", "the operator's STATE partition"),
             ("/embra/state/web-console", "the operator's STATE partition"),

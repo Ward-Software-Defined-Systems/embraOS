@@ -216,14 +216,16 @@ REST_PORT=$((8443 + PORT_SHIFT))
 WEB_PORT=$((3345 + PORT_SHIFT))
 SWARM_PAGE_PORT=$((3346 + PORT_SHIFT))
 SWARM_LINK_PORT=$((3347 + PORT_SHIFT))
+SWARM_LEDGER_PORT=$((3348 + PORT_SHIFT))
 VNC_DISPLAY="${INSTANCE:-0}"
 VNC_PORT=$((5900 + VNC_DISPLAY))
 
 # The user-mode network: the forwarded ports (the REST port, the web console,
-# the swarm page and the swarm's links; the gRPC ports bind the guest's
-# loopback), and EMBRA_DHCP_START=<address> as the first address QEMU's DHCP
-# server leases (see run-qemu.sh).
-NIC="user,hostfwd=tcp:127.0.0.1:${REST_PORT}-:8443,hostfwd=tcp::${WEB_PORT}-:3345,hostfwd=tcp::${SWARM_PAGE_PORT}-:3346,hostfwd=tcp::${SWARM_LINK_PORT}-:3347"
+# the swarm page, the swarm's links and the ledger's database; the gRPC
+# ports and the two databases' APIs bind the guest's loopback), and
+# EMBRA_DHCP_START=<address> as the first address QEMU's DHCP server leases
+# (see run-qemu.sh).
+NIC="user,hostfwd=tcp:127.0.0.1:${REST_PORT}-:8443,hostfwd=tcp::${WEB_PORT}-:3345,hostfwd=tcp::${SWARM_PAGE_PORT}-:3346,hostfwd=tcp::${SWARM_LINK_PORT}-:3347,hostfwd=tcp::${SWARM_LEDGER_PORT}-:3348"
 if [ -n "${EMBRA_DHCP_START:-}" ]; then
     if ! [[ "$EMBRA_DHCP_START" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
         echo "ERROR: EMBRA_DHCP_START must be an IPv4 address, got '$EMBRA_DHCP_START'" >&2; exit 2
@@ -389,10 +391,10 @@ echo "  Acceleration: $ACCEL_NAME"
 echo "  Serial console: this terminal"
 if [ "${EMBRA_TUI:-}" = "1" ]; then
     echo "  UI mode: serial TUI (EMBRA_TUI=1) — embra-web not started"
-    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${SWARM_LINK_PORT}→3347 (the swarm's links)"
+    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${SWARM_LINK_PORT}→3347 (the swarm's links), *:${SWARM_LEDGER_PORT}→3348 (the ledger's database)"
 else
     echo "  UI mode: web console (default) — set EMBRA_TUI=1 for the serial TUI"
-    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${WEB_PORT}→3345 (HTTPS web), *:${SWARM_PAGE_PORT}→3346 (the swarm page), *:${SWARM_LINK_PORT}→3347 (the swarm's links)"
+    echo "  Port forwards: 127.0.0.1:${REST_PORT}→8443 (REST), *:${WEB_PORT}→3345 (HTTPS web), *:${SWARM_PAGE_PORT}→3346 (the swarm page), *:${SWARM_LINK_PORT}→3347 (the swarm's links), *:${SWARM_LEDGER_PORT}→3348 (the ledger's database)"
     echo "  Web console: the URL embraOS prints below at boot (it carries the access token, the same at every boot; accept the embraOS-CA cert)"
     if [ -n "$INSTANCE" ] && [ "$PORT_SHIFT" != 0 ]; then
         echo "  Instance $INSTANCE: the OS prints its own ports (3345, 3346). From this host its web console is on port ${WEB_PORT} and its swarm page on ${SWARM_PAGE_PORT}"
