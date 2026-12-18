@@ -38,6 +38,7 @@ mod clock;
 mod console;
 mod credentials;
 mod display;
+mod doors;
 mod gpu;
 mod modes;
 mod mount;

@@ -19,6 +19,17 @@ pub const SWARM_PORT: u16 = 3346;
 /// The one path the swarm page is served at.
 pub const SWARM_PATH: &str = "/embraOS_Epoch_Swarm";
 
+/// The flags embrad hands the web console its two doors with: each takes
+/// the number of a descriptor, a socket that listens on the page's port.
+/// embrad opens both before any service runs and holds them for as long as
+/// the machine is up, so the ports are taken at every moment, also while
+/// the web console is started again. A port that was free in that moment
+/// could be bound by any program of the machine, and the display console,
+/// which verifies no certificate on loopback, opened its page there with
+/// the access token in its URL.
+pub const CONSOLE_DOOR_FLAG: &str = "--console-door";
+pub const SWARM_DOOR_FLAG: &str = "--swarm-door";
+
 /// One of the web console's pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {

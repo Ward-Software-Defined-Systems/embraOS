@@ -77,6 +77,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = WebConfig::from_args();
+    // The two doors, before anything else: a socket embrad handed over is
+    // closed to this process's children from here on (`server::Door::of`).
+    let console_door = server::Door::of(cfg.console_door, cfg.port);
+    let swarm_door = server::Door::of(cfg.swarm_door, cfg.swarm_port);
     tracing::info!(
         port = cfg.port,
         swarm_port = cfg.swarm_port,
@@ -155,5 +159,5 @@ async fn main() -> anyhow::Result<()> {
     };
     tokio::spawn(login::keep(state.login.clone()));
 
-    server::serve(&cfg, state, server_config).await
+    server::serve(console_door, swarm_door, state, server_config).await
 }

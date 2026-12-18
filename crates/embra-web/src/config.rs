@@ -13,6 +13,11 @@ pub struct WebConfig {
     /// The swarm page's port (embraOS-Epoch-Swarm, experimental): a second
     /// door of this one process.
     pub swarm_port: u16,
+    /// The two doors as embrad hands them over, each the number of a
+    /// descriptor that listens on its port (`embra_boot::web`); `None`
+    /// where nobody hands one over, and the port is bound here.
+    pub console_door: Option<i32>,
+    pub swarm_door: Option<i32>,
     /// embra-apid's gRPC address, reached over TLS under its own name: the
     /// web console's channels, and the PTY-hosted `embra-console`'s, which
     /// is told it and reaches it with its own certificate.
@@ -37,6 +42,8 @@ impl Default for WebConfig {
         Self {
             port: embra_boot::web::CONSOLE_PORT,
             swarm_port: embra_boot::web::SWARM_PORT,
+            console_door: None,
+            swarm_door: None,
             apid_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 50000)),
             trust_addr: embra_common::tls::TRUST_ADDRESS,
             swarmd_addr: embra_boot::swarm::LOOPBACK,
@@ -58,8 +65,11 @@ impl WebConfig {
     /// name already skipped) and the token the environment gave. A flag
     /// without its value stops the service.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I, token: Option<String>) -> Self {
-        let flags = Flags::parse(args, &["--port", "--swarm-port", "--apid-addr", "--trust-addr", "--swarmd-addr", "--console-bin"])
-            .unwrap_or_else(|e| panic!("{e}"));
+        let flags = Flags::parse(
+            args,
+            &["--port", "--swarm-port", "--apid-addr", "--trust-addr", "--swarmd-addr", "--console-bin", embra_boot::web::CONSOLE_DOOR_FLAG, embra_boot::web::SWARM_DOOR_FLAG],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let mut cfg = WebConfig { token, ..WebConfig::default() };
         if let Some(port) = flags.value("--port") {
             cfg.port = port.parse().expect("Invalid --port");
@@ -67,6 +77,8 @@ impl WebConfig {
         if let Some(port) = flags.value("--swarm-port") {
             cfg.swarm_port = port.parse().expect("Invalid --swarm-port");
         }
+        cfg.console_door = flags.value(embra_boot::web::CONSOLE_DOOR_FLAG).map(|fd| fd.parse().expect("Invalid --console-door"));
+        cfg.swarm_door = flags.value(embra_boot::web::SWARM_DOOR_FLAG).map(|fd| fd.parse().expect("Invalid --swarm-door"));
         if let Some(addr) = flags.value("--apid-addr") {
             cfg.apid_addr = addr.parse().expect("Invalid --apid-addr");
         }
@@ -101,7 +113,10 @@ mod tests {
         assert_eq!(cfg.swarmd_addr.to_string(), "127.0.0.1:50003", "the swarm service's loopback port, by the shared contract");
         assert_eq!(cfg.console_bin, "/usr/bin/embra-console");
         assert_eq!(cfg.token.as_deref(), Some("tok"), "the token comes from the environment, never a flag");
-        let cfg = parse(&["--console-bin", "/x/console", "--port", "4", "--swarm-port", "5", "--trust-addr", "127.0.0.2:1", "--apid-addr", "127.0.0.3:2", "--swarmd-addr", "127.0.0.4:3"]);
+        assert_eq!((cfg.console_door, cfg.swarm_door), (None, None), "no door is handed over unless embrad says so: the ports are bound here");
+        let cfg = parse(&["--console-bin", "/x/console", "--port", "4", "--swarm-port", "5", "--trust-addr", "127.0.0.2:1", "--apid-addr", "127.0.0.3:2", "--swarmd-addr", "127.0.0.4:3", "--console-door", "7", "--swarm-door", "8"]);
+        assert_eq!((cfg.console_door, cfg.swarm_door), (Some(7), Some(8)), "the doors embrad hands over, by the shared contract's flags");
+        assert_eq!((embra_boot::web::CONSOLE_DOOR_FLAG, embra_boot::web::SWARM_DOOR_FLAG), ("--console-door", "--swarm-door"));
         assert_eq!((cfg.port, cfg.swarm_port, cfg.apid_addr.to_string().as_str(), cfg.trust_addr.to_string().as_str(), cfg.console_bin.as_str()), (4, 5, "127.0.0.3:2", "127.0.0.2:1", "/x/console"));
         assert_eq!(cfg.swarmd_addr.to_string(), "127.0.0.4:3");
     }

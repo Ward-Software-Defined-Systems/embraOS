@@ -46,6 +46,11 @@ pub enum HealthCheck {
     Database { address: std::net::SocketAddr, timeout: Duration },
     /// gRPC health check on a port
     Grpc { port: u16, timeout: Duration },
+    /// The web console at its door. embrad itself listens on the port
+    /// (`doors`), so a connection to it says nothing: one is made, its
+    /// side ended with nothing said, and the web console is up once it
+    /// ends that connection ([`taken_up`]).
+    Door { port: u16, timeout: Duration },
     /// Just check if the process is alive
     ProcessAlive,
 }
@@ -139,6 +144,12 @@ pub struct Supervisor {
     /// The stdio of the boot, kept before the log redirect for the serial
     /// console's restarts (`keep_boot_stdio`, #29).
     boot_stdio: Option<(std::fs::File, std::fs::File)>,
+    /// The web console's two ports, which embrad itself listens on from
+    /// before any service runs until the machine stops, and hands to every
+    /// web console it starts (`doors`); `None` in the serial console's
+    /// mode, and where they could not be opened (the web console then
+    /// binds them itself).
+    web_doors: Option<crate::doors::Doors>,
     /// In start order.
     services: Vec<ServiceState>,
     /// The kernel line, read once: the `embra.*` knobs the services are
@@ -198,6 +209,7 @@ impl Supervisor {
             trust_dir: trust_dir(),
             database_files: database_files(),
             boot_stdio: None,
+            web_doors: None,
             services: Vec::new(),
             model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()).drafting(cmdline.native_draft()),
             swarm: crate::swarm::Keeper::new(cmdline.swarm()),
@@ -244,7 +256,29 @@ impl Supervisor {
     /// Register all embraOS services in dependency order: `start_all`
     /// starts them in the order they are registered here.
     pub fn register_services(&mut self) {
+        // Before a service is registered, and so before any program of
+        // another user runs: the web console's two ports are embrad's own.
+        if self.cmdline.web_console() {
+            self.hold_web_doors(crate::doors::Doors::open());
+        }
         self.register_services_with(display_present(), Path::new(KIOSK_BIN).exists(), Path::new(DRM_SYSFS));
+    }
+
+    /// Keeps the web console's two doors, as they were opened (a test's are
+    /// on ports of its own). Doors that could not be opened are said: the
+    /// web console binds its ports itself then, and they are free while it
+    /// is started again.
+    fn hold_web_doors(&mut self, opened: std::io::Result<crate::doors::Doors>) {
+        match opened {
+            Ok(doors) => {
+                match doors.addresses() {
+                    Ok((console, swarm)) => info!("Web console: its two ports are embrad's own from here on ({console}, {swarm}), and handed to it at every start"),
+                    Err(e) => warn!("Web console: where its two doors are could not be read ({e})"),
+                }
+                self.web_doors = Some(doors);
+            }
+            Err(e) => warn!("Web console: embrad could not take its two ports ({e}); the web console binds them itself, and they are free while it is started again"),
+        }
     }
 
     /// `register_services` with the machine's facts passed in: whether a
@@ -434,6 +468,9 @@ impl Supervisor {
                 Ok(b) => b,
                 Err(e) => {
                     error!("Web mode: no access token could be minted ({e}); embra-web is NOT started. Boot with EMBRA_TUI=1 for the serial console.");
+                    // Nothing will serve the doors: a caller is refused,
+                    // and none waits for a web console that never comes.
+                    self.web_doors = None;
                     return;
                 }
             };
@@ -446,27 +483,33 @@ impl Supervisor {
             let token = boot.token;
             self.web_token = Some(token.clone());
             info!("Web mode (embra.web=1): registering embra-web; serial console skipped");
+            let mut args = vec![
+                "--port".to_string(), "3345".to_string(),
+                // The swarm page's own door (experimental), kept by the
+                // same process; the console's is the one that is
+                // waited for.
+                "--swarm-port".to_string(), "3346".to_string(),
+                "--apid-addr".to_string(), "127.0.0.1:50000".to_string(),
+                "--trust-addr".to_string(), embra_common::tls::TRUST_ADDRESS.to_string(),
+                "--console-bin".to_string(), "/usr/bin/embra-console".to_string(),
+            ];
+            // Both ports' sockets, which embrad holds: the web console
+            // serves on them and binds nothing (`doors`, `start_service`).
+            if let Some(doors) = &self.web_doors {
+                args.extend(doors.args());
+            }
             self.add_service(ServiceDef {
                 name: "embra-web".to_string(),
                 binary: "/usr/bin/embra-web".to_string(),
-                args: vec![
-                    "--port".to_string(), "3345".to_string(),
-                    // The swarm page's own door (experimental), kept by the
-                    // same process; the console's is the one that is
-                    // waited for.
-                    "--swarm-port".to_string(), "3346".to_string(),
-                    "--apid-addr".to_string(), "127.0.0.1:50000".to_string(),
-                    "--trust-addr".to_string(), embra_common::tls::TRUST_ADDRESS.to_string(),
-                    "--console-bin".to_string(), "/usr/bin/embra-console".to_string(),
-                ],
+                args,
                 env: vec![("EMBRA_WEB_TOKEN".to_string(), token.clone())],
-                // embra-web only binds :3345 *after* it has fetched its
-                // serving cert from embra-trustd, so a TCP-connect on 3345
-                // is a real readiness signal (port open ⇒ cert acquired +
-                // HTTPS listener up). HealthCheck::Grpc is just a TCP
-                // connect (no gRPC spoken), which is what we want here.
-                // Generous timeout covers trustd warm-up + cert gen.
-                health_check: HealthCheck::Grpc {
+                // embra-web serves its doors only *after* it has fetched
+                // its serving cert from embra-trustd, so a connection it
+                // takes up is a real readiness signal (cert acquired +
+                // HTTPS listener up). A connection alone is none: embrad
+                // itself listens on 3345. Generous timeout covers trustd
+                // warm-up + cert gen.
+                health_check: HealthCheck::Door {
                     port: 3345,
                     timeout: std::time::Duration::from_secs(45),
                 },
@@ -659,8 +702,9 @@ impl Supervisor {
             if (name == "embra-console" || name == "embra-web") && std::process::id() == 1 {
                 self.boot_stdio = keep_boot_stdio();
                 if name == "embra-web" {
-                    // embra-web is healthy now (TCP :3345 open ⇒ cert
-                    // acquired + HTTPS serving). Print a clear readiness
+                    // embra-web is healthy now (a connection to :3345
+                    // taken up ⇒ cert acquired + HTTPS serving). Print a
+                    // clear readiness
                     // line to the serial console *before* the redirect —
                     // web mode goes quiet after this and the operator
                     // works from the browser.
@@ -801,6 +845,13 @@ impl Supervisor {
             cmd.stdout(out);
             cmd.stderr(err);
         }
+        // The web console alone is handed its two doors; every other
+        // program is started with them closed.
+        if svc.def.name == "embra-web"
+            && let Some(doors) = &self.web_doors
+        {
+            doors.hand_over(&mut cmd);
+        }
         if svc.def.name == "embra-kiosk" {
             prepare_kiosk_dirs();
             // The display's VT is parked while the kiosk draws: fbcon off
@@ -932,6 +983,23 @@ impl Supervisor {
                     }
                 }
                 bail!("{} failed health check (gRPC port {} did not open within {:?})",
+                    svc.def.name, port, timeout);
+            }
+            HealthCheck::Door { port, timeout } => {
+                let deadline = Instant::now() + *timeout;
+                let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port));
+                // One connection waits at the door for as long as nobody
+                // serves it, so the console is seen the moment it serves;
+                // a connection that was refused (the door is the web
+                // console's own bind, not there yet) is made again.
+                while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+                    match tokio::time::timeout(left, taken_up(address)).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => tokio::time::sleep(Duration::from_millis(500).min(left)).await,
+                        Err(_) => break,
+                    }
+                }
+                bail!("{} failed health check (no connection to port {} was taken up within {:?})",
                     svc.def.name, port, timeout);
             }
             HealthCheck::ProcessAlive => {
@@ -1305,6 +1373,30 @@ pub(crate) fn reached_itself(local: Option<std::net::SocketAddr>, peer: Option<s
     local.is_some() && local == peer
 }
 
+/// Whether a connection to `address` is taken up by the program that
+/// serves there: one is made, this side of it ended with nothing said, and
+/// the wait is for the other side to end it. The web console's listener
+/// takes a connection off its door and closes one whose caller said nothing
+/// and is gone (its guard: `a_caller_that_says_nothing_and_ends_its_side_is_closed_at_once`,
+/// embra-web). At a door nobody serves the connection waits, and so does
+/// this: the caller sets the time. `false` when nothing listens there, or
+/// the connection broke without the server's word.
+async fn taken_up(address: std::net::SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(mut stream) = tokio::net::TcpStream::connect(address).await else { return false };
+    // A connection that reached itself is no service (see `Grpc` above):
+    // closed without a TIME_WAIT, which would keep the port a minute.
+    if reached_itself(stream.local_addr().ok(), stream.peer_addr().ok()) {
+        let _ = stream.set_zero_linger();
+        return false;
+    }
+    if stream.shutdown().await.is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    stream.read(&mut byte).await.is_ok()
+}
+
 /// How long a service has to exit on SIGTERM before it is killed.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -1632,6 +1724,12 @@ const KIOSK_FAILURE_ACTION: &str = "restart-home";
 /// (the certificate is this machine's own, 127.0.0.1 among its names), a
 /// renderer that died started again on the console's page rather than an
 /// error page nobody can dismiss, the device scale.
+///
+/// With no certificate verified, what answers on the loopback port is
+/// whoever listens there, and the URL carries the access token
+/// ([`kiosk_url`]). That is the web console and no other program at every
+/// moment, the ones between two web consoles too: embrad itself holds the
+/// port's socket and hands it to the web console alone (`doors`).
 fn kiosk_args(scale: u8, profile: Profile) -> Vec<String> {
     let mut args = vec![
         "--platform=drm".to_string(),
@@ -2539,7 +2637,7 @@ mod web_token_tests {
         let mut ports = std::collections::BTreeSet::from([embra_boot::native_model::PORT]);
         for svc in &sup.services {
             match &svc.def.health_check {
-                HealthCheck::Grpc { port, .. } => {
+                HealthCheck::Grpc { port, .. } | HealthCheck::Door { port, .. } => {
                     ports.insert(*port);
                 }
                 HealthCheck::Database { address, .. } => {
@@ -2828,6 +2926,121 @@ mod web_token_tests {
         assert!(named[3].contains("https://orrery.local:3345/embraOS?token=") && named[3].contains("this machine's name under .local"), "{}", named[3]);
         let swarm = super::banner_swarm_lines(token, &leases, Some("orrery.local"));
         assert!(swarm[4].contains("https://orrery.local:3346/embraOS_Epoch_Swarm?token=") && swarm[4].contains("(mDNS, experimental)"), "{}", swarm[4]);
+    }
+
+    /// The web console is started on the two sockets embrad holds: its
+    /// flags name their numbers, no other service is told of a door, and
+    /// its health is asked at the door, by a connection that is taken up
+    /// (one that is merely made reaches embrad's own socket). Where embrad
+    /// could not open them the web console is told of none and binds its
+    /// ports itself.
+    #[test]
+    fn the_web_console_is_started_on_the_doors_embrad_holds() {
+        let mut supervisor = web_mode("doors");
+        supervisor.hold_web_doors(crate::doors::Doors::open_at(0, 0));
+        supervisor.register_services_with(true, false, Path::new("/nonexistent/embrad-test/drm"));
+        let held = supervisor.web_doors.as_ref().expect("the doors are kept").args();
+        let args = supervisor.service_args("embra-web").expect("the web console is registered");
+        let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+        assert_eq!([value("--console-door"), value("--swarm-door")], [Some(held[1].clone()), Some(held[3].clone())]);
+        let web = supervisor.services.iter().find(|svc| svc.def.name == "embra-web").unwrap();
+        assert!(matches!(web.def.health_check, HealthCheck::Door { port: embra_boot::web::CONSOLE_PORT, .. }), "asked at the door");
+        for other in supervisor.services.iter().filter(|svc| svc.def.name != "embra-web") {
+            assert!(!other.def.args.iter().any(|arg| arg.ends_with("-door")), "{}: told of no door", other.def.name);
+        }
+        let _ = std::fs::remove_dir_all(&supervisor.web_token_dir);
+
+        let mut bare = web_mode("doors-none");
+        bare.hold_web_doors(Err(std::io::Error::other("the port is taken")));
+        bare.register_services_with(true, false, Path::new("/nonexistent/embrad-test/drm"));
+        let args = bare.service_args("embra-web").expect("the web console is registered");
+        assert!(bare.web_doors.is_none() && !args.iter().any(|arg| arg.ends_with("-door")), "{args:?}");
+        let _ = std::fs::remove_dir_all(&bare.web_token_dir);
+    }
+
+    /// The web console's process is started with both doors open in it and
+    /// every other service with neither: a child that looks for the two
+    /// sockets under the numbers of the flags stays up under the web
+    /// console's name and ends at once under another service's.
+    #[tokio::test]
+    async fn the_doors_are_handed_to_the_web_console_and_to_no_other_service() {
+        let _children = test_support::CHILDREN.lock().await;
+        for (name, held) in [("embra-web", true), ("embra-apid", false)] {
+            let mut sup = Supervisor::new();
+            sup.hold_web_doors(crate::doors::Doors::open_at(0, 0));
+            let flags = sup.web_doors.as_ref().expect("the doors are kept").args();
+            let look = format!("[ -S /proc/self/fd/{} ] && [ -S /proc/self/fd/{} ] && exec sleep 600", flags[1], flags[3]);
+            sup.services.push(ServiceState {
+                def: ServiceDef { name: name.into(), binary: "/bin/sh".into(), args: vec!["-c".into(), look], env: vec![], health_check: HealthCheck::ProcessAlive, restart_policy: RestartPolicy::default(), essential: true },
+                child: None,
+                pid: None,
+                started_at: None,
+                restart_count: 0,
+                status: ServiceStatus::Stopped,
+            });
+            let started = sup.start_service(0).await;
+            assert_eq!(started.is_ok(), held, "{name}: {started:?}");
+        }
+    }
+
+    /// The web console is up once a connection to its door is taken up,
+    /// and not while embrad alone holds the port: there a connection is
+    /// made at once, which the check of a port takes for a service, and
+    /// nothing ends it. A check that waits at the door ends the moment the
+    /// console serves. Where the port is the console's own bind (embrad
+    /// holds no door) the connection is made again until it is there.
+    #[tokio::test]
+    async fn the_web_console_is_up_once_it_takes_a_connection_up_and_not_while_embrad_alone_holds_its_port() {
+        use embra_common::tls::test_support::{TestCa, Usage};
+        use embra_common::tls::{self, Callers};
+        let checked = |health_check: HealthCheck| {
+            let mut sup = Supervisor::new();
+            sup.services.push(ServiceState {
+                def: ServiceDef { name: "embra-web".into(), binary: String::new(), args: vec![], env: vec![], health_check, restart_policy: RestartPolicy::default(), essential: true },
+                child: None,
+                pid: None,
+                started_at: None,
+                restart_count: 0,
+                status: ServiceStatus::Starting,
+            });
+            sup
+        };
+        // A web console's listener on a socket: TLS, and a caller that is gone is closed.
+        let ca = TestCa::new();
+        let serve = |socket: tokio::net::TcpListener| {
+            let config = tls::server_config(&ca.authority(), &ca.issue(&["localhost"], &[], Usage::Server, 1970, 9999), &Callers::Anyone, tls::ALPN_HTTP11).unwrap();
+            let mut taken = tls::incoming(socket, config, Callers::Anyone).into_inner();
+            tokio::spawn(async move { while taken.recv().await.is_some() {} });
+        };
+
+        let doors = crate::doors::Doors::open_at(0, 0).unwrap();
+        let port = doors.addresses().unwrap().0.port();
+        // embrad alone holds the port.
+        checked(HealthCheck::Grpc { port, timeout: Duration::from_secs(60) }).wait_for_health(0).await.expect("a connection is made to a port embrad holds, whoever serves it");
+        let nobody = checked(HealthCheck::Door { port, timeout: Duration::from_millis(300) }).wait_for_health(0).await.expect_err("nobody serves the door");
+        assert!(nobody.to_string().contains(&format!("embra-web failed health check (no connection to port {port} was taken up within")), "{nobody}");
+
+        // A check that waits at the door, then the web console on the socket it was handed.
+        let web = checked(HealthCheck::Door { port, timeout: Duration::from_secs(120) });
+        let waiting = web.wait_for_health(0);
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut waiting).await.is_err(), "it waits while nobody serves");
+        let socket = doors.console_socket().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        serve(tokio::net::TcpListener::from_std(socket).unwrap());
+        waiting.await.expect("up the moment the console serves");
+        checked(HealthCheck::Door { port, timeout: Duration::from_secs(120) }).wait_for_health(0).await.expect("and from then on");
+
+        // No door of embrad's: a port nothing listens on, then the web console's own bind.
+        let own = tokio::net::TcpSocket::new_v4().unwrap();
+        own.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = own.local_addr().unwrap().port();
+        let web = checked(HealthCheck::Door { port, timeout: Duration::from_secs(120) });
+        let waiting = web.wait_for_health(0);
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut waiting).await.is_err(), "refused: nothing listens yet");
+        serve(own.listen(16).unwrap());
+        waiting.await.expect("up once the console has bound its port and serves");
     }
 
     /// The web console is told both of its ports: the console's, which

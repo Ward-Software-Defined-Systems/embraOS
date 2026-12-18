@@ -31,7 +31,6 @@ use crate::access;
 use crate::api_tools::api_tools_list;
 use crate::assets::{static_handler, swarm_static_handler};
 use crate::ca::api_ca_cert;
-use crate::config::WebConfig;
 use crate::console_url::api_console_url;
 use crate::media::{MEDIA_BODY_LIMIT, api_media_get, api_media_put};
 use crate::files::api_file_get;
@@ -180,6 +179,69 @@ fn door_takes(local: SocketAddr, mdns: impl FnOnce() -> bool) -> bool {
 /// network's settings, for a connection to a link-local address alone.
 fn door_takes_now(local: SocketAddr) -> bool {
     door_takes(local, || embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)).0.mdns)
+}
+
+/// One of the two doors: a listening socket embrad opened and handed over,
+/// which it holds itself for as long as the machine is up, or a port this
+/// process binds (a development host, a test).
+pub(crate) enum Door {
+    Handed(std::net::TcpListener),
+    At(SocketAddr),
+}
+
+impl Door {
+    /// The door of `port`: the descriptor embrad handed over, when it is a
+    /// socket that listens on that port, and the port to bind otherwise. A
+    /// descriptor that is something else is left as it is and said.
+    ///
+    /// Asked first of all in `main`: the descriptor came through this
+    /// process's exec, and from here on it goes through no other, so the
+    /// console's program on the PTY and every other child holds no door.
+    pub(crate) fn of(handed: Option<i32>, port: u16) -> Door {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let at = Door::At(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)));
+        let Some(fd) = handed else { return at };
+        let mut listens: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `listens` and `len` are this frame's, of the sizes given;
+        // the kernel refuses a number that is no open socket.
+        let a_socket = fd >= 0 && unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN, (&raw mut listens).cast(), &raw mut len) } == 0;
+        if a_socket && listens != 0 {
+            // SAFETY: an open socket that listens, which embrad passed to
+            // this process for this one use (`embra_boot::web`); where it
+            // is not the door's it is given back unclosed below.
+            let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+            // SAFETY: a flag of this process's own descriptor.
+            let closed_to_children = || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0;
+            if listener.local_addr().is_ok_and(|addr| addr.port() == port) && closed_to_children() {
+                return Door::Handed(listener);
+            }
+            let _ = listener.into_raw_fd();
+        }
+        tracing::warn!(fd, port, "the descriptor handed over for this door is no socket that listens on its port: the port is bound here");
+        at
+    }
+
+    /// Where the door is.
+    fn addr(&self) -> SocketAddr {
+        match self {
+            Door::Handed(listener) => listener.local_addr().unwrap_or_else(|_| SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
+            Door::At(addr) => *addr,
+        }
+    }
+
+    /// A listener on the door: another handle of the socket that was
+    /// handed over, or the port bound.
+    async fn open(&self) -> io::Result<TcpListener> {
+        match self {
+            Door::Handed(listener) => {
+                let again = listener.try_clone()?;
+                again.set_nonblocking(true)?;
+                TcpListener::from_std(again)
+            }
+            Door::At(addr) => bind_at(*addr).await,
+        }
+    }
 }
 
 /// A door's socket on `addr`: on `::` both families on one port; where the
@@ -340,7 +402,8 @@ const DOOR_RETRY_MAX: Duration = crate::activity_feed::BACKOFF_MAX;
 /// tried again, from `retry` doubling to `DOOR_RETRY_MAX`, for as long as
 /// the process runs; the first failure of a run of them is logged. Whether
 /// the door is open is said in `doors`.
-async fn keep_swarm_door(first: io::Result<TcpListener>, addr: SocketAddr, acceptor: TlsAcceptor, app: Router, doors: crate::state::Doors, retry: Duration) {
+async fn keep_swarm_door(first: io::Result<TcpListener>, door: Door, acceptor: TlsAcceptor, app: Router, doors: crate::state::Doors, retry: Duration) {
+    let addr = door.addr();
     let mut bound = first;
     let mut wait = retry;
     let mut failing = false;
@@ -367,31 +430,25 @@ async fn keep_swarm_door(first: io::Result<TcpListener>, addr: SocketAddr, accep
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(DOOR_RETRY_MAX);
-        bound = bind_at(addr).await;
+        bound = door.open().await;
     }
 }
 
-pub async fn serve(
-    cfg: &WebConfig,
-    state: AppState,
-    server_config: ServerConfig,
-) -> anyhow::Result<()> {
+pub(crate) async fn serve(console_door: Door, swarm_door: Door, state: AppState, server_config: ServerConfig) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     // The swarm page's port is tried first, so that it was tried by the
     // time the console's answers; and it is never why the console does
     // not come up. The console is the one way into the machine.
-    let swarm_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, cfg.swarm_port));
-    let swarm = bind_at(swarm_addr).await;
-    let addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, cfg.port));
-    let console = bind_at(addr).await?;
-    tracing::info!(%addr, "embra-web HTTPS listening");
-    serve_on(console, swarm, swarm_addr, acceptor, state, DOOR_RETRY_BASE).await
+    let swarm = swarm_door.open().await;
+    let console = console_door.open().await?;
+    tracing::info!(addr = %console_door.addr(), handed = matches!(console_door, Door::Handed(_)), "embra-web HTTPS listening");
+    serve_on(console, swarm, swarm_door, acceptor, state, DOOR_RETRY_BASE).await
 }
 
 /// Both doors on what was bound for them: the console's on its listener,
 /// for as long as the process runs, and the swarm page's kept beside it.
-async fn serve_on(console: TcpListener, swarm: io::Result<TcpListener>, swarm_addr: SocketAddr, acceptor: TlsAcceptor, state: AppState, retry: Duration) -> anyhow::Result<()> {
-    tokio::spawn(keep_swarm_door(swarm, swarm_addr, acceptor.clone(), swarm_router(state.clone()), state.doors.clone(), retry));
+async fn serve_on(console: TcpListener, swarm: io::Result<TcpListener>, swarm_door: Door, acceptor: TlsAcceptor, state: AppState, retry: Duration) -> anyhow::Result<()> {
+    tokio::spawn(keep_swarm_door(swarm, swarm_door, acceptor.clone(), swarm_router(state.clone()), state.doors.clone(), retry));
     axum::serve(RustlsListener::new(console, acceptor, door_takes_now), router(state).into_make_service_with_connect_info::<Peer>()).await?;
     Ok(())
 }
@@ -454,6 +511,93 @@ mod tests {
         let (_server, peer) = server_side.expect("accepted while another client stalled").expect("accept task");
         assert_eq!(peer, speaking_addr, "the accepted connection is the one that spoke");
         drop(stalled);
+    }
+
+    /// A door embrad hands over is the socket itself, which embrad keeps
+    /// for as long as the machine is up: it is served without a bind, so
+    /// the port is free at no moment of this process's restarts, it is
+    /// opened again from the same socket (the swarm page's door), and it
+    /// is closed to this process's children. A descriptor that is no
+    /// socket listening on the door's port is left as it is, and the port
+    /// is bound here.
+    #[tokio::test]
+    async fn a_door_that_is_handed_over_is_served_as_it_is_and_goes_to_no_child() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        /// Whether a descriptor is closed at an exec.
+        fn closed_at_exec(fd: i32) -> bool {
+            // SAFETY: a flag of this process's own descriptor is read.
+            unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+        }
+        // embrad's side: a socket that listens, which it keeps.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        // What comes through the exec: the same socket under a number of
+        // this process's own, open to its children.
+        // SAFETY: a descriptor of this test's own is duplicated.
+        let handed = unsafe { libc::dup(held.as_raw_fd()) };
+        assert!(handed >= 0 && !closed_at_exec(handed));
+
+        let door = Door::of(Some(handed), addr.port());
+        assert!(matches!(door, Door::Handed(_)), "the socket itself");
+        assert_eq!(door.addr(), addr);
+        assert!(closed_at_exec(handed), "closed to this process's children from the first look at it");
+        // A bind of the port is refused for as long as embrad holds it: what is served is what was handed over.
+        assert!(Door::At(addr).open().await.is_err());
+        for round in ["the first time", "opened again"] {
+            let listener = door.open().await.unwrap_or_else(|e| panic!("{round}: {e}"));
+            assert!(closed_at_exec(listener.as_raw_fd()), "{round}");
+            let caller = TcpStream::connect(addr).await.unwrap();
+            let (_, peer) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await.expect(round).unwrap();
+            assert_eq!(peer, caller.local_addr().unwrap(), "{round}");
+        }
+
+        // A socket that listens on another port, a connection, a file, a
+        // socket bound to its port that does not listen, and numbers that
+        // are no descriptor.
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap().into_raw_fd();
+        let calling = std::net::TcpStream::connect(addr).unwrap().into_raw_fd();
+        let file = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        let bound = tokio::net::TcpSocket::new_v4().unwrap();
+        bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bound_port = bound.local_addr().unwrap().port();
+        let bound = bound.into_raw_fd();
+        for (fd, port, what) in [(elsewhere, addr.port(), "another port's"), (calling, addr.port(), "a connection"), (file, addr.port(), "a file"), (bound, bound_port, "bound, and not listening")] {
+            // As it comes through an exec: open to this process's children.
+            // SAFETY: a flag of this test's own descriptor is cleared.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0, "{what}");
+            assert!(matches!(Door::of(Some(fd), port), Door::At(at) if at.port() == port), "{what}");
+            assert!(!closed_at_exec(fd), "{what}: left as it was");
+            // SAFETY: the descriptor is this test's own, and closed here once.
+            assert_eq!(unsafe { libc::close(fd) }, 0, "{what}: left open");
+        }
+        for none in [-1, i32::MAX] {
+            assert!(matches!(Door::of(Some(none), addr.port()), Door::At(_)), "{none}");
+        }
+        assert!(matches!(Door::of(None, 7), Door::At(at) if at == SocketAddr::from((Ipv6Addr::UNSPECIFIED, 7))), "nothing handed over: both families on the port");
+    }
+
+    /// embrad learns that the console serves by a connection it makes,
+    /// says nothing on and ends its side of (`HealthCheck::Door` there):
+    /// the console's door takes it and closes it at once, where a door
+    /// nobody serves leaves it waiting. The port alone says nothing since
+    /// embrad itself listens on it.
+    #[tokio::test]
+    async fn a_caller_that_says_nothing_and_ends_its_side_is_closed_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (leaf, _ca, key) = crate::tls::mint_for_tests();
+        let server_config = crate::tls::build_server_config(leaf.as_bytes(), key.as_bytes()).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut caller = TcpStream::connect(addr).await.unwrap();
+        caller.shutdown().await.unwrap();
+        let mut byte = [0u8; 1];
+        // Nobody serves the door yet: the connection waits.
+        assert!(tokio::time::timeout(Duration::from_millis(200), caller.read(&mut byte)).await.is_err(), "it waits at a door nobody serves");
+        let mut listener = RustlsListener::new(tcp, TlsAcceptor::from(Arc::new(server_config)), door_takes_now);
+        let serving = tokio::spawn(async move { listener.accept().await });
+        let closed = tokio::time::timeout(Duration::from_secs(60), caller.read(&mut byte)).await.expect("the console closes it");
+        assert!(matches!(closed, Ok(0) | Err(_)), "closed, with nothing said: {closed:?}");
+        serving.abort();
     }
 
     /// Both doors' sockets take both families on one port: an IPv4 caller
@@ -594,7 +738,7 @@ mod tests {
         let swarm_addr = taken.local_addr().unwrap();
         let second = TcpListener::bind(swarm_addr).await;
         assert!(second.is_err(), "the port is taken");
-        let serving = tokio::spawn(serve_on(console, second, swarm_addr, acceptor, state, Duration::from_millis(20)));
+        let serving = tokio::spawn(serve_on(console, second, Door::At(swarm_addr), acceptor, state, Duration::from_millis(20)));
 
         /// One GET over TLS: the status line, the body, and the certificate the server showed.
         async fn get(addr: SocketAddr, ca: &str, path: &str) -> (String, String, Vec<u8>) {
