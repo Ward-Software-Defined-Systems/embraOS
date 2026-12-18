@@ -853,7 +853,7 @@ mod tests {
             ]
         );
         assert_eq!(of(&["leave", "promote", "void", "resume"], Phase::Suspended, Role::Member)[0], ("resume", "Take swarm turns again", false, Ask::of("resume")));
-        // A leader that hears no majority may void, and nothing else.
+        // A leader that no majority follows may void, and nothing else.
         assert_eq!(of(&["void"], Phase::Running, Role::Leader).len(), 1);
         assert_eq!(of(&["dismiss"], Phase::Ended, Role::Member), [("dismiss", "Put the epoch away", false, Ask::of("dismiss"))]);
         // What ends something is drawn as that: a void and a leave. Taking the lead asks twice and ends nothing.
@@ -953,7 +953,7 @@ mod tests {
         assert!(may_expel(&may, &this, &member(2, Link::Lost)), "a member that is not heard is the one to remove");
         assert!(!may_expel(&may, &this, &member(0, Link::Own)), "the leader does not remove itself");
         assert!(!may_expel(&may, &this, &member(3, Link::Out)), "it is out already");
-        assert!(!may_expel(&can(&["void"]), &this, &member(1, Link::Up)), "a leader that hears no majority removes nobody");
+        assert!(!may_expel(&can(&["void"]), &this, &member(1, Link::Up)), "a leader that no majority follows removes nobody");
         assert!(!may_expel(&may, &This { role: Role::Member, n: 2, ..This::default() }, &member(1, Link::Up)));
         assert_eq!(expel_ask(&member(1, Link::Up)), Ask { verb: "expel".into(), names: vec!["m1".into()], confirmed: true, ..Ask::default() });
     }

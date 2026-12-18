@@ -20,7 +20,7 @@ use crate::crypto::{BusKey, Entropy};
 use crate::id::StartId;
 use crate::log::Entry;
 use crate::member::{BrainReport, Event, Identity, LinkId, Member, Out};
-use crate::proto::{BrainState, EntryRef, Envelope, KeyRecord, LinkFrame, SealedCharter, Verdict as Clearance};
+use crate::proto::{BrainState, EntryRef, Envelope, Fence, KeyRecord, LinkFrame, SealedCharter, Verdict as Clearance};
 use crate::time::{TICK_MS, Time};
 
 pub(crate) const NAMES: [&str; 5] = ["Embra", "Aspen", "Cerulean", "Delta", "Echo"];
@@ -137,6 +137,8 @@ pub(crate) struct World {
     /// Every datagram sent, with its sender, while `record` is on.
     pub(crate) record: bool,
     pub(crate) datagrams: Vec<(usize, Vec<u8>)>,
+    /// How many times a member asked another for entries of a log.
+    pub(crate) fetches: u64,
 }
 
 /// The charter of `machines` machines, all of which accepted, the first
@@ -189,6 +191,7 @@ impl World {
             largest_datagram: 0,
             record: false,
             datagrams: Vec::new(),
+            fetches: 0,
         };
         for node in 0..machines {
             world.start(node);
@@ -422,6 +425,7 @@ impl World {
                 }
                 Out::LinkSend { link, frame } => {
                     let Some((a, b)) = self.links.get(&link).copied() else { continue };
+                    self.fetches += u64::from(matches!(frame.frame, Some(crate::proto::link_frame::Frame::Fetch(_))));
                     let to = if a == node { b } else { a };
                     let earliest = self.now + self.rng.between(self.delay);
                     let clock = self.link_clock.entry((link, to)).or_insert(0);
@@ -610,6 +614,18 @@ impl World {
         self.nodes[node].delivered.iter().any(|entry| entry.body.author == at.author && entry.body.seq == at.seq)
     }
 
+    /// What `node` holds of every other machine's log, as a claim names it.
+    pub(crate) fn fences_of(&self, node: usize) -> Vec<Fence> {
+        let member = self.member(node);
+        (0..self.machines())
+            .filter(|of| *of != node)
+            .map(|of| {
+                let seq = member.heads()[of];
+                Fence { author: of as u32, seq, hash: member.entry(of, seq).map(|entry| entry.hash.to_vec()).unwrap_or_default() }
+            })
+            .collect()
+    }
+
     /// Whether the running machines hold the same logs and have the same
     /// state.
     pub(crate) fn agree(&self) -> bool {
@@ -624,8 +640,8 @@ mod tests {
     use super::*;
     use crate::frame;
     use crate::id::Generation;
-    use crate::proto::{Frame, KindDecl, Outcome, Sender};
-    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, HEARD_WITHIN_MS, LEASE_MS, REJOIN_WAIT_MS};
+    use crate::proto::{Claim, Fence, Frame, Gone, KindDecl, Outcome, Sender};
+    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, LEASE_MS, REJOIN_WAIT_MS};
 
     const FIRST_KEY: Generation = Generation { term: 1, n: 1 };
 
@@ -817,8 +833,10 @@ mod tests {
         assert!(!world.member(2).hears(1, world.time()), "silent while it reads: no pulse");
         world.heal_all();
         assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()));
-        assert!(world.run_until(5_000, |world| world.agree()));
-        assert!(world.member(1).heads()[1] > more);
+        // The third machine has the entries of the leader by now, which it
+        // asks at once: the machines agree before the key of this start is
+        // on its disk, so that is waited for as well.
+        assert!(world.run_until(5_000, |world| world.agree() && world.member(1).heads()[1] > more), "its whole log, then the key of this start");
         no_two_histories(&world);
     }
 
@@ -1434,6 +1452,395 @@ mod tests {
         }
     }
 
+    /// The claim of a machine whose service misbehaves: of the next term it
+    /// leads, naming a thousand entries of the first machine's log that
+    /// were never written. No member can judge it: what it waits for does
+    /// not exist.
+    fn claims_more_than_was_written(world: &mut World, node: usize) -> EntryRef {
+        claims_more_of(world, node, 0)
+    }
+
+    /// The same, of the log of machine `of`.
+    fn claims_more_of(world: &mut World, node: usize, of: usize) -> EntryRef {
+        let mut fences = world.fences_of(node);
+        for fence in fences.iter_mut().filter(|fence| fence.author as usize == of) {
+            *fence = Fence { author: of as u32, seq: fence.seq + 1_000, hash: vec![7; 32] };
+        }
+        let term = if node == 0 { world.machines() as u64 + 1 } else { node as u64 + 1 };
+        let claim = Claim { term, left: 1, fences, gone: Vec::new(), by_operator: false };
+        world.with(node, |member, wall, outs| member.write_unchecked(frame::CLAIM, &[], claim.encode_to_vec(), wall, outs)).unwrap()
+    }
+
+    /// A claim that names more of a log than was ever written holds up no
+    /// takeover. It can be judged by nobody, and every member read its
+    /// author's log no further than it: no member claimed a term while a
+    /// claim it held was not judged, so with the leader gone the lead
+    /// passed by an operator's word alone, for the rest of the epoch (the
+    /// second look at the swarm, 2026-12-17).
+    #[test]
+    fn a_claim_that_names_more_of_a_log_than_was_written_holds_up_no_takeover() {
+        let mut world = settled_world(41, 5);
+        let crafted = claims_more_than_was_written(&mut world, 4);
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.member(node).heads()[4] == crafted.seq)), "every member holds it");
+        world.crash(0, true);
+        let taken = world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 10_000, |world| world.member(1).leads() && (2..5).all(|node| world.member(node).state().term() == 2));
+        assert!(taken, "the second machine leads term 2, and the others follow it");
+        for node in 1..5 {
+            assert_eq!(world.verdict(node, crafted), None, "machine {node}: the claim is judged by nobody");
+        }
+        let task = world.send(1, frame::TASK, &[2], b"carry on").unwrap();
+        world.run(500);
+        assert!(world.was_handed(2, task));
+    }
+
+    /// A machine that cannot claim the term the order gives it gives the
+    /// term up. A machine claims a term once: one whose claim of its next
+    /// term did not take (here it names what was never written) can write
+    /// no other for that term, and while it was heard and its brain
+    /// answered, every member waited for it to take the lead, which then
+    /// passed by an operator's word alone. It says that its own term's
+    /// leader is gone, and the machine after it takes over.
+    #[test]
+    fn a_machine_that_cannot_claim_its_term_gives_it_up() {
+        let mut world = settled_world(48, 5);
+        let crafted = claims_more_than_was_written(&mut world, 1);
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.member(node).heads()[1] == crafted.seq)));
+        world.crash(0, true);
+        let wait = HEARD_WITHIN_MS + FAILOVER_AFTER_MS + FAILOVER_STEP_MS + 2 * FETCH_WAIT_MS + 10_000;
+        assert!(world.run_until(wait, |world| world.member(2).leads() && [1, 3, 4].iter().all(|node| world.member(*node).state().leader() == 2)), "the third machine leads");
+        for node in 1..5 {
+            assert_eq!(world.member(node).state().former_leaders(), vec![(1, 0), (3, 2)], "machine {node}: term 3 follows term 1");
+            assert!(world.nodes[node].events.contains(&Event::Gone { member: 1, upto: 2 }), "machine {node}: the second machine said so itself");
+        }
+        assert!(world.member(1).may_write() && !world.member(2).is_held(), "the second machine is a member like any other");
+        let task = world.send(2, frame::TASK, &[1], b"carry on").unwrap();
+        world.run(500);
+        assert!(world.was_handed(1, task));
+    }
+
+    /// A member that holds what this one lacks is asked, and its answer
+    /// waited for: on a slow network a second member that holds it too is
+    /// not asked meanwhile, tick after tick. The third machine hears the
+    /// other two on the bus, which says how far they hold the leader's
+    /// log, and its findings are larger than the bus carries.
+    #[test]
+    fn a_member_that_holds_more_is_asked_and_its_answer_waited_for() {
+        let mut world = settled_world(60, 3);
+        world.cut_link(2, 0);
+        world.cut_link(2, 1);
+        let sent: Vec<EntryRef> = (0..5).map(|_| world.send(0, frame::FINDING, &[], &[b'f'; 2_000]).unwrap()).collect();
+        world.run(3_000);
+        assert_eq!(world.member(2).heads()[0], sent[0].seq - 1, "nothing of them arrived");
+        world.delay = (250, 300);
+        world.heal_all();
+        let before = world.fetches;
+        assert!(world.run_until(10_000, |world| world.member(2).heads()[0] == sent[4].seq), "fetched from a member that holds them");
+        assert!(world.fetches - before <= 2, "{} fetches for five entries two members hold", world.fetches - before);
+    }
+
+    /// What a claim names and no member holds is asked for now and then,
+    /// of one member after another, for the rest of the epoch: not at
+    /// every tick, which an answer that brought nothing came to.
+    #[test]
+    fn what_no_member_holds_is_asked_for_now_and_then() {
+        let mut world = settled_world(49, 5);
+        let crafted = claims_more_than_was_written(&mut world, 4);
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.member(node).heads()[4] == crafted.seq)));
+        world.run(2_000);
+        let before = world.fetches;
+        world.run(60_000);
+        let asked = world.fetches - before;
+        // Five members, a minute, a fetch each wait: sixty, and a few more.
+        let most = 5 * 60_000 / FETCH_WAIT_MS + 10;
+        assert!((20..=most).contains(&asked), "{asked} fetches in a minute");
+    }
+
+    /// A machine claims a term once, whatever became of its claim: a second
+    /// claim of the same term is refused on every machine, on one that
+    /// could not judge the first as well. Read there as a first claim, it
+    /// held on some machines and not on others.
+    #[test]
+    fn a_term_is_claimed_once_though_its_first_claim_is_judged_by_nobody() {
+        let mut world = settled_world(50, 5);
+        let crafted = claims_more_than_was_written(&mut world, 4);
+        let again = Claim { term: 5, left: 1, fences: world.fences_of(4), gone: Vec::new(), by_operator: true };
+        let second = world.with(4, |member, wall, outs| member.write_unchecked(frame::CLAIM, &[], again.encode_to_vec(), wall, outs)).unwrap();
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.verdict(node, second).is_some())));
+        for node in 0..5 {
+            assert_eq!(world.verdict(node, crafted), None, "machine {node}");
+            assert_eq!(refusal(&world, node, second), "its author claimed term 5 before it", "machine {node}");
+            assert_eq!((world.member(node).state().term(), world.member(node).claims_not_judged()), (1, (1, 0)), "machine {node}");
+        }
+    }
+
+    /// A member's next pulse says the term it took: the term's leader
+    /// counts a member once its pulse says the leader's term, and a pulse
+    /// goes out every second. The leader's claim is settled within a few
+    /// ticks of being followed.
+    #[test]
+    fn a_new_leader_counts_its_members_within_ticks_of_being_followed() {
+        for seed in 51..56 {
+            let mut world = settled_world(seed, 3);
+            world.crash(0, true);
+            assert!(world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 5_000, |world| world.member(1).leads() && world.member(2).state().term() == 2));
+            // Two ticks. A claim is written seven tenths of a second after
+            // the pulses of its second: the next second's pulse is later.
+            world.run(200);
+            let leader = world.member(1);
+            assert!(leader.settled() >= leader.state().term_from(), "seed {seed}: its claim is settled");
+        }
+    }
+
+    /// A claim that was passed by is not waited for again. A claim that is
+    /// due waits, as long as a fetch does, for a claim of a later term that
+    /// is not judged; the claim of a term the epoch is past can change
+    /// nothing any more, and no takeover waits for it.
+    #[test]
+    fn a_claim_that_was_passed_by_is_not_waited_for_again() {
+        let mut world = settled_world(57, 5);
+        claims_more_than_was_written(&mut world, 1);
+        world.crash(0, true);
+        let wait = HEARD_WITHIN_MS + FAILOVER_AFTER_MS + FAILOVER_STEP_MS + 2 * FETCH_WAIT_MS + 10_000;
+        assert!(world.run_until(wait, |world| world.member(2).leads() && [1, 3, 4].iter().all(|node| world.member(*node).state().term() == 3)));
+        assert_eq!(world.member(3).claims_not_judged(), (1, 0), "the claim of term 2 is judged by nobody still");
+        world.crash(2, true);
+        let down_at = world.now;
+        assert!(world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 10_000, |world| world.member(3).leads()), "the fourth machine leads term 4");
+        assert!(world.now - down_at < HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 2_000, "{} ms after the leader went: no fetch's wait among it", world.now - down_at);
+    }
+
+    /// A claim this machine wrote that is not on its disk yet is not one
+    /// that did not take. On a store that takes longer than a tick, the
+    /// machine that had just claimed its term found that it could claim it
+    /// no more, said its own term's leader was gone, and led the term
+    /// counting for nobody, itself included.
+    #[test]
+    fn a_claim_that_is_not_on_its_authors_disk_yet_gives_no_term_up() {
+        let mut world = settled_world(58, 3);
+        world.sync = (300, 400);
+        world.crash(0, true);
+        assert!(world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 10_000, |world| world.member(1).leads() && world.member(2).state().term() == 2));
+        world.run(LEASE_MS + 2_000);
+        let leader = world.member(1);
+        assert_eq!((leader.promised(), leader.is_held()), (1, false), "it leads the term it claimed, and counts for it");
+        assert!(!world.nodes[1].events.contains(&Event::Gone { member: 1, upto: 2 }));
+    }
+
+    /// A member asks a log's author for what members say they hold of it,
+    /// whatever a claim names: a start that reads its own log back takes
+    /// what it is asked for as how far its log goes, and waited for what
+    /// was never written. The third machine lacks the second's newest
+    /// entries and holds a claim that names a thousand more; the second
+    /// loses its directory and reaches the third alone.
+    #[test]
+    fn a_log_is_asked_of_its_author_as_far_as_members_hold_it_whatever_a_claim_names() {
+        let mut world = settled_world(59, 3);
+        world.cut_link(0, 2);
+        world.cut_link(1, 2);
+        world.cut_bus_one_way(1, 2);
+        world.send(1, frame::FINDING, &[], b"what the first archive holds").unwrap();
+        world.send(1, frame::FINDING, &[], b"what the second archive holds").unwrap();
+        world.run(2_000);
+        let (more, less) = (world.member(0).heads()[1], world.member(2).heads()[1]);
+        assert!(less < more, "the third machine lacks the newest entries: {less} of {more}");
+        let crafted = claims_more_of(&mut world, 0, 1);
+        assert!(world.run_until(5_000, |world| world.member(2).heads()[0] == crafted.seq), "the third machine holds the claim");
+        world.lose(1);
+        world.heal(1, 2);
+        world.cut(0, 1);
+        world.start(1);
+        world.run(20_000);
+        assert!(world.member(1).is_recovering(), "it waits for its entries the third machine knows of and does not hold");
+        world.heal_all();
+        assert!(world.run_until(15_000, |world| !world.member(1).is_recovering()), "it holds what the members hold of its log, and is back");
+        assert!(world.run_until(5_000, |world| world.agree() && world.member(1).heads()[1] > more), "its whole log, then the key of this start");
+        no_two_histories(&world);
+    }
+
+    /// The machine whose log such a claim overstates writes again after
+    /// its next start. A start writes nothing before it holds its own log
+    /// as far as the members it hears hold it; a claim's word that it goes
+    /// further is the word of a machine that may hold nothing of it, and
+    /// held the start back for good: it wrote no key, and so nothing at
+    /// all, a void among it.
+    #[test]
+    fn a_machine_whose_log_a_claim_overstates_writes_again_after_its_next_start() {
+        let mut world = settled_world(42, 5);
+        let crafted = claims_more_than_was_written(&mut world, 4);
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.member(node).heads()[4] == crafted.seq)));
+        world.crash(0, true);
+        let held = world.nodes[0].disk[0].len() as u64;
+        world.start(0);
+        assert!(world.run_until(REJOIN_WAIT_MS + 5_000, |world| world.member(0).heads()[0] == held + 1), "the key of its next start");
+        assert!(world.member(0).leads());
+        let task = world.send(0, frame::TASK, &[2], b"carry on").unwrap();
+        world.run(500);
+        assert!(world.was_handed(2, task));
+        world.with(0, |member, wall, outs| member.void(wall, "enough", outs)).unwrap();
+    }
+
+    /// Five machines; the leader's last task reached the second machine
+    /// alone, the leader is gone, and the second machine claims the next
+    /// term, naming that task in its fence. Its entries reach the others
+    /// on the bus; no link to it can be made, so nothing is fetched from
+    /// it.
+    fn a_claim_naming_what_its_author_alone_holds(seed: u64) -> (World, EntryRef) {
+        let mut world = settled_world(seed, 5);
+        for other in 2..5 {
+            world.cut(0, other);
+        }
+        let last = world.send(0, frame::TASK, &[1], b"count the entries").unwrap();
+        assert!(world.run_until(2_000, |world| world.member(1).heads()[0] == last.seq));
+        world.crash(0, true);
+        for other in 2..5 {
+            world.cut_link(1, other);
+        }
+        assert!(world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 10_000, |world| world.member(1).leads()), "the second machine claims term 2");
+        let claim = EntryRef { author: 1, seq: world.member(1).state().term_from() };
+        assert!(world.run_until(5_000, |world| (2..5).all(|node| world.member(node).heads()[1] >= claim.seq)), "the others hold its claim");
+        for node in 2..5 {
+            assert_eq!((world.member(node).heads()[0], world.member(node).state().term()), (last.seq - 1, 1), "machine {node} holds no such task, and cannot judge the claim");
+        }
+        (world, claim)
+    }
+
+    /// A claim whose named entries went with the machines that held them
+    /// is passed by: the members that remain, a majority, take the next
+    /// term from the one they are in. The claim's author could not be
+    /// followed by any of them, so it settled nothing in its term
+    /// (`a_leader_whose_claim_no_member_can_judge_settles_nothing`).
+    #[test]
+    fn a_claim_whose_named_entries_went_with_their_holders_is_passed_by() {
+        let (mut world, claim) = a_claim_naming_what_its_author_alone_holds(43);
+        world.crash(1, true);
+        let wait = HEARD_WITHIN_MS + FAILOVER_AFTER_MS + FAILOVER_STEP_MS + 10_000;
+        assert!(world.run_until(wait, |world| world.member(2).leads() && (3..5).all(|node| world.member(node).state().leader() == 2)), "the third machine leads");
+        for node in 2..5 {
+            let member = world.member(node);
+            assert_eq!((member.state().term(), member.state().former_leaders()), (3, vec![(1, 0), (3, 2)]), "machine {node}: term 3 follows term 1");
+            assert_eq!(world.verdict(node, claim), None, "machine {node}: the claim of term 2 is judged by nobody");
+        }
+        let task = world.send(2, frame::TASK, &[3], b"carry on").unwrap();
+        world.run(500);
+        assert!(world.was_handed(3, task));
+        assert!(!world.member(2).is_held(), "three of five follow it");
+
+        // Which claims a claim passes by is read from the two claims alone:
+        // the claim's author, back with everything its claim names, judges
+        // its own claim as holding and passes it by like every member. And
+        // the members it hands those entries to judge the claim then, and
+        // are in term 3 as before.
+        world.heal_all();
+        world.start(1);
+        assert!(world.run_until(20_000, |world| world.agree() && world.member(1).state().term() == 3), "the second machine follows term 3");
+        for node in 1..5 {
+            let member = world.member(node);
+            assert_eq!(member.state().former_leaders(), vec![(1, 0), (3, 2)], "machine {node}");
+            assert_eq!(world.verdict(node, claim), Some(None), "machine {node}: the claim of term 2 holds, and no term followed from it");
+            assert_eq!(member.claims_not_judged(), (0, 0), "machine {node}");
+        }
+        assert!(world.nodes[1].events.contains(&Event::Rebuilt), "it had followed its own claim");
+    }
+
+    /// A member counts for the leader of the term it is in. A leader whose
+    /// claim no member can judge is followed by none, counts no majority
+    /// and settles nothing, however far the members hold its log: so a
+    /// later claim that passes its claim by loses nothing that was settled.
+    #[test]
+    fn a_leader_whose_claim_no_member_can_judge_settles_nothing() {
+        let (mut world, claim) = a_claim_naming_what_its_author_alone_holds(44);
+        let pause = world.with(1, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(world.run_until(5_000, |world| (2..5).all(|node| world.member(node).heads()[1] == pause.seq)), "the others hold its pause");
+        world.run(LEASE_MS + 2_000);
+        let leader = world.member(1);
+        assert!(!leader.state().current().paused && leader.settled() < pause.seq, "nothing of its term is settled");
+        assert!(leader.is_held(), "it counts no majority");
+        assert_eq!(world.send(1, frame::TASK, &[2], b"no").unwrap_err(), "this instance leads and counts no majority of the members: it sends nothing a leader alone may send until it does");
+        assert_eq!(claim.seq, world.member(1).state().term_from());
+    }
+
+    /// A member's word that the leader is gone names what that member held
+    /// of every log, and a claim rests on a word only when its author
+    /// holds as much. A word that names more of a log than was ever
+    /// written is left out, and the claim rests on the others': it held
+    /// every claim back, for as long as its author was a member.
+    #[test]
+    fn a_word_that_names_more_of_a_log_than_was_written_is_left_out_of_a_claim() {
+        let mut world = settled_world(45, 5);
+        world.crash(0, true);
+        let mut heads = world.member(4).heads().to_vec();
+        heads[0] += 1_000;
+        let crafted = world.with(4, |member, wall, outs| member.write_unchecked(frame::GONE, &[], Gone { upto: 1, heads }.encode_to_vec(), wall, outs)).unwrap();
+        let taken = world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 10_000, |world| world.member(1).leads() && (2..5).all(|node| world.member(node).state().term() == 2));
+        assert!(taken, "the second machine leads term 2 on the word of the three others");
+        let claim = world.member(1).entry(1, world.member(1).state().term_from()).and_then(crate::state::EpochState::claim_of).expect("its claim");
+        assert!(!claim.gone.iter().any(|word| word.author == 4), "the fifth machine's word is no part of it: {:?} (crafted at {})", claim.gone, crafted.seq);
+    }
+
+    /// A word that names an entry its reader does not hold is waited for
+    /// as long as a fetch is: the entry may be on its way, and what a
+    /// member held when it found the leader gone stays in effect with its
+    /// word. A claim written the moment it was due would have left the
+    /// word out, and ended the leader's log before the entry.
+    #[test]
+    fn a_word_whose_entries_are_on_their_way_is_waited_for() {
+        let mut world = settled_world(46, 5);
+        // The leader's last task reaches the fourth machine alone, which
+        // shares the bus with the others and no link: nothing is fetched
+        // from it.
+        for other in [1, 2, 4] {
+            world.cut(0, other);
+            world.cut_link(3, other);
+        }
+        let last = world.send(0, frame::TASK, &[3], b"count the entries").unwrap();
+        assert!(world.run_until(2_000, |world| world.member(3).heads()[0] == last.seq));
+        world.crash(0, true);
+        // The fifth machine is cut off: three members say the leader is
+        // gone, and the second machine holds the logs as far as two of
+        // those words name them, which is no majority of five.
+        world.isolate(4);
+        let said = |world: &World, by: usize| world.nodes[1].events.contains(&Event::Gone { member: by, upto: 1 });
+        assert!(world.run_until(HEARD_WITHIN_MS + FAILOVER_AFTER_MS + 5_000, |world| (1..4).all(|by| said(world, by))));
+        world.run(1_000);
+        assert_eq!(world.member(1).state().term(), 1);
+        // The fifth machine is back and says so too. The claim is due: it
+        // waits for the entry the fourth machine's word names.
+        for other in [1, 2, 3] {
+            world.heal(4, other);
+        }
+        world.cut_link(4, 3);
+        assert!(world.run_until(5_000, |world| said(world, 4)));
+        world.run(1_000);
+        assert_eq!((world.member(1).state().term(), world.member(1).heads()[0]), (1, last.seq - 1), "the claim waits for the task");
+        world.heal(1, 3);
+        assert!(world.run_until(FETCH_WAIT_MS, |world| world.member(1).leads()), "the task is here, and the claim is written");
+        assert!(world.run_until(10_000, |world| (2..5).all(|node| world.member(node).state().term() == 2)));
+        for node in 1..5 {
+            assert_eq!(world.member(node).state().fence(1), Some(last.seq), "machine {node}: the first leader's log ends with its task");
+        }
+        assert_eq!(world.verdict(3, last), Some(None));
+        let claim = world.member(1).entry(1, world.member(1).state().term_from()).and_then(crate::state::EpochState::claim_of).expect("its claim");
+        assert_eq!(claim.gone.len(), 4, "it rests on every member's word");
+    }
+
+    /// A start that reads its own log back from the members is told how
+    /// far that log goes by what a member asks it for. A member asks a
+    /// log's author for what members said they hold, never for what a
+    /// claim names: the claim's word reached the start through a member
+    /// that believed nothing of it, and the start was back never.
+    #[test]
+    fn a_start_that_reads_its_own_log_back_is_not_held_by_what_a_claim_says_of_it() {
+        let mut world = settled_world(47, 5);
+        let crafted = claims_more_than_was_written(&mut world, 4);
+        assert!(world.run_until(5_000, |world| (0..5).all(|node| world.member(node).heads()[4] == crafted.seq)));
+        let held = world.member(1).heads()[0];
+        world.lose(0);
+        world.start(0);
+        assert!(world.run_until(REJOIN_WAIT_MS + 10_000, |world| !world.member(0).is_recovering()), "it is back");
+        assert!(world.run_until(5_000, |world| world.member(0).heads()[0] == held + 1 && world.agree()), "its own log, then the key of this start");
+        no_two_histories(&world);
+    }
+
     /// A member that missed entries fetches them over a link: from their
     /// author, or from whoever holds them.
     #[test]
@@ -2010,7 +2417,7 @@ mod chaos {
 
     use super::*;
     use crate::frame::{self, Class};
-    use crate::proto::{Frame, KindDecl, Sender};
+    use crate::proto::{Claim, Frame, Gone, KindDecl, Sender};
     use crate::state::EpochState;
 
     pub(super) struct Run {
@@ -2020,6 +2427,9 @@ mod chaos {
         pub(super) at_rest: bool,
         /// How many times a machine lost its swarm directory.
         pub(super) lost: usize,
+        /// How many claims and words were written that name more of a log
+        /// than their author held.
+        pub(super) overstated: usize,
     }
 
     fn leaders(world: &World) -> Vec<usize> {
@@ -2195,6 +2605,37 @@ mod chaos {
         }
     }
 
+    /// The service of `node` misbehaves: it writes a claim of the next term
+    /// it leads, or its word that the leader is gone, naming more of
+    /// another machine's log than it holds. An entry or two more, which
+    /// are written later and are other entries than it names; or a
+    /// thousand, which never are. It overstates and breaks no promise of
+    /// its own log (`Member::write_unchecked`). Returns whether it wrote.
+    fn overstate(world: &mut World, rng: &mut Rng, node: usize) -> bool {
+        if !world.is_up(node) || !world.member(node).may_write() {
+            return false;
+        }
+        let machines = world.machines();
+        let other = (node + 1 + rng.below(machines as u64 - 1) as usize) % machines;
+        let more = [1, 2, 1_000][rng.below(3) as usize];
+        let state = world.member(node).state();
+        let term = state.term();
+        let (kind, payload) = if rng.chance(500) {
+            let Some(next) = (term + 1..=term + machines as u64).find(|next| state.leader_of(*next) == node) else { return false };
+            let mut fences = world.fences_of(node);
+            for fence in fences.iter_mut().filter(|fence| fence.author as usize == other) {
+                fence.seq += more;
+                fence.hash = vec![7; 32];
+            }
+            (frame::CLAIM, Claim { term: next, left: term, fences, gone: Vec::new(), by_operator: rng.chance(500) }.encode_to_vec())
+        } else {
+            let mut heads = world.member(node).heads().to_vec();
+            heads[other] += more;
+            (frame::GONE, Gone { upto: term, heads }.encode_to_vec())
+        };
+        world.with(node, |member, wall, outs| member.write_unchecked(kind, &[], payload, wall, outs)).is_some()
+    }
+
     /// The members as the running machine of the highest term has them.
     pub(super) fn members(world: &World) -> Vec<usize> {
         let Some(ahead) = world.up().into_iter().max_by_key(|node| (world.member(*node).state().term(), world.member(*node).state().applied())) else {
@@ -2223,6 +2664,13 @@ mod chaos {
     }
 
     pub(super) fn run(seed: u64, promotes: bool, loses: bool) -> Run {
+        run_with(seed, promotes, loses, false)
+    }
+
+    /// A run; with `overstates`, one in which the service of one member, the
+    /// seed's choice, misbehaves ([`overstate`]). A run without draws
+    /// nothing more of its seed.
+    pub(super) fn run_with(seed: u64, promotes: bool, loses: bool, overstates: bool) -> Run {
         let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x00C0_FFEE);
         let machines = 3 + rng.below(3) as usize;
         let mut world = World::new(seed, machines);
@@ -2231,9 +2679,16 @@ mod chaos {
         world.delay = (1, [5, 40, 300][rng.below(3) as usize]);
         let mut settled = BTreeMap::new();
         let mut lost = 0;
+        let mut overstated = 0;
+        let misbehaves = overstates.then(|| rng.below(machines as u64) as usize);
         world.run(4_000);
         for _ in 0..22 {
             act(&mut world, &mut rng, promotes, loses, &mut lost);
+            if let Some(node) = misbehaves
+                && rng.chance(400)
+            {
+                overstated += usize::from(overstate(&mut world, &mut rng, node));
+            }
             let mut left = 300 + rng.below(9_000);
             while left > 0 {
                 let step = left.min(400);
@@ -2263,7 +2718,7 @@ mod chaos {
                 break;
             }
         }
-        Run { world, settled, at_rest: rested, lost }
+        Run { world, settled, at_rest: rested, lost, overstated }
     }
 
     fn describe(world: &World) -> String {
@@ -2325,16 +2780,28 @@ mod chaos {
             }
         }
         // Every member has the same verdict on every entry, and the work
-        // in effect reached the intelligence of each member it names.
+        // in effect reached the intelligence of each member it names. A
+        // claim has one verdict as well, or none on any machine: one that
+        // names more of a log than was written is judged by nobody, and
+        // none is left that could be judged.
         let reference = world.member(members[0]);
+        for node in &members {
+            assert_eq!(world.member(*node).claims_not_judged().1, 0, "seed {seed}: machine {node} holds a claim it could judge and did not\n{}", describe(world));
+        }
         for author in 0..world.machines() {
             for seq in 1..=reference.heads()[author] {
                 let entry = reference.entry(author, seq).unwrap();
                 let kind = entry.body.kind.as_str();
+                let at = EntryRef { author: author as u32, seq };
+                if kind == frame::CLAIM {
+                    let verdict = world.verdict(members[0], at);
+                    for node in &members {
+                        assert_eq!(world.verdict(*node, at), verdict, "seed {seed}: the claim {at:?} at machine {node}\n{}", describe(world));
+                    }
+                }
                 if matches!(kind, frame::KEY | frame::CLAIM | frame::GONE) {
                     continue;
                 }
-                let at = EntryRef { author: author as u32, seq };
                 let verdict = world.verdict(members[0], at);
                 assert!(verdict.is_some(), "seed {seed}: {at:?} ({kind}) has no verdict");
                 for node in &members {
@@ -2409,6 +2876,27 @@ mod chaos {
             rebuilt += world.nodes.iter().filter(|node| node.events.contains(&Event::Rebuilt)).count();
         }
         assert!(promoted >= 30 && rebuilt >= 3, "{promoted} runs with a later term, {rebuilt} machines that judged every entry again");
+    }
+
+    /// Across a hundred runs in which the service of one member overstates
+    /// the logs, in claims and in its word that the leader is gone: the
+    /// members come to rest, what a leader settled stays, every claim has
+    /// the same verdict on every machine or none on any, and the lead
+    /// passes on meanwhile. A claim that names what was never written is
+    /// judged by nobody and holds up nothing.
+    #[test]
+    fn across_a_hundred_seeds_a_member_that_overstates_the_logs_holds_up_nobody() {
+        let (mut overstated, mut not_judged, mut takeovers) = (0, 0, 0);
+        for seed in 3_001..=3_100 {
+            let run = run_with(seed, false, false, true);
+            check(seed, &run, true);
+            let members = members(&run.world);
+            overstated += run.overstated;
+            not_judged += run.world.member(members[0]).claims_not_judged().0;
+            takeovers += run.world.member(members[0]).state().former_leaders().len() - 1;
+        }
+        // The runs are of what they are meant to be of.
+        assert!(overstated >= 300 && not_judged >= 40 && takeovers >= 60, "{overstated} claims and words that overstate, {not_judged} claims judged by nobody, {takeovers} takeovers");
     }
 
     /// Across a hundred runs in which machines also lose their swarm

@@ -391,7 +391,7 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                     _ => {}
                 }
                 if view.this.held {
-                    text.push_str("\nThis instance leads and hears no majority of the members: it writes nothing a leader alone may write until it does.");
+                    text.push_str("\nThis instance leads and no majority of the members follows it: it writes nothing a leader alone may write until one does.");
                 }
                 text
             })

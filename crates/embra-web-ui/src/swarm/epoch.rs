@@ -251,7 +251,7 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                     view! { <p class="sw-note">{said}</p> }
                 })}
                 {move || this.with(|this| this.held).then(|| view! {
-                    <p class="sw-bad">"This instance leads and hears no majority of the members: it sends nothing a leader alone may send until it hears one again."</p>
+                    <p class="sw-bad">"This instance leads and no majority of the members follows it: it sends nothing a leader alone may send until one does."</p>
                 })}
                 <div class="sw-acts">
                     {move || controls(&can.get(), phase.get(), this.with(|this| this.role)).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}

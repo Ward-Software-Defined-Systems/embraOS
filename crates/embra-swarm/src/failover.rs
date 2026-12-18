@@ -8,7 +8,9 @@
 //!   unable writes a `gone` entry. The entry is also a promise: from then
 //!   on the member's pulses carry `upto`, and a leader of a term up to it
 //!   settles nothing with what that member holds of its log. The entry
-//!   names what the member held of every log when it wrote it.
+//!   names what the member held of every log when it wrote it. A machine
+//!   says the same of a term of its own that it can claim no more
+//!   (`Member::cannot_claim`): nobody waits for it to take that term.
 //! - **`claim`.** The machine that leads the next term claims it once it
 //!   holds the `gone` entries of a majority, and every log as far as those
 //!   entries name. The claim names what the claimant held of every log;
@@ -25,6 +27,30 @@
 //! as the claim names them, so every member reaches the same answer,
 //! whenever it reads the claim. The epoch follows the claim of the highest
 //! term that holds, and through it the claims that one was built on.
+//!
+//! A claim may name entries no member can get: its author and the one
+//! other holder are lost with their disks, or its author's service
+//! misbehaves and the entries were never written. Such a claim is judged
+//! by nobody, and it holds up nothing:
+//!
+//! - **It is passed by.** A claim is built on the claim of the highest
+//!   term among those its author held *and could judge*: one that names
+//!   more of a log than the later claim's author held was judged by nobody
+//!   there, and is no part of what the later claim is built on
+//!   ([`reaches`]). Which claims are passed by is read from the two claims
+//!   alone, so every member passes the same ones by, whether it could
+//!   judge them itself or not.
+//! - **Its term settled nothing.** A member counts for the leader of the
+//!   term it is in (`Member::counts`), and it is in a term once it judged
+//!   that term's claim, which takes every log as far as the claim names
+//!   it. So a leader that settled an entry was followed by a majority, the
+//!   `gone` entries a later claim rests on share a member with it, that
+//!   member's entry names every log as far as the leader's claim did, and
+//!   the later claim's author held as much: it could judge the leader's
+//!   claim and does not pass it by.
+//! - **A word is left out the same way.** A claim rests on the `gone`
+//!   entries whose logs its author holds as far as they name them, a
+//!   majority of them, and on no other.
 
 use std::collections::BTreeMap;
 
@@ -82,10 +108,26 @@ pub struct Standing {
     pub by_operator: bool,
     /// Where the log of the leader before ends for the epoch.
     pub fence: u64,
+    /// What the claim says its author held of every log.
+    pub held: Vec<u64>,
     /// The coordinated state as the term begins: the claims this one is
     /// built on, the log of the leader before applied to its fence, and
     /// this claim taken.
     pub start: EpochState,
+}
+
+/// A claim in a log held here that is not judged: it names more of a log
+/// than this machine holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unjudged {
+    pub author: usize,
+    pub seq: u64,
+    /// The term it claims.
+    pub term: u64,
+    /// The highest term an earlier claim in its author's log names.
+    pub claimed_before: u64,
+    /// What it says its author held of every log.
+    pub held: Vec<u64>,
 }
 
 /// What a claim is judged on: the logs as this machine holds them.
@@ -98,6 +140,33 @@ pub struct Ground<'a> {
     pub read: &'a [u64],
     /// The claims that hold, by term.
     pub standing: &'a BTreeMap<u64, Standing>,
+    /// The claims read and not judged.
+    pub unjudged: &'a [Unjudged],
+}
+
+/// What a claim at `seq` of `author`'s log says its author held of every
+/// log: its own to the entry before the claim, every other as far as the
+/// claim's fences say. `None` when it names a log twice, its own, or one
+/// of no machine.
+pub fn named(claim: &Claim, author: usize, seq: u64, machines: usize) -> Option<Vec<u64>> {
+    let mut held = vec![0u64; machines];
+    let mut named = 0u32;
+    for fence in &claim.fences {
+        let of = fence.author as usize;
+        if of >= machines || of == author || named & (1 << of) != 0 {
+            return None;
+        }
+        named |= 1 << of;
+        held[of] = fence.seq;
+    }
+    held[author] = seq.saturating_sub(1);
+    Some(held)
+}
+
+/// Whether `held` goes as far as `named` in every log: a machine that held
+/// the one could judge a claim that names the other.
+pub fn reaches(held: &[u64], named: &[u64]) -> bool {
+    held.len() == named.len() && held.iter().zip(named).all(|(held, named)| held >= named)
 }
 
 /// The judgment of a claim.
@@ -133,17 +202,9 @@ pub fn judge_claim(ground: &Ground<'_>, author: usize, seq: u64, claim: &Claim, 
 
     // What the claimant held: its own log to the entry before the claim,
     // and every other log as far as the claim says.
-    let mut held = vec![0u64; machines];
-    let mut named = 0u32;
-    for fence in &claim.fences {
-        let of = fence.author as usize;
-        if of >= machines || of == author || named & (1 << of) != 0 {
-            return refused("it names a log twice, its own, or one of no machine");
-        }
-        named |= 1 << of;
-        held[of] = fence.seq;
-    }
-    held[author] = seq.saturating_sub(1);
+    let Some(held) = named(claim, author, seq, machines) else {
+        return refused("it names a log twice, its own, or one of no machine");
+    };
     let wanted: Vec<(usize, u64)> = (0..machines).filter(|of| ground.durable[*of] < held[*of]).map(|of| (of, held[of])).collect();
     if !wanted.is_empty() {
         return Judged::Waits(wanted);
@@ -156,10 +217,14 @@ pub fn judge_claim(ground: &Ground<'_>, author: usize, seq: u64, claim: &Claim, 
     }
 
     // The claim it is built on: the one of the highest term among those
-    // the claimant held. The operator's word builds on the term its
-    // machine was in, whatever else it held.
-    let within = |standing: &Standing| standing.seq <= held[standing.author];
-    let all_read = (0..machines).all(|of| ground.read[of] >= held[of]);
+    // the claimant held and could judge. A claim that names more of a log
+    // than this one's author held was judged by nobody there: it is passed
+    // by, here as on every machine, whether this machine judged it or not.
+    // The operator's word builds on the term its machine was in, whatever
+    // else it held.
+    let within = |standing: &Standing| standing.seq <= held[standing.author] && reaches(&held, &standing.held);
+    let all_read = (0..machines).all(|of| ground.read[of] >= held[of])
+        && !ground.unjudged.iter().any(|waits| waits.seq <= held[waits.author] && reaches(&held, &waits.held));
     let base = if claim.by_operator {
         match ground.standing.get(&claim.left).filter(|standing| within(standing)) {
             Some(standing) => Some(standing),
@@ -229,7 +294,7 @@ pub fn judge_claim(ground: &Ground<'_>, author: usize, seq: u64, claim: &Claim, 
     if !state.adopt(claim.term, seq) {
         return refused(format!("term {} is not later than the term it leaves", claim.term));
     }
-    Judged::Holds(Box::new(Standing { term: claim.term, left: claim.left, author, seq, by_operator: claim.by_operator, fence, start: state }))
+    Judged::Holds(Box::new(Standing { term: claim.term, left: claim.left, author, seq, by_operator: claim.by_operator, fence, held, start: state }))
 }
 
 #[cfg(test)]
@@ -276,6 +341,7 @@ mod tests {
         sealed: Sealed,
         logs: Vec<AuthorLog>,
         standing: BTreeMap<u64, Standing>,
+        unjudged: Vec<Unjudged>,
     }
 
     impl Logs {
@@ -287,7 +353,7 @@ mod tests {
             for _ in 0..3 {
                 chained(&mut logs[0], 0, 1, 0, frame::FINDING, b"text".to_vec());
             }
-            Self { sealed: sealed_of_three(), logs, standing: BTreeMap::new() }
+            Self { sealed: sealed_of_three(), logs, standing: BTreeMap::new(), unjudged: Vec::new() }
         }
 
         fn gone(&mut self, author: usize, upto: u64, heads: [u64; 3]) -> EntryRef {
@@ -312,7 +378,7 @@ mod tests {
 
         fn judge(&self, author: usize, seq: u64, claim: &Claim) -> Judged {
             let heads: Vec<u64> = self.logs.iter().map(AuthorLog::head).collect();
-            let ground = Ground { sealed: &self.sealed, logs: &self.logs, durable: &heads, read: &heads, standing: &self.standing };
+            let ground = Ground { sealed: &self.sealed, logs: &self.logs, durable: &heads, read: &heads, standing: &self.standing, unjudged: &self.unjudged };
             judge_claim(&ground, author, seq, claim, 0)
         }
     }
@@ -383,7 +449,7 @@ mod tests {
 
         let again = Claim { term: 2, left: 1, fences, gone: vec![first, second], by_operator: false };
         let heads: Vec<u64> = logs.logs.iter().map(AuthorLog::head).collect();
-        let ground = Ground { sealed: &logs.sealed, logs: &logs.logs, durable: &heads, read: &heads, standing: &logs.standing };
+        let ground = Ground { sealed: &logs.sealed, logs: &logs.logs, durable: &heads, read: &heads, standing: &logs.standing, unjudged: &[] };
         assert_eq!(why(judge_claim(&ground, 1, 3, &again, 2)), "its author claimed term 2 before it");
     }
 
@@ -400,18 +466,76 @@ mod tests {
 
         // This machine holds two entries of the leader's log, and one of the third machine's.
         let durable = [2, logs.logs[1].head(), 1];
-        let ground = Ground { sealed: &logs.sealed, logs: &logs.logs, durable: &durable, read: &durable, standing: &logs.standing };
+        let ground = Ground { sealed: &logs.sealed, logs: &logs.logs, durable: &durable, read: &durable, standing: &logs.standing, unjudged: &[] };
         assert_eq!(judge_claim(&ground, 1, seq, &claim, 0), Judged::Waits(vec![(0, 4), (2, 2)]));
 
         // The logs are here and not read yet: a claim in them may be the one this is built on.
         let heads: Vec<u64> = logs.logs.iter().map(AuthorLog::head).collect();
         let read = [4, seq - 1, 1];
-        let ground = Ground { sealed: &logs.sealed, logs: &logs.logs, durable: &heads, read: &read, standing: &logs.standing };
+        let ground = Ground { sealed: &logs.sealed, logs: &logs.logs, durable: &heads, read: &read, standing: &logs.standing, unjudged: &[] };
         assert_eq!(judge_claim(&ground, 1, seq, &claim, 0), Judged::Waits(Vec::new()));
 
         let mut other = claim.clone();
         other.fences[0].hash = vec![9; 32];
         assert_eq!(why(logs.judge(1, seq, &other)), "it names an entry of machine 0's log, and this machine holds another one there");
+    }
+
+    /// What a claim says its author held, and whether a machine that held
+    /// one set of logs could judge a claim that names another.
+    #[test]
+    fn a_claim_names_what_its_author_held_of_every_log() {
+        let logs = Logs::new();
+        let claim = Claim { term: 2, left: 1, fences: logs.fences(1), gone: Vec::new(), by_operator: true };
+        assert_eq!(named(&claim, 1, 7, 3), Some(vec![4, 6, 1]), "its own log to the entry before the claim");
+        let twice = Claim { fences: vec![claim.fences[0].clone(), claim.fences[0].clone()], ..claim.clone() };
+        assert_eq!(named(&twice, 1, 7, 3), None);
+        let own = Claim { fences: vec![Fence { author: 1, seq: 3, hash: Vec::new() }], ..claim.clone() };
+        assert_eq!(named(&own, 1, 7, 3), None);
+        assert!(reaches(&[4, 6, 1], &[4, 6, 1]) && reaches(&[5, 6, 1], &[4, 6, 1]));
+        assert!(!reaches(&[9, 9, 0], &[4, 6, 1]), "one log short is short");
+        assert!(!reaches(&[9, 9], &[4, 6, 1]) && !reaches(&[9, 9, 9, 9], &[4, 6, 1]), "of other machines");
+    }
+
+    /// A claim that is read and not judged yet is waited for by a later
+    /// claim whose author held every log as far as it names them: that
+    /// author could judge it, so it may be what the later claim is built
+    /// on. One that names more than the later claim's author held is
+    /// passed by: the judgment does not wait for it.
+    #[test]
+    fn a_claim_in_reach_that_is_not_judged_yet_is_waited_for() {
+        let mut logs = Logs::new();
+        let first = logs.gone(1, 1, [4, 1, 1]);
+        let second = logs.gone(2, 1, [4, 1, 1]);
+        let two = Claim { term: 2, left: 1, fences: logs.fences(1), gone: vec![first, second], by_operator: false };
+        let at = logs.claim(1, &two);
+        let third = logs.gone(2, 2, [4, at, 2]);
+        let fourth = logs.gone(0, 2, [4, at, 2]);
+        let three = Claim { term: 3, left: 1, fences: logs.fences(2), gone: vec![third, fourth], by_operator: false };
+        let seq = logs.claim(2, &three);
+
+        // The claim of term 2 is read here and not judged; the claimant of term 3 held all it names.
+        let held = named(&two, 1, at, 3).unwrap();
+        logs.unjudged.push(Unjudged { author: 1, seq: at, term: 2, claimed_before: 0, held });
+        assert_eq!(logs.judge(2, seq, &three), Judged::Waits(Vec::new()));
+
+        // Judged, it holds, and the claim of term 3 left the wrong term.
+        logs.unjudged.clear();
+        let Judged::Holds(standing) = logs.judge(1, at, &two) else { panic!("the claim of term 2 holds") };
+        logs.standing.insert(2, *standing);
+        assert_eq!(why(logs.judge(2, seq, &three)), "it leaves term 1; its author held the claim of term 2");
+
+        // A claim that names more of the first log than the claimant of term 3 held is no part of that judgment.
+        logs.standing.clear();
+        let mut far = named(&two, 1, at, 3).unwrap();
+        far[0] = 99;
+        logs.unjudged.push(Unjudged { author: 1, seq: at, term: 2, claimed_before: 0, held: far.clone() });
+        assert!(matches!(logs.judge(2, seq, &three), Judged::Holds(_)), "passed by while it is not judged");
+        let Judged::Holds(mut standing) = logs.judge(1, at, &two) else { panic!("the claim of term 2 holds") };
+        standing.held = far;
+        logs.unjudged.clear();
+        logs.standing.insert(2, *standing);
+        let Judged::Holds(built) = logs.judge(2, seq, &three) else { panic!("passed by where it holds, too") };
+        assert_eq!((built.term, built.left, built.start.former_leaders()), (3, 1, vec![(1, 0), (3, 2)]));
     }
 
     /// What a member held when it said the leader was gone, the claimant

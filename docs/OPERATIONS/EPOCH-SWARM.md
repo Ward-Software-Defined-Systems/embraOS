@@ -142,7 +142,9 @@ A native model does not judge a charter. On an instance one leads, the provider 
 Each member says every second whom it hears and whether its own brain answers. A leader is **unable** when it is not heard, or is heard and its brain does not answer.
 
 - **The lead passes by itself, in the charter's order,** once a majority of the members finds the leader unable. The next member in the order claims the lead after 15 seconds, the one after it 5 seconds later, and so on. The new leader runs a swarm turn that reads where the work stands.
-- **A leader that hears no majority** sends nothing a leader alone may send, after 10 seconds.
+- **A leader that no majority follows** sends nothing a leader alone may send, after 10 seconds: it hears no majority, or the members it hears found it unable or have not taken its claim of the lead. When it hears a majority and none of it follows, it gives the lead up, and the next member in the order takes it.
+- **A claim of the lead names how far its author held each member's log,** and a member takes the claim once it holds as much. A claim that names entries no member holds (the machines that held them are lost) is taken by nobody and holds up nothing: the next member in the order claims the lead without it.
+- **A member that cannot claim the lead when its turn comes,** because the claim it wrote for that turn was not taken, says so, and the member after it takes the lead.
 - **A leader that comes back** after the lead passed follows the new one.
 - **In an epoch of two** a majority is both members, so nothing passes by itself.
 - **The operator's word always works:** `/swarm promote confirm` at a member takes the lead, and `/swarm void confirm` at any member ends the epoch for all.

@@ -24,7 +24,7 @@ use prost::Message as _;
 use crate::chain::{Trust, voucher_message};
 use crate::charter::Sealed;
 use crate::crypto::{self, BusKey, Entropy, EpochKey, ReplayWindow, Sealer};
-use crate::failover::{Ground, Judged, Standing, gone_upto, judge_claim, next_term_of, settled_mark};
+use crate::failover::{Ground, Judged, Standing, Unjudged, gone_upto, judge_claim, named, next_term_of, reaches, settled_mark};
 use crate::frame::{self, Class, Who};
 use crate::id::{EpochId, Generation, StartId};
 use crate::log::{AuthorLog, Entry, Offered};
@@ -178,9 +178,25 @@ pub struct Member {
     claimed_before: Vec<u64>,
     /// Each member's last word of who is gone: where it is, and what.
     gone_by: Vec<Option<(u64, Gone)>>,
+    /// The claims read and not judged: each names more of a log than is on
+    /// this machine's disk. One is judged when that is here. A claim whose
+    /// named entries no member holds stays here, and holds up nothing.
+    unjudged: Vec<Unjudged>,
+    /// Since when a claim of this machine's own is due but for what is
+    /// not here: a word that names more of a log than this machine holds,
+    /// a claim of a later term that is not judged. Both are asked for, and
+    /// waited for no longer than a fetch is.
+    claim_due_since: Option<Time>,
     ahead: Vec<BTreeMap<u64, Entry>>,
-    /// The highest entry of each log that is known to exist.
+    /// The highest entry of each log that is known to exist: a member said
+    /// it holds it (a pulse, a greeting), or it arrived.
     want: Vec<u64>,
+    /// The highest entry of each log that a claim or a member's word of
+    /// who is gone names. It is asked for, of the members that may hold
+    /// it. It says nothing of how far a log goes: its author may hold none
+    /// of it, it may never have been written, and it stays in the logs for
+    /// the rest of the epoch.
+    sought: Vec<u64>,
     forked: Vec<bool>,
     /// For an author found with two histories: an entry of each, shown to
     /// every member linked when they were found and to every member
@@ -300,8 +316,11 @@ impl Member {
             read: vec![0; n],
             claimed_before: vec![0; n],
             gone_by: vec![None; n],
+            unjudged: Vec::new(),
+            claim_due_since: None,
             ahead: vec![BTreeMap::new(); n],
             want: vec![0; n],
+            sought: vec![0; n],
             forked: vec![false; n],
             two_histories: vec![None; n],
             vouched: vec![HashMap::new(); n],
@@ -543,7 +562,7 @@ impl Member {
         if live {
             self.lease(now, out);
             self.gone_when_due(now, wall_ms, out);
-            self.claim_when_due(wall_ms, out);
+            self.claim_when_due(now, wall_ms, out);
             self.remove_when_due(wall_ms, out);
             self.keep_a_key(now, wall_ms, out);
         }
@@ -621,12 +640,16 @@ impl Member {
     }
 
     /// Whether what `member` holds counts for the leader of `term`: it is
-    /// heard, and it did not say that leader is gone.
+    /// heard, it is in that term, and it did not say that leader is gone.
+    /// A member is in a term once it judged the term's claim, with every
+    /// log as far as the claim names it on its disk; what it says of who is
+    /// gone afterwards names as much. So the claim of a term in which
+    /// something was settled is passed by by no later claim (`failover`).
     fn counts(&self, member: usize, term: u64, now: Time) -> bool {
         if member == self.me {
             self.promised < term
         } else {
-            self.hears(member, now) && self.pulse_of(member).is_some_and(|pulse| pulse.gone < term)
+            self.hears(member, now) && self.pulse_of(member).is_some_and(|pulse| pulse.term == term && pulse.gone < term)
         }
     }
 
@@ -903,12 +926,17 @@ impl Member {
             Some(link_frame::Frame::Fetch(fetch)) => self.answer_fetch(id, &fetch, out),
             Some(link_frame::Frame::Entries(entries)) => {
                 let author = entries.author as usize;
+                let before = self.logs.get(author).map(AuthorLog::head);
                 for envelope in entries.entries {
                     if let Ok(entry) = Entry::read(envelope) {
                         self.take_entry(entry, out);
                     }
                 }
-                if author < self.n() {
+                // An answer that brought the log no further is like none:
+                // the next is asked of another member, after the wait. What
+                // a claim names may be held by nobody, and is asked for now
+                // and then for the rest of the epoch, not at every tick.
+                if before.is_some_and(|before| self.logs[author].head() > before) {
                     self.fetching[author] = None;
                     if entries.more {
                         self.fetch(now, author, id, out);
@@ -1043,35 +1071,55 @@ impl Member {
 
     // ----- gaps
 
+    /// Asks the member at the other end of `over` for `author`'s log from
+    /// where it ends here. Its author is asked as far as the log is known
+    /// to exist, and another member as far as a claim or a word names it
+    /// too. The author's own greeting says how far its log goes, and what a
+    /// fetch of its log asks for tells a start that reads its own log back
+    /// how far that goes (`answer_fetch`): never what a claim says.
     fn fetch(&mut self, now: Time, author: usize, over: LinkId, out: &mut Vec<Out>) {
         let from = self.logs[author].head() + 1;
-        if self.want[author] < from {
+        let of_its_author = self.links.get(&over).is_some_and(|state| state.member == author);
+        let to = if of_its_author { self.want[author] } else { self.want[author].max(self.sought[author]) };
+        if to < from {
             return;
         }
         self.fetching[author] = Some((now, over));
-        let fetch = Fetch { author: author as u32, from_seq: from, to_seq: self.want[author] };
+        let fetch = Fetch { author: author as u32, from_seq: from, to_seq: to };
         out.push(Out::LinkSend { link: over, frame: link(link_frame::Frame::Fetch(fetch)) });
     }
 
-    /// Asks for what is known to exist and is not held: of the author
-    /// itself when it is linked, else of a member that holds it. An
-    /// unanswered fetch is asked of another member after a wait.
+    /// Asks for what is known to exist, or named by a claim or a word, and
+    /// is not held: of a member that holds more (the author itself when its
+    /// log is known to go further, a member whose pulse says so), else of
+    /// any member, one after another. An answer is waited for, and one that
+    /// brought nothing is like none (`link_frame`): the next member is
+    /// asked after the wait. A member that holds more is asked at once
+    /// when the one asked last holds no more.
     fn fetch_what_it_lacks(&mut self, now: Time, out: &mut Vec<Out>) {
         for author in 0..self.n() {
-            if self.forked[author] || self.want[author] <= self.logs[author].head() {
+            let head = self.logs[author].head();
+            let exists = self.want[author] > head;
+            if self.forked[author] || !(exists || self.sought[author] > head) {
                 continue;
             }
             let asked = self.fetching[author];
-            if asked.is_some_and(|(at, _)| now.since(at) < FETCH_WAIT_MS) {
-                continue;
-            }
-            let holds = |member: usize| self.pulse_of(member).and_then(|pulse| pulse.heads.get(author).copied()).unwrap_or(0) > self.logs[author].head();
+            let waited = asked.is_none_or(|(at, _)| now.since(at) >= FETCH_WAIT_MS);
             let last = asked.map(|(_, over)| over);
+            let holds = |member: usize| self.pulse_of(member).and_then(|pulse| pulse.heads.get(author).copied()).unwrap_or(0) > head;
+            let asked_of = |state: &LinkState| state.greeted && (exists || state.member != author);
             let mut sources: Vec<LinkId> = Vec::new();
-            sources.extend(self.link_to(author).filter(|_| author != self.me));
-            sources.extend(self.links.iter().filter(|(_, state)| state.greeted && holds(state.member)).map(|(id, _)| *id));
-            sources.extend(self.links.iter().filter(|(_, state)| state.greeted).map(|(id, _)| *id));
-            let source = sources.iter().find(|id| Some(**id) != last).or(sources.first()).copied();
+            sources.extend(self.link_to(author).filter(|_| author != self.me && exists));
+            sources.extend(self.links.iter().filter(|(_, state)| asked_of(state) && holds(state.member)).map(|(id, _)| *id));
+            let holders = sources.len();
+            sources.extend(self.links.iter().filter(|(_, state)| asked_of(state)).map(|(id, _)| *id));
+            let source = if waited {
+                sources.iter().find(|id| Some(**id) != last).or(sources.first()).copied()
+            } else if last.is_some_and(|last| sources[..holders].contains(&last)) {
+                None
+            } else {
+                sources[..holders].first().copied()
+            };
             if let Some(over) = source {
                 self.fetch(now, author, over, out);
             }
@@ -1579,9 +1627,10 @@ impl Member {
                     return place > 0;
                 }
                 // A machine that said its own term's leader is gone gave
-                // that term up: nobody waits for it.
+                // that term up: nobody waits for it. This machine gives up
+                // a term of its own that it cannot claim any more.
                 let gave_up = if machine == self.me {
-                    self.promised >= term + place || (place == 0 && gives_up)
+                    self.promised >= term + place || (place == 0 && gives_up) || (place > 0 && self.cannot_claim(term + place))
                 } else {
                     self.hears(machine, now) && self.pulse_of(machine).is_some_and(|pulse| pulse.gone >= term + place)
                 };
@@ -1600,15 +1649,30 @@ impl Member {
         self.write(frame::GONE, &[], None, payload, wall_ms, out);
     }
 
+    /// Whether this machine can claim `term` no more, a later term than the
+    /// one it is in: it claimed that term or a later one, and its log is
+    /// read as far as it goes. A machine claims a term once and each of its
+    /// claims a later one, so it writes no other claim that names the term;
+    /// and the one it wrote did not take: it is refused, of a later term,
+    /// or names more of a log than this machine holds itself, which a
+    /// claim of this service never does. While this machine is heard and
+    /// its brain answers, the others would wait for it to take the term,
+    /// for good. It says that term's leader is gone, its own word, and the
+    /// next machine in the order takes over.
+    fn cannot_claim(&self, term: u64) -> bool {
+        self.claiming >= term && self.read[self.me] >= self.logs[self.me].head()
+    }
+
     /// Claims the next term this machine leads, once a majority of the
     /// members says the leaders before it are gone, this machine holds
     /// every log as far as they held it, and its own brain answers.
-    fn claim_when_due(&mut self, wall_ms: u64, out: &mut Vec<Out>) {
+    fn claim_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
         if !self.wrote_key || self.forked[self.me] || self.brain.is_none() || self.leads() {
             return;
         }
-        // Every claim in the logs held here is judged first: this one is
-        // built on the one of the highest term that holds.
+        // Every claim in the logs held here that can be judged is judged
+        // first: this one is built on the one of the highest term that
+        // holds.
         if (0..self.n()).any(|of| self.read[of] < self.durable[of]) || self.logs[self.me].head() > self.durable[self.me] {
             return;
         }
@@ -1624,33 +1688,103 @@ impl Member {
         if !view.is_member(self.me) {
             return;
         }
+        // A member's word counts here once this machine holds every log as
+        // far as the word names it; what it lacks is asked for.
         let mut gone = Vec::new();
         let mut lacking = Vec::new();
         for of in (0..self.n()).filter(|of| view.is_member(*of)) {
             let Some((seq, said)) = says(of) else { continue };
-            gone.push(at(of, *seq));
-            lacking.extend(said.heads.iter().enumerate().take(self.n()).filter(|(log, head)| **head > self.durable[*log]).map(|(log, head)| (log, *head)));
-        }
-        if !lacking.is_empty() {
-            for (log, head) in lacking {
-                self.want[log] = self.want[log].max(head);
+            let more: Vec<(usize, u64)> =
+                said.heads.iter().enumerate().take(self.n()).filter(|(log, head)| **head > self.durable[*log]).map(|(log, head)| (log, *head)).collect();
+            if more.is_empty() {
+                gone.push(at(of, *seq));
             }
-            return;
+            lacking.extend(more);
+        }
+        let left_out = !lacking.is_empty();
+        for (log, head) in lacking {
+            self.ask_for(log, head);
         }
         if gone.len() < view.majority() {
+            self.claim_due_since = None;
             return;
         }
+        // The claim is due. A word that names more of a log than is here,
+        // and a claim of a later term that is not judged, are waited for as
+        // long as a fetch is: the entries may be on their way. No longer:
+        // they may be held by no member (their holders lost, or never
+        // written), and then the word is left out and the claim passed by.
+        if left_out || self.unjudged.iter().any(|claim| claim.term > term) {
+            let since = *self.claim_due_since.get_or_insert(now);
+            if now.since(since) < FETCH_WAIT_MS {
+                return;
+            }
+        }
+        self.claim_due_since = None;
         let claim = Claim { term: next, left: term, fences: self.fences(), gone, by_operator: false };
         self.claim(&claim, wall_ms, out);
     }
 
+    /// Notes that a claim or a member's word of who is gone names `log` as
+    /// far as `head`: it is asked for. That is no word of how far the log
+    /// goes ([`Self::sought`]). A start writes once it holds its own log as
+    /// far as the members it hears hold it (`take_pulse`, `greeted`), who
+    /// can hand it over: one that waited for what a claim names of its log
+    /// wrote no key again, and so nothing at all.
+    fn ask_for(&mut self, log: usize, head: u64) {
+        self.sought[log] = self.sought[log].max(head);
+    }
+
+    /// The judgment of a claim on the logs as they are here now.
+    fn judged(&self, author: usize, seq: u64, claim: &Claim, claimed_before: u64) -> Judged {
+        let ground =
+            Ground { sealed: &self.sealed, logs: &self.logs, durable: &self.durable, read: &self.read, standing: &self.standing, unjudged: &self.unjudged };
+        judge_claim(&ground, author, seq, claim, claimed_before)
+    }
+
+    /// Takes a claim's judgment: one that holds is kept, and either way
+    /// the entry has its verdict.
+    fn told_of_a_claim(&mut self, author: usize, seq: u64, judged: Judged, out: &mut Vec<Out>) {
+        let refused = match judged {
+            Judged::Waits(_) => return,
+            Judged::Refused(why) => Some(why),
+            Judged::Holds(standing) => {
+                self.standing.insert(standing.term, *standing);
+                None
+            }
+        };
+        out.push(Out::Event(Event::Entry { author, seq, kind: frame::CLAIM.to_string(), refused }));
+    }
+
+    /// Judges the claims that waited for a log, where it is here now.
+    fn judge_what_is_here_now(&mut self, out: &mut Vec<Out>) -> bool {
+        let mut moved = false;
+        let mut at = 0;
+        while at < self.unjudged.len() {
+            let waits = &self.unjudged[at];
+            let (author, seq, before) = (waits.author, waits.seq, waits.claimed_before);
+            let claim = if reaches(&self.durable, &waits.held) { self.logs[author].get(seq).and_then(EpochState::claim_of) } else { None };
+            match claim.map(|claim| self.judged(author, seq, &claim, before)) {
+                None | Some(Judged::Waits(_)) => at += 1,
+                Some(judged) => {
+                    self.unjudged.remove(at);
+                    self.told_of_a_claim(author, seq, judged, out);
+                    moved = true;
+                }
+            }
+        }
+        moved
+    }
+
     /// Reads what is on disk for claims and for who is found gone. A claim
-    /// that holds is kept; one that waits for a log is read again when the
-    /// log is here.
+    /// that holds is kept. One that names more of a log than is here is
+    /// kept as not judged, what it names is asked for, and its author's
+    /// log is read on: the claim is judged when that is here, and holds up
+    /// nothing while it is not.
     fn read_logs(&mut self, out: &mut Vec<Out>) -> bool {
         let mut moved = false;
         loop {
-            let mut again = false;
+            let mut again = self.judge_what_is_here_now(out);
             for author in 0..self.n() {
                 while self.read[author] < self.durable[author] {
                     let seq = self.read[author] + 1;
@@ -1666,23 +1800,21 @@ impl Member {
                         }
                         frame::CLAIM => {
                             if let Ok(claim) = Claim::decode(entry.body.payload.as_slice()) {
-                                let ground =
-                                    Ground { sealed: &self.sealed, logs: &self.logs, durable: &self.durable, read: &self.read, standing: &self.standing };
-                                let refused = match judge_claim(&ground, author, seq, &claim, self.claimed_before[author]) {
+                                let before = self.claimed_before[author];
+                                match self.judged(author, seq, &claim, before) {
+                                    // A claim it may be built on is read and not judged yet: it is read again.
+                                    Judged::Waits(wanted) if wanted.is_empty() => break,
                                     Judged::Waits(wanted) => {
                                         for (log, head) in wanted {
-                                            self.want[log] = self.want[log].max(head);
+                                            self.ask_for(log, head);
                                         }
-                                        break;
+                                        if let Some(held) = named(&claim, author, seq, self.n()) {
+                                            self.unjudged.push(Unjudged { author, seq, term: claim.term, claimed_before: before, held });
+                                        }
                                     }
-                                    Judged::Refused(why) => Some(why),
-                                    Judged::Holds(standing) => {
-                                        self.standing.insert(standing.term, *standing);
-                                        None
-                                    }
-                                };
-                                self.claimed_before[author] = self.claimed_before[author].max(claim.term);
-                                out.push(Out::Event(Event::Entry { author, seq, kind: frame::CLAIM.to_string(), refused }));
+                                    judged => self.told_of_a_claim(author, seq, judged, out),
+                                }
+                                self.claimed_before[author] = before.max(claim.term);
                             }
                         }
                         _ => {}
@@ -1759,6 +1891,9 @@ impl Member {
             self.leader_held = false;
             out.push(Out::Event(Event::LeaderHeld(false)));
         }
+        // The term's leader counts this member once its pulse says the
+        // term it is in: the next tick says so, not the next second's.
+        self.last_pulse = None;
         out.push(Out::Event(Event::Term { term, leader: author }));
         true
     }
@@ -2041,9 +2176,24 @@ impl Member {
 #[cfg(test)]
 impl Member {
     /// Writes an entry that no check of this machine's passed: what the
-    /// service of a member that misbehaves would write.
+    /// service of a member that misbehaves would write. What the entry
+    /// promises stands from here on, as it does after this machine's next
+    /// start: the service overstates, and breaks no promise of its log.
     pub(crate) fn write_unchecked(&mut self, kind: &str, to: &[usize], payload: Vec<u8>, wall_ms: u64, out: &mut Vec<Out>) -> Option<EntryRef> {
-        self.write(kind, to, None, payload, wall_ms, out)
+        let entry = self.drafted(kind, to, None, payload, wall_ms)?;
+        self.note_promise(&entry);
+        Some(self.keep(entry, out))
+    }
+
+    /// Whether this machine writes now.
+    pub(crate) fn may_write(&self) -> bool {
+        self.cannot_write().is_none()
+    }
+
+    /// The claims read here and not judged, and how many of them could be
+    /// judged now: every log as far as they name it is on this disk.
+    pub(crate) fn claims_not_judged(&self) -> (usize, usize) {
+        (self.unjudged.len(), self.unjudged.iter().filter(|claim| reaches(&self.durable, &claim.held)).count())
     }
 
     /// How many starts' keys this member keeps for opening datagrams.

@@ -143,8 +143,8 @@ pub struct This {
     /// Its operator opened it to an invitation, and the time has not run
     /// out.
     pub open: bool,
-    /// It leads and hears no majority: it sends nothing a leader alone
-    /// may send.
+    /// It leads and no majority of the members follows it: it sends
+    /// nothing a leader alone may send.
     pub held: bool,
     /// The epoch its brain says goes on, by its id as shown, when nothing
     /// of it is on this machine: its swarm directory was lost. Empty for
