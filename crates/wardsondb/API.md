@@ -65,6 +65,7 @@ wardsondb [OPTIONS]
 | `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for auto-detection |
 | `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)) |
 | `--no-bitmap` | | `false` | Disable the bitmap scan accelerator entirely |
+| `--replication` | | `false` | Enable replication: a collection can be replicated, and the replication routes answer (see [Replication](#replication)). Without it they answer 404, and a collection that was replicated takes no write |
 | `--help` | `-h` | | Print help |
 | `--version` | `-V` | | Print version |
 
@@ -1522,6 +1523,154 @@ curl -X DELETE http://localhost:8080/events/ttl
 ```
 
 TTL status is included in `GET /_stats` (active policies count, last cleanup timestamp).
+
+---
+
+## Replication
+
+A collection can be replicated between databases. Every database (a *replica*) writes its own changes to the collection, signs them, and applies the changes of the others. No replica is the primary, and a replica passes on what it took from a second replica to a third.
+
+Replication is off unless the server is started with `--replication`. Without the flag every route of this section answers `404 REPLICATION_OFF`, and a collection that was replicated under an earlier start is read as before and takes no write (a write that bypassed its journal would be a change no other replica ever sees).
+
+### How it works
+
+- **A change** is one write of one replica to one replicated collection: a `put` of a document, or a `delete`. Every way of writing a document is a change: an insert, a bulk insert (one change a document), a replace, a partial update, a delete, `_delete_by_query` and `_update_by_query` (one change a document).
+- **A stream** is one replica's changes to one collection, numbered from 1 (`oseq`). Each change names the hash of the one before it (`prev`) and is signed with the stream's key (Ed25519). The key's public half is the stream's name (`origin`, 64 hex digits); the secret half is made when the collection is enabled and never leaves the replica's data directory. Whoever holds a change can verify it without asking anyone.
+- **The hash** (SHA-256) covers the collection's name, `origin`, `oseq`, `prev`, `op`, the document's id, `base` and the document, in an encoding that does not depend on how a JSON library orders an object's keys: the document is hashed as JSON with its keys in byte order and no space.
+- **A document's version** is the change that last wrote it. A document of a replicated collection carries it as `_origin` and `_oseq`, and a change names the version it was written over as `base` (`null` for an id that was never there). A deleted document's id keeps the version that deleted it, so a later change written over an older version is told from one written over the deletion.
+- **The journal** of a replicated collection holds every change the replica took, its own and the others', in the order it committed them (`lseq`). A change is written to the journal in the batch that writes the document and its index entries, so the journal's order is the order of the commits.
+- **Durable before visible.** A write to a replicated collection is answered after the storage engine synced it to the disk, and the journal is served only as far as it is synced: a replica never hands another a change it could lose.
+- **Applying** a change of another replica: it is taken when it is its stream's next one and names this replica's head of that stream as the one before it. Its outcome is one of:
+
+| Outcome | Meaning |
+|---|---|
+| `applied` | Journaled, and the document is what the change says |
+| `same` | Taken here before: nothing was written. Applying is idempotent |
+| `conflict` | Journaled, and the document here was at another version than the change was written over: the document keeps its local value, and the conflict is recorded |
+| `unadmitted` | The change's stream is not one this collection admits: nothing was written |
+| `forked` | The change does not continue the history of its stream that is held here (its origin wrote two histories): the stream is followed no further, and the change is kept as evidence |
+
+A change that is not its stream's next one (a gap) stops the batch it came in, and so does a change that does not verify; what came before it in the batch is committed.
+
+### PUT /{collection}/replication — Enable Replication
+
+Replicates the collection from here on, and answers its status. A collection is enabled while it is empty and has no TTL policy. Called again, it changes which streams the collection admits.
+
+```bash
+curl -X PUT http://localhost:8080/ledger/replication
+curl -X PUT http://localhost:8080/ledger/replication \
+  -H "Content-Type: application/json" \
+  -d '{"admit": {"listed": ["<stream>", "<stream>"]}}'
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `admit` | `"all"` or `{"listed": [...]}` | `"all"` | Which streams the collection takes changes of, beside its own |
+
+### GET /{collection}/replication — Replication Status
+
+```json
+{
+  "ok": true,
+  "data": {
+    "collection": "ledger",
+    "origin": "5f0c…",
+    "journal": 42,
+    "synced": 42,
+    "admit": "all",
+    "streams": [{"origin": "5f0c…", "oseq": 30, "hash": "9a41…", "forked": false}],
+    "conflicts": 0,
+    "pulls": [{"source": "peer-b", "checkpoint": 17}]
+  },
+  "meta": {}
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `origin` | This replica's stream of the collection |
+| `journal`, `synced` | The journal's last place, and the last one that is on the disk |
+| `streams` | Each stream this replica took changes of: the number and hash of its last change here, and whether it forked |
+| `conflicts` | How many changes were journaled and not applied to their documents |
+| `pulls` | How far each source's journal was read (`source` of an apply) |
+
+### GET /{collection}/replication/changes — Read the Journal
+
+One page of the journal, in its order, after place `after`.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `after` | `0` | The journal place the reader has read to |
+| `limit` | `1000` | The most changes in the page (at most 1000, and 8 MiB of them) |
+
+```json
+{
+  "ok": true,
+  "data": {
+    "changes": [
+      {
+        "lseq": 1,
+        "change": {
+          "origin": "5f0c…", "oseq": 1, "prev": "0000…", "op": "put", "id": "a",
+          "base": null,
+          "doc": {"_id": "a", "_origin": "5f0c…", "_oseq": 1, "_rev": 1, "n": 1, "…": "…"},
+          "hash": "9a41…", "sig": "c2e7…"
+        }
+      }
+    ],
+    "head": 42
+  },
+  "meta": {}
+}
+```
+
+`head` is the journal's last place that is on the disk: a reader that has read to it has everything this replica hands out now.
+
+### POST /{collection}/replication/apply — Apply Changes
+
+Applies another replica's changes, in the order given. One batch commits the changes that were taken, their streams' heads and, when `source` is given, how far that source's journal is read now; the batch is on the disk before the answer.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `changes` | array | Entries of a `changes` page, as they were read (at most 1000) |
+| `source` | string | Optional: the name this replica keeps its place in that journal under (1 to 128 bytes) |
+
+```json
+{
+  "ok": true,
+  "data": {
+    "outcomes": ["applied", "same", "conflict"],
+    "checkpoint": 17
+  },
+  "meta": {}
+}
+```
+
+When a change stops the batch, `stopped` says where and why (`{"at": 3, "why": "a gap: …"}`), `outcomes` ends before it, and `checkpoint` is the place of the last change that was looked at.
+
+### GET /{collection}/replication/conflicts — Recorded Conflicts
+
+The changes that were journaled and not applied to their documents, oldest first: the change's place in this journal, the document's id, the change's version, the version it was written over (`base`) and the version the document was at here (`local`).
+
+### GET /_replication — Replicated Collections
+
+The names of the replicated collections.
+
+### Errors
+
+| Status | Code | When |
+|--------|------|------|
+| 404 | `REPLICATION_OFF` | The server runs without `--replication`: on every route of this section, and on a write to a collection that was replicated |
+| 404 | `NOT_REPLICATED` | The collection exists and is not replicated |
+| 400 | `INVALID_REPLICATION` | Enabling a collection that holds documents or has a TTL policy; a TTL policy for a replicated collection; a request that does not read |
+
+### Limits of this version
+
+- A conflict is recorded and not resolved: the replicas keep their own values of that document.
+- The journal is not cut: it grows with every change.
+- Replication is enabled on an empty collection, and ends with the collection's drop.
+- A replicated collection takes no TTL policy.
+- The changes travel through these routes: a client reads one replica's journal and applies it at another.
 
 ---
 

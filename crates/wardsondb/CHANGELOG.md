@@ -123,6 +123,27 @@ Behavior changes an existing client could observe, most significant first.
 
 ### Added
 
+- **Replication of a collection, by signed changes** (`--replication`, off
+  by default). A collection enabled for it (`PUT /{collection}/replication`,
+  while it is empty) keeps a journal: every write is a change of this
+  database's stream for the collection, numbered, naming the hash of the
+  change before it, signed with the stream's Ed25519 key, and committed in
+  the batch that writes the document and its index entries. A document
+  carries the version that last wrote it (`_origin`, `_oseq`), and a change
+  names the version it was written over. `GET
+  /{collection}/replication/changes` reads the journal a page at a time;
+  `POST /{collection}/replication/apply` applies another database's changes
+  idempotently, answering each as `applied`, `same`, `conflict` (journaled,
+  recorded, the local document kept), `unadmitted` or `forked` (its origin
+  wrote two histories: the stream is followed no further); a gap or a
+  change that does not verify stops the batch. A write to a replicated
+  collection is answered after the engine synced it to the disk, and the
+  journal is served only as far as it is synced. Without the flag every
+  replication route answers `404 REPLICATION_OFF`, and a collection that
+  was replicated takes no write. This version records conflicts without
+  resolving them, does not cut the journal, takes no TTL policy on a
+  replicated collection, and leaves carrying the changes between
+  databases to the client.
 - **`--bind <ADDR>`** (default `0.0.0.0`): the address to listen on;
   `127.0.0.1` keeps the server off the network.
 - **Cargo features `fjall` and `rocksdb`** (default: both). The engine stays

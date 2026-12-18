@@ -22,6 +22,7 @@ A lightweight, high-performance JSON document database built in Rust. Designed f
 - **Prometheus metrics** — `/_metrics` endpoint for monitoring integration
 - **Custom document IDs** — optionally provide your own `_id` on insert, or let WardSONDB auto-generate UUIDv7
 - **Optimistic concurrency** — `_rev`-based conflict detection on updates
+- **Replication of a collection** *(opt-in, `--replication`)* — every write is a signed change in a per-collection journal; another database applies the changes idempotently, and a diverged document is recorded and kept
 
 ## Performance
 
@@ -280,6 +281,7 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--memtable-mb` | `8` | Max memtable size in MiB per partition (triggers flush when exceeded) |
 | `--flush-workers` | `2` | Number of background flush worker threads |
 | `--compaction-workers` | `2` | Number of background compaction worker threads |
+| `--replication` | `false` | Enable replication of collections between databases by signed changes ([API.md](API.md#replication)) |
 
 ## API Overview
 
@@ -324,6 +326,16 @@ Full API documentation: [API.md](API.md)
 | PUT | `/{collection}/ttl` | Set retention policy |
 | GET | `/{collection}/ttl` | Get retention policy |
 | DELETE | `/{collection}/ttl` | Remove retention policy |
+
+### Replication (with `--replication`)
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/_replication` | The replicated collections |
+| PUT | `/{collection}/replication` | Replicate an empty collection; set which streams it admits |
+| GET | `/{collection}/replication` | Status: this replica's stream, the journal, each stream's head, conflicts |
+| GET | `/{collection}/replication/changes` | Read the journal, a page at a time |
+| POST | `/{collection}/replication/apply` | Apply another database's changes |
+| GET | `/{collection}/replication/conflicts` | The changes that were journaled and not applied |
 
 ## Bitmap Scan Accelerator
 
