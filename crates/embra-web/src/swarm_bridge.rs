@@ -385,8 +385,7 @@ pub fn snapshot_msg(snapshot: wire::Snapshot, here: &dyn Fn() -> Here) -> SwarmM
     let here = here();
     let members: Vec<Member> = snapshot.members.into_iter().map(member).collect();
     let frame = frame(snapshot.frame.unwrap_or_default());
-    let numbers: Vec<u32> = members.iter().map(|member| member.n).collect();
-    let tasks = tasks_of(&rows, &numbers, &frame);
+    let tasks = tasks_of(&rows, &embra_tools_core::swarm::Roll::of(&members), &frame);
     SwarmMsg::Snapshot(Box::new(Snapshot {
         seq: snapshot.seq,
         now_ms: snapshot.now_ms,

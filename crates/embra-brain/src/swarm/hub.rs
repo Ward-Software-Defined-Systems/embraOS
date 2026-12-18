@@ -1033,13 +1033,17 @@ pub(crate) struct TaskRow {
     pub id: MsgId,
     pub kind: String,
     pub to: Vec<u32>,
-    /// `waiting` while a member it asked has not answered; then `reported`
-    /// or `declined` when every answer is one, and `answered` otherwise.
+    /// `waiting` while a member it asked has not answered, or nobody has;
+    /// then `reported` or `declined` when every answer is one, and
+    /// `answered` otherwise.
     pub state: &'static str,
     /// Each member's first answer, by member.
     pub answers: Vec<MsgId>,
     /// The members it asked that have not answered.
     pub owed_by: Vec<u32>,
+    /// The machines it asked that are out of the epoch and never answered:
+    /// nothing waits for them.
+    pub gone: Vec<u32>,
 }
 
 /// The messages that ask for an answer among the entries kept, oldest
@@ -1055,7 +1059,12 @@ pub(crate) fn tasks_of(view: &View) -> Vec<TaskRow> {
                     first.entry(at.author).or_insert(entry);
                 }
             }
-            let owed_by: Vec<u32> = asked_of(view, id, &asked.to).into_iter().filter(|member| !first.contains_key(member)).collect();
+            // A machine that is out of the epoch answers nothing more: no
+            // message waits for it, as no wait does (`Hub::wait`), and what
+            // it answered while it was a member stays. The page reads a
+            // task the same way (`embra_tools_core::swarm::settle_task`).
+            let out = |member: u32| view.members.iter().any(|row| row.member == member && row.link() == wire::MemberLink::Out);
+            let (gone, owed_by): (Vec<u32>, Vec<u32>) = asked_of(view, id, &asked.to).into_iter().filter(|member| !first.contains_key(member)).partition(|member| out(*member));
             let every = |kind: &str| first.values().all(|entry| entry.kind == kind);
             let state = if !owed_by.is_empty() || first.is_empty() {
                 "waiting"
@@ -1067,7 +1076,7 @@ pub(crate) fn tasks_of(view: &View) -> Vec<TaskRow> {
                 "answered"
             };
             let answers = first.values().filter_map(|entry| entry.at.as_ref()).map(MsgId::of).collect();
-            Some(TaskRow { id, kind: asked.kind.clone(), to: asked.to.clone(), state, answers, owed_by })
+            Some(TaskRow { id, kind: asked.kind.clone(), to: asked.to.clone(), state, answers, owed_by, gone })
         })
         .collect()
 }
@@ -1815,6 +1824,34 @@ mod tests {
         hub.told(delivery(2, 6, "cirrus", "answer", &[1], Some((1, 3)), "K9."));
         let waited = hub.wait(&[poll], in_secs(60)).await.unwrap();
         assert!(waited.waiting_for.is_empty() && !waited.timed_out && waited.arrived.len() == 2);
+    }
+
+    /// A machine that is out of the epoch is waited for by no message: a
+    /// task to every member is reported by the members that remain, as the
+    /// page shows it, and the leader's header counts it as open no more.
+    /// A task to all stayed waiting for good once one invited machine had
+    /// declined, left or been removed. One that named the machine, and has
+    /// no answer, still waits: for nobody, which is the leader's sign to
+    /// give it to another.
+    #[test]
+    fn a_task_waits_for_no_machine_that_is_out_of_the_epoch() {
+        let (hub, _link) = hub_in_epoch(0);
+        let tasks = || hub.status(Some("tasks"), 20, Instant::now()).unwrap().unwrap()["tasks"].clone();
+        hub.told(event(11, Change::Entry(entry(0, 3, "task", &[], None, "Map your archive."))));
+        hub.told(event(12, Change::Entry(entry(1, 2, "report", &[0], Some((0, 3)), "K7 is mapped."))));
+        hub.told(event(13, Change::Entry(entry(0, 4, "task", &[2], None, "Read the cold shelf."))));
+        assert_eq!(tasks()[0], json!({"id": "0.3", "kind": "task", "to": "all", "state": "waiting", "answers": ["1.2"], "waiting_for": ["cirrus"]}));
+        assert!(hub.leader_header().unwrap().contains(" 2 open tasks, "), "{:?}", hub.leader_header());
+
+        hub.told(event(14, Change::Member(member(2, "cirrus", false, wire::MemberLink::Out))));
+        assert_eq!(
+            tasks(),
+            json!([
+                {"id": "0.3", "kind": "task", "to": "all", "state": "reported", "answers": ["1.2"]},
+                {"id": "0.4", "kind": "task", "to": "cirrus", "state": "waiting"}
+            ])
+        );
+        assert!(hub.leader_header().unwrap().contains(" 1 open task, "), "{:?}", hub.leader_header());
     }
 
     /// A task to every member is reported once each has reported; until

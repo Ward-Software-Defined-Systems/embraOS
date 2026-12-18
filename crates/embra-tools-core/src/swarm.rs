@@ -642,13 +642,36 @@ fn take_answer(task: &mut Task, row: &WireRow, wire: &[WireRow], frame: &FrameVi
     }
 }
 
+/// The epoch's machines as a task counts them: every one known, by
+/// number, and those among them that are out of the epoch (one that
+/// declined its invitation, left, or was removed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Roll {
+    pub members: Vec<u32>,
+    pub out: Vec<u32>,
+}
+
+impl Roll {
+    pub fn of(members: &[Member]) -> Roll {
+        Roll { members: members.iter().map(|member| member.n).collect(), out: members.iter().filter(|member| member.link == Link::Out).map(|member| member.n).collect() }
+    }
+}
+
 /// The members `task` waits for, and its state: `open` while one it was
 /// given to has not answered (every member but its author when it names
-/// none, as far as they are known), then by what they answered.
-fn settle_task(task: &mut Task, members: &[u32]) {
+/// none, as far as they are known), then by what they answered. A machine
+/// that is out of the epoch answers nothing more and is waited for no
+/// more, named or not: a task to every member stayed open for good once
+/// one machine had declined its invitation. What it answered while it was
+/// a member stays.
+fn settle_task(task: &mut Task, roll: &Roll) {
     let author = author_of(&task.id);
-    let asked = if task.to.is_empty() { members } else { &task.to };
-    task.waiting = asked.iter().copied().filter(|member| Some(*member) != author && !task.answers.iter().any(|answer| answer.member == *member)).collect();
+    let asked = if task.to.is_empty() { &roll.members } else { &task.to };
+    task.waiting = asked
+        .iter()
+        .copied()
+        .filter(|member| Some(*member) != author && !roll.out.contains(member) && !task.answers.iter().any(|answer| answer.member == *member))
+        .collect();
     let every = |state: TaskState| task.answers.iter().all(|answer| answer.state == state);
     task.state = if !task.waiting.is_empty() || task.answers.is_empty() {
         TaskState::Open
@@ -667,7 +690,7 @@ fn settle_task(task: &mut Task, members: &[u32]) {
 /// One that is not in effect is no task. Any other entry that names a
 /// task is taken into its answers. `wire` holds `row`; `members` are the
 /// epoch's, by number.
-pub fn note_task(tasks: &mut Vec<Task>, wire: &[WireRow], members: &[u32], frame: &FrameView, row: &WireRow) {
+pub fn note_task(tasks: &mut Vec<Task>, wire: &[WireRow], roll: &Roll, frame: &FrameView, row: &WireRow) {
     if row.work && row.kind == "task" {
         if !row.refused.is_empty() {
             tasks.retain(|task| task.id != row.id);
@@ -679,21 +702,21 @@ pub fn note_task(tasks: &mut Vec<Task>, wire: &[WireRow], members: &[u32], frame
         for held in wire.iter().filter(|held| held.re == row.id) {
             take_answer(&mut task, held, wire, frame);
         }
-        settle_task(&mut task, members);
+        settle_task(&mut task, roll);
         upsert(tasks, task, |held, new| held.id == new.id);
     } else if !row.re.is_empty()
         && let Some(task) = tasks.iter_mut().find(|task| task.id == row.re)
     {
         take_answer(task, row, wire, frame);
-        settle_task(task, members);
+        settle_task(task, roll);
     }
 }
 
 /// The tasks a list of entries tells of, in the entries' order.
-pub fn tasks_of(wire: &[WireRow], members: &[u32], frame: &FrameView) -> Vec<Task> {
+pub fn tasks_of(wire: &[WireRow], roll: &Roll, frame: &FrameView) -> Vec<Task> {
     let mut tasks = Vec::new();
     for row in wire {
-        note_task(&mut tasks, wire, members, frame, row);
+        note_task(&mut tasks, wire, roll, frame, row);
     }
     tasks
 }
@@ -752,10 +775,11 @@ impl Feed {
             SwarmMsg::Member { seq, member, .. } => {
                 state.seq = seq;
                 upsert(&mut state.members, member, |held, new| held.n == new.n);
-                // A task given to every member waits for each one known.
-                let members: Vec<u32> = state.members.iter().map(|member| member.n).collect();
-                for task in state.tasks.iter_mut().filter(|task| task.to.is_empty()) {
-                    settle_task(task, &members);
+                // A task given to every member waits for each one known,
+                // and no task for a machine that is out of the epoch.
+                let roll = Roll::of(&state.members);
+                for task in &mut state.tasks {
+                    settle_task(task, &roll);
                 }
             }
             SwarmMsg::Epoch { seq, phase, this, epoch, charter, note, .. } => {
@@ -783,8 +807,8 @@ impl Feed {
             SwarmMsg::Message { seq, row, .. } => {
                 state.seq = seq;
                 upsert(&mut state.wire, row.clone(), |held, new| held.id == new.id);
-                let members: Vec<u32> = state.members.iter().map(|member| member.n).collect();
-                note_task(&mut state.tasks, &state.wire, &members, &state.frame, &row);
+                let roll = Roll::of(&state.members);
+                note_task(&mut state.tasks, &state.wire, &roll, &state.frame, &row);
             }
             SwarmMsg::Frame { seq, frame, .. } => {
                 state.seq = seq;
@@ -1082,7 +1106,7 @@ mod tests {
             }],
             charter: text("atlas: three members"),
             note: Text::default(),
-            tasks: tasks_of(&wire, &[1], &FrameView::default()),
+            tasks: tasks_of(&wire, &Roll { members: vec![1], out: Vec::new() }, &FrameView::default()),
             tasks_dropped: 0,
             frame: FrameView {
                 version: 1,
@@ -1438,8 +1462,7 @@ mod tests {
         assert_eq!(feed.state.tasks.len(), 2);
 
         // A snapshot's tasks are the same reading of its entries.
-        let members: Vec<u32> = feed.state.members.iter().map(|member| member.n).collect();
-        assert_eq!(tasks_of(&feed.state.wire, &members, &feed.state.frame), feed.state.tasks);
+        assert_eq!(tasks_of(&feed.state.wire, &Roll::of(&feed.state.members), &feed.state.frame), feed.state.tasks);
     }
 
     /// A task given to every member waits for each one: one report is
@@ -1449,6 +1472,43 @@ mod tests {
     /// they differ. A member that comes to be known is waited for too; an
     /// answer judged not in effect is dropped; an answer is kept when its
     /// entry is no longer among the newest the page holds.
+    /// A machine that is out of the epoch (it declined its invitation, it
+    /// left, the leader removed it) is waited for by no task: one given to
+    /// every member is settled by the members that remain, and one that
+    /// named the machine waits for nobody. What the machine answered while
+    /// it was a member stays, and a snapshot reads the same.
+    #[test]
+    fn a_task_waits_for_no_machine_that_is_out_of_the_epoch() {
+        let mut feed = live();
+        let message = |seq: u64, row: WireRow| SwarmMsg::Message { seq, at_ms: 1, row };
+        let member = |n: u32, name: &str, link: Link, feed: &Feed| Member { n, name: name.into(), link, ..feed.state.members[0].clone() };
+        for (seq, n, name) in [(48, 0, "Embra"), (49, 2, "Cerulean"), (50, 3, "Dogwood")] {
+            let joined = member(n, name, Link::Up, &feed);
+            assert!(feed.apply(SwarmMsg::Member { seq, at_ms: 1, member: joined }));
+        }
+        assert!(feed.apply(message(51, WireRow { to: Vec::new(), ..row("0.11", "", "task", "Map every archive") })));
+        assert!(feed.apply(message(52, WireRow { to: vec![3], ..row("0.12", "", "task", "Read the fourth archive") })));
+        let task = |feed: &Feed, id: &str| feed.state.tasks.iter().find(|task| task.id == id).cloned().unwrap();
+        assert_eq!((task(&feed, "0.11").waiting, task(&feed, "0.12").waiting), (vec![1, 2, 3], vec![3]));
+        assert!(feed.apply(message(53, row("1.12", "0.11", "report", "Mine is mapped."))));
+        assert!(feed.apply(message(54, row("2.2", "0.11", "report", "Mine too."))));
+        assert_eq!((task(&feed, "0.11").state, task(&feed, "0.11").waiting), (TaskState::Open, vec![3]), "Dogwood has not answered");
+
+        // Dogwood is out of the epoch: nothing waits for it.
+        let gone = member(3, "Dogwood", Link::Out, &feed);
+        assert!(feed.apply(SwarmMsg::Member { seq: 55, at_ms: 1, member: gone }));
+        assert_eq!((task(&feed, "0.11").state, task(&feed, "0.11").waiting.len()), (TaskState::Reported, 0), "the members that remain reported");
+        assert_eq!((task(&feed, "0.12").state, task(&feed, "0.12").waiting.len()), (TaskState::Open, 0), "nobody answered it and nobody is left to: it is open, the leader's to give to another");
+        // Cerulean, which had reported, leaves as well: its report stays.
+        let left = member(2, "Cerulean", Link::Out, &feed);
+        assert!(feed.apply(SwarmMsg::Member { seq: 56, at_ms: 1, member: left }));
+        assert_eq!((task(&feed, "0.11").state, task(&feed, "0.11").answers.len()), (TaskState::Reported, 2));
+        // A task given out afterwards waits for the one member that remains.
+        assert!(feed.apply(message(57, WireRow { to: Vec::new(), ..row("0.13", "", "task", "Check the map") })));
+        assert_eq!(task(&feed, "0.13").waiting, vec![1]);
+        assert_eq!(tasks_of(&feed.state.wire, &Roll::of(&feed.state.members), &feed.state.frame), feed.state.tasks, "a snapshot reads the same");
+    }
+
     #[test]
     fn a_task_to_every_member_waits_for_each_of_them() {
         let mut feed = live();

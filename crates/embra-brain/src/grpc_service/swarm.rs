@@ -949,7 +949,10 @@ fn recent(view: &View, before: Option<MsgId>) -> Vec<Listed> {
 
 /// The tasks not every member they asked has answered, each with whom it
 /// waits for once a member answered, and what became of a member it waits
-/// for.
+/// for. A machine that is out of the epoch is waited for by no task
+/// (`hub::tasks_of`): a task the members that remain answered is not open,
+/// and one nobody answered says who is no member any more, which is the
+/// leader's sign to give it to another.
 fn open_tasks(view: &View) -> Vec<(MsgId, String, String)> {
     crate::swarm::hub::tasks_of(view)
         .into_iter()
@@ -958,6 +961,7 @@ fn open_tasks(view: &View) -> Vec<(MsgId, String, String)> {
             let gone: Vec<String> = task
                 .owed_by
                 .iter()
+                .chain(&task.gone)
                 .filter_map(|member| view.members.iter().find(|row| row.member == *member))
                 .filter_map(|row| match row.link() {
                     wire::MemberLink::Out => Some(format!("{} is no member any more", row.name)),
@@ -3889,7 +3893,10 @@ mod tests {
 
     /// The leader's turn is told of a task not every member it asked has
     /// answered: whom it waits for once one answered, and what became of a
-    /// member it waits for. An ask is no task of the leader's.
+    /// member it waits for. An ask is no task of the leader's. A machine
+    /// that is out of the epoch is waited for by no task: one the members
+    /// that remain answered is not open, and one nobody answered says who
+    /// is no member any more.
     #[test]
     fn an_open_task_names_the_members_it_waits_for() {
         use crate::swarm::view::test_support::{entry, event as seen, member, running};
@@ -3899,13 +3906,23 @@ mod tests {
         view.apply(seen(12, Change::Entry(entry(0, 4, "task", &[1], None, "Read K7."))));
         view.apply(seen(13, Change::Entry(entry(1, 2, "report", &[0], Some((0, 3)), "K7 is mapped."))));
         view.apply(seen(14, Change::Entry(entry(0, 5, "ask", &[2], None, "Where is K9?"))));
-        view.apply(seen(15, Change::Member(member(2, "cirrus", false, wire::MemberLink::Out))));
+        view.apply(seen(15, Change::Entry(entry(0, 6, "task", &[2], None, "Read the cold shelf."))));
         assert_eq!(
             open_tasks(&view),
             [
-                (MsgId { author: 0, seq: 3 }, "all".to_string(), "waiting for cirrus; cirrus is no member any more".to_string()),
+                (MsgId { author: 0, seq: 3 }, "all".to_string(), "waiting for cirrus".to_string()),
                 (MsgId { author: 0, seq: 4 }, "boreas".to_string(), "waiting".to_string()),
+                (MsgId { author: 0, seq: 6 }, "cirrus".to_string(), "waiting".to_string()),
             ]
+        );
+        view.apply(seen(16, Change::Member(member(2, "cirrus", false, wire::MemberLink::Out))));
+        assert_eq!(
+            open_tasks(&view),
+            [
+                (MsgId { author: 0, seq: 4 }, "boreas".to_string(), "waiting".to_string()),
+                (MsgId { author: 0, seq: 6 }, "cirrus".to_string(), "waiting; cirrus is no member any more".to_string()),
+            ],
+            "the task to all is reported by the member that remains; the one that named cirrus is the leader's to give to another"
         );
     }
 
