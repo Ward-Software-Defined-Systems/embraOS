@@ -22,14 +22,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use prost::Message as _;
 
 use crate::chain::{LeafKey, Trust, voucher_message};
-use crate::charter::{CharterView, Sealed, acceptance_message, instance_name_ok, read_acceptance};
+use crate::charter::{CharterView, Sealed, acceptance_message, instance_name_ok, read_acceptance, set_message};
 use crate::crypto::{self, BusKey, Entropy};
 use crate::frame;
 use crate::id::{EpochId, KeyFp, StartId};
 use crate::pairing::{self, EXPORT_LEN, INVITE_ID_LEN};
 use crate::proto::{
     Acceptance, AcceptanceBody, Beacon, Bye, Charter, CharterProposal, Clearance, Endpoint, Frame, KeyRecord, LinkFrame, Member as Machine_, PairAnswer,
-    PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, Signed, Verdict as SoulVerdict, link_frame,
+    PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, SealedSet, Signed, Verdict as SoulVerdict, link_frame,
 };
 use crate::time::{BEACON_EVERY_MS, PAIRING_WINDOW_MS, Time};
 use crate::wire::{self, CTX_BEACON};
@@ -334,10 +334,12 @@ pub enum LobbyOut {
     /// Keep this for a restart of the service, or forget what was kept.
     Keep(Option<Pending>),
     Event(LobbyEvent),
-    /// The epoch begins: this is its sealed charter. On the inviter,
+    /// The epoch begins: this is its sealed charter, and what it read as
+    /// (`read`: by its leader's set where the charter names one; the node
+    /// begins from that reading and makes no second). On the inviter,
     /// `owed` are the machines that accepted: each is handed the charter
     /// until it is seen as a member.
-    Sealed { sealed: SealedCharter, owed: Vec<Owed> },
+    Sealed { sealed: SealedCharter, read: Box<Sealed>, owed: Vec<Owed> },
     /// A machine handed this one, which forms nothing and holds no
     /// invitation, the sealed charter of an epoch: the node decides
     /// whether it is one this machine takes back after its swarm directory
@@ -855,8 +857,17 @@ impl Lobby {
         let Some(own) = &draft.own else { return Err("this instance has not answered its own charter yet".to_string()) };
         let mut acceptances = vec![own.clone()];
         acceptances.extend(draft.invited.iter().filter_map(|relation| relation.answer.clone()));
-        let sealed = SealedCharter { charter: view.bytes.clone(), acceptances };
-        Sealed::read(&sealed, self.trust.as_ref()).map_err(|fault| fault.0)?;
+        // The answers are sealed as a set: this start's certificate key
+        // signs them, and it may be a later certificate than this
+        // machine's own answer was signed with. The charter says whether
+        // its readers ask for that word; one an earlier release formed
+        // does not, and carries it unasked.
+        let set = SealedSet {
+            leaf_certificate: self.leaf.certificate().to_vec(),
+            signature: self.leaf.sign(&set_message(&acceptances)).ok_or("this machine's certificate key did not sign")?,
+        };
+        let sealed = SealedCharter { charter: view.bytes.clone(), acceptances, set: Some(set) };
+        let read = Sealed::read(&sealed, self.trust.as_ref()).map_err(|fault| fault.0)?;
         let mut owed = Vec::new();
         for (place, relation) in draft.invited.iter().enumerate().filter(|(_, relation)| relation.standing == Standing::Accepted) {
             if let Some(link) = relation.link {
@@ -876,7 +887,7 @@ impl Lobby {
         self.draft = None;
         self.links.clear();
         out.push(LobbyOut::Keep(None));
-        out.push(LobbyOut::Sealed { sealed, owed });
+        out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed });
         Ok(())
     }
 
@@ -1358,6 +1369,7 @@ impl Lobby {
             turn_bound: draft.bound,
             frame: Some(draft.frame.clone()),
             formed_wall_ms: wall_ms,
+            sealed_as_a_set: true,
         };
         let view = match CharterView::read(&charter.encode_to_vec(), self.trust.as_ref()) {
             Ok(view) => view,
@@ -1491,16 +1503,16 @@ impl Lobby {
             } else if !sealed.acceptances.contains(own) {
                 Err("this machine's own answer is not in it".to_string())
             } else {
-                Ok(())
+                Ok(read)
             }
         });
         match holds {
-            Ok(()) => {
+            Ok(read) => {
                 self.invited = None;
                 self.links.remove(&link);
                 out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
                 out.push(LobbyOut::Keep(None));
-                out.push(LobbyOut::Sealed { sealed, owed: Vec::new() });
+                out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed: Vec::new() });
             }
             Err(why) => self.fail(fp, &format!("the sealed charter it sent does not hold: {why}"), out),
         }
@@ -1852,7 +1864,7 @@ mod tests {
                     }
                     LobbyOut::Keep(pending) => self.kept[machine] = pending,
                     LobbyOut::Event(event) => self.events[machine].push(event),
-                    LobbyOut::Sealed { sealed, owed } => {
+                    LobbyOut::Sealed { sealed, owed, .. } => {
                         self.owed[machine] = owed;
                         self.sealed[machine] = Some(sealed);
                     }
@@ -2381,6 +2393,7 @@ mod tests {
             turn_bound: 12,
             frame: Some(Frame::default()),
             formed_wall_ms: WALL,
+            sealed_as_a_set: true,
         };
         let another_soul = || {
             let mut members = members(&[0, 1]);
@@ -2570,6 +2583,71 @@ mod tests {
         let (mut other, _) = Room::lobby_of(3, 1);
         let kept = Pending { leads: false, charter: sealed.charter.clone(), member: 1, ..Pending::default() };
         assert_eq!(other.resume(&kept, Time(0)).unwrap_err(), "what was kept is of another machine");
+    }
+
+    /// A member that misbehaves hands a machine that accepted the sealed
+    /// charter with another member's answer left out. Every answer in it
+    /// verifies by itself and the machine's own is there: read without
+    /// its leader's set it was the charter of an epoch with fewer members,
+    /// and the machine held another epoch than the others. It is not
+    /// taken, and the invitation stays for the charter as its leader
+    /// sealed it, whoever brings that. Sent by the inviter itself, such a
+    /// charter ends the invitation, as any that does not hold.
+    #[test]
+    fn a_sealed_charter_with_an_answer_left_out_is_not_taken_whoever_hands_it() {
+        // Every machine accepted; the third one's link went before the
+        // leader started, so it is not handed the charter yet.
+        let waiting = || {
+            let mut room = Room::new(3);
+            for machine in [1, 2] {
+                room.with(machine, |lobby, _, now, _| lobby.open(now));
+            }
+            room.form(&[1, 2]).unwrap();
+            room.confirm_both(0, 1);
+            room.confirm_both(0, 2);
+            for machine in [1, 2, 0] {
+                room.with(machine, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+            }
+            room.cut(2);
+            room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
+            let sealed = room.sealed[0].clone().unwrap();
+            assert!(room.sealed[1].is_some() && room.sealed[2].is_none());
+            (room, sealed)
+        };
+        let handed = |room: &mut Room, from: usize, sealed: &SealedCharter| {
+            let link = 900 + room.next_link;
+            room.next_link += 1;
+            let shown = Shown { leaf: fake::leaf(NAMES[from], 1), ca_certificate: fake::ca(NAMES[from]), exporter: vec![9; EXPORT_LEN], from: reach_of(from) };
+            let mut outs = Vec::new();
+            room.lobbies[2].link_up(Time(room.now), WALL, link, shown, None, &mut outs);
+            room.lobbies[2].link_frame(Time(room.now), WALL, link, frame_of(link_frame::Frame::SealedCharter(sealed.clone())), &mut outs);
+            room.act(2, outs);
+        };
+        let member_of = |acceptance: &Acceptance| AcceptanceBody::decode(acceptance.signed.as_slice()).unwrap().member;
+
+        let (mut room, sealed) = waiting();
+        let view = CharterView::read(&sealed.charter, &FakeTrust).unwrap();
+        assert!(view.charter.sealed_as_a_set && sealed.set.is_some(), "a charter formed here says it is sealed as a set, and carries its leader's");
+        assert_eq!(sealed.acceptances.len(), 3);
+        // The second machine hands it without its own answer, and without the leader's word at all.
+        let fewer = SealedCharter { acceptances: sealed.acceptances.iter().filter(|acceptance| member_of(acceptance) != 1).cloned().collect(), ..sealed.clone() };
+        assert!(fewer.acceptances.iter().all(|acceptance| read_acceptance(&view, acceptance, &FakeTrust).is_ok()) && fewer.acceptances.len() == 2);
+        for wrong in [fewer.clone(), SealedCharter { set: None, ..sealed.clone() }, SealedCharter { set: None, ..fewer.clone() }] {
+            handed(&mut room, 1, &wrong);
+            assert!(room.sealed[2].is_none(), "it is not taken");
+            assert_eq!(room.lobbies[2].phase(), LobbyPhase::Invited, "the invitation stays: the machine that sent it is not the inviter");
+        }
+        // The charter as its leader sealed it is taken from that same machine.
+        handed(&mut room, 1, &sealed);
+        assert_eq!(room.sealed[2].as_ref(), Some(&sealed));
+
+        // The inviter's own word is another matter: what it sends holds, or the invitation is over.
+        let (mut room, sealed) = waiting();
+        let fewer = SealedCharter { acceptances: sealed.acceptances.iter().filter(|acceptance| member_of(acceptance) != 1).cloned().collect(), ..sealed };
+        handed(&mut room, 0, &fewer);
+        assert!(room.sealed[2].is_none());
+        let why = format!("the sealed charter it sent does not hold: {}", crate::charter::NOT_THE_SET);
+        assert!(room.events[2].iter().any(|event| matches!(event, LobbyEvent::Dropped(said) if *said == why)), "{:?}", room.events[2].last());
     }
 
     /// A machine that accepted and did not get the sealed charter (its

@@ -130,6 +130,7 @@ mod tests {
             turn_bound: 20,
             frame: Some(Frame { version: 0, terms: vec![FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], kinds: Vec::new() }),
             formed_wall_ms: 1_800_000_000_000,
+            sealed_as_a_set: true,
         }
     }
 

@@ -495,7 +495,7 @@ mod tests {
     fn sealed_of(epoch: u8, machines: usize) -> SealedCharter {
         let members = (0..machines).map(|n| Member { instance: format!("m{n}"), ..Member::default() }).collect();
         let charter = Charter { epoch_id: vec![epoch; 16], name: "atlas".into(), members, ..Charter::default() };
-        SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new() }
+        SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new(), set: None }
     }
 
     fn entry(n: u8, size: usize) -> Envelope {
@@ -603,7 +603,7 @@ mod tests {
         // Another charter under the same id, as a machine that formed the first can write one.
         let mut again = Charter::decode(first.charter.as_slice()).unwrap();
         again.name = "another".into();
-        let again = SealedCharter { charter: again.encode_to_vec(), acceptances: Vec::new() };
+        let again = SealedCharter { charter: again.encode_to_vec(), acceptances: Vec::new(), set: None };
         let refused = store.seal(&again).expect_err("an epoch that was here before");
         assert!(refused.to_string().contains("was here before"), "{refused}");
         assert!(!root.join("current").exists(), "no epoch is begun");

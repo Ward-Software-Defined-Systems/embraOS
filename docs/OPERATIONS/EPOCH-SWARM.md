@@ -48,7 +48,7 @@ Every step is a command at a console, and a button or a form on the swarm page. 
 5. **Form the epoch**: `/swarm form <name> <goal>`. The intelligence drafts the epoch's first frame in one turn, shown on every console and on the swarm page. Then the machines are called with the charter and that frame.
 6. **Compare the pairing codes.** Two machines that meet for the first time each show six digits. When they are the same on both, both operators confirm: `/swarm code confirm`. Two different codes mean that something stands between the two machines: `/swarm code reject` ends the invitation. Two machines that were paired before show no code.
 7. **Each instance's soul judges the charter**, by itself, when the charter arrives ([Who may join](#who-may-join)). What it allows, the invited instance's operator joins with `/swarm accept`. The instance that forms the epoch accepts by itself what its own soul allows.
-8. **Start**: `/swarm start` at the instance that forms the epoch begins it with the machines that accepted.
+8. **Start**: `/swarm start` at the instance that forms the epoch begins it with the machines that accepted. The charter is sealed with every answer it got, and the forming machine's certificate key signs those answers as a set: the members of the epoch are the machines whose acceptance is among them, and a sealed charter with an answer left out, added or changed is taken by no machine, whoever hands it over.
 
 `/swarm` shows where this stands at every step: each machine called, its code, its soul's judgment, its answer.
 

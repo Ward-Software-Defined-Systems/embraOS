@@ -132,14 +132,6 @@ An embraOS instance is its CA key, on STATE. A copy of STATE on another disk (a 
 
 **Still open.** Nothing tells the two apart while the original is away for longer than the absence time: the copy that is handed the charter is the machine from then on. Whether a machine should bind its identity to something a copy does not carry (a TPM, the disk's own id) is not decided.
 
-## The answers of a sealed charter as a set
-
-An epoch begins from its charter and the answers of the machines that were invited: its members are the machines whose acceptance the sealed charter carries. Each answer is verified by itself (its machine's certificate as the charter names it, its signature over that charter).
-
-**What exists.** A sealed charter holds its leader's acceptance and one more at the least (`charter::Sealed::read`). A machine takes one only from a machine that accepted it, and only with its own answer in it; a link's greeting compares the epoch's id and the charter's hash.
-
-**Still open.** Nothing fixes the answers as a set: a sealed charter with an answer left out verifies as the same charter with fewer members, as one does whose machine never answered. A machine that is handed such a one by a member that misbehaves holds fewer members than the others do, refuses the links and the entries of the machines it lacks, and counts its majorities over fewer. Fixing the set takes a word of the leader's over all the answers that every member checks, which changes what the machines exchange and store.
-
 ## What a host on the swarm's segment can do
 
 The bus and mDNS are multicast on one segment, and a host there that is no member reads both and sends on both.

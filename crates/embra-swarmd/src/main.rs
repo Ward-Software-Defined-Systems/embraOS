@@ -1194,8 +1194,27 @@ mod tests {
         machines[1].handed("the task", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
 
         // The second machine's service stops; its directory stays.
+        let epoch = machines[1].snapshot().await.epoch.unwrap();
         let dir = machines.pop().unwrap().stop().await;
         machines[0].until("the leader hears it no longer", |s| s.members[1].link == MemberLink::Lost as i32).await;
+
+        // What its store keeps is the charter as its leader sealed it: the
+        // charter says it is sealed as a set, and the leader's certificate
+        // key signed the answers. Without that word it is none to a
+        // machine it is handed to.
+        use embra_swarm::chain::X509;
+        use embra_swarm::charter::{CharterView, NOT_THE_SET, Sealed};
+        use embra_swarm::proto::SealedCharter;
+        use prost::Message as _;
+        let file = dir.join(hex_of(&epoch.id)).join("charter");
+        let kept = SealedCharter::decode(std::fs::read(&file).unwrap().as_slice()).unwrap();
+        assert!(CharterView::read(&kept.charter, &X509).unwrap().charter.sealed_as_a_set && kept.set.is_some());
+        assert_eq!(Sealed::read(&kept, &X509).map(|sealed| sealed.members().count()).map_err(|fault| fault.0), Ok(2));
+        let without = SealedCharter { set: None, ..kept };
+        assert_eq!(Sealed::read(&without, &X509).unwrap_err().0, NOT_THE_SET);
+        // A release before the set kept a charter without it: the service
+        // that starts on such a directory is in its epoch all the same.
+        std::fs::write(&file, without.encode_to_vec()).unwrap();
         let mut again = Machine::start_in(dir, "Aspen", &cas[1]).await;
         let delivery = again.handed("the task, again", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
         assert_eq!(delivery, task, "what the brain did not acknowledge is handed over again");

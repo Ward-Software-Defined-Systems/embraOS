@@ -433,7 +433,8 @@ impl Node {
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
-            node.begin(sealed, Vec::new(), stored.logs, &stored.acked, stored.taking_back.is_some())?;
+            let read = Sealed::read_kept(&sealed, node.parts.trust.as_ref()).map_err(|fault| fault.0)?;
+            node.begin(sealed, read, Vec::new(), stored.logs, &stored.acked, stored.taking_back.is_some())?;
             if let Some(run) = &mut node.run {
                 run.taken_back = stored.taking_back;
             }
@@ -532,8 +533,10 @@ impl Node {
     /// The epoch begins, or is taken up after a restart of the service, or
     /// is taken back after this machine's swarm directory was lost
     /// (`recovering`: the member reads its own log back before it writes).
-    fn begin(&mut self, sealed: SealedCharter, owed: Vec<Owed>, logs: Vec<Vec<Envelope>>, acked: &[EntryRef], recovering: bool) -> Result<(), String> {
-        let read = Sealed::read(&sealed, self.parts.trust.as_ref()).map_err(|fault| fault.0)?;
+    /// `read` is `sealed` as its caller read it: a charter that is handed
+    /// over by its leader's set, the one this machine's store kept as it
+    /// was kept ([`Sealed::read_kept`]).
+    fn begin(&mut self, sealed: SealedCharter, read: Sealed, owed: Vec<Owed>, logs: Vec<Vec<Envelope>>, acked: &[EntryRef], recovering: bool) -> Result<(), String> {
         let Some(index) = read.view.index_of(&self.me).filter(|index| read.is_member(*index)) else {
             return Err("this machine is no member of the epoch that is stored here".to_string());
         };
@@ -587,9 +590,9 @@ impl Node {
     fn take_back(&mut self, link: LinkId, fp: KeyFp, sealed: SealedCharter, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
         // The link is the lobby's until it is down.
         out.push(Do::LinkClose { link, reason: "a sealed charter was handed over".to_string() });
-        let Some(from) = self.taken_back_from(&fp, &sealed) else { return };
+        let Some((from, read)) = self.taken_back_from(&fp, &sealed) else { return };
         out.push(Do::SealAgain { sealed: sealed.clone(), from: from as u32 });
-        match self.begin(sealed, Vec::new(), Vec::new(), &[], true) {
+        match self.begin(sealed, read, Vec::new(), Vec::new(), &[], true) {
             Ok(()) => {
                 if let Some(run) = &mut self.run {
                     run.taken_back = Some(from as u32);
@@ -606,11 +609,13 @@ impl Node {
     }
 
     /// The member that handed this machine `sealed`, when the charter is
-    /// one this machine takes back (`take_back`).
+    /// one this machine takes back (`take_back`), and the charter as it
+    /// reads: with its leader's set where it says so, so a member that
+    /// hands it with an answer left out hands nothing.
     /// The lobby hands nothing over while this machine is in an epoch (its
     /// candidate links are the node's then), and closes a link that shows
     /// this machine's own key.
-    fn taken_back_from(&self, fp: &KeyFp, sealed: &SealedCharter) -> Option<usize> {
+    fn taken_back_from(&self, fp: &KeyFp, sealed: &SealedCharter) -> Option<(usize, Sealed)> {
         if self.named.len() != 6 || self.named == self.let_go {
             return None;
         }
@@ -620,7 +625,8 @@ impl Node {
             return None;
         }
         read.view.index_of(&self.me).filter(|me| read.is_member(*me))?;
-        read.view.index_of(fp).filter(|from| read.is_member(*from))
+        let from = read.view.index_of(fp).filter(|from| read.is_member(*from))?;
+        Some((from, read))
     }
 
     /// How long a member is absent before it is handed its charter back.
@@ -1078,9 +1084,9 @@ impl Node {
                 }
                 LobbyOut::Event(LobbyEvent::Dropped(why)) => self.note = why,
                 LobbyOut::Handed { link, fp, sealed } => self.take_back(link, fp, sealed, now, wall_ms, out),
-                LobbyOut::Sealed { sealed, owed } => {
+                LobbyOut::Sealed { sealed, read, owed } => {
                     out.push(Do::Seal(sealed.clone()));
-                    match self.begin(sealed, owed, Vec::new(), &[], false) {
+                    match self.begin(sealed, *read, owed, Vec::new(), &[], false) {
                         Ok(()) => {
                             self.note.clear();
                             out.push(Do::Trust);
@@ -2984,6 +2990,43 @@ mod tests {
         assert!(town.snapshot(2).this.unwrap().lost_epoch.is_empty());
         town.hand(0, 2, Some(sealed));
         assert!(town.node(2).member().is_none(), "an epoch put away is not taken back");
+    }
+
+    /// A machine's own store kept the sealed charter without its leader's
+    /// set, as a release before the set kept one: at the next start the
+    /// epoch is the machine's all the same. Handed over by a member, such
+    /// a charter is none, and neither is one with an answer left out: a
+    /// machine that takes its epoch back takes the charter as its leader
+    /// sealed it, and no epoch of fewer members.
+    #[test]
+    fn a_charter_kept_without_its_set_is_the_machines_epoch_and_one_handed_without_it_is_none() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let sealed = sealed_of(&town, 0);
+        assert!(sealed.set.is_some() && sealed.acceptances.len() == 3, "the town's charter is sealed as a set");
+
+        town.stop(1);
+        town.disks[1].sealed.as_mut().unwrap().set = None;
+        town.start(1);
+        town.run(3_000);
+        assert!(town.node(1).member().is_some() && town.phase(1) == town.phase(0), "the second machine is in its epoch still");
+        assert!(sealed_of(&town, 1).set.is_none());
+
+        let open = town.epoch_open(2);
+        town.lose(2);
+        town.name_epoch(2, &open);
+        let member_of = |acceptance: &crate::proto::Acceptance| crate::proto::AcceptanceBody::decode(acceptance.signed.as_slice()).unwrap().member;
+        let fewer = SealedCharter { acceptances: sealed.acceptances.iter().filter(|acceptance| member_of(acceptance) != 1).cloned().collect(), ..sealed.clone() };
+        assert_eq!(fewer.acceptances.len(), 2, "the leader's answer and the third machine's own: every one of them verifies");
+        for wrong in [fewer, SealedCharter { set: None, ..sealed.clone() }] {
+            town.hand(0, 2, Some(wrong));
+            assert!(town.node(2).member().is_none(), "no epoch of fewer members, and none without its leader's word");
+        }
+        town.hand(1, 2, None);
+        assert!(town.node(2).member().is_none(), "what the second machine's store kept is handed in vain");
+        town.hand(0, 2, None);
+        assert!(town.node(2).member().is_some_and(Member::is_recovering), "the charter as its leader sealed it is taken back");
+        assert_eq!(sealed_of(&town, 2), sealed);
     }
 
     /// An epoch the brain names and of which nothing is here can be let go

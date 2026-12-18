@@ -474,6 +474,7 @@ pub(crate) mod tests {
                 kinds: vec![wire::KindDecl { name: "challenge".into(), may_send: wire::Sender::Any as i32, expects_answer: true, max_bytes: 4096, meaning: "a finding is disputed".into(), ordinal: 1, by: 0 }],
             }),
             formed_wall_ms: 1_784_505_000_000,
+            sealed_as_a_set: true,
         }
     }
 

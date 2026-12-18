@@ -1175,6 +1175,7 @@ mod tests {
             turn_bound: 20,
             frame: Some(wire::Frame::default()),
             formed_wall_ms: 0,
+            sealed_as_a_set: true,
         };
         let mut snapshot = running(1);
         snapshot.seq = 60;
@@ -1266,6 +1267,7 @@ mod tests {
             turn_bound: 20,
             frame: Some(wire::Frame::default()),
             formed_wall_ms: 0,
+            sealed_as_a_set: true,
         };
         let mut snapshot = running(1);
         snapshot.seq = 60;

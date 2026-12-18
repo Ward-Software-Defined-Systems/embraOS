@@ -19,7 +19,7 @@ use crate::frame;
 use crate::id::{EpochId, KeyFp, StartId};
 use crate::log::Hash;
 use crate::proto::{Acceptance, AcceptanceBody, Charter, Clearance, KeyRecord, SealedCharter, Verdict};
-use crate::wire::CTX_ACCEPTANCE;
+use crate::wire::{CTX_ACCEPTANCE, CTX_SEALED_SET};
 
 pub const NAME_MAX_BYTES: usize = 64;
 pub const GOAL_MAX_BYTES: usize = 8 << 10;
@@ -61,7 +61,7 @@ pub fn instance_name_ok(name: &str) -> bool {
 
 /// A charter as it was read: its own bytes, which its hash is of, and what
 /// it says.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CharterView {
     pub bytes: Vec<u8>,
     pub sha256: Hash,
@@ -226,17 +226,62 @@ pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn 
 
 /// A sealed charter, verified: the charter, and each machine's answer by
 /// its number.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sealed {
     pub view: CharterView,
     pub answers: Vec<Option<Answer>>,
 }
 
+/// What an epoch's leader signs when it seals the charter: every answer
+/// the charter is sealed with, in the order of the machines' numbers. An
+/// answer names its charter and its machine's number, so the answers of
+/// one charter in that order are one message, and a sealed charter with
+/// an answer left out, added or changed is another.
+///
+/// `answers` are the ones a sealed charter carries, each read already
+/// ([`read_acceptance`]) and no two of one machine.
+pub fn set_message(answers: &[Acceptance]) -> Vec<u8> {
+    let member_of = |acceptance: &Acceptance| AcceptanceBody::decode(acceptance.signed.as_slice()).map_or(u32::MAX, |body| body.member);
+    let mut ordered: Vec<&Acceptance> = answers.iter().collect();
+    ordered.sort_by_key(|acceptance| member_of(acceptance));
+    let mut message = Vec::with_capacity(CTX_SEALED_SET.len() + ordered.len() * 32);
+    message.extend_from_slice(CTX_SEALED_SET);
+    for acceptance in ordered {
+        message.extend_from_slice(&Sha256::digest(&acceptance.signed));
+    }
+    message
+}
+
+/// What a sealed charter that does not carry its leader's set is refused
+/// with.
+pub const NOT_THE_SET: &str = "the answers it carries are not the set its leader sealed it with";
+
 impl Sealed {
     /// Reads a sealed charter: the charter, and every answer to it
     /// ([`read_acceptance`]: at the time the charter was formed, so the
     /// same charter reads the same at every start, whatever the clock).
+    ///
+    /// Where the charter says that it is sealed as a set, its answers are
+    /// the ones its leader signed when it sealed it: a certificate of the
+    /// leader's machine that had not ended when the charter was formed
+    /// (the leader's service may have started again since its own
+    /// answer), and its key's signature over [`set_message`]. A sealed
+    /// charter with an answer left out is then no charter with fewer
+    /// members, whoever hands it over.
     pub fn read(sealed: &SealedCharter, trust: &dyn Trust) -> Result<Self, CharterFault> {
+        Self::read_as(sealed, trust, false)
+    }
+
+    /// Reads the sealed charter this machine's own store kept. It was read
+    /// when it was taken. A release before the set was signed kept a
+    /// charter without the leader's signature, also one that says it is
+    /// sealed as a set: it is this machine's epoch all the same. A
+    /// signature that is there has to hold.
+    pub fn read_kept(sealed: &SealedCharter, trust: &dyn Trust) -> Result<Self, CharterFault> {
+        Self::read_as(sealed, trust, true)
+    }
+
+    fn read_as(sealed: &SealedCharter, trust: &dyn Trust, kept: bool) -> Result<Self, CharterFault> {
         let view = CharterView::read(&sealed.charter, trust)?;
         let mut answers: Vec<Option<Answer>> = vec![None; view.len()];
         for acceptance in &sealed.acceptances {
@@ -246,6 +291,17 @@ impl Sealed {
                 return fault(format!("{} answered twice", view.name(member)));
             }
             answers[member] = Some(answer);
+        }
+        if view.charter.sealed_as_a_set && !(kept && sealed.set.is_none()) {
+            let leader = &view.charter.members[view.leader_of(1)];
+            let formed_secs = view.charter.formed_wall_ms / 1000;
+            let signed = sealed.set.as_ref().is_some_and(|set| {
+                trust.chains_since(&set.leaf_certificate, &leader.ca_certificate, formed_secs)
+                    && trust.leaf_signed(&set.leaf_certificate, &set_message(&sealed.acceptances), &set.signature)
+            });
+            if !signed {
+                return fault(NOT_THE_SET);
+            }
         }
         let sealed = Self { view, answers };
         if !sealed.is_member(sealed.view.leader_of(1)) {
@@ -279,6 +335,8 @@ pub(crate) mod test_support {
     pub(crate) const NAMES: [&str; 3] = ["Embra", "Aspen", "Cerulean"];
 
     /// A charter of `names`, the first leading, in the fake trust's terms.
+    /// It says nothing of a set, as one a release before the set formed:
+    /// the tests that seal one by hand seal it without.
     pub(crate) fn charter_of(names: &[&str]) -> Charter {
         Charter {
             epoch_id: vec![3; 16],
@@ -300,6 +358,7 @@ pub(crate) mod test_support {
             turn_bound: 30,
             frame: Some(Frame::default()),
             formed_wall_ms: 1_784_505_600_000,
+            sealed_as_a_set: false,
         }
     }
 
@@ -454,13 +513,92 @@ mod tests {
         }
     }
 
+    /// A charter that says it is sealed as a set is read with the answers
+    /// its leader signed, and with no others: one left out, one added and
+    /// one changed are each another set. Read without the leader's word,
+    /// a sealed charter with an answer left out was the charter of an
+    /// epoch with fewer members, since every answer verifies by itself: a
+    /// machine that was handed one by a member that misbehaves held
+    /// another epoch than the others (the second look at the swarm,
+    /// 2026-12-17).
+    #[test]
+    fn a_charter_sealed_as_a_set_is_read_with_the_answers_its_leader_signed_and_with_no_others() {
+        use crate::proto::SealedSet;
+        let charter = Charter { sealed_as_a_set: true, ..charter_of(&["Embra", "Aspen", "Cerulean"]) };
+        let view = CharterView::read(&charter.encode_to_vec(), &FakeTrust).unwrap();
+        let answers = vec![answer_of(&view, 0, true, Verdict::Allow), answer_of(&view, 1, true, Verdict::Allow), answer_of(&view, 2, false, Verdict::Refuse)];
+        // The leader signs with the certificate of the start that seals the
+        // charter: here a later one than its own answer was signed with.
+        let leaders = fake::leaf("Embra", 41);
+        let set_by = |leaf: &[u8], over: &[Acceptance]| Some(SealedSet { leaf_certificate: leaf.to_vec(), signature: fake::sign(leaf, &set_message(over)) });
+        let members = |read: Result<Sealed, CharterFault>| read.map(|sealed| sealed.members().collect::<Vec<_>>()).map_err(|fault| fault.0);
+        let read = |acceptances: Vec<Acceptance>, set: Option<SealedSet>| members(Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances, set }, &FakeTrust));
+        let not_the_set = || Err(NOT_THE_SET.to_string());
+        let set = set_by(&leaders, &answers);
+        assert_eq!(read(answers.clone(), set.clone()), Ok(vec![0, 1]));
+        let turned: Vec<Acceptance> = answers.iter().rev().cloned().collect();
+        assert_eq!(read(turned.clone(), set.clone()), Ok(vec![0, 1]), "the same answers in another order are the same set");
+        assert_eq!(read(answers.clone(), set_by(&leaders, &turned)), Ok(vec![0, 1]), "and signed in another order");
+        // What is signed: the context of this signature and of no other,
+        // then the hash of what each machine signed as its answer, in the
+        // order of the machines' numbers.
+        let message = set_message(&turned);
+        assert!(message.starts_with(CTX_SEALED_SET) && message.len() == CTX_SEALED_SET.len() + 3 * 32);
+        let hashes = &message[CTX_SEALED_SET.len()..];
+        assert_eq!((&hashes[..32], &hashes[64..]), (&Sha256::digest(&answers[0].signed)[..], &Sha256::digest(&answers[2].signed)[..]));
+
+        // An answer left out: a member's, and a refusal.
+        for left_out in [1, 2] {
+            let mut fewer = answers.clone();
+            fewer.remove(left_out);
+            assert_eq!(read(fewer, set.clone()), not_the_set(), "without the answer of machine {left_out}");
+        }
+        // An answer added to what the leader sealed.
+        let two = vec![answers[0].clone(), answers[1].clone()];
+        assert_eq!(read(two.clone(), set_by(&leaders, &two)), Ok(vec![0, 1]));
+        assert_eq!(read(answers.clone(), set_by(&leaders, &two)), not_the_set(), "one more than the leader sealed");
+        // Another answer of the same machine in its place: Cerulean's
+        // refusal, and an acceptance it signed as well.
+        let mut changed = answers.clone();
+        changed[2] = answer_of(&view, 2, true, Verdict::Allow);
+        assert_eq!(read(changed.clone(), set.clone()), not_the_set(), "another answer of the third machine");
+        assert_eq!(read(changed.clone(), set_by(&leaders, &changed)), Ok(vec![0, 1, 2]), "which is another set");
+        // No word of the leader's, a word over something else, and the
+        // word of a member that is not the leader.
+        assert_eq!(read(answers.clone(), None), not_the_set());
+        assert_eq!(read(answers.clone(), Some(SealedSet { leaf_certificate: leaders.clone(), signature: fake::sign(&leaders, b"something else") })), not_the_set());
+        assert_eq!(read(answers.clone(), Some(SealedSet::default())), not_the_set());
+        assert_eq!(read(two.clone(), set_by(&fake::leaf("Aspen", 2), &two)), not_the_set(), "a member seals no set");
+        // What is wrong with an answer is said of the answer, as before.
+        let mut twice = answers.clone();
+        twice.push(answers[1].clone());
+        assert_eq!(read(twice.clone(), set_by(&leaders, &twice)), Err("Aspen answered twice".to_string()));
+
+        // What this machine's own store kept: a release before the set
+        // kept a charter without the leader's word, and it is the
+        // machine's epoch all the same. A word that is there has to hold.
+        let kept = |acceptances: Vec<Acceptance>, set: Option<SealedSet>| members(Sealed::read_kept(&SealedCharter { charter: view.bytes.clone(), acceptances, set }, &FakeTrust));
+        assert_eq!(kept(two.clone(), None), Ok(vec![0, 1]));
+        assert_eq!(kept(answers.clone(), set.clone()), Ok(vec![0, 1]));
+        assert_eq!(kept(two.clone(), set.clone()), not_the_set(), "kept with a word that is not over these answers");
+
+        // A charter that says nothing of a set is read as before it, and a
+        // word it carries is not looked at.
+        let before = CharterView::read(&charter_of(&["Embra", "Aspen", "Cerulean"]).encode_to_vec(), &FakeTrust).unwrap();
+        let theirs = vec![answer_of(&before, 0, true, Verdict::Allow), answer_of(&before, 2, true, Verdict::Allow)];
+        for set in [None, Some(SealedSet::default())] {
+            let read = members(Sealed::read(&SealedCharter { charter: before.bytes.clone(), acceptances: theirs.clone(), set }, &FakeTrust));
+            assert_eq!(read, Ok(vec![0, 2]));
+        }
+    }
+
     /// A sealed charter has its leader and one member more at the least.
     /// Whoever refused or did not answer is no member, and keeps its
     /// number.
     #[test]
     fn a_sealed_charter_has_its_leader_and_one_more_and_who_refused_is_no_member() {
         let view = view();
-        let seal = |answers: Vec<Acceptance>| Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: answers }, &FakeTrust);
+        let seal = |answers: Vec<Acceptance>| Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: answers, set: None }, &FakeTrust);
 
         let sealed = seal(vec![
             answer_of(&view, 0, true, Verdict::Allow),
@@ -519,6 +657,7 @@ mod tests {
             turn_bound: 12,
             frame: Some(Frame::default()),
             formed_wall_ms: NOW * 1000,
+            sealed_as_a_set: true,
         };
         let view = CharterView::read(&charter.encode_to_vec(), &X509).expect("a charter of two real machines");
 
@@ -574,6 +713,28 @@ mod tests {
             read_acceptance(&view, &answer_with(&view, made_later(&cas[0]), 1), &X509).unwrap_err().0,
             "Aspen's certificate does not chain to the CA key the charter names for it",
             "another machine's later certificate"
+        );
+
+        // The set, with real certificates: the leader's word is its
+        // machine's own, by a certificate that had not ended when the
+        // charter was formed. Its service may have started again since
+        // its answer: the certificate that seals is a later one.
+        use crate::proto::SealedSet;
+        let both = vec![answer_with(&view, cas[0].peer(), 0), answer_by(&cas[1], 1)];
+        let sealed_by = |(leaf, key): (Vec<u8>, rcgen::KeyPair)| {
+            let set = SealedSet { signature: sign(&key, &set_message(&both)), leaf_certificate: leaf };
+            Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: both.clone(), set: Some(set) }, &X509).map(|sealed| sealed.members().count()).map_err(|fault| fault.0)
+        };
+        assert_eq!(sealed_by(cas[0].peer()), Ok(2), "the leader's certificate");
+        assert_eq!(sealed_by(made_later(&cas[0])), Ok(2), "the leader's certificate of a later start");
+        assert_eq!(sealed_by(cas[1].peer()), Err(NOT_THE_SET.to_string()), "a member's certificate seals no set");
+        assert_eq!(sealed_by(cas[0].peer_dated((2026, 1, 1), (2026, 2, 1))), Err(NOT_THE_SET.to_string()), "a certificate of the leader's that had ended");
+        let (leaf, key) = cas[0].peer();
+        let over_one = SealedSet { signature: sign(&key, &set_message(&both[..1])), leaf_certificate: leaf };
+        assert_eq!(
+            Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances: both.clone(), set: Some(over_one) }, &X509).unwrap_err().0,
+            NOT_THE_SET,
+            "the leader's word over fewer answers"
         );
     }
 }

@@ -314,7 +314,7 @@ pub(crate) struct World {
 pub(crate) fn sealed_of(machines: usize) -> Sealed {
     let view = CharterView::read(&charter_of(&NAMES[..machines]).encode_to_vec(), &FakeTrust).unwrap();
     let acceptances = (0..machines).map(|member| answer_of(&view, member, true, Clearance::Allow)).collect();
-    Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances }, &FakeTrust).unwrap()
+    Sealed::read(&SealedCharter { charter: view.bytes.clone(), acceptances, set: None }, &FakeTrust).unwrap()
 }
 
 impl World {

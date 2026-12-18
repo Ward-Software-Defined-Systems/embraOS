@@ -1463,7 +1463,7 @@ mod tests {
         let (cmds, queue) = std::sync::mpsc::channel();
         let (inputs, mut arriving) = mpsc::channel(64);
         let thread = std::thread::spawn(move || store_thread(store, queue, inputs, Duration::from_millis(5)));
-        cmds.send(StoreCmd::Seal(SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new() })).unwrap();
+        cmds.send(StoreCmd::Seal(SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new(), set: None })).unwrap();
         for (author, seq, n) in [(0, 1, 1u8), (0, 2, 2), (1, 1, 3)] {
             cmds.send(StoreCmd::Append { author, seq, envelope: entry(n) }).unwrap();
         }

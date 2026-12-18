@@ -165,6 +165,7 @@ message Charter {
   uint32 turn_bound = 6;        // swarm turns an hour, per instance
   Frame frame = 7;              // version 0: the leader's draft
   uint64 formed_wall_ms = 8;
+  bool sealed_as_a_set = 9;     // its leader signs the answers it is sealed with (`SealedCharter.set`): sealed with other answers it is none
 }
 
 enum Verdict {
@@ -201,9 +202,16 @@ message AcceptanceBody {
   KeyRecord key = 5;
 }
 
+// The leader's word over the answers a charter is sealed with.
+message SealedSet {
+  bytes leaf_certificate = 1;   // the leader's certificate at the start of its service that sealed the charter
+  bytes signature = 2;          // its key's, over every answer in the order of the machines' numbers
+}
+
 message SealedCharter {
   bytes charter = 1;            // an encoded Charter: the bytes its hash is of
   repeated Acceptance acceptances = 2;
+  SealedSet set = 3;            // where the charter says `sealed_as_a_set`
 }
 
 // `gone`: a member finds the leaders of the terms up to `upto` unable, and
