@@ -1387,32 +1387,43 @@ mod tests {
         assert!(server.verify_server_cert(&outside.chain[0], &[], &elsewhere, &[], UnixTime::now()).is_err());
     }
 
-    /// Every config of the module names its provider; no code of the
+    /// Every config of the module names its provider; no file of the
     /// workspace builds one from the process's default or with tonic's TLS.
+    /// A file is read whole, its tests included: the look stopped at a
+    /// file's first `#[cfg(test)]`, and code that stands after one (a
+    /// helper kept for tests near a file's top, a module of tests in its
+    /// middle) was not read (the second look, 2026-12-17). The words are
+    /// put together here, so that this file holds none of them.
     #[test]
     fn no_config_is_built_without_naming_its_provider() {
+        let words: Vec<String> = ["Server", "Client"].iter().flat_map(|side| [format!("{side}TlsConfig"), format!("{side}Config::builder()")]).collect();
+        let named_in = |text: &str| -> Vec<String> { words.iter().filter(|word| text.contains(word.as_str())).cloned().collect() };
+        // The look finds a word wherever it stands in a file.
+        let after_tests = format!("fn a() {{}}\n\n#[cfg(test)]\nmod tests {{}}\n\nfn b() {{ let _ = tonic::transport::{}::new(); }}\n", words[0]);
+        assert_eq!(named_in(&after_tests), [words[0].clone()]);
+        assert_eq!(named_in(&format!("let config = rustls::{};", words[3])), [words[3].clone()]);
+        assert!(named_in("rustls::ServerConfig::builder_with_provider(provider())").is_empty());
+
         let code = include_str!("tls.rs");
         let code = code.split("#[cfg(any(test, feature = \"test-support\"))]").next().unwrap();
-        assert!(!code.contains("ServerConfig::builder()") && !code.contains("ClientConfig::builder()"));
         assert_eq!(code.matches("builder_with_provider(").count(), 4, "two configs and their two verifiers");
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();
+        let mut read = 0;
         for entry in std::fs::read_dir(&crates).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == "wardsondb" || name == "embra-web-ui" {
                 continue;
             }
             visit(&entry.path().join("src"), &mut |path, text| {
-                // A file's code, before its tests.
-                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-                for forbidden in ["ServerTlsConfig", "ClientTlsConfig", "ServerConfig::builder()", "ClientConfig::builder()"] {
-                    if code.contains(forbidden) {
-                        found.push(format!("{}: {forbidden}", path.display()));
-                    }
+                read += 1;
+                for word in named_in(text) {
+                    found.push(format!("{}: {word}", path.display()));
                 }
             });
         }
         assert!(found.is_empty(), "{found:#?}");
+        assert!(read > 200, "the workspace's files were read: {read}");
     }
 
     fn visit(dir: &std::path::Path, check: &mut dyn FnMut(&std::path::Path, &str)) {

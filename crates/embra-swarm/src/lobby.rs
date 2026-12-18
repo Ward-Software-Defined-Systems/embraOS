@@ -17,7 +17,7 @@
 //! back what is to be done. A machine takes an invitation from a machine
 //! it does not know only while its operator opened it to one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message as _;
 
@@ -539,6 +539,9 @@ pub struct Lobby {
     draft: Option<Draft>,
     invited: Option<Invited>,
     next_token: u64,
+    /// The epochs this machine held before and put away, by their ids: a
+    /// charter that names one of them is refused ([`Self::held_before`]).
+    put_away: BTreeSet<Vec<u8>>,
 }
 
 fn frame_of(frame: link_frame::Frame) -> LinkFrame {
@@ -575,6 +578,7 @@ impl Lobby {
             draft: None,
             invited: None,
             next_token: 1,
+            put_away: BTreeSet::new(),
         })
     }
 
@@ -595,6 +599,13 @@ impl Lobby {
 
     pub fn knows(&self, fp: &KeyFp) -> bool {
         self.known.contains_key(fp)
+    }
+
+    /// An epoch this machine held and put away, by its id: no charter that
+    /// names it is taken from here on. The node says each one it knows of,
+    /// at its start and when one is put away.
+    pub fn held_before(&mut self, epoch: Vec<u8>) {
+        self.put_away.insert(epoch);
     }
 
     pub fn phase(&self) -> LobbyPhase {
@@ -692,6 +703,10 @@ impl Lobby {
         }
         let places = vec![None; invited.len()];
         let epoch = EpochId(self.random());
+        if self.put_away.contains(epoch.0.as_slice()) {
+            // No epoch begins in the place of one that was put away here.
+            return Err("the id drawn for the epoch is one this machine held before: nothing is formed".to_string());
+        }
         self.draft = Some(Draft { epoch, name: form.name, goal: form.goal, bound: form.bound, frame: form.frame, invited, charter: None, places, own: None, judgment: None });
         self.call_who_is_due(now, out);
         for row in self.rows() {
@@ -1370,6 +1385,10 @@ impl Lobby {
                 Err("it is of another epoch than the invitation".to_string())
             } else if !sealed_mine {
                 Err("it carries another soul's seal at this machine's place".to_string())
+            } else if self.put_away.contains(view.epoch.0.as_slice()) {
+                // The id is its inviter's to draw, and one this machine
+                // held before would begin an epoch in the place of that one.
+                Err("it names an epoch this machine held before and put away".to_string())
             } else {
                 Ok(view)
             }
@@ -2232,6 +2251,45 @@ mod tests {
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "the invited machine ended it");
         assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if *why == said)), "{:?}", room.events[1].last());
         assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why.contains("its pairing was begun 3 times"))), "and its inviter is told why: {:?}", room.events[0].last());
+    }
+
+    /// A charter that names an epoch this machine held before and put away
+    /// is refused where it is proposed. An epoch's id is drawn by the
+    /// machine that forms it, and nothing looked whether the invited
+    /// machine had seen it: accepted, the charter began an epoch in the
+    /// directory of the one that was put away (the second look at the
+    /// swarm, 2026-12-17).
+    #[test]
+    fn a_charter_that_names_an_epoch_this_machine_put_away_is_refused() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        let id = room.lobbies[0].draft.as_ref().expect("an epoch is being formed").epoch.0.to_vec();
+        room.lobbies[1].held_before(id);
+        room.confirm_both(0, 1);
+        let why = "its charter is not one this machine can take: it names an epoch this machine held before and put away";
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(said) if said == why)), "{:?}", room.events[1]);
+        assert!(room.lobbies[1].charter().is_none(), "no charter is before the invited machine's soul");
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "and it is invited to nothing");
+        let row = room.row(0, 1);
+        assert_eq!(row.standing, Standing::Failed);
+        assert!(row.why.ends_with(why), "its inviter is told why: {}", row.why);
+
+        // An epoch it never held is taken as before.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.lobbies[1].held_before(vec![0x5a; 16]);
+        room.confirm_both(0, 1);
+        assert!(room.lobbies[1].charter().is_some());
+
+        // The machine that forms draws the id, and forms nothing under one it held.
+        let drawn = room.lobbies[0].draft.as_ref().unwrap().epoch.0.to_vec();
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.lobbies[0].held_before(drawn);
+        assert_eq!(room.form(&[1]).unwrap_err(), "the id drawn for the epoch is one this machine held before: nothing is formed");
+        assert_eq!(room.lobbies[0].phase(), LobbyPhase::Idle);
     }
 
     /// A soul that refuses declines: the machine is told and is no member.

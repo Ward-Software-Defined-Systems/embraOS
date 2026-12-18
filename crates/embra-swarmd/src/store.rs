@@ -245,6 +245,10 @@ impl Store {
 
     /// The epoch begins: its sealed charter is this machine's epoch from
     /// here on, and what was kept of forming it is not needed any more.
+    /// An epoch begins once in its directory: one that was here before (it
+    /// was put away) is not written over by another charter under its id,
+    /// whose entries would go behind the old ones in the same files. The
+    /// same sealed charter again is no second beginning.
     pub fn seal(&mut self, sealed: &SealedCharter) -> Result<(), StoreError> {
         let charter = Charter::decode(sealed.charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("a charter that does not read: {e}")))?;
         if charter.epoch_id.len() != 16 || !(1..=MEMBERS_MAX).contains(&charter.members.len()) {
@@ -252,6 +256,9 @@ impl Store {
         }
         let name = hex(&charter.epoch_id);
         let dir = self.root.join(&name);
+        if fs::read(dir.join("charter")).is_ok_and(|held| held != sealed.encode_to_vec()) {
+            return Err(StoreError::Corrupt(format!("the epoch {name} was here before, with another charter: no epoch begins in its place")));
+        }
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("log"))?;
         write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
         write_whole(&self.root.join("current"), format!("{name}\n").as_bytes())?;
@@ -342,18 +349,30 @@ impl Store {
         Ok(())
     }
 
-    /// The brain took an entry.
+    /// The brain took an entry. The inbox is whole records, each added at
+    /// its end.
     pub fn acked(&mut self, at: EntryRef) -> Result<(), StoreError> {
         let Some(dir) = &self.epoch else { return Ok(()) };
         let file = match &mut self.inbox {
             Some(file) => file,
             None => self.inbox.insert(OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("inbox"))?),
         };
+        // What lies past the last whole record is no record: one that was
+        // cut off as the machine stopped, or as DATA was full. It is cut
+        // first, or every record after it is read at the wrong place.
+        let len = file.metadata()?.len();
+        let whole = len - len % ACK_LEN as u64;
+        if len != whole {
+            file.set_len(whole)?;
+        }
         let mut record = [0u8; ACK_LEN];
         record[..4].copy_from_slice(&at.author.to_le_bytes());
         record[4..].copy_from_slice(&at.seq.to_le_bytes());
-        file.write_all(&record)?;
-        file.sync_data()?;
+        if let Err(e) = file.write_all(&record).and_then(|()| file.sync_data()) {
+            // A cut that fails too is made before the next record.
+            let _ = file.set_len(whole).and_then(|()| file.sync_data());
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -540,6 +559,73 @@ mod tests {
         assert_eq!((stored.sealed.as_ref(), stored.taking_back), (Some(&sealed), None), "the machine's own epoch");
         assert!(store.seal_again(&sealed, 2).is_err(), "its directory is here: it is not written over");
         assert_eq!(fs::read_to_string(root.join("current")).unwrap(), format!("{}\n", "be".repeat(16)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An epoch begins once in its directory. One that was here before (it
+    /// was put away) is never written over by a charter that names its id
+    /// again: the charter was replaced, the new epoch's entries went behind
+    /// the old ones in the same files, what the brain had acknowledged of
+    /// the old epoch was read as the new one's, and at a later start every
+    /// log read as empty (the second look at the swarm, 2026-12-17). The
+    /// same sealed charter again is no second beginning.
+    #[test]
+    fn an_epoch_does_not_begin_in_the_directory_of_one_that_was_here_before() {
+        let root = scratch("begins-once");
+        let (mut store, _) = Store::open(&root).unwrap();
+        let first = sealed_of(0x44, 2);
+        store.seal(&first).unwrap();
+        store.seal(&first).expect("the same sealed charter again");
+        store.append(0, 1, &entry(1, 100)).unwrap();
+        store.acked(EntryRef { author: 0, seq: 1 }).unwrap();
+        store.close().unwrap();
+
+        // Another charter under the same id, as a machine that formed the first can write one.
+        let mut again = Charter::decode(first.charter.as_slice()).unwrap();
+        again.name = "another".into();
+        let again = SealedCharter { charter: again.encode_to_vec(), acceptances: Vec::new() };
+        let refused = store.seal(&again).expect_err("an epoch that was here before");
+        assert!(refused.to_string().contains("was here before"), "{refused}");
+        assert!(!root.join("current").exists(), "no epoch is begun");
+        let dir = root.join("44".repeat(16));
+        assert_eq!(fs::read(dir.join("charter")).unwrap(), first.encode_to_vec(), "its charter is as it was");
+        drop(store);
+        let (_, stored) = Store::open(&root).unwrap();
+        assert_eq!((stored.sealed, stored.put_away), (None, vec![vec![0x44; 16]]), "and it is put away, as before");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The inbox is whole records. A last one that was cut off (the machine
+    /// stopped, or DATA was full as it was written) is no record: it is cut
+    /// away before the next one is written, as a log's is. It was left
+    /// there, and every record after it was read at the wrong place: what
+    /// the brain took from then on was handed to it again at each later
+    /// start (the second look at the swarm, 2026-12-17).
+    #[test]
+    fn an_acknowledgement_that_was_cut_off_is_cut_away_before_the_next_is_written() {
+        let root = scratch("inbox-cut");
+        let (mut store, _) = Store::open(&root).unwrap();
+        store.seal(&sealed_of(0x77, 2)).unwrap();
+        store.acked(EntryRef { author: 1, seq: 1 }).unwrap();
+        drop(store);
+        let inbox = root.join("77".repeat(16)).join("inbox");
+        let cut_off = |inbox: &std::path::Path| {
+            let mut bytes = fs::read(inbox).unwrap();
+            bytes.extend_from_slice(&[1, 0, 0, 0, 2]); // the first five bytes of a record
+            fs::write(inbox, &bytes).unwrap();
+        };
+        // Cut off as the machine stopped: the next start reads the whole records.
+        cut_off(&inbox);
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert_eq!(stored.acked, [EntryRef { author: 1, seq: 1 }]);
+        store.acked(EntryRef { author: 1, seq: 2 }).unwrap();
+        assert_eq!(fs::metadata(&inbox).unwrap().len(), 24, "two records, and nothing of the one that was cut off");
+        // Cut off while the service runs (a write that failed midway).
+        cut_off(&inbox);
+        store.acked(EntryRef { author: 0, seq: 7 }).unwrap();
+        drop(store);
+        let (_, stored) = Store::open(&root).unwrap();
+        assert_eq!(stored.acked, [EntryRef { author: 1, seq: 1 }, EntryRef { author: 1, seq: 2 }, EntryRef { author: 0, seq: 7 }]);
         let _ = fs::remove_dir_all(&root);
     }
 

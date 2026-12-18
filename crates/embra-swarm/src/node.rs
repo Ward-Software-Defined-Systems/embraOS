@@ -325,8 +325,13 @@ impl Node {
     /// are never written anywhere.
     pub fn new(machine: Machine, start: StartId, bus_seed: [u8; 32], mut parts: Parts, stored: Stored, now: Time, wall_ms: u64) -> Result<(Self, Vec<Do>), String> {
         let bus = BusKey::from_seed(&bus_seed);
-        let lobby = Lobby::new(machine.clone(), start, bus.public().to_vec(), Box::new(parts.trust.clone()), Box::new(parts.leaf.clone()), (parts.entropy)())
+        let mut lobby = Lobby::new(machine.clone(), start, bus.public().to_vec(), Box::new(parts.trust.clone()), Box::new(parts.leaf.clone()), (parts.entropy)())
             .ok_or("this machine's CA certificate does not read")?;
+        // No charter that names an epoch this machine put away is taken:
+        // its directory is here, and no epoch begins in its place.
+        for epoch in &stored.put_away {
+            lobby.held_before(epoch.clone());
+        }
         let me = lobby.me();
         let mut node = Self {
             machine,
@@ -1213,6 +1218,7 @@ impl Node {
                         out.push(Do::LinkClose { link, reason: "the epoch was put away".to_string() });
                     }
                     self.put_away.insert(run.member.epoch().0.to_vec());
+                    self.lobby.held_before(run.member.epoch().0.to_vec());
                     self.run = None;
                     self.reach_kept.clear();
                     out.push(Do::Closed);
@@ -3072,6 +3078,74 @@ mod tests {
         town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
         let rows = town.snapshot(0).invitations;
         assert_eq!((rows.len(), InviteStanding::try_from(rows[0].standing)), (1, Ok(InviteStanding::Proposed)), "paired with no code, and the charter is proposed");
+    }
+
+    /// The node says each epoch it put away to its lobby: what the store
+    /// read at this start, and one the operator puts away while it runs. A
+    /// charter that names such an epoch is refused where it is proposed, so
+    /// that no epoch begins in the directory of one that was here before
+    /// (the second look at the swarm, 2026-12-17). The simulated town draws
+    /// its random bytes from the machine and the number of its start, so a
+    /// machine that starts as it first did draws its first epoch's id again.
+    #[test]
+    fn an_epoch_that_was_put_away_is_begun_again_by_no_charter() {
+        let refusal = "its charter is not one this machine can take: it names an epoch this machine held before and put away";
+        let ended_and_put_away = || {
+            let mut town = Town::formed(2);
+            town.run(4_000);
+            let id = Sealed::read(town.disks[1].sealed.as_ref().unwrap(), &FakeTrust).unwrap().view.epoch.0.to_vec();
+            town.control(0, Control::Void("enough".into())).unwrap();
+            town.run(1_000);
+            for machine in 0..2 {
+                town.control(machine, Control::Dismiss(true)).unwrap();
+            }
+            assert_eq!(town.disks[1].put_away, std::slice::from_ref(&id));
+            (town, id)
+        };
+        // The first machine starts as it first did, on a directory that holds nothing, and forms again.
+        let forms_again = |town: &mut Town| {
+            town.stop(0);
+            town.disks[0] = Disk::default();
+            town.starts[0] = 0;
+            town.start(0);
+            town.run(BEACON_EVERY_MS);
+            town.control(1, Control::Open(true)).unwrap();
+            let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+            town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the three archives and say where they disagree.".into(), bound: 12, frame: None, invite })).unwrap();
+            let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+            let _ = town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true }));
+            let _ = town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true }));
+            town.run(1_000);
+        };
+
+        // Put away while the service runs: the operator's dismissal says it.
+        let (mut town, id) = ended_and_put_away();
+        forms_again(&mut town);
+        let rows = town.snapshot(0).invitations;
+        assert_eq!(InviteStanding::try_from(rows[0].standing), Ok(InviteStanding::Failed), "{:?}", rows[0]);
+        assert!(rows[0].why.ends_with(refusal), "{}", rows[0].why);
+        assert_eq!(town.phase(1), Phase::Idle);
+        assert!(town.disks[1].sealed.is_none() && town.disks[1].put_away == [id.clone()], "nothing of it is written");
+
+        // Put away before this start: the store's record says it.
+        let (mut town, id) = ended_and_put_away();
+        town.stop(1);
+        town.start(1);
+        forms_again(&mut town);
+        let rows = town.snapshot(0).invitations;
+        assert_eq!(InviteStanding::try_from(rows[0].standing), Ok(InviteStanding::Failed), "{:?}", rows[0]);
+        assert!(rows[0].why.ends_with(refusal), "{}", rows[0].why);
+        assert!(town.disks[1].sealed.is_none() && town.disks[1].put_away == [id]);
+
+        // The machine that formed it holds it too, and forms nothing under its id.
+        let (mut town, _) = ended_and_put_away();
+        town.stop(0);
+        town.starts[0] = 0;
+        town.start(0);
+        town.run(BEACON_EVERY_MS);
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        let form = FormEpoch { name: "atlas".into(), goal: "Again.".into(), bound: 6, frame: None, invite };
+        assert_eq!(town.control(0, Control::Form(form)).unwrap_err(), "the id drawn for the epoch is one this machine held before: nothing is formed");
     }
 
     /// The sealed charter names the members, the goal and what each soul

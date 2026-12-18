@@ -31,8 +31,12 @@ pub enum ChainError {
     /// both, at the time asked. The reason is the verifier's for the last
     /// pin it tried.
     NotVerified(String),
-    /// It chains to the last pin tried, and is not good at the time asked:
-    /// it ended, or has not begun, by the verifier's clock.
+    /// It chains to a pinned key, and is not good at the time asked: it
+    /// ended, or has not begun, by the verifier's clock. Said only of a
+    /// certificate that verifies to a pin at a time inside its own dates:
+    /// the verifier looks at a certificate's dates before it looks for who
+    /// issued it, so its own word for the dates is said of any certificate,
+    /// whoever signed it.
     Dates(String),
 }
 
@@ -108,17 +112,30 @@ pub fn verify(leaf: &[u8], intermediates: &[&[u8]], pins: &[Pin], wall_secs: u64
     let parsed = EndEntityCert::try_from(&der).map_err(|e| ChainError::NotACertificate(format!("{e:?}")))?;
     let intermediates: Vec<CertificateDer<'_>> = intermediates.iter().map(|der| CertificateDer::from(*der)).collect();
     let mut last = String::from("no machine is admitted");
-    let mut dates = false;
+    let mut dates = None;
     for (index, pin) in pins.iter().enumerate() {
         match verifies(&parsed, &intermediates, &pin.anchor, wall_secs) {
             Ok(()) => return Ok(index),
             Err(e) => {
-                dates = matches!(e, webpki::Error::CertExpired { .. } | webpki::Error::CertNotValidYet { .. });
+                // A time inside the certificate's own dates, when its dates
+                // are what the verifier names: read at that time it chains
+                // to this pin, or its dates are not why it is refused.
+                let inside = match &e {
+                    webpki::Error::CertExpired { not_after, .. } => Some(not_after.as_secs().saturating_sub(1)),
+                    webpki::Error::CertNotValidYet { not_before, .. } => Some(not_before.as_secs()),
+                    _ => None,
+                };
                 last = format!("{e:?}");
+                if inside.is_some_and(|inside| verifies(&parsed, &intermediates, &pin.anchor, inside).is_ok()) {
+                    dates = Some(last.clone());
+                }
             }
         }
     }
-    Err(if dates { ChainError::Dates(last) } else { ChainError::NotVerified(last) })
+    Err(match dates {
+        Some(why) => ChainError::Dates(why),
+        None => ChainError::NotVerified(last),
+    })
 }
 
 /// A machine that is not admitted yet shows its certificate and its CA's.
@@ -463,6 +480,24 @@ mod tests {
             assert!(why.contains("Expired") || why.contains("NotValidYet"), "{what}: {why}");
         }
         assert_eq!(verify(&ended, &[], &pins, NOW - 190 * 86_400), Ok(0), "good by a clock inside its dates");
+
+        // A certificate of another machine's CA whose dates do not hold is
+        // one that chains to no admitted key, and its dates are not why.
+        // The verifier looks at the dates before it looks for the issuer,
+        // so its word was "dates" for any such certificate: whatever
+        // answered at a member's place with a certificate not yet good made
+        // that member's row say that one of the two clocks is off (the
+        // second look at the swarm, 2026-12-17).
+        let other = Ca::new(&["localhost"]);
+        let (theirs_ended, _key) = other.leaf_dated(&[ServerAuth, ClientAuth], &["localhost"], (2026, 1, 1), (2026, 2, 1));
+        let (theirs_to_come, _key) = other.leaf_dated(&[ServerAuth, ClientAuth], &["localhost"], (2027, 1, 1), (2028, 1, 1));
+        for (leaf, what) in [(&theirs_ended, "ended"), (&theirs_to_come, "not begun")] {
+            assert!(matches!(verify(leaf, &[], &pins, NOW), Err(ChainError::NotVerified(_))), "{what}: {:?}", verify(leaf, &[], &pins, NOW));
+        }
+        // Among several pins, the one it chains to is found whatever the order.
+        let both = [Pin::of(&other.der()).unwrap(), Pin::of(&ca.der()).unwrap()];
+        assert!(matches!(verify(&ended, &[], &both, NOW), Err(ChainError::Dates(_))));
+        assert!(matches!(verify(&theirs_to_come, &[], &both, NOW), Err(ChainError::Dates(_))));
     }
 
     /// Every embraOS CA has the same subject, so the pins of an epoch's

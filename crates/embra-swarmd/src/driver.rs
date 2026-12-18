@@ -323,7 +323,8 @@ struct Driver {
     stored: Option<Stored>,
     listener: Option<TcpListener>,
     leaf: Option<Arc<Leaf>>,
-    leaf_ends: Option<i64>,
+    /// This start's certificate as each tick looks at it.
+    leaf_watch: LeafWatch,
     tls: Option<Arc<Tls>>,
     hello: Option<BrainHello>,
     node: Option<Node>,
@@ -813,7 +814,7 @@ impl Driver {
             Input::Leaf(leaf, ends) => {
                 self.tls = Some(Arc::new(Tls::new(leaf.clone())));
                 self.leaf = Some(leaf);
-                self.leaf_ends = ends;
+                self.leaf_watch = LeafWatch { ends, seen: None };
                 self.take_calls();
                 self.make_the_node_when_it_can_be();
             }
@@ -836,19 +837,74 @@ impl Driver {
     }
 
     /// Whether the service goes on: it stops, to be started with a new
-    /// certificate, when this start's ends within the month.
+    /// certificate, when this start's ends within the month, or is not
+    /// good at the time a clock that was set shows ([`stops_for`]).
     fn tick(&mut self) -> bool {
         self.with_node(|node, now, wall, outs| node.tick(now, wall, outs));
         if self.brain_gone.is_some_and(|since| since.elapsed() >= Duration::from_millis(AWAY_AFTER_MS)) {
             self.brain_gone = None;
             self.with_node(|node, now, wall, outs| node.brain(None, now, wall, outs));
         }
-        let ends_soon = self.leaf_ends.is_some_and(|ends| ends - (wall_ms() / 1000) as i64 <= trust::RENEW_BEFORE_SECS);
-        if ends_soon {
-            tracing::info!("this start's certificate ends within thirty days: the service stops, and is started with a new one");
+        let Some(leaf) = &self.leaf else { return true };
+        let why = self.leaf_watch.look((wall_ms() / 1000) as i64, Instant::now(), |at| good_at(leaf, at));
+        if let Some(why) = why {
+            tracing::info!("{why}: the service stops, and is started with a new one");
         }
-        !ends_soon
+        why.is_none()
     }
+}
+
+/// This start's certificate as the ticks look at it: its end as trustd
+/// said it, and the wall clock at the last look with the steady one then,
+/// which is where a clock that was set shows. Nothing is seen until the
+/// certificate was looked at once.
+#[derive(Default)]
+struct LeafWatch {
+    ends: Option<i64>,
+    seen: Option<(i64, Instant)>,
+}
+
+impl LeafWatch {
+    /// One look, at the wall clock `wall` and the steady clock `now`:
+    /// why the service stops, if it does ([`stops_for`]).
+    fn look(&mut self, wall: i64, now: Instant, good_at: impl FnOnce(i64) -> bool) -> Option<&'static str> {
+        let expected = self.seen.map(|(seen, at)| seen.saturating_add(now.saturating_duration_since(at).as_secs() as i64));
+        self.seen = Some((wall, now));
+        stops_for(self.ends, wall, expected, good_at)
+    }
+}
+
+/// How far the wall clock may move against the steady one between two
+/// ticks before it counts as set: a slew is far below it, a step that
+/// matters to a certificate's dates far above (the web console's figure).
+const CLOCK_SET_BEYOND_SECS: i64 = 60;
+
+/// Why the service stops to be started with a new certificate, if it does.
+/// This start's ends within thirty days; or the clock was set since the
+/// last look (or the certificate has not been looked at yet) and the
+/// certificate is not good at the time the clock shows now. trustd dates a
+/// certificate from an hour before it makes it: a clock that is set back
+/// further than that (a hardware clock that ran ahead, and the time
+/// servers' answer once the service runs) leaves a certificate that has
+/// not begun, which every link refuses for its dates, at both ends, until
+/// the clock reaches it. `ends` is trustd's word: a certificate the
+/// service was given at its start is the same at the next one, and nothing
+/// is asked of it.
+fn stops_for(ends: Option<i64>, wall: i64, expected: Option<i64>, good_at: impl FnOnce(i64) -> bool) -> Option<&'static str> {
+    let ends = ends?;
+    if ends - wall <= trust::RENEW_BEFORE_SECS {
+        return Some("this start's certificate ends within thirty days");
+    }
+    let set = expected.is_none_or(|expected| (wall - expected).abs() > CLOCK_SET_BEYOND_SECS);
+    (set && !good_at(wall)).then_some("this start's certificate is not good at the time this machine's clock shows, which was set")
+}
+
+/// Whether a certificate is good at `wall`, by the verifier the links ask
+/// and under its own CA: only its dates are asked about here.
+fn good_at(leaf: &Leaf, wall: i64) -> bool {
+    use embra_swarm::chain::LeafKey as _;
+    let Ok(pin) = chain::Pin::of(leaf.ca_certificate()) else { return true };
+    !matches!(chain::verify(leaf.certificate(), &[], &[pin], wall.max(0) as u64), Err(chain::ChainError::Dates(_)))
 }
 
 /// What the service is run with: its flags, the socket it takes calls on,
@@ -901,7 +957,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         stored: Some(stored),
         listener: Some(links),
         leaf: None,
-        leaf_ends: None,
+        leaf_watch: LeafWatch::default(),
         tls: None,
         hello: None,
         node: None,
@@ -1125,6 +1181,63 @@ mod tests {
         assert_eq!(not_a_name.unwrap_err(), "two words.local is no name under .local");
     }
     use super::*;
+
+    /// The service stops, to be started with a new certificate, when this
+    /// start's ends within thirty days, and when the clock was set to a
+    /// time its certificate is not good at. Only the end was looked at: a
+    /// certificate made while the clock ran ahead had not begun once the
+    /// clock was set right, and every link refused it for its dates until
+    /// the clock reached it (the second look at the swarm, 2026-12-17). A
+    /// clock that is set to a time inside its dates stops nothing, a clock
+    /// that was not set is not asked about, and a certificate the service
+    /// was given at its start is left alone.
+    #[test]
+    fn the_service_stops_for_a_certificate_that_is_not_good_once_the_clock_was_set() {
+        use crate::tls::test_support::Ca;
+        const DAY: i64 = 86_400;
+        let ca = Ca::new("orrery");
+        // Good from 2027-01-01 to 2028-01-01: made by a clock that ran ahead.
+        let leaf = ca.peer_dated((2027, 1, 1), (2028, 1, 1));
+        let (begins, ends) = (1_798_761_600, 1_830_297_600);
+        assert!(good_at(&leaf, begins) && good_at(&leaf, ends - 1) && !good_at(&leaf, begins - 1) && !good_at(&leaf, ends + 1));
+        let at = |wall: i64, expected: Option<i64>| stops_for(Some(ends), wall, expected, |at| good_at(&leaf, at));
+        let not_good = Some("this start's certificate is not good at the time this machine's clock shows, which was set");
+
+        let inside = begins + 100 * DAY;
+        assert_eq!(at(inside, Some(inside)), None, "the clock runs, and the certificate is good");
+        assert_eq!(at(inside, Some(inside + 3 * 3_600)), None, "set back, to a time inside its dates");
+        assert_eq!(at(begins - 3 * 3_600, Some(inside)), not_good, "set back to before it begins");
+        assert_eq!(at(begins - 3 * 3_600, None), not_good, "looked at for the first time: the clock was set before it came");
+        assert_eq!(at(begins - 30, Some(begins - 30 + CLOCK_SET_BEYOND_SECS + 1)), not_good, "a step of a minute and a second is one");
+        assert_eq!(at(ends - 20 * DAY, Some(ends - 20 * DAY)), Some("this start's certificate ends within thirty days"));
+        assert_eq!(at(ends + DAY, Some(inside)), Some("this start's certificate ends within thirty days"), "set past its end");
+        // A clock that was not set is not asked about, whatever the certificate.
+        assert_eq!(stops_for(Some(ends), inside, Some(inside + CLOCK_SET_BEYOND_SECS), |_| panic!("not asked")), None);
+        // A certificate the service was given is the same at the next start.
+        assert_eq!(stops_for(None, begins - DAY, None, |_| panic!("not asked")), None);
+        // Another reason a verifier has (no usage of a swarm's) is not its dates.
+        let servers = ca.leaf(&[rcgen::ExtendedKeyUsagePurpose::ServerAuth]);
+        assert!(good_at(&servers, crate::tls::test_support::now_secs() as i64));
+
+        // The ticks' looks: the first asks, a clock that runs is not asked
+        // about, and a step shows against the steady clock at the next look.
+        let good = |at: i64| good_at(&leaf, at);
+        let start = Instant::now();
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        let mut watch = LeafWatch { ends: Some(ends), seen: None };
+        assert_eq!(watch.look(begins - DAY, after(0), good), not_good, "the first look asks");
+        let mut watch = LeafWatch { ends: Some(ends), seen: None };
+        assert_eq!(watch.look(inside, after(0), good), None);
+        assert_eq!(watch.look(inside + 10, after(10), |_| panic!("the clock ran: not asked")), None);
+        assert_eq!(watch.look(inside + 3_600, after(3_610), |_| panic!("an hour, as the steady clock says: not asked")), None);
+        assert_eq!(watch.look(begins - 7_200, after(3_611), good), not_good, "set back to before it begins, at the next look");
+        assert_eq!(watch.look(begins - 7_199, after(3_612), |_| panic!("the step was seen once")), None);
+        // A certificate that arrives is looked at anew, and one that was given is never asked about.
+        assert!(LeafWatch::default().look(begins - DAY, after(0), |_| panic!("not asked")).is_none());
+        let source = include_str!("driver.rs");
+        assert!(source.contains("self.leaf_watch = LeafWatch { ends, seen: None };"), "a certificate that arrives has not been looked at");
+        assert!(source.contains("self.leaf_watch.look((wall_ms() / 1000) as i64, Instant::now(), |at| good_at(leaf, at));"), "and every tick looks");
+    }
 
     fn link_local(last: u16, card: u32) -> Endpoint {
         let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x200, 0x5eff, 0xfe00, 0x5300 + last);
