@@ -130,20 +130,50 @@ Behavior changes an existing client could observe, most significant first.
   change before it, signed with the stream's Ed25519 key, and committed in
   the batch that writes the document and its index entries. A document
   carries the version that last wrote it (`_origin`, `_oseq`), and a change
-  names the version it was written over. `GET
-  /{collection}/replication/changes` reads the journal a page at a time;
-  `POST /{collection}/replication/apply` applies another database's changes
-  idempotently, answering each as `applied`, `same`, `conflict` (journaled,
-  recorded, the local document kept), `unadmitted` or `forked` (its origin
-  wrote two histories: the stream is followed no further); a gap or a
-  change that does not verify stops the batch. A write to a replicated
+  names the version it was written over. A write to a replicated
   collection is answered after the engine synced it to the disk, and the
   journal is served only as far as it is synced. Without the flag every
   replication route answers `404 REPLICATION_OFF`, and a collection that
-  was replicated takes no write. This version records conflicts without
-  resolving them, does not cut the journal, takes no TTL policy on a
-  replicated collection, and leaves carrying the changes between
-  databases to the client.
+  was replicated takes no write.
+  - **Applying** another database's changes is idempotent, and answers
+    each as `applied`, `same`, `conflict` (journaled, recorded, the local
+    document kept), `unadmitted`, `forked` (its origin wrote two histories:
+    the stream is followed no further) or `outside` (the collection waits
+    for a seal that does not name the change); a gap or a change that does
+    not verify stops the batch.
+  - **Peers and the replication port** (`--replication-bind`,
+    `--replication-port`, `--replication-cert`, `--replication-key`,
+    `--replication-client-cert`, `--replication-client-key`;
+    `/_replication/peers`). Databases that are each other's peers
+    replicate by themselves: each serves its journals over TLS 1.3 to the
+    peers it was told to serve, and a puller for each peer and collection
+    it was told to read asks for what comes after the place it read to,
+    waits at the peer for more and applies it. A peer is known by a
+    certificate: it shows that one, or one issued under it. No name is
+    looked at, a caller that is no peer does not get past the handshake,
+    and a peer is not told of a collection it was not given. Nothing is
+    written through the port.
+  - **Append-only collections** (`"append_only": true` when a collection is
+    enabled): every change is a new document of its own stream, whose id
+    begins with the stream's name; a replace, a partial update and a delete
+    are `409 APPEND_ONLY`, and a change of another database that is none
+    is journaled and left out of the documents.
+  - **Freeze** (`POST /{collection}/replication/freeze`, `/thaw`): a frozen
+    collection takes no write of this database's own, and tells its peers
+    as held what it held when it was frozen.
+  - **Seal** (`POST /{collection}/replication/seal`): a seal names each
+    stream's last change that belongs to the collection. A database that
+    holds them seals; what it holds past them is taken back out of the
+    documents and set aside (`GET /{collection}/replication/discarded`).
+    One that holds less takes the changes the seal names and no other,
+    and seals when it holds the last. Databases that sealed with one seal
+    hold the same changes and show one digest.
+  - **Rotate** (`POST /{collection}/replication/rotate`): a new stream and
+    a new journal id, for a database that was brought back from a copy.
+    A reader that meets another journal id than the one it read, or a
+    journal that ends before the place it read to, reads from the start.
+  - This version records conflicts without resolving them, does not cut
+    the journal, and takes no TTL policy on a replicated collection.
 - **`--bind <ADDR>`** (default `0.0.0.0`): the address to listen on;
   `127.0.0.1` keeps the server off the network.
 - **Cargo features `fjall` and `rocksdb`** (default: both). The engine stays

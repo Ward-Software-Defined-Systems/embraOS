@@ -66,6 +66,12 @@ wardsondb [OPTIONS]
 | `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)) |
 | `--no-bitmap` | | `false` | Disable the bitmap scan accelerator entirely |
 | `--replication` | | `false` | Enable replication: a collection can be replicated, and the replication routes answer (see [Replication](#replication)). Without it they answer 404, and a collection that was replicated takes no write |
+| `--replication-cert <PATH>` | | | PEM certificate this database shows to its peers (see [Peers](#peers)). Needs `--replication` and `--replication-key` |
+| `--replication-key <PATH>` | | | PEM private key of that certificate |
+| `--replication-bind <ADDR>` | | | Address of the replication port, where this database serves its journals to its peers. Without it there is no such port. Needs `--replication`, `--replication-cert` and `--replication-key` |
+| `--replication-port <PORT>` | | `8081` | The replication port |
+| `--replication-client-cert <PATH>` | | | PEM certificate this database shows to the peers it reads from, where that is another one than the replication port's. Needs `--replication` and `--replication-client-key` |
+| `--replication-client-key <PATH>` | | | PEM private key of that certificate |
 | `--help` | `-h` | | Print help |
 | `--version` | `-V` | | Print version |
 
@@ -1532,40 +1538,54 @@ A collection can be replicated between databases. Every database (a *replica*) w
 
 Replication is off unless the server is started with `--replication`. Without the flag every route of this section answers `404 REPLICATION_OFF`, and a collection that was replicated under an earlier start is read as before and takes no write (a write that bypassed its journal would be a change no other replica ever sees).
 
+Replicas reach each other by themselves: each serves its journals on a **replication port** to the databases it was told to serve, and reads the journals of the databases it was told to read ([Peers](#peers)). The routes of the API port do the same by hand, a page at a time, for a client that carries the changes itself.
+
 ### How it works
 
 - **A change** is one write of one replica to one replicated collection: a `put` of a document, or a `delete`. Every way of writing a document is a change: an insert, a bulk insert (one change a document), a replace, a partial update, a delete, `_delete_by_query` and `_update_by_query` (one change a document).
 - **A stream** is one replica's changes to one collection, numbered from 1 (`oseq`). Each change names the hash of the one before it (`prev`) and is signed with the stream's key (Ed25519). The key's public half is the stream's name (`origin`, 64 hex digits); the secret half is made when the collection is enabled and never leaves the replica's data directory. Whoever holds a change can verify it without asking anyone.
 - **The hash** (SHA-256) covers the collection's name, `origin`, `oseq`, `prev`, `op`, the document's id, `base` and the document, in an encoding that does not depend on how a JSON library orders an object's keys: the document is hashed as JSON with its keys in byte order and no space.
 - **A document's version** is the change that last wrote it. A document of a replicated collection carries it as `_origin` and `_oseq`, and a change names the version it was written over as `base` (`null` for an id that was never there). A deleted document's id keeps the version that deleted it, so a later change written over an older version is told from one written over the deletion.
-- **The journal** of a replicated collection holds every change the replica took, its own and the others', in the order it committed them (`lseq`). A change is written to the journal in the batch that writes the document and its index entries, so the journal's order is the order of the commits.
-- **Durable before visible.** A write to a replicated collection is answered after the storage engine synced it to the disk, and the journal is served only as far as it is synced: a replica never hands another a change it could lose.
+- **The journal** of a replicated collection holds every change the replica took, its own and the others', in the order it committed them (`lseq`). A change is written to the journal in the batch that writes the document and its index entries, so the journal's order is the order of the commits. A journal has an id (`journal_id`): a reader keeps it with the place it read to, and reads from the start when it meets another one.
+- **Durable before visible.** A write to a replicated collection is answered after the storage engine synced it to the disk, and the journal is served only as far as it is synced: a replica never hands another a change it could lose. The heads a replica tells others it holds are heads that are on its disk.
 - **Applying** a change of another replica: it is taken when it is its stream's next one and names this replica's head of that stream as the one before it. Its outcome is one of:
 
 | Outcome | Meaning |
 |---|---|
 | `applied` | Journaled, and the document is what the change says |
 | `same` | Taken here before: nothing was written. Applying is idempotent |
-| `conflict` | Journaled, and the document here was at another version than the change was written over: the document keeps its local value, and the conflict is recorded |
+| `conflict` | Journaled, and left out of the document, which is as it was. The conflict is recorded with its reason: the document here was at another version than the change was written over (`version`), or the collection is append-only and the change is no new document of its own stream (`append_only`) |
 | `unadmitted` | The change's stream is not one this collection admits: nothing was written |
 | `forked` | The change does not continue the history of its stream that is held here (its origin wrote two histories): the stream is followed no further, and the change is kept as evidence |
+| `outside` | The collection waits for a seal here, and the change is not one the seal names: nothing was written |
 
 A change that is not its stream's next one (a gap) stops the batch it came in, and so does a change that does not verify; what came before it in the batch is committed.
 
+### Append-only collections
+
+A collection enabled with `"append_only": true` holds documents that are written once. Every change of it is a new document of its own stream:
+
+- A document's id begins with the name of the stream that wrote it and a dot: `<origin>.<rest>`. An insert without an `_id` is given `<origin>.<UUIDv7>`; one with an `_id` that does not begin so is `400 INVALID_DOCUMENT`.
+- A replace, a partial update, a delete, `_delete_by_query` and `_update_by_query` are `409 APPEND_ONLY`.
+- A change of another replica that is no new document of its own stream (an id under another stream's name, a change over a document that is there, a delete) is journaled and left out of the documents: a `conflict` with the reason `append_only`.
+
+So no replica can change or remove what another wrote, and two replicas that hold the same changes hold the same documents. Whether a collection is append-only is fixed when it is enabled, and every replica of it is enabled the same way.
+
 ### PUT /{collection}/replication — Enable Replication
 
-Replicates the collection from here on, and answers its status. A collection is enabled while it is empty and has no TTL policy. Called again, it changes which streams the collection admits.
+Replicates the collection from here on, and answers its status. A collection is enabled while it is empty and has no TTL policy. Called again, it changes which streams the collection admits; when the new rule admits a stream the old one did not, every source's journal is read from its start again.
 
 ```bash
 curl -X PUT http://localhost:8080/ledger/replication
 curl -X PUT http://localhost:8080/ledger/replication \
   -H "Content-Type: application/json" \
-  -d '{"admit": {"listed": ["<stream>", "<stream>"]}}'
+  -d '{"admit": {"listed": ["<stream>", "<stream>"]}, "append_only": true}'
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `admit` | `"all"` or `{"listed": [...]}` | `"all"` | Which streams the collection takes changes of, beside its own |
+| `append_only` | boolean | `false` | Every change is a new document of its own stream. Fixed when the collection is enabled: a later call that says otherwise is `400` |
 
 ### GET /{collection}/replication — Replication Status
 
@@ -1575,12 +1595,15 @@ curl -X PUT http://localhost:8080/ledger/replication \
   "data": {
     "collection": "ledger",
     "origin": "5f0c…",
+    "journal_id": "71be…",
     "journal": 42,
     "synced": 42,
     "admit": "all",
+    "append_only": false,
     "streams": [{"origin": "5f0c…", "oseq": 30, "hash": "9a41…", "forked": false}],
     "conflicts": 0,
-    "pulls": [{"source": "peer-b", "checkpoint": 17}]
+    "pulls": [{"source": "peer-b", "checkpoint": 17, "journal_id": "c09d…"}],
+    "discarded": 0
   },
   "meta": {}
 }
@@ -1589,10 +1612,15 @@ curl -X PUT http://localhost:8080/ledger/replication \
 | Field | Description |
 |-------|-------------|
 | `origin` | This replica's stream of the collection |
+| `journal_id` | The id of this replica's journal |
 | `journal`, `synced` | The journal's last place, and the last one that is on the disk |
-| `streams` | Each stream this replica took changes of: the number and hash of its last change here, and whether it forked |
+| `streams` | Each stream this replica holds changes of on its disk: the number and hash of its last change here, and whether it forked |
 | `conflicts` | How many changes were journaled and not applied to their documents |
-| `pulls` | How far each source's journal was read (`source` of an apply) |
+| `pulls` | How far each source's journal was read, and that journal's id when the reader was told it |
+| `frozen` | When the collection is frozen: the label, the time, and each stream's head when it was frozen |
+| `sealing` | The seal the collection waits to hold the changes of |
+| `sealed` | The seal, once the collection is sealed |
+| `discarded` | How many changes a seal set aside |
 
 ### GET /{collection}/replication/changes — Read the Journal
 
@@ -1602,6 +1630,8 @@ One page of the journal, in its order, after place `after`.
 |-----------|---------|-------------|
 | `after` | `0` | The journal place the reader has read to |
 | `limit` | `1000` | The most changes in the page (at most 1000, and 8 MiB of them) |
+| `wait` | `0` | Seconds (at most 30) an answer without a change is held back for the journal to move or the collection's state to change |
+| `journal_id` | | The id of the journal the reader read to `after`. A reader that names another journal's id, or a place past the journal's end, is not held back: it has to read from the start |
 
 ```json
 {
@@ -1618,13 +1648,23 @@ One page of the journal, in its order, after place `after`.
         }
       }
     ],
-    "head": 42
+    "head": 42,
+    "journal_id": "71be…",
+    "origin": "5f0c…",
+    "streams": [{"origin": "5f0c…", "oseq": 30, "hash": "9a41…"}]
   },
   "meta": {}
 }
 ```
 
-`head` is the journal's last place that is on the disk: a reader that has read to it has everything this replica hands out now.
+| Field | Description |
+|-------|-------------|
+| `head` | The journal's last place that is on the disk: a reader that has read to it has everything this replica hands out now |
+| `journal_id` | The journal's id |
+| `origin` | This replica's own stream |
+| `streams` | Each stream's head as this replica tells it: what it holds on its disk; what it held when it was frozen, while it is frozen; the seal's heads, once it is sealed |
+| `frozen` | The label the collection is frozen under, when it is |
+| `sealed` | The collection's seal, once it is sealed |
 
 ### POST /{collection}/replication/apply — Apply Changes
 
@@ -1634,6 +1674,8 @@ Applies another replica's changes, in the order given. One batch commits the cha
 |-------|------|-------------|
 | `changes` | array | Entries of a `changes` page, as they were read (at most 1000) |
 | `source` | string | Optional: the name this replica keeps its place in that journal under (1 to 128 bytes) |
+| `after` | number | Optional, with `source`: the place the page was read after. The apply is refused (`409 CHECKPOINT_MOVED`, nothing written) when that journal is read to another place here, so that a page of a reading that was overtaken is not applied |
+| `journal_id`, `head` | string, number | Optional, with `after`: the page's `journal_id` and `head`. A page without a change moves the place to `head` |
 
 ```json
 {
@@ -1650,11 +1692,86 @@ When a change stops the batch, `stopped` says where and why (`{"at": 3, "why": "
 
 ### GET /{collection}/replication/conflicts — Recorded Conflicts
 
-The changes that were journaled and not applied to their documents, oldest first: the change's place in this journal, the document's id, the change's version, the version it was written over (`base`) and the version the document was at here (`local`).
+The changes that were journaled and not applied to their documents, oldest first: the change's place in this journal, the document's id, the change's version, the version it was written over (`base`), the version the document was at here (`local`) and the reason (`why`: `version` or `append_only`).
 
-### GET /_replication — Replicated Collections
+### Freezing a collection
 
-The names of the replicated collections.
+`POST /{collection}/replication/freeze` with `{"label": "<text>"}` (optional; at most 256 bytes) freezes the collection: it takes no write of this database's own (`409 COLLECTION_FROZEN`) until it is thawed. `POST /{collection}/replication/thaw` thaws it. Both answer the status. A frozen collection is frozen after a restart.
+
+A frozen collection still takes the changes of other replicas. What it **tells** them it holds (`streams` of its journal's pages) is what it held when it was frozen, and nothing it took since. Whoever counts the replicas that hold a change counts, of a frozen replica, only what it held when it stopped writing: a set of frozen replicas can be asked what they hold, and the answer does not move while they are asked. Frozen again under the same label, a collection is as it was; under another label, it is frozen anew, at what it holds then.
+
+### Sealing a collection
+
+A **seal** ends a collection: it names, for each stream, the last change that belongs to the collection (`heads`), and carries what its maker says of it (`statement`, any JSON). Its `digest` is one hash over the collection's name, the heads and the statement.
+
+`POST /{collection}/replication/seal`
+
+```json
+{
+  "heads": {"5f0c…": {"oseq": 30, "hash": "9a41…"}, "c2e7…": {"oseq": 12, "hash": "07d3…"}},
+  "statement": {"closed_by": "replica-one"}
+}
+```
+
+- A replica that holds every stream as far as the seal names it is **sealed** by the call. What it holds past the heads is taken back out of its documents, newest first, and **set aside**: `GET /{collection}/replication/discarded` lists those changes, in the order they were journaled. Nothing is dropped.
+- A replica that holds less is frozen and **waits** (`sealing` in its status). From then on it takes only the changes the seal names (any other is `outside`), and the apply that brings the last of them seals it. A thaw forgets a seal that waits, and another seal replaces it; either way every source's journal is read from its start again, since changes outside the seal were passed by.
+- A sealed collection takes no change, of this database or of another (`409 COLLECTION_SEALED`), and is not thawed. Its journal's pages carry the seal, so a replica that was away reads the seal and the changes it names from any replica that sealed.
+- A seal that names another change of a stream than the one this replica holds is `400`, and so is one that names no change of a stream. A second seal of a sealed collection is `409`, unless it is the same seal.
+
+Replicas that sealed with one seal hold the same changes and show the same `digest`. They hold the same documents when none of them recorded a conflict among those changes; in an append-only collection none can arise between two streams.
+
+To close a collection at every replica: freeze it at each; wait until one replica holds what every other tells it holds (`streams` in each peer's link, [Peers](#peers)); seal that replica at its own heads (`streams` of its status); seal the others with the seal they read from it.
+
+### POST /{collection}/replication/rotate — A New Stream
+
+Gives this replica a new stream of the collection and its journal a new id. The replica's changes from here on are numbered from 1 under a new key, the old stream stays admitted, and every reader reads the journal from its start (what it holds already is `same`).
+
+It is for a database whose data directory was brought back from a copy, before it writes again: other replicas may hold its old stream further than the copy does, and a change written under a number that was used before would be a second history of that stream (`forked` everywhere).
+
+### Peers
+
+A **peer** is another database this one replicates with. It is known by a certificate, its **anchor**. The peer shows that very certificate, which is then taken as it is; or one that was issued under it, is within its dates and may be used the way it is shown (as a server on its replication port, as a client when it reads). No name in a certificate is looked at, and nothing else is trusted: not the system's roots, and not what one peer says of another.
+
+| Flag | Description |
+|------|-------------|
+| `--replication-cert`, `--replication-key` | The certificate (PEM; with what it was issued under, if that is in the file) and key this database shows on its replication port, and to the peers it reads from unless the two flags below name another |
+| `--replication-client-cert`, `--replication-client-key` | The certificate and key the pullers show to the peers they read from: for a database whose certificates are each issued for one use. A database with these and without `--replication-cert` reads and is not read |
+| `--replication-bind` | The address of the replication port. Without it the database has no such port and is read by none |
+| `--replication-port` | The replication port (default `8081`) |
+
+`PUT /_replication/peers/{name}` puts a peer or changes one; `GET /_replication/peers/{name}` and `GET /_replication/peers` answer its status; `DELETE /_replication/peers/{name}` removes it.
+
+```json
+{
+  "anchor": "<the certificate, as PEM>",
+  "addresses": ["192.0.2.7:8081", "[fe80::1%3]:8081", "replica-two.example:8081"],
+  "collections": {
+    "ledger": {"serve": true, "pull": true}
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `anchor` | One certificate, as PEM |
+| `addresses` | Where the peer's replication port is reached, tried in this order (at most 16). An IPv6 address of a link carries its scope as the interface's number |
+| `collections` | For each collection: `serve` (this database serves the peer the collection's journal) and `pull` (this database reads the peer's). Both default to `false` |
+
+A peer's status carries, for each collection, how far its journal is read (`checkpoint`) and what the reading met (`link`): when and where the peer last answered, why the last try failed and when, the peer's own stream, its journal's id and last place, each stream's head as the peer tells it, the label it is frozen under, its seal, and how often its journal was read from the start again.
+
+**The replication port** speaks TLS 1.3. A caller that shows no certificate a peer is known by does not get past the handshake. A peer is served one thing, the journal of a collection it was given:
+
+```
+GET /v1/{collection}/changes?after=<place>&limit=<n>&wait=<seconds>&journal_id=<id>
+```
+
+which answers the page of [`GET /{collection}/replication/changes`](#get-collectionreplicationchanges--read-the-journal), bare. Any other collection, one that is not replicated, one that is not there and any other path are `404`: a caller is not told what else there is. Nothing is written through this port. A peer that is removed, or given a collection no more, is answered `404` at once, on the connection it has.
+
+**A puller** runs for each peer and collection with `pull`. It asks for what comes after the place it read to, waits at the peer for more, and applies what it reads under the peer's name. A peer that does not answer is tried again, each time after a longer pause (up to 30 seconds), at each of its addresses. A journal with another id than the one that was read, or one that ends before the place it was read to, is read from its start.
+
+### GET /_replication — Overview
+
+The names of the replicated collections, the fingerprints (SHA-256) of the certificates its replication port and its pullers show (`certificate.port`, `certificate.pullers`), the address the port listens on, and the names of its peers.
 
 ### Errors
 
@@ -1662,7 +1779,12 @@ The names of the replicated collections.
 |--------|------|------|
 | 404 | `REPLICATION_OFF` | The server runs without `--replication`: on every route of this section, and on a write to a collection that was replicated |
 | 404 | `NOT_REPLICATED` | The collection exists and is not replicated |
-| 400 | `INVALID_REPLICATION` | Enabling a collection that holds documents or has a TTL policy; a TTL policy for a replicated collection; a request that does not read |
+| 404 | `PEER_NOT_FOUND` | No peer of that name |
+| 400 | `INVALID_REPLICATION` | Enabling a collection that holds documents or has a TTL policy; a TTL policy for a replicated collection; a seal that names another change than the one held; a peer whose anchor, address or name does not read; a request that does not read |
+| 409 | `COLLECTION_FROZEN` | A write of this database's own to a frozen collection or to one that waits for its seal; a rotation while a seal waits |
+| 409 | `COLLECTION_SEALED` | A write, an apply, a thaw, a rotation or another seal of a sealed collection |
+| 409 | `APPEND_ONLY` | A replace, a partial update or a delete in an append-only collection |
+| 409 | `CHECKPOINT_MOVED` | An apply of a page that was read after another place than the one the journal of its source is read to here |
 
 ### Limits of this version
 
@@ -1670,7 +1792,8 @@ The names of the replicated collections.
 - The journal is not cut: it grows with every change.
 - Replication is enabled on an empty collection, and ends with the collection's drop.
 - A replicated collection takes no TTL policy.
-- The changes travel through these routes: a client reads one replica's journal and applies it at another.
+- A stream that forked is followed no further, and a seal that names it past the fork does not complete at a replica that holds the other history.
+- A connection of the replication port is looked at again for the peers it is known as when a peer is put or removed, and once a minute: a certificate that runs out is served for that long at most.
 
 ---
 
@@ -1809,6 +1932,9 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 409 | `DOCUMENT_CONFLICT` | Revision mismatch on update |
 | 408 | `QUERY_TIMEOUT` | Read exceeded `--query-timeout` |
 | 413 | `DOCUMENT_TOO_LARGE` | Document exceeds the 16 MB per-document limit, or the request body exceeds `--max-body-mb` |
+| 404 | `REPLICATION_OFF`, `NOT_REPLICATED`, `PEER_NOT_FOUND` | See [Replication](#errors) |
+| 400 | `INVALID_REPLICATION` | See [Replication](#errors) |
+| 409 | `COLLECTION_FROZEN`, `COLLECTION_SEALED`, `APPEND_ONLY`, `CHECKPOINT_MOVED` | See [Replication](#errors) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error |
 | 503 | `STORAGE_POISONED` | Storage engine suffered a fatal flush/compaction failure. Writes rejected, reads may continue. Restart required. |
 

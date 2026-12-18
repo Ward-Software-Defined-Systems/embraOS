@@ -22,7 +22,7 @@ A lightweight, high-performance JSON document database built in Rust. Designed f
 - **Prometheus metrics** — `/_metrics` endpoint for monitoring integration
 - **Custom document IDs** — optionally provide your own `_id` on insert, or let WardSONDB auto-generate UUIDv7
 - **Optimistic concurrency** — `_rev`-based conflict detection on updates
-- **Replication of a collection** *(opt-in, `--replication`)* — every write is a signed change in a per-collection journal; another database applies the changes idempotently, and a diverged document is recorded and kept
+- **Replication of a collection** *(opt-in, `--replication`)* — every write is a signed change in a per-collection journal; databases that are each other's peers read each other's journals over a replication port (TLS 1.3, each peer known by a certificate) and apply the changes idempotently; a diverged document is recorded and kept; a collection can be append-only, frozen, and sealed at the same changes at every database
 
 ## Performance
 
@@ -282,6 +282,10 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--flush-workers` | `2` | Number of background flush worker threads |
 | `--compaction-workers` | `2` | Number of background compaction worker threads |
 | `--replication` | `false` | Enable replication of collections between databases by signed changes ([API.md](API.md#replication)) |
+| `--replication-cert`, `--replication-key` | | PEM certificate and key this database shows to its peers |
+| `--replication-client-cert`, `--replication-client-key` | | PEM certificate and key the pullers show, where that is another one than the port's |
+| `--replication-bind` | | Address of the replication port, where the database serves its journals to its peers; without it there is no such port |
+| `--replication-port` | `8081` | The replication port |
 
 ## API Overview
 
@@ -330,12 +334,18 @@ Full API documentation: [API.md](API.md)
 ### Replication (with `--replication`)
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/_replication` | The replicated collections |
-| PUT | `/{collection}/replication` | Replicate an empty collection; set which streams it admits |
-| GET | `/{collection}/replication` | Status: this replica's stream, the journal, each stream's head, conflicts |
-| GET | `/{collection}/replication/changes` | Read the journal, a page at a time |
+| GET | `/_replication` | The replicated collections, the certificate shown, the replication port, the peers |
+| PUT | `/{collection}/replication` | Replicate an empty collection; set which streams it admits, and whether it is append-only |
+| GET | `/{collection}/replication` | Status: this replica's stream, the journal, each stream's head, conflicts, the freeze, the seal |
+| GET | `/{collection}/replication/changes` | Read the journal, a page at a time; `wait` holds an answer without a change back |
 | POST | `/{collection}/replication/apply` | Apply another database's changes |
 | GET | `/{collection}/replication/conflicts` | The changes that were journaled and not applied |
+| POST | `/{collection}/replication/freeze`, `/thaw` | Stop and take up again this database's own writes to the collection |
+| POST | `/{collection}/replication/seal` | End the collection at the changes named: what lies past them is set aside |
+| GET | `/{collection}/replication/discarded` | The changes a seal set aside |
+| POST | `/{collection}/replication/rotate` | A new stream and a new journal id, for a database brought back from a copy |
+| GET | `/_replication/peers` | The peers, with what the reading of their journals met |
+| PUT, GET, DELETE | `/_replication/peers/{name}` | Put, read or remove a peer: its certificate, its addresses, the collections served to it and read from it |
 
 ## Bitmap Scan Accelerator
 
