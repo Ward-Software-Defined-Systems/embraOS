@@ -500,6 +500,11 @@ fn handle_console_event(event: ConsoleEvent, app: &mut AppState) {
                 // SYSTEM_MESSAGE_TYPE_MIRROR_END == 8: that turn's frames
                 // are through. Its `Done` closed its reply; this is no row.
                 "8" => {}
+                // SYSTEM_MESSAGE_TYPE_HISTORY_LENGTH == 9: how many messages
+                // the session's history holds, for a page that reconnects
+                // and draws only the rows it lacks. This console redraws
+                // every replay whole (the reset above): no row.
+                "9" => {}
                 other => {
                     // SYSTEM_MESSAGE_TYPE_ERROR == 3. Brain failures during
                     // a turn should not leave stale reasoning on the panel.
@@ -1649,6 +1654,21 @@ mod tool_row_tests {
         );
         assert!(app.messages.is_empty(), "the session name is not a row");
         assert_eq!(app.scroll_offset, 0);
+    }
+
+    /// The history's length closes every replay and follows every saved
+    /// turn; it is for a page that keeps its timeline across a reconnect.
+    /// This console redraws a replay whole and draws nothing of it.
+    #[test]
+    fn a_history_length_frame_draws_no_row() {
+        let mut app = AppState::new();
+        app.messages.push(DisplayMessage::system_with_tz("kept", "UTC"));
+        handle_console_event(
+            ConsoleEvent::SystemMessage { content: "4 main".to_string(), msg_type: "9".to_string() },
+            &mut app,
+        );
+        assert_eq!(app.messages.len(), 1, "no row is added and none is taken away");
+        assert_eq!(app.messages[0].content, "kept");
     }
 
     #[test]

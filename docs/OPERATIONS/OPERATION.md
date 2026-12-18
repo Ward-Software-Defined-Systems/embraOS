@@ -12,6 +12,8 @@ A turn runs on when the console that started it goes away (a phone that loses it
 
 One turn runs at a time on an instance. A message sent while another turn runs (another console's, a reminder's or a cron job's, or a swarm turn's) waits for it and is told so; it starts once that turn is saved, so it reads what that turn wrote. A `/stop` typed at any console ends the turn that runs, whichever console started it.
 
+Every console shows every turn as it runs, whichever console started it, the operator's attachments under the message they came with: the web console's terminal and the phone's page show one conversation. An instance is in one session at a time, and every console is in it: `/switch`, `/new` and `/close` at one console move every console, each told which session it is in now and why, and the three commands wait for a turn that runs. The phone's page closes its connection while the phone sleeps; when it connects again it adds the turns it missed and keeps what it shows.
+
 While an instance works in an epoch with other instances (embraOS-Epoch-Swarm, experimental), every console is in the epoch's own session, and on a member the turns are the swarm's: [EPOCH-SWARM.md](EPOCH-SWARM.md).
 
 You can run multiple named sessions for different contexts:

@@ -642,6 +642,11 @@ pub(crate) struct SetupCommands {
     /// The stream's console login (`login::Flow`), whose question takes the
     /// messages that answer it.
     login: Arc<super::login::Flow>,
+    /// The stream's side of the mirror. A console attaches when it starts,
+    /// and at a first boot that is during the setup: the attach the stages
+    /// pass by still says whether the console is shown every turn once its
+    /// session runs.
+    mirror: Arc<super::mirror::Outlet>,
 }
 
 impl SetupCommands {
@@ -649,8 +654,9 @@ impl SetupCommands {
         tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
         pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>,
         login: &Arc<super::login::Flow>,
+        mirror: &Arc<super::mirror::Outlet>,
     ) -> Self {
-        SetupCommands { tx: tx.clone(), pending_restore: Arc::clone(pending_restore), login: Arc::clone(login) }
+        SetupCommands { tx: tx.clone(), pending_restore: Arc::clone(pending_restore), login: Arc::clone(login), mirror: Arc::clone(mirror) }
     }
 
     /// The client's stream, which the door answers on: a stage that is
@@ -662,7 +668,7 @@ impl SetupCommands {
     /// One frame. `Some(text)` is the operator's message for the stage: an
     /// answer to the wizard, a line of the learning conversation. `None`:
     /// the frame was taken here, or it is one the stages never read (an
-    /// attach).
+    /// attach, whose ask to be shown every turn is kept).
     pub(crate) async fn take(&self, req: ConversationRequest) -> Option<String> {
         // The console login's open question takes its answers first: a
         // passphrase is never the stage's (the wizard would store it as a
@@ -715,7 +721,11 @@ impl SetupCommands {
                 }
                 None
             }
-            _ => None,
+            Some(conversation_request::RequestType::SessionAttach(attach)) => {
+                self.mirror.set_all(attach.mirror);
+                None
+            }
+            None => None,
         }
     }
 }
@@ -744,6 +754,25 @@ mod backup_tests {
 
     fn ran(code: Option<i32>, stderr: &str) -> Result<UpdaterRun, String> {
         Ok(UpdaterRun { code, stdout: String::new(), stderr: stderr.to_string() })
+    }
+
+    /// A console attaches when it starts, which at a first boot is while
+    /// the setup runs: the stage passes the attach by, and the console's ask
+    /// to be shown every turn is kept for the session that follows.
+    #[tokio::test]
+    async fn an_attach_a_stage_passes_by_keeps_its_ask_to_be_shown_every_turn() {
+        let (tx, _rx) = mpsc::channel(16);
+        let pending = Arc::new(Mutex::new(None));
+        let mirror = super::super::mirror::Outlet::for_a_test();
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &mirror);
+        let attach = |asks: bool| ConversationRequest {
+            request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach { session_name: String::new(), mirror: asks })),
+        };
+
+        assert_eq!(door.take(attach(true)).await, None, "an attach is no stage's");
+        assert!(mirror.wants_all());
+        assert_eq!(door.take(attach(false)).await, None);
+        assert!(!mirror.wants_all(), "the last attach says");
     }
 
     /// `/backup create` schedules nothing when the updater says that the
@@ -830,7 +859,7 @@ mod backup_tests {
     async fn before_a_session_backup_ca_native_network_reboot_theme_and_web_token_are_answered_and_any_other_command_is_told_to_wait() {
         let (tx, mut rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()));
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test());
 
         assert_eq!(door.take(message("Embra")).await.as_deref(), Some("Embra"), "an answer is the stage's");
         assert!(said(&mut rx).is_empty(), "and nothing is said about it");
@@ -920,7 +949,7 @@ mod backup_tests {
         // Where STATE is, `/login set` asks for the passphrase, and the
         // answers are the question's and never the stage's.
         let (scratch_login, _root) = crate::login::test_support::scratch("door");
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::of(scratch_login.clone())));
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::of(scratch_login.clone())), &crate::grpc_service::mirror::Outlet::for_a_test());
         assert_eq!(door.take(command("/login", "set")).await, None);
         for answer in ["open sesame now", "open sesame now"] {
             assert_eq!(door.take(message(answer)).await, None, "a passphrase is never the stage's");
@@ -943,7 +972,7 @@ mod backup_tests {
     async fn before_a_session_the_next_message_answers_a_pending_restore_and_a_command_cancels_it() {
         let (tx, mut rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()));
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test());
 
         *pending.lock().await = Some(PendingBackupRestore { name: "2026-11-12_101200_manual".into() });
         assert_eq!(door.take(message("Embra")).await, None, "the wizard never gets it as an answer");

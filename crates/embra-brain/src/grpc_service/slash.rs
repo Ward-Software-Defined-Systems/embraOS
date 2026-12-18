@@ -11,11 +11,23 @@ use super::*;
 pub(super) struct SlashTurn {
     pub(super) content: String,
     pub(super) resumed: Option<crate::sessions::CutTurn>,
+    /// `/switch`'s resume briefing, handed to the turn that runs it.
+    pub(super) briefing: Option<crate::sessions::ResumeBriefing>,
 }
 
 impl SlashTurn {
     fn message(content: String) -> Self {
-        Self { content, resumed: None }
+        Self { content, resumed: None, briefing: None }
+    }
+
+    /// What the turn is handed: the cut turn `/continue` sends again, or
+    /// the briefing `/switch` asked for.
+    pub(super) fn handed(&mut self) -> Handed<'static> {
+        match (self.resumed.take(), self.briefing.take()) {
+            (Some(cut), _) => Handed::Cut(cut),
+            (None, Some(briefing)) => Handed::Briefing(briefing),
+            (None, None) => Handed::Nothing,
+        }
     }
 }
 
@@ -326,7 +338,7 @@ pub(super) async fn handle_slash_command(
                 None => None,
             };
             match taken {
-                Some(cut) => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), resumed: Some(cut) }),
+                Some(cut) => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), resumed: Some(cut), briefing: None }),
                 None => {
                     send_msg(tx, continue_refusal(&ContinueDecision::NothingCut).unwrap_or_default()).await;
                 }
@@ -494,6 +506,9 @@ pub(super) async fn handle_slash_command(
             if args.is_empty() {
                 send_msg(tx, "Usage: /new <session-name>".to_string()).await;
             } else {
+                // Every console goes into the new session, and none under a
+                // turn that runs: the change waits for it.
+                let _pass = enter_for_a_session_change(&ctx.turns, tx).await;
                 let store = session_mgr.read().await.store();
                 // Duplicate names are refused: create() would append a
                 // SECOND meta doc to the existing collection — shadowed by
@@ -523,10 +538,13 @@ pub(super) async fn handle_slash_command(
                         session_mgr.write().await.active_session = Some(s.name.clone());
                         let name = s.name.clone();
                         // A new session is an empty transcript: the clients
-                        // clear what they show before the confirmation.
-                        send_transcript_reset(tx, &name).await;
+                        // clear what they show before the confirmation, and
+                        // hold a history of none.
+                        replay_history(tx, &name, &[]).await;
                         send_msg(tx, format!("Created and switched to session '{}'", name)).await;
                         send_session_update(tx, &name).await;
+                        let why = format!("Another console created session '{name}' and switched to it.");
+                        move_the_other_consoles(ctx, config_tz, Some(&name), Vec::new(), why).await;
                     }
                     Err(e) => { send_msg(tx, format!("Error creating session: {}", e)).await; }
                 }
@@ -538,9 +556,15 @@ pub(super) async fn handle_slash_command(
             } else if args == "learning" {
                 send_msg(tx, "Learning session is read-only. Use /soul to view the sealed soul document.".to_string()).await;
             } else {
+                // Every console goes into the session, and none under a
+                // turn that runs: the switch waits for it.
+                let _pass = enter_for_a_session_change(&ctx.turns, tx).await;
                 // The round trips run on the store handle, the manager
                 // written for a blink once the history is in hand (#59).
-                let store = session_mgr.read().await.store();
+                let (store, before) = {
+                    let mgr = session_mgr.read().await;
+                    (mgr.store(), mgr.active_session.clone())
+                };
                 let exists = match store.session_exists(args).await {
                     Ok(exists) => exists,
                     Err(e) => {
@@ -593,7 +617,14 @@ pub(super) async fn handle_slash_command(
                             session_mgr.write().await.active_session = Some(args.to_string());
                             replay_history(tx, args, &history).await;
                             send_msg(tx, format!("Switched to session '{}' ({} messages)", args, history.len())).await;
-                            history.len()
+                            let len = history.len();
+                            // The other consoles follow a switch to another
+                            // session; one to the session they are in
+                            // changes nothing of theirs.
+                            if before.as_deref() != Some(args) {
+                                move_the_other_consoles(ctx, config_tz, Some(args), history, format!("Another console switched to session '{args}'.")).await;
+                            }
+                            len
                         }
                         Err(e) => {
                             send_system(
@@ -609,13 +640,14 @@ pub(super) async fn handle_slash_command(
 
                     // Resume-briefing trigger — same gate as SessionAttach:
                     // existing session with prior history, Operational mode
-                    // (soul sealed). Set the flag and signal a synthetic
-                    // UserMessage dispatch via this function's Some(prompt)
-                    // return convention; the outer SlashCommand handler at
-                    // ~grpc_service.rs:1292-1304 will `Box::pin(handle_request(...))`
-                    // it through, the UserMessage handler will read-and-clear
-                    // the flag and substitute the `<session_resumption>`
-                    // wrapper. Raw `[Session resumed]` is what persists.
+                    // (soul sealed). The briefing is handed back with the
+                    // synthetic UserMessage (this function's Some(turn)
+                    // return convention): the SlashCommand arm runs it as
+                    // the briefing's own turn (`Handed::Briefing`), which
+                    // substitutes the `<session_resumption>` wrapper. Raw
+                    // `[Session resumed]` is what persists. A message another
+                    // console sent meanwhile may get the gate first, and is
+                    // no briefing.
                     // Unlike SessionAttach, /switch briefs unconditionally —
                     // it is an explicit user action, not a transport reconnect.
                     // It still records the attempt so a WS re-attach seconds
@@ -623,12 +655,8 @@ pub(super) async fn handle_slash_command(
                     // last_active not yet bumped) is cooldown-suppressed.
                     let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
                     if is_sealed && history_len > 0 {
-                        let mut mgr = session_mgr.write().await;
-                        mgr.record_briefing_attempt(args);
-                        mgr.pending_resume_briefing =
-                            Some(crate::sessions::ResumeBriefing { away_since });
-                        drop(mgr);
-                        return Some(SlashTurn::message("[Session resumed]".to_string()));
+                        session_mgr.write().await.record_briefing_attempt(args);
+                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), resumed: None, briefing: Some(crate::sessions::ResumeBriefing { away_since }) });
                     }
                 } else {
                     send_msg(tx, format!("Session '{}' does not exist", args)).await;
@@ -636,6 +664,9 @@ pub(super) async fn handle_slash_command(
             }
         }
         "/close" => {
+            // Every console goes into no session, and none under a turn that
+            // runs: the close waits for it.
+            let _pass = enter_for_a_session_change(&ctx.turns, tx).await;
             let (store, active) = {
                 let mgr = session_mgr.read().await;
                 (mgr.store(), mgr.active_session.clone())
@@ -644,6 +675,9 @@ pub(super) async fn handle_slash_command(
                 let _ = store.close(&name).await;
                 session_mgr.write().await.clear_active(&name);
                 send_msg(tx, format!("Closed session '{}'", name)).await;
+                send_session_update(tx, "<none>").await;
+                let why = format!("Another console closed session '{name}'. No session is attached now: /switch <name> or /new <name>.");
+                move_the_other_consoles(ctx, config_tz, None, Vec::new(), why).await;
             } else {
                 send_msg(tx, "No active session".to_string()).await;
             }

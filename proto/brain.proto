@@ -216,6 +216,7 @@ enum SystemMessageType {
   SYSTEM_MESSAGE_TYPE_TRANSCRIPT_RESET = 6; // The frames that follow replay a session's history: the client clears its transcript first. content = the session name
   SYSTEM_MESSAGE_TYPE_MIRROR_BEGIN = 7;     // A turn this console did not start begins: its frames follow as they are sent to the console that started it. content = "[user] " and the text the turn is saved under
   SYSTEM_MESSAGE_TYPE_MIRROR_END = 8;       // That turn's last frame was the one before this. content is empty
+  SYSTEM_MESSAGE_TYPE_HISTORY_LENGTH = 9;   // How many messages a session's history holds: after a replay's last row, and after a turn is saved. content = "<count> <session>". No row: a client that holds the history counts with it
 }
 
 message ToolExecution {

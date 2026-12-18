@@ -16,9 +16,12 @@
 //!
 //! The bus also carries what the brain does to every console at once, with
 //! no console asking: a move to another session ([`BusEvent::Session`]: an
-//! epoch began, was paused or was taken up again here), and a line of the
-//! brain's own ([`BusEvent::Notice`]). Every stream is sent those, whatever
-//! it asked at its attach.
+//! epoch began, was paused or was taken up again here; a console's
+//! `/switch`, `/new` or `/close`, or a call of the API, changed the one
+//! session the brain has), and a line of the brain's own
+//! ([`BusEvent::Notice`]). Every stream is sent those, whatever it asked at
+//! its attach, but the console whose command made the move, which was
+//! answered on its own stream ([`Moved::told`]).
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -68,7 +71,8 @@ pub(super) enum BusEvent {
     Notice { kind: SystemMessageType, text: String },
 }
 
-/// A move of every console to another session that no console asked for.
+/// A move of every console to another session: the brain has one active
+/// session, and every console shows it.
 #[derive(Debug)]
 pub(super) struct Moved {
     /// The session the consoles are in now; `None` when they are in none.
@@ -78,7 +82,13 @@ pub(super) struct Moved {
     /// The status line with the session's name, as an attach sends it.
     pub status: String,
     /// Why, in one line: said after the replay, where it stays on screen.
+    /// Empty when the consoles were shown why already (a deletion's turn
+    /// says it): the status line alone.
     pub why: String,
+    /// The console whose command made the move, answered on its own
+    /// stream: it is sent nothing of the move again. `None` for a move of
+    /// the brain's own (an epoch's, an API call's).
+    pub told: Option<StreamId>,
 }
 
 impl BusEvent {
@@ -252,6 +262,40 @@ impl Outlet {
         Tee::Mirrored(tee)
     }
 
+    /// The consoles but this one follow a move this stream's command made
+    /// and answered itself (a `/switch`, a `/new`, a `/close`, an attach
+    /// that changed the session, a deletion of the session in use).
+    pub(super) fn moved_the_others(&self, mut moved: Moved) {
+        moved.told = Some(self.stream);
+        self.bus.moved(moved);
+    }
+
+    /// Every console, this stream's too, follows a move this stream's turn
+    /// made and said (the deletion of the session in use: the turn's note
+    /// says why, and every console that asked was shown the turn). Each
+    /// gets the status line through the bus.
+    pub(super) fn moved_every_console(&self, moved: Moved) {
+        self.bus.moved(moved);
+    }
+
+    /// What lies under the row of the turn this stream runs, for the
+    /// consoles shown the turn: the cards of the operator's attachments,
+    /// which a replay sends under the row too. The turn's own console
+    /// showed them when they were sent; it is sent nothing. Nothing is
+    /// published while the turn is on nobody's screen but its own.
+    ///
+    /// Called before the turn sends its first frame, so that the cards come
+    /// right after the row on every console.
+    pub(super) fn show_beside_the_row(&self, frames: Vec<ConversationResponse>) {
+        let origin = Origin::Console(self.stream);
+        if self.bus.live() != Some(origin) {
+            return;
+        }
+        for frame in frames {
+            self.bus.publish(BusEvent::Frame { origin, frame });
+        }
+    }
+
     /// Returns once the last frame of this stream's tee is in its sink. The
     /// turn has dropped its tee by then (`handle_turn` calls this when the
     /// turn's arm has ended), so the queue ends; what the stream sends next
@@ -320,7 +364,9 @@ async fn tell_moved(sink: &Sink, moved: &Moved) {
     }
     let status = ModeTransition { from_mode: OperatingMode::Operational as i32, to_mode: OperatingMode::Operational as i32, message: moved.status.clone() };
     let _ = sink.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::ModeChange(status)) })).await;
-    let _ = sink.send(Ok(system(SystemMessageType::Info, moved.why.clone()))).await;
+    if !moved.why.is_empty() {
+        let _ = sink.send(Ok(system(SystemMessageType::Info, moved.why.clone()))).await;
+    }
 }
 
 /// One stream's reading of the bus, for the life of its operational loop:
@@ -340,6 +386,9 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
             Err(broadcast::error::RecvError::Closed) => return,
         };
         let frame = match event {
+            // The console whose command made the move was answered on its
+            // own stream, in the order of its other frames.
+            BusEvent::Session(moved) if moved.told == Some(outlet.stream) => continue,
             BusEvent::Session(moved) => {
                 tell_moved(&sink, &moved).await;
                 if sink.is_closed() {
@@ -404,6 +453,7 @@ mod tests {
                 format!("end:{}", m.content)
             }
             conversation_response::ResponseType::System(m) => format!("system:{}", m.content),
+            conversation_response::ResponseType::ModeChange(m) => format!("status:{}", m.message),
             other => format!("{other:?}"),
         }
     }
@@ -585,6 +635,81 @@ mod tests {
         }
         assert_eq!(bus.asking.load(Ordering::SeqCst), 0);
         assert!(matches!(first.open(&sink, "hello"), Tee::Direct(_)));
+    }
+
+    /// The words a stream's sink holds up to a line every stream is sent,
+    /// the line left out.
+    async fn until_mark(frames: &mut mpsc::Receiver<Result<ConversationResponse, Status>>) -> Vec<String> {
+        let mut words = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(60), frames.recv())
+                .await
+                .expect("the stream is sent the mark")
+                .expect("its sink is open");
+            let word = word(&frame.expect("a frame"));
+            if word == "system:mark" {
+                return words;
+            }
+            words.push(word);
+        }
+    }
+
+    /// A move a stream's command made reaches every other stream and not
+    /// that one, which answered the command on its own stream; a move a
+    /// stream's turn made and said (a deletion of the session in use)
+    /// reaches every stream, that one too, and so does one of the brain's
+    /// own. A move whose why is empty is the status line alone.
+    #[tokio::test]
+    async fn a_move_reaches_every_console_but_the_one_whose_command_made_it() {
+        let bus = MirrorBus::new();
+        let typed_at = Arc::new(bus.outlet());
+        let other = Arc::new(bus.outlet());
+        let (own_sink, mut own) = mpsc::channel(16);
+        let (other_sink, mut others) = mpsc::channel(16);
+        let _own = Shown::start(typed_at.clone(), bus.subscribe(), own_sink);
+        let _other = Shown::start(other.clone(), bus.subscribe(), other_sink);
+        let moved = |why: &str| Moved { session: None, history: Vec::new(), status: "no session".into(), why: why.into(), told: None };
+
+        typed_at.moved_the_others(moved("closed at another console"));
+        typed_at.moved_every_console(moved(""));
+        bus.moved(moved("an epoch began"));
+        bus.notice(SystemMessageType::Info, "mark".into());
+
+        assert_eq!(until_mark(&mut others).await, ["status:no session", "system:closed at another console", "status:no session", "status:no session", "system:an epoch began"]);
+        assert_eq!(
+            until_mark(&mut own).await,
+            ["status:no session", "status:no session", "system:an epoch began"],
+            "its own command's move is not sent to it; its turn's is, the empty why unsaid, and the brain's"
+        );
+    }
+
+    /// What lies under a mirrored turn's row (the cards of the operator's
+    /// attachments) goes to the consoles shown the turn, right after the
+    /// row, and not into the turn's own console; a turn nobody else is
+    /// shown publishes nothing.
+    #[tokio::test]
+    async fn the_cards_under_a_mirrored_row_reach_the_other_consoles_alone() {
+        let bus = MirrorBus::new();
+        let runs = bus.outlet();
+        let mut events = bus.subscribe();
+        let (sink, mut frames) = mpsc::channel(8);
+
+        let tee = runs.open(&sink, "look at this");
+        runs.show_beside_the_row(vec![token("card")]);
+        drop(tee);
+        runs.drain().await;
+        assert_eq!(on_the_bus(&mut events), [] as [&str; 0], "nobody else is shown the turn");
+
+        let other = bus.outlet();
+        other.set_all(true);
+        let tee = runs.open(&sink, "look at this");
+        runs.show_beside_the_row(vec![token("card")]);
+        tee.sender().send(Ok(token("A poster."))).await.unwrap();
+        drop(tee);
+        runs.drain().await;
+        assert_eq!(on_the_bus(&mut events), ["begin:look at this", "token:card", "token:A poster.", "end"]);
+        assert_eq!(taken(&mut frames), ["token:A poster."], "the turn's own console showed the cards as they were sent");
+        drop(other);
     }
 
     /// A stream that is slower than the bus is told what it missed, when it

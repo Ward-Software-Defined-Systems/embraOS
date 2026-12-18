@@ -67,11 +67,10 @@ enum ClientMsg {
     Takeover,
     Slash { command: String, args: String },
     /// `mirror` asks to be shown the turns other consoles start, as they
-    /// run. It is written only when asked for: a console's attach is the
-    /// frame it always was.
+    /// run. Every page asks: a page shows the one conversation the brain
+    /// has, whichever console a turn came from.
     Attach {
         session: String,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
         mirror: bool,
     },
 }
@@ -82,19 +81,14 @@ pub struct Seat {
     /// The reading seat, `/ws/chat?read=1`: it attaches and sends nothing,
     /// and is no console of the one-writer rule.
     pub reading: bool,
-    /// Ask at the attach to be shown the turns other consoles start.
-    pub mirror: bool,
 }
 
 impl Seat {
-    /// A console, as the phone's page is one: it is shown the turns it
-    /// started, and the swarm's.
-    pub const CONSOLE: Seat = Seat { reading: false, mirror: false };
-    /// The conversation shown beside something else by a console that
-    /// may write: it is shown every turn, whichever console started it.
-    pub const PANE: Seat = Seat { reading: false, mirror: true };
+    /// A console: the phone's page, and the swarm page's pane on the
+    /// leader. It writes or observes, and is shown every turn.
+    pub const CONSOLE: Seat = Seat { reading: false };
     /// The conversation read, on an instance whose turns are the swarm's.
-    pub const READING: Seat = Seat { reading: true, mirror: true };
+    pub const READING: Seat = Seat { reading: true };
 
     /// The socket's path and query on this origin.
     const fn path(self) -> &'static str {
@@ -203,6 +197,111 @@ enum ServerMsg {
         url: String,
     },
     Error { message: String },
+}
+
+// ── The catch-up after a reconnect ───────────────────────────────────
+
+/// What the timeline holds of the session it shows, for the replay a
+/// reconnect brings (the phone's socket closes whenever it sleeps, and a
+/// turn typed at another console meanwhile reaches it no other way). The
+/// brain says after every replay and every saved turn how many messages the
+/// session's history holds (`history_length`). A replay of the session the
+/// timeline shows draws only its rows past that count, each with its cards:
+/// the turns missed are added, and what is on screen stays, the tool cards
+/// among it, which no history carries. A replay of another session, or into
+/// an empty timeline, draws every row.
+#[derive(Debug, Default)]
+struct Catchup {
+    /// The session the timeline shows: the last reset's.
+    session: String,
+    /// How many of its messages the timeline accounts for, as the brain
+    /// last said; `None` before it said.
+    held: Option<usize>,
+    /// The replay that runs, from its reset to its history length.
+    replay: Option<Replay>,
+    /// The last replay was of the session shown, into a timeline with
+    /// something in it: the attach's notice is not drawn (a reconnect
+    /// would add one each time).
+    quiet: bool,
+    /// A user row drawn live (the operator's own message, the row of a
+    /// turn another console started) whose save the brain has not said:
+    /// a replay's copy of it is on screen already.
+    unsaved: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Replay {
+    /// The index of the next row.
+    next: usize,
+    /// The first row drawn: those before it are on screen.
+    from: usize,
+    /// The last row was drawn: its cards follow it.
+    drawing: bool,
+}
+
+impl Catchup {
+    /// A reset: the replay of `session` follows. `empty` says that the
+    /// timeline holds nothing. Returns whether the timeline starts over:
+    /// another session's replay is drawn whole.
+    fn reset(&mut self, session: &str, empty: bool) -> bool {
+        let same = session == self.session;
+        // A count the brain never said draws nothing again, as a reconnect
+        // always did.
+        let from = if same && !empty { self.held.unwrap_or(usize::MAX) } else { 0 };
+        self.quiet = same && !empty;
+        self.replay = Some(Replay { next: 0, from, drawing: false });
+        if !same {
+            self.session = session.to_string();
+            self.held = None;
+            self.unsaved = None;
+        }
+        !same
+    }
+
+    /// A replayed row; `user` is a user row's text. Whether it is drawn.
+    fn row(&mut self, user: Option<&str>) -> bool {
+        let Some(replay) = self.replay.as_mut() else { return true };
+        let index = replay.next;
+        replay.next += 1;
+        let mut draw = index >= replay.from;
+        // Drawn live, and saved while this page was away: on screen.
+        if draw && user.is_some() && user == self.unsaved.as_deref() {
+            self.unsaved = None;
+            draw = false;
+        }
+        replay.drawing = draw;
+        draw
+    }
+
+    /// A replayed card (`replay: true`): drawn when its row was.
+    fn card(&self) -> bool {
+        self.replay.as_ref().is_none_or(|replay| replay.drawing)
+    }
+
+    /// A reconnection frame that is no row: the attach's notice.
+    fn notice(&self) -> bool {
+        !self.quiet
+    }
+
+    /// The brain says how many messages a session's history holds
+    /// (`<count> <session>`): the end of a replay, or a saved turn, which
+    /// the timeline showed as it ran.
+    fn length(&mut self, content: &str) {
+        let Some((count, session)) = content.split_once(' ') else { return };
+        let Ok(count) = count.parse::<usize>() else { return };
+        if session != self.session {
+            return;
+        }
+        self.held = Some(count);
+        if self.replay.take().is_none() {
+            self.unsaved = None;
+        }
+    }
+
+    /// A user row drawn as its turn begins.
+    fn drawn_live(&mut self, text: &str) {
+        self.unsaved = Some(text.to_string());
+    }
 }
 
 // ── UI model ─────────────────────────────────────────────────────────
@@ -822,6 +921,9 @@ pub struct Chat {
     /// `UnboundedSender<ClientMsg>` is Send+Sync+'static which is the
     /// storage requirement here.
     outbound: RwSignal<Option<mpsc::UnboundedSender<ClientMsg>>>,
+    /// What the timeline holds of its session, across reconnects. Nothing
+    /// is drawn from it.
+    catchup: StoredValue<Catchup>,
 }
 
 /// Ends a conversation's socket task when the view that started it is
@@ -861,6 +963,7 @@ impl Chat {
             pending: RwSignal::new(Vec::<PendingAttachment>::new()),
             next_local_id: RwSignal::new(0u32),
             outbound: RwSignal::new(None::<mpsc::UnboundedSender<ClientMsg>>),
+            catchup: StoredValue::new(Catchup::default()),
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::unbounded::<()>();
@@ -881,7 +984,7 @@ impl Chat {
     /// a command when it starts with a slash. While this page observes it
     /// first asks for control.
     fn send_msg(self) {
-        let Chat { messages, input, reasoning, writes, held, takeover_open, pending, outbound, .. } = self;
+        let Chat { messages, input, reasoning, writes, held, takeover_open, pending, outbound, catchup, .. } = self;
         if send_step(writes.get_untracked()) == SendStep::AskForControl {
             held.set(Some(Held::Composer));
             takeover_open.set(true);
@@ -925,6 +1028,7 @@ impl Chat {
         // would otherwise skip what the operator typed.
         if let ClientMsg::Msg { text, .. } = &msg {
             messages.update(|m| m.push(Arc::new(Bubble::User { text: text.clone(), images: sent_images.clone(), files: sent_files.clone() })));
+            catchup.update_value(|c| c.drawn_live(text));
         } else if let ClientMsg::Slash { command, args } = &msg {
             let display = if args.is_empty() {
                 command.clone()
@@ -1392,7 +1496,7 @@ pub fn ChatPane(#[prop(into)] reading: Signal<bool>) -> impl IntoView {
 /// has the theme, the font and the lock.
 #[component]
 fn PaneBody(reading: bool) -> impl IntoView {
-    let chat = Chat::start(if reading { Seat::READING } else { Seat::PANE });
+    let chat = Chat::start(if reading { Seat::READING } else { Seat::CONSOLE });
     let Chat { messages, streaming, connected, thinking, thinking_tool, session_name, input, current_setup, writes, takeover_open, pending, next_local_id, .. } = chat;
     let lightbox = RwSignal::new(None::<MediaCard>);
     provide_context(lightbox);
@@ -1462,7 +1566,7 @@ fn PaneBody(reading: bool) -> impl IntoView {
 /// page. The reasoning text stays its own signal so it can never reach the
 /// timeline.
 async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
-    let Chat { outbound, connected, thinking, reasoning, current_setup, .. } = chat;
+    let Chat { outbound, connected, thinking, streaming, reasoning, current_setup, .. } = chat;
     let mut backoff_ms: u32 = 1000;
     loop {
         if stop.is_set() {
@@ -1481,9 +1585,11 @@ async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
         outbound.set(None);
         connected.set(false);
         thinking.set(false);
-        // The reasoning of the turn that was running went with the
-        // connection as well.
+        // The reasoning and the partial text of the turn that was running
+        // went with the connection as well: the turn's reply comes whole
+        // with its end (the mirror), or with the replay of the next attach.
         reasoning.set(String::new());
+        streaming.set(String::new());
         // A stale in-flight wizard step belongs to the dead connection.
         current_setup.set(None);
 
@@ -1518,25 +1624,16 @@ enum ExitReason {
 }
 
 async fn run_ws_once(mut rx: mpsc::UnboundedReceiver<ClientMsg>, chat: Chat, seat: Seat, stop: &mut Stop) -> ExitReason {
-    let Chat { messages, connected, writes, .. } = chat;
+    let Chat { connected, writes, .. } = chat;
     let ws = match WebSocket::open(&ws_url(seat)) {
         Ok(ws) => ws,
         Err(e) => return ExitReason::Err(format!("open: {e:?}")),
     };
     connected.set(true);
 
-    // Reconnection-briefing gate, snapshotted PER CONNECTION before any
-    // frame is processed. On attach the brain replays the whole session
-    // history as a series of `kind:"reconnection"` System frames. We want
-    // them on a cold open (empty timeline — the operator needs the
-    // briefing) but NOT on a reconnect where we still hold the timeline
-    // in memory (pure noise). Keying on "did the timeline already have
-    // content when this socket opened" is robust to iOS Safari dropping
-    // the WS mid-briefing (which defeated the old "flip a flag on the
-    // first non-reconnection frame" heuristic — the flag never flipped,
-    // so every reconnect re-dumped the full history) AND to a context
-    // reset (timeline empty ⇒ we correctly re-show the briefing).
-    let mut had_content_at_connect = messages.with_untracked(|m| !m.is_empty());
+    // On attach the brain replays the whole session history as a series
+    // of `kind:"reconnection"` System frames; what of it is drawn is the
+    // catch-up's to say (`Catchup`), across every connection of the page.
 
     let (mut sink, mut stream) = ws.split();
 
@@ -1548,7 +1645,7 @@ async fn run_ws_once(mut rx: mpsc::UnboundedReceiver<ClientMsg>, chat: Chat, sea
     let attach_json =
         serde_json::to_string(&ClientMsg::Attach {
             session: String::new(),
-            mirror: seat.mirror,
+            mirror: true,
         })
         .expect("ClientMsg always serializes");
     if let Err(e) = sink.send(WsMessage::Text(attach_json)).await {
@@ -1594,7 +1691,7 @@ async fn run_ws_once(mut rx: mpsc::UnboundedReceiver<ClientMsg>, chat: Chat, sea
                     writes.set(role == "writer");
                     continue;
                 }
-                handle_server_msg(srv, chat, &mut had_content_at_connect);
+                handle_server_msg(srv, chat);
             }
             Ok(WsMessage::Bytes(_)) => {
                 // /ws/chat is text-only; ignore stray binary.
@@ -1620,58 +1717,45 @@ fn offer_downloads_by_itself(writes: bool, kiosk: bool) -> bool {
     writes && !kiosk
 }
 
-fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bool) {
-    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, writes, .. } = chat;
+fn handle_server_msg(srv: ServerMsg, chat: Chat) {
+    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, writes, catchup, .. } = chat;
     // The transcript-reset frame heads every history replay (an attach, a
-    // /switch, a /new) and names the session. Another session than the one
-    // shown: the timeline starts over and the replay that follows renders.
-    // The same session (a reconnect): nothing changes, and the replay stays
-    // suppressed below, so a flaky connection keeps its tool cards.
+    // /switch, a /new, a move of every console) and names the session.
+    // Another session than the one shown: the timeline starts over and the
+    // replay that follows renders. The same session (a reconnect): the
+    // timeline stays, and the replay draws only the rows it lacks.
     if let ServerMsg::System { kind, content } = &srv
         && kind == "reset"
     {
-        if *content != session_name.get_untracked() {
+        let empty = messages.with_untracked(|m| m.is_empty());
+        if catchup.try_update_value(|c| c.reset(content, empty)).unwrap_or(true) {
             messages.set(Vec::new());
             streaming.set(String::new());
-            *had_content_at_connect = false;
         }
         session_name.set(content.clone());
         return;
     }
-    // Reconnection-briefing filter. On attach the brain replays the whole
-    // session history as a series of `kind:"reconnection"` System frames.
-    // We want them on a cold open (empty timeline — the operator needs the
-    // briefing) but NOT on a reconnect where we still hold the timeline in
-    // memory (pure noise — e.g. iOS Safari closing the WS on app-switch).
-    //
-    // `had_content_at_connect` is snapshotted once per socket in
-    // `run_ws_once`, BEFORE any frame is processed, so the whole briefing
-    // series is judged against the timeline's state at connect — not its
-    // state mid-replay. This is robust to the WS dropping mid-briefing
-    // (the old "flip a flag on the first non-reconnection frame" heuristic
-    // never flipped in that case and re-dumped the full history on every
-    // reconnect) and degrades correctly on a context reset (timeline empty
-    // ⇒ briefing re-shown).
-    let is_reconnection_msg = matches!(
-        &srv,
-        ServerMsg::System { kind, .. } if kind == "reconnection"
-    );
-    if is_reconnection_msg && *had_content_at_connect {
-        if let ServerMsg::System { content, .. } = &srv {
-            // Still extract session=foo so the topbar stays accurate
-            // even when we suppress the bubble.
-            for tok in content.split_whitespace() {
-                if let Some(rest) = tok.strip_prefix("session=") {
-                    session_name.set(
-                        rest.trim_end_matches(|c: char| {
-                            !c.is_alphanumeric() && c != '-' && c != '_'
-                        })
-                        .to_string(),
-                    );
-                }
-            }
-        }
+    // How many messages the history holds: no bubble.
+    if let ServerMsg::System { kind, content } = &srv
+        && kind == "history_length"
+    {
+        catchup.update_value(|c| c.length(content));
         return;
+    }
+    // A replayed row is drawn when the timeline lacks it; the attach's
+    // notice, unless the replay was a reconnect's (`Catchup`).
+    if let ServerMsg::System { kind, content } = &srv
+        && kind == "reconnection"
+    {
+        let user = content.strip_prefix("[user] ");
+        let draw = if user.is_some() || content.starts_with("[assistant] ") {
+            catchup.try_update_value(|c| c.row(user)).unwrap_or(true)
+        } else {
+            catchup.with_value(|c| c.notice())
+        };
+        if !draw {
+            return;
+        }
     }
     match srv {
         ServerMsg::Token { text } => {
@@ -1732,6 +1816,9 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bo
             let bubble = if (kind == "reconnection" || kind == "mirror_begin")
                 && let Some(text) = content.strip_prefix("[user] ")
             {
+                if kind == "mirror_begin" {
+                    catchup.update_value(|c| c.drawn_live(text));
+                }
                 Bubble::User { text: text.to_string(), images: Vec::new(), files: Vec::new() }
             } else if kind == "reconnection"
                 && let Some(text) = content.strip_prefix("[assistant] ")
@@ -1804,11 +1891,10 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bo
             reasoning.update(|s| s.push_str(&text));
         }
         ServerMsg::Media { id, width, height, byte_size, name, origin, caption, replay, url, .. } => {
-            // History replays (`replay:true`) follow the same rule as the
-            // reconnection briefing: shown on a cold open, suppressed when
-            // the timeline is already populated (a WS flap would otherwise
-            // re-dump every card).
-            if replay && *had_content_at_connect {
+            // A replay's card (`replay:true`) follows its row: drawn when
+            // the row was (`Catchup::card`). The cards of the operator's
+            // attachments under a turn another console started come so too.
+            if replay && !catchup.with_value(|c| c.card()) {
                 return;
             }
             messages.update(|m| {
@@ -1817,7 +1903,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat, had_content_at_connect: &mut bo
         }
         ServerMsg::File { path, name, byte_size, media_type, origin, caption, replay, url, .. } => {
             // Same replay rule as the media card.
-            if replay && *had_content_at_connect {
+            if replay && !catchup.with_value(|c| c.card()) {
                 return;
             }
             // A live offer starts its download by itself where the page's
@@ -2490,17 +2576,20 @@ where
 mod seat_tests {
     use super::*;
 
-    /// A console's attach is the frame it always was; a pane asks for
-    /// every turn; the reading seat is its own path on the socket. The
-    /// frames are the ones embra-web's `chat_bridge::ClientMsg` reads.
+    /// Every page asks to be shown every turn, whichever console started
+    /// it (the terminal, another page); the reading seat is its own path on
+    /// the socket. The frames are the ones embra-web's
+    /// `chat_bridge::ClientMsg` reads, and the attach is the one the page
+    /// sends at every connection.
     #[test]
-    fn a_consoles_attach_is_unchanged_and_a_pane_asks_for_every_turn() {
-        let attach = |seat: Seat| serde_json::to_string(&ClientMsg::Attach { session: String::new(), mirror: seat.mirror }).unwrap();
-        assert_eq!(attach(Seat::CONSOLE), r#"{"t":"attach","session":""}"#);
-        assert_eq!(attach(Seat::PANE), r#"{"t":"attach","session":"","mirror":true}"#);
-        assert_eq!(attach(Seat::READING), r#"{"t":"attach","session":"","mirror":true}"#);
-        assert_eq!((Seat::CONSOLE.path(), Seat::PANE.path(), Seat::READING.path()), ("/ws/chat", "/ws/chat", "/ws/chat?read=1"));
-        assert_eq!([Seat::CONSOLE, Seat::PANE, Seat::READING].map(|seat| seat.reading), [false, false, true]);
+    fn every_page_asks_for_every_turn_and_the_reading_seat_has_its_path() {
+        let attach = serde_json::to_string(&ClientMsg::Attach { session: String::new(), mirror: true }).unwrap();
+        assert_eq!(attach, r#"{"t":"attach","session":"","mirror":true}"#);
+        let source = include_str!("chat.rs");
+        let sent = source.split("let attach_json =").nth(1).and_then(|rest| rest.split(".expect(").next()).expect("the attach the socket sends");
+        assert!(sent.contains("mirror: true,"), "{sent}");
+        assert_eq!((Seat::CONSOLE.path(), Seat::READING.path()), ("/ws/chat", "/ws/chat?read=1"));
+        assert_eq!([Seat::CONSOLE, Seat::READING].map(|seat| seat.reading), [false, true]);
     }
 
     /// An offered file is fetched by itself where the page's operator
@@ -2585,5 +2674,126 @@ mod state_word_tests {
         for kind in ["info", "reconnection", "reset", ""] {
             assert_eq!(system_kind_word(kind, "anything"), "", "{kind}");
         }
+    }
+}
+
+#[cfg(test)]
+mod catchup_tests {
+    use super::*;
+
+    /// A replay as the brain sends one: its reset, its rows (a card under
+    /// one), its history length, then the attach's notice. What is drawn,
+    /// as `handle_server_msg` asks the catch-up.
+    fn replay(c: &mut Catchup, session: &str, empty: bool, rows: &[&str], card_under: Option<usize>) -> Vec<String> {
+        let mut drawn = Vec::new();
+        if c.reset(session, empty) {
+            drawn.push("(cleared)".to_string());
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if c.row(row.strip_prefix("[user] ")) {
+                drawn.push(row.to_string());
+            }
+            if card_under == Some(i) && c.card() {
+                drawn.push(format!("card of {row}"));
+            }
+        }
+        c.length(&format!("{} {session}", rows.len()));
+        if c.notice() {
+            drawn.push(format!("Session '{session}' attached ({} messages restored)", rows.len()));
+        }
+        drawn
+    }
+
+    const FOUR: [&str; 4] = ["[user] hello", "[assistant] hi", "[user] the plan?", "[assistant] Three steps."];
+
+    /// The first replay draws every row and its notice; a reconnect with
+    /// nothing new draws nothing, and the timeline keeps what it shows.
+    #[test]
+    fn a_reconnect_with_nothing_new_draws_nothing() {
+        let mut c = Catchup::default();
+        let first = replay(&mut c, "main", true, &FOUR, Some(0));
+        assert_eq!(first, ["(cleared)", "[user] hello", "card of [user] hello", "[assistant] hi", "[user] the plan?", "[assistant] Three steps.", "Session 'main' attached (4 messages restored)"]);
+        assert_eq!(replay(&mut c, "main", false, &FOUR, Some(0)), [] as [&str; 0]);
+    }
+
+    /// A turn typed at another console while this page was away is in
+    /// the replay of its next attach: its rows are drawn, with their cards,
+    /// under what the page shows.
+    #[test]
+    fn a_reconnect_draws_the_turns_that_were_missed_with_their_cards() {
+        let mut c = Catchup::default();
+        replay(&mut c, "main", true, &FOUR[..2], None);
+        let missed = replay(&mut c, "main", false, &FOUR, Some(2));
+        assert_eq!(missed, ["[user] the plan?", "card of [user] the plan?", "[assistant] Three steps."]);
+    }
+
+    /// The turns a page is shown as they run (its own, the mirror's) are
+    /// counted by the length that follows each save: a reconnect after them
+    /// draws none of them again.
+    #[test]
+    fn a_turn_shown_live_and_saved_is_not_drawn_again() {
+        let mut c = Catchup::default();
+        replay(&mut c, "main", true, &FOUR[..2], None);
+        c.drawn_live("the plan?");
+        c.length("4 main");
+        assert_eq!(replay(&mut c, "main", false, &FOUR, None), [] as [&str; 0]);
+    }
+
+    /// A row drawn as its turn began, whose turn was saved while the page
+    /// was away: the replay draws the reply and not the row again.
+    #[test]
+    fn a_row_drawn_live_and_saved_while_away_is_not_drawn_twice() {
+        let mut c = Catchup::default();
+        replay(&mut c, "main", true, &FOUR[..2], None);
+        c.drawn_live("the plan?");
+        assert_eq!(replay(&mut c, "main", false, &FOUR, None), ["[assistant] Three steps."]);
+    }
+
+    /// A row drawn live is forgotten once its turn is saved: a later turn
+    /// with the same words, saved while the page was away, is drawn.
+    #[test]
+    fn a_row_saved_while_shown_does_not_hide_a_later_one_with_the_same_words() {
+        let mut c = Catchup::default();
+        replay(&mut c, "main", true, &["[user] ok", "[assistant] Done."], None);
+        c.drawn_live("ok");
+        c.length("4 main");
+        let rows = ["[user] ok", "[assistant] Done.", "[user] ok", "[assistant] Done.", "[user] ok", "[assistant] Done again."];
+        assert_eq!(replay(&mut c, "main", false, &rows, None), ["[user] ok", "[assistant] Done again."]);
+    }
+
+    /// Another session's replay starts the timeline over and is drawn
+    /// whole; so is one into an empty timeline.
+    #[test]
+    fn another_session_or_an_empty_timeline_is_drawn_whole() {
+        let mut c = Catchup::default();
+        replay(&mut c, "main", true, &FOUR, None);
+        let other = replay(&mut c, "research", false, &FOUR[..2], None);
+        assert_eq!(other, ["(cleared)", "[user] hello", "[assistant] hi", "Session 'research' attached (2 messages restored)"]);
+        let again = replay(&mut c, "research", true, &FOUR[..2], None);
+        assert_eq!(again, ["[user] hello", "[assistant] hi", "Session 'research' attached (2 messages restored)"]);
+    }
+
+    /// A length of another session is not this timeline's; a count the
+    /// brain never said draws nothing again, as a reconnect always did.
+    #[test]
+    fn a_length_of_another_session_or_none_said_counts_nothing() {
+        let mut c = Catchup::default();
+        assert!(c.reset("main", true));
+        for row in FOUR {
+            c.row(row.strip_prefix("[user] "));
+        }
+        c.length("4 research");
+        c.length("four main");
+        assert_eq!(c.held, None);
+        assert!(!c.reset("main", false));
+        assert!(FOUR.iter().all(|row| !c.row(row.strip_prefix("[user] "))));
+    }
+
+    /// A card outside any replay (the cards under a mirrored row, or a
+    /// live tool's) is drawn.
+    #[test]
+    fn a_card_outside_a_replay_is_drawn() {
+        let c = Catchup::default();
+        assert!(c.card());
     }
 }

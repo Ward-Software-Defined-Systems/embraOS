@@ -240,17 +240,6 @@ pub struct SessionStore {
 pub struct SessionManager {
     store: SessionStore,
     pub active_session: Option<String>,
-    /// Set by the SessionAttach handler when a resume briefing should fire
-    /// on the next user turn (existing session, prior history, Operational
-    /// mode). The UserMessage handler reads-and-clears this flag and
-    /// substitutes the `<session_resumption>` wrapper for the brain-facing
-    /// call; the synthetic UserMessage's raw `content` (`[Session resumed]`)
-    /// is what gets persisted to history. Pure runtime state — not
-    /// serialized, no schema bump. It carries since when the operator was
-    /// away, for the digest of what happened meanwhile (`sessions::away`).
-    pub pending_resume_briefing: Option<ResumeBriefing>,
-    /// A trigger turn waiting for its turn (runtime only, never serialized).
-    pub pending_trigger: Option<TriggerTurn>,
     /// When a resume briefing was last STARTED per session (runtime only,
     /// never serialized). Read/written by the briefing dispatch sites in
     /// grpc_service.rs to enforce `RESUME_BRIEFING_ATTEMPT_COOLDOWN_SECS`.
@@ -302,10 +291,10 @@ impl std::ops::Deref for SessionManager {
     }
 }
 
-/// A trigger turn waiting for its turn: a reminder or a cron job set with
-/// `act=true` fired (`proactive::ActTrigger`). Set by the notification arm
-/// of the stream that holds the receiver, taken once by the UserMessage
-/// arm like `pending_resume_briefing`.
+/// A trigger turn: a reminder or a cron job set with `act=true` fired
+/// (`proactive::ActTrigger`). The notification arm of the stream that holds
+/// the receiver hands it to the turn it starts (`Handed::Trigger`), never
+/// through state another console's message could take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerTurn {
     pub kind: crate::proactive::TriggerKind,
@@ -313,7 +302,12 @@ pub struct TriggerTurn {
     pub body: String,
 }
 
-/// A resume briefing waiting for its turn.
+/// A resume briefing, handed to its own turn (`Handed::Briefing`) by the
+/// attach after an absence and by `/switch`. The UserMessage arm then
+/// substitutes the `<session_resumption>` wrapper for the brain-facing
+/// call; the synthetic message's raw `content` (`[Session resumed]`) is
+/// what is saved. It carries since when the operator was away, for the
+/// digest of what happened meanwhile (`sessions::away`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumeBriefing {
     /// The session's `last_active` as it stood before this attach: the
@@ -331,8 +325,6 @@ impl SessionManager {
                 write_locks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             },
             active_session: None,
-            pending_resume_briefing: None,
-            pending_trigger: None,
             briefing_attempts: std::collections::HashMap::new(),
             pending_media: std::collections::HashMap::new(),
             pending_files: std::collections::HashMap::new(),
@@ -606,13 +598,17 @@ impl SessionStore {
     /// `closes` names the record the turn left when it started
     /// (`open_turn`): the meta write removes it, so a turn is on record as
     /// open or as saved and never as both.
+    ///
+    /// Returns how many messages the history holds with the turn, which
+    /// the consoles are told (`send_history_length`); `None` when no
+    /// history document was there to take it.
     pub async fn append_turn(
         &self,
         name: &str,
         messages: &[Message],
         events_seen_at: Option<DateTime<Utc>>,
         closes: Option<&str>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<Option<usize>, SessionError> {
         let lock = self.write_lock(name);
         let _held = lock.lock().await;
 
@@ -674,7 +670,7 @@ impl SessionStore {
 
         // The turn is saved once a power cut cannot take it (`durable`).
         crate::durable::sync_data().await;
-        Ok(())
+        Ok(appended_turn_count.map(|n| n as usize))
     }
 
     /// Put a turn on record before its first model call: the operator's
@@ -1106,9 +1102,11 @@ mod append_turn_tests {
         let mgr = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
         let at = DateTime::parse_from_rfc3339("2026-10-29T10:00:00Z").unwrap().with_timezone(&Utc);
 
-        mgr.append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(at), None)
+        let held = mgr
+            .append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(at), None)
             .await
             .expect("saved");
+        assert_eq!(held, Some(3), "the history's length with the turn: the earlier message and the two");
 
         let writes = puts(&server).await;
         let paths: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
@@ -1399,8 +1397,7 @@ mod recorded_model_tests {
 mod turn_count_meta_tests {
     //! Serde shape of the additive `SessionMeta.turn_count` field. The
     //! stamp-on-append and derive-and-backfill paths need a live
-    //! WardSONDB, so they are QEMU-verified rather than unit-tested
-    //! (same convention as pending_resume_briefing_tests below).
+    //! WardSONDB, so they are QEMU-verified rather than unit-tested.
     use super::*;
     use serde_json::json;
 
@@ -1497,63 +1494,6 @@ mod list_order_tests {
 }
 
 #[cfg(test)]
-mod pending_resume_briefing_tests {
-    //! Verifies the in-memory `pending_resume_briefing` flag added for
-    //! the SessionAttach → UserMessage resume-briefing handshake. The
-    //! full briefing loop (SessionAttach → synthetic dispatch → model
-    //! call → stream → persist) depends on a live WardSONDB and LLM
-    //! provider, so it is QEMU-verified rather than unit-tested.
-    use super::*;
-
-    #[test]
-    fn pending_resume_briefing_defaults_to_none() {
-        // Dummy client — never connected; these tests don't touch the DB.
-        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
-        let mgr = SessionManager::new(db);
-        assert!(
-            mgr.pending_resume_briefing.is_none(),
-            "default must be None so the first turn after construction isn't accidentally treated as a resumption"
-        );
-    }
-
-    #[test]
-    fn pending_resume_briefing_is_taken_once_with_its_cutoff() {
-        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
-        let mut mgr = SessionManager::new(db);
-        let since = "2026-09-29T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        mgr.pending_resume_briefing = Some(ResumeBriefing { away_since: Some(since) });
-        // Mirrors the read-and-clear in grpc_service.rs's UserMessage
-        // handler: `take` returns the briefing and leaves None, so it is
-        // one-shot, and the cutoff travels with it.
-        let was = mgr.pending_resume_briefing.take();
-        assert_eq!(was, Some(ResumeBriefing { away_since: Some(since) }));
-        assert!(
-            mgr.pending_resume_briefing.is_none(),
-            "after take, subsequent turns are not briefings"
-        );
-    }
-}
-
-#[cfg(test)]
-mod pending_trigger_tests {
-    use super::*;
-
-    #[test]
-    fn a_trigger_is_taken_once() {
-        let mut mgr = SessionManager::new(WardsonDbClient::from_url("http://127.0.0.1:1"));
-        assert!(mgr.pending_trigger.is_none());
-        let trigger = TriggerTurn {
-            kind: crate::proactive::TriggerKind::Reminder,
-            headline: "check the build".into(),
-            body: "check the build".into(),
-        };
-        mgr.pending_trigger = Some(trigger.clone());
-        assert_eq!(mgr.pending_trigger.take(), Some(trigger));
-        assert!(mgr.pending_trigger.is_none(), "after take, the next turn is an operator turn");
-    }
-}
-
-#[cfg(test)]
 mod staged_file_tests {
     use super::*;
 
@@ -1587,8 +1527,7 @@ mod briefing_attempt_cooldown_tests {
     //! Verifies the runtime `briefing_attempts` map that backs the
     //! resume-briefing attempt cooldown (session-ux-fixes). The full
     //! gate (idle check + cooldown + synthetic dispatch) depends on a
-    //! live WardSONDB and LLM provider, so it is QEMU-verified — same
-    //! convention as pending_resume_briefing_tests above.
+    //! live WardSONDB and LLM provider, so it is QEMU-verified.
     use super::*;
     use std::time::Duration;
 

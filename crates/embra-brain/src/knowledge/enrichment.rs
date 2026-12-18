@@ -255,8 +255,8 @@ fn retrieved_context_block(
 }
 
 /// Brain-facing wrapper for a resume-briefing turn. Used in place of
-/// `build_turn_context` when `SessionManager::pending_resume_briefing`
-/// is set. The wrapper is per-turn only — the synthetic UserMessage's
+/// `build_turn_context` when the turn is handed a briefing
+/// (`Handed::Briefing`). The wrapper is per-turn only — the synthetic UserMessage's
 /// raw content (`[Session resumed]`) is what persists to history, so
 /// this instruction never leaks into subsequent turns. The system
 /// prompt is untouched, so prompt caching stays warm.
@@ -347,8 +347,8 @@ fn is_chatty_filler(s: &str) -> bool {
 #[cfg(test)]
 mod resumption_context_tests {
     //! Verifies the brain-facing wrapper used in place of
-    //! `build_turn_context` when `SessionManager::pending_resume_briefing`
-    //! is set. The wrapper is per-turn only — raw `msg.content`
+    //! `build_turn_context` when the turn is handed a briefing
+    //! (`Handed::Briefing`). The wrapper is per-turn only — raw `msg.content`
     //! (`[Session resumed]`) is what persists to history.
     use super::*;
 

@@ -37,6 +37,9 @@ pub(super) enum Holder {
     Swarm,
     /// This instance's soul is asked about the charter of an epoch.
     Clearance,
+    /// A console changes the session every console is in (`/switch`,
+    /// `/new`, `/close`, or a call of the API that does the same).
+    Switch,
 }
 
 impl Holder {
@@ -47,6 +50,7 @@ impl Holder {
             Holder::Move => 3,
             Holder::Swarm => 4,
             Holder::Clearance => 5,
+            Holder::Switch => 6,
         }
     }
 
@@ -57,6 +61,7 @@ impl Holder {
             3 => Some(Holder::Move),
             4 => Some(Holder::Swarm),
             5 => Some(Holder::Clearance),
+            6 => Some(Holder::Switch),
             _ => None,
         }
     }
@@ -69,6 +74,21 @@ impl Holder {
             Holder::Move => "This instance is moving to another session for its epoch. Your turn starts after it.",
             Holder::Swarm => crate::swarm::texts::TURN_RUNS,
             Holder::Clearance => "This instance's soul is asked about the charter of an epoch. Your turn starts after it.",
+            Holder::Switch => "Another console is changing the session. Your turn starts after it.",
+        }
+    }
+
+    /// What a console is told when its change of the session (`/switch`,
+    /// `/new`, `/close`) has to wait for this one: the consoles change
+    /// session together, never under a turn that runs.
+    pub(super) const fn told_to_a_session_change_that_waits(self) -> &'static str {
+        match self {
+            Holder::Turn => "A turn is running on this instance. The session changes after it.",
+            Holder::Check => "A replicant check is running on this instance. The session changes after it.",
+            Holder::Move => "This instance is moving to another session for its epoch. The session changes after it.",
+            Holder::Swarm => "A swarm turn is running on this instance. The session changes after it.",
+            Holder::Clearance => "This instance's soul is asked about the charter of an epoch. The session changes after it.",
+            Holder::Switch => "Another console is changing the session. This change is made after it.",
         }
     }
 }
@@ -145,6 +165,12 @@ impl TurnGate {
         let held = self.lock.clone().try_lock_owned().ok()?;
         self.holder.store(holder.code(), Ordering::SeqCst);
         Some(TurnPass { gate: self.clone(), held: Some(held) })
+    }
+
+    /// How many wait in line for the gate.
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     /// Moves each time the gate is given back: what a turn that never stands
@@ -272,9 +298,10 @@ mod tests {
 
     #[test]
     fn each_holder_has_its_sentence_for_one_who_waits() {
-        for holder in [Holder::Turn, Holder::Check, Holder::Move, Holder::Swarm, Holder::Clearance] {
+        for holder in [Holder::Turn, Holder::Check, Holder::Move, Holder::Swarm, Holder::Clearance, Holder::Switch] {
             assert_eq!(Holder::of(holder.code()), Some(holder));
             assert!(holder.told_to_one_who_waits().ends_with("starts after it."), "{holder:?}");
+            assert!(holder.told_to_a_session_change_that_waits().ends_with(" after it."), "{holder:?}");
         }
         assert_eq!(Holder::of(0), None);
     }

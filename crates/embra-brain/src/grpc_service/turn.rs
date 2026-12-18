@@ -40,12 +40,13 @@ pub(super) enum Handed<'a> {
     /// A swarm turn (embraOS-Epoch-Swarm, experimental): nobody typed it.
     /// The runner started it under the turn gate, which it holds.
     Swarm(&'a super::swarm::Job),
-}
-
-impl From<Option<crate::sessions::CutTurn>> for Handed<'_> {
-    fn from(cut: Option<crate::sessions::CutTurn>) -> Self {
-        cut.map_or(Handed::Nothing, Handed::Cut)
-    }
+    /// A resume briefing (an attach after an absence, `/switch`): the
+    /// absence it tells of. It rides its own turn, so that a message
+    /// another console sent meanwhile, which can get the gate first, is
+    /// never taken for it.
+    Briefing(crate::sessions::ResumeBriefing),
+    /// The turn a reminder or a job asked for (`act: true`), the same way.
+    Trigger(crate::sessions::TriggerTurn),
 }
 
 /// A swarm turn, saved under `row`: the brain's own, like the turn
@@ -67,6 +68,42 @@ pub(super) async fn swarm_turn(
     handle_turn(request, Handed::Swarm(job), tx, ctx, config_tz, api_key, stop_rx).await
 }
 
+/// A resume briefing's turn: the row `[Session resumed]`, the absence
+/// `briefing` tells of.
+pub(super) async fn briefing_turn(
+    briefing: crate::sessions::ResumeBriefing,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) -> anyhow::Result<()> {
+    handle_turn(synthetic_message(BRIEFING_ROW.to_string()), Handed::Briefing(briefing), tx, ctx, config_tz, api_key, stop_rx).await
+}
+
+/// The turn a reminder or a job asked for, saved under `row`.
+pub(super) async fn trigger_turn(
+    trigger: crate::sessions::TriggerTurn,
+    row: String,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) -> anyhow::Result<()> {
+    handle_turn(synthetic_message(row), Handed::Trigger(trigger), tx, ctx, config_tz, api_key, stop_rx).await
+}
+
+/// The row a resume briefing is saved under.
+pub(super) const BRIEFING_ROW: &str = "[Session resumed]";
+
+/// A message of the brain's own making, as a console's would arrive.
+fn synthetic_message(content: String) -> ConversationRequest {
+    ConversationRequest {
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })),
+    }
+}
+
 /// `handle_request`, with what the turn is handed. With a cut turn the
 /// user message is the row the turn is saved under and the model is sent
 /// the cut call's messages as they were: nothing is built from the
@@ -82,7 +119,13 @@ async fn handle_turn(
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
-    let result = run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx).await;
+    // The request's future is the largest of the brain's (a turn's whole
+    // state, some 33 KB): on the heap, it is no part of the futures of the
+    // callers that await a turn (a console's stream, the swarm's runner, a
+    // briefing, a trigger), each of which a debug build copies on its stack
+    // as it starts. Inline, a swarm turn's test needed the whole of a test
+    // thread's 2 MiB and overflowed it now and then.
+    let result = Box::pin(run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx)).await;
     // A turn that other consoles were shown went through a tee (`mirror`),
     // which ended with the turn's arm: its last frame is in this stream's
     // sink before the caller sends the next one, on every way out.
@@ -118,10 +161,12 @@ async fn run_request(
     let self_in_turn = in_turn.clone();
     match req.request_type {
         Some(conversation_request::RequestType::UserMessage(msg)) => {
-            let (resumed, job) = match handed {
-                Handed::Nothing => (None, None),
-                Handed::Cut(cut) => (Some(cut), None),
-                Handed::Swarm(job) => (None, Some(job)),
+            let (resumed, job, briefing, trigger) = match handed {
+                Handed::Nothing => (None, None, None, None),
+                Handed::Cut(cut) => (Some(cut), None, None, None),
+                Handed::Swarm(job) => (None, Some(job), None, None),
+                Handed::Briefing(briefing) => (None, None, Some(briefing), None),
+                Handed::Trigger(trigger) => (None, None, None, Some(trigger)),
             };
             // A turn `/continue` hands over: its message is the brain's own
             // row, never an answer to a setup step, a restore's
@@ -515,20 +560,19 @@ async fn run_request(
                 }
             };
 
-            // Resume-briefing branch: SessionAttach sets this flag for
-            // the next user turn (existing session with prior history,
-            // Operational mode). Read-and-clear, then substitute the
-            // `<session_resumption>` wrapper for the brain-facing call.
-            // Raw `msg.content` (`[Session resumed]`) is what the
-            // persistence step at the end of this handler writes to
-            // history, mirroring the auto-enrichment pattern below.
-            let pending_briefing =
-                if own { None } else { session_mgr.write().await.pending_resume_briefing.take() };
-            // A trigger turn (a reminder or job with act=true fired) carries
-            // the same kind of marker: synthetic for the attachments, an
+            // Resume-briefing branch: an attach or `/switch` hands its
+            // briefing to this turn (existing session with prior history,
+            // Operational mode), in-band: a message another console sent
+            // meanwhile may get the gate first, and is no briefing. The
+            // `<session_resumption>` wrapper is substituted for the
+            // brain-facing call. Raw `msg.content` (`[Session resumed]`) is
+            // what the persistence step at the end of this handler writes
+            // to history, mirroring the auto-enrichment pattern below.
+            let pending_briefing = briefing;
+            // A trigger turn (a reminder or job with act=true fired) is
+            // handed the same way: synthetic for the attachments, an
             // operator turn for the events block.
-            let pending_trigger =
-                if own { None } else { session_mgr.write().await.pending_trigger.take() };
+            let pending_trigger = trigger;
             // A briefing or a trigger's turn is decided on before the gate,
             // and the brain may have taken its seat in an epoch while this
             // one waited: the consoles are in the epoch's session now, and
@@ -710,6 +754,11 @@ async fn run_request(
             for (u, _) in &turn_files {
                 turn_refs.push(media::text::to_attachment_ref(u));
             }
+            // The consoles shown this turn get the cards of what the
+            // operator attached under its row, live (the image is opened
+            // where a console shows images): the turn's own console showed
+            // them when they were sent.
+            mirror.show_beside_the_row(attachment_frames("user", &turn_refs, false));
             if !turn_files.is_empty() {
                 // A text file rides the turn as its text (to TEXT_INLINE_MAX),
                 // a document as a block that names it: counted apart, the
@@ -1762,7 +1811,15 @@ async fn run_request(
                 // The meta write that follows the history write removes the
                 // turn's record: open, or saved, never both.
                 match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref()).await {
-                    Ok(()) => on_the_hub.saved(),
+                    // The consoles shown the turn hold the history with it
+                    // now: a page that reconnects later is replayed only
+                    // the rows past this count (`send_history_length`).
+                    Ok(held) => {
+                        on_the_hub.saved();
+                        if let Some(len) = held {
+                            send_history_length(tx, &session_name, len).await;
+                        }
+                    }
                     Err(crate::sessions::SessionError::LegacyReadOnly(sess)) => {
                         if let Some(id) = open_turn.as_deref() {
                             store.close_open_turn(&session_name, id).await;
@@ -1853,6 +1910,13 @@ async fn run_request(
                         let result = store.soft_delete(&del.name, msg.content.trim()).await;
                         if result.is_ok() {
                             session_mgr.write().await.forget(&del.name);
+                            // Every console is in no session now, this one
+                            // too: each is sent the status line, and reads
+                            // why in the turn's note below.
+                            if was_active {
+                                let status = status_line_now(db, &loaded_config.timezone, None).await;
+                                mirror.moved_every_console(Moved { session: None, history: Vec::new(), status, why: String::new(), told: None });
+                            }
                         }
                         match result {
                             Ok(()) => {
@@ -1993,18 +2057,14 @@ async fn run_request(
             // A slash command cancels a pending backup restore as well: the
             // confirmation is a plain message, and a command is not it.
             super::update::cancel_pending_restore(pending_backup_restore, tx).await;
-            if let Some(turn) = handle_slash_command(
+            if let Some(mut turn) = handle_slash_command(
                 &cmd.command, &cmd.args, tx, ctx, config_tz, api_key, stop_rx
             ).await {
                 // Slash command requested a synthetic user turn — feed it
                 // through the Brain. `/continue` hands its cut turn over
-                // with it.
-                let synthetic = ConversationRequest {
-                    request_type: Some(conversation_request::RequestType::UserMessage(
-                        UserMessage { content: turn.content, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() }
-                    )),
-                };
-                Box::pin(handle_turn(synthetic, turn.resumed.into(), tx, ctx, config_tz, api_key, stop_rx)).await?;
+                // with it, `/switch` its briefing.
+                let handed = turn.handed();
+                Box::pin(handle_turn(synthetic_message(turn.content), handed, tx, ctx, config_tz, api_key, stop_rx)).await?;
             }
             Ok(())
         }
@@ -2019,6 +2079,9 @@ async fn run_request(
                 let mgr = session_mgr.read().await;
                 (mgr.store(), mgr.active_session.clone())
             };
+            // The session every console is in before this attach: one that
+            // this attach changes moves the others with it.
+            let before = active.clone();
 
             // Determine session: explicit name > most recent active > "main"
             let session_name = if !attach.session_name.is_empty() {
@@ -2150,7 +2213,14 @@ async fn run_request(
                                 }
                             )),
                         })).await;
-                        history.len()
+                        let len = history.len();
+                        // The brain has one active session: an attach that
+                        // changed it (one that names another session, one
+                        // after a `/close`) takes the other consoles along.
+                        if before.as_deref() != Some(session_name.as_str()) {
+                            super::move_the_other_consoles(ctx, config_tz, Some(&session_name), history, format!("Another console attached session '{session_name}'.")).await;
+                        }
+                        len
                     }
                     Err(e) => {
                         send_system(
@@ -2297,27 +2367,15 @@ async fn run_request(
                         false
                     } else {
                         mgr.record_briefing_attempt(&session_name);
-                        // Attach does not touch `last_active`, so the meta
-                        // read for the idle gate still holds the start of
-                        // the absence.
-                        mgr.pending_resume_briefing = Some(crate::sessions::ResumeBriefing {
-                            away_since: meta.as_ref().map(|m| m.last_active),
-                        });
                         true
                     }
                 };
                 if fire {
-                    let synthetic = ConversationRequest {
-                        request_type: Some(conversation_request::RequestType::UserMessage(
-                            UserMessage {
-                                content: "[Session resumed]".to_string(),
-                                timestamp: None,
-                                attachment_ids: Vec::new(),
-                                file_paths: Vec::new(),
-                            }
-                        )),
-                    };
-                    Box::pin(handle_request(synthetic, tx, ctx, config_tz, api_key, stop_rx)).await?;
+                    // Attach does not touch `last_active`, so the meta read
+                    // for the idle gate still holds the start of the
+                    // absence.
+                    let briefing = crate::sessions::ResumeBriefing { away_since: meta.as_ref().map(|m| m.last_active) };
+                    Box::pin(briefing_turn(briefing, tx, ctx, config_tz, api_key, stop_rx)).await?;
                 } else {
                     info!(
                         target: "sessions",
@@ -2786,7 +2844,7 @@ pub(super) async fn tell_when_the_turn_ends(
 
 /// Tells one client that the frames that follow replay a session's history:
 /// it clears its transcript first. `content` names the session. Sent at the
-/// head of every replay and alone by `/new`, whose session has no history.
+/// head of every replay (`replay_history`).
 pub(super) async fn send_transcript_reset(
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     session: &str,
@@ -2801,11 +2859,53 @@ pub(super) async fn send_transcript_reset(
         .await;
 }
 
+/// Tells one client how many messages `session`'s history holds: after a
+/// replay's last row, and after a turn is saved (to every console shown the
+/// turn). No row: a page that reconnects keeps what it shows and is drawn
+/// only the replayed rows past this count (the mobile chat's catch-up); the
+/// terminal console redraws every replay and reads nothing in it.
+pub(super) async fn send_history_length(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, session: &str, len: usize) {
+    let _ = tx
+        .send(Ok(ConversationResponse {
+            response_type: Some(conversation_response::ResponseType::System(SystemMessage {
+                content: history_length_content(session, len),
+                msg_type: SystemMessageType::HistoryLength as i32,
+            })),
+        }))
+        .await;
+}
+
+/// The content of a history-length frame: the count, then the session
+/// (a session's name holds no space: `valid_session_name`).
+fn history_length_content(session: &str, len: usize) -> String {
+    format!("{len} {session}")
+}
+
+/// The cards a row of `role` brings: its attachments' media and file
+/// frames (an image's card, a file attached by the operator or offered by
+/// the intelligence). `replay` marks them as a replay's, which no console
+/// opens or downloads by itself; the cards under a row another console is
+/// sending now are live.
+pub(super) fn attachment_frames(role: &str, refs: &[crate::brain::AttachmentRef], replay: bool) -> Vec<ConversationResponse> {
+    refs.iter()
+        .map(|r| {
+            let frame = if r.is_image() {
+                conversation_response::ResponseType::Media(embra_common::proto::brain::MediaRef { replay, ..media::media_ref_from_attachment(r) })
+            } else {
+                let origin = if role == "user" { "attached" } else { "offered" };
+                conversation_response::ResponseType::File(embra_common::proto::brain::FileRef { replay, ..media::text::file_ref_from_attachment(r, origin) })
+            };
+            ConversationResponse { response_type: Some(frame) }
+        })
+        .collect()
+}
+
 /// Replays a session's history to one client: the reset frame, then one
 /// `[user] …` / `[assistant] …` row per message with its `replay:true` media
-/// and file frames right under it, so the cards come back with their turn.
-/// The attach and `/switch` both go through here, so they show the same
-/// thing.
+/// and file frames right under it, so the cards come back with their turn,
+/// then how many messages the history holds (`send_history_length`). The
+/// attach, `/switch`, `/new` (a history of none) and a move of every
+/// console all go through here, so they show the same thing.
 pub(super) async fn replay_history(
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     session: &str,
@@ -2824,22 +2924,11 @@ pub(super) async fn replay_history(
                 )),
             }))
             .await;
-        for r in msg.attachment_refs() {
-            let frame = if r.is_image() {
-                conversation_response::ResponseType::Media(media::media_ref_from_attachment(r))
-            } else {
-                let origin = if msg.role == "user" { "attached" } else { "offered" };
-                conversation_response::ResponseType::File(media::text::file_ref_from_attachment(
-                    r, origin,
-                ))
-            };
-            let _ = tx
-                .send(Ok(ConversationResponse {
-                    response_type: Some(frame),
-                }))
-                .await;
+        for frame in attachment_frames(&msg.role, msg.attachment_refs(), true) {
+            let _ = tx.send(Ok(frame)).await;
         }
     }
+    send_history_length(tx, session, history.len()).await;
 }
 
 /// The text of a response whose `Done` never went out. A stop that cuts the

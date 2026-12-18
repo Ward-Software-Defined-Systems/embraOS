@@ -288,6 +288,10 @@ fn system_msg_kind(t: i32) -> &'static str {
         // (`[user] …`), then its frames, then its end.
         7 => "mirror_begin",
         8 => "mirror_end",
+        // How many messages the session's history holds (`<count>
+        // <session>`), after a replay and after a saved turn: a page that
+        // reconnects draws only the replayed rows past it. No bubble.
+        9 => "history_length",
         _ => "unspecified",
     }
 }
@@ -530,6 +534,7 @@ mod frame_tests {
             (SystemMessageType::TranscriptReset, "reset"),
             (SystemMessageType::MirrorBegin, "mirror_begin"),
             (SystemMessageType::MirrorEnd, "mirror_end"),
+            (SystemMessageType::HistoryLength, "history_length"),
             (SystemMessageType::Unspecified, "unspecified"),
         ] {
             assert_eq!(system_msg_kind(kind as i32), name, "{kind:?}");

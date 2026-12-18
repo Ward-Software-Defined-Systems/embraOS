@@ -570,7 +570,7 @@ impl Mover {
         if let Some((from, whole)) = self.hub.taken_back() {
             why = format!("{why} {}", texts::taken_back(&from, whole));
         }
-        self.bus.moved(Moved { why, session: Some(session), history, status });
+        self.bus.moved(Moved { why, session: Some(session), history, status, told: None });
         Ok(())
     }
 
@@ -677,13 +677,13 @@ impl Mover {
                 crate::activity::emit(crate::activity::Event::SessionAttached { name: name.clone() });
                 info!(target: "sessions", session = %name, left = %from, "the consoles are back in the session they came from");
                 let status = self.status_line(Some(&name)).await;
-                self.bus.moved(Moved { why: format!("{why} Its consoles are back in session '{name}'."), session: Some(name), history, status });
+                self.bus.moved(Moved { why: format!("{why} Its consoles are back in session '{name}'."), session: Some(name), history, status, told: None });
             }
             None => {
                 self.sessions.write().await.clear_active(from);
                 info!(target: "sessions", left = %from, "the consoles are in no session");
                 let status = self.status_line(None).await;
-                self.bus.moved(Moved { why: format!("{why} No session is attached now: /switch <name> or /new <name>."), session: None, history: Vec::new(), status });
+                self.bus.moved(Moved { why: format!("{why} No session is attached now: /switch <name> or /new <name>."), session: None, history: Vec::new(), status, told: None });
             }
         }
     }
@@ -2045,7 +2045,7 @@ impl Runner {
             Rolled::Window => texts::rolled_over(&place.epoch, &seat.session, &next),
             Rolled::Size(size) => texts::rolled_over_at_size(&place.epoch, &seat.session, &next, size),
         };
-        self.mover.bus.moved(Moved { why: said, session: Some(next), history: Vec::new(), status });
+        self.mover.bus.moved(Moved { why: said, session: Some(next), history: Vec::new(), status, told: None });
         Ok(())
     }
 }
@@ -2222,6 +2222,7 @@ mod tests {
                     Ok(SystemMessageType::Error) => "error",
                     Ok(SystemMessageType::MirrorBegin) => "begin",
                     Ok(SystemMessageType::MirrorEnd) => "end",
+                    Ok(SystemMessageType::HistoryLength) => "length",
                     _ => "system",
                 };
                 format!("{kind}:{}", system.content)
@@ -2420,10 +2421,11 @@ mod tests {
         );
         for console in [&mut first, &mut second] {
             let told = console.through("info:").await;
-            assert_eq!(told.len(), 3, "{told:?}");
+            assert_eq!(told.len(), 4, "{told:?}");
             assert_eq!(told[0], format!("reset:{SESSION}"));
-            assert!(told[1].starts_with(&status_of(SESSION)), "{}", told[1]);
-            assert_eq!(told[2], begun);
+            assert_eq!(told[1], format!("length:0 {SESSION}"));
+            assert!(told[2].starts_with(&status_of(SESSION)), "{}", told[2]);
+            assert_eq!(told[3], begun);
         }
         assert_eq!(brain.on_the_bus(), [format!("session:{SESSION}")]);
         brain.settle().await;
@@ -2439,10 +2441,10 @@ mod tests {
         assert_eq!((brain.state(SESSION).await, brain.state("main").await), (SessionState::Detached, SessionState::Active));
         for console in [&mut first, &mut second] {
             let told = console.through("info:").await;
-            assert_eq!(told[..3], ["reset:main".to_string(), "row:[user] hello".to_string(), "row:[assistant] hi".to_string()], "{told:?}");
-            assert!(told[3].starts_with(&status_of("main")), "{}", told[3]);
-            assert_eq!(told[4], format!("info:This instance's swarm turns are paused by its operator; it stays a member of epoch {EPOCH}. Its consoles are back in session 'main'."));
-            assert_eq!(told.len(), 5);
+            assert_eq!(told[..4], ["reset:main".to_string(), "row:[user] hello".to_string(), "row:[assistant] hi".to_string(), "length:2 main".to_string()], "{told:?}");
+            assert!(told[4].starts_with(&status_of("main")), "{}", told[4]);
+            assert_eq!(told[5], format!("info:This instance's swarm turns are paused by its operator; it stays a member of epoch {EPOCH}. Its consoles are back in session 'main'."));
+            assert_eq!(told.len(), 6);
         }
 
         // And its resume: into the epoch's session again.
@@ -2452,8 +2454,8 @@ mod tests {
         assert_eq!((brain.active().await.as_deref(), brain.hub.seat().map(|seat| seat.session)), (Some(SESSION), Some(SESSION.to_string())));
         assert_eq!(brain.tag().await.unwrap().came_from.as_deref(), Some("main"));
         let told = first.through("info:").await;
-        assert_eq!(told[0], format!("reset:{SESSION}"));
-        assert_eq!(told[2], format!("info:This instance takes up the work of epoch {EPOCH}: its consoles are in the epoch's session '{SESSION}' again."));
+        assert_eq!(told[..2], [format!("reset:{SESSION}"), format!("length:0 {SESSION}")]);
+        assert_eq!(told[3], format!("info:This instance takes up the work of epoch {EPOCH}: its consoles are in the epoch's session '{SESSION}' again."));
         assert!(brain.link.controls.lock().unwrap().is_empty(), "the service was asked nothing");
     }
 
@@ -2716,19 +2718,19 @@ mod tests {
 
         let ctx = brain.ctx();
         let told = answered(&ctx, conversation_request::RequestType::SessionAttach(SessionAttach { session_name: "main".to_string(), mirror: false })).await;
-        assert_eq!(told[..3], [format!("reset:{SESSION}"), "row:[user] [Swarm task 0.4 from atlas] Map the east wing.".to_string(), "row:[assistant] Mapped.".to_string()], "{told:?}");
-        assert_eq!(told[3], format!("row:Session '{SESSION}' attached (2 messages restored)"));
-        assert!(told[4].starts_with(&status_of(SESSION)), "{}", told[4]);
-        assert_eq!(told[5], format!("info:Not run: the attach of session 'main'. This instance works in epoch {EPOCH}, in its session '{SESSION}'; /swarm pause first."));
-        assert_eq!(told.len(), 6, "no briefing follows: {told:?}");
+        assert_eq!(told[..4], [format!("reset:{SESSION}"), "row:[user] [Swarm task 0.4 from atlas] Map the east wing.".to_string(), "row:[assistant] Mapped.".to_string(), format!("length:2 {SESSION}")], "{told:?}");
+        assert_eq!(told[4], format!("row:Session '{SESSION}' attached (2 messages restored)"));
+        assert!(told[5].starts_with(&status_of(SESSION)), "{}", told[5]);
+        assert_eq!(told[6], format!("info:Not run: the attach of session 'main'. This instance works in epoch {EPOCH}, in its session '{SESSION}'; /swarm pause first."));
+        assert_eq!(told.len(), 7, "no briefing follows: {told:?}");
         assert_eq!(brain.active().await.as_deref(), Some(SESSION));
         {
             let manager = brain.sessions.read().await;
-            assert!(manager.pending_resume_briefing.is_none() && !manager.briefing_attempt_recent(SESSION, Duration::from_secs(3600)), "no briefing was decided on");
+            assert!(!manager.briefing_attempt_recent(SESSION, Duration::from_secs(3600)), "no briefing was decided on");
         }
         // The same console, naming no session or the epoch's own: told nothing of a held attach.
         let told = answered(&ctx, conversation_request::RequestType::SessionAttach(SessionAttach { session_name: String::new(), mirror: false })).await;
-        assert!(told.len() == 5 && !told.iter().any(|word| word.contains("Not run")), "{told:?}");
+        assert!(told.len() == 6 && !told.iter().any(|word| word.contains("Not run")), "{told:?}");
 
         let refusal = trigger_refusal(&ctx, &mut ActBudget::new()).await;
         assert_eq!(refusal.as_deref(), Some("this instance works in epoch 3f9a1c2e77b0, and its turns are the swarm's meanwhile"));
@@ -2884,8 +2886,7 @@ mod tests {
     /// no events of this instance in it; the turn is saved in the epoch's
     /// session under a row of the brain's; its final answer leaves as the
     /// report of the task, to whoever leads, and the work is taken. The
-    /// hour's bound counted it. It took nothing that waits for the
-    /// operator's next message. Every console was shown it between the
+    /// hour's bound counted it. Every console was shown it between the
     /// mirror's two brackets, whatever it asked at its attach.
     #[tokio::test]
     async fn a_swarm_turn_runs_with_no_console_attached_and_its_answer_is_sent_and_acked() {
@@ -2894,7 +2895,6 @@ mod tests {
         let mut runner = brain.runner();
         assert_eq!(runner.step().await, Next::Wait, "nothing arrived");
 
-        brain.sessions.write().await.pending_resume_briefing = Some(crate::sessions::ResumeBriefing { away_since: None });
         brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
         model.script.then(says("Mapped: three rooms, and the index of the second is missing."));
         assert_eq!(runner.step().await, Next::Again);
@@ -2912,7 +2912,6 @@ mod tests {
         assert!(brain.hub.owed().is_empty() && !brain.hub.in_turn());
         assert_eq!(brain.saved(SESSION).await, [row("user", TASK_ROW), row("assistant", "Mapped: three rooms, and the index of the second is missing.")]);
         assert_eq!(brain.hub.turns(std::time::Instant::now()), (1, 20));
-        assert!(brain.sessions.read().await.pending_resume_briefing.is_some(), "a swarm turn takes no marker that waits for the operator");
         assert!(brain.mover.gate.held_by().is_none());
 
         let shown = console.through("end:").await;
@@ -4041,8 +4040,8 @@ mod tests {
         assert_eq!(tag, brain.tag().await, "the new session says of the epoch what the one before said");
         assert_eq!(brain.state(SESSION).await, SessionState::Detached);
         let told = console.through("info:").await;
-        assert_eq!(told[0], format!("reset:{second}"));
-        assert_eq!(told[2], format!("info:The session of epoch {EPOCH} no longer fits the model's context window: the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
+        assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
+        assert_eq!(told[3], format!("info:The session of epoch {EPOCH} no longer fits the model's context window: the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
         assert_eq!(newest_session(&store, &place).await.unwrap(), (second.clone(), true));
         assert_eq!(held(&brain.hub, "/switch", "main"), Some(format!("Not run: /switch. This instance works in epoch {EPOCH}, in its session '{second}'; /swarm pause first.")));
         brain.hub.set_paused_here(true);
@@ -4081,8 +4080,8 @@ mod tests {
         assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
         assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
         let told = console.through("info:").await;
-        assert_eq!(told[0], format!("reset:{second}"));
-        assert_eq!(told[2], format!("info:The session of epoch {EPOCH} holds 2 turns, the size set here (/swarm roll): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
+        assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
+        assert_eq!(told[3], format!("info:The session of epoch {EPOCH} holds 2 turns, the size set here (/swarm roll): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
         assert_eq!(model.asked().await.len(), 1, "no turn was run for the move");
         assert_eq!(brain.hub.turns(std::time::Instant::now()).0, 1, "the bound was not spent on the move");
 

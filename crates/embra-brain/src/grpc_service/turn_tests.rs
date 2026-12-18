@@ -465,9 +465,41 @@ impl Rig {
     }
 
     async fn send(&self, request: conversation_request::RequestType) -> Vec<ResponseType> {
+        let (tx, reader) = Self::read_while_it_runs();
+        let request = ConversationRequest { request_type: Some(request) };
+        handle_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx)
+            .await
+            .expect("the turn returns without an error of its own");
+        drop(tx);
+        reader.await.expect("the reader ends with the turn")
+    }
+
+    /// The turn of a resume briefing, as an attach after an absence or
+    /// `/switch` hands it over (`Handed::Briefing`), run to its end.
+    async fn brief(&self) -> Vec<ResponseType> {
+        let (tx, reader) = Self::read_while_it_runs();
+        briefing_turn(crate::sessions::ResumeBriefing { away_since: None }, &tx, &self.ctx, "UTC", "", &self.stop_rx)
+            .await
+            .expect("the turn returns without an error of its own");
+        drop(tx);
+        reader.await.expect("the reader ends with the turn")
+    }
+
+    /// The turn a reminder or a job asked for (`Handed::Trigger`), saved
+    /// under `row`, run to its end.
+    async fn trigger(&self, trigger: crate::sessions::TriggerTurn, row: &str) -> Vec<ResponseType> {
+        let (tx, reader) = Self::read_while_it_runs();
+        trigger_turn(trigger, row.to_string(), &tx, &self.ctx, "UTC", "", &self.stop_rx)
+            .await
+            .expect("the turn returns without an error of its own");
+        drop(tx);
+        reader.await.expect("the reader ends with the turn")
+    }
+
+    /// A console's sink, read while the turn runs: a turn that sends more
+    /// frames than the channel holds would wait for a reader.
+    fn read_while_it_runs() -> (mpsc::Sender<Result<ConversationResponse, Status>>, tokio::task::JoinHandle<Vec<ResponseType>>) {
         let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
-        // Read while the turn runs: a turn that sends more frames than the
-        // channel holds would wait for a reader.
         let reader = tokio::spawn(async move {
             let mut frames = Vec::new();
             while let Some(frame) = rx.recv().await {
@@ -475,12 +507,7 @@ impl Rig {
             }
             frames
         });
-        let request = ConversationRequest { request_type: Some(request) };
-        handle_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx)
-            .await
-            .expect("the turn returns without an error of its own");
-        drop(tx);
-        reader.await.expect("the reader ends with the turn")
+        (tx, reader)
     }
 
     /// A request as a console sends it in the operational loop, the
@@ -925,10 +952,8 @@ async fn a_stop_ends_the_wait_for_an_answer_to_begin() {
 async fn a_briefing_that_is_cut_saves_nothing() {
     let rig = Rig::new().await;
     rig.then(refuses(400, "no such model"));
-    rig.ctx.session_mgr.write().await.pending_resume_briefing =
-        Some(crate::sessions::ResumeBriefing { away_since: None });
 
-    let frames = rig.say("[Session resumed]").await;
+    let frames = rig.brief().await;
 
     assert_eq!(dones(&frames), [""]);
     assert_eq!(rig.saved(), [] as [(String, String); 0]);
@@ -943,35 +968,69 @@ async fn a_briefing_that_is_cut_saves_nothing() {
 /// The brain may take its seat in an epoch while one waits there: the
 /// consoles are in the epoch's session then, and its turns are the
 /// swarm's. Neither is run in it: the model is not called and nothing is
-/// saved, and the marker is spent, so the operator's next message is no
-/// briefing. In any other session both run as they did.
+/// saved. In any other session both run as they did.
 #[tokio::test]
 async fn a_briefing_or_a_trigger_decided_on_before_the_seat_is_not_run_in_the_epochs_session() {
     let seat = crate::swarm::hub::Seat { epoch: "3f9a1c2e77b0".to_string(), session: SESSION.to_string() };
-    let trigger = || crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string() };
 
     let rig = Rig::new().await;
     rig.ctx.swarm.set_seat(Some(seat.clone()));
-    rig.ctx.session_mgr.write().await.pending_resume_briefing = Some(crate::sessions::ResumeBriefing { away_since: None });
-    assert_eq!(rig.say("[Session resumed]").await, []);
-    rig.ctx.session_mgr.write().await.pending_trigger = Some(trigger());
-    assert_eq!(rig.say("[Reminder fired] the tea is ready").await, []);
+    assert_eq!(rig.brief().await, []);
+    assert_eq!(rig.trigger(tea(), "[Reminder fired] the tea is ready").await, []);
     assert!(rig.asked().await.is_empty(), "the model was not called");
     assert_eq!(rig.saved(), [] as [(String, String); 0]);
-    {
-        let manager = rig.ctx.session_mgr.read().await;
-        assert!(manager.pending_resume_briefing.is_none() && manager.pending_trigger.is_none(), "each marker is spent");
-    }
     assert!(!rig.ctx.in_turn.load(Ordering::SeqCst), "no turn is left marked as running");
 
     // The seat is another session's: this one's briefing and trigger run.
     rig.ctx.swarm.set_seat(Some(crate::swarm::hub::Seat { session: "epoch-3f9a1c2e77b0".to_string(), ..seat }));
     rig.then(says("Welcome back.")).then(says("Tea, then."));
-    rig.ctx.session_mgr.write().await.pending_resume_briefing = Some(crate::sessions::ResumeBriefing { away_since: None });
-    assert_eq!(dones(&rig.say("[Session resumed]").await), ["Welcome back."]);
-    rig.ctx.session_mgr.write().await.pending_trigger = Some(trigger());
-    assert_eq!(dones(&rig.say("[Reminder fired] the tea is ready").await), ["Tea, then."]);
+    assert_eq!(dones(&rig.brief().await), ["Welcome back."]);
+    assert_eq!(dones(&rig.trigger(tea(), "[Reminder fired] the tea is ready").await), ["Tea, then."]);
     assert_eq!(rig.asked().await.len(), 2);
+}
+
+/// A reminder that asked for a turn, for the tests.
+fn tea() -> crate::sessions::TriggerTurn {
+    crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string() }
+}
+
+/// A briefing and a trigger ride their own turns. A console's message that
+/// gets the gate before them (it was in line first: another console sent
+/// it while a turn ran) is its operator's message, and the briefing and the
+/// trigger that run after it are what they were handed. They once waited
+/// in the session manager for whichever turn came next: the other
+/// console's message was taken for the briefing, its words replaced by the
+/// briefing's wrapper, and the briefing's turn ran as a message reading
+/// "[Session resumed]".
+#[tokio::test]
+async fn a_message_that_gets_the_gate_first_is_no_briefing_and_no_trigger() {
+    let rig = Rig::new().await;
+    rig.then(says("Four.")).then(says("Welcome back.")).then(says("Tea, then."));
+    let running = rig.ctx.turns.gate.enter(Holder::Turn).await;
+
+    let ((message, briefing, trigger), ()) = tokio::join!(
+        async { tokio::join!(rig.say("two plus two?"), rig.brief(), rig.trigger(tea(), "[Reminder fired] the tea is ready")) },
+        async {
+            // Each of the three is in line before the turn that runs ends.
+            while rig.ctx.turns.gate.waiting() < 3 {
+                tokio::task::yield_now().await;
+            }
+            drop(running);
+        },
+    );
+
+    assert_eq!(dones(&message), ["Four."]);
+    assert_eq!(dones(&briefing), ["Welcome back."]);
+    assert_eq!(dones(&trigger), ["Tea, then."]);
+    let asked = rig.asked().await;
+    assert_eq!(asked.len(), 3);
+    let told: Vec<String> = asked.iter().map(|request| last_of(request, "user")).collect();
+    assert!(told[0].contains("two plus two?") && !told[0].contains("<session_resumption>"), "the message first, as its operator wrote it: {}", told[0]);
+    assert!(told[1].contains("<session_resumption>"), "the briefing after it: {}", told[1]);
+    assert!(told[2].contains("the tea is ready") && !told[2].contains("<session_resumption>"), "the trigger last: {}", told[2]);
+    let saved = rig.saved();
+    let users: Vec<&str> = saved.iter().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str()).collect();
+    assert_eq!(users, ["two plus two?", "[Session resumed]", "[Reminder fired] the tea is ready"]);
 }
 
 /// The memorize turn of a guided delete, cut after the model wrote the
@@ -1154,11 +1213,13 @@ async fn a_stream_that_ends_without_a_result_keeps_what_had_arrived() {
 }
 
 /// What the brain says outside a turn: a command's answer.
+/// Every system frame that says something to the operator: the history's
+/// length is for a page's count and says nothing.
 fn said(frames: &[ResponseType]) -> Vec<&str> {
     frames
         .iter()
         .filter_map(|f| match f {
-            ResponseType::System(m) => Some(m.content.as_str()),
+            ResponseType::System(m) if m.msg_type != SystemMessageType::HistoryLength as i32 => Some(m.content.as_str()),
             _ => None,
         })
         .collect()
@@ -2007,6 +2068,30 @@ async fn a_console_that_asked_is_sent_another_consoles_turn_between_its_two_brac
     );
     assert_eq!(shown[1..n - 1], first[..], "between the two: what the turn's own console was sent, frame for frame");
     assert!(first.iter().any(|f| matches!(f, ResponseType::Tool(_))), "a tool call among them: {first:?}");
+}
+
+/// A saved turn says how many messages the history holds now, to its own
+/// console and to every console shown the turn: once, after the reply, the
+/// last frame before the turn's end on the bus. A page that reconnects
+/// later draws only the replayed rows past it.
+#[tokio::test]
+async fn a_saved_turn_says_how_long_the_history_is_to_its_console_and_to_those_shown_it() {
+    let rig = Rig::new().await;
+    let (second, events) = rig.another_console();
+    second.mirror.set_all(true);
+    let (sink, mut frames) = mpsc::channel(256);
+    let _shown = mirror::Shown::start(second.mirror.clone(), events, sink);
+    rig.then(says("Four."));
+
+    let first = rig.say("two plus two?").await;
+
+    let held = format!("{} {SESSION}", rig.saved().len());
+    let length = |f: &ResponseType| matches!(f, ResponseType::System(m) if m.msg_type == SystemMessageType::HistoryLength as i32 && m.content == held);
+    let done = first.iter().position(|f| matches!(f, ResponseType::Done(_))).expect("the reply");
+    assert_eq!(first.iter().filter(|f| length(f)).count(), 1, "{first:?}");
+    assert!(first[done + 1..].iter().any(length), "after the reply: {first:?}");
+    let shown = shown_to_the_end(&mut frames).await;
+    assert!(length(&shown[shown.len() - 2]), "the last frame before the end: {shown:?}");
 }
 
 /// A turn that other consoles are shown goes through a tee, which a task

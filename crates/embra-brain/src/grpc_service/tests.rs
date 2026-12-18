@@ -3657,7 +3657,7 @@ mod replay_tests {
         while let Some(Ok(f)) = rx.recv().await {
             frames.push(f.response_type.expect("typed frame"));
         }
-        assert_eq!(frames.len(), 4, "{frames:?}");
+        assert_eq!(frames.len(), 5, "{frames:?}");
         assert!(
             matches!(&frames[0], ResponseType::System(m)
                 if m.msg_type == SystemMessageType::TranscriptReset as i32 && m.content == "main"),
@@ -3671,6 +3671,13 @@ mod replay_tests {
         assert!(matches!(&frames[2], ResponseType::Media(m) if m.replay && m.id == "img1"), "{frames:?}");
         assert!(
             matches!(&frames[3], ResponseType::System(m) if m.content == "[assistant] a poster"),
+            "{frames:?}"
+        );
+        // Last, how many messages the history holds: a page that keeps its
+        // timeline across a reconnect draws only the rows past it.
+        assert!(
+            matches!(&frames[4], ResponseType::System(m)
+                if m.msg_type == SystemMessageType::HistoryLength as i32 && m.content == "2 main"),
             "{frames:?}"
         );
     }
@@ -4393,7 +4400,7 @@ mod wizard_stage_tests {
             WizardRig {
                 say,
                 said: tokio_stream::wrappers::ReceiverStream::new(said),
-                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere())),
+                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere()), &super::mirror::Outlet::for_a_test()),
                 stage: Arc::new(watch::channel(OperatingMode::Setup as i32).0),
                 // No database answers here: a stage that reads the stored
                 // configuration finds none.

@@ -112,11 +112,7 @@ impl BrainClient {
         let (out_tx, out_rx) = mpsc::channel::<ConsoleEvent>(100);
 
         // Send session attach as first message
-        let _ = in_tx.send(ConversationRequest {
-            request_type: Some(conversation_request::RequestType::SessionAttach(
-                SessionAttach { session_name: session_name.to_string(), mirror: false }
-            )),
-        }).await;
+        let _ = in_tx.send(attach(session_name)).await;
 
         // Open the bidirectional stream
         let in_stream = ReceiverStream::new(in_rx);
@@ -257,4 +253,32 @@ pub async fn fetch_media(
         .media
         .ok_or_else(|| anyhow::anyhow!("GetMedia response without meta"))?;
     Ok((meta, decoded.data))
+}
+
+/// The attach the console opens its conversation with. It asks to be shown
+/// every turn as it runs, whichever console started it (the phone's page, a
+/// browser's chat view): it shows the one conversation the brain has, never
+/// only its own part of it.
+fn attach(session_name: &str) -> ConversationRequest {
+    ConversationRequest {
+        request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach {
+            session_name: session_name.to_string(),
+            mirror: true,
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A turn another console runs is drawn here as it runs: the brain
+    /// sends it to a console that asked at its attach, and to no other.
+    #[test]
+    fn the_console_asks_to_be_shown_every_turn() {
+        let Some(conversation_request::RequestType::SessionAttach(sent)) = attach("main").request_type else {
+            panic!("the conversation opens with an attach");
+        };
+        assert_eq!((sent.session_name.as_str(), sent.mirror), ("main", true));
+    }
 }

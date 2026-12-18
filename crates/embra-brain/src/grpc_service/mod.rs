@@ -23,13 +23,15 @@ mod web_token;
 mod tests;
 #[cfg(test)]
 mod turn_tests;
+#[cfg(test)]
+mod session_move_tests;
 
 pub(crate) use attach::*;
 use learning_loop::*;
 pub(crate) use provider_setup::*;
 use slash::*;
 pub(crate) use turn::*;
-use mirror::{MirrorBus, Outlet};
+use mirror::{Moved, MirrorBus, Outlet};
 use turn_gate::{Holder, TurnGate, Turns};
 pub(crate) use update::SetupCommands;
 // The updater as the brain runs it: the operator's commands here, and the
@@ -305,7 +307,7 @@ impl BrainService for BrainGrpcService {
             // command is answered or told to wait, never dropped: `/backup`
             // and `/reboot` work during the first boot's setup, which is
             // where a machine that was installed again is restored.
-            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login);
+            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login, &ctx.mirror);
 
             // Check for first-run: no config in WardSONDB. A read that
             // failed is no first run: the setup is never run over a
@@ -476,8 +478,9 @@ impl BrainService for BrainGrpcService {
                             })).await;
                             // A reminder or job that asked for a turn gets
                             // one here, between turns, on the stream that
-                            // holds the receiver: the resume briefing's
-                            // re-entry, with `pending_trigger` as the marker.
+                            // holds the receiver, the trigger handed to the
+                            // turn itself (`Handed::Trigger`): a message
+                            // another console sent meanwhile is no trigger.
                             // A refused trigger is still the notice above,
                             // plus the reason.
                             if let Some(act) = notif.act {
@@ -497,24 +500,8 @@ impl BrainService for BrainGrpcService {
                                     None => {
                                         info!(target: "proactive", kind = act.kind.as_str(), "trigger turn starting");
                                         let content = trigger_turn_text(&act);
-                                        session_mgr.write().await.pending_trigger = Some(crate::sessions::TriggerTurn {
-                                            kind: act.kind,
-                                            headline: act.headline,
-                                            body: act.body,
-                                        });
-                                        let synthetic = ConversationRequest {
-                                            request_type: Some(conversation_request::RequestType::UserMessage(
-                                                UserMessage {
-                                                    content,
-                                                    timestamp: None,
-                                                    attachment_ids: Vec::new(),
-                                                    file_paths: Vec::new(),
-                                                }
-                                            )),
-                                        };
-                                        if let Err(e) = handle_request(
-                                            synthetic, &tx, &ctx, &config_tz, &api_key, &stop_rx
-                                        ).await {
+                                        let trigger = crate::sessions::TriggerTurn { kind: act.kind, headline: act.headline, body: act.body };
+                                        if let Err(e) = trigger_turn(trigger, content, &tx, &ctx, &config_tz, &api_key, &stop_rx).await {
                                             error!("Error handling trigger turn: {}", e);
                                             let _ = tx.send(Ok(ConversationResponse {
                                                 response_type: Some(conversation_response::ResponseType::System(
@@ -805,12 +792,18 @@ impl BrainService for BrainGrpcService {
         if let Some(why) = swarm::held(&self.swarm, "/new", &name) {
             return Err(Status::failed_precondition(why));
         }
+        // The consoles change session together, never under a turn that
+        // runs (`turn_gate`).
+        let _pass = self.turn_gate.enter(Holder::Switch).await;
         let store = self.session_manager.read().await.store();
         let session = store.create(&name).await
             .map_err(|e| Status::internal(format!("Failed to create session: {}", e)))?;
         // A created session is the active one, as it was when `create`
-        // set it itself.
+        // set it itself, and every console goes into it.
         self.session_manager.write().await.active_session = Some(session.name.clone());
+        let status = status_line_now(&self.db, &self.config_tz, Some(&session.name)).await;
+        let why = format!("A call to the API created session '{}' and switched to it.", session.name);
+        self.mirror.moved(Moved { session: Some(session.name.clone()), history: Vec::new(), status, why, told: None });
 
         Ok(Response::new(CreateSessionResponse {
             session: Some(SessionInfo {
@@ -846,6 +839,9 @@ impl BrainService for BrainGrpcService {
             )));
         }
 
+        // The consoles change session together, never under a turn that
+        // runs (`turn_gate`).
+        let _pass = self.turn_gate.enter(Holder::Switch).await;
         // The round trips run on the store handle, the manager written for
         // a blink (#59).
         let (store, current) = {
@@ -872,12 +868,17 @@ impl BrainService for BrainGrpcService {
         let history = store.reattach(&name).await
             .map_err(|e| Status::internal(format!("{}", e)))?;
         self.session_manager.write().await.active_session = Some(name.clone());
+        // Every console goes into the session the call switched to.
+        let turn_count = history.len() as u32;
+        let status = status_line_now(&self.db, &self.config_tz, Some(&name)).await;
+        let why = format!("A call to the API switched to session '{name}'.");
+        self.mirror.moved(Moved { session: Some(name.clone()), history, status, why, told: None });
 
         Ok(Response::new(SwitchSessionResponse {
             session: Some(SessionInfo {
                 name: name.clone(),
                 state: "Active".to_string(),
-                turn_count: history.len() as u32,
+                turn_count,
                 created_at: None,
                 last_active: None,
                 has_summary: false,
@@ -894,6 +895,9 @@ impl BrainService for BrainGrpcService {
         if let Some(why) = swarm::held(&self.swarm, "/close", "") {
             return Err(Status::failed_precondition(why));
         }
+        // The consoles change session together, never under a turn that
+        // runs (`turn_gate`).
+        let _pass = self.turn_gate.enter(Holder::Switch).await;
         let (store, closed) = {
             let mgr = self.session_manager.read().await;
             (mgr.store(), mgr.active_session.clone().unwrap_or_default())
@@ -901,6 +905,10 @@ impl BrainService for BrainGrpcService {
         if !closed.is_empty() {
             let _ = store.close(&closed).await;
             self.session_manager.write().await.clear_active(&closed);
+            // Every console is in no session now.
+            let status = status_line_now(&self.db, &self.config_tz, None).await;
+            let why = format!("A call to the API closed session '{closed}'. No session is attached now: /switch <name> or /new <name>.");
+            self.mirror.moved(Moved { session: None, history: Vec::new(), status, why, told: None });
         }
         Ok(Response::new(CloseSessionResponse {
             closed_session: closed,
@@ -1099,6 +1107,39 @@ async fn console_request(
 /// provider-switch site renders the provider being switched to.
 fn operational_status_line(name: &str, session: &str, tz: &str, model: &str) -> String {
     format!("Operational — Name: {} — Session: {} — TZ: {} — Brain: {}", name, session, tz, model)
+}
+
+/// The status line an attach sends for `session` (`<none>` while the
+/// consoles are in none), from the stored configuration as it is now;
+/// `config_tz` where it cannot be read.
+async fn status_line_now(db: &WardsonDbClient, config_tz: &str, session: Option<&str>) -> String {
+    let cfg = config::load_config(db).await.ok();
+    let name = cfg.as_ref().map_or("Embra", |cfg| cfg.name.as_str());
+    let tz = cfg.as_ref().map_or(config_tz, |cfg| cfg.timezone.as_str());
+    let model = match cfg.as_ref() {
+        Some(cfg) => display_model_for(&cfg.api_provider, cfg),
+        None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
+    };
+    operational_status_line(name, session.unwrap_or("<none>"), tz, &model)
+}
+
+/// The brain has one active session, and every console shows it: the
+/// consoles but this stream's go into `session` (into none for `None`),
+/// replayed `history`, with the status line and `why`. This stream's
+/// command changed the session and answered it on its own stream.
+async fn move_the_other_consoles(ctx: &ServiceCtx, config_tz: &str, session: Option<&str>, history: Vec<Message>, why: String) {
+    let status = status_line_now(&ctx.db, config_tz, session).await;
+    ctx.mirror.moved_the_others(Moved { session: session.map(str::to_string), history, status, why, told: None });
+}
+
+/// The gate, for a change of the session every console is in (`/switch`,
+/// `/new`, `/close`): the consoles change session together, never under a
+/// turn that runs. A console whose change waits is told what it waits for.
+async fn enter_for_a_session_change(turns: &Turns, tx: &mpsc::Sender<Result<ConversationResponse, Status>>) -> turn_gate::TurnPass {
+    if let Some(holder) = turns.gate.held_by() {
+        send_system(tx, holder.told_to_a_session_change_that_waits().to_string(), SystemMessageType::Info).await;
+    }
+    turns.gate.enter(Holder::Switch).await
 }
 
 /// One system frame to the client, of the given kind: the operator is told
