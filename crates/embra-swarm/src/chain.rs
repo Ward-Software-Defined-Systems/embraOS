@@ -151,6 +151,23 @@ pub fn candidate(leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> Result<P
     Ok(pin)
 }
 
+/// As [`candidate`], for a certificate that may have been made after
+/// `wall_secs`: it is read at `wall_secs`, or at the first moment of its
+/// own dates when they begin later. What is refused is a certificate that
+/// had ended by `wall_secs`, and one that does not chain. The answer is
+/// the same whenever it is asked: no clock is read.
+pub fn candidate_since(leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> Result<Pin, ChainError> {
+    let pin = Pin::of(ca_certificate)?;
+    let der = CertificateDer::from(leaf);
+    let parsed = EndEntityCert::try_from(&der).map_err(|e| ChainError::NotACertificate(format!("{e:?}")))?;
+    let read_at = match verifies(&parsed, &[], &pin.anchor, wall_secs) {
+        Err(webpki::Error::CertNotValidYet { not_before, .. }) => not_before.as_secs(),
+        _ => wall_secs,
+    };
+    verify(leaf, &[], std::slice::from_ref(&pin), read_at)?;
+    Ok(pin)
+}
+
 /// Whether `signature` is the certificate's key's over `message`: ECDSA
 /// P-256 with SHA-256, the signature in ASN.1 as TLS writes one. The
 /// certificate itself is verified by [`verify`]; this says only that its
@@ -206,6 +223,10 @@ pub trait Trust {
     /// Whether `leaf` chains to the key in `ca_certificate`, for server and
     /// client usage both, at `wall_secs`.
     fn chains(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool;
+    /// The same of a certificate that may have been made after
+    /// `wall_secs`: whether it chains and had not ended by then
+    /// ([`candidate_since`]).
+    fn chains_since(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool;
     /// Whether `signature` is the certificate's key's over `message`.
     fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool;
 }
@@ -222,6 +243,10 @@ impl Trust for X509 {
         candidate(leaf, ca_certificate, wall_secs).is_ok()
     }
 
+    fn chains_since(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool {
+        candidate_since(leaf, ca_certificate, wall_secs).is_ok()
+    }
+
     fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool {
         leaf_signed(leaf, message, signature)
     }
@@ -234,6 +259,10 @@ impl<T: Trust + ?Sized> Trust for std::sync::Arc<T> {
 
     fn chains(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool {
         (**self).chains(leaf, ca_certificate, wall_secs)
+    }
+
+    fn chains_since(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool {
+        (**self).chains_since(leaf, ca_certificate, wall_secs)
     }
 
     fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool {
@@ -313,6 +342,10 @@ pub(crate) mod fake {
         fn chains(&self, leaf: &[u8], ca_certificate: &[u8], _wall_secs: u64) -> bool {
             let Some(machine) = ca_certificate.strip_prefix(b"ca:") else { return false };
             leaf.strip_prefix(b"leaf:").and_then(|rest| rest.strip_prefix(machine)).is_some_and(|rest| rest.starts_with(b":"))
+        }
+
+        fn chains_since(&self, leaf: &[u8], ca_certificate: &[u8], wall_secs: u64) -> bool {
+            self.chains(leaf, ca_certificate, wall_secs)
         }
 
         fn leaf_signed(&self, leaf: &[u8], message: &[u8], signature: &[u8]) -> bool {
@@ -524,6 +557,32 @@ mod tests {
         let both = [Pin::of(&other.der()).unwrap(), Pin::of(&ca.der()).unwrap()];
         assert!(matches!(verify(&ended, &[], &both, NOW), Err(ChainError::Dates(_))));
         assert!(matches!(verify(&theirs_to_come, &[], &both, NOW), Err(ChainError::Dates(_))));
+    }
+
+    /// A certificate that was made after a moment had not ended by it: it
+    /// is read at its own first moment. One that ended before the moment
+    /// is refused for its dates, and another machine's for its key,
+    /// whatever its dates.
+    #[test]
+    fn a_certificate_made_after_a_moment_is_read_at_its_own_first() {
+        let ca = Ca::new(&["localhost"]);
+        let other = Ca::new(&["localhost"]);
+        let dated = |ca: &Ca, from, to| ca.leaf_dated(&[ServerAuth, ClientAuth], &["localhost"], from, to).0;
+        let within = dated(&ca, (2026, 1, 1), (2027, 1, 1));
+        let later = dated(&ca, (2027, 1, 1), (2028, 1, 1));
+        let ended = dated(&ca, (2026, 1, 1), (2026, 2, 1));
+        assert!(candidate_since(&within, &ca.der(), NOW).is_ok(), "inside its dates, as `candidate` reads it");
+        assert!(matches!(candidate(&later, &ca.der(), NOW), Err(ChainError::Dates(_))), "by the moment itself it is not begun");
+        assert_eq!(candidate_since(&later, &ca.der(), NOW).map(|pin| pin.fp), Ok(key_fp(&ca.der()).unwrap()), "read at its own first moment");
+        assert!(matches!(candidate_since(&ended, &ca.der(), NOW), Err(ChainError::Dates(_))), "it had ended by then");
+        for theirs in [dated(&other, (2027, 1, 1), (2028, 1, 1)), dated(&other, (2026, 1, 1), (2027, 1, 1))] {
+            assert!(matches!(candidate_since(&theirs, &ca.der(), NOW), Err(ChainError::NotVerified(_))), "another machine's");
+        }
+        // Server usage alone is no swarm identity, at its first moment as at any.
+        let (server_only, _key) = ca.leaf_dated(&[ServerAuth], &["localhost"], (2027, 1, 1), (2028, 1, 1));
+        assert!(candidate_since(&server_only, &ca.der(), NOW).is_err());
+        assert!(matches!(candidate_since(b"not DER", &ca.der(), NOW), Err(ChainError::NotACertificate(_))));
+        assert!(X509.chains_since(&later, &ca.der(), NOW) && !X509.chains(&later, &ca.der(), NOW) && !X509.chains_since(&ended, &ca.der(), NOW));
     }
 
     /// Every embraOS CA has the same subject, so the pins of an epoch's

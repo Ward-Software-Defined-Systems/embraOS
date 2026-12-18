@@ -183,6 +183,12 @@ pub struct Answer {
 /// was made at the most: the service of a member that started again was
 /// in no epoch, and an epoch that was over could not be read back. That a
 /// certificate is good now is what the link it is shown on checks.
+///
+/// A certificate that was made after the charter was formed is read at
+/// its own first moment (`Trust::chains_since`): an answer always comes
+/// after its charter, and a machine whose service started again since
+/// answers with a new certificate. What the charter's time refuses is a
+/// certificate that had ended by then.
 pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn Trust) -> Result<Answer, CharterFault> {
     let formed_secs = view.charter.formed_wall_ms / 1000;
     let body = AcceptanceBody::decode(acceptance.signed.as_slice()).map_err(|e| CharterFault(format!("an answer does not read: {e}")))?;
@@ -200,7 +206,7 @@ pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn 
     if key.bus_public_key.len() != PUBLIC_KEY_LEN || key.charter_sha256 != view.sha256 {
         return fault(format!("{name}'s key record is not of this charter"));
     }
-    if !trust.chains(&key.leaf_certificate, &machine.ca_certificate, formed_secs) {
+    if !trust.chains_since(&key.leaf_certificate, &machine.ca_certificate, formed_secs) {
         return fault(format!("{name}'s certificate does not chain to the CA key the charter names for it"));
     }
     if !trust.leaf_signed(&key.leaf_certificate, &acceptance_message(&acceptance.signed), &acceptance.signature) {
@@ -556,6 +562,18 @@ mod tests {
             read_acceptance(&later, &answer_with(&later, a_year(), 1), &X509).unwrap_err().0,
             "Aspen's certificate does not chain to the CA key the charter names for it",
             "formed in 2028, with a certificate that ended in 2027"
+        );
+
+        // A certificate that was made after the charter was formed answers
+        // it too: an answer always comes after its charter, and a machine
+        // whose service started again since has a new certificate. It is
+        // read at its own first moment, and is that machine's own alone.
+        let made_later = |ca: &Ca| ca.peer_dated((2026, 12, 1), (2027, 12, 1));
+        assert!(read_acceptance(&view, &answer_with(&view, made_later(&cas[1]), 1), &X509).is_ok(), "formed in the middle of 2026, answered with a certificate of December");
+        assert_eq!(
+            read_acceptance(&view, &answer_with(&view, made_later(&cas[0]), 1), &X509).unwrap_err().0,
+            "Aspen's certificate does not chain to the CA key the charter names for it",
+            "another machine's later certificate"
         );
     }
 }
