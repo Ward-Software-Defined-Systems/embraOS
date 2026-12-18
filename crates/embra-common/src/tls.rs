@@ -123,10 +123,24 @@ pub enum Reach {
     /// Between the OS's services on loopback: the service's own name under
     /// `localhost` alone ([`name_of`]), from 1970 to 9999.
     Loopback,
-    /// Where browsers and other machines reach this one: the machine's own
-    /// names (`embra_boot::names::leaf_names`), for a year.
+    /// Where browsers reach this machine: the machine's own names
+    /// (`embra_boot::names::leaf_names`), for a year.
     Machine,
+    /// Between the machines of a swarm, on the swarm service's links: one
+    /// name that is no machine's and no service's ([`LINK_NAME`]), for a
+    /// year. A link reads no name (a member is its key,
+    /// `embra_swarm::chain`), and a link checks a certificate's dates.
+    /// With the machine's names this was a server's certificate for the
+    /// names the web console is reached at, held by the one service that
+    /// takes other machines' bytes and runs without privilege: a browser
+    /// that holds this machine's CA could not tell it from the console's.
+    Links,
 }
+
+/// The one name on a swarm link's certificate. No link reads it; it is no
+/// name the machine is reached at, and no service's own on loopback
+/// ([`name_of`]), so no listener of the OS takes its holder for a caller.
+pub const LINK_NAME: &str = "swarm-link.localhost";
 
 /// Every certificate the trust service mints: the service, its role, and
 /// where it is used. A service's token is good for each of its rows. The
@@ -147,7 +161,7 @@ pub const IDENTITIES: &[(&str, CertRole, Reach)] = &[
     ("embra-web", CertRole::Client, Reach::Loopback),
     ("embra-console", CertRole::Client, Reach::Loopback),
     ("embra-swarmd", CertRole::Server, Reach::Loopback),
-    ("embra-swarmd", CertRole::Peer, Reach::Machine),
+    ("embra-swarmd", CertRole::Peer, Reach::Links),
 ];
 
 /// Where a service's certificate in a role is used: its row of
@@ -973,6 +987,7 @@ pub mod test_support {
             let names = match (req.san_dns.is_empty(), reach_of(&req.common_name, req.role())) {
                 (false, _) => req.san_dns.clone(),
                 (true, Some(Reach::Loopback)) => vec![name_of(&req.common_name)],
+                (true, Some(Reach::Links)) => vec![LINK_NAME.to_string()],
                 (true, _) => vec!["localhost".to_string()],
             };
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1059,7 +1074,7 @@ mod tests {
 
     /// A client reaches a service by the service's name under `localhost`
     /// and by no other: not another service's, and not `localhost` or an
-    /// address, which a certificate of the swarm's links carries.
+    /// address, which a certificate for the machine's own names carries.
     #[tokio::test]
     async fn a_service_is_reached_by_its_name_under_localhost_and_by_no_other_name() {
         let ca = TestCa::new();
@@ -1506,7 +1521,10 @@ mod tests {
     #[test]
     fn only_the_swarm_services_link_certificate_is_good_for_both_ends() {
         let both: Vec<_> = IDENTITIES.iter().filter(|(_, role, _)| matches!(role, CertRole::Peer | CertRole::Unspecified)).collect();
-        assert_eq!(both, [&("embra-swarmd", CertRole::Peer, Reach::Machine)]);
+        assert_eq!(both, [&("embra-swarmd", CertRole::Peer, Reach::Links)]);
+        // The links' name is no service's own on loopback, and no machine's.
+        assert!(IDENTITIES.iter().all(|(name, _, _)| name_of(name) != LINK_NAME) && roles_of("swarm-link").is_empty());
+        assert_eq!(IDENTITIES.iter().filter(|(_, _, reach)| *reach == Reach::Machine).collect::<Vec<_>>(), [&("embra-web", CertRole::Server, Reach::Machine)], "the web console's alone names the machine");
         for (name, role, _) in IDENTITIES {
             assert_eq!(IDENTITIES.iter().filter(|(n, r, _)| n == name && r == role).count(), 1, "{name} {role:?} once");
         }

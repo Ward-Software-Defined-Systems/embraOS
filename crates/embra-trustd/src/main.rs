@@ -108,6 +108,13 @@ impl TrustService for TrustServiceImpl {
                 let dns = loopback_names(&req).map_err(Status::invalid_argument)?;
                 (dns, Vec::new(), Validity::Always, self.pki.read().await)
             }
+            // Between the machines of a swarm: the links' one name, which
+            // is no machine's, and nothing of the machine read. A year: a
+            // link checks a certificate's dates.
+            Reach::Links => {
+                let dns = link_names(&req).map_err(Status::invalid_argument)?;
+                (dns, Vec::new(), Validity::Year, self.pki.read().await)
+            }
             Reach::Machine => {
                 // On the blocking pool: the machine's addresses are read
                 // under the kernel's network lock, which a card's starting
@@ -381,8 +388,18 @@ fn loopback_names(req: &GenerateCertRequest) -> Result<Vec<String>, String> {
     Ok(vec![own])
 }
 
-/// The names of a certificate a browser or another machine verifies (the
-/// web console's, the swarm service's links): this machine's own (`own`:
+/// What a swarm link's certificate names: the links' one name
+/// (`tls::LINK_NAME`), and no address. A request lists nothing, as the
+/// swarm service's does; a name or an address in it is refused, naming it.
+fn link_names(req: &GenerateCertRequest) -> Result<Vec<String>, String> {
+    if let Some(named) = req.san_dns.first().or(req.san_ip.first()) {
+        return Err(format!("{named:?} is on no certificate of a swarm's links, which names nothing of the machine"));
+    }
+    Ok(vec![tls::LINK_NAME.to_string()])
+}
+
+/// The names of a certificate a browser verifies (the web console's): this
+/// machine's own (`own`:
 /// `localhost`, its name when the CA admits it, the loopback addresses and
 /// the private addresses its cards hold). A request without names gets
 /// them all, which is what the services send: the list is then read in one
@@ -460,14 +477,19 @@ mod minting_gate_tests {
     }
 
     /// The swarm service is minted two certificates and no other: its links'
-    /// own, good for both ends of a link and naming the machine, and its own
-    /// on loopback, a server's naming it under `localhost`. A request for
-    /// its name as a client alone or with no role is refused, naming the
-    /// roles, on the gate and through the RPC.
+    /// own, good for both ends of a link and naming nothing the machine is
+    /// reached at, and its own on loopback, a server's naming it under
+    /// `localhost`. A request for its name as a client alone or with no
+    /// role is refused, naming the roles, on the gate and through the RPC.
+    /// With the machine's names, the links' certificate was one a browser
+    /// that holds this machine's CA took for the web console's, in the
+    /// hands of the service that runs without privilege.
     #[tokio::test]
     async fn the_swarm_service_is_minted_its_links_certificate_and_its_own_on_loopback_and_no_other() {
         let own = names::leaf_names(&CaSet::Private { hostname: None, local: None }, Some("embraos"), None, &["10.0.2.15".parse().unwrap()]);
-        assert_eq!(gate(&request_as("embra-swarmd", CertRole::Peer), &own), Ok((own.dns.clone(), own.ips.clone())));
+        assert_eq!(gate(&request_as("embra-swarmd", CertRole::Peer), &own), Ok((vec!["swarm-link.localhost".to_string()], Vec::new())));
+        let naming = GenerateCertRequest { san_dns: vec!["embraos".to_string()], ..request_as("embra-swarmd", CertRole::Peer) };
+        assert_eq!(gate(&naming, &own), Err("\"embraos\" is on no certificate of a swarm's links, which names nothing of the machine".to_string()));
         assert_eq!(gate(&request_as("embra-swarmd", CertRole::Server), &own), Ok((vec!["embra-swarmd.localhost".to_string()], Vec::new())));
         for (role, asked) in [(CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
             assert_eq!(
@@ -479,8 +501,12 @@ mod minting_gate_tests {
         let (service, dir) = service_on("swarm-peer", seen(Some("embraos"), None, &["10.0.2.15"]));
         let minted = service.generate_certificate(asked(request_as("embra-swarmd", CertRole::Peer))).await.expect("the swarm service's request is minted").into_inner();
         let ca = service.pki.read().await.ca_cert_pem().unwrap();
-        assert!(verifies(&ca, &minted.cert_pem, "localhost") && verifies(&ca, &minted.cert_pem, "10.0.2.15"), "good for a server");
+        assert!(verifies(&ca, &minted.cert_pem, tls::LINK_NAME), "good for a server, under the links' own name");
+        for name in ["localhost", "10.0.2.15", "127.0.0.1", "embraos", "embra-swarmd.localhost"] {
+            assert!(!verifies(&ca, &minted.cert_pem, name), "{name}: it names nothing the machine or a service is reached at");
+        }
         assert!(is_a_clients(&ca, &minted.cert_pem), "and for a client");
+        assert_ne!(minted.expires_at, "253402300799", "a year: a link checks its dates");
         let loopback = service.generate_certificate(asked(tls::loopback_request("embra-swarmd", CertRole::Server))).await.expect("its own on loopback").into_inner();
         assert!(verifies(&ca, &loopback.cert_pem, "embra-swarmd.localhost") && !verifies(&ca, &loopback.cert_pem, "localhost"));
         assert!(!is_a_clients(&ca, &loopback.cert_pem), "a server's alone");
@@ -537,6 +563,7 @@ mod minting_gate_tests {
         match reach_asked(req)? {
             Reach::Machine => requested(req, own),
             Reach::Loopback => loopback_names(req).map(|dns| (dns, Vec::new())),
+            Reach::Links => link_names(req).map(|dns| (dns, Vec::new())),
         }
     }
 
@@ -624,7 +651,7 @@ mod minting_gate_tests {
         for (name, role, reach) in tls::IDENTITIES.iter().filter(|(name, _, _)| *name != tls::TRUST_SERVICE) {
             let req = match reach {
                 Reach::Loopback => tls::loopback_request(name, *role),
-                Reach::Machine => request_as(name, *role),
+                Reach::Machine | Reach::Links => request_as(name, *role),
             };
             let minted = service.generate_certificate(asked(req)).await.unwrap_or_else(|e| panic!("{name} {role:?}: {e}")).into_inner();
             let leaf = CertificateDer::from_pem_slice(&minted.cert_pem).unwrap();
