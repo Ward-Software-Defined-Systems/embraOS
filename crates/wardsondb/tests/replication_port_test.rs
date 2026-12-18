@@ -509,10 +509,13 @@ async fn a_peer_is_served_what_it_was_given_and_a_stranger_nothing() {
         why.contains("does not serve") || why.contains("AccessDenied"),
         "{why}"
     );
-    // And at its next try it is not let in.
+    // And at its next try it is not let in. A refused handshake reads as
+    // the alert, or, where the connection was closed before the client read
+    // the alert (a loaded machine), as a closed channel: a try that ends so
+    // is looked past, and the refusal is read at a try that reads it.
     let why = loop {
         let why = last["error"].as_str().unwrap().to_string();
-        if !why.contains("does not serve") {
+        if !why.contains("does not serve") && !why.contains("channel closed") {
             break why;
         }
         last = refused(last["error_at"].clone()).await;
