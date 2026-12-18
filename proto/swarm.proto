@@ -468,7 +468,17 @@ message LedgerAsk {
     LedgerRecord append = 1;    // write a record: its kind, its title, its body and the records it names
     LedgerQuery query = 2;
     bool status = 3;
+    LedgerShare grant = 4;      // at a machine that holds a sealed ledger: the named machine may read it
+    LedgerShare fetch = 5;      // at the machine that was granted it: read it from the holder
   }
+}
+
+// A sealed ledger shared between two machines that were paired: its
+// holder's operator grants it, the other machine's operator fetches it.
+message LedgerShare {
+  bytes epoch_id = 1;
+  string machine = 2;           // a machine this one was paired with: its name, or the first digits of its id
+  Endpoint at = 3;              // where it is reached, when it is not heard on this machine's segment
 }
 
 // A record of the ledger. An append carries its kind, title, body and refs;

@@ -286,9 +286,13 @@ pub fn heads_of(declare: &Declare) -> Option<Vec<Head>> {
 pub struct Closed {
     pub outcome: Outcome,
     pub note: String,
-    /// The machine that wrote the `declare`, and the term it wrote it in.
+    /// The machine that wrote the `declare`, the term it wrote it in and
+    /// its place in that machine's log.
     pub author: usize,
     pub term: u64,
+    pub seq: u64,
+    /// The entry's hash.
+    pub hash: [u8; NAME_LEN],
     /// Its clock when it wrote it, ms since 1970.
     pub wall_ms: u64,
     pub heads: Vec<Head>,
@@ -340,7 +344,7 @@ pub fn read_statement(sealed: &Sealed, trust: &dyn Trust, statement: &LedgerStat
         return Err("its declare names no end of the ledger".to_string());
     };
     heads.sort();
-    Ok(Closed { outcome, note: said.note, author, term: entry.body.term, wall_ms: entry.body.wall_ms, heads })
+    Ok(Closed { outcome, note: said.note, author, term: entry.body.term, seq: entry.body.seq, hash: entry.hash, wall_ms: entry.body.wall_ms, heads })
 }
 
 /// What a member signs when it says that a stream is its own.

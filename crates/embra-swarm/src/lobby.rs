@@ -601,6 +601,11 @@ impl Lobby {
         self.known.contains_key(fp)
     }
 
+    /// The machines this one was paired with, each by its id.
+    pub fn paired(&self) -> impl Iterator<Item = (&KeyFp, &Known)> {
+        self.known.iter()
+    }
+
     /// An epoch this machine held and put away, by its id: no charter that
     /// names it is taken from here on. The node says each one it knows of,
     /// at its start and when one is put away.

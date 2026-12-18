@@ -52,6 +52,11 @@ pub const REF_MAX_BYTES: usize = 128;
 /// How many records one answer carries at most.
 pub const PAGE_MAX: u64 = 100;
 
+/// The database's list of the ledgers this machine fetched from a holder: a
+/// collection of its own, read by nobody else. An epoch's ledger this
+/// machine keeps as a member is not in it.
+pub const FETCHED: &str = "fetched_ledgers";
+
 /// What a record is refused with in an epoch's first moment: its stream
 /// has no binding yet.
 pub const NOT_BOUND: &str = "this instance's stream of the epoch's ledger is not bound to it yet: try again in a moment";
@@ -691,6 +696,8 @@ pub struct Found {
     pub refs: Vec<String>,
     /// The member whose stream it is in, when the stream is bound to one.
     pub member: Option<usize>,
+    /// The member the record says it is of: read where no binding is.
+    pub said_member: Option<usize>,
     pub at_ms: u64,
     pub origin: [u8; NAME_LEN],
     pub oseq: u64,
@@ -767,6 +774,12 @@ pub enum Ask {
     Append { record: Record, reply: oneshot::Sender<Result<Found, String>> },
     Query { query: Query, reply: oneshot::Sender<Result<Page, String>> },
     Status { reply: oneshot::Sender<Status> },
+    /// This machine holds the sealed ledger of `epoch`: `machine`, which
+    /// it was paired with, may read it here.
+    Grant { epoch: Vec<u8>, machine: Machine, reply: oneshot::Sender<Result<String, String>> },
+    /// `machine` holds the sealed ledger of `epoch` and granted it: read
+    /// it there.
+    Fetch { epoch: Vec<u8>, machine: Machine, reply: oneshot::Sender<Result<String, String>> },
 }
 
 /// What the service's loop tells the task.
@@ -800,9 +813,9 @@ pub enum Said {
     Seen(Seen),
     /// This machine's stream of the epoch's ledger has no binding yet.
     Unbound([u8; NAME_LEN]),
-    /// A member's database holds the epoch's seal, and this one's holds
-    /// none: what that seal says of the epoch's end.
-    SealedElsewhere(LedgerStatement),
+    /// The epoch's seal is in this machine's own database, or in a
+    /// member's: what it says of the epoch's end.
+    Sealed(LedgerStatement),
 }
 
 /// The task's state.
@@ -824,6 +837,11 @@ pub struct Worker<D: Db> {
     fault: Option<Fault>,
     /// The members the streams are bound to, as their bindings read.
     streams: HashMap<[u8; NAME_LEN], usize>,
+    /// The ledgers that were fetched from a holder, as the database's own
+    /// list names them ([`FETCHED`]), once it was read; and those of them
+    /// that are sealed here as the holder sealed them.
+    fetched: Option<Vec<String>>,
+    fetched_sealed: Vec<String>,
 }
 
 impl<D: Db> Worker<D> {
@@ -842,6 +860,8 @@ impl<D: Db> Worker<D> {
             peers: Vec::new(),
             fault: None,
             streams: HashMap::new(),
+            fetched: None,
+            fetched_sealed: Vec::new(),
         }
     }
 
@@ -894,13 +914,127 @@ impl<D: Db> Worker<D> {
             Cmd::Ask(Ask::Status { reply }) => {
                 let _ = reply.send(self.status().await);
             }
+            Cmd::Ask(Ask::Grant { epoch, machine, reply }) => {
+                let _ = reply.send(self.grant(&epoch, &machine).await);
+            }
+            Cmd::Ask(Ask::Fetch { epoch, machine, reply }) => {
+                let _ = reply.send(self.fetch(&epoch, &machine).await);
+            }
+        }
+    }
+
+    /// A machine this one was paired with may read a sealed ledger this
+    /// one holds: it becomes a peer of the database that is served that
+    /// collection, and is read for nothing. An epoch that is not over has
+    /// no ledger to grant: its members read it, and nobody else.
+    async fn grant(&mut self, epoch: &[u8], machine: &Machine) -> Result<String, String> {
+        let collection = collection_of(epoch);
+        let replica = self.db.replica(&collection).await.map_err(|fault| if fault.is("COLLECTION_NOT_FOUND") { "this machine holds no ledger of that epoch".to_string() } else { fault.to_string() })?;
+        if replica.sealed.is_none() {
+            return Err("that epoch's ledger is not sealed here: a ledger is granted once it is".to_string());
+        }
+        self.share(&collection, machine, true, false).await?;
+        Ok(format!("{} may read that epoch's ledger from this machine.", machine.name))
+    }
+
+    /// A sealed ledger another machine holds and granted is read from it:
+    /// the collection is made here, and the holder becomes a peer that is
+    /// read for it and served nothing. The seal comes with the records
+    /// ([`Self::seal_what_was_fetched`]).
+    async fn fetch(&mut self, epoch: &[u8], machine: &Machine) -> Result<String, String> {
+        let collection = collection_of(epoch);
+        // A ledger this machine keeps as a member of its epoch is read
+        // from the members, and sealed by the epoch's own end: it is never
+        // taken for one that was fetched. The database says which it is:
+        // a collection that is there and is not in the list of the
+        // fetched ones is an epoch's of this machine.
+        let fetched = self.fetched().await.map_err(|fault| fault.to_string())?;
+        if !fetched.contains(&collection) {
+            match self.db.replica(&collection).await {
+                Ok(_) => return Err("this machine keeps that epoch's ledger as a member of it: it is read from the members".to_string()),
+                Err(fault) if fault.is("COLLECTION_NOT_FOUND") => {}
+                Err(fault) => return Err(fault.to_string()),
+            }
+            self.db.make(FETCHED).await.map_err(|fault| fault.to_string())?;
+            self.db.insert(FETCHED, json!({"collection": collection})).await.map_err(|fault| fault.to_string())?;
+            if let Some(listed) = &mut self.fetched {
+                listed.push(collection.clone());
+            }
+        }
+        self.db.make(&collection).await.map_err(|fault| fault.to_string())?;
+        self.share(&collection, machine, false, true).await?;
+        Ok(format!("That epoch's ledger is read from {}: it is here once that machine serves it.", machine.name))
+    }
+
+    /// Puts `machine` as a peer for one collection, beside what it shares
+    /// with this machine already.
+    async fn share(&mut self, collection: &str, machine: &Machine, serve: bool, pull: bool) -> Result<(), String> {
+        let name = peer_name(&machine.ca_certificate);
+        let peers = self.db.peers().await.map_err(|fault| fault.to_string())?;
+        let held = peers.iter().find(|peer| peer.name == name);
+        let mut wanted = peer_wanted(machine, false, collection, self.port, held);
+        let before = held.and_then(|peer| peer.shares.get(collection)).map_or((false, false), |(serve, pull, _)| (*serve, *pull));
+        wanted.shares.insert(collection.to_string(), (serve || before.0, pull || before.1));
+        self.db.put_peer(&name, &wanted).await.map_err(|fault| fault.to_string())
+    }
+
+    /// The ledgers this machine fetched from a holder, as the database's
+    /// own list names them: read once, and kept beside it from then on.
+    async fn fetched(&mut self) -> Result<Vec<String>, Fault> {
+        if let Some(listed) = &self.fetched {
+            return Ok(listed.clone());
+        }
+        // A machine that fetched none has no such list.
+        let found = match self.db.query(FETCHED, json!({"filter": {}, "limit": 1000})).await {
+            Ok((found, _)) => found,
+            Err(fault) if fault.is("COLLECTION_NOT_FOUND") => Vec::new(),
+            Err(fault) => return Err(fault),
+        };
+        let listed: Vec<String> = found.iter().filter_map(|document| document.get("collection").and_then(Value::as_str).map(str::to_string)).collect();
+        self.fetched = Some(listed.clone());
+        Ok(listed)
+    }
+
+    /// A ledger that was fetched from a holder is sealed here as the
+    /// holder sealed it, once the holder's seal is read. The database
+    /// then takes the changes the seal names and no other, and shows the
+    /// holder's digest when it has them all. Only a ledger the database's
+    /// list names as fetched is sealed so: an epoch's own is sealed by the
+    /// epoch's end, which is the protocol's to take.
+    async fn seal_what_was_fetched(&mut self, peers: &[Peer]) {
+        let seals: Vec<(&String, &Seal)> = peers.iter().flat_map(|peer| peer.shares.iter()).filter_map(|(collection, (_, _, link))| Some((collection, link.as_ref()?.sealed.as_ref()?))).collect();
+        if seals.iter().all(|(collection, _)| self.fetched_sealed.contains(collection)) {
+            return;
+        }
+        let Ok(fetched) = self.fetched().await else { return };
+        for (collection, seal) in seals {
+            if !fetched.contains(collection) || self.fetched_sealed.contains(collection) {
+                continue;
+            }
+            match self.db.replica(collection).await {
+                Ok(replica) if replica.sealed.is_some() || replica.sealing.as_ref().is_some_and(|waits| waits.digest == seal.digest) => {
+                    self.fetched_sealed.push(collection.clone());
+                }
+                Ok(_) => match self.db.seal(collection, &seal.heads, &seal.statement).await {
+                    Ok(()) => self.fetched_sealed.push(collection.clone()),
+                    Err(fault) => tracing::warn!(%fault, %collection, "a ledger that was fetched is not sealed as its holder sealed it"),
+                },
+                Err(_) => {}
+            }
         }
     }
 
     /// One look: the database is made what it is to be, and the protocol
     /// is told what the databases say.
     async fn look(&mut self) {
-        let Some(epoch) = self.epoch.clone() else { return };
+        let Some(epoch) = self.epoch.clone() else {
+            // In no epoch: a ledger that is fetched from a holder is still
+            // sealed as the holder sealed it.
+            if let Ok(peers) = self.db.peers().await {
+                self.seal_what_was_fetched(&peers).await;
+            }
+            return;
+        };
         let collection = collection_of(&epoch.id);
         let looked = self.reconcile(&epoch, &collection).await;
         let fault = looked.err();
@@ -912,6 +1046,9 @@ impl<D: Db> Worker<D> {
         self.fault = fault;
         if self.fault.is_some() {
             self.replica = None;
+        } else {
+            let peers = self.peers.clone();
+            self.seal_what_was_fetched(&peers).await;
         }
         let seen = seen_of(epoch.me, &epoch.machines, &collection, self.replica.as_ref(), &self.peers);
         let _ = self.out.send(Said::Seen(seen)).await;
@@ -1012,12 +1149,13 @@ impl<D: Db> Worker<D> {
             }
             self.mirror.pop_front();
         }
-        // A member's database holds the epoch's seal, and this one none.
-        if replica.sealed.is_none() && replica.sealing.is_none() {
-            let sealed_elsewhere = peers.iter().filter_map(|peer| peer.shares.get(collection)?.2.as_ref()?.sealed.as_ref()).find_map(|seal| statement_of(&seal.statement));
-            if let Some(statement) = sealed_elsewhere {
-                let _ = self.out.send(Said::SealedElsewhere(statement)).await;
-            }
+        // The epoch's seal, in this machine's own database or in a
+        // member's: the protocol is shown what it says of the end. A
+        // machine whose logs say the end needs no such word; one that was
+        // away while the epoch ended and was put away has no other.
+        let seen = replica.sealed.as_ref().or(replica.sealing.as_ref()).or_else(|| peers.iter().find_map(|peer| peer.shares.get(collection)?.2.as_ref()?.sealed.as_ref()));
+        if let Some(statement) = seen.and_then(|seal| statement_of(&seal.statement)) {
+            let _ = self.out.send(Said::Sealed(statement)).await;
         }
         self.replica = Some(replica);
         self.peers = peers;
@@ -1059,6 +1197,7 @@ impl<D: Db> Worker<D> {
             body: text("body"),
             refs: document.get("refs").and_then(Value::as_array).map(|refs| refs.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
             member: self.streams.get(&origin).copied(),
+            said_member: document.get("member").and_then(Value::as_u64).map(|member| member as usize),
             at_ms: document.get("at_ms").and_then(Value::as_u64).unwrap_or_default(),
             origin,
             oseq,
@@ -1096,24 +1235,15 @@ impl<D: Db> Worker<D> {
     }
 
     async fn query(&mut self, query: Query) -> Result<Page, String> {
+        let limit = query.limit.clamp(1, PAGE_MAX);
         let Some(epoch) = self.epoch.clone().filter(|epoch| query.epoch.is_empty() || query.epoch == epoch.id) else {
-            return Err(if query.epoch.is_empty() { "this instance is in no epoch".to_string() } else { "this instance's service reads the ledger of the epoch it is in".to_string() });
+            if query.epoch.is_empty() {
+                return Err("this instance is in no epoch: name the epoch whose ledger is asked".to_string());
+            }
+            return self.query_held(&query, limit).await;
         };
         let collection = collection_of(&epoch.id);
-        let limit = query.limit.clamp(1, PAGE_MAX);
-        let mut filter = serde_json::Map::new();
-        if !query.id.is_empty() {
-            filter.insert("_id".to_string(), json!(query.id));
-        } else if !query.kind.is_empty() {
-            filter.insert("kind".to_string(), json!(query.kind));
-        } else if !query.with_the_services_own {
-            filter.insert("kind".to_string(), json!({"$nin": [KIND_BINDING, KIND_CHARTER, KIND_LOG]}));
-        }
-        let mut asked = json!({"filter": Value::Object(filter), "sort": [{"at_ms": "asc"}, {"_id": "asc"}], "limit": limit});
-        if !query.after.is_empty() {
-            asked["cursor"] = json!(query.after);
-        }
-        let (found, meta) = self.db.query(&collection, asked).await.map_err(|fault| fault.to_string())?;
+        let (found, meta) = self.db.query(&collection, asked_of(&query, limit)).await.map_err(|fault| fault.to_string())?;
         let origins: Vec<[u8; NAME_LEN]> = found.iter().filter_map(|document| unhex(document.get("_origin")?.as_str()?)).collect();
         self.bind_streams(&epoch, &collection, origins.into_iter()).await;
         let told = self.told(&epoch, &collection);
@@ -1123,6 +1253,39 @@ impl<D: Db> Worker<D> {
         })
     }
 
+    /// The ledger of an epoch this machine is not in, as its database
+    /// holds it: an epoch it put away, or one it fetched. A record says
+    /// the member it says it is of, and is bound to none here: the charter
+    /// its stream's binding is read by is not this service's to hold. A
+    /// sealed ledger's records are every member's.
+    async fn query_held(&mut self, query: &Query, limit: u64) -> Result<Page, String> {
+        let collection = collection_of(&query.epoch);
+        let replica = self.db.replica(&collection).await.map_err(|fault| if fault.is("COLLECTION_NOT_FOUND") { "this machine holds no ledger of that epoch".to_string() } else { fault.to_string() })?;
+        let (found, meta) = self.db.query(&collection, asked_of(query, limit)).await.map_err(|fault| fault.to_string())?;
+        let sealed = replica.sealed.is_some();
+        let records = found
+            .iter()
+            .filter_map(|document| {
+                let text = |name: &str| document.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+                Some(Found {
+                    id: text("_id"),
+                    kind: text("kind"),
+                    title: text("title"),
+                    body: text("body"),
+                    refs: document.get("refs").and_then(Value::as_array).map(|refs| refs.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+                    member: None,
+                    said_member: document.get("member").and_then(Value::as_u64).map(|member| member as usize),
+                    at_ms: document.get("at_ms").and_then(Value::as_u64).unwrap_or_default(),
+                    origin: unhex(document.get("_origin")?.as_str()?)?,
+                    oseq: document.get("_oseq")?.as_u64()?,
+                    held_by: 0,
+                    settled: sealed,
+                })
+            })
+            .collect();
+        Ok(Page { records, next: meta.get("next_cursor").and_then(Value::as_str).unwrap_or_default().to_string() })
+    }
+
     async fn status(&mut self) -> Status {
         let held = match self.db.collections().await {
             Ok(collections) => collections.iter().filter_map(|collection| epoch_of(collection)).map(|epoch| epoch.to_vec()).collect(),
@@ -1130,11 +1293,13 @@ impl<D: Db> Worker<D> {
         };
         let Some(epoch) = self.epoch.clone() else { return Status { held, ..Status::default() } };
         let collection = collection_of(&epoch.id);
-        let Some(replica) = self.replica.clone() else {
-            return Status { database: self.fault.as_ref().map(Fault::to_string).unwrap_or_default(), epoch: epoch.id.clone(), collection, held, ..Status::default() };
+        // As the database is now, not as the last look found it.
+        let replica = match self.db.replica(&collection).await {
+            Ok(replica) => replica,
+            Err(fault) => return Status { database: fault.to_string(), epoch: epoch.id.clone(), collection, held, ..Status::default() },
         };
         self.bind_streams(&epoch, &collection, replica.streams.iter().map(|head| head.origin)).await;
-        let told = self.told(&epoch, &collection);
+        let told = told_by(epoch.me, epoch.members, &epoch.machines, &collection, Some(&replica), &self.peers);
         let streams = replica
             .streams
             .iter()
@@ -1185,6 +1350,26 @@ pub fn spawn<D: Db, I: Send + 'static>(db: D, port: u16, inputs: mpsc::Sender<I>
         }
     });
     cmds
+}
+
+/// What the database is asked for a page of records: one record by its id,
+/// the records of one kind, or the intelligence's own (and the service's
+/// with them when asked so), oldest first, from where the page before
+/// ended.
+pub fn asked_of(query: &Query, limit: u64) -> Value {
+    let mut filter = serde_json::Map::new();
+    if !query.id.is_empty() {
+        filter.insert("_id".to_string(), json!(query.id));
+    } else if !query.kind.is_empty() {
+        filter.insert("kind".to_string(), json!(query.kind));
+    } else if !query.with_the_services_own {
+        filter.insert("kind".to_string(), json!({"$nin": [KIND_BINDING, KIND_CHARTER, KIND_LOG]}));
+    }
+    let mut asked = json!({"filter": Value::Object(filter), "sort": [{"at_ms": "asc"}, {"_id": "asc"}], "limit": limit});
+    if !query.after.is_empty() {
+        asked["cursor"] = json!(query.after);
+    }
+    asked
 }
 
 fn bytes_of(text: &str) -> Option<Vec<u8>> {
@@ -1332,6 +1517,14 @@ pub(crate) mod fake {
             if cut {
                 shared.cut.push((a, b));
             }
+        }
+    }
+
+    impl State {
+        /// The database started again: what it last read of its peers was
+        /// in its memory, and is gone until a peer answers again.
+        pub(crate) fn started_again(&mut self) {
+            self.links.clear();
         }
     }
 
@@ -2053,6 +2246,17 @@ mod tests {
         assert_eq!((told.heads.clone(), statement_of(&told.statement), told.digest.clone()), (heads.clone(), Some(statement.clone()), seal.digest.clone()));
         dbs[1].seal(&collection, &told.heads, &told.statement).await.unwrap();
         assert_eq!(dbs[1].replica(&collection).await.unwrap().sealed.map(|seal| seal.digest), Some(seal.digest), "one digest at both");
+
+        // The list of the ledgers a machine fetched, as the keeper keeps
+        // it: a machine that fetched none has no such list, and says so
+        // with the code the keeper reads as "none".
+        let every = || json!({"filter": {}, "limit": 1000});
+        assert!(dbs[1].query(FETCHED, every()).await.unwrap_err().is("COLLECTION_NOT_FOUND"));
+        dbs[1].make(FETCHED).await.unwrap();
+        dbs[1].insert(FETCHED, json!({"collection": collection})).await.unwrap();
+        let (listed, _) = dbs[1].query(FETCHED, every()).await.unwrap();
+        assert_eq!(listed.iter().filter_map(|document| document.get("collection").and_then(Value::as_str)).collect::<Vec<_>>(), [collection.as_str()]);
+        assert!(dbs[0].query(FETCHED, every()).await.unwrap_err().is("COLLECTION_NOT_FOUND"), "it is this database's own: no peer is served it");
         drop(programs);
     }
 }

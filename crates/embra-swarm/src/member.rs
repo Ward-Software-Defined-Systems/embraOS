@@ -142,6 +142,12 @@ struct LedgerSide {
     /// What the driver was last told to make of the database, and when.
     told: Option<(Stand, Time)>,
     closing: Option<Closing>,
+    /// The end this machine took from a sealed ledger's statement, with
+    /// the statement.
+    ended_by: Option<(ledger::Closed, LedgerStatement)>,
+    /// When a sealed ledger's statement was first shown to this machine
+    /// while its own logs said nothing of the end.
+    shown_since: Option<Time>,
 }
 
 /// What happened, for the page and the brain.
@@ -476,6 +482,56 @@ impl Member {
         }
     }
 
+    /// A member's ledger database holds the epoch's seal: what the seal
+    /// says of the end is the leader's `declare`, as it was signed
+    /// ([`ledger::read_statement`]). A machine whose logs say the end
+    /// needs no such word. One that was away while the epoch ended, and
+    /// whose members put the epoch away since, is told by nobody: it takes
+    /// the end from the statement once the statement was before it for
+    /// `FAILOVER_AFTER_MS` and its logs still say nothing (members that
+    /// are there tell it sooner). It waits for nothing where this machine
+    /// took that end before: its own database holds a seal at the
+    /// statement's heads (what its service last saw of it), or its store
+    /// kept the statement (`kept`).
+    ///
+    /// It is refused when this machine's logs say that `declare` is not
+    /// in effect: the lead passed at a place before it, or another entry
+    /// is held at its place.
+    ///
+    /// `Ok(true)`: the epoch is over on this machine from here on.
+    pub fn end_by_statement(&mut self, statement: &LedgerStatement, kept: bool, now: Time, out: &mut Vec<Out>) -> Result<bool, String> {
+        if self.ledger.is_none() {
+            return Err("this instance's service keeps no ledger".to_string());
+        }
+        if self.state.ended().is_some() || self.recovering {
+            return Ok(false);
+        }
+        let closed = ledger::read_statement(&self.sealed, self.trust.as_ref(), statement)?;
+        if closed.term < self.state.term() && self.state.fence(closed.term).is_some_and(|fence| fence < closed.seq) {
+            return Err(format!("this machine's logs say that end was passed by: term {} ended for the epoch before it", closed.term));
+        }
+        if self.logs[closed.author].get(closed.seq).is_some_and(|held| held.hash != closed.hash) {
+            return Err("this machine holds another entry at that place of its author's log".to_string());
+        }
+        let Some(side) = &mut self.ledger else { return Ok(false) };
+        let own = side.seen.own.as_ref().and_then(|own| own.seal.as_ref()) == Some(&closed.heads);
+        let since = *side.shown_since.get_or_insert(now);
+        if !own && !kept && now.since(since) < FAILOVER_AFTER_MS {
+            return Ok(false);
+        }
+        let outcome = closed.outcome;
+        side.ended_by = Some((closed, statement.clone()));
+        self.state.end_elsewhere(outcome);
+        out.push(Out::Event(Event::Ended(outcome)));
+        Ok(true)
+    }
+
+    /// The end this machine took from a sealed ledger's statement, when it
+    /// took one and its logs have not said the end since.
+    pub fn ended_by_statement(&self) -> Option<&ledger::Closed> {
+        self.ledger.as_ref().and_then(|side| side.ended_by.as_ref()).filter(|_| self.state.ended_at().is_none()).map(|(closed, _)| closed)
+    }
+
     /// Whether the leader closes the ledger now, on its way to the end.
     pub fn is_closing(&self) -> bool {
         self.ledger.as_ref().is_some_and(|side| side.closing.is_some())
@@ -498,6 +554,11 @@ impl Member {
             // A leader that keeps no ledger named no end of one: the
             // ledger takes nothing more and is not closed.
             return sealed.unwrap_or_else(|| Stand::Frozen(ledger::ENDED.to_string()));
+        }
+        // The end this machine took from a sealed ledger: sealed where
+        // that ledger is, an operator's void here or not.
+        if let Some((closed, statement)) = self.ledger.as_ref().and_then(|side| side.ended_by.as_ref()) {
+            return Stand::Sealed { heads: closed.heads.clone(), statement: statement.clone() };
         }
         if self.state.is_voided() {
             return Stand::Frozen(ledger::VOIDED.to_string());
@@ -538,7 +599,10 @@ impl Member {
     /// and again every `LEDGER_AGAIN_MS` while it stays otherwise.
     fn tell_the_ledger(&mut self, now: Time, out: &mut Vec<Out>) {
         let Some(own) = self.ledger.as_ref().and_then(|side| side.seen.own.as_ref()) else { return };
-        let by = ledger::ByState { stand: self.ledger_stand(), paused: self.state.paused_at(), is_final: self.state_is_final() };
+        // An end taken from a sealed ledger is final: the ledger it was
+        // read from was sealed on one.
+        let is_final = self.state_is_final() || self.ended_by_statement().is_some();
+        let by = ledger::ByState { stand: self.ledger_stand(), paused: self.state.paused_at(), is_final };
         let Some(todo) = ledger::instruction(&by, own, |term, seq| self.state_reached(term, seq)) else { return };
         let Some(side) = &mut self.ledger else { return };
         if side.told.as_ref().is_some_and(|(told, at)| *told == todo && now.since(*at) < LEDGER_AGAIN_MS) {
@@ -2190,8 +2254,10 @@ impl Member {
         let start = standing.start.clone();
         let former = self.state.leader();
         // An operator's void that is held here stays: it is no part of
-        // what the claims make of the epoch.
+        // what the claims make of the epoch. So does an end this machine
+        // took from a sealed ledger.
         let voided = self.state.is_voided();
+        let elsewhere = self.state.ended_elsewhere();
         if continues {
             self.apply_leader_upto(now, fence, out);
             let taken = self.state.adopt(term, seq);
@@ -2208,6 +2274,9 @@ impl Member {
         self.state = start;
         if voided {
             self.state.void();
+        }
+        if let Some(outcome) = elsewhere {
+            self.state.end_elsewhere(outcome);
         }
         let view = self.view();
         for id in self.links.iter().filter(|(_, state)| !view.is_member(state.member)).map(|(id, _)| *id).collect::<Vec<_>>() {
@@ -2340,7 +2409,12 @@ impl Member {
             moved |= self.follow(now, out);
             // What was settled before this start, in the term it was kept in.
             let kept = self.kept.filter(|(term, _)| *term == self.state.term()).map_or(0, |(_, mark)| mark);
-            moved |= if self.leads() {
+            // A leader that took the epoch's end from a sealed ledger
+            // writes nothing more, and still reads its own log to the end:
+            // it counts who holds it and applies what a majority does, so
+            // that every member's logs say the end the ledger said.
+            let reads_its_log_on = self.state.leader() == self.me && self.state.ended_elsewhere().is_some() && !self.state.is_voided();
+            moved |= if self.leads() || reads_its_log_on {
                 self.settle(now, kept, out)
             } else {
                 self.count_an_ended_terms_claim(now, kept);

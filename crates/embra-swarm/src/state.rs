@@ -132,6 +132,10 @@ pub struct EpochState {
     /// that the members agree on everything else whenever the word
     /// reached each of them.
     voided: bool,
+    /// The epoch ended while this machine was away, as a sealed ledger's
+    /// statement said: held here as an operator's void is, and no part of
+    /// the fold.
+    closed_elsewhere: Option<Outcome>,
 }
 
 fn refused<T: Into<String>>(why: T) -> Verdict {
@@ -162,6 +166,7 @@ impl EpochState {
             ended: None,
             ended_at: None,
             voided: false,
+            closed_elsewhere: None,
         }
     }
 
@@ -226,9 +231,10 @@ impl EpochState {
     }
 
     /// How the epoch ended, when it did: an operator's void wherever it is
-    /// held, else what the leader declared.
+    /// held, else what the leader declared, as the logs say it or, on a
+    /// machine that was away, as a sealed ledger's statement did.
     pub fn ended(&self) -> Option<Outcome> {
-        if self.voided { Some(Outcome::Voided) } else { self.ended }
+        if self.voided { Some(Outcome::Voided) } else { self.ended.or(self.closed_elsewhere) }
     }
 
     /// The leader's `declare` that ended the epoch, when one did: the term
@@ -255,10 +261,11 @@ impl EpochState {
         at
     }
 
-    /// This state without the operator's void: what the leaders' logs
-    /// alone make of the epoch.
+    /// This state without the operator's void and without an end taken
+    /// from a sealed ledger: what the leaders' logs alone make of the
+    /// epoch.
     pub fn fold(&self) -> Self {
-        Self { voided: false, ..self.clone() }
+        Self { voided: false, closed_elsewhere: None, ..self.clone() }
     }
 
     pub fn is_voided(&self) -> bool {
@@ -290,6 +297,22 @@ impl EpochState {
     /// stop waits for no leader, and stands over what the leader declared.
     pub fn void(&mut self) {
         self.voided = true;
+    }
+
+    /// The epoch ended while this machine was away, and no member is left
+    /// to tell it: the leader's `declare` was read from a sealed ledger
+    /// (`ledger::read_statement`). It is held here as a void is. The logs
+    /// are applied as before, and say the same once they are here.
+    pub fn end_elsewhere(&mut self, outcome: Outcome) {
+        if self.ended.is_none() {
+            self.closed_elsewhere = Some(outcome);
+        }
+    }
+
+    /// The end this machine took from a sealed ledger, while its logs have
+    /// not said the end themselves.
+    pub fn ended_elsewhere(&self) -> Option<Outcome> {
+        self.closed_elsewhere
     }
 
     /// Takes a claim that holds (`failover::judge_claim`): the term begins
@@ -373,6 +396,9 @@ impl EpochState {
                 Ok(Ok(outcome @ (Outcome::Satisfied | Outcome::Broken))) => {
                     self.ended = Some(outcome);
                     self.ended_at = Some((term, entry.body.seq));
+                    // The logs say the end now: what a sealed ledger said
+                    // of it before is theirs to say.
+                    self.closed_elsewhere = None;
                     Applied::Ended(outcome)
                 }
                 _ => Applied::Void("the leader declares an epoch satisfied or broken".to_string()),
@@ -702,6 +728,25 @@ mod tests {
         let mut voided = EpochState::new(&sealed_of_three());
         voided.void();
         assert_eq!((voided.ended(), voided.ended_at()), (Some(Outcome::Voided), None));
+
+        // An end taken from a sealed ledger is held like a void: over here,
+        // no part of the fold, under a void that is held too, and under
+        // nothing the logs say later.
+        let mut away = EpochState::new(&sealed_of_three());
+        away.end_elsewhere(Outcome::Broken);
+        assert_eq!((away.ended(), away.ended_at(), away.fold().ended()), (Some(Outcome::Broken), None, None));
+        assert_ne!(away, away.fold());
+        away.void();
+        assert_eq!(away.ended(), Some(Outcome::Voided));
+        let mut later = EpochState::new(&sealed_of_three());
+        later.end_elsewhere(Outcome::Broken);
+        later.apply(&entry_at(0, 1, 1, 0, 0, frame::KEY, Vec::new()));
+        let declare = Declare { outcome: Outcome::Satisfied as i32, note: "done".into(), ..Default::default() }.encode_to_vec();
+        assert_eq!(later.apply(&entry_at(0, 2, 1, 1, 0, frame::DECLARE, declare)), Applied::Ended(Outcome::Satisfied), "the logs are applied as before");
+        assert_eq!((later.ended(), later.ended_at()), (Some(Outcome::Satisfied), Some((1, 2))), "and what they say stands");
+        assert_eq!((later.ended_elsewhere(), later == later.fold()), (None, true), "the logs said it: the state is the fold's again");
+        later.end_elsewhere(Outcome::Broken);
+        assert_eq!(later.ended_elsewhere(), None, "an end the logs said is taken from nowhere else");
     }
 
     /// The next key generation takes effect, and no other does: not the

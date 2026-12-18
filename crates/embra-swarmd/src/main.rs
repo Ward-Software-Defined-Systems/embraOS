@@ -209,7 +209,7 @@ mod tests {
     use embra_swarm::proto::swarm_service_client::SwarmServiceClient;
     use embra_swarm::proto::{
         AnswerCharter, BrainDown, BrainHello, BrainReport, BrainState, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, LedgerAnswer, LedgerAsk,
-        LedgerQuery, LedgerRecord, LedgerStand, MemberLink, Outcome, Phase, SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom,
+        LedgerQuery, LedgerRecord, LedgerShare, LedgerStand, MemberLink, Outcome, Phase, SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom,
         ledger_ask, watch_event, watch_frame,
     };
     use std::net::Ipv6Addr;
@@ -742,6 +742,257 @@ mod tests {
         let all: Vec<Vec<serde_json::Value>> = ders.iter().map(|der| net.of(der, |db| db.collections[&collection].documents())).collect();
         assert!(all[1] == all[0] && all[2] == all[0], "every database holds the same records");
         assert_eq!(back.ledger(ledger_ask::Ask::Status(true)).await.status.unwrap().set_aside, 1);
+    }
+
+    /// One machine is cut off; the two that are left end the epoch and put
+    /// it away, and the leader stops. The machine that was cut off is back
+    /// and reaches no member's service in that epoch: nobody tells it the
+    /// end. Its ledger database reads the seal at the survivor's, and its
+    /// service takes the end from what the seal says. It seals where they
+    /// sealed, sets its late record aside, and the epoch begins nowhere
+    /// again: the survivor stays in none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_returns_after_the_epoch_was_put_away_takes_the_end_from_the_survivors_ledger() {
+        use crate::ledger::collection_of;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-put-away", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        eventually("every stream is bound", || {
+            ders.iter().all(|der| net.of(der, |db| db.collections.get(&collection).is_some_and(|held| held.documents().iter().filter(|document| document["kind"] == crate::ledger::KIND_BINDING).count() == 3)))
+        })
+        .await;
+        // The third machine is cut off: its database reaches no other, it
+        // writes a record, and its service stops.
+        net.cut(&ders[2], &ders[0], true);
+        net.cut(&ders[2], &ders[1], true);
+        let late = machines[2].append("finding", "Read by none", "").await.unwrap();
+        let away = machines.pop().unwrap();
+        let (port, dir) = (away.link_port, away.stop().await);
+        machines[0].until("the third machine is not linked", |s| s.members[2].link != MemberLink::Up as i32).await;
+        // The two that are left end the epoch, asked again until the
+        // leader hears the third no longer.
+        let mut asked = 0;
+        loop {
+            asked += 1;
+            assert!(asked < 30, "the close was refused every time");
+            assert_eq!(machines[0].control(end("Two archives are mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+            let said = machines[0].until("the close is over", |s| s.phase == Phase::Ended as i32 || !ledger_of(s).refused.is_empty()).await;
+            if said.phase == Phase::Ended as i32 {
+                break;
+            }
+        }
+        machines[1].until("the survivor's ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        eventually("the two databases took the seal", || ders[..2].iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+        let digest = net.of(&ders[1], |db| db.collections[&collection].sealed.clone().unwrap().digest);
+        let ended_at = machines[1].snapshot().await.epoch.unwrap().ended_ms;
+        // Both put the epoch away, and the leader stops for good.
+        for machine in machines.iter_mut() {
+            assert_eq!(machine.control(Control::Dismiss(true)).await.unwrap(), "The epoch is put away.");
+            machine.until("in no epoch", |s| s.phase == Phase::Idle as i32 && s.epoch.is_none()).await;
+        }
+        let survivor = machines.pop().unwrap();
+        drop(machines);
+        net.of(&ders[0], |db| db.down = Some("the leader stopped".to_string()));
+
+        // The third machine is back. Its database reaches the survivor's.
+        net.cut(&ders[2], &ders[1], false);
+        let mut back = Machine::start_with_ledger(dir, "Cerulean", &cas[2], port, &net).await;
+        let first = back.snapshot().await;
+        assert!(first.phase != Phase::Ended as i32 && ledger_of(&first).stand() != LedgerStand::Sealed, "by what it knows, the epoch runs: {:?}", Phase::try_from(first.phase));
+        // The seal is read at once, and is taken only after a takeover's
+        // time: a member that is there would tell the end sooner. Until
+        // then nothing of this machine's ledger is sealed.
+        eventually("the survivor's seal is read", || net.of(&ders[2], |db| db.peers.len() == 2)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let waiting = back.snapshot().await;
+        assert!(waiting.phase != Phase::Ended as i32, "not at once");
+        assert!(net.of(&ders[2], |db| db.collections[&collection].sealed.is_none() && db.collections[&collection].sealing.is_none() && !db.made.iter().any(|made| made == "seal")), "and nothing is sealed before");
+        let over = back.until("the machine that was away holds the epoch as over, its ledger sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        let line = over.epoch.unwrap();
+        assert_eq!((line.end(), line.reason.as_str(), line.ended_ms), (Outcome::Satisfied, "Two archives are mapped.", ended_at), "the end, its words and its time are the leader's");
+        assert!(over.can.iter().any(|can| can == "dismiss"));
+        eventually("its database took the seal", || net.of(&ders[2], |db| db.collections[&collection].sealed.is_some())).await;
+        net.of(&ders[2], |db| {
+            let held = &db.collections[&collection];
+            assert_eq!(held.sealed.as_ref().unwrap().digest, digest, "the survivor's seal");
+            assert_eq!(held.discarded.iter().map(|document| document["_id"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>(), std::slice::from_ref(&late.id), "its late record is set aside");
+        });
+        let (theirs, mine) = (net.of(&ders[1], |db| db.collections[&collection].documents()), net.of(&ders[2], |db| db.collections[&collection].documents()));
+        assert_eq!(mine, theirs, "the same records as the survivor's");
+        // The epoch began nowhere again: the survivor is in none, and its ledger is as it sealed it.
+        let mut survivor = survivor;
+        let idle = survivor.snapshot().await;
+        assert!(idle.phase == Phase::Idle as i32 && idle.epoch.is_none(), "the survivor stays in no epoch");
+        assert_eq!(net.of(&ders[1], |db| db.collections[&collection].sealed.clone().unwrap().digest), digest);
+        // Its service starts again: the end it took is its store's to say,
+        // from the service's first word.
+        let (port, dir) = (back.link_port, back.stop().await);
+        assert!(dir.join(hex_of(&epoch.id)).join("end").exists(), "the store kept the end");
+        let mut again = Machine::start_with_ledger(dir, "Cerulean", &cas[2], port, &net).await;
+        let first = again.snapshot().await;
+        assert_eq!(Phase::try_from(first.phase), Ok(Phase::Ended), "over from its first word");
+        let line = first.epoch.unwrap();
+        assert_eq!((line.end(), line.reason.as_str(), line.ended_ms), (Outcome::Satisfied, "Two archives are mapped.", ended_at));
+        // Put away there too, the machine is free.
+        assert_eq!(again.control(Control::Dismiss(true)).await.unwrap(), "The epoch is put away.");
+    }
+
+    /// A machine whose logs said the epoch's end, and whose ledger is
+    /// sealed, starts again without what its store kept of what is
+    /// settled, and alone: the seal in its own database says the end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_starts_again_knowing_less_holds_the_epoch_as_over_by_its_own_sealed_ledger() {
+        use crate::ledger::collection_of;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-own-seal", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        for machine in machines.iter_mut() {
+            machine.until("the epoch ended and its ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        }
+        eventually("every database took the seal", || ders.iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+        let ended_at = machines[2].snapshot().await.epoch.unwrap().ended_ms;
+        // Every service stops, and every database. The third machine
+        // starts again alone: its store holds no word of what was settled
+        // and none of the end, and its database, started again too, holds
+        // nothing it once read of the others'.
+        let away = machines.pop().unwrap();
+        let (port, dir) = (away.link_port, away.stop().await);
+        drop(machines);
+        for der in &ders[..2] {
+            net.of(der, |db| db.down = Some("the machine is stopped".to_string()));
+        }
+        net.of(&ders[2], |db| db.started_again());
+        let kept = dir.join(hex_of(&epoch.id));
+        let _ = std::fs::remove_file(kept.join("settled"));
+        assert!(!kept.join("end").exists(), "its logs said the end: it took none from a ledger");
+        let mut alone = Machine::start_with_ledger(dir, "Cerulean", &cas[2], port, &net).await;
+        let over = alone.until("the epoch is over by its own ledger's seal", |s| s.phase == Phase::Ended as i32).await;
+        let line = over.epoch.unwrap();
+        assert_eq!((line.end(), line.reason.as_str(), line.ended_ms), (Outcome::Satisfied, "Every archive is mapped.", ended_at));
+        assert_eq!(ledger_of(&alone.snapshot().await).stand(), LedgerStand::Sealed);
+        assert!(ders[..2].iter().all(|der| net.of(der, |db| db.down.is_some())), "no other database said it");
+    }
+
+    /// A machine that was no member reads a sealed ledger only with its
+    /// holder's grant: its database is refused by the holder's until the
+    /// holder's operator grants the ledger, and then holds the same
+    /// records under the same seal. A ledger is granted once it is sealed,
+    /// and to a machine the holder was paired with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sealed_ledger_is_read_by_another_machine_with_its_holders_grant_and_not_without() {
+        use crate::ledger::collection_of;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-grant", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        let share = |machine: &str, at: Option<u16>| LedgerShare {
+            epoch_id: epoch.id.clone(),
+            machine: machine.to_string(),
+            at: at.map(|port| Endpoint { ip: vec![127, 0, 0, 1], scope: 0, port: u32::from(port) }),
+        };
+        let mut written = machines[1].append("finding", "What was found", "").await;
+        for _ in 0..600 {
+            if written.as_ref().is_err_and(|why| why == crate::ledger::NOT_BOUND) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                written = machines[1].append("finding", "What was found", "").await;
+            }
+        }
+        written.unwrap();
+        // A fourth machine, in no epoch, with a database of its own.
+        let delta = Ca::new("Delta");
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-ledger-grant-Delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut fourth = Machine::start_with_ledger(dir, "Delta", &delta, 0, &net).await;
+        let fourth_port = fourth.link_port;
+
+        // A ledger that is not sealed is granted to nobody, and no machine
+        // the holder was not paired with is granted one.
+        eventually("the holder's database has the collection", || net.of(&ders[0], |db| db.collections.contains_key(&collection))).await;
+        let early = machines[0].ledger(ledger_ask::Ask::Grant(share("Aspen", None))).await;
+        assert!(!early.ok && early.said == "that epoch's ledger is not sealed here: a ledger is granted once it is", "{}", early.said);
+        let stranger = machines[0].ledger(ledger_ask::Ask::Grant(share("Delta", Some(fourth_port)))).await;
+        assert!(!stranger.ok && stranger.said == "this machine was paired with no machine named Delta", "{}", stranger.said);
+        let own = machines[1].ledger(ledger_ask::Ask::Fetch(share("Embra", None))).await;
+        assert!(!own.ok && own.said == "this machine keeps that epoch's ledger as a member of it: it is read from the members", "{}", own.said);
+        let unknown = machines[0].ledger(ledger_ask::Ask::Grant(LedgerShare { epoch_id: vec![7; 16], ..share("Aspen", None) })).await;
+        assert!(!unknown.ok && unknown.said == "this machine holds no ledger of that epoch", "{}", unknown.said);
+        for asked in [ledger_ask::Ask::Grant(LedgerShare { epoch_id: vec![7; 15], ..share("Aspen", None) }), ledger_ask::Ask::Fetch(LedgerShare { epoch_id: Vec::new(), ..share("Aspen", None) })] {
+            let short = machines[0].ledger(asked).await;
+            assert!(!short.ok && short.said == "an epoch is named by its id", "{}", short.said);
+        }
+
+        // The epoch ends, its ledger is sealed, and its leader puts it away.
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        for machine in machines.iter_mut() {
+            machine.until("the epoch ended and its ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        }
+        eventually("every database took the seal", || ders.iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+        let sealed = net.of(&ders[0], |db| (db.collections[&collection].sealed.clone().unwrap().digest, db.collections[&collection].documents()));
+        machines[0].control(Control::Dismiss(true)).await.unwrap();
+        machines[0].until("in no epoch", |s| s.phase == Phase::Idle as i32).await;
+
+        // The holder and the fourth machine are paired: an invitation whose
+        // code both operators confirm, and no epoch comes of it.
+        fourth.control(Control::Open(true)).await.unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Address(Endpoint { ip: vec![127, 0, 0, 1], scope: 0, port: u32::from(fourth_port) })) }];
+        machines[0].control(Control::Form(FormEpoch { name: "census".to_string(), goal: "Count the archives.".to_string(), bound: 12, frame: None, invite })).await.unwrap();
+        let asked = machines[0].until("a code for the fourth machine", |s| s.invitations.first().is_some_and(|row| row.asks_code)).await;
+        let theirs = fourth.until("the fourth machine's code", |s| s.invitations.first().is_some_and(|row| row.asks_code)).await;
+        fourth.control(Control::Confirm(ConfirmCode { peer: theirs.invitations[0].peer.clone(), same: true })).await.unwrap();
+        machines[0].control(Control::Confirm(ConfirmCode { peer: asked.invitations[0].peer.clone(), same: true })).await.unwrap();
+        fourth.until("the charter is before the fourth machine", |s| s.can.iter().any(|can| can == "accept")).await;
+        machines[0].control(Control::Void("no epoch after all".to_string())).await.unwrap();
+        machines[0].until("nothing is formed", |s| s.phase == Phase::Idle as i32).await;
+        fourth.until("nothing is formed there", |s| s.phase == Phase::Idle as i32).await;
+
+        // Without a grant: the fourth machine asks, and is served nothing.
+        let fetched = fourth.ledger(ledger_ask::Ask::Fetch(share("Embra", Some(machines[0].link_port)))).await;
+        assert!(fetched.ok && fetched.said == "That epoch's ledger is read from Embra: it is here once that machine serves it.", "{}", fetched.said);
+        tokio::time::sleep(crate::ledger::LOOK_EVERY * 6).await;
+        net.of(&delta.der(), |db| {
+            let held = &db.collections[&collection];
+            assert!(held.documents().is_empty() && held.sealed.is_none() && held.sealing.is_none(), "nothing of the ledger is here");
+            let (wanted, _) = &db.peers[&crate::ledger::peer_name(&ders[0])];
+            assert_eq!(wanted.shares[&collection], (false, true), "read, and served nothing");
+        });
+        assert!(net.of(&ders[0], |db| !db.peers.contains_key(&crate::ledger::peer_name(&delta.der()))), "the holder knows no such peer");
+        let held = fourth.ledger(ledger_ask::Ask::Query(LedgerQuery { epoch_id: epoch.id.clone(), with_the_services_own: true, limit: 100, ..LedgerQuery::default() })).await;
+        assert!(held.ok && held.records.is_empty(), "{}", held.said);
+
+        // With the holder's grant it is served the ledger, and seals as the holder did.
+        let granted = machines[0].ledger(ledger_ask::Ask::Grant(share("Delta", Some(fourth_port)))).await;
+        assert!(granted.ok && granted.said == "Delta may read that epoch's ledger from this machine.", "{}", granted.said);
+        net.of(&ders[0], |db| assert_eq!(db.peers[&crate::ledger::peer_name(&delta.der())].0.shares[&collection], (true, false), "served, and read for nothing"));
+        eventually("the fourth machine's database took the holder's seal", || net.of(&delta.der(), |db| db.collections[&collection].sealed.is_some())).await;
+        let theirs = net.of(&delta.der(), |db| (db.collections[&collection].sealed.clone().unwrap().digest, db.collections[&collection].documents()));
+        assert_eq!(theirs, sealed, "one digest, the same records");
+        // The records, as a machine that holds no charter of the epoch reads them.
+        let read = fourth.ledger(ledger_ask::Ask::Query(LedgerQuery { epoch_id: epoch.id.clone(), limit: 100, ..LedgerQuery::default() })).await;
+        assert_eq!(read.records.iter().map(|record| (record.title.as_str(), record.member, record.bound, record.settled)).collect::<Vec<_>>(), [("What was found", 1, false, true)], "{}", read.said);
+        let none = fourth.ledger(ledger_ask::Ask::Query(LedgerQuery { epoch_id: vec![7; 16], limit: 100, ..LedgerQuery::default() })).await;
+        assert!(!none.ok && none.said == "this machine holds no ledger of that epoch", "{}", none.said);
+        let status = fourth.ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
+        assert_eq!(status.held, std::slice::from_ref(&epoch.id), "the ledger it holds");
+        // The database's own list says that it was fetched: nothing else is ever sealed so.
+        let listed = net.of(&delta.der(), |db| db.collections[crate::ledger::FETCHED].documents().iter().map(|document| document["collection"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>());
+        assert_eq!(listed, std::slice::from_ref(&collection));
+        assert!(net.of(&ders[1], |db| !db.collections.contains_key(crate::ledger::FETCHED)), "a member fetched none, and has no such list");
+        // A machine that put the epoch away keeps its ledger as a member's: it is not fetched over it.
+        let again = machines[0].ledger(ledger_ask::Ask::Fetch(share("Delta", Some(fourth_port)))).await;
+        assert!(!again.ok && again.said == "this machine keeps that epoch's ledger as a member of it: it is read from the members", "{}", again.said);
+        // The members' ledgers are as they were.
+        assert_eq!(net.of(&ders[1], |db| db.collections[&collection].sealed.clone().unwrap().digest), sealed.0);
+        // The fourth machine holds a sealed ledger now, and grants it on:
+        // the machine it reads it from is then served it too.
+        let onward = fourth.ledger(ledger_ask::Ask::Grant(share("Embra", Some(machines[0].link_port)))).await;
+        assert!(onward.ok, "{}", onward.said);
+        net.of(&delta.der(), |db| assert_eq!(db.peers[&crate::ledger::peer_name(&ders[0])].0.shares[&collection], (true, true), "read as before, and served"));
     }
 
     /// A member whose ledger database does not answer holds the close: the

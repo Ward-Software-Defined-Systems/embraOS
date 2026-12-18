@@ -115,8 +115,12 @@ pub(crate) struct SimLedger {
     /// The heads of a seal that waits for its changes, and of one taken.
     pub(crate) sealing: Option<Vec<u64>>,
     pub(crate) sealed: Option<Vec<u64>>,
+    /// What the seal that was asked of it says of itself.
+    pub(crate) statement: Option<crate::proto::LedgerStatement>,
     /// What a seal set aside: the stream and the change's number.
     pub(crate) discarded: Vec<(usize, u64)>,
+    /// The statement of each other database's seal, as this one read it.
+    link_seals: Vec<Option<crate::proto::LedgerStatement>>,
     /// What each machine's database told this one when it last answered,
     /// and when that was.
     links: Vec<Option<(Told, u64)>>,
@@ -129,7 +133,7 @@ pub(crate) struct SimLedger {
 
 impl SimLedger {
     fn new(machines: usize) -> Self {
-        Self { up: true, held: vec![0; machines], links: vec![None; machines], told_most: vec![0; machines], ..Self::default() }
+        Self { up: true, held: vec![0; machines], links: vec![None; machines], link_seals: vec![None; machines], told_most: vec![0; machines], ..Self::default() }
     }
 
     /// What it tells as held: the seal's heads once it is sealed, what it
@@ -174,9 +178,10 @@ impl SimLedger {
         }
         self.frozen = None;
         self.sealing = None;
+        self.statement = None;
     }
 
-    fn seal(&mut self, heads: Vec<u64>) {
+    fn seal(&mut self, heads: Vec<u64>, statement: crate::proto::LedgerStatement) {
         if let Some(sealed) = &self.sealed {
             assert_eq!(*sealed, heads, "a sealed ledger is sealed with no other seal");
             return;
@@ -185,7 +190,14 @@ impl SimLedger {
             self.frozen = Some((String::new(), self.held.clone()));
         }
         self.sealing = Some(heads);
+        self.statement = Some(statement);
         self.complete();
+    }
+
+    /// The statement of a seal this machine's service is to be shown: its
+    /// own database's, or one another database told it.
+    fn shows(&self) -> Option<crate::proto::LedgerStatement> {
+        self.statement.clone().or_else(|| self.link_seals.iter().flatten().next().cloned())
     }
 
     /// A seal that waits is taken once every change it names is here:
@@ -208,6 +220,7 @@ impl SimLedger {
     /// takes nothing.
     fn pull(&mut self, from: usize, source: &SimLedger, now: u64, page: u64) {
         self.links[from] = Some((source.told(), now));
+        self.link_seals[from] = source.statement.clone().filter(|_| source.sealed.is_some());
         if self.sealed.is_some() {
             return;
         }
@@ -645,7 +658,7 @@ impl World {
                             // machine that holds the charter alone.
                             let closed = ledger::read_statement(&self.sealed, &FakeTrust, &statement).expect("a seal's statement reads");
                             assert_eq!(closed.heads, heads, "the statement names the heads it is sealed at");
-                            ledger.seal(ledger_numbers(&heads, machines));
+                            ledger.seal(ledger_numbers(&heads, machines), statement);
                         }
                     }
                 }
@@ -750,9 +763,15 @@ impl World {
                 }
                 let wall = wall.saturating_add_signed(self.nodes[node].skew);
                 let seen = self.ledgers_move(node);
+                // A seal's statement is shown to the service of a machine
+                // whose own database, or a member's, holds the seal.
+                let shown = self.nodes[node].ledger.as_ref().filter(|ledger| ledger.up).and_then(SimLedger::shows);
                 let Some(member) = self.nodes[node].member.as_mut() else { return };
                 if let Some(seen) = seen {
                     member.ledger_seen(seen);
+                }
+                if let Some(statement) = shown {
+                    let _ = member.end_by_statement(&statement, false, now, &mut outs);
                 }
                 member.tick(now, wall, &mut outs);
                 self.schedule(at + TICK_MS, What::Tick { node, life });
@@ -3659,6 +3678,13 @@ mod ledgers {
             assert!(!world.record(node), "a sealed ledger takes no record");
             assert!(matches!(world.member(node).ledger_stand(), Stand::Sealed { .. }));
         }
+        // Its own database's seal is shown to each service at every look:
+        // a machine whose logs said the end takes it from nowhere else.
+        world.run(3_000);
+        for node in 0..3 {
+            assert_eq!(world.nodes[node].events.iter().filter(|event| matches!(event, Event::Ended(_))).count(), 1, "machine {node}: the end is said once");
+            assert!(world.member(node).ended_by_statement().is_none() && world.member(node).state().ended_at().is_some());
+        }
         let stands: Vec<Stand> = (0..3).map(|node| world.member(node).ledger_stand()).collect();
         assert!(stands.iter().all(|stand| *stand == stands[0]), "every member says the same seal, statement and all");
     }
@@ -3935,7 +3961,8 @@ mod ledgers {
         world.isolate(2);
         world.start(2);
         world.run(5_000);
-        assert!(world.member(2).state().ended().is_none(), "by what it knows now, the epoch runs");
+        assert_eq!(world.member(2).state().ended_at(), None, "by what its logs say now, the epoch runs");
+        assert_eq!(world.member(2).state().ended(), Some(Outcome::Satisfied), "the seal its own database waits with says the end: it holds the epoch as over");
         assert_eq!((world.ledger(2).sealing.clone(), world.ledger(2).thaws), (Some(vec![2, 1, 1]), 0), "the seal still waits");
         world.heal_all();
         world.ledger_every = 1;
@@ -4103,6 +4130,232 @@ mod ledgers {
         world.run(LEASE_MS + 1_000);
         assert_eq!(refusals(&world, 2), vec![CloseFault::Waits(vec![0, 1])]);
         assert!(world.member(2).state().ended().is_none() && world.ledger(2).sealed.is_none());
+    }
+
+    /// A machine was away while the epoch ended, and the members that were
+    /// left put the epoch away: nobody tells it the end. Its ledger
+    /// database reads the seal at one of theirs, and its service takes the
+    /// end from what the seal says: the leader's `declare`, as it was
+    /// signed. It seals where they sealed and sets its late record aside.
+    /// It waits a takeover's time first: a member that is there tells it
+    /// sooner, by the logs.
+    #[test]
+    fn a_machine_that_was_away_takes_the_end_from_a_sealed_ledger_when_no_member_tells_it() {
+        let mut world = world(62, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.isolate(2);
+        assert!(world.record(2));
+        world.run(HEARD_WITHIN_MS + 500);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1])));
+        assert!(world.run_until(2_000, |world| world.ledger(0).sealed.is_some() && world.ledger(1).sealed.is_some()));
+        // The two put the epoch away: their services say nothing more of
+        // it, and their databases still hold its ledger. The machine that
+        // was away starts again without what its store kept of what is
+        // settled: by its logs, nothing is final.
+        world.crash(0, true);
+        world.crash(1, true);
+        world.crash(2, true);
+        world.nodes[2].kept = None;
+        world.start(2);
+        world.heal_all();
+        world.run(5_000);
+        assert!(!world.member(2).state_is_final());
+        assert!(world.member(2).state().ended().is_none(), "not at once: a member that is there would tell it");
+        assert!(world.ledger(2).sealed.is_none() && world.ledger(2).sealing.is_none());
+        assert!(world.run_until(FAILOVER_AFTER_MS + 5_000, |world| world.member(2).state().ended() == Some(Outcome::Satisfied)), "it takes the end from the seal");
+        assert_eq!(world.member(2).state().ended_at(), None, "its logs say nothing of the end");
+        let closed = world.member(2).ended_by_statement().expect("the end it took").clone();
+        assert_eq!((closed.outcome, closed.note.as_str(), closed.author, closed.term), (Outcome::Satisfied, "the archives agree", 0, 1));
+        assert_eq!(world.nodes[2].events.iter().filter(|event| matches!(event, Event::Ended(_))).count(), 1);
+        assert!(world.run_until(3_000, |world| world.ledger(2).sealed == Some(vec![1, 1, 1])), "and seals where the others sealed");
+        assert_eq!((world.ledger(2).discarded.clone(), world.ledger(2).thaws), (vec![(2, 2)], 0), "its late record is set aside");
+        assert_eq!(world.send(2, frame::FINDING, &[], b"after the end").unwrap_err(), "the epoch has ended (satisfied)");
+
+        // Its service starts again: the seal in its own database says the
+        // end at once.
+        world.crash(2, true);
+        world.start(2);
+        world.run(500);
+        assert_eq!(world.member(2).state().ended(), Some(Outcome::Satisfied), "over from its start");
+        assert!(matches!(world.member(2).ledger_stand(), Stand::Sealed { .. }));
+    }
+
+    /// Every machine starts again without what its store kept of what is
+    /// settled, after the epoch ended and its ledgers were sealed. Each
+    /// holds the epoch as over at once, by the seal in its own database;
+    /// nobody leads any more, and the leader still reads its own log to the
+    /// end, so that every machine's logs say the end again.
+    #[test]
+    fn machines_that_all_start_again_knowing_less_hold_the_epoch_as_over_and_read_their_logs_to_the_end() {
+        let mut world = world(66, 3);
+        written(&mut world, &[1, 1, 1]);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1, 2])));
+        assert!(world.run_until(2_000, |world| (0..3).all(|node| world.ledger(node).sealed.is_some())));
+        for node in 0..3 {
+            world.crash(node, true);
+            world.nodes[node].kept = None;
+        }
+        for node in 0..3 {
+            world.start(node);
+        }
+        // Each service's first look at its database.
+        world.run(1);
+        for node in 0..3 {
+            assert_eq!(world.member(node).state().ended(), Some(Outcome::Satisfied), "machine {node}: over at once");
+            assert_eq!(world.member(node).state().ended_at(), None, "machine {node}: by its database's seal, its logs say nothing yet");
+            assert!(!world.member(node).leads());
+        }
+        assert!(world.run_until(20_000, |world| (0..3).all(|node| world.member(node).state().ended_at().is_some())), "the logs are read to the end again");
+        assert!(world.agree(), "and the machines hold one state");
+        for node in 0..3 {
+            assert!(world.member(node).ended_by_statement().is_none() && world.member(node).state() == &world.member(node).state().fold());
+            assert_eq!((world.ledger(node).sealed.clone(), world.ledger(node).thaws), (Some(vec![1, 1, 1]), 0));
+        }
+    }
+
+    /// A statement is taken at once only where this machine's own
+    /// database holds a seal at the heads the statement names: it took
+    /// that end before. A seal at other heads, or none, is no such word,
+    /// and the statement waits like any that is shown.
+    #[test]
+    fn a_seal_at_other_heads_is_not_this_machines_own() {
+        let mut world = World::with_ledgers(68, 3);
+        world.bus = false;
+        let mut world = met_without_a_bus(world);
+        written(&mut world, &[2, 1, 1]);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(5_000, |world| !world.member(0).is_closing()), "the leader wrote its declare");
+        world.isolate(0);
+        world.run(100);
+        let declare = world.member(0).entry(0, places(&world, 0, 0, frame::DECLARE)[0]).unwrap().envelope.clone();
+        let key = world.member(0).entry(0, 1).unwrap().envelope.clone();
+        let statement = LedgerStatement { epoch_id: world.sealed.view.epoch.0.to_vec(), declare: Some(declare), key: Some(key) };
+        let named = ledger::read_statement(&world.sealed, &FakeTrust, &statement).unwrap().heads;
+        assert_eq!(named, vec![ledger_head(0, 2), ledger_head(1, 1), ledger_head(2, 1)]);
+        let now = world.time();
+        let shown = |world: &mut World, seal: Option<Vec<Head>>| {
+            world.with(0, |member, _, outs| {
+                member.ledger_seen(Seen { own: Some(Own { frozen: None, heads: named.clone(), seal }), members: vec![None; 3] });
+                member.end_by_statement(&statement, false, now, outs)
+            })
+        };
+        assert_eq!(shown(&mut world, None), Ok(false), "no seal in its own database: it waits");
+        assert_eq!(shown(&mut world, Some(vec![ledger_head(0, 1)])), Ok(false), "a seal at other heads: it waits");
+        assert_eq!(shown(&mut world, Some(Vec::new())), Ok(false));
+        assert!(world.member(0).state().ended().is_none());
+        assert_eq!(shown(&mut world, Some(named.clone())), Ok(true), "its own database is sealed at those heads: taken at once");
+        assert_eq!(world.member(0).state().ended(), Some(Outcome::Satisfied));
+    }
+
+    /// A machine took the end from a sealed ledger. Then a member is back
+    /// that holds the logs of a term the machine never saw, and nobody
+    /// who could say how far that term's log was settled. The machine
+    /// follows the term's claim, and the epoch stays over there: the end
+    /// it took is no part of the state the claim rebuilds, and is not
+    /// lost with it.
+    #[test]
+    fn an_end_taken_from_a_sealed_ledger_stays_when_a_later_term_is_followed() {
+        let mut world = world(67, 5);
+        written(&mut world, &[1, 1, 1, 1, 1]);
+        world.isolate(4);
+        world.run(HEARD_WITHIN_MS + 500);
+        // The lead passes while the fifth machine is away, and the new
+        // leader ends the epoch.
+        world.crash(0, true);
+        assert!(world.run_until(FAILOVER_AFTER_MS + 30_000, |world| (1..4).all(|node| world.member(node).state().term() == 2 && world.member(node).state().leader() == 1)), "the second machine leads term 2");
+        world.run(2_000);
+        assert_eq!(close(&mut world, 1), Ok(Declared::Closing));
+        assert!(world.run_until(8_000, |world| ended(world, &[1, 2, 3])));
+        assert!(world.run_until(3_000, |world| (1..4).all(|node| world.ledger(node).sealed.is_some())));
+        // Every one of them stops; the fifth machine is back and alone.
+        for node in 1..4 {
+            world.crash(node, true);
+        }
+        world.heal_all();
+        assert!(world.run_until(FAILOVER_AFTER_MS + 5_000, |world| world.member(4).state().ended() == Some(Outcome::Satisfied)), "it takes the end from the seal");
+        assert_eq!((world.member(4).state().term(), world.member(4).state().ended_at()), (1, None), "of a term it never saw");
+        // The third machine starts again, without what its store kept of
+        // what is settled: it holds the logs, and is no leader.
+        world.nodes[2].kept = None;
+        world.start(2);
+        assert!(world.run_until(20_000, |world| world.member(4).state().term() == 2), "the fifth machine follows the claim of term 2");
+        world.run(5_000);
+        assert_eq!(world.member(4).state().ended(), Some(Outcome::Satisfied), "the epoch stays over there");
+        assert_eq!(world.nodes[4].events.iter().filter(|event| matches!(event, Event::Ended(_))).count(), 1, "and was said to end once");
+        assert_eq!(world.ledger(4).sealed, world.ledger(2).sealed);
+    }
+
+    /// A member that is there tells the end by the logs, well before a
+    /// sealed ledger's statement is taken.
+    #[test]
+    fn a_member_that_is_there_tells_the_end_before_a_sealed_ledger_does() {
+        let mut world = world(63, 3);
+        written(&mut world, &[1, 1, 1]);
+        world.isolate(2);
+        world.run(HEARD_WITHIN_MS + 500);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(6_000, |world| ended(world, &[0, 1])));
+        world.crash(0, true);
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| world.member(2).state().ended() == Some(Outcome::Satisfied)), "the second machine tells it");
+        assert!(world.member(2).state().ended_at().is_some() && world.member(2).ended_by_statement().is_none(), "by the logs");
+        assert!(world.run_until(3_000, |world| world.ledger(2).sealed == Some(vec![1, 1, 1])));
+    }
+
+    /// The statement of an end this machine's logs say was passed by is
+    /// refused, and so is one that does not read: a machine ends no epoch
+    /// on them, however long they are shown.
+    #[test]
+    fn a_statement_of_an_end_that_was_passed_by_ends_nothing() {
+        let mut world = World::with_ledgers(64, 3);
+        world.bus = false;
+        let mut world = met_without_a_bus(world);
+        written(&mut world, &[1, 1, 1]);
+        assert_eq!(close(&mut world, 0), Ok(Declared::Closing));
+        assert!(world.run_until(5_000, |world| !world.member(0).is_closing()), "the leader wrote its declare");
+        world.isolate(0);
+        world.run(100);
+        // The leader's declare, which nobody else holds, as a seal's statement.
+        let declare = world.member(0).entry(0, places(&world, 0, 0, frame::DECLARE)[0]).unwrap().envelope.clone();
+        let key = world.member(0).entry(0, 1).unwrap().envelope.clone();
+        let statement = LedgerStatement { epoch_id: world.sealed.view.epoch.0.to_vec(), declare: Some(declare), key: Some(key) };
+        assert!(ledger::read_statement(&world.sealed, &FakeTrust, &statement).is_ok(), "it reads: the leader signed it");
+        world.run(FAILOVER_AFTER_MS + 10_000);
+        assert!(world.member(1).state().term() == 2 && world.member(1).state().ended().is_none());
+        let now = world.time();
+        for kept in [false, true] {
+            assert_eq!(
+                world.with(1, |member, _, outs| member.end_by_statement(&statement, kept, now, outs)).unwrap_err(),
+                "this machine's logs say that end was passed by: term 1 ended for the epoch before it"
+            );
+        }
+        assert!(world.member(1).state().ended().is_none());
+        // A declare the leader signed at a place where this machine holds
+        // another entry of its log.
+        let pause = world.member(1).entry(0, places(&world, 1, 0, frame::PAUSE)[0]).unwrap().clone();
+        let leaders_start = world.member(1).entry(0, 1).unwrap().body.start_id;
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&leaders_start.to_le_bytes());
+        seed[8..16].copy_from_slice(&world.seed.to_le_bytes());
+        let mut body = pause.body.clone();
+        body.kind = frame::DECLARE.to_string();
+        body.payload = ledger::declare_with(Outcome::Satisfied, "another end", &[]).encode_to_vec();
+        let body = body.encode_to_vec();
+        let forged = crate::proto::Envelope { signature: BusKey::from_seed(&seed).sign(crate::wire::CTX_ENTRY, &body), body };
+        let elsewhere = LedgerStatement { declare: Some(forged), ..statement.clone() };
+        assert!(ledger::read_statement(&world.sealed, &FakeTrust, &elsewhere).is_ok(), "it reads: the leader's key signed it");
+        assert_eq!(world.with(1, |member, _, outs| member.end_by_statement(&elsewhere, true, now, outs)).unwrap_err(), "this machine holds another entry at that place of its author's log");
+        // One that does not read, and one of a service that keeps no ledger.
+        let unread = LedgerStatement { key: None, ..statement.clone() };
+        assert_eq!(world.with(1, |member, _, outs| member.end_by_statement(&unread, true, now, outs)).unwrap_err(), "it carries no declare, or no key entry");
+        let mut plain = met(World::new(65, 3));
+        let now = plain.time();
+        assert_eq!(plain.with(1, |member, _, outs| member.end_by_statement(&statement, true, now, outs)).unwrap_err(), "this instance's service keeps no ledger");
+        // The leader itself, cut off with its own declare: the statement is
+        // its own entry, and is shown to it by nobody. Shown, it waits.
+        assert_eq!(world.with(0, |member, _, outs| member.end_by_statement(&statement, false, now, outs)), Ok(false));
     }
 
     /// A leader whose service keeps no ledger ends the epoch at once, as

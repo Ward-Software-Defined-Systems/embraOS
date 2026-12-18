@@ -21,7 +21,7 @@ use crate::lobby::{Beacons, Form, Invite, Known, LinkId, Lobby, LobbyEvent, Lobb
 use crate::member::{BrainReport, CloseFault, Declared, Event, Identity, Member, Out};
 use crate::proto::{
     BrainState, Bye, CanList, CharterBefore, ControlRequest, Declare, Delivery, Endpoint, EntryRef, Envelope, EpochChange, EpochInfo, FoundPeer, InvitationRow,
-    InviteStanding, KeyRecord, LedgerBinding, LedgerInfo, LedgerStand, LinkFrame, MemberLink, MemberRow, Outcome, PairHello, PairedMachine, PeerEndpoints, Peers,
+    InviteStanding, KeyRecord, LedgerBinding, LedgerInfo, LedgerStand, LedgerStatement, LinkFrame, MemberLink, MemberRow, Outcome, PairHello, PairedMachine, PeerEndpoints, Peers,
     Pending, Phase, ReadEntry, ReadReply, Role, SealedCharter, SendRequest, Snapshot, TakenBack, ThisMachine, WatchEvent, WireEntry, control_request::Control,
     invite_whom, link_frame, watch_event::Change,
 };
@@ -74,6 +74,9 @@ pub struct Stored {
     /// How far that epoch's leader's log was settled as this machine knew
     /// it, with the term ([`Do::Settled`]).
     pub settled: Option<(u64, u64)>,
+    /// The end of that epoch as this machine took it from a sealed
+    /// ledger's statement ([`Do::KeepEnd`]).
+    pub end: Option<LedgerStatement>,
     /// An epoch that was being formed.
     pub pending: Option<Pending>,
     /// The stored epoch is one this machine took back after its swarm
@@ -145,6 +148,11 @@ pub enum Do {
     /// What to make of the epoch's ledger database: open it, freeze it
     /// under a label, or seal it at these heads with this statement.
     Ledger(Stand),
+    /// The epoch's end as this machine took it from a sealed ledger's
+    /// statement: kept for the next start, which is handed it in
+    /// [`Stored::end`]. No log of this machine says that end, and no
+    /// member may be left to say it.
+    KeepEnd(LedgerStatement),
     /// For every watcher.
     Watch(WatchEvent),
     /// The members changed: the keys a member's link is verified to are
@@ -439,6 +447,16 @@ impl Node {
                     run.member.keep_settled(term, mark, now, &mut outs);
                 }
                 node.member_did(outs, now, wall_ms, &mut out);
+            }
+            // The end this machine took from a sealed ledger before this
+            // start is in effect before the node says anything, too.
+            if let Some(statement) = &stored.end {
+                let mut taken = Vec::new();
+                if let Err(why) = node.end_by(statement, true, now, wall_ms, &mut taken) {
+                    // Kept and not read: the epoch is as its logs say.
+                    let _ = why;
+                }
+                out.extend(taken.into_iter().filter(|done| !matches!(done, Do::KeepEnd(_))));
             }
             let fps = node.run.as_ref().map(|run| run.fps.clone()).unwrap_or_default();
             for kept in &stored.reach {
@@ -1525,12 +1543,60 @@ impl Node {
         })
     }
 
+    /// A machine this one was paired with, as the ledger's keeper needs it
+    /// to share a sealed ledger with it: named by its name, or by the first
+    /// digits of its id (eight at least) where two are paired under one
+    /// name. It is read where it was heard, or at `at`.
+    pub fn paired(&self, named: &str, at: Option<Endpoint>) -> Result<LedgerMachine, String> {
+        let by_id = named.len() >= 8 && named.bytes().all(|b| b.is_ascii_hexdigit());
+        let found: Vec<(&KeyFp, &Known)> = self.lobby.paired().filter(|(fp, known)| known.name == named || (by_id && fp.hex().starts_with(&named.to_ascii_lowercase()))).collect();
+        let (fp, known) = match found.as_slice() {
+            [] => return Err(format!("this machine was paired with no machine named {named}")),
+            [one] => *one,
+            several => {
+                let ids: Vec<String> = several.iter().map(|(fp, _)| fp.hex()[..8].to_string()).collect();
+                return Err(format!("this machine was paired with {} machines named {named}: name one by its id ({})", several.len(), ids.join(", ")));
+            }
+        };
+        let reach = match at {
+            Some(at) => vec![at],
+            None => self.reach.get(fp).cloned().unwrap_or_default(),
+        };
+        if reach.is_empty() {
+            return Err(format!("{} is not heard on this machine's network: say where it is reached", known.name));
+        }
+        Ok(LedgerMachine { name: known.name.clone(), ca_certificate: known.ca_certificate.clone(), reach })
+    }
+
     /// What this machine's service saw of the ledgers: its own database,
     /// and what each member's told it. Said before a tick.
     pub fn ledger_seen(&mut self, seen: ledger::Seen) {
         if let Some(run) = &mut self.run {
             run.member.ledger_seen(seen);
         }
+    }
+
+    /// A ledger database holds the epoch's seal: this machine's own, or a
+    /// member's. The member takes the epoch's end from the seal's
+    /// statement where nobody is left to tell it
+    /// ([`Member::end_by_statement`]); the words it ended with and its
+    /// time are the leader's, as the statement carries them.
+    pub fn ledger_sealed(&mut self, statement: &LedgerStatement, now: Time, wall_ms: u64, out: &mut Vec<Do>) -> Result<bool, String> {
+        self.end_by(statement, false, now, wall_ms, out)
+    }
+
+    fn end_by(&mut self, statement: &LedgerStatement, kept: bool, now: Time, wall_ms: u64, out: &mut Vec<Do>) -> Result<bool, String> {
+        let Some(run) = &mut self.run else { return Ok(false) };
+        let mut outs = Vec::new();
+        let taken = run.member.end_by_statement(statement, kept, now, &mut outs)?;
+        if taken && let Some(closed) = run.member.ended_by_statement() {
+            run.reason = end_words(&closed.note);
+            run.ended_ms = closed.wall_ms;
+            out.push(Do::KeepEnd(statement.clone()));
+        }
+        self.member_did(outs, now, wall_ms, out);
+        self.tell(now, wall_ms, out);
+        Ok(taken)
     }
 
     /// This member's word that a stream of the epoch's ledger is its own;
@@ -1789,6 +1855,7 @@ mod tests {
         pending: Option<Pending>,
         taking_back: Option<u32>,
         put_away: Vec<Vec<u8>>,
+        end: Option<LedgerStatement>,
     }
 
     thread_local! {
@@ -1897,6 +1964,7 @@ mod tests {
                 pending: disk.pending.clone(),
                 taking_back: disk.taking_back,
                 put_away: disk.put_away.clone(),
+                end: disk.end.clone(),
             };
             Node::new(me, StartId(machine as u64 * 1_000 + start), seed, parts, stored, Time(0), WALL0).unwrap()
         }
@@ -2129,6 +2197,7 @@ mod tests {
                     }
                     Do::Deliver(delivery) => self.delivered[machine].push(delivery),
                     Do::Withdrawn(_) => {}
+                    Do::KeepEnd(statement) => self.disks[machine].end = Some(statement),
                     Do::Ledger(stand) => {
                         let db = &mut self.ledgers[machine];
                         db.told.push(stand.clone());
@@ -2474,6 +2543,100 @@ mod tests {
                 "machine {machine} was told to freeze under the pause and then to seal: {told:?}"
             );
         }
+    }
+
+    /// A machine that was away is shown what a member's sealed ledger says
+    /// of the epoch's end. It takes the end once that was before it for a
+    /// takeover's time, with the leader's words and the leader's time,
+    /// hands it to its store, and a later start holds the epoch as over
+    /// from its first word.
+    #[test]
+    fn an_end_taken_from_a_sealed_ledger_is_kept_and_is_the_epochs_end_at_the_next_start() {
+        let _ledgers = WithLedgers::on();
+        let mut town = Town::formed_among(3, 3);
+        town.run(5_000);
+        // The third machine hears nobody and is heard by nobody.
+        for other in 0..2 {
+            town.deaf.push((2, other));
+            town.deaf.push((other, 2));
+        }
+        let links: Vec<LinkId> = town.links.iter().filter(|(_, ends)| ends.0 == 2 || ends.1 == 2).map(|(link, _)| *link).collect();
+        for link in links {
+            town.drop_link(link);
+        }
+        town.ledgers[2].answers = false;
+        town.run(crate::time::HEARD_WITHIN_MS + 1_000);
+        town.control(0, Control::Declare(Declare { outcome: Outcome::Satisfied as i32, note: "Every archive is mapped.".into(), ..Default::default() })).unwrap();
+        town.run(5_000);
+        assert_eq!((town.phase(0), town.phase(1), town.phase(2)), (Phase::Ended, Phase::Ended, Phase::Running));
+        let statement = town.ledgers[1].told.iter().find_map(|stand| if let Stand::Sealed { statement, .. } = stand { Some(statement.clone()) } else { None }).expect("the second machine was told to seal");
+        let theirs = town.snapshot(1).epoch.unwrap();
+        town.ledgers[2].answers = true;
+
+        // Shown the statement, the third machine waits, and then takes it.
+        let show = |town: &mut Town| {
+            let (now, wall) = (Time(town.now), town.wall());
+            let mut outs = Vec::new();
+            let taken = town.nodes[2].as_mut().unwrap().ledger_sealed(&statement, now, wall, &mut outs);
+            town.act(2, outs);
+            taken
+        };
+        assert_eq!(show(&mut town), Ok(false));
+        town.run(crate::time::FAILOVER_AFTER_MS - 1_000);
+        assert_eq!((show(&mut town), town.phase(2)), (Ok(false), Phase::Running), "not before a takeover's time");
+        assert!(town.disks[2].end.is_none());
+        town.run(1_000);
+        assert_eq!(show(&mut town), Ok(true));
+        assert_eq!(show(&mut town), Ok(false), "taken once");
+        let mine = town.snapshot(2).epoch.unwrap();
+        assert_eq!(town.phase(2), Phase::Ended);
+        assert_eq!((mine.end(), mine.reason.as_str(), mine.ended_ms), (Outcome::Satisfied, "Every archive is mapped.", theirs.ended_ms), "the leader's words and the leader's time");
+        assert_eq!(mine.ledger.as_ref().map(|ledger| ledger.stand()), Some(LedgerStand::Sealed));
+        assert_eq!(town.disks[2].end.as_ref(), Some(&statement), "handed to the store");
+        town.run(200);
+        assert!(matches!(town.ledgers[2].told.last(), Some(Stand::Sealed { .. })), "and its database is told to seal");
+
+        // The next start holds the epoch as over from its first word.
+        town.stop(2);
+        town.start(2);
+        let first = town.snapshot(2);
+        assert_eq!(Phase::try_from(first.phase), Ok(Phase::Ended), "over from its first word");
+        let again = first.epoch.unwrap();
+        assert_eq!((again.end(), again.reason.as_str(), again.ended_ms), (Outcome::Satisfied, "Every archive is mapped.", theirs.ended_ms));
+        // A store that kept a statement that does not read says nothing of an end.
+        town.stop(2);
+        town.disks[2].end = Some(LedgerStatement { key: None, ..statement.clone() });
+        town.start(2);
+        assert_eq!(town.phase(2), Phase::Running, "the epoch is as its logs say");
+    }
+
+    /// A sealed ledger is shared with a machine this one was paired with:
+    /// named by its name, or by the first digits of its id where two are
+    /// paired under one name, and read where it was heard or where the
+    /// operator says.
+    #[test]
+    fn a_paired_machine_is_named_by_its_name_or_its_id_and_read_where_it_was_heard() {
+        let mut town = Town::formed(2);
+        town.run(2_000);
+        let other = town.node(1).me();
+        let heard = town.node(0).paired(NAMES[1], None).unwrap();
+        assert_eq!((heard.name.as_str(), heard.ca_certificate.clone()), (NAMES[1], fake::ca(NAMES[1])));
+        assert_eq!(heard.reach, vec![reach_of(1)], "where it was heard");
+        assert_eq!(town.node(0).paired(&other.hex()[..8], None).unwrap(), heard, "by the first digits of its id");
+        assert_eq!(town.node(0).paired(&other.hex()[..8].to_uppercase(), None).unwrap(), heard);
+        let elsewhere = Endpoint { ip: vec![192, 0, 2, 9], scope: 0, port: 3347 };
+        assert_eq!(town.node(0).paired(NAMES[1], Some(elsewhere.clone())).unwrap().reach, vec![elsewhere.clone()], "where the operator says");
+        assert_eq!(town.node(0).paired("Nobody", None).unwrap_err(), "this machine was paired with no machine named Nobody");
+        assert_eq!(town.node(0).paired(&other.hex()[..7], None).unwrap_err(), format!("this machine was paired with no machine named {}", &other.hex()[..7]), "seven digits name no machine");
+        // Two machines under one name, neither of them heard.
+        let twins = [fake::ca("Twin-one"), fake::ca("Twin-two")];
+        town.nodes[0].as_mut().unwrap().known(twins.iter().map(|ca| Known { name: "Twin".to_string(), ca_certificate: ca.clone() }).collect());
+        let ids: Vec<String> = twins.iter().map(|ca| FakeTrust.key_fp(ca).unwrap().hex()).collect();
+        let both = town.node(0).paired("Twin", None).unwrap_err();
+        assert!(both.starts_with("this machine was paired with 2 machines named Twin: name one by its id (") && ids.iter().all(|id| both.contains(&id[..8])), "{both}");
+        assert_eq!(town.node(0).paired(&ids[0][..8], None).unwrap_err(), "Twin is not heard on this machine's network: say where it is reached");
+        let named = town.node(0).paired(&ids[0][..8], Some(elsewhere.clone())).unwrap();
+        assert_eq!((named.ca_certificate, named.reach), (twins[0].clone(), vec![elsewhere]));
     }
 
     /// The leader's word is not written while a member that is heard has

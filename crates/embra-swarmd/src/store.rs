@@ -41,7 +41,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use embra_swarm::node::Stored;
-use embra_swarm::proto::{Charter, EntryRef, Envelope, PeerEndpoints, Peers, Pending, SealedCharter};
+use embra_swarm::proto::{Charter, EntryRef, Envelope, LedgerStatement, PeerEndpoints, Peers, Pending, SealedCharter};
 use embra_swarm::wire::ENVELOPE_MAX;
 use prost::Message as _;
 
@@ -228,6 +228,12 @@ impl Store {
         if let Ok(text) = fs::read_to_string(dir.join("settled")) {
             stored.settled = read_settled(&text);
         }
+        // The end this machine took from a sealed ledger, as the statement
+        // said it. One that does not read says nothing: the node reads it
+        // by the charter before it takes anything from it.
+        if let Ok(bytes) = fs::read(dir.join("end")) {
+            stored.end = LedgerStatement::decode(bytes.as_slice()).ok();
+        }
         stored.sealed = Some(sealed);
         store.epoch = Some(dir);
         store.logs = (0..members).map(|_| None).collect();
@@ -391,6 +397,15 @@ impl Store {
         Ok(write_whole(&dir.join("settled"), format!("{term} {mark}\n").as_bytes())?)
     }
 
+    /// The epoch's end as this machine took it from a sealed ledger's
+    /// statement: the next start holds the epoch as over from its first
+    /// word, whoever is left to say so. No log of this machine says that
+    /// end, so the `settled` file does not carry it.
+    pub fn end(&mut self, statement: &LedgerStatement) -> Result<(), StoreError> {
+        let Some(dir) = &self.epoch else { return Ok(()) };
+        Ok(write_whole(&dir.join("end"), &statement.encode_to_vec())?)
+    }
+
     /// Keeps what is to outlast a restart of an epoch that is being
     /// formed, or forgets it.
     pub fn keep(&mut self, pending: Option<&Pending>) -> Result<(), StoreError> {
@@ -511,6 +526,8 @@ mod tests {
         store.reach(&reach).unwrap();
         store.settled(1, 7).unwrap();
         store.settled(2, 3).unwrap();
+        let end = LedgerStatement { epoch_id: vec![0xab; 16], declare: Some(entry(4, 40)), key: Some(entry(1, 100)) };
+        store.end(&end).unwrap();
         assert!(store.append(3, 1, &entry(1, 10)).is_err(), "a machine the charter does not name has no log");
         drop(store);
 
@@ -523,8 +540,11 @@ mod tests {
         assert_eq!(stored.acked, [EntryRef { author: 0, seq: 2 }, EntryRef { author: 2, seq: 1 }]);
         assert_eq!(stored.reach, reach);
         assert_eq!(stored.settled, Some((2, 3)), "the term, then how far its leader's log is settled: the last word");
+        assert_eq!(stored.end, Some(end), "the end it took from a sealed ledger");
         let epoch = root.join("ab".repeat(16));
-        for file in ["charter", "inbox", "peers", "settled", "log/0.log"] {
+        fs::write(epoch.join("end"), [0xff, 0xff, 0xff]).unwrap();
+        assert_eq!(Store::open(&root).unwrap().1.end, None, "one that does not read says nothing");
+        for file in ["charter", "inbox", "peers", "settled", "end", "log/0.log"] {
             assert_eq!(fs::metadata(epoch.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
         }
         let _ = fs::remove_dir_all(&root);
