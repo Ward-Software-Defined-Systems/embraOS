@@ -17,7 +17,7 @@ use embra_boot::net::{Card, LinkLocal};
 use embra_boot::net_lease::Lease;
 use embra_common::proto::swarm as wire;
 use embra_tools_core::swarm::{
-    Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot, VERDICT_REASON_MAX,
+    Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, LedgerLine, LedgerStand, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot, VERDICT_REASON_MAX,
     SwarmMsg, TERM_MAX, Text, This, VerdictView, VerdictWord, WireRow, kind_number, shown, shown_block, shown_name, tasks_of,
 };
 use prost::Message as _;
@@ -286,6 +286,21 @@ fn end(outcome: i32) -> End {
     }
 }
 
+/// The epoch's ledger as the page's line says it: where the service keeps
+/// one. What it says of a refused close names members, whose names are
+/// other machines' words, and the digest is a database's: both are shown
+/// as any text from outside.
+fn ledger_line(info: &wire::LedgerInfo) -> Option<LedgerLine> {
+    let stand = match info.stand() {
+        wire::LedgerStand::Unspecified => return None,
+        wire::LedgerStand::Open => LedgerStand::Open,
+        wire::LedgerStand::Paused => LedgerStand::Paused,
+        wire::LedgerStand::Sealed => LedgerStand::Sealed,
+        wire::LedgerStand::NotClosed => LedgerStand::NotClosed,
+    };
+    Some(LedgerLine { stand, closing: info.closing, refused: shown(&info.refused, REASON_MAX), records: info.records, settled: info.settled, digest: shown_name(&info.digest) })
+}
+
 /// The epoch of a page: the one this instance is in as the service tells
 /// of it, or, while one is formed, the one the charter before this
 /// instance proposes.
@@ -305,6 +320,7 @@ fn epoch(info: Option<wire::EpochInfo>, charter: Option<&wire::Charter>) -> Opti
             reason: shown(&info.reason, REASON_MAX),
             taken_from: info.taken_back.map(|taken| taken.from),
             reading_log: info.taken_back.is_some_and(|taken| !taken.whole),
+            ledger: info.ledger.as_ref().and_then(ledger_line),
         });
     }
     let charter = charter?;
@@ -685,6 +701,35 @@ pub(crate) mod tests {
         ] {
             assert!(charter.lines().any(|have| have == line), "{line:?} in:\n{charter}");
         }
+    }
+
+    /// The epoch's ledger reaches the page as the service's line of the
+    /// epoch says it: where it stands, a close under way, the counts and
+    /// the seal's digest. Why a close was refused names members, and a
+    /// name is another machine's word: it is shown as one, on one line. A
+    /// service that keeps no ledger gives the page no line.
+    #[test]
+    fn the_epochs_ledger_reaches_the_page_as_the_services_line_says_it() {
+        let line = |ledger: Option<wire::LedgerInfo>| epoch(Some(wire::EpochInfo { id: vec![0x3f; 16], name: "atlas".into(), ledger, ..Default::default() }), None).unwrap().ledger;
+        assert_eq!(line(None), None);
+        assert_eq!(line(Some(wire::LedgerInfo::default())), None, "a stand that says nothing is no ledger");
+        assert_eq!(
+            line(Some(wire::LedgerInfo { stand: wire::LedgerStand::Open as i32, records: 7, settled: 5, ..Default::default() })),
+            Some(LedgerLine { stand: LedgerStand::Open, closing: false, refused: shown("", REASON_MAX), records: 7, settled: 5, digest: String::new() })
+        );
+        let closing = line(Some(wire::LedgerInfo { stand: wire::LedgerStand::Paused as i32, closing: true, ..Default::default() })).unwrap();
+        assert_eq!((closing.stand, closing.closing), (LedgerStand::Paused, true));
+        let refused = line(Some(wire::LedgerInfo {
+            stand: wire::LedgerStand::Paused as i32,
+            refused: "The epoch's end was not written: the ledger of Aspen\u{202e}\nx was not gathered in time.".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(refused.refused.text, "The epoch's end was not written: the ledger of Aspen x was not gathered in time.");
+        let digest = "2d".repeat(32);
+        let sealed = line(Some(wire::LedgerInfo { stand: wire::LedgerStand::Sealed as i32, records: 7, settled: 7, digest: format!("{digest}\n"), ..Default::default() })).unwrap();
+        assert_eq!((sealed.stand, sealed.digest.as_str()), (LedgerStand::Sealed, digest.as_str()));
+        assert_eq!(line(Some(wire::LedgerInfo { stand: wire::LedgerStand::NotClosed as i32, ..Default::default() })).map(|line| line.stand), Some(LedgerStand::NotClosed));
     }
 
     /// While an epoch is formed the service tells of no epoch yet: the

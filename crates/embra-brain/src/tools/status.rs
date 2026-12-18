@@ -370,10 +370,90 @@ pub struct SwarmReport {
     pub epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<crate::swarm::Role>,
+    /// The epoch's ledger and the database it is kept in (`/swarm ledger`
+    /// shows more). Omitted on a machine without embrad's record of that
+    /// database whose swarm service says nothing of a ledger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerReport>,
 }
 
-/// What embrad's record and the brain's hub say of the swarm.
-pub(crate) fn swarm_report(record: &std::path::Path, hub: Option<&crate::swarm::hub::Hub>) -> Option<SwarmReport> {
+/// The epoch's ledger and its database, as the status says them.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct LedgerReport {
+    /// embrad's word for the ledger's database, a second instance of the
+    /// database that runs while the swarm is on: `off`, `disabled`,
+    /// `starting`, `running`, `halted` or `unavailable`; `unknown` on a
+    /// machine without embrad's record.
+    pub database: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Where the ledger of the epoch this instance is in stands: `open`,
+    /// `paused`, `sealed` or `not closed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stand: Option<&'static str>,
+    /// How many ledgers the machine's database holds, this epoch's among
+    /// them; omitted when the swarm service was not asked or did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holds: Option<usize>,
+    /// Why the swarm service does not reach the ledger's database, when
+    /// it says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<String>,
+    /// The other members whose ledger databases this machine's does not
+    /// reach, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members_unreached: Vec<String>,
+    /// The members whose ledger databases are behind this machine's, each
+    /// with by how many changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members_behind: Vec<LedgerLag>,
+}
+
+/// A member whose ledger database tells less than this machine holds.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct LedgerLag {
+    pub member: String,
+    pub behind: u64,
+}
+
+/// How long the status waits for the swarm service's word on the ledger.
+const LEDGER_ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The swarm service's word on the ledger, when it has one within
+/// [`LEDGER_ASKED_FOR`]: the status is not held up by a service that is
+/// slow or away.
+pub(crate) async fn ledger_said(hub: Option<&crate::swarm::hub::Hub>) -> Option<embra_common::proto::swarm::LedgerStatus> {
+    let link = hub?.link()?;
+    let asked = crate::swarm::ledger::ask(link.as_ref(), embra_common::proto::swarm::ledger_ask::Ask::Status(true));
+    tokio::time::timeout(LEDGER_ASKED_FOR, asked).await.ok()?.ok()?.status
+}
+
+/// What embrad's record of the ledger's database, the brain's hub and the
+/// swarm service's word say of the ledger.
+fn ledger_report(record: &std::path::Path, hub: Option<&crate::swarm::hub::Hub>, said: Option<&embra_common::proto::swarm::LedgerStatus>) -> Option<LedgerReport> {
+    let status = embra_boot::swarm::read_status(record).ok().flatten();
+    let said = said.filter(|said| said.kept);
+    if status.is_none() && said.is_none() {
+        return None;
+    }
+    let view = hub.and_then(|hub| hub.with_view(Clone::clone));
+    let name = |member: u32| view.as_ref().map_or_else(|| format!("member {member}"), |view| view.name_of(member));
+    let stand = view.as_ref().map(crate::swarm::ledger::stand_of).filter(|stand| *stand != embra_common::proto::swarm::LedgerStand::Unspecified).map(crate::swarm::ledger::stand_word);
+    Some(LedgerReport {
+        database: status.as_ref().map_or("unknown", |status| status.state.as_str()).to_string(),
+        reason: status.and_then(|status| status.reason),
+        stand,
+        holds: said.map(|said| said.held.len()),
+        unreached: said.filter(|said| !said.database.is_empty()).map(|said| said.database.clone()),
+        members_unreached: said.map(|said| said.peers.iter().filter(|peer| !peer.answers).map(|peer| name(peer.member)).collect()).unwrap_or_default(),
+        members_behind: said.map(|said| said.peers.iter().filter(|peer| peer.behind > 0).map(|peer| LedgerLag { member: name(peer.member), behind: peer.behind }).collect()).unwrap_or_default(),
+    })
+}
+
+/// What embrad's two records and the brain's hub say of the swarm, with
+/// the swarm service's word on the ledger where one was had
+/// ([`ledger_said`]).
+pub(crate) fn swarm_report(record: &std::path::Path, ledger: &std::path::Path, hub: Option<&crate::swarm::hub::Hub>, said: Option<&embra_common::proto::swarm::LedgerStatus>) -> Option<SwarmReport> {
     let status = embra_boot::swarm::read_status(record).ok().flatten();
     let standing = hub.map(|hub| hub.standing());
     let attached = standing.as_ref().is_some_and(|standing| !matches!(standing, crate::swarm::Standing::Off(_)));
@@ -387,6 +467,7 @@ pub(crate) fn swarm_report(record: &std::path::Path, hub: Option<&crate::swarm::
         standing: standing.as_ref().map_or("off", crate::swarm::Standing::word),
         epoch: place.map(|place| place.epoch.clone()),
         role: place.map(|place| place.role),
+        ledger: ledger_report(ledger, hub, said),
     })
 }
 
@@ -519,6 +600,8 @@ pub(crate) struct Machine {
     pub(crate) login: crate::login::Login,
     /// embrad's record of the swarm service.
     pub(crate) swarm: std::path::PathBuf,
+    /// embrad's record of the ledger's database.
+    pub(crate) ledger: std::path::PathBuf,
     /// The kernel's mount table and sysfs, where STATE's and DATA's
     /// mappings are read.
     pub(crate) mounts: std::path::PathBuf,
@@ -533,6 +616,7 @@ impl Machine {
             native: crate::native_model::Env::in_force(),
             login: crate::login::Login::machine(),
             swarm: std::path::PathBuf::from(embra_boot::swarm::STATUS_PATH),
+            ledger: std::path::PathBuf::from(embra_boot::swarm::LEDGER_STATUS_PATH),
             mounts: std::path::PathBuf::from("/proc/mounts"),
             sysfs: std::path::PathBuf::from("/sys"),
         }
@@ -647,7 +731,11 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
                 .collect()
         },
         display_console: embra_boot::DisplayConsole::read_from(&machine.display).map(DisplayConsoleReport::from),
-        swarm: swarm_report(&machine.swarm, crate::swarm::hub::hub().as_deref()),
+        swarm: {
+            let hub = crate::swarm::hub::hub();
+            let said = ledger_said(hub.as_deref()).await;
+            swarm_report(&machine.swarm, &machine.ledger, hub.as_deref(), said.as_ref())
+        },
         console_login: ConsoleLoginReport::of(&machine.login),
         disk_encryption: {
             let mounts = std::fs::read_to_string(&machine.mounts).unwrap_or_default();
@@ -949,7 +1037,7 @@ fn get_memory_usage_mb() -> Option<u64> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_status",
-    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software) and `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role). Read-only; the operator changes the network with /network."
+    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software) and `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role, and `ledger`: the ledger's database, where the epoch's ledger stands, the members whose ledger databases are not reached or are behind). Read-only; the operator changes the network with /network."
 )]
 pub struct SystemStatusArgs {}
 
@@ -991,7 +1079,7 @@ const KERNEL_LOG: &str = "kernel";
 /// `/embra/ephemeral/<name>.log`; embrad's own post-UI redirect writes
 /// `embrad.log`), and the kernel's log. The tool validates against this
 /// list and NEVER takes a path, so the carve-out below cannot traverse.
-const SYSTEM_LOG_SERVICES: [&str; 9] = [
+const SYSTEM_LOG_SERVICES: [&str; 10] = [
     "embra-brain",
     "embrad",
     "wardsondb",
@@ -1003,6 +1091,10 @@ const SYSTEM_LOG_SERVICES: [&str; 9] = [
     // opens its log under the same name as a service's
     // (`embra_boot::swarm::LOG_PATH`).
     embra_boot::swarm::SERVICE_NAME,
+    // The ledger's database (a second instance of the database, kept
+    // beside the swarm service): its log is its own
+    // (`embra_boot::swarm::LEDGER_LOG_PATH`).
+    embra_boot::swarm::LEDGER_SERVICE_NAME,
     KERNEL_LOG,
 ];
 
@@ -1223,7 +1315,7 @@ async fn system_logs(service: Option<&str>, lines: Option<u32>, filter: Option<&
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_logs",
-    description = "Read the tail of a service's log from the ephemeral tmpfs (/embra/ephemeral/<service>.log), or of the kernel's own log — the OS's own journals, for self-diagnostics. service: embra-brain (default) | embrad | wardsondb | embra-trustd | embra-apid | embra-web | embra-console | embra-swarmd | kernel. lines: tail count, default 200, max 2000. filter: case-insensitive substring applied per line before the tail cut. The brain log carries the auto-enrichment funnel lines (candidates_*), kg::traversal saturation lines, knowledge_seed heals, and wardsondb slow-query warns. kernel is the kernel's ring buffer as dmesg shows it (the boot, the drivers and their firmware, USB and disk events, the microcode revision), which no console shows since the machine boots quiet; a line of level warning or worse carries its level after the timestamp (warn:, err:, crit:, alert:, emerg:). Logs reset at boot and at service restarts; on very large files only the final 512 KiB window is scanned."
+    description = "Read the tail of a service's log from the ephemeral tmpfs (/embra/ephemeral/<service>.log), or of the kernel's own log — the OS's own journals, for self-diagnostics. service: embra-brain (default) | embrad | wardsondb | embra-trustd | embra-apid | embra-web | embra-console | embra-swarmd | wardsondb-ledger (the database of the swarm's ledger) | kernel. lines: tail count, default 200, max 2000. filter: case-insensitive substring applied per line before the tail cut. The brain log carries the auto-enrichment funnel lines (candidates_*), kg::traversal saturation lines, knowledge_seed heals, and wardsondb slow-query warns. kernel is the kernel's ring buffer as dmesg shows it (the boot, the drivers and their firmware, USB and disk events, the microcode revision), which no console shows since the machine boots quiet; a line of level warning or worse carries its level after the timestamp (warn:, err:, crit:, alert:, emerg:). Logs reset at boot and at service restarts; on very large files only the final 512 KiB window is scanned."
 )]
 pub struct SystemLogsArgs {
     /// Service log to read, or kernel for the kernel's log. Default embra-brain.
@@ -1421,7 +1513,7 @@ mod native_args_tests {
     fn machine(tag: &str) -> (std::path::PathBuf, Machine) {
         let (root, native) = crate::native_model::test_support::machine(&format!("status-{tag}"));
         let login = crate::login::Login::at(root.join("state/console-login"), root.join("run/console-lock"));
-        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login, swarm: root.join("run/swarm-status"), mounts: root.join("proc-mounts"), sysfs: root.join("sys") })
+        (root.clone(), Machine { drm: root.join("class/drm"), display: root.join("run/display-console"), native, login, swarm: root.join("run/swarm-status"), ledger: root.join("run/ledger-status"), mounts: root.join("proc-mounts"), sysfs: root.join("sys") })
     }
 
     /// The status says embrad's word for the swarm service and where the
@@ -1436,14 +1528,14 @@ mod native_args_tests {
         let (root, machine) = machine("swarm");
         let bare = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
         assert!(bare.get("swarm").is_none(), "{bare}");
-        assert_eq!(swarm_report(&machine.swarm, None), None);
+        assert_eq!(swarm_report(&machine.swarm, &machine.ledger, None, None), None);
 
         write_status(&machine.swarm, &Status::of(ServiceState::Off)).unwrap();
         let v = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
         assert_eq!(v["swarm"], serde_json::json!({"service": "off", "standing": "off"}));
         write_status(&machine.swarm, &Status::because(ServiceState::Disabled, "the swarm is switched off on the kernel line (embra.swarm=0)")).unwrap();
         assert_eq!(
-            serde_json::to_value(swarm_report(&machine.swarm, None)).unwrap(),
+            serde_json::to_value(swarm_report(&machine.swarm, &machine.ledger, None, None)).unwrap(),
             serde_json::json!({"service": "disabled", "reason": "the swarm is switched off on the kernel line (embra.swarm=0)", "standing": "off"})
         );
 
@@ -1452,18 +1544,88 @@ mod native_args_tests {
         write_status(&machine.swarm, &Status::of(ServiceState::Running)).unwrap();
         hub.set_status(embra_boot::swarm::read_status(&machine.swarm).unwrap());
         assert_eq!(
-            serde_json::to_value(swarm_report(&machine.swarm, Some(&hub))).unwrap(),
+            serde_json::to_value(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), None)).unwrap(),
             serde_json::json!({"service": "running", "standing": "running", "epoch": "3f9a1c2e77b0", "role": "member"})
         );
         hub.set_paused_here(true);
-        assert_eq!(swarm_report(&machine.swarm, Some(&hub)).map(|report| report.standing), Some("paused"));
+        assert_eq!(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), None).map(|report| report.standing), Some("paused"));
         // A service started by hand on a machine without embrad.
         std::fs::remove_file(&machine.swarm).unwrap();
         hub.set_status(None);
         hub.set_paused_here(false);
-        assert_eq!(serde_json::to_value(swarm_report(&machine.swarm, Some(&hub))).unwrap()["service"], "unknown");
+        assert_eq!(serde_json::to_value(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), None)).unwrap()["service"], "unknown");
         hub.down();
-        assert_eq!(swarm_report(&machine.swarm, Some(&hub)), None, "no record and no stream: nothing to say");
+        assert_eq!(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), None), None, "no record and no stream: nothing to say");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The swarm's part of the status says the ledger: embrad's word for
+    /// the ledger's database, where the epoch's ledger stands, how many
+    /// ledgers the machine holds, and the members whose ledger databases
+    /// are not reached or are behind, by name. Without embrad's record and
+    /// without a word of the service's there is nothing to say of it.
+    #[tokio::test]
+    async fn the_status_says_the_ledgers_database_where_the_ledger_stands_and_who_is_behind() {
+        use embra_boot::swarm::{ServiceState, Status, write_status};
+        use embra_common::proto::swarm as wire;
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
+        let (root, machine) = machine("swarm-ledger");
+        let said = |report: Option<SwarmReport>| serde_json::to_value(report).unwrap();
+        // The swarm off: embrad's word for both.
+        write_status(&machine.swarm, &Status::of(ServiceState::Off)).unwrap();
+        write_status(&machine.ledger, &Status::of(ServiceState::Off)).unwrap();
+        assert_eq!(said(swarm_report(&machine.swarm, &machine.ledger, None, None)), serde_json::json!({"service": "off", "standing": "off", "ledger": {"database": "off"}}));
+        write_status(&machine.ledger, &Status::because(ServiceState::Halted, "it answered a request without its key")).unwrap();
+        assert_eq!(said(swarm_report(&machine.swarm, &machine.ledger, None, None))["ledger"], serde_json::json!({"database": "halted", "reason": "it answered a request without its key"}));
+
+        // In an epoch, with the service's word.
+        let (hub, link) = crate::swarm::hub::test_support::hub_in_epoch(0);
+        let mut running = crate::swarm::view::test_support::running(0);
+        running.seq += 1;
+        running.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { stand: wire::LedgerStand::Open as i32, ..Default::default() });
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running)) });
+        write_status(&machine.swarm, &Status::of(ServiceState::Running)).unwrap();
+        write_status(&machine.ledger, &Status::of(ServiceState::Running)).unwrap();
+        hub.set_status(embra_boot::swarm::read_status(&machine.swarm).unwrap());
+        let stands = wire::LedgerStatus {
+            kept: true,
+            epoch_id: vec![0x3f; 16],
+            held: vec![vec![0x3f; 16], vec![0x32; 16]],
+            peers: vec![
+                wire::LedgerPeer { member: 1, answers: true, behind: 0, ..Default::default() },
+                wire::LedgerPeer { member: 2, answers: false, error: "no answer in time".into(), behind: 4, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            said(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), Some(&stands)))["ledger"],
+            serde_json::json!({"database": "running", "stand": "open", "holds": 2, "members_unreached": ["cirrus"], "members_behind": [{"member": "cirrus", "behind": 4}]})
+        );
+        // The service's own word that its database is not reached.
+        let away = wire::LedgerStatus { kept: true, database: "the ledger's database does not answer: connection refused".into(), ..Default::default() };
+        assert_eq!(
+            said(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), Some(&away)))["ledger"],
+            serde_json::json!({"database": "running", "stand": "open", "holds": 0, "unreached": "the ledger's database does not answer: connection refused"})
+        );
+        // No word of the service's: embrad's, and where the ledger stands.
+        assert_eq!(said(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), None))["ledger"], serde_json::json!({"database": "running", "stand": "open"}));
+        // An epoch whose line says nothing of a ledger (a service that keeps none): no stand.
+        let (bare, _bare_link) = crate::swarm::hub::test_support::hub_in_epoch(1);
+        assert_eq!(said(swarm_report(&machine.swarm, &machine.ledger, Some(&bare), None))["ledger"], serde_json::json!({"database": "running"}));
+        // A service that keeps no ledger has nothing to say of one.
+        let not_kept = wire::LedgerStatus::default();
+        std::fs::remove_file(&machine.ledger).unwrap();
+        assert!(said(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), Some(&not_kept))).get("ledger").is_none());
+        assert_eq!(said(swarm_report(&machine.swarm, &machine.ledger, Some(&hub), Some(&stands)))["ledger"]["database"], "unknown", "a service's word on a machine without embrad");
+
+        // The word is asked of the service, and a service that is away or says no is no word.
+        link.ledger_answers.lock().unwrap().push_back(wire::LedgerAnswer { ok: true, status: Some(stands.clone()), ..Default::default() });
+        assert_eq!(ledger_said(Some(&hub)).await, Some(stands));
+        assert_eq!(link.ledger_asked.lock().unwrap().last().and_then(|ask| ask.ask.clone()), Some(wire::ledger_ask::Ask::Status(true)));
+        assert_eq!(ledger_said(Some(&hub)).await, None, "it keeps no ledger");
+        *link.away.lock().unwrap() = true;
+        assert_eq!(ledger_said(Some(&hub)).await, None);
+        assert_eq!(ledger_said(None).await, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1659,6 +1821,9 @@ mod system_logs_tests {
         assert_eq!(resolve_log_service(Some("  ")).unwrap(), "embra-brain");
         assert_eq!(resolve_log_service(Some("WardsonDB")).unwrap(), "wardsondb");
         assert_eq!(resolve_log_service(Some("embrad")).unwrap(), "embrad");
+        // The ledger's database has a log of its own, under its service's name.
+        assert_eq!(resolve_log_service(Some("WardsonDB-Ledger")).unwrap(), embra_boot::swarm::LEDGER_SERVICE_NAME);
+        assert_eq!(format!("{}/{}.log", super::SYSTEM_LOG_DIR, embra_boot::swarm::LEDGER_SERVICE_NAME), embra_boot::swarm::LEDGER_LOG_PATH);
         assert_eq!(resolve_log_service(Some("Kernel")).unwrap(), KERNEL_LOG);
         let err = resolve_log_service(Some("sshd")).unwrap_err();
         assert!(err.contains("unknown service 'sshd'"));

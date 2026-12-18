@@ -824,7 +824,7 @@ fn key_of(work: &Work, goal: &str) -> String {
     match work {
         Work::Task { arrival, .. } => arrival.body.clone(),
         Work::Reports { batch, .. } => batch.iter().map(|arrival| arrival.body.as_str()).collect::<Vec<_>>().join("\n"),
-        Work::Lead { .. } => goal.to_string(),
+        Work::Lead { .. } | Work::CloseRefused { .. } => goal.to_string(),
     }
 }
 
@@ -996,6 +996,9 @@ enum Work {
     /// starts no turn of its own and is taken with this turn: what the
     /// turn's block lists, oldest first. `later` more wait for the next.
     Task { arrival: Arrival, beside: Vec<Arrival>, later: usize },
+    /// The leader's turn when the end its intelligence declared was not
+    /// written: why, in the service's sentence. The epoch is paused.
+    CloseRefused { why: String },
 }
 
 impl Work {
@@ -1005,6 +1008,7 @@ impl Work {
             Work::Lead { term } => MsgId { author: u32::MAX, seq: *term },
             Work::Reports { batch, .. } => batch.first().map_or(MsgId { author: u32::MAX, seq: 0 }, |arrival| arrival.id),
             Work::Task { arrival, .. } => arrival.id,
+            Work::CloseRefused { .. } => MsgId { author: u32::MAX, seq: u64::MAX },
         }
     }
 }
@@ -1111,11 +1115,14 @@ pub(super) struct Runner {
     stalled: Option<tokio::time::Instant>,
     /// Why was said, for this run of turns that could not be run.
     stall_said: bool,
+    /// The refused close the consoles were told of last, by its number
+    /// (`Hub::close_refused`).
+    close_said: Option<u64>,
 }
 
 impl Runner {
     pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf, paths: Paths) -> Self {
-        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false }
+        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false, close_said: None }
     }
 
     pub(super) async fn run(mut self) {
@@ -1315,7 +1322,21 @@ impl Runner {
         }
         let standing = hub.standing();
         let to_close = matches!(&standing, Standing::Ended(place) if !self.closed.contains(&place.epoch));
-        if !to_close && !matches!(standing, Standing::Running(_)) {
+        // The end this instance's intelligence declared was not written:
+        // the consoles are told once, and the intelligence in a turn of
+        // its own, in the epoch the close left paused.
+        let refused = match &standing {
+            Standing::Paused(..) => hub.close_refused(),
+            _ => None,
+        };
+        match &refused {
+            Some((which, why)) if self.close_said != Some(*which) => {
+                self.close_said = Some(*which);
+                self.mover.bus.notice(SystemMessageType::Warning, why.clone());
+            }
+            _ => {}
+        }
+        if !to_close && refused.is_none() && !matches!(standing, Standing::Running(_)) {
             return Next::Wait;
         }
         // Something failed a moment ago: nothing is tried again before its time.
@@ -1325,11 +1346,12 @@ impl Runner {
             }
             self.stalled = None;
         }
-        let place = match standing {
-            Standing::Running(place) => place,
+        let place = match &standing {
+            Standing::Running(place) => place.clone(),
+            Standing::Paused(place, _) if refused.is_some() => place.clone(),
             Standing::Ended(place) => {
                 self.keep_for(None);
-                self.close(&place).await;
+                self.close(place).await;
                 return Next::Again;
             }
             _ => return Next::Wait,
@@ -1342,12 +1364,20 @@ impl Runner {
         }
         // An answer the service did not take goes before any other turn: a
         // service that takes no work would not take the next answer either.
-        if !self.unsent.is_empty() {
+        // (Not before the turn of a close that was refused: the epoch is
+        // paused, nothing is taken, and that turn sends no work.)
+        if refused.is_none() && !self.unsent.is_empty() {
             self.send_what_was_kept().await;
             return if self.unsent.is_empty() { Next::Again } else { Next::At(tokio::time::Instant::now() + self.look_again) };
         }
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
-        let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
+        let work = match &refused {
+            Some((_, why)) => Work::CloseRefused { why: why.clone() },
+            None => match self.pick(&place, &seat).await {
+                Some(work) => work,
+                None => return Next::Wait,
+            },
+        };
         // A console that was asked something is answered first: its next
         // message is that answer, and a provider's setup is not run across.
         let ctx = &self.ctx;
@@ -1365,7 +1395,7 @@ impl Runner {
         // Never in line: an operator's message that waits goes first.
         let Some(pass) = self.mover.gate.try_enter_unqueued(Holder::Swarm) else { return Next::Wait };
         // Looked at before the gate was this turn's: is it still so?
-        if hub.standing() != Standing::Running(place.clone()) || hub.seat().as_ref() != Some(&seat) {
+        if hub.standing() != standing || hub.seat().as_ref() != Some(&seat) || hub.close_refused() != refused {
             return Next::Again;
         }
         if self.mover.sessions.read().await.active_session.as_deref() != Some(seat.session.as_str()) {
@@ -1494,6 +1524,17 @@ impl Runner {
                     let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
                     (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal))
                 }
+                Work::CloseRefused { why } => {
+                    let members: Vec<(String, &str)> = view
+                        .members
+                        .iter()
+                        .filter(|row| !matches!(row.link(), wire::MemberLink::Own | wire::MemberLink::Out))
+                        .map(|row| (row.name.clone(), if row.link() == wire::MemberLink::Up { "up" } else { "not heard" }))
+                        .collect();
+                    let members: Vec<(&str, &str)> = members.iter().map(|(name, state)| (name.as_str(), *state)).collect();
+                    let block = texts::close_refused_block(&texts::CloseRefused { epoch: &place.epoch, goal: &epoch.goal, why, members: &members });
+                    (block, texts::close_refused_row(&place.epoch), key_of(work, &epoch.goal))
+                }
             };
             Some((told, view.frame.clone()))
         })??;
@@ -1501,7 +1542,7 @@ impl Runner {
         // A wait in a leader's turn does not return what its block carries.
         let carried: Vec<MsgId> = match work {
             Work::Reports { batch, .. } => batch.iter().map(|arrival| arrival.id).collect(),
-            Work::Task { .. } | Work::Lead { .. } => Vec::new(),
+            Work::Task { .. } | Work::Lead { .. } | Work::CloseRefused { .. } => Vec::new(),
         };
         self.mover.hub.turn_carries(&carried);
         Some(told)
@@ -1618,6 +1659,15 @@ impl Runner {
                     }
                     self.led = Some((seat.session.clone(), Some(term)));
                     self.tries.remove(&MsgId { author: u32::MAX, seq: term });
+                }
+            }
+            Work::CloseRefused { .. } => {
+                // Told once: after the second try whatever became of the
+                // turn, as the consoles were told when it was refused.
+                let again = report.is_none() || matches!(verdict, Verdict::Again | Verdict::RollOver);
+                if !again || attempt > 1 {
+                    hub.close_refused_told();
+                    self.tries.remove(&MsgId { author: u32::MAX, seq: u64::MAX });
                 }
             }
         }
@@ -3401,6 +3451,89 @@ mod tests {
         assert!(told.contains("\nNo task is open.\n"), "{told}");
         assert_eq!(brain.saved(SESSION).await[6].1, "[Swarm epoch 3f9a1c2e77b0 is led from here]");
         assert_eq!(brain.tag().await.unwrap().led, Some(4));
+    }
+
+    /// The end the leader's intelligence declared was not written. The
+    /// consoles are told once, in the service's sentence, and the
+    /// intelligence in one turn of its own, in the epoch the close left
+    /// paused: that turn may declare the end again. Told once, it is not
+    /// run again; the service's same word again is nothing new, and a
+    /// close that began again and was refused again is a second refusal.
+    /// A member is told nothing: the close is its leader's.
+    #[tokio::test]
+    async fn a_close_that_was_refused_is_told_to_the_leaders_intelligence_once_in_the_paused_epoch() {
+        const WHY: &str = "The epoch's end was not written: the ledger of cirrus was not gathered in time. The epoch stays paused: end it again, or resume it.";
+        let refused = |me: u32, seq: u64, why: &str| {
+            let mut said = running(me);
+            said.seq = seq;
+            said.phase = wire::Phase::Paused as i32;
+            // A member that is not heard, and one that is out of the epoch since.
+            said.members[1].link = wire::MemberLink::Lost as i32;
+            said.members.push(crate::swarm::view::test_support::member(3, "dune", false, wire::MemberLink::Out));
+            said.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { stand: wire::LedgerStand::Paused as i32, refused: why.to_string(), ..Default::default() });
+            wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) }
+        };
+        let notices = |brain: &mut Brain| brain.on_the_bus().into_iter().filter(|word| word.starts_with("notice:")).collect::<Vec<_>>();
+
+        let (mut brain, model) = Brain::scripted(0).await;
+        let mut runner = brain.runner();
+        runner.stall_retry = Duration::ZERO;
+        model.script.then(says("I asked each member for its part."));
+        assert_eq!(runner.step().await, Next::Again);
+        brain.on_the_bus();
+        // A paused epoch runs no swarm turn.
+        brain.hub.told(refused(0, 19, ""));
+        assert_eq!(runner.step().await, Next::Wait);
+
+        brain.hub.told(refused(0, 20, WHY));
+        // The turn cannot run yet (the configuration does not read): the
+        // consoles are told now, and not again when it runs.
+        brain.mem.fail("config.system", true);
+        assert!(matches!(runner.step().await, Next::At(_)));
+        brain.mem.fail("config.system", false);
+        model.script.then(calls("", "swarm_send", json!({"kind": "declare", "body": "satisfied: the map is whole"}))).then(says("I declared the end once more."));
+        assert_eq!(runner.step().await, Next::Again);
+        let asked = model.asked().await;
+        let told = last_of(&asked[1], "user");
+        assert!(
+            told.starts_with("<swarm_close_refused epoch=\"3f9a1c2e77b0\">\nThe operator did not type anything: the end you declared for the epoch this instance leads was not written. The epoch's end was not written: the ledger of cirrus was not gathered in time."),
+            "{told}"
+        );
+        assert!(told.ends_with("Goal: Map the three archives and say where they disagree.\nMembers beside this instance:\n- boreas: not heard\n- cirrus: up\n</swarm_close_refused>"), "{told}");
+        let told: Vec<String> = notices(&mut brain).into_iter().filter(|notice| !notice.starts_with("notice:No swarm turn runs on this instance while its stored configuration cannot be read")).collect();
+        assert_eq!(told, [format!("notice:{WHY}")], "the consoles are told once, in the service's sentence");
+        let saved = brain.saved(SESSION).await;
+        assert_eq!(saved[2], row("user", "[Swarm epoch 3f9a1c2e77b0 was not ended]"));
+        assert_eq!(saved.last(), Some(&row("assistant", "I declared the end once more.")));
+        // The turn's declare reached the service, in the paused epoch.
+        let declared: Vec<wire::Declare> = brain.link.controls.lock().unwrap().iter().filter_map(|request| match &request.control {
+            Some(wire::control_request::Control::Declare(declare)) => Some(declare.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(declared, [wire::Declare { outcome: wire::Outcome::Satisfied as i32, note: "the map is whole".into(), ..Default::default() }]);
+        assert!(brain.sent().is_empty(), "its answer stays on the instance");
+
+        // Told once.
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 3);
+        // The service's same word again is nothing new.
+        brain.hub.told(refused(0, 21, WHY));
+        assert_eq!(runner.step().await, Next::Wait);
+        assert!(notices(&mut brain).is_empty());
+        // A close that began again and was refused again.
+        brain.hub.told(refused(0, 22, ""));
+        brain.hub.told(refused(0, 23, WHY));
+        model.script.then(says("The ledger of cirrus is still not gathered: its operator should look at its database."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((model.asked().await.len(), notices(&mut brain).len()), (4, 1));
+        assert_eq!(runner.step().await, Next::Wait);
+
+        // A member, whatever its service says: no turn, and no word.
+        let (mut member, members_model) = Brain::scripted(1).await;
+        let mut members_runner = member.runner();
+        member.hub.told(refused(1, 20, WHY));
+        assert_eq!(members_runner.step().await, Next::Wait);
+        assert!(members_model.asked().await.is_empty() && notices(&mut member).is_empty());
     }
 
     /// A swarm turn that could not be run at all leaves no report: the

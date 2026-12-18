@@ -597,6 +597,13 @@ mod tests {
         let rest = machines[0].ledger(ledger_ask::Ask::Query(LedgerQuery { with_the_services_own: true, limit: 100, after: first.next, ..LedgerQuery::default() })).await;
         assert!(rest.records.len() == 3 && rest.next.is_empty());
 
+        // The epoch's line says how much each machine's database holds of
+        // the ledger and how much of that is settled: the page's line.
+        for machine in machines.iter_mut() {
+            let counted = machine.until("the epoch's line counts the ledger's records", |s| ledger_of(s).records == 5 && ledger_of(s).settled == 5).await;
+            assert!(ledger_of(&counted).digest.is_empty(), "no seal yet");
+        }
+
         // Where the ledger stands, as a member's service sees it.
         let status = machines[2].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
         assert!(status.kept && status.database.is_empty() && status.collection == collection && status.epoch_id == epoch.id);
@@ -664,6 +671,11 @@ mod tests {
         assert_eq!(machines[2].append("finding", "After the end", "").await.unwrap_err(), "the epoch has ended and its ledger is sealed: it takes no record");
         let status = machines[1].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
         assert!(status.sealed && status.seal_digest == sealed[0].0 && status.set_aside == 0, "{status:?}");
+        // And the epoch's line, at every machine: the seven records, all of them settled, under the seal's digest.
+        for machine in machines.iter_mut() {
+            let said = machine.until("the epoch's line says the seal's digest", |s| !ledger_of(s).digest.is_empty()).await;
+            assert_eq!((ledger_of(&said).records, ledger_of(&said).settled, ledger_of(&said).digest.as_str()), (7, 7, sealed[0].0.as_str()));
+        }
     }
 
     fn hex_of(bytes: &[u8]) -> String {

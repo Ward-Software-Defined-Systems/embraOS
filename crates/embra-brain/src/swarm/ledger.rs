@@ -1,0 +1,401 @@
+//! The epoch's ledger as the brain shows it: what the tools `ledger_append`
+//! and `ledger_query`, the command `/swarm ledger` and the status say of
+//! it. The swarm service keeps the ledger in its machine's ledger database
+//! and answers for it (`SwarmService.Ledger`); nothing here decides
+//! anything.
+//!
+//! A record another member wrote is another instance's text: what leaves
+//! here for the model goes through `texts::defused`, like the status of
+//! the epoch.
+
+use embra_common::proto::swarm as wire;
+use embra_tools_core::swarm as page;
+use serde_json::{Value, json};
+
+use super::hub::Link;
+use super::view::View;
+
+/// How much of a record's body a list shows, in characters; a record read
+/// by its id is shown whole.
+pub(crate) const BODY_LISTED: usize = 600;
+/// What a record's parts are held to as they are shown, whatever the
+/// database of the member that wrote them took: a member's own service
+/// holds a record to its bounds when it writes one, and a reader does not
+/// rest on that. Characters; the service's bounds are bytes, so nothing a
+/// service wrote within its bounds is cut.
+const BODY_WHOLE: usize = 64 << 10;
+const TITLE_SHOWN: usize = 200;
+const KIND_SHOWN: usize = 64;
+const ID_SHOWN: usize = 140;
+const REFS_SHOWN: usize = 16;
+/// How many records a list holds when the call names no number, and at
+/// most: the service's own page.
+pub(crate) const LIMIT_DEFAULT: u32 = 20;
+pub(crate) const LIMIT_MAX: u32 = 100;
+
+/// One question to the service about the ledger. What it refuses is said
+/// in its own sentence.
+pub(crate) async fn ask(link: &dyn Link, ask: wire::ledger_ask::Ask) -> Result<wire::LedgerAnswer, String> {
+    let answer = link.ledger(wire::LedgerAsk { ask: Some(ask) }).await?;
+    match answer.ok {
+        true => Ok(answer),
+        false if answer.said.is_empty() => Err("the swarm service took the question and did not say why not".to_string()),
+        false => Err(answer.said),
+    }
+}
+
+/// Where the epoch's ledger stands, in a word: as the service's line of
+/// the epoch says it.
+pub(crate) fn stand_word(stand: wire::LedgerStand) -> &'static str {
+    match stand {
+        wire::LedgerStand::Unspecified => "not kept",
+        wire::LedgerStand::Open => "open",
+        wire::LedgerStand::Paused => "paused",
+        wire::LedgerStand::Sealed => "sealed",
+        wire::LedgerStand::NotClosed => "not closed",
+    }
+}
+
+/// The ledger's stand of the epoch this instance is in, as the view has it.
+pub(crate) fn stand_of(view: &View) -> wire::LedgerStand {
+    view.epoch.as_ref().and_then(|epoch| epoch.ledger.as_ref()).map_or(wire::LedgerStand::Unspecified, wire::LedgerInfo::stand)
+}
+
+/// An epoch's id whole, as a ledger is named by it: thirty-two digits.
+pub(crate) fn whole_id(id: &[u8]) -> String {
+    hex::encode(id)
+}
+
+/// The epoch `digits` names among `held`: the one whose id begins so.
+/// Four digits at the least, so that a slip names none.
+pub(crate) fn named_among(held: &[Vec<u8>], digits: &str) -> Result<Vec<u8>, String> {
+    let digits = digits.trim().to_ascii_lowercase();
+    if digits.len() < 4 || digits.len() > 32 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("an epoch is named by the first digits of its id, four at the least: \"{}\" is none", page::shown(&digits, 40).text));
+    }
+    let mut named = held.iter().filter(|id| whole_id(id).starts_with(&digits));
+    match (named.next(), named.next()) {
+        (Some(id), None) => Ok(id.clone()),
+        (Some(_), Some(_)) => Err(format!("more than one ledger this machine holds begins with {digits}: name more digits")),
+        (None, _) if held.is_empty() => Err("this machine holds no ledger".to_string()),
+        (None, _) => Err(format!("this machine holds no ledger of an epoch whose id begins with {digits}. It holds: {}", held.iter().map(|id| whole_id(id)).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+fn at(ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64).map_or_else(|| ms.to_string(), |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// Who wrote a record: the member its stream is bound to, by name where
+/// this instance is in that epoch; what the record says of itself where
+/// no binding was read (a ledger of another epoch).
+fn by(record: &wire::LedgerRecord, view: Option<&View>) -> String {
+    match (record.bound, view) {
+        (true, Some(view)) => view.name_of(record.member),
+        (true, None) => format!("member {}", record.member),
+        (false, _) => format!("member {} (as the record says: its stream is bound to none here)", record.member),
+    }
+}
+
+/// One record as a tool's result holds it. `view`: the epoch this
+/// instance is in, when the record is of its ledger: the writer's name
+/// and the count of the members come from it. `whole`: the body whole,
+/// else cut at [`BODY_LISTED`] with the cut said.
+///
+/// Every part is another instance's text, shown as one is (`page::shown`):
+/// on its line or lines, without a character that cannot be seen or that
+/// turns the reading direction, within its bound.
+pub(crate) fn record_json(record: &wire::LedgerRecord, view: Option<&View>, whole: bool) -> Value {
+    let line = |text: &str, max: usize| page::shown(text, max).text;
+    let mut row = json!({
+        "id": line(&record.id, ID_SHOWN),
+        "kind": line(&record.kind, KIND_SHOWN),
+        "title": line(&record.title, TITLE_SHOWN),
+        "by": by(record, view),
+        "at": at(record.at_ms),
+        "settled": record.settled,
+    });
+    if let Some(view) = view {
+        row["held_by"] = json!(format!("{} of {}", record.held_by, view.names().len()));
+    }
+    if !record.refs.is_empty() {
+        row["refs"] = record.refs.iter().take(REFS_SHOWN).map(|named| json!(line(named, ID_SHOWN))).collect();
+    }
+    if !record.body.is_empty() {
+        let shown = page::shown_block(&record.body, if whole { BODY_WHOLE } else { BODY_LISTED });
+        row["body"] = json!(shown.text);
+        if shown.cut {
+            row["body_cut"] = json!(match whole {
+                true => format!("the body is {} bytes, more than a record holds: it is cut here", shown.bytes),
+                false => format!("the body is {} bytes: ledger_query with this id shows it whole", shown.bytes),
+            });
+        }
+    }
+    row
+}
+
+fn short(origin: &[u8]) -> String {
+    hex::encode(origin).chars().take(12).collect()
+}
+
+/// The ledger itself, as a tool's result holds it.
+pub(crate) fn status_json(status: &wire::LedgerStatus, view: Option<&View>) -> Value {
+    if !status.kept {
+        return json!({"ledger": "not kept", "why": "this instance's swarm service keeps no ledger"});
+    }
+    let name = |member: u32| view.map_or_else(|| format!("member {member}"), |view| view.name_of(member));
+    let mut out = json!({ "holds": status.held.iter().map(|id| whole_id(id)).collect::<Vec<_>>() });
+    if !status.database.is_empty() {
+        out["database"] = json!(format!("the ledger's database does not answer: {}", status.database));
+    }
+    if status.epoch_id.is_empty() {
+        return out;
+    }
+    out["epoch"] = json!(whole_id(&status.epoch_id));
+    if let Some(view) = view {
+        out["ledger"] = json!(stand_word(stand_of(view)));
+    }
+    if !status.frozen.is_empty() {
+        out["frozen_under"] = json!(status.frozen);
+    }
+    if !status.seal_digest.is_empty() {
+        out[if status.sealed { "sealed_with_digest" } else { "seal_waits_with_digest" }] = json!(status.seal_digest);
+    }
+    if status.set_aside > 0 {
+        out["set_aside"] = json!(status.set_aside);
+    }
+    out["streams"] = status
+        .streams
+        .iter()
+        .map(|stream| json!({"stream": short(&stream.origin), "of": if stream.bound { name(stream.member) } else { "no member: not bound".to_string() }, "held_here": stream.held, "settled": stream.settled}))
+        .collect();
+    out["members"] = status
+        .peers
+        .iter()
+        .map(|peer| {
+            let mut row = json!({"member": name(peer.member), "database": if peer.answers { "answers".to_string() } else if peer.error.is_empty() { "not read yet".to_string() } else { format!("does not answer: {}", peer.error) }});
+            if !peer.frozen.is_empty() {
+                row["frozen_under"] = json!(peer.frozen);
+            }
+            if peer.behind > 0 {
+                row["behind"] = json!(peer.behind);
+            }
+            row
+        })
+        .collect();
+    out
+}
+
+/// The ledger itself, as `/swarm ledger` says it to the operator.
+pub(crate) fn status_text(status: &wire::LedgerStatus, view: Option<&View>) -> String {
+    if !status.kept {
+        return "This instance's swarm service keeps no ledger.".to_string();
+    }
+    let name = |member: u32| view.map_or_else(|| format!("member {member}"), |view| view.name_of(member));
+    let mut lines = Vec::new();
+    if !status.database.is_empty() {
+        lines.push(format!("The ledger's database does not answer: {}", status.database));
+    }
+    if status.epoch_id.is_empty() {
+        lines.push("This instance is in no epoch.".to_string());
+    } else {
+        let stand = view.map(|view| stand_word(stand_of(view))).unwrap_or("kept");
+        let mut head = format!("The ledger of epoch {} is {stand}", super::epoch_id(&status.epoch_id));
+        if !status.frozen.is_empty() && !status.sealed {
+            head.push_str(&format!(", frozen under \"{}\"", status.frozen));
+        }
+        match (status.seal_digest.is_empty(), status.sealed) {
+            (false, true) => head.push_str(&format!(". Its digest: {}", status.seal_digest)),
+            (false, false) => head.push_str(&format!(". Its seal waits for records this machine does not hold yet (digest {})", status.seal_digest)),
+            (true, _) => {}
+        }
+        head.push('.');
+        lines.push(head);
+        if status.set_aside > 0 {
+            lines.push(format!("{} of this machine's changes lie past the seal and were set aside: its database keeps and lists them.", status.set_aside));
+        }
+        for stream in &status.streams {
+            let of = if stream.bound { name(stream.member) } else { "no member (not bound)".to_string() };
+            lines.push(format!("- stream {} of {of}: {} held here, {} settled", short(&stream.origin), stream.held, stream.settled));
+        }
+        for peer in &status.peers {
+            let database = if peer.answers { "its database answers".to_string() } else if peer.error.is_empty() { "its database was not read yet".to_string() } else { format!("its database does not answer ({})", peer.error) };
+            let frozen = if peer.frozen.is_empty() { String::new() } else { format!(", frozen under \"{}\"", peer.frozen) };
+            let behind = if peer.behind > 0 { format!(", {} behind this machine", peer.behind) } else { String::new() };
+            lines.push(format!("- {}: {database}{frozen}{behind}", name(peer.member)));
+        }
+    }
+    let others: Vec<String> = status.held.iter().filter(|id| **id != status.epoch_id).map(|id| whole_id(id)).collect();
+    if !others.is_empty() {
+        lines.push(format!("Ledgers of other epochs this machine holds: {}.", others.join(", ")));
+        lines.push("/swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.".to_string());
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, body: &str) -> wire::LedgerRecord {
+        wire::LedgerRecord {
+            id: id.to_string(),
+            kind: "finding".to_string(),
+            title: "Where the archives disagree".to_string(),
+            body: body.to_string(),
+            refs: vec!["aa.1".to_string()],
+            bound: true,
+            member: 1,
+            at_ms: 1_784_505_600_000,
+            origin: vec![0xab; 32],
+            oseq: 3,
+            held_by: 2,
+            settled: true,
+        }
+    }
+
+    fn view() -> View {
+        let row = |member: u32, name: &str, link: wire::MemberLink| wire::MemberRow { member, name: name.to_string(), link: link as i32, ..Default::default() };
+        View {
+            members: vec![row(0, "Embra", wire::MemberLink::Own), row(1, "Aspen", wire::MemberLink::Up), row(2, "Cerulean", wire::MemberLink::Up), row(3, "Dune", wire::MemberLink::Out)],
+            epoch: Some(wire::EpochInfo { ledger: Some(wire::LedgerInfo { stand: wire::LedgerStand::Paused as i32, ..Default::default() }), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// A record is shown with who wrote it by name, when, how many of the
+    /// members in effect hold it, and its body: cut in a list with the cut
+    /// said, whole by its id. In a ledger of another epoch no name is
+    /// known and the record's own word is said as that.
+    #[test]
+    fn a_record_says_who_wrote_it_how_many_hold_it_and_its_body_cut_or_whole() {
+        let view = view();
+        let short = record_json(&record("ab.3", "Two of them."), Some(&view), false);
+        assert_eq!(
+            short,
+            json!({"id": "ab.3", "kind": "finding", "title": "Where the archives disagree", "by": "Aspen", "at": "2026-07-20T00:00:00Z", "settled": true, "held_by": "2 of 3", "refs": ["aa.1"], "body": "Two of them."})
+        );
+        let long = "x".repeat(BODY_LISTED + 50);
+        let cut = record_json(&record("ab.4", &long), Some(&view), false);
+        assert_eq!(cut["body"].as_str().unwrap().len(), BODY_LISTED);
+        assert_eq!(cut["body_cut"], json!(format!("the body is {} bytes: ledger_query with this id shows it whole", BODY_LISTED + 50)));
+        let whole = record_json(&record("ab.4", &long), Some(&view), true);
+        assert_eq!((whole["body"].as_str().unwrap().len(), whole.get("body_cut")), (BODY_LISTED + 50, None));
+        let no_body = record_json(&wire::LedgerRecord { body: String::new(), refs: Vec::new(), ..record("ab.5", "") }, Some(&view), false);
+        assert!(no_body.get("body").is_none() && no_body.get("refs").is_none());
+
+        // A record is its writer's text, whatever that member's database
+        // took: each part is shown on its line, without what cannot be
+        // seen, within its bound.
+        let hostile = wire::LedgerRecord {
+            id: format!("ab.\u{202e}3\n{}", "9".repeat(300)),
+            kind: "fin\u{0007}ding\nx".into(),
+            title: format!("A title\nof two lines\u{200b} {}", "t".repeat(400)),
+            body: format!("one\u{202e}\ntwo{}", "b".repeat(BODY_WHOLE)),
+            refs: (0..40).map(|n| format!("r{n}\n")).collect(),
+            ..record("x", "")
+        };
+        let shown = record_json(&hostile, Some(&view), true);
+        assert_eq!((shown["id"].as_str().unwrap().chars().count(), shown["id"].as_str().unwrap().starts_with("ab.3 99")), (ID_SHOWN, true));
+        assert_eq!(shown["kind"], json!("finding x"));
+        assert!(shown["title"].as_str().unwrap().starts_with("A title of two lines t") && shown["title"].as_str().unwrap().chars().count() == TITLE_SHOWN);
+        assert!(shown["body"].as_str().unwrap().starts_with("one\ntwob") && shown["body"].as_str().unwrap().chars().count() == BODY_WHOLE);
+        assert_eq!(shown["body_cut"], json!(format!("the body is {} bytes, more than a record holds: it is cut here", hostile.body.len())));
+        assert_eq!((shown["refs"].as_array().unwrap().len(), &shown["refs"][0]), (REFS_SHOWN, &json!("r0 ")));
+
+        // Another epoch's ledger: no view, and a stream bound to none.
+        let elsewhere = record_json(&wire::LedgerRecord { bound: false, member: 2, ..record("ab.3", "") }, None, false);
+        assert_eq!(elsewhere["by"], json!("member 2 (as the record says: its stream is bound to none here)"));
+        assert!(elsewhere.get("held_by").is_none(), "no member is counted where this machine holds no charter");
+        assert_eq!(record_json(&record("ab.3", ""), None, false)["by"], json!("member 1"));
+    }
+
+    /// An epoch is named by the first digits of its id among the ledgers
+    /// this machine holds: one, or the refusal says what there is.
+    #[test]
+    fn an_epoch_is_named_by_the_first_digits_of_its_id_among_the_ledgers_held() {
+        let held = vec![vec![0x6e; 16], [vec![0x6e, 0x6f], vec![0x11; 14]].concat(), vec![0x32; 16]];
+        assert_eq!(named_among(&held, "3232"), Ok(vec![0x32; 16]));
+        assert_eq!(named_among(&held, " 6E6F11 "), Ok(held[1].clone()), "upper case and spaces are the operator's");
+        assert_eq!(named_among(&held, &"32".repeat(16)), Ok(vec![0x32; 16]), "the whole id");
+        assert_eq!(named_among(&held, "6e6e").unwrap(), vec![0x6e; 16]);
+        assert_eq!(named_among(&held, "6e6").unwrap_err(), "an epoch is named by the first digits of its id, four at the least: \"6e6\" is none");
+        assert_eq!(named_among(&[vec![0x6e; 16], vec![0x6e; 16].into_iter().chain([]).collect()], "6e6e").unwrap_err(), "more than one ledger this machine holds begins with 6e6e: name more digits");
+        assert!(named_among(&held, "zzzz").unwrap_err().starts_with("an epoch is named by the first digits"));
+        assert_eq!(named_among(&held, "abcd").unwrap_err(), format!("this machine holds no ledger of an epoch whose id begins with abcd. It holds: {}, {}, {}", "6e".repeat(16), whole_id(&held[1]), "32".repeat(16)));
+        assert_eq!(named_among(&[], "abcd").unwrap_err(), "this machine holds no ledger");
+        assert!(named_among(&held, &"32".repeat(17)).is_err());
+    }
+
+    fn status() -> wire::LedgerStatus {
+        wire::LedgerStatus {
+            kept: true,
+            database: String::new(),
+            epoch_id: vec![0x6e; 16],
+            collection: format!("epoch_{}", "6e".repeat(16)),
+            frozen: "pause 1.5".to_string(),
+            seal_digest: String::new(),
+            sealed: false,
+            set_aside: 0,
+            streams: vec![wire::LedgerStream { origin: vec![0xab; 32], bound: true, member: 1, held: 3, settled: 2 }, wire::LedgerStream { origin: vec![0xcd; 32], bound: false, member: 0, held: 1, settled: 0 }],
+            peers: vec![
+                wire::LedgerPeer { member: 1, answers: true, error: String::new(), frozen: "pause 1.5".to_string(), behind: 0 },
+                wire::LedgerPeer { member: 2, answers: false, error: "no answer in time".to_string(), frozen: String::new(), behind: 2 },
+            ],
+            held: vec![vec![0x6e; 16], vec![0x32; 16]],
+        }
+    }
+
+    /// The ledger itself, for the operator and for the intelligence: where
+    /// it stands, each stream with how far it is held and settled, each
+    /// member's database, and the other ledgers the machine holds.
+    #[test]
+    fn the_ledger_itself_is_said_with_its_streams_its_members_databases_and_what_else_is_held() {
+        let view = view();
+        assert_eq!(
+            status_text(&status(), Some(&view)),
+            format!(
+                "The ledger of epoch 6e6e6e6e6e6e is paused, frozen under \"pause 1.5\".\n\
+                 - stream abababababab of Aspen: 3 held here, 2 settled\n\
+                 - stream cdcdcdcdcdcd of no member (not bound): 1 held here, 0 settled\n\
+                 - Aspen: its database answers, frozen under \"pause 1.5\"\n\
+                 - Cerulean: its database does not answer (no answer in time), 2 behind this machine\n\
+                 Ledgers of other epochs this machine holds: {}.\n\
+                 /swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.",
+                "32".repeat(16)
+            )
+        );
+        let sealed = wire::LedgerStatus { seal_digest: "d1".repeat(32), sealed: true, set_aside: 2, peers: Vec::new(), streams: Vec::new(), held: vec![vec![0x6e; 16]], ..status() };
+        let mut over = view.clone();
+        over.epoch.as_mut().unwrap().ledger.as_mut().unwrap().stand = wire::LedgerStand::Sealed as i32;
+        assert_eq!(
+            status_text(&sealed, Some(&over)),
+            format!("The ledger of epoch 6e6e6e6e6e6e is sealed. Its digest: {}.\n2 of this machine's changes lie past the seal and were set aside: its database keeps and lists them.", "d1".repeat(32))
+        );
+        let waits = wire::LedgerStatus { seal_digest: "d1".repeat(32), sealed: false, peers: Vec::new(), streams: Vec::new(), held: Vec::new(), ..status() };
+        assert!(status_text(&waits, Some(&over)).contains("Its seal waits for records this machine does not hold yet (digest d1d1"), "{}", status_text(&waits, Some(&over)));
+        assert_eq!(status_text(&wire::LedgerStatus::default(), None), "This instance's swarm service keeps no ledger.");
+        let idle = wire::LedgerStatus { kept: true, held: vec![vec![0x32; 16]], database: "no answer".to_string(), ..Default::default() };
+        assert!(status_text(&idle, None).starts_with("The ledger's database does not answer: no answer\nThis instance is in no epoch.\nLedgers of other epochs this machine holds: 3232"));
+
+        let said = status_json(&status(), Some(&view));
+        assert_eq!(said["ledger"], json!("paused"));
+        assert_eq!(said["epoch"], json!("6e".repeat(16)));
+        assert_eq!(said["frozen_under"], json!("pause 1.5"));
+        assert_eq!(said["streams"][0], json!({"stream": "abababababab", "of": "Aspen", "held_here": 3, "settled": 2}));
+        assert_eq!(said["streams"][1]["of"], json!("no member: not bound"));
+        assert_eq!(said["members"][1], json!({"member": "Cerulean", "database": "does not answer: no answer in time", "behind": 2}));
+        assert_eq!(said["holds"], json!(["6e".repeat(16), "32".repeat(16)]));
+        assert_eq!(status_json(&sealed, Some(&over))["sealed_with_digest"], json!("d1".repeat(32)));
+        assert_eq!(status_json(&waits, Some(&over))["seal_waits_with_digest"], json!("d1".repeat(32)));
+        assert_eq!(status_json(&wire::LedgerStatus::default(), None), json!({"ledger": "not kept", "why": "this instance's swarm service keeps no ledger"}));
+    }
+
+    #[test]
+    fn the_ledgers_stand_is_said_in_a_word() {
+        use wire::LedgerStand::*;
+        assert_eq!([Unspecified, Open, Paused, Sealed, NotClosed].map(stand_word), ["not kept", "open", "paused", "sealed", "not closed"]);
+        assert_eq!(stand_of(&view()), Paused);
+        assert_eq!(stand_of(&View::default()), Unspecified);
+    }
+}

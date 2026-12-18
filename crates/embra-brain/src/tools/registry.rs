@@ -189,7 +189,7 @@ where
 /// The tools whose input leaves the OS: a GitHub or GitLab request, a
 /// commit message, a push, a clone, a fetch (its remote may be a URL), a
 /// remote command, an image prompt, a Guardian call, a message to the
-/// other instances of an epoch. The dispatcher refuses
+/// other instances of an epoch, a record of its ledger. The dispatcher refuses
 /// an input that carries one of the operator's stored secrets
 /// (`crate::secrets::collect`) before the handler runs. Guard
 /// `every_outbound_tool_is_listed`.
@@ -202,7 +202,7 @@ pub(crate) const OUTBOUND_TOOLS: &[&str] = &[
     "gl_mr_create", "gl_mr_merge", "gl_mr_view", "gl_mrs",
     "git_clone", "git_commit", "git_fetch", "git_push",
     "ssh_remote_admin", "ssh_session_end", "ssh_session_exec", "ssh_session_start",
-    "image_generate", "guardian_call", "swarm_send",
+    "image_generate", "guardian_call", "swarm_send", "ledger_append",
 ];
 
 /// The refusal for an outbound tool whose input carries a stored secret:
@@ -591,7 +591,7 @@ mod outbound_tests {
             let outbound = name.starts_with("gh_")
                 || name.starts_with("gl_")
                 || name.starts_with("ssh_")
-                || matches!(*name, "git_clone" | "git_commit" | "git_fetch" | "git_push" | "image_generate" | "guardian_call" | "swarm_send");
+                || matches!(*name, "git_clone" | "git_commit" | "git_fetch" | "git_push" | "image_generate" | "guardian_call" | "swarm_send" | "ledger_append");
             assert_eq!(OUTBOUND_TOOLS.contains(name), outbound, "{name}");
         }
         for name in OUTBOUND_TOOLS {

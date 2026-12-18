@@ -628,6 +628,9 @@ message LedgerInfo {
   bool closing = 2;             // this instance leads and closes the ledger on its way to the epoch's end
   string refused = 3;           // why the end this instance last asked for was not written
   repeated LedgerHead heads = 4; // sealed: where it ends
+  uint64 records = 5;           // the records this machine's database holds of it, the service's own among them
+  uint64 settled = 6;           // how many of them a majority of the members in effect holds
+  string digest = 7;            // the seal's digest, once this machine's database took the seal
 }
 
 enum LedgerStand {

@@ -66,6 +66,12 @@ impl Link for GrpcLink {
         self.client.clone().read(request).await.map(tonic::Response::into_inner).map_err(said)
     }
 
+    async fn ledger(&self, ask: wire::LedgerAsk) -> Result<wire::LedgerAnswer, String> {
+        let mut request = tonic::Request::new(ask);
+        request.set_timeout(ASK_TIMEOUT);
+        self.client.clone().ledger(request).await.map(tonic::Response::into_inner).map_err(said)
+    }
+
     fn tell(&self, up: wire::BrainUp) -> bool {
         self.up.try_send(up).is_ok()
     }

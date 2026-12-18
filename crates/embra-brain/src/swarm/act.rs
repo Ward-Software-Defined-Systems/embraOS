@@ -537,6 +537,69 @@ pub(crate) async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
     }
 }
 
+/// The epoch's ledger, shown, or a sealed one shared between two machines
+/// that were paired: the service is asked, and its sentence is the
+/// answer. A grant names its epoch among the ledgers this machine holds;
+/// a fetch names one this machine does not hold yet, by its id whole.
+async fn ledger_step(hub: &Hub, cards: &[Card], asked: super::command::Ledger) -> Reply {
+    use super::command::Ledger;
+    use super::ledger;
+    use wire::ledger_ask::Ask;
+    let form = match &asked {
+        Ledger::Show => "ledger",
+        Ledger::Grant { .. } => "ledger grant",
+        Ledger::Fetch { .. } => "ledger fetch",
+    };
+    let Some(link) = hub.link() else { return refusal(form, "the swarm service does not answer") };
+    let place = |at: &Option<String>| at.as_deref().map(|at| place_of(at, cards)).transpose();
+    let ask = match asked {
+        Ledger::Show => {
+            return match ledger::ask(link.as_ref(), Ask::Status(true)).await {
+                Ok(answer) => {
+                    let in_an_epoch = matches!(hub.standing(), Standing::Running(_) | Standing::Paused(..) | Standing::Ended(_));
+                    let view = in_an_epoch.then(|| hub.with_view(Clone::clone)).flatten();
+                    Reply::said(ledger::status_text(&answer.status.unwrap_or_default(), view.as_ref()))
+                }
+                Err(why) => refusal(form, why),
+            };
+        }
+        Ledger::Grant { machine, epoch, at } => {
+            let at = match place(&at) {
+                Ok(at) => at,
+                Err(why) => return refusal(form, why),
+            };
+            let status = match ledger::ask(link.as_ref(), Ask::Status(true)).await {
+                Ok(answer) => answer.status.unwrap_or_default(),
+                Err(why) => return refusal(form, why),
+            };
+            let epoch_id = match epoch {
+                Some(digits) => match ledger::named_among(&status.held, &digits) {
+                    Ok(id) => id,
+                    Err(why) => return refusal(form, why),
+                },
+                None if !status.epoch_id.is_empty() => status.epoch_id.clone(),
+                None => return refusal(form, "this instance is in no epoch: name the epoch whose ledger is granted, by the first digits of its id (/swarm ledger lists the ledgers this machine holds)"),
+            };
+            Ask::Grant(wire::LedgerShare { epoch_id, machine, at })
+        }
+        Ledger::Fetch { machine, epoch, at } => {
+            let at = match place(&at) {
+                Ok(at) => at,
+                Err(why) => return refusal(form, why),
+            };
+            let epoch_id = match hex::decode(epoch.trim()) {
+                Ok(id) if id.len() == 16 => id,
+                _ => return refusal(form, format!("a ledger is fetched by its epoch's id whole, thirty-two digits, as the granting machine's /swarm ledger shows it: \"{}\" is none", shown(&epoch, 40))),
+            };
+            Ask::Fetch(wire::LedgerShare { epoch_id, machine, at })
+        }
+    };
+    match ledger::ask(link.as_ref(), ask).await {
+        Ok(answer) => Reply::said(sentence(&answer.said)),
+        Err(why) => refusal(form, why),
+    }
+}
+
 /// How many machines are named for the epoch formed next, when each is
 /// one that can be called: the error is the sentence `form` refuses with.
 pub(crate) fn machines_named(hub: &Hub, paths: &Paths) -> Result<usize, String> {
@@ -686,6 +749,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         }
         Step::Show(Show::Order) => said(order_text(hub)),
         Step::Say(text) => said(text),
+        Step::Ledger(asked) => Done::Said(ledger_step(hub, &deps.paths.cards(), asked).await),
         Step::Switch(on) => {
             let switch = if on { embra_boot::swarm::Switch::On } else { embra_boot::swarm::Switch::Off };
             let was = embra_boot::swarm::read_settings(&deps.paths.settings).ok();
@@ -1494,5 +1558,103 @@ mod tests {
         for bad in ["boreas", "192.0.2", "192.0.2.12:0", "192.0.2.12:port", "192.0.2.300"] {
             assert!(place_of(bad, &[]).is_err(), "{bad}");
         }
+    }
+
+    // ----- the epoch's ledger
+
+    fn ledger_answers(link: &FakeLink, answers: Vec<wire::LedgerAnswer>) {
+        link.ledger_answers.lock().unwrap().extend(answers.into_iter().map(|answer| wire::LedgerAnswer { ok: true, ..answer }));
+    }
+
+    fn asked_of_the_ledger(link: &FakeLink) -> Vec<wire::ledger_ask::Ask> {
+        link.ledger_asked.lock().unwrap().drain(..).filter_map(|ask| ask.ask).collect()
+    }
+
+    /// `/swarm ledger` asks the service where the ledger stands and says
+    /// it; `grant` names its epoch among the ledgers the machine holds, or
+    /// takes the one this instance is in; `fetch` names an epoch by its id
+    /// whole, since this machine holds nothing of it yet. Where the other
+    /// machine is reached goes with either when it is said. The service's
+    /// sentence is the answer.
+    #[tokio::test]
+    async fn the_ledger_is_shown_and_a_sealed_one_is_granted_and_fetched_through_the_service() {
+        let rig = Rig::new("ledger").await;
+        let (hub, link) = hub_in_epoch(0);
+        let this = vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let other = vec![0x32; 16];
+        let status = wire::LedgerStatus { kept: true, epoch_id: this.clone(), held: vec![this.clone(), other.clone()], ..Default::default() };
+        let stands = || wire::LedgerAnswer { status: Some(status.clone()), ..Default::default() };
+
+        ledger_answers(&link, vec![stands()]);
+        let shown = rig.run(&hub, "ledger").await;
+        assert!(!shown.refused && shown.text.starts_with("The ledger of epoch 3f9a1c2e77b0 is not kept.") && shown.text.contains(&format!("Ledgers of other epochs this machine holds: {}.", "32".repeat(16))), "{}", shown.text);
+        assert_eq!(asked_of_the_ledger(&link), [wire::ledger_ask::Ask::Status(true)]);
+
+        // A grant: the epoch this instance is in, one named by its digits, and where the machine is reached.
+        ledger_answers(&link, vec![stands(), wire::LedgerAnswer { said: "boreas may read that epoch's ledger from this machine.".into(), ..Default::default() }]);
+        assert_eq!(rig.run(&hub, "ledger grant boreas").await, Reply::said("Boreas may read that epoch's ledger from this machine."));
+        assert_eq!(asked_of_the_ledger(&link)[1], wire::ledger_ask::Ask::Grant(wire::LedgerShare { epoch_id: this.clone(), machine: "boreas".into(), at: None }));
+        ledger_answers(&link, vec![stands(), wire::LedgerAnswer { said: "done".into(), ..Default::default() }]);
+        assert!(!rig.run(&hub, "ledger grant boreas 3232 at 192.0.2.20").await.refused);
+        assert_eq!(
+            asked_of_the_ledger(&link)[1],
+            wire::ledger_ask::Ask::Grant(wire::LedgerShare { epoch_id: other.clone(), machine: "boreas".into(), at: Some(wire::Endpoint { ip: vec![192, 0, 2, 20], scope: 0, port: 3347 }) })
+        );
+        // Digits that name no ledger this machine holds: nothing is granted.
+        ledger_answers(&link, vec![stands()]);
+        let none = rig.run(&hub, "ledger grant boreas abcd").await;
+        assert!(none.refused && none.text.starts_with("Not run: /swarm ledger grant. This machine holds no ledger of an epoch whose id begins with abcd. It holds: "), "{}", none.text);
+        assert_eq!(asked_of_the_ledger(&link), [wire::ledger_ask::Ask::Status(true)]);
+        // An address that is none is said before the service is asked.
+        let nowhere = rig.run(&hub, "ledger grant boreas at 192.0.2.999").await;
+        assert!(nowhere.refused && nowhere.text.starts_with("Not run: /swarm ledger grant. "), "{}", nowhere.text);
+        assert!(asked_of_the_ledger(&link).is_empty());
+        // What the service refuses is its sentence.
+        ledger_answers(&link, vec![stands()]);
+        link.ledger_answers.lock().unwrap().push_back(wire::LedgerAnswer { ok: false, said: "that epoch's ledger is not sealed here: a ledger is granted once it is".into(), ..Default::default() });
+        assert_eq!(rig.run(&hub, "ledger grant boreas").await, Reply::refusal("Not run: /swarm ledger grant. That epoch's ledger is not sealed here: a ledger is granted once it is."));
+        asked_of_the_ledger(&link);
+
+        // A fetch: the id whole, and nothing asked for one that is not.
+        ledger_answers(&link, vec![wire::LedgerAnswer { said: "That epoch's ledger is read from atlas: it is here once that machine serves it.".into(), ..Default::default() }]);
+        assert_eq!(rig.run(&hub, &format!("ledger fetch atlas {} at 192.0.2.10:3447", "32".repeat(16))).await, Reply::said("That epoch's ledger is read from atlas: it is here once that machine serves it."));
+        assert_eq!(
+            asked_of_the_ledger(&link),
+            [wire::ledger_ask::Ask::Fetch(wire::LedgerShare { epoch_id: other.clone(), machine: "atlas".into(), at: Some(wire::Endpoint { ip: vec![192, 0, 2, 10], scope: 0, port: 3447 }) })]
+        );
+        for short in ["3232", &"32".repeat(15), &"zz".repeat(16)] {
+            let refused = rig.run(&hub, &format!("ledger fetch atlas {short}")).await;
+            assert!(refused.refused && refused.text.starts_with("Not run: /swarm ledger fetch. A ledger is fetched by its epoch's id whole, thirty-two digits"), "{}", refused.text);
+        }
+        assert!(asked_of_the_ledger(&link).is_empty());
+    }
+
+    /// In no epoch the ledger is still the service's to show, and a grant
+    /// names its epoch: there is none it could mean. With the swarm off
+    /// nothing of it is run.
+    #[tokio::test]
+    async fn in_no_epoch_the_ledgers_held_are_shown_and_a_grant_names_its_epoch() {
+        let rig = Rig::new("ledger-idle").await;
+        let hub = Hub::new();
+        let link = FakeLink::new(0);
+        hub.up(link.clone());
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 1, phase: wire::Phase::Idle as i32, ..Default::default() })) });
+        let held = wire::LedgerStatus { kept: true, held: vec![vec![0x32; 16]], ..Default::default() };
+        ledger_answers(&link, vec![wire::LedgerAnswer { status: Some(held.clone()), ..Default::default() }]);
+        assert_eq!(
+            rig.run(&hub, "ledger").await.text,
+            format!(
+                "This instance is in no epoch.\nLedgers of other epochs this machine holds: {}.\n/swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.",
+                "32".repeat(16)
+            )
+        );
+        ledger_answers(&link, vec![wire::LedgerAnswer { status: Some(held), ..Default::default() }]);
+        let unnamed = rig.run(&hub, "ledger grant boreas").await;
+        assert_eq!(unnamed, Reply::refusal("Not run: /swarm ledger grant. This instance is in no epoch: name the epoch whose ledger is granted, by the first digits of its id (/swarm ledger lists the ledgers this machine holds)."));
+        asked_of_the_ledger(&link);
+
+        let off = Hub::new();
+        let refused = rig.run(&off, "ledger").await;
+        assert!(refused.refused && refused.text.starts_with("Not run: /swarm ledger. "), "{}", refused.text);
     }
 }

@@ -4,8 +4,8 @@
 
 use embra_tools_core::swarm::{BUILT_IN_KINDS, Epoch as EpochFacts, FrameView, Link, Member, Phase, Role, Task, This, WireRow, kind_classes, kind_number};
 use embra_tools_core::swarm_page::{
-    Control, DATES_REFUSED, Layout, clock_word, controls, doing_word, end_word, expel_ask, frame_newest_first, link_word, may_expel, name_of, newest_first, phase_word, role_word, span,
-    taken_back_word, task_word, to_whom, verdict_word,
+    Control, DATES_REFUSED, Layout, clock_word, controls, doing_word, end_word, expel_ask, frame_newest_first, ledger_word, link_word, may_expel, name_of, newest_first, phase_word, role_word,
+    span, taken_back_word, task_word, to_whom, verdict_word,
 };
 use leptos::prelude::*;
 
@@ -250,6 +250,11 @@ pub fn Epoch(layout: RwSignal<Layout>) -> impl IntoView {
                     let said = members.with(|members| taken_back_word(&name_of(members, from), reading));
                     view! { <p class="sw-note">{said}</p> }
                 })}
+                // The epoch's ledger, in a line; and why the end this instance asked for was not written.
+                {move || epoch.get().and_then(|epoch| epoch.ledger).map(|ledger| view! {
+                    <p class="sw-note">{ledger_word(&ledger)}</p>
+                    {(!ledger.refused.text.is_empty()).then(|| view! { <p class="sw-bad">{text_of(&ledger.refused)}</p> })}
+                })}
                 {move || this.with(|this| this.held).then(|| view! {
                     <p class="sw-bad">"This instance leads and no majority of the members follows it: it sends nothing a leader alone may send until one does."</p>
                 })}
@@ -335,6 +340,7 @@ pub fn Ended() -> impl IntoView {
                                     <dd>{if left { "this instance is no member of it any more".to_string() } else { end_word(epoch.end).to_string() }}</dd>
                                     {(!epoch.reason.text.is_empty()).then(|| view! { <dt>"What was said"</dt><dd>{text_of(&epoch.reason)}</dd> })}
                                     {lasted.map(|lasted| view! { <dt>"It lasted"</dt><dd>{lasted}</dd> })}
+                                    {epoch.ledger.as_ref().map(|ledger| view! { <dt>"Ledger"</dt><dd>{ledger_word(ledger)}</dd> })}
                                     <dt>"Goal"</dt><dd class="sw-goal">{text_of(&epoch.goal)}</dd>
                                     <dt>"This instance"</dt><dd>{this.with(|this| role_word(this.role))}</dd>
                                 </dl>

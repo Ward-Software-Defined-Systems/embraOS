@@ -227,6 +227,42 @@ pub struct Epoch {
     /// takes no swarm turn until it has.
     #[serde(default)]
     pub reading_log: bool,
+    /// The epoch's ledger, where this machine's swarm service keeps one.
+    #[serde(default)]
+    pub ledger: Option<LedgerLine>,
+}
+
+/// Where the epoch's ledger stands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerStand {
+    /// It takes this instance's records.
+    #[default]
+    Open,
+    /// The epoch is paused: it takes none.
+    Paused,
+    /// The epoch ended, and every member's ledger ends at the same
+    /// records.
+    Sealed,
+    /// The epoch ended without a close: each member keeps what it holds.
+    NotClosed,
+}
+
+/// The epoch's ledger as the page's one line says it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LedgerLine {
+    pub stand: LedgerStand,
+    /// This instance leads and closes the ledger on its way to the
+    /// epoch's end.
+    pub closing: bool,
+    /// Why the end this instance last asked for was not written.
+    pub refused: Text,
+    /// The records this machine's database holds of it, the OS's own
+    /// among them, and how many of them a majority of the members holds.
+    pub records: u64,
+    pub settled: u64,
+    /// The seal's digest, once this machine's database took the seal.
+    pub digest: String,
 }
 
 /// How an epoch ended.
@@ -1079,6 +1115,7 @@ mod tests {
                 reason: Text::default(),
                 taken_from: None,
                 reading_log: false,
+                ledger: Some(LedgerLine { stand: LedgerStand::Paused, closing: true, refused: Text::default(), records: 7, settled: 5, digest: String::new() }),
             }),
             members: vec![Member {
                 n: 1,
@@ -1166,7 +1203,8 @@ mod tests {
             r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0},"#,
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
-            r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false},"#,
+            r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false,"#,
+            r#""ledger":{"stand":"paused","closing":true,"refused":{"text":"","bytes":0,"cut":false},"records":7,"settled":5,"digest":""}},"#,
             r#""members":[{"n":1,"id":"a1","name":"Aspen","role":"member","link":"up","doing":"tool","turns_hour":3,"seen_ms":1784505599500,"clock_min":0,"paused":false,"says_gone":false,"forked":false,"dates_refused":false,"verdict":"#,
             verdict,
             r#"}],"#,

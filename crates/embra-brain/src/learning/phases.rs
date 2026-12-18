@@ -164,7 +164,9 @@ pub fn phase_label(phase: &LearningPhase) -> &'static str {
 // fourteenth category, Swarm, with `swarm_status`, `swarm_send` and
 // `swarm_await` (2026-12-10, embraOS-Epoch-Swarm, experimental): the epoch
 // this instance is in, one message to its members, a wait for their
-// answers: 125.
+// answers: 125. Swarm went 3 → 5 with `ledger_append` and `ledger_query`
+// (2026-12-18, the epoch's ledger): a record written into what the epoch
+// keeps, and that record read: 127.
 const CATEGORY_COUNTS: &[(&str, &str, usize)] = &[
     ("system", "System", 5),
     ("memory_knowledge", "Memory & Knowledge", 7),
@@ -179,7 +181,7 @@ const CATEGORY_COUNTS: &[(&str, &str, usize)] = &[
     ("knowledge_graph", "Knowledge Graph", 13),
     ("guardian", "Guardian (dynamic tools)", 3),
     ("media", "Media & Vision", 2),
-    ("swarm", "Swarm (experimental)", 3),
+    ("swarm", "Swarm (experimental)", 5),
 ];
 
 pub fn default_tools_registry_doc() -> serde_json::Value {

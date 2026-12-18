@@ -30,6 +30,7 @@ pub(crate) mod frame;
 pub(crate) mod hub;
 pub(crate) mod kinds;
 pub(crate) mod known;
+pub(crate) mod ledger;
 pub(crate) mod link;
 pub(crate) mod record;
 pub(crate) mod texts;
@@ -129,10 +130,12 @@ pub(crate) const ALSO_REFUSED: [&str; 5] = ["countdown", "port_scan", "ssh_sessi
 
 /// Why `tool` is not run in this swarm turn, when it is not: the sentence
 /// the intelligence is told. A read-only instance's swarm turn runs no
-/// tool that changes something, with two exceptions: `swarm_send`, which
-/// is how the turn answers at all, and `remember` in the closing turn.
+/// tool that changes something, with three exceptions: `swarm_send`, which
+/// is how the turn answers at all, `ledger_append`, which writes to the
+/// epoch's own record and to nothing of this machine's, and `remember` in
+/// the closing turn.
 pub(crate) fn refused_in_a_swarm_turn(tool: &str, side_effectful: bool, turn: SwarmTurn) -> Option<String> {
-    if !turn.read_only || tool == "swarm_send" || (tool == "remember" && turn.closing) {
+    if !turn.read_only || tool == "swarm_send" || tool == "ledger_append" || (tool == "remember" && turn.closing) {
         return None;
     }
     (side_effectful || ALSO_REFUSED.contains(&tool)).then(|| {
@@ -540,7 +543,12 @@ mod tests {
         let mut refused: Vec<&str> = all.iter().filter(|tool| refused_in_a_swarm_turn(tool.name, tool.is_side_effectful, read_only).is_some()).map(|tool| tool.name).collect();
         refused.sort_unstable();
         assert_eq!(refused, REFUSED, "the tools a read-only instance's swarm turn does not run");
-        assert_eq!(all.len() - refused.len(), 54, "and the ones it runs: a new tool is put on one side by whoever adds it");
+        assert_eq!(all.len() - refused.len(), 56, "and the ones it runs: a new tool is put on one side by whoever adds it");
+        // The epoch's own two that change something are run all the same: how
+        // a turn answers, and what it writes into the epoch's record.
+        for own in ["swarm_send", "ledger_append"] {
+            assert!(all.iter().any(|tool| tool.name == own && tool.is_side_effectful) && !REFUSED.contains(&own), "{own}");
+        }
         for also in ALSO_REFUSED {
             let tool = all.iter().find(|tool| tool.name == also).unwrap_or_else(|| panic!("{also} is a tool"));
             assert!(!tool.is_side_effectful && REFUSED.contains(&also), "{also}: refused by this list alone");

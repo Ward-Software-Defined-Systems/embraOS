@@ -614,6 +614,7 @@ impl Driver {
                 }
                 Do::Ledger(stand) => self.tell_the_ledger(ledger::Cmd::Make(stand)),
                 Do::Watch(event) => {
+                    let event = *event;
                     self.mirror(&event);
                     if let Some(view) = self.node.as_ref().and_then(Node::member).map(|member| &member.sealed().view) {
                         self.epoch_log.know((0..view.len()).map(|member| (member as u32, view.name(member).to_string())));
@@ -704,6 +705,9 @@ impl Driver {
             // A machine that was away while the epoch ended, and whose
             // members put the epoch away since: the seal says the end.
             ledger::Said::Sealed(statement) => self.ledger_sealed(statement),
+            ledger::Said::Counted(counts) => {
+                let _ = self.with_node(|node, now, wall, outs| node.ledger_counted(counts.records, counts.settled, counts.digest.clone(), now, wall, outs));
+            }
         }
     }
 

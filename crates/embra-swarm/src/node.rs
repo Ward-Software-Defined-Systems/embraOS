@@ -153,8 +153,9 @@ pub enum Do {
     /// [`Stored::end`]. No log of this machine says that end, and no
     /// member may be left to say it.
     KeepEnd(LedgerStatement),
-    /// For every watcher.
-    Watch(WatchEvent),
+    /// For every watcher. Boxed: the epoch's line is the largest thing a
+    /// step says, and every other action is far smaller.
+    Watch(Box<WatchEvent>),
     /// The members changed: the keys a member's link is verified to are
     /// those of [`Node::pins`] from now on.
     Trust,
@@ -209,6 +210,10 @@ struct Run {
     dates: BTreeSet<usize>,
     /// Why the epoch's end this machine last asked for was not written.
     close_refused: String,
+    /// How much this machine's ledger database holds of the epoch's
+    /// ledger, as the service last counted it: its records, how many of
+    /// them are settled, and the seal's digest once the seal is taken.
+    ledger_counted: (u64, u64, String),
 }
 
 /// A machine of an epoch's charter, as the ledger's keeper needs it.
@@ -500,7 +505,7 @@ impl Node {
 
     fn watch(&mut self, at_ms: u64, change: Change, out: &mut Vec<Do>) {
         self.seq += 1;
-        out.push(Do::Watch(WatchEvent { seq: self.seq, at_ms, change: Some(change) }));
+        out.push(Do::Watch(Box::new(WatchEvent { seq: self.seq, at_ms, change: Some(change) })));
     }
 
     /// A machine was reached at `reach`: remembered first. A place is its
@@ -576,6 +581,7 @@ impl Node {
             taken_back: None,
             returns: BTreeMap::new(),
             close_refused: String::new(),
+            ledger_counted: (0, 0, String::new()),
             dates: BTreeSet::new(),
         }));
         Ok(())
@@ -1513,7 +1519,8 @@ impl Node {
                     Stand::Frozen(_) => (LedgerStand::NotClosed, Vec::new()),
                     Stand::Sealed { heads, .. } => (LedgerStand::Sealed, heads.iter().map(ledger::Head::to_wire).collect()),
                 };
-                LedgerInfo { stand: stand as i32, closing: run.member.is_closing(), refused: run.close_refused.clone(), heads }
+                let (records, settled, digest) = run.ledger_counted.clone();
+                LedgerInfo { stand: stand as i32, closing: run.member.is_closing(), refused: run.close_refused.clone(), heads, records, settled, digest }
             }),
         })
     }
@@ -1580,6 +1587,15 @@ impl Node {
         if let Some(run) = &mut self.run {
             run.member.ledger_seen(seen);
         }
+    }
+
+    /// How much this machine's ledger database holds of the epoch's
+    /// ledger, as the service counted it: the epoch's line carries it, and
+    /// the watchers are told when it moved.
+    pub fn ledger_counted(&mut self, records: u64, settled: u64, digest: String, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        let Some(run) = &mut self.run else { return };
+        run.ledger_counted = (records, settled, digest);
+        self.tell(now, wall_ms, out);
     }
 
     /// A ledger database holds the epoch's seal: this machine's own, or a
@@ -2215,7 +2231,7 @@ mod tests {
                             }
                         }
                     }
-                    Do::Watch(event) => self.watched[machine].push(event),
+                    Do::Watch(event) => self.watched[machine].push(*event),
                     Do::Trust => self.trust_told[machine] += 1,
                 }
                 todo.extend(made.into_iter().map(|out| (at, out)));
@@ -2661,7 +2677,7 @@ mod tests {
         assert_eq!(town.control(0, end()).unwrap_err(), "the epoch's end is on its way: its ledger is closed first");
         town.run(crate::time::LEASE_MS + 1_000);
         let refused = format!("The epoch's end was not written: the ledger of {} was not gathered in time. The epoch stays paused: end it again, or resume it.", NAMES[2]);
-        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Paused as i32, closing: false, refused: refused.clone(), heads: Vec::new() });
+        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Paused as i32, closing: false, refused: refused.clone(), ..LedgerInfo::default() });
         assert_eq!(line(&town, 1), LedgerInfo { stand: LedgerStand::Paused as i32, ..LedgerInfo::default() }, "a member says nothing of the leader's close");
         let epoch = town.snapshot(0).epoch.unwrap();
         assert!(epoch.paused && epoch.end() == Outcome::Unspecified && epoch.ended_ms == 0);
@@ -2675,7 +2691,7 @@ mod tests {
         // The operator resumes the epoch: the ledgers open.
         town.control(0, Control::Pause(false)).unwrap();
         town.run(2_000);
-        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Open as i32, closing: false, refused: refused.clone(), heads: Vec::new() });
+        assert_eq!(line(&town, 0), LedgerInfo { stand: LedgerStand::Open as i32, closing: false, refused: refused.clone(), ..LedgerInfo::default() });
         assert_eq!(town.ledgers[1].told.last(), Some(&Stand::Open));
         // The database does what it is told again, and the leader ends the
         // epoch.
@@ -2990,6 +3006,48 @@ mod tests {
         assert!(town.snapshot(2).this.unwrap().lost_epoch.is_empty());
         town.hand(0, 2, Some(sealed));
         assert!(town.node(2).member().is_none(), "an epoch put away is not taken back");
+    }
+
+    /// The epoch's line carries how much this machine's ledger database
+    /// holds, as its service counted it: the records, how many of them are
+    /// settled, and the seal's digest once it is taken. The watchers are
+    /// told when a count moved, and not when it was said again; a machine
+    /// in no epoch has no line to carry it.
+    #[test]
+    fn the_epochs_line_says_how_much_the_ledger_holds_and_the_watchers_are_told_when_it_moved() {
+        let _ledgers = WithLedgers::on();
+        let mut town = Town::formed(2);
+        town.run(3_000);
+        let lines = |town: &Town| town.watched[0].iter().filter(|event| matches!(&event.change, Some(Change::Epoch(_)))).count();
+        let counted = |town: &mut Town, records: u64, settled: u64, digest: &str| {
+            let (now, wall) = (Time(town.now), town.wall());
+            let mut outs = Vec::new();
+            town.nodes[0].as_mut().unwrap().ledger_counted(records, settled, digest.to_string(), now, wall, &mut outs);
+            town.act(0, outs);
+        };
+        let said = |town: &Town| {
+            let line = town.snapshot(0).epoch.unwrap().ledger.unwrap();
+            (line.records, line.settled, line.digest)
+        };
+        assert_eq!(said(&town), (0, 0, String::new()));
+        let before = lines(&town);
+        counted(&mut town, 7, 5, "");
+        assert_eq!((said(&town), lines(&town)), ((7, 5, String::new()), before + 1), "told once");
+        counted(&mut town, 7, 5, "");
+        assert_eq!(lines(&town), before + 1, "the same count again is nothing new");
+        counted(&mut town, 7, 7, "2d35");
+        assert_eq!((said(&town), lines(&town)), ((7, 7, "2d35".to_string()), before + 2));
+        let told = town.watched[0].iter().rev().find_map(|event| match &event.change {
+            Some(Change::Epoch(change)) => change.epoch.as_ref().and_then(|epoch| epoch.ledger.clone()),
+            _ => None,
+        });
+        assert_eq!(told.map(|line| (line.records, line.settled, line.digest)), Some((7, 7, "2d35".to_string())));
+
+        // In no epoch there is no line.
+        let mut idle = Town::new(1);
+        let before = idle.watched[0].len();
+        counted(&mut idle, 3, 3, "");
+        assert!(idle.snapshot(0).epoch.is_none() && idle.watched[0].len() == before);
     }
 
     /// A machine's own store kept the sealed charter without its leader's

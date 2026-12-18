@@ -37,6 +37,9 @@ pub(crate) trait Link: Send + Sync {
     async fn control(&self, request: wire::ControlRequest) -> Result<wire::ControlReply, String>;
     /// Entries of the epoch's logs, whole.
     async fn read(&self, request: wire::ReadRequest) -> Result<wire::ReadReply, String>;
+    /// The epoch's ledger: a record to write, records to read, where it
+    /// stands, a sealed one granted or fetched.
+    async fn ledger(&self, ask: wire::LedgerAsk) -> Result<wire::LedgerAnswer, String>;
     /// Says something on the brain's stream to the service: what it is,
     /// what it does, what it took. `false` when the stream is down.
     fn tell(&self, up: wire::BrainUp) -> bool;
@@ -173,6 +176,14 @@ struct Inner {
     forming: Option<u64>,
     /// A charter that is before this instance's soul, and not judged yet.
     to_judge: Option<wire::CharterBefore>,
+    /// The end this instance's intelligence declared was not written: why,
+    /// in the service's sentence, until a turn told the intelligence; and
+    /// which refusal it is, counted, so that the same sentence a second
+    /// time is a second refusal.
+    close_refused: Option<(u64, String)>,
+    /// What the service's line of the epoch last said of a refused close.
+    close_refused_said: String,
+    close_refusals: u64,
     /// The soul's judgment of the charter before this instance: the
     /// charter's SHA-256 in hex, and what became of asking.
     clearance: Option<(String, Checked)>,
@@ -266,6 +277,9 @@ impl Hub {
                 kickoff: None,
                 forming: None,
                 to_judge: None,
+                close_refused: None,
+                close_refused_said: String::new(),
+                close_refusals: 0,
                 clearance: None,
                 open: None,
                 put_away: None,
@@ -530,8 +544,47 @@ impl Hub {
                 None
             }
         };
+        Self::note_close(&mut inner);
         self.moved(&mut inner);
         asked
+    }
+
+    /// The service's line of the epoch says why a close was refused, at
+    /// the instance that leads. A sentence that is new is kept for its
+    /// intelligence; one the line says no more (another close began) is
+    /// told no more. It is told while the epoch stays paused: once its
+    /// work goes on, its operator's resume answered it. The line keeps the
+    /// sentence after a resume, and it is no new refusal then.
+    fn note_close(inner: &mut Inner) {
+        let Some(view) = &inner.view else { return };
+        let said = match view.role() {
+            Role::Leader => view.epoch.as_ref().and_then(|epoch| epoch.ledger.as_ref()).map(|ledger| ledger.refused.clone()).unwrap_or_default(),
+            Role::Member => String::new(),
+        };
+        if said != inner.close_refused_said {
+            inner.close_refused = match said.is_empty() {
+                true => None,
+                false => {
+                    inner.close_refusals += 1;
+                    Some((inner.close_refusals, said.clone()))
+                }
+            };
+            inner.close_refused_said = said;
+        }
+        if view.phase != wire::Phase::Paused {
+            inner.close_refused = None;
+        }
+    }
+
+    /// A close this instance's own word asked for that was refused, and
+    /// that its intelligence was not told of yet: which one, and why.
+    pub(crate) fn close_refused(&self) -> Option<(u64, String)> {
+        self.lock().close_refused.clone()
+    }
+
+    /// A turn told the intelligence of the refused close.
+    pub(crate) fn close_refused_told(&self) {
+        self.lock().close_refused = None;
     }
 
     /// The service's word, read under the lock.
@@ -1328,6 +1381,10 @@ pub(crate) mod test_support {
         pub refuse: Mutex<Option<String>>,
         /// The entries `read` answers with.
         pub entries: Mutex<Vec<wire::ReadEntry>>,
+        /// What the ledger was asked, and what it answers, in order: with
+        /// nothing left to answer it says that it keeps no ledger.
+        pub ledger_asked: Mutex<Vec<wire::LedgerAsk>>,
+        pub ledger_answers: Mutex<std::collections::VecDeque<wire::LedgerAnswer>>,
         /// The service does not answer.
         pub away: Mutex<bool>,
         /// The stream is down: `tell` carries nothing.
@@ -1375,6 +1432,14 @@ pub(crate) mod test_support {
             Ok(wire::ReadReply { entries, head: 0 })
         }
 
+        async fn ledger(&self, ask: wire::LedgerAsk) -> Result<wire::LedgerAnswer, String> {
+            if *self.away.lock().unwrap() {
+                return Err("the swarm service does not answer".to_string());
+            }
+            self.ledger_asked.lock().unwrap().push(ask);
+            Ok(self.ledger_answers.lock().unwrap().pop_front().unwrap_or_else(|| wire::LedgerAnswer { ok: false, said: "this instance's swarm service keeps no ledger".to_string(), ..Default::default() }))
+        }
+
         fn tell(&self, up: wire::BrainUp) -> bool {
             if *self.deaf.lock().unwrap() {
                 return false;
@@ -1419,6 +1484,61 @@ mod tests {
 
     fn place(role: Role) -> Place {
         Place { epoch: "3f9a1c2e77b0".to_string(), role }
+    }
+
+    /// A close that was refused is kept for the leader's intelligence
+    /// from the moment the service's line of the epoch says why, until a
+    /// turn told it. The line's same word again is the same refusal; the
+    /// word gone and said again is another; a word the line says no more
+    /// is told no more. A member keeps none.
+    #[test]
+    fn a_refused_close_is_kept_for_the_leaders_intelligence_until_it_is_told() {
+        let said = |me: u32, seq: u64, why: &str| {
+            let mut snapshot = running(me);
+            snapshot.seq = seq;
+            snapshot.phase = wire::Phase::Paused as i32;
+            snapshot.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { stand: wire::LedgerStand::Paused as i32, refused: why.to_string(), ..Default::default() });
+            wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) }
+        };
+        let (hub, _link) = hub_in_epoch(0);
+        assert_eq!(hub.close_refused(), None);
+        hub.told(said(0, 11, "The end was not written: a."));
+        assert_eq!(hub.close_refused(), Some((1, "The end was not written: a.".to_string())));
+        hub.told(said(0, 12, "The end was not written: a."));
+        assert_eq!(hub.close_refused().map(|(which, _)| which), Some(1), "the same word is the same refusal");
+        hub.close_refused_told();
+        assert_eq!(hub.close_refused(), None);
+        hub.told(said(0, 13, "The end was not written: a."));
+        assert_eq!(hub.close_refused(), None, "told, and still the line's word: nothing new");
+        // Another word; then the same word after the line said none.
+        hub.told(said(0, 14, "The end was not written: b."));
+        assert_eq!(hub.close_refused(), Some((2, "The end was not written: b.".to_string())));
+        hub.told(said(0, 15, ""));
+        assert_eq!(hub.close_refused(), None, "a refusal the line says no more is told no more");
+        hub.told(said(0, 16, "The end was not written: b."));
+        assert_eq!(hub.close_refused(), Some((3, "The end was not written: b.".to_string())));
+        // The operator resumes the epoch before a turn told the refusal:
+        // the resume answered it. The line still says the sentence, and a
+        // pause of the operator's later is no new refusal.
+        let resumed = |seq: u64| {
+            let mut snapshot = running(0);
+            snapshot.seq = seq;
+            snapshot.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { refused: "The end was not written: b.".to_string(), ..Default::default() });
+            wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) }
+        };
+        hub.told(resumed(17));
+        assert_eq!(hub.close_refused(), None, "the work goes on: nothing to tell");
+        hub.told(said(0, 18, "The end was not written: b."));
+        assert_eq!(hub.close_refused(), None, "paused again by the operator: the same sentence is no new refusal");
+        // A change of the epoch's line carries it as a snapshot does.
+        let mut epoch = running(0).epoch.unwrap();
+        epoch.ledger = Some(wire::LedgerInfo { refused: "The end was not written: c.".into(), ..Default::default() });
+        hub.told(event(40, Change::Epoch(wire::EpochChange { phase: wire::Phase::Paused as i32, this: running(0).this, epoch: Some(epoch), charter: Vec::new(), note: String::new() })));
+        assert_eq!(hub.close_refused(), Some((4, "The end was not written: c.".to_string())));
+
+        let (member, _link) = hub_in_epoch(1);
+        member.told(said(1, 11, "The end was not written: a."));
+        assert_eq!(member.close_refused(), None, "the close is the leader's");
     }
 
     /// What the brain keeps of its epoch while the service says nothing:

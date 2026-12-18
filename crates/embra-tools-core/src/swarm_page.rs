@@ -543,6 +543,31 @@ pub fn taken_back_word(from: &str, reading: bool) -> String {
     }
 }
 
+/// How many digits of a seal's digest the page's line shows: `/swarm
+/// ledger` shows it whole.
+pub const DIGEST_SHOWN: usize = 16;
+
+/// The page's one line on the epoch's ledger: where it stands, how many
+/// records this machine holds of it and how many of them are settled, and
+/// the seal's digest once the ledger is sealed here.
+pub fn ledger_word(line: &crate::swarm::LedgerLine) -> String {
+    use crate::swarm::LedgerStand;
+    let records = |n: u64| if n == 1 { "1 record".to_string() } else { format!("{n} records") };
+    let held = format!("{} at this machine, {} settled", records(line.records), line.settled);
+    match line.stand {
+        LedgerStand::Open => format!("Ledger: open. {held}."),
+        LedgerStand::Paused if line.closing => format!("Ledger: this instance closes it. The epoch's end is written once the members' ledgers are gathered. {held}."),
+        LedgerStand::Paused => format!("Ledger: paused with the epoch's work, and takes no record. {held}."),
+        LedgerStand::Sealed if line.digest.is_empty() => "Ledger: sealed by the epoch's end. This machine's ledger database has not taken the seal yet.".to_string(),
+        LedgerStand::Sealed => {
+            let digest: String = line.digest.chars().take(DIGEST_SHOWN).collect();
+            let more = if line.digest.chars().count() > DIGEST_SHOWN { "\u{2026}" } else { "" };
+            format!("Ledger: sealed at {}, the same at every member. Digest {digest}{more} (/swarm ledger shows it whole).", records(line.records))
+        }
+        LedgerStand::NotClosed => format!("Ledger: not closed. The epoch ended without a close, and each member keeps what it holds: {} at this machine.", records(line.records)),
+    }
+}
+
 /// What a member's card says when this machine's last call to it failed on
 /// its certificate's dates.
 pub const DATES_REFUSED: &str = "Its certificate is not good by this machine's clock: one of the two clocks is off.";
@@ -1267,5 +1292,26 @@ mod tests {
         assert_eq!(short_id("a1"), "a1");
         assert_eq!(spelled("042917"), "0 4 2 9 1 7");
         assert_eq!(spelled(""), "");
+    }
+
+    /// The page's line on the epoch's ledger: where it stands, how many
+    /// records this machine holds and how many are settled, a close that
+    /// is under way, and the seal's digest cut to its first digits.
+    #[test]
+    fn the_ledgers_line_says_where_it_stands_what_is_held_and_the_seals_digest() {
+        use crate::swarm::{LedgerLine, LedgerStand};
+        let line = |stand: LedgerStand, closing: bool, records: u64, settled: u64, digest: &str| LedgerLine { stand, closing, records, settled, digest: digest.to_string(), ..Default::default() };
+        assert_eq!(ledger_word(&line(LedgerStand::Open, false, 7, 5, "")), "Ledger: open. 7 records at this machine, 5 settled.");
+        assert_eq!(ledger_word(&line(LedgerStand::Open, false, 1, 0, "")), "Ledger: open. 1 record at this machine, 0 settled.");
+        assert_eq!(ledger_word(&line(LedgerStand::Paused, false, 7, 7, "")), "Ledger: paused with the epoch's work, and takes no record. 7 records at this machine, 7 settled.");
+        assert_eq!(
+            ledger_word(&line(LedgerStand::Paused, true, 7, 7, "")),
+            "Ledger: this instance closes it. The epoch's end is written once the members' ledgers are gathered. 7 records at this machine, 7 settled."
+        );
+        let digest = "2d35a2a8c8be0123456789abcdef0123456789abcdef0123456789abcdef0123";
+        assert_eq!(ledger_word(&line(LedgerStand::Sealed, false, 7, 7, digest)), "Ledger: sealed at 7 records, the same at every member. Digest 2d35a2a8c8be0123\u{2026} (/swarm ledger shows it whole).");
+        assert_eq!(ledger_word(&line(LedgerStand::Sealed, false, 1, 1, "2d35")), "Ledger: sealed at 1 record, the same at every member. Digest 2d35 (/swarm ledger shows it whole).");
+        assert_eq!(ledger_word(&line(LedgerStand::Sealed, false, 7, 7, "")), "Ledger: sealed by the epoch's end. This machine's ledger database has not taken the seal yet.");
+        assert_eq!(ledger_word(&line(LedgerStand::NotClosed, false, 4, 2, "")), "Ledger: not closed. The epoch ended without a close, and each member keeps what it holds: 4 records at this machine.");
     }
 }

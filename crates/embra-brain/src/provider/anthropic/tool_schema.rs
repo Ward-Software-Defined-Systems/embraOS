@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn tools_snapshot_bytes_are_frozen() {
         let snapshot = snapshot();
-        assert_eq!(snapshot.len(), 125, "registered tool count moved");
+        assert_eq!(snapshot.len(), 127, "registered tool count moved");
 
         let canonical = serde_json::to_string(&serde_json::Value::Array(snapshot.clone()))
             .expect("snapshot serializes");
@@ -152,7 +152,7 @@ mod tests {
             .collect();
         assert_eq!(
             sha256_hex(&canonical),
-            "4497f324b1745bec063f529c0d8ad9b900b339df84c848a5f9b20b9ea766fc23",
+            "a9677d512e7f155f4d8ff15f148a3c81fda41801af31fb67882750fc8f4f9781",
             "TOOL MANIFEST BYTES MOVED. Do not update the pinned hash unless \
              the tool surface was changed on purpose.\n---\n{}",
             per_tool.join("\n")

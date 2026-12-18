@@ -35,6 +35,9 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm expel <member> confirm [<reason>]   The leader removes a member.\n\
   /swarm void confirm [<note>]   End the epoch for every member. Without an epoch: end what is being formed.\n\
   /swarm dismiss             Put an ended epoch away.\n\
+  /swarm ledger              Where the epoch's ledger stands: its streams, each member's database, the ledgers this machine holds.\n\
+  /swarm ledger grant <machine> [<epoch>] [at <address>]   A machine this one was paired with may read a sealed ledger this machine holds: the epoch by the first digits of its id, or the one this instance is in.\n\
+  /swarm ledger fetch <machine> <epoch> [at <address>]     Read a sealed ledger that machine granted this one: the epoch by its id whole, as that machine's /swarm ledger shows it.\n\
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
   /swarm enrich [on|off]     Whether a swarm turn here is handed what this instance's memory holds of its work.\n\
   /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
@@ -78,6 +81,45 @@ pub(crate) enum Roll {
     At(u32),
 }
 
+/// What is asked of the epoch's ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ledger {
+    /// Where it stands.
+    Show,
+    /// A machine this one was paired with may read a sealed ledger this
+    /// machine holds: the epoch by the first digits of its id, or none for
+    /// the one this instance is in; `at` where the machine is reached when
+    /// it is not heard here.
+    Grant { machine: String, epoch: Option<String>, at: Option<String> },
+    /// A sealed ledger that machine granted this one is read from it: the
+    /// epoch by its id whole.
+    Fetch { machine: String, epoch: String, at: Option<String> },
+}
+
+/// What follows `grant` or `fetch`: the machine, the epoch when one is
+/// named, and where the machine is reached when that is said.
+fn shared(rest: &str) -> Result<(String, Option<String>, Option<String>), &'static str> {
+    let mut words = rest.split_whitespace();
+    let Some(machine) = words.next() else { return Err("it names the machine") };
+    let mut next = words.next();
+    let epoch = match next {
+        Some(word) if word != "at" => {
+            next = words.next();
+            Some(word.to_string())
+        }
+        _ => None,
+    };
+    let at = match next {
+        None => None,
+        Some("at") => match (words.next(), words.next()) {
+            (Some(address), None) => Some(address.to_string()),
+            _ => return Err("at takes one address after it"),
+        },
+        Some(_) => return Err("after the epoch comes at <address>, or nothing"),
+    };
+    Ok((machine.to_string(), epoch, at))
+}
+
 /// What the operator asks of the swarm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -111,6 +153,7 @@ pub(crate) enum Action {
     Expel { member: String, confirmed: bool, reason: String },
     Void { confirmed: bool, note: String },
     Dismiss,
+    Ledger(Ledger),
 }
 
 /// Why a line is no form of the command: the sentence, which the usage
@@ -240,6 +283,19 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
             Ok(Action::Void { confirmed, note: note.to_string() })
         }
         "dismiss" => alone(Action::Dismiss),
+        "ledger" => match word(rest) {
+            ("", _) => Ok(Action::Ledger(Ledger::Show)),
+            ("grant", rest) => match shared(rest) {
+                Ok((machine, epoch, at)) => Ok(Action::Ledger(Ledger::Grant { machine, epoch, at })),
+                Err(why) => not(format!("/swarm ledger grant <machine> [<epoch>] [at <address>]: {why}")),
+            },
+            ("fetch", rest) => match shared(rest) {
+                Ok((machine, Some(epoch), at)) => Ok(Action::Ledger(Ledger::Fetch { machine, epoch, at })),
+                Ok((_, None, _)) => not("/swarm ledger fetch <machine> <epoch> [at <address>]: it names the epoch by its id whole, as the granting machine's /swarm ledger shows it"),
+                Err(why) => not(format!("/swarm ledger fetch <machine> <epoch> [at <address>]: {why}")),
+            },
+            _ => not("/swarm ledger takes grant or fetch after it, or nothing"),
+        },
         other => not(format!("/swarm has no form \"{}\"", super::texts::shown(other, 40))),
     }
 }
@@ -398,6 +454,8 @@ pub(crate) enum Step {
     Expel { member: String, reason: String },
     /// This instance's own swarm turns pause, or go on.
     PauseHere(bool),
+    /// The epoch's ledger: shown, or a sealed one granted or fetched.
+    Ledger(Ledger),
 }
 
 /// A step, and whether an epoch that is over is put away before it: an
@@ -510,6 +568,9 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         },
 
         // Everything below asks the service, and there is one to ask.
+        // The ledger is the service's wherever the swarm stands: a machine
+        // in no epoch still holds the ledgers of the epochs it was in.
+        Action::Ledger(asked) => now(Step::Ledger(asked.clone())),
         Action::Open => match standing {
             Idle => ask(Control::Open(true)),
             Ended(_) => after_dismissal(Step::Ask(Control::Open(true))),
@@ -638,7 +699,8 @@ impl Action {
             | Action::Promote { .. }
             | Action::Expel { .. }
             | Action::Void { .. }
-            | Action::Dismiss => true,
+            | Action::Dismiss
+            | Action::Ledger(_) => true,
         }
     }
 
@@ -672,6 +734,9 @@ impl Action {
             Action::Expel { .. } => "expel",
             Action::Void { .. } => "void",
             Action::Dismiss => "dismiss",
+            Action::Ledger(Ledger::Show) => "ledger",
+            Action::Ledger(Ledger::Grant { .. }) => "ledger grant",
+            Action::Ledger(Ledger::Fetch { .. }) => "ledger fetch",
         }
     }
 }
@@ -737,9 +802,21 @@ mod tests {
             ("void confirm", Action::Void { confirmed: true, note: String::new() }),
             ("void confirm the goal changed", Action::Void { confirmed: true, note: s("the goal changed") }),
             ("dismiss", Action::Dismiss),
+            ("ledger", Action::Ledger(Ledger::Show)),
+            ("ledger grant boreas", Action::Ledger(Ledger::Grant { machine: s("boreas"), epoch: None, at: None })),
+            ("ledger grant boreas 3f9a1c", Action::Ledger(Ledger::Grant { machine: s("boreas"), epoch: Some(s("3f9a1c")), at: None })),
+            ("ledger grant boreas at 192.0.2.20", Action::Ledger(Ledger::Grant { machine: s("boreas"), epoch: None, at: Some(s("192.0.2.20")) })),
+            ("ledger  grant  boreas  3f9a1c  at  [2001:db8::7]:3447", Action::Ledger(Ledger::Grant { machine: s("boreas"), epoch: Some(s("3f9a1c")), at: Some(s("[2001:db8::7]:3447")) })),
+            ("ledger fetch atlas 3f9a1c2e77b00102030405060708090a", Action::Ledger(Ledger::Fetch { machine: s("atlas"), epoch: s("3f9a1c2e77b00102030405060708090a"), at: None })),
+            ("ledger fetch atlas 3f9a1c2e77b00102030405060708090a at 192.0.2.10", Action::Ledger(Ledger::Fetch { machine: s("atlas"), epoch: s("3f9a1c2e77b00102030405060708090a"), at: Some(s("192.0.2.10")) })),
         ];
         for (line, action) in table {
             assert_eq!(parse(line), Ok(action), "/swarm {line}");
+        }
+        // Each asks the service, and a refusal names the form by its words.
+        for (line, word) in [("ledger", "ledger"), ("ledger grant boreas", "ledger grant"), ("ledger fetch atlas 3f9a1c2e77b00102030405060708090a", "ledger fetch")] {
+            let action = parse(line).unwrap();
+            assert!(action.asks_the_service() && action.word() == word, "/swarm {line}");
         }
     }
 
@@ -775,6 +852,14 @@ mod tests {
             ("accept anyway", "/swarm accept takes confirm or unjudged after it, or nothing"),
             ("promote boreas", "/swarm promote takes confirm after it, or nothing: it is typed at the member that takes the lead"),
             ("expel", "/swarm expel takes the member's name: /swarm expel boreas confirm"),
+            ("ledger seal", "/swarm ledger takes grant or fetch after it, or nothing"),
+            ("ledger grant", "/swarm ledger grant <machine> [<epoch>] [at <address>]: it names the machine"),
+            ("ledger grant boreas 3f9a now", "/swarm ledger grant <machine> [<epoch>] [at <address>]: after the epoch comes at <address>, or nothing"),
+            ("ledger grant boreas at", "/swarm ledger grant <machine> [<epoch>] [at <address>]: at takes one address after it"),
+            ("ledger grant boreas at 192.0.2.20 too", "/swarm ledger grant <machine> [<epoch>] [at <address>]: at takes one address after it"),
+            ("ledger fetch", "/swarm ledger fetch <machine> <epoch> [at <address>]: it names the machine"),
+            ("ledger fetch atlas", "/swarm ledger fetch <machine> <epoch> [at <address>]: it names the epoch by its id whole, as the granting machine's /swarm ledger shows it"),
+            ("ledger fetch atlas at 192.0.2.10", "/swarm ledger fetch <machine> <epoch> [at <address>]: it names the epoch by its id whole, as the granting machine's /swarm ledger shows it"),
         ];
         for (line, why) in table {
             assert_eq!(parse(line), Err(NotAForm(why.to_string())), "/swarm {line}");
@@ -1129,7 +1214,7 @@ mod tests {
     /// does not take.
     #[test]
     fn the_usage_names_every_form_and_no_other() {
-        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "tools", "enrich", "judge", "roll"];
+        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "ledger", "tools", "enrich", "judge", "roll"];
         let mut named: Vec<String> = Vec::new();
         for line in USAGE.lines() {
             let line = line.trim_start();

@@ -816,6 +816,29 @@ pub enum Said {
     /// The epoch's seal is in this machine's own database, or in a
     /// member's: what it says of the epoch's end.
     Sealed(LedgerStatement),
+    /// How much this machine's database holds of the epoch's ledger: said
+    /// when it moved, for the epoch's line.
+    Counted(Counts),
+}
+
+/// How much this machine's database holds of the epoch's ledger.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Its records, the service's own among them: every stream's last.
+    pub records: u64,
+    /// How many of them a majority of the members in effect holds.
+    pub settled: u64,
+    /// The seal's digest, once the database took the seal.
+    pub digest: String,
+}
+
+/// What `replica` holds of a ledger whose members tell `told`.
+pub fn counted(replica: &Replica, told: &[Vec<Head>], majority: usize) -> Counts {
+    Counts {
+        records: replica.streams.iter().map(|head| head.oseq).sum(),
+        settled: replica.streams.iter().map(|head| settled_upto(told, &head.origin, majority).min(head.oseq)).sum(),
+        digest: replica.sealed.as_ref().map(|seal| seal.digest.clone()).unwrap_or_default(),
+    }
 }
 
 /// The task's state.
@@ -842,6 +865,9 @@ pub struct Worker<D: Db> {
     /// that are sealed here as the holder sealed them.
     fetched: Option<Vec<String>>,
     fetched_sealed: Vec<String>,
+    /// What the loop was last told this machine holds of the epoch's
+    /// ledger.
+    counted: Option<Counts>,
 }
 
 impl<D: Db> Worker<D> {
@@ -862,6 +888,7 @@ impl<D: Db> Worker<D> {
             streams: HashMap::new(),
             fetched: None,
             fetched_sealed: Vec::new(),
+            counted: None,
         }
     }
 
@@ -892,6 +919,7 @@ impl<D: Db> Worker<D> {
                     self.charter_written = false;
                     self.replica = None;
                     self.streams.clear();
+                    self.counted = None;
                 }
                 self.epoch = epoch;
             }
@@ -1052,6 +1080,14 @@ impl<D: Db> Worker<D> {
         }
         let seen = seen_of(epoch.me, &epoch.machines, &collection, self.replica.as_ref(), &self.peers);
         let _ = self.out.send(Said::Seen(seen)).await;
+        // How much is held and settled, for the epoch's line: said when it moved.
+        if let Some(replica) = &self.replica {
+            let counts = counted(replica, &self.told(&epoch, &collection), majority(&epoch));
+            if self.counted.as_ref() != Some(&counts) {
+                self.counted = Some(counts.clone());
+                let _ = self.out.send(Said::Counted(counts)).await;
+            }
+        }
     }
 
     async fn reconcile(&mut self, epoch: &Epoch, collection: &str) -> Result<(), Fault> {
@@ -1888,6 +1924,20 @@ mod tests {
         assert_eq!([settled_upto(&told, &one, 2), settled_upto(&told, &two, 2), settled_upto(&told, &[7; NAME_LEN], 2)], [3, 6, 0]);
         assert_eq!([settled_upto(&told, &one, 3), settled_upto(&told, &two, 3), settled_upto(&told, &one, 1), settled_upto(&told, &one, 4)], [2, 0, 3, 0], "all three, the first alone, and more members than tell");
         assert_eq!(settled_upto(&told, &one, 0), 0);
+
+        // What the epoch's line is told of it: every record this machine's
+        // database holds, how many of them a majority holds (never more of
+        // a stream than is held here), and the digest of a seal that is
+        // taken, not of one that waits.
+        assert_eq!(counted(&own, &told, 2), Counts { records: 11, settled: 9, digest: String::new() }, "3 and 8 held; 3 and 6 settled; its seal waits");
+        let waits = Replica { sealing: Some(Seal { heads: vec![head(2, 8)], digest: "w1w1".to_string(), ..Seal::default() }), ..own.clone() };
+        assert_eq!(counted(&waits, &told, 2).digest, "", "a seal that waits has no digest the line says");
+        assert_eq!(counted(&own, &told, 3), Counts { records: 11, settled: 2, digest: String::new() });
+        let ahead = [vec![head(1, 9)], vec![head(1, 9)], vec![head(1, 9)]];
+        assert_eq!(counted(&own, &ahead, 2).settled, 3, "the others tell more of a stream than is held here: what is held of it is settled");
+        let sealed = Replica { sealing: None, sealed: Some(Seal { heads: vec![head(2, 8)], digest: "d1d1".to_string(), ..Seal::default() }), ..own.clone() };
+        assert_eq!(counted(&sealed, &told, 2).digest, "d1d1");
+        assert_eq!(counted(&Replica { streams: Vec::new(), ..own.clone() }, &told, 2), Counts::default());
     }
 
     #[test]
