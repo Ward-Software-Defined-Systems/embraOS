@@ -52,6 +52,19 @@ pub const FOUND_MAX: usize = 64;
 /// A machine that does not answer is called again this often, and one
 /// that was paired this often while something waits to be exchanged.
 const CALL_EVERY_MS: u64 = 2_000;
+
+/// How many times a pairing is begun for one invitation. A link that goes
+/// down before the two codes are compared begins the pairing again, with a
+/// new code. Someone between the two machines knows both codes of a
+/// pairing as soon as it is made (it is an end of both sessions), and ends
+/// each one in which they differ: begun without a count, the pairings came
+/// to one whose two codes agree, one chance in a million each.
+pub(crate) const PAIRINGS_MAX: u32 = 3;
+
+/// What an invitation ends with when its pairing was begun that often.
+fn paired_too_often() -> String {
+    format!("its pairing was begun {PAIRINGS_MAX} times and never finished: the link between the two machines does not hold, or someone sits between them")
+}
 const RECALL_EVERY_MS: u64 = 3_000;
 
 /// This machine, as it shows itself to the others.
@@ -397,6 +410,8 @@ struct Relation {
     since: Time,
     standing: Standing,
     pair: Pair,
+    /// How many pairings were begun for this invitation ([`PAIRINGS_MAX`]).
+    pairings: u32,
     answer: Option<Acceptance>,
     clearance: Option<Clearance>,
     why: String,
@@ -415,6 +430,7 @@ impl Relation {
             since: now,
             standing: Standing::Calling,
             pair: Pair::New,
+            pairings: 0,
             answer: None,
             clearance: None,
             why: String::new(),
@@ -990,21 +1006,35 @@ impl Lobby {
         let hello = self.hello(&invite_id, &epoch_name, leads);
         out.push(LobbyOut::LinkSend { link, frame: hello });
         if leads && standing == Standing::Calling {
-            let inviter = pairing::Inviter::new(self.entropy.as_mut());
-            let commit = inviter.commit(&self.links[&link].exporter);
-            out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairCommit(commit)) });
-            if let Some(relation) = self.relation_of_link(link) {
-                relation.standing = Standing::Pairing;
-                relation.pair = Pair::Committed(inviter);
-                relation.since = now;
-                out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
-            }
+            self.begin_pairing(now, link, &fp, out);
         } else if leads {
             self.send_what_is_owed(link, out);
         } else if let Some(own) = self.invited.as_ref().and_then(|invited| invited.own.clone()).or(answer) {
             // The invited side called back: its answer again, in case it
             // did not arrive.
             out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Acceptance(own)) });
+        }
+    }
+
+    /// The inviter begins a pairing on a link to a machine it invited and
+    /// is not paired with: its commitment, and the invitation stands as
+    /// pairing from now. Begun [`PAIRINGS_MAX`] times already, the
+    /// invitation is over instead.
+    fn begin_pairing(&mut self, now: Time, link: LinkId, fp: &KeyFp, out: &mut Vec<LobbyOut>) {
+        if self.relation_of_link(link).is_some_and(|relation| relation.pairings >= PAIRINGS_MAX) {
+            self.fail(fp, &paired_too_often(), out);
+            return;
+        }
+        let Some(exporter) = self.links.get(&link).map(|candidate| candidate.exporter.clone()) else { return };
+        let inviter = pairing::Inviter::new(self.entropy.as_mut());
+        let commit = inviter.commit(&exporter);
+        out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairCommit(commit)) });
+        if let Some(relation) = self.relation_of_link(link) {
+            relation.standing = Standing::Pairing;
+            relation.pair = Pair::Committed(inviter);
+            relation.pairings += 1;
+            relation.since = now;
+            out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
         }
     }
 
@@ -1047,9 +1077,22 @@ impl Lobby {
                 if invited.inviter.link != Some(link) || !matches!(invited.inviter.pair, Pair::New) {
                     return;
                 }
+                // The invited side counts too: whoever calls it begins the pairings.
+                if invited.inviter.pairings >= PAIRINGS_MAX {
+                    self.drop_invitation(&paired_too_often(), out);
+                    return;
+                }
                 match pairing::Invited::answer(&commit, self.entropy.as_mut()) {
                     Ok((part, nonce)) => {
+                        invited.inviter.pairings += 1;
                         invited.inviter.pair = Pair::Answered(part);
+                        // It stands as pairing again, as at the invitation's
+                        // first: a link that goes down then begins the
+                        // pairing anew here too. Left as calling, this side
+                        // kept the pairing that had ended, and answered no
+                        // later commitment.
+                        invited.inviter.standing = Standing::Pairing;
+                        invited.inviter.since = now;
                         out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::PairNonce(nonce)) });
                     }
                     Err(fault) => self.fail(&fp, &fault.to_string(), out),
@@ -1163,9 +1206,19 @@ impl Lobby {
                 relation.reach = its_reach;
             }
             let invite_id = relation.invite_id.clone();
+            let unpaired = relation.standing == Standing::Calling;
             let reply = self.hello(&invite_id, &epoch_name, true);
             out.push(LobbyOut::LinkSend { link, frame: reply });
-            self.send_what_is_owed(link, out);
+            // It called back before the two were paired (the link went
+            // down while the pairing ran, and its call came first): the
+            // pairing begins on this link. With nothing begun here the
+            // inviter held a link, called no more, and the invitation
+            // stood still until its time ran out.
+            if unpaired {
+                self.begin_pairing(now, link, &fp, out);
+            } else {
+                self.send_what_is_owed(link, out);
+            }
             return;
         }
 
@@ -2122,6 +2175,63 @@ mod tests {
         assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why == "the other machine revealed another number than the one it had committed to")));
         assert!(!room.events[1].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if !row.code.is_empty())), "no code was shown there");
         assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
+    }
+
+    /// A pairing is begun three times for an invitation and no more. A
+    /// link that goes down before the two codes are compared begins the
+    /// pairing again, with a new code. Someone between the two machines
+    /// knows both codes of a pairing as soon as it is made, and can end
+    /// each one in which they differ: nothing counted how often, so it
+    /// came to one in which they agree, and the two operators compared
+    /// that one (the second look at the swarm, 2026-12-17). After the
+    /// third pairing the invitation is over on both machines, and each
+    /// says why.
+    #[test]
+    fn a_pairing_is_begun_three_times_for_an_invitation_and_no_more() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        // The link goes down, and the inviter calls again: until a pairing stands, or the invitation is over.
+        fn down_and_called_again(room: &mut Room) {
+            room.cut(1);
+            for _ in 0..100 {
+                room.run(200);
+                if room.lobbies[0].phase() == LobbyPhase::Idle || room.lobbies[1].phase() == LobbyPhase::Idle || !room.row(0, 1).code.is_empty() {
+                    return;
+                }
+            }
+        }
+        let mut codes = vec![room.row(0, 1).code.clone()];
+        for _ in 1..PAIRINGS_MAX {
+            down_and_called_again(&mut room);
+            codes.push(room.row(0, 1).code.clone());
+        }
+        assert!(codes.iter().all(|code| !code.is_empty()) && codes.windows(2).all(|pair| pair[0] != pair[1]), "a code of its own each time: {codes:?}");
+        assert_eq!((room.row(0, 1).standing, room.row(1, 0).standing), (Standing::Pairing, Standing::Pairing), "the third pairing stands, and its code can be compared");
+
+        down_and_called_again(&mut room);
+        let said = "its pairing was begun 3 times and never finished: the link between the two machines does not hold, or someone sits between them";
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why == said)), "{:?}", room.events[0].last());
+        assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Idle, LobbyPhase::Idle), "the invitation is over on both machines");
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("its pairing was begun 3 times"))), "{:?}", room.events[1].last());
+        assert!(!room.lobbies[0].knows(&room_fp(1)) && !room.lobbies[1].knows(&room.lobbies[0].me()), "neither knows the other");
+
+        // The invited side counts by itself: an inviter that keeps no count is answered three times and no more.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        for _ in 0..PAIRINGS_MAX + 2 {
+            if let Some(draft) = &mut room.lobbies[0].draft {
+                draft.invited[0].pairings = 0;
+            }
+            down_and_called_again(&mut room);
+            if room.lobbies[1].phase() == LobbyPhase::Idle {
+                break;
+            }
+        }
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "the invited machine ended it");
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if *why == said)), "{:?}", room.events[1].last());
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why.contains("its pairing was begun 3 times"))), "and its inviter is told why: {:?}", room.events[0].last());
     }
 
     /// A soul that refuses declines: the machine is told and is no member.
