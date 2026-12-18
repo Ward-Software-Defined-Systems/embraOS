@@ -60,6 +60,28 @@ pub enum AppError {
     #[error("Invalid replication request: {0}")]
     InvalidReplication(String),
 
+    /// The collection is frozen: it takes no write of this database's own
+    /// until it is thawed.
+    #[error("Collection is frozen: {0}")]
+    CollectionFrozen(String),
+
+    /// The collection is sealed: it takes no change any more.
+    #[error("Collection is sealed: {0}")]
+    CollectionSealed(String),
+
+    /// The collection is append-only: a document of it is not replaced,
+    /// patched or deleted.
+    #[error("Collection is append-only: {0}")]
+    AppendOnly(String),
+
+    /// A page was read after a place that is no longer where the journal
+    /// of its source is read to here.
+    #[error("Checkpoint moved: {0}")]
+    CheckpointMoved(String),
+
+    #[error("Peer not found: {0}")]
+    PeerNotFound(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -84,6 +106,11 @@ impl AppError {
             AppError::ReplicationOff => (StatusCode::NOT_FOUND, "REPLICATION_OFF"),
             AppError::NotReplicated(_) => (StatusCode::NOT_FOUND, "NOT_REPLICATED"),
             AppError::InvalidReplication(_) => (StatusCode::BAD_REQUEST, "INVALID_REPLICATION"),
+            AppError::CollectionFrozen(_) => (StatusCode::CONFLICT, "COLLECTION_FROZEN"),
+            AppError::CollectionSealed(_) => (StatusCode::CONFLICT, "COLLECTION_SEALED"),
+            AppError::AppendOnly(_) => (StatusCode::CONFLICT, "APPEND_ONLY"),
+            AppError::CheckpointMoved(_) => (StatusCode::CONFLICT, "CHECKPOINT_MOVED"),
+            AppError::PeerNotFound(_) => (StatusCode::NOT_FOUND, "PEER_NOT_FOUND"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         }
     }

@@ -73,6 +73,12 @@ fn bench_config(tmp: &TempDir, port: u16) -> Config {
         bitmap_memory_mb: 0,
         no_bitmap: false,
         replication: false,
+        replication_bind: None,
+        replication_port: 8081,
+        replication_cert: None,
+        replication_key: None,
+        replication_client_cert: None,
+        replication_client_key: None,
     }
 }
 

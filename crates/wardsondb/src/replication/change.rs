@@ -29,6 +29,35 @@ const DOMAIN: &[u8] = b"wardsondb.change.v1\0";
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Origin(pub [u8; KEY_LEN]);
 
+/// The length of a journal's id.
+pub const JOURNAL_ID_LEN: usize = 16;
+
+/// A journal's id: random, made when a collection is enabled and again
+/// when its replica is given a new stream. A reader keeps it with the
+/// place it read a journal to, and reads from the start when it meets
+/// another one: a database that was brought back from a copy holds
+/// another journal under the same places.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct JournalId(pub [u8; JOURNAL_ID_LEN]);
+
+impl JournalId {
+    /// The id of a journal a reader was not told the id of.
+    pub const NONE: JournalId = JournalId([0; JOURNAL_ID_LEN]);
+
+    pub fn random() -> Result<JournalId, String> {
+        let mut id = [0u8; JOURNAL_ID_LEN];
+        aws_lc_rs::rand::fill(&mut id)
+            .map_err(|_| "the system gave no random bytes".to_string())?;
+        Ok(JournalId(id))
+    }
+}
+
+impl Default for JournalId {
+    fn default() -> Self {
+        JournalId::NONE
+    }
+}
+
 /// A change's hash.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Hash(pub [u8; KEY_LEN]);
@@ -394,6 +423,7 @@ macro_rules! hex_in_json {
 }
 
 hex_in_json!(Origin, KEY_LEN, "a stream's name");
+hex_in_json!(JournalId, JOURNAL_ID_LEN, "a journal's id");
 hex_in_json!(Hash, KEY_LEN, "a hash");
 hex_in_json!(Signature, SIG_LEN, "a signature");
 

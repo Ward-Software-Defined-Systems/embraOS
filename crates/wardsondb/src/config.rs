@@ -130,6 +130,36 @@ pub struct Config {
     /// collection that was replicated before takes no write.
     #[arg(long, default_value_t = false)]
     pub replication: bool,
+
+    /// Address the replication port listens on: where this database
+    /// serves its journals to its peers. Without it there is no such
+    /// port, and the database is read by none.
+    #[arg(long, requires_all = ["replication", "replication_cert", "replication_key"])]
+    pub replication_bind: Option<String>,
+
+    /// Port of the replication port
+    #[arg(long, default_value = "8081")]
+    pub replication_port: u16,
+
+    /// Path to the PEM certificate this database shows on the replication
+    /// port and to the peers it reads from. Without it nothing is read
+    /// from a peer.
+    #[arg(long, requires_all = ["replication", "replication_key"])]
+    pub replication_cert: Option<String>,
+
+    /// Path to the PEM private key of that certificate
+    #[arg(long, requires_all = ["replication", "replication_cert"])]
+    pub replication_key: Option<String>,
+
+    /// Path to the PEM certificate this database shows to the peers it
+    /// reads from, where that is another one than the replication port's.
+    /// Without it the pullers show `--replication-cert`.
+    #[arg(long, requires_all = ["replication", "replication_client_key"])]
+    pub replication_client_cert: Option<String>,
+
+    /// Path to the PEM private key of that certificate
+    #[arg(long, requires_all = ["replication", "replication_client_cert"])]
+    pub replication_client_key: Option<String>,
 }
 
 #[cfg(test)]
@@ -154,6 +184,60 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.bind, "127.0.0.1");
         assert_eq!(cfg.port, 8090);
+    }
+
+    #[test]
+    fn the_replication_port_needs_replication_and_a_certificate_with_its_key() {
+        let parse = |more: &[&str]| {
+            let base = ["wardsondb", "--storage-engine", "fjall"];
+            Config::try_parse_from(base.iter().chain(more).copied())
+        };
+        let cert = ["--replication-cert", "c.pem"];
+        let key = ["--replication-key", "k.pem"];
+        let bind = ["--replication-bind", "192.0.2.7"];
+        let args = |parts: &[&[&'static str]]| -> Vec<&'static str> { parts.concat() };
+
+        let cfg = parse(&args(&[&["--replication"], &bind, &cert, &key])).unwrap();
+        assert_eq!(cfg.replication_bind.as_deref(), Some("192.0.2.7"));
+        assert_eq!(cfg.replication_port, 8081);
+        assert_eq!(cfg.replication_cert.as_deref(), Some("c.pem"));
+        assert_eq!(cfg.replication_key.as_deref(), Some("k.pem"));
+        // A certificate and its key without the port: the database reads
+        // its peers and is read by none.
+        let cfg = parse(&args(&[&["--replication"], &cert, &key])).unwrap();
+        assert_eq!(cfg.replication_bind, None);
+        // The pullers' own certificate, with or without the port's.
+        let client = ["--replication-client-cert", "p.pem"];
+        let client_key = ["--replication-client-key", "q.pem"];
+        let cfg = parse(&args(&[&["--replication"], &client, &client_key])).unwrap();
+        assert_eq!(cfg.replication_client_cert.as_deref(), Some("p.pem"));
+        assert_eq!(cfg.replication_client_key.as_deref(), Some("q.pem"));
+        assert_eq!(cfg.replication_cert, None);
+        parse(&args(&[
+            &["--replication"],
+            &bind,
+            &cert,
+            &key,
+            &client,
+            &client_key,
+        ]))
+        .unwrap();
+        // Each without what it needs.
+        for incomplete in [
+            args(&[&["--replication"], &client]),
+            args(&[&["--replication"], &client_key]),
+            args(&[&client, &client_key]),
+            args(&[&["--replication"], &bind, &client, &client_key]),
+            args(&[&bind, &cert, &key]),
+            args(&[&["--replication"], &bind, &key]),
+            args(&[&["--replication"], &bind, &cert]),
+            args(&[&["--replication"], &bind]),
+            args(&[&["--replication"], &cert]),
+            args(&[&["--replication"], &key]),
+            args(&[&cert, &key]),
+        ] {
+            assert!(parse(&incomplete).is_err(), "{incomplete:?}");
+        }
     }
 
     #[test]

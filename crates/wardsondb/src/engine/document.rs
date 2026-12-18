@@ -76,6 +76,26 @@ fn validate_custom_id(value: &Value) -> Result<String, AppError> {
     Ok(s.clone())
 }
 
+/// A generated id: a UUIDv7, after the stream's name in an append-only
+/// replicated collection.
+fn generated_id(scope: Option<&str>) -> String {
+    match scope {
+        Some(scope) => format!("{scope}{}", Uuid::now_v7()),
+        None => Uuid::now_v7().to_string(),
+    }
+}
+
+/// What is wrong with a custom id in an append-only replicated collection,
+/// whose documents' ids begin with the stream that wrote them.
+fn scope_fault(scope: Option<&str>, id: &str) -> Option<String> {
+    let scope = scope?;
+    (!id.starts_with(scope)).then(|| {
+        format!(
+            "_id of a document of an append-only replicated collection begins with this replica's stream: {scope}"
+        )
+    })
+}
+
 /// The version a stored document of a replicated collection carries. Every
 /// document of one has it: the collection was enabled while it was empty.
 fn stored_version(id: &str, doc: &Value) -> Result<Version, AppError> {
@@ -122,6 +142,11 @@ impl Storage {
         // Resolved once — the custom-id duplicate check and the write below
         // share it instead of re-deriving the handle per use.
         let docs_partition = self.get_docs_partition(collection)?;
+        // In an append-only replicated collection a document's id begins
+        // with the stream that wrote it.
+        let scope = replicated
+            .as_ref()
+            .and_then(|replicated| replicated.own_scope());
 
         // Determine ID: use custom _id if provided, otherwise generate UUIDv7.
         // A custom id holds its shard from the duplicate check to the commit:
@@ -130,6 +155,9 @@ impl Storage {
         // UUIDv7 collides with nothing, so it takes no shard.
         let (id, _shard) = if let Some(raw_id) = obj.remove("_id") {
             let custom_id = validate_custom_id(&raw_id)?;
+            if let Some(fault) = scope_fault(scope.as_deref(), &custom_id) {
+                return Err(AppError::InvalidDocument(fault));
+            }
             let shard = self.lock_document(collection, &custom_id);
             if self
                 .engine
@@ -142,7 +170,7 @@ impl Storage {
             }
             (custom_id, Some(shard))
         } else {
-            (Uuid::now_v7().to_string(), None)
+            (generated_id(scope.as_deref()), None)
         };
 
         let now = Utc::now().to_rfc3339();
@@ -162,7 +190,7 @@ impl Storage {
                     Some(_) => replicated.tomb(self, &id)?,
                     None => None,
                 };
-                let mut journal = replicated.write();
+                let mut journal = replicated.local_write()?;
                 let bytes =
                     journal.local_put(&mut batch, &id, &mut doc, deleted, deleted.is_some())?;
                 (bytes, Some(journal))
@@ -270,7 +298,7 @@ impl Storage {
         let (bytes, journal) = match &replicated {
             Some(replicated) => {
                 let base = stored_version(id, &existing_doc)?;
-                let mut journal = replicated.write();
+                let mut journal = replicated.local_rewrite()?;
                 let bytes = journal.local_put(&mut batch, id, &mut doc, Some(base), false)?;
                 (bytes, Some(journal))
             }
@@ -327,7 +355,7 @@ impl Storage {
         let journal = match &replicated {
             Some(replicated) => {
                 let base = stored_version(id, &existing_doc)?;
-                let mut journal = replicated.write();
+                let mut journal = replicated.local_rewrite()?;
                 journal.local_delete(&mut batch, id, base)?;
                 Some(journal)
             }
@@ -364,6 +392,9 @@ impl Storage {
         let replicated = self.journal_of(collection)?;
 
         let docs_partition = self.get_docs_partition(collection)?;
+        let scope = replicated
+            .as_ref()
+            .and_then(|replicated| replicated.own_scope());
         // (document index, message): reported in document order whichever
         // pass found the fault.
         let mut errors: Vec<(usize, String)> = Vec::new();
@@ -386,6 +417,10 @@ impl Storage {
             let (id, custom) = if let Some(raw_id) = obj.remove("_id") {
                 match validate_custom_id(&raw_id) {
                     Ok(custom_id) => {
+                        if let Some(fault) = scope_fault(scope.as_deref(), &custom_id) {
+                            errors.push((i, format!("Document {i}: {fault}")));
+                            continue;
+                        }
                         // Check for intra-batch duplicate
                         if seen_ids.contains(&custom_id) {
                             errors.push((
@@ -402,7 +437,7 @@ impl Storage {
                     }
                 }
             } else {
-                (Uuid::now_v7().to_string(), false)
+                (generated_id(scope.as_deref()), false)
             };
 
             let now = Utc::now().to_rfc3339();
@@ -492,7 +527,7 @@ impl Storage {
                         None
                     });
                 }
-                let mut writer = replicated.write();
+                let mut writer = replicated.local_write()?;
                 let mut too_large: HashSet<usize> = HashSet::new();
                 for ((i, id, bytes, doc, _), deleted) in to_write.iter_mut().zip(deleted) {
                     match writer.local_put(&mut batch, id, doc, deleted, deleted.is_some()) {
@@ -594,7 +629,10 @@ impl Storage {
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let mut batch = self.write_batch();
-            let mut journal = replicated.as_ref().map(|replicated| replicated.write());
+            let mut journal = match &replicated {
+                Some(replicated) => Some(replicated.local_rewrite()?),
+                None => None,
+            };
             let mut removed: Vec<(&str, Value)> = Vec::new();
             for id in chunk {
                 let Some(bytes) = self.engine.get(&docs_partition, id.as_bytes())? else {
@@ -671,7 +709,10 @@ impl Storage {
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let mut batch = self.write_batch();
-            let mut journal = replicated.as_ref().map(|replicated| replicated.write());
+            let mut journal = match &replicated {
+                Some(replicated) => Some(replicated.local_rewrite()?),
+                None => None,
+            };
             // (id, old_doc, new_doc) for the accelerator hooks after the commit
             let mut update_pairs: Vec<(&str, Value, Value)> = Vec::new();
 

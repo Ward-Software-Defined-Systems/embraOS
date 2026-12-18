@@ -98,6 +98,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         // Replication (404 without --replication)
         .route("/_replication", get(routes::replication::overview))
+        .route("/_replication/peers", get(routes::replication::peers))
+        .route(
+            "/_replication/peers/{name}",
+            get(routes::replication::peer)
+                .put(routes::replication::put_peer)
+                .delete(routes::replication::remove_peer),
+        )
         .route(
             "/{collection}/replication",
             get(routes::replication::status).put(routes::replication::enable),
@@ -113,6 +120,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/{collection}/replication/conflicts",
             get(routes::replication::conflicts),
+        )
+        .route(
+            "/{collection}/replication/freeze",
+            post(routes::replication::freeze),
+        )
+        .route(
+            "/{collection}/replication/thaw",
+            post(routes::replication::thaw),
+        )
+        .route(
+            "/{collection}/replication/seal",
+            post(routes::replication::seal),
+        )
+        .route(
+            "/{collection}/replication/rotate",
+            post(routes::replication::rotate),
+        )
+        .route(
+            "/{collection}/replication/discarded",
+            get(routes::replication::discarded),
         )
         .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::middleware::from_fn(request_logger))

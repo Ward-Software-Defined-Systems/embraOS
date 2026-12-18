@@ -102,15 +102,22 @@ async fn main() {
     // Replication is off unless asked for. A collection that was replicated
     // under an earlier start is then read as before and takes no write.
     storage.replication.set_on(config.replication);
-    let replicated = storage.replication.names();
-    if config.replication {
-        info!(collections = replicated.len(), "Replication enabled");
-    } else if !replicated.is_empty() {
-        warn!(
-            collections = ?replicated,
-            "Replicated collections take no write: the server was started without --replication"
-        );
-    }
+    // What this database shows its peers: read before anything is served,
+    // so that a file that does not read stops the start. The pullers show
+    // the port's certificate unless they were given one of their own.
+    let identity_at = |cert: &Option<String>, key: &Option<String>| match (cert, key) {
+        (Some(cert), Some(key)) => Some(Arc::new(
+            replication::peers::Identity::load(Path::new(cert), Path::new(key))
+                .expect("Failed to load a replication certificate and its key"),
+        )),
+        _ => None,
+    };
+    let port_identity = identity_at(&config.replication_cert, &config.replication_key);
+    let pullers_identity = identity_at(
+        &config.replication_client_cert,
+        &config.replication_client_key,
+    )
+    .or_else(|| port_identity.clone());
 
     // Configure scan accelerator
     if !config.no_bitmap {
@@ -254,6 +261,21 @@ async fn main() {
         });
     }
 
+    // Replication between databases: the pullers read the peers' journals,
+    // and the replication port serves this database's to them.
+    if let Some(identity) = pullers_identity {
+        replication::puller::spawn(state.clone(), identity);
+    }
+    if let (Some(identity), Some(bind)) = (&port_identity, &config.replication_bind) {
+        let address = replication_address(bind, config.replication_port);
+        let listener = tokio::net::TcpListener::bind(&address)
+            .await
+            .expect("Failed to bind the replication port");
+        replication::listener::serve(state.clone(), identity, listener)
+            .expect("Failed to start the replication port");
+        info!(addr = %address, certificate = %identity.fingerprint, "Replication port listening");
+    }
+
     let app = build_router(state);
 
     let addr = format!("{}:{}", config.bind, config.port);
@@ -297,6 +319,15 @@ async fn main() {
             .expect("Failed to bind address");
 
         axum::serve(listener, app).await.expect("Server error");
+    }
+}
+
+/// The replication port's address: an IPv6 address is given with or
+/// without its brackets.
+fn replication_address(bind: &str, port: u16) -> String {
+    match bind.parse::<std::net::IpAddr>() {
+        Ok(address) => std::net::SocketAddr::new(address, port).to_string(),
+        Err(_) => format!("{bind}:{port}"),
     }
 }
 
@@ -618,5 +649,20 @@ mod tests {
         );
         assert!(params.not_after > rcgen::date_time_ymd(2027, 3, 9) || before.0 < 2026);
         assert_eq!(params.subject_alt_names.len(), 3);
+    }
+
+    #[test]
+    fn the_replication_ports_address_takes_an_ipv6_address_with_or_without_brackets() {
+        assert_eq!(replication_address("192.0.2.7", 8081), "192.0.2.7:8081");
+        assert_eq!(replication_address("::", 8081), "[::]:8081");
+        assert_eq!(
+            replication_address("2001:db8::7", 8081),
+            "[2001:db8::7]:8081"
+        );
+        assert_eq!(replication_address("[::]", 8081), "[::]:8081");
+        assert_eq!(
+            replication_address("replica-one.example", 3),
+            "replica-one.example:3"
+        );
     }
 }

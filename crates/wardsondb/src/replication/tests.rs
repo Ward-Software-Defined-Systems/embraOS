@@ -4,26 +4,31 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
+use crate::engine::backend::StorageBackend;
 use crate::engine::storage::{MemoryConfig, Storage};
 use crate::error::AppError;
 use crate::query::executor::execute_query;
 use crate::query::filter::parse_filter;
 use crate::query::parser::ParsedQuery;
 
-use super::apply::Outcome;
-use super::change::{Change, Draft, Hash, Op, StreamKey, Version};
+use super::apply::{Outcome, Read};
+use super::change::{Change, Draft, Hash, JournalId, Op, StreamKey, Version};
 use super::journal::{Offered, version_of_doc};
-use super::{Admit, Conflict};
+use super::seal::{SealedHead, digest_of};
+use super::{Admit, Conflict, StreamHead, Why};
 
 const C: &str = "ledger";
 
 /// The engines this build has.
 fn engines() -> Vec<&'static str> {
-    let built = |engine: &&str| match *engine {
-        "fjall" => cfg!(feature = "fjall"),
-        _ => cfg!(feature = "rocksdb"),
-    };
-    ["fjall", "rocksdb"].into_iter().filter(built).collect()
+    let mut engines = Vec::new();
+    if cfg!(feature = "fjall") {
+        engines.push("fjall");
+    }
+    if cfg!(feature = "rocksdb") {
+        engines.push("rocksdb");
+    }
+    engines
 }
 
 fn open_at(dir: &std::path::Path, engine: &str, on: bool) -> Storage {
@@ -38,7 +43,7 @@ fn replica(engine: &str) -> (tempfile::TempDir, Storage) {
     let tmp = tempfile::TempDir::new().unwrap();
     let storage = open_at(tmp.path(), engine, true);
     storage.create_collection(C).unwrap();
-    storage.enable_replication(C, Admit::All).unwrap();
+    storage.enable_replication(C, Admit::All, None).unwrap();
     (tmp, storage)
 }
 
@@ -48,10 +53,14 @@ fn all(storage: &Storage) -> Vec<Offered> {
         let after = out.last().map_or(0, |one: &Offered| one.lseq);
         let page = storage.changes_after(C, after, 3).unwrap();
         if page.changes.is_empty() {
-            assert_eq!(
-                page.head, after,
-                "the feed ends at the journal's last place on the disk"
-            );
+            // A seal leaves the places of what it set aside unused.
+            if page.sealed.is_none() {
+                assert_eq!(
+                    page.head, after,
+                    "the feed ends at the journal's last place on the disk"
+                );
+            }
+            assert!(page.head >= after);
             return out;
         }
         out.extend(page.changes);
@@ -354,7 +363,7 @@ fn a_change_over_another_version_is_a_conflict_that_is_recorded_and_kept() {
         let tmp = tempfile::TempDir::new().unwrap();
         let a = open_at(tmp.path(), engine, true);
         a.create_collection(C).unwrap();
-        a.enable_replication(C, Admit::All).unwrap();
+        a.enable_replication(C, Admit::All, None).unwrap();
         let (_tb, b) = replica(engine);
         a.insert_document(C, json!({"_id": "k", "v": "first"}))
             .unwrap();
@@ -397,7 +406,8 @@ fn a_change_over_another_version_is_a_conflict_that_is_recorded_and_kept() {
                 id: "k".into(),
                 change: at_b,
                 base: Some(first),
-                local: Some(at_a)
+                local: Some(at_a),
+                why: Why::Version,
             }]
         );
         let conflicts = b.replication_conflicts(C).unwrap();
@@ -674,7 +684,7 @@ fn a_gap_stops_a_second_history_ends_its_stream_and_a_forged_change_is_not_taken
         // A collection that admits listed streams takes those, and its own.
         let (_te, e) = replica(engine);
         let admitted = StreamKey::generate().unwrap();
-        e.enable_replication(C, Admit::Listed(BTreeSet::from([admitted.origin()])))
+        e.enable_replication(C, Admit::Listed(BTreeSet::from([admitted.origin()])), None)
             .unwrap();
         let theirs = put_of(&admitted, 1, Hash::NONE, "t", None, json!({}));
         let applied = e
@@ -723,7 +733,7 @@ fn a_database_that_is_opened_again_goes_on_where_its_journal_ended() {
             let a = open_at(tmp.path(), engine, true);
             a.create_collection(C).unwrap();
             a.create_collection("plain").unwrap();
-            a.enable_replication(C, Admit::All).unwrap();
+            a.enable_replication(C, Admit::All, None).unwrap();
             write_a_mix(&a);
             pull(&b, &a, "a");
             (a.replication_status(C).unwrap().origin, all(&a))
@@ -765,7 +775,7 @@ fn a_database_that_is_opened_again_goes_on_where_its_journal_ended() {
             a.changes_after(C, 0, 10).err(),
             a.apply_changes(C, None, Vec::new()).err(),
             a.replication_status(C).err(),
-            a.enable_replication("plain", Admit::All).err(),
+            a.enable_replication("plain", Admit::All, None).err(),
         ] {
             assert!(
                 matches!(refused, Some(AppError::ReplicationOff)),
@@ -787,7 +797,7 @@ fn replication_is_enabled_on_an_empty_collection_and_goes_with_it() {
         let tmp = tempfile::TempDir::new().unwrap();
         let storage = open_at(tmp.path(), engine, true);
         assert!(matches!(
-            storage.enable_replication(C, Admit::All),
+            storage.enable_replication(C, Admit::All, None),
             Err(AppError::CollectionNotFound(_))
         ));
         storage.create_collection(C).unwrap();
@@ -796,21 +806,21 @@ fn replication_is_enabled_on_an_empty_collection_and_goes_with_it() {
             Err(AppError::NotReplicated(_))
         ));
         storage.insert_document(C, json!({"_id": "there"})).unwrap();
-        let refused = storage.enable_replication(C, Admit::All).unwrap_err();
+        let refused = storage.enable_replication(C, Admit::All, None).unwrap_err();
         assert!(
             matches!(&refused, AppError::InvalidReplication(why) if why.contains("holds documents")),
             "{refused}"
         );
         storage.delete_document(C, "there").unwrap();
         storage.set_ttl(C, 7, "_created_at").unwrap();
-        let refused = storage.enable_replication(C, Admit::All).unwrap_err();
+        let refused = storage.enable_replication(C, Admit::All, None).unwrap_err();
         assert!(
             matches!(&refused, AppError::InvalidReplication(why) if why.contains("TTL")),
             "{refused}"
         );
         storage.delete_ttl(C).unwrap();
 
-        let first = storage.enable_replication(C, Admit::All).unwrap();
+        let first = storage.enable_replication(C, Admit::All, None).unwrap();
         assert_eq!(
             (first.journal, first.streams.len(), first.admit.clone()),
             (0, 0, Admit::All)
@@ -822,7 +832,7 @@ fn replication_is_enabled_on_an_empty_collection_and_goes_with_it() {
         );
         storage.insert_document(C, json!({"_id": "one"})).unwrap();
         // Enabled again: the stream is the one it was.
-        let again = storage.enable_replication(C, Admit::All).unwrap();
+        let again = storage.enable_replication(C, Admit::All, None).unwrap();
         assert_eq!((again.origin, again.journal), (first.origin, 1));
 
         storage.drop_collection(C).unwrap();
@@ -832,7 +842,7 @@ fn replication_is_enabled_on_an_empty_collection_and_goes_with_it() {
             storage.replication_status(C),
             Err(AppError::NotReplicated(_))
         ));
-        let anew = storage.enable_replication(C, Admit::All).unwrap();
+        let anew = storage.enable_replication(C, Admit::All, None).unwrap();
         assert_ne!(
             anew.origin, first.origin,
             "a collection made again has a stream of its own"
@@ -901,5 +911,1093 @@ fn writers_at_once_make_one_chain_in_the_order_of_their_commits() {
         let (_tb, b) = replica(engine);
         assert_eq!(pull(&b, &storage, "a").len(), 200);
         assert_eq!(docs(&b), docs(&storage));
+    }
+}
+
+/// Read `from`'s journal the way a puller does: each page after the
+/// checkpoint, applied under the place it was read after. The outcomes,
+/// in the feed's order.
+fn read_on(to: &Storage, from: &Storage, source: &str) -> Vec<Outcome> {
+    let mut outcomes = Vec::new();
+    for _ in 0..500 {
+        let pulls = to.replication_status(C).unwrap().pulls;
+        let (after, known) = pulls
+            .iter()
+            .find(|pull| pull.source == source)
+            .map_or((0, None), |pull| (pull.checkpoint, pull.journal_id));
+        let page = from.changes_after(C, after, 4).unwrap();
+        if known.is_some_and(|known| known != page.journal_id) || page.head < after {
+            to.reset_pull(C, source).unwrap();
+            continue;
+        }
+        let done = page.changes.is_empty() && page.head == after;
+        let applied = to
+            .apply_read(
+                C,
+                Read {
+                    source,
+                    after,
+                    journal_id: page.journal_id,
+                    head: page.head,
+                },
+                page.changes,
+            )
+            .unwrap();
+        assert_eq!(applied.stopped, None);
+        outcomes.extend(applied.outcomes);
+        if done {
+            return outcomes;
+        }
+    }
+    panic!("the checkpoint for {source} does not move: the same page is read again")
+}
+
+/// The stream's head a replica holds on its disk.
+fn head_of(storage: &Storage, origin: super::change::Origin) -> StreamHead {
+    let status = storage.replication_status(C).unwrap();
+    let stream = status
+        .streams
+        .iter()
+        .find(|stream| stream.origin == origin)
+        .expect("the stream is held");
+    StreamHead {
+        origin,
+        oseq: stream.oseq,
+        hash: stream.hash,
+    }
+}
+
+fn sealed_head(head: StreamHead) -> SealedHead {
+    SealedHead {
+        oseq: head.oseq,
+        hash: head.hash,
+    }
+}
+
+/// A frozen collection takes no write of its own, of any kind. It still
+/// takes what other replicas hold, and tells as held what it held when it
+/// was frozen; it is frozen after a restart, and thawed it is written
+/// again.
+#[test]
+fn a_frozen_collection_takes_no_write_of_its_own_and_tells_what_it_held_when_it_froze() {
+    for engine in engines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = open_at(tmp.path(), engine, true);
+        a.create_collection(C).unwrap();
+        let origin_a = a.enable_replication(C, Admit::All, None).unwrap().origin;
+        let (_tb, b) = replica(engine);
+        let origin_b = b.replication_status(C).unwrap().origin;
+        a.insert_document(C, json!({"_id": "one", "kind": "note"}))
+            .unwrap();
+        b.insert_document(C, json!({"_id": "theirs"})).unwrap();
+        let own = head_of(&a, origin_a);
+
+        let status = a.freeze_replication(C, "first pause").unwrap();
+        let frozen = status.frozen.expect("frozen");
+        assert_eq!(
+            (frozen.label.as_str(), &frozen.streams),
+            ("first pause", &vec![own])
+        );
+        assert!(status.sealing.is_none() && status.sealed.is_none());
+        let refused = |refused: Option<AppError>| {
+            assert!(
+                matches!(refused, Some(AppError::CollectionFrozen(_))),
+                "{refused:?}"
+            )
+        };
+        let note = parse_filter(&json!({"kind": "note"})).unwrap();
+        refused(a.insert_document(C, json!({"n": 1})).err());
+        refused(a.replace_document(C, "one", json!({"n": 1})).err());
+        refused(a.partial_update_document(C, "one", json!({"n": 1})).err());
+        refused(a.delete_document(C, "one").err());
+        refused(a.bulk_insert_documents(C, vec![json!({"n": 1})]).err());
+        refused(a.delete_by_query(C, &note).err());
+        refused(
+            a.update_by_query(C, &note, &json!({"$set": {"n": 1}}))
+                .err(),
+        );
+        assert_eq!(a.replication_status(C).unwrap().journal, 1);
+
+        // It takes what another replica holds, and does not tell it as
+        // held: the heads it tells are the ones it was frozen at.
+        assert_eq!(read_on(&a, &b, "b"), [Outcome::Applied]);
+        assert!(a.get_document(C, "theirs").is_ok());
+        let page = a.changes_after(C, 0, 10).unwrap();
+        assert_eq!(
+            (page.frozen.as_deref(), &page.streams, page.changes.len()),
+            (Some("first pause"), &vec![own], 2)
+        );
+        let theirs = head_of(&a, origin_b);
+        assert_eq!(theirs.oseq, 1, "its status says what is on its disk");
+
+        // The same label again changes nothing; another freezes it anew,
+        // at what it holds now.
+        let again = a.freeze_replication(C, "first pause").unwrap();
+        assert_eq!(again.frozen.as_ref(), Some(&frozen));
+        let anew = a
+            .freeze_replication(C, "second pause")
+            .unwrap()
+            .frozen
+            .unwrap();
+        let mut both = vec![own, theirs];
+        both.sort_by_key(|stream| stream.origin);
+        assert_eq!(
+            (anew.label.as_str(), &anew.streams),
+            ("second pause", &both)
+        );
+        let long = "x".repeat(257);
+        for label in [long.as_str(), "a\nb"] {
+            assert!(matches!(
+                a.freeze_replication(C, label),
+                Err(AppError::InvalidReplication(_))
+            ));
+        }
+
+        drop(a);
+        let a = open_at(tmp.path(), engine, true);
+        assert_eq!(a.replication_status(C).unwrap().frozen, Some(anew));
+        refused(a.insert_document(C, json!({"n": 1})).err());
+        let thawed = a.thaw_replication(C).unwrap();
+        assert!(thawed.frozen.is_none());
+        a.insert_document(C, json!({"n": 1})).unwrap();
+        let page = a.changes_after(C, 0, 10).unwrap();
+        assert_eq!(page.frozen, None);
+        assert_eq!(
+            page.streams.iter().map(|stream| stream.oseq).sum::<u64>(),
+            3,
+            "thawed, it tells what is on its disk"
+        );
+    }
+}
+
+/// A seal names each stream's last change. A replica that holds them all
+/// seals at once: what it holds past them is taken back out of its
+/// documents, newest first, and set aside. One that holds less waits,
+/// takes the changes the seal names and no other, and is sealed by the
+/// apply that brings the last. Replicas that sealed with one seal hold
+/// the same documents and show one digest, and a sealed collection takes
+/// nothing more.
+#[test]
+fn a_seal_takes_back_what_lies_past_its_heads_and_sets_it_aside() {
+    use std::collections::BTreeMap;
+    for engine in engines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = open_at(tmp.path(), engine, true);
+        a.create_collection(C).unwrap();
+        a.enable_replication(C, Admit::All, None).unwrap();
+        let (_tb, b) = replica(engine);
+        let (_tc, c) = replica(engine);
+        for storage in [&a, &b, &c] {
+            storage
+                .create_index(C, "by_kind", &["kind".to_string()])
+                .unwrap();
+        }
+        // What every replica holds.
+        a.insert_document(C, json!({"_id": "a1", "kind": "note", "v": 1}))
+            .unwrap();
+        a.insert_document(C, json!({"_id": "a2", "kind": "note", "v": 1}))
+            .unwrap();
+        a.insert_document(C, json!({"_id": "a3", "kind": "task", "v": 1}))
+            .unwrap();
+        pull(&b, &a, "a");
+        b.insert_document(C, json!({"_id": "b1", "kind": "note"}))
+            .unwrap();
+        b.partial_update_document(C, "a3", json!({"v": 2})).unwrap();
+        pull(&a, &b, "b");
+        pull(&c, &a, "a");
+        assert_eq!(docs(&a), docs(&b));
+        assert_eq!(docs(&a), docs(&c));
+        let at_the_heads = docs(&a);
+        let (origin_a, origin_b) = (
+            a.replication_status(C).unwrap().origin,
+            b.replication_status(C).unwrap().origin,
+        );
+        let heads = BTreeMap::from([
+            (origin_a, sealed_head(head_of(&a, origin_a))),
+            (origin_b, sealed_head(head_of(&b, origin_b))),
+        ]);
+        let statement = json!({"why": "the work is done", "by": "the first"});
+
+        // What lies past them, at the second replica alone: a new
+        // document, a change of one of the first's, a deletion, and a
+        // document made and changed.
+        b.insert_document(C, json!({"_id": "late", "kind": "note"}))
+            .unwrap();
+        b.partial_update_document(C, "a1", json!({"v": "late"}))
+            .unwrap();
+        b.delete_document(C, "a2").unwrap();
+        b.insert_document(C, json!({"_id": "twice", "kind": "task"}))
+            .unwrap();
+        b.partial_update_document(C, "twice", json!({"v": 2}))
+            .unwrap();
+        // And at the first, a change of its own past its head, and one of
+        // the second's that it took and could not apply.
+        a.partial_update_document(C, "a1", json!({"v": "the first's"}))
+            .unwrap();
+        let of_b = |oseq: u64| -> Vec<Offered> {
+            all(&b)
+                .into_iter()
+                .filter(|one| one.change.origin == origin_b && one.change.oseq == oseq)
+                .collect()
+        };
+        assert_eq!(
+            a.apply_changes(C, None, [of_b(3), of_b(4)].concat())
+                .unwrap()
+                .outcomes,
+            [Outcome::Applied, Outcome::Conflict]
+        );
+        assert_eq!(a.replication_status(C).unwrap().conflicts, 1);
+        let journal_of_a = a.replication_status(C).unwrap().journal;
+
+        // A seal that names another history than the one held is refused,
+        // and changes nothing; so is one that names no change.
+        let mut another = heads.clone();
+        another.get_mut(&origin_a).unwrap().hash = Hash([7; 32]);
+        let refused = a
+            .seal_replication(C, another, statement.clone())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, AppError::InvalidReplication(why) if why.contains("another change")),
+            "{refused}"
+        );
+        let mut none = heads.clone();
+        none.get_mut(&origin_a).unwrap().oseq = 0;
+        assert!(matches!(
+            a.seal_replication(C, none, statement.clone()),
+            Err(AppError::InvalidReplication(_))
+        ));
+        let untouched = a.replication_status(C).unwrap();
+        assert!(untouched.frozen.is_none() && untouched.sealing.is_none());
+
+        // Sealed: each holds what the heads name and nothing else.
+        for storage in [&a, &b, &c] {
+            let status = storage
+                .seal_replication(C, heads.clone(), statement.clone())
+                .unwrap();
+            let seal = status.sealed.expect("sealed");
+            assert_eq!(
+                (seal.digest, &seal.heads, &seal.statement),
+                (digest_of(C, &heads, &statement), &heads, &statement)
+            );
+            assert!(!seal.sealed_at.is_empty());
+            assert!(status.frozen.is_some() && status.sealing.is_none());
+            assert_eq!(status.streams.len(), 2);
+            for stream in &status.streams {
+                let sealed = &heads[&stream.origin];
+                assert_eq!((stream.oseq, stream.hash), (sealed.oseq, sealed.hash));
+            }
+            assert_eq!(
+                status.conflicts, 0,
+                "a conflict past the heads went with its change"
+            );
+            assert_eq!(docs(storage), at_the_heads, "{engine}");
+            assert_eq!(by_kind(storage, "note"), ["a1", "a2", "b1"]);
+            assert_eq!(by_kind(storage, "task"), ["a3"]);
+            assert_eq!(storage.collection_doc_count(C).unwrap(), 4);
+            assert_eq!(
+                all(storage).len(),
+                5,
+                "the journal holds the sealed changes"
+            );
+            // And nothing of what was set aside but the change itself.
+            let partition = storage.replication.get(C).unwrap().partition.clone();
+            let kept = |prefix: &[u8]| storage.engine.count_prefix(&partition, prefix).unwrap();
+            assert_eq!((kept(b"j"), kept(b"s"), kept(b"c")), (5, 5, 0));
+            // What it tells others it holds is the seal's.
+            let page = storage.changes_after(C, 0, 1).unwrap();
+            assert_eq!(
+                page.sealed.as_ref().map(|seal| seal.digest),
+                Some(seal.digest)
+            );
+            let told: Vec<(u64, Hash)> = page.streams.iter().map(|s| (s.oseq, s.hash)).collect();
+            let named: Vec<(u64, Hash)> = heads.values().map(|h| (h.oseq, h.hash)).collect();
+            assert_eq!(told, named);
+        }
+        // What was set aside is there to be read, in its order.
+        let aside = |storage: &Storage| -> Vec<(bool, u64)> {
+            storage
+                .replication_discarded(C)
+                .unwrap()
+                .iter()
+                .map(|one| (one.change.origin == origin_a, one.change.oseq))
+                .collect()
+        };
+        assert_eq!(
+            aside(&b),
+            [(false, 3), (false, 4), (false, 5), (false, 6), (false, 7)]
+        );
+        assert_eq!(aside(&a), [(true, 4), (false, 3), (false, 4)]);
+        assert!(aside(&c).is_empty());
+        assert_eq!(
+            (
+                a.replication_status(C).unwrap().discarded,
+                b.replication_status(C).unwrap().discarded
+            ),
+            (3, 5)
+        );
+
+        // A sealed collection takes nothing more, and its seal is the one
+        // it has.
+        let sealed = |refused: Option<AppError>| {
+            assert!(
+                matches!(refused, Some(AppError::CollectionSealed(_))),
+                "{refused:?}"
+            )
+        };
+        sealed(a.insert_document(C, json!({"n": 1})).err());
+        sealed(a.delete_document(C, "a1").err());
+        sealed(a.apply_changes(C, None, all(&b)).err());
+        sealed(a.thaw_replication(C).err());
+        sealed(a.rotate_replication(C).err());
+        sealed(
+            a.seal_replication(C, BTreeMap::new(), statement.clone())
+                .err(),
+        );
+        // The same seal again is the seal it has, and a freeze leaves it.
+        let again = a
+            .seal_replication(C, heads.clone(), statement.clone())
+            .unwrap();
+        assert_eq!(again.discarded, 3);
+        assert!(a.freeze_replication(C, "later").unwrap().sealed.is_some());
+
+        // A replica that holds less than the seal names waits for it. It
+        // is frozen, and takes the changes the seal names and no other.
+        let (_td, d) = replica(engine);
+        d.insert_document(C, json!({"_id": "mine", "kind": "note"}))
+            .unwrap();
+        let waiting = d
+            .seal_replication(C, heads.clone(), statement.clone())
+            .unwrap();
+        assert!(waiting.sealed.is_none() && waiting.frozen.is_some());
+        assert_eq!(
+            waiting.sealing.as_ref().map(|seal| seal.digest),
+            Some(digest_of(C, &heads, &statement))
+        );
+        assert!(matches!(
+            d.insert_document(C, json!({"n": 1})),
+            Err(AppError::CollectionFrozen(_))
+        ));
+        assert_eq!(d.changes_after(C, 0, 1).unwrap().sealed, None);
+        // It waits, frozen, after a restart too.
+        let waiting_dir = tempfile::TempDir::new().unwrap();
+        let k = open_at(waiting_dir.path(), engine, true);
+        k.create_collection(C).unwrap();
+        k.enable_replication(C, Admit::All, None).unwrap();
+        k.seal_replication(C, heads.clone(), statement.clone())
+            .unwrap();
+        drop(k);
+        let k = open_at(waiting_dir.path(), engine, true);
+        let kept = k.replication_status(C).unwrap();
+        assert!(kept.sealing.is_some() && kept.frozen.is_some() && kept.sealed.is_none());
+        assert!(matches!(
+            k.insert_document(C, json!({"n": 1})),
+            Err(AppError::CollectionFrozen(_))
+        ));
+        // A change past the seal, of a replica that did not seal yet.
+        let (_te, e) = replica(engine);
+        pull(&e, &c, "c");
+        e.insert_document(C, json!({"_id": "after the seal"}))
+            .unwrap();
+        let outside: Vec<Offered> = all(&e).into_iter().rev().take(1).collect();
+        assert_eq!(
+            d.apply_changes(C, None, outside).unwrap().outcomes,
+            [Outcome::Outside]
+        );
+        assert!(d.get_document(C, "after the seal").is_err());
+        // The seal's own changes, from a replica that sealed: the apply
+        // that brings the last of them seals.
+        let page = c.changes_after(C, 0, 1_000).unwrap();
+        let seal = page.sealed.clone().expect("the feed carries the seal");
+        let (first, rest) = page.changes.split_at(3);
+        d.apply_changes(C, Some("c"), first.to_vec()).unwrap();
+        assert!(d.replication_status(C).unwrap().sealed.is_none());
+        assert_eq!(
+            d.apply_changes(C, Some("c"), rest.to_vec())
+                .unwrap()
+                .outcomes,
+            vec![Outcome::Applied; 2]
+        );
+        let status = d.replication_status(C).unwrap();
+        assert_eq!(
+            (
+                status.sealed.map(|seal| seal.digest),
+                status.sealing,
+                status.discarded
+            ),
+            (Some(seal.digest), None, 1)
+        );
+        assert_eq!(docs(&d), at_the_heads);
+        assert_eq!(d.replication_discarded(C).unwrap()[0].change.id, "mine");
+
+        // A seal that waits is forgotten by a thaw, and replaced by
+        // another seal: what it passed by is then read again.
+        let (_tf, f) = replica(engine);
+        let (_tg, g) = replica(engine);
+        for n in 0..4 {
+            f.insert_document(C, json!({"_id": format!("f{n}")}))
+                .unwrap();
+        }
+        let origin_f = f.replication_status(C).unwrap().origin;
+        let as_far_as = |oseq: u64| {
+            let hash = all(&f)[oseq as usize - 1].change.hash;
+            BTreeMap::from([(origin_f, SealedHead { oseq, hash })])
+        };
+        // At the stream's fifth change, which is not written: g waits,
+        // takes the four, and passes another stream's change by.
+        let not_written = BTreeMap::from([(
+            origin_f,
+            SealedHead {
+                oseq: 5,
+                hash: Hash([1; 32]),
+            },
+        )]);
+        let waiting = g.seal_replication(C, not_written, json!(null)).unwrap();
+        assert!(waiting.sealing.is_some());
+        assert!(matches!(
+            g.rotate_replication(C),
+            Err(AppError::CollectionFrozen(_))
+        ));
+        assert_eq!(pull(&g, &f, "f"), vec![Outcome::Applied; 4]);
+        e.insert_document(C, json!({"_id": "of e"})).unwrap();
+        let passed = pull(&g, &e, "e");
+        assert!(!passed.is_empty() && passed.iter().all(|outcome| *outcome == Outcome::Outside));
+        assert_eq!(g.replication_status(C).unwrap().pulls.len(), 2);
+        let thawed = g.thaw_replication(C).unwrap();
+        assert!(thawed.sealing.is_none() && thawed.frozen.is_none());
+        assert!(thawed.pulls.is_empty(), "what was passed by is read again");
+        assert!(pull(&g, &e, "e").contains(&Outcome::Applied));
+        assert!(g.get_document(C, "of e").is_ok());
+        g.insert_document(C, json!({"n": 1})).unwrap();
+        // A thaw of a collection that waited for no seal keeps what was
+        // read.
+        g.freeze_replication(C, "a pause").unwrap();
+        assert_eq!(g.thaw_replication(C).unwrap().pulls.len(), 1);
+
+        // One seal in the place of another: the replica seals with the
+        // second, and takes what the first had passed by.
+        let (_th, h) = replica(engine);
+        let first = h.seal_replication(C, as_far_as(2), json!(2)).unwrap();
+        assert!(first.sealing.is_some());
+        let feed = all(&f);
+        h.apply_changes(C, Some("f"), feed[..1].to_vec()).unwrap();
+        assert_eq!(
+            h.apply_changes(C, Some("other"), feed[2..].to_vec())
+                .unwrap()
+                .outcomes,
+            [Outcome::Outside; 2]
+        );
+        let replaced = h.seal_replication(C, as_far_as(4), json!(4)).unwrap();
+        assert_eq!(replaced.sealing.map(|seal| seal.statement), Some(json!(4)));
+        assert!(replaced.pulls.is_empty());
+        assert_eq!(pull(&h, &f, "f")[1..], [Outcome::Applied; 3]);
+        let sealed_with = h.replication_status(C).unwrap().sealed.unwrap();
+        assert_eq!(sealed_with.statement, json!(4));
+        assert_eq!(docs(&h), docs(&f));
+        // The same seal again, while it waits, keeps what was read.
+        let (_ti, i) = replica(engine);
+        i.seal_replication(C, as_far_as(4), json!(4)).unwrap();
+        i.apply_changes(C, Some("f"), feed[..1].to_vec()).unwrap();
+        let again = i.seal_replication(C, as_far_as(4), json!(4)).unwrap();
+        assert_eq!(again.pulls.len(), 1);
+
+        // At the last number a seal names of a stream, the change it names
+        // is taken and another one is not.
+        let x = StreamKey::generate().unwrap();
+        let x1 = put_of(&x, 1, Hash::NONE, "x", None, json!({"v": 1}));
+        let x2 = put_of(&x, 2, x1.hash, "x", Some(x1.version()), json!({"v": 2}));
+        let not_x2 = put_of(&x, 2, x1.hash, "x", Some(x1.version()), json!({"v": 0}));
+        let (_tj, j) = replica(engine);
+        let named = BTreeMap::from([(
+            x.origin(),
+            SealedHead {
+                oseq: 2,
+                hash: x2.hash,
+            },
+        )]);
+        j.seal_replication(C, named, json!(null)).unwrap();
+        assert_eq!(
+            j.apply_changes(C, None, vec![offered(1, &x1), offered(2, &not_x2)])
+                .unwrap()
+                .outcomes,
+            [Outcome::Applied, Outcome::Outside]
+        );
+        assert!(j.replication_status(C).unwrap().sealed.is_none());
+        assert_eq!(
+            j.apply_changes(C, None, vec![offered(2, &x2)])
+                .unwrap()
+                .outcomes,
+            [Outcome::Applied]
+        );
+        assert!(j.replication_status(C).unwrap().sealed.is_some());
+        assert_eq!(j.get_document(C, "x").unwrap()["v"], 2);
+
+        // Sealed after a restart too, and the journal's last place is the
+        // one it had.
+        drop(a);
+        let a = open_at(tmp.path(), engine, true);
+        let status = a.replication_status(C).unwrap();
+        assert_eq!(
+            (
+                status.sealed.as_ref().map(|seal| seal.digest),
+                status.discarded,
+                status.journal,
+                status.conflicts
+            ),
+            (Some(seal.digest), 3, journal_of_a, 0)
+        );
+        assert_eq!(status.streams.len(), 2);
+        for stream in &status.streams {
+            let sealed = &heads[&stream.origin];
+            assert_eq!((stream.oseq, stream.hash), (sealed.oseq, sealed.hash));
+        }
+        assert_eq!(docs(&a), at_the_heads);
+        sealed(a.insert_document(C, json!({"n": 1})).err());
+
+        // The digest is of the collection, the heads and the statement.
+        let base = digest_of(C, &heads, &statement);
+        assert_eq!(
+            base,
+            digest_of(
+                C,
+                &heads,
+                &json!({"by": "the first", "why": "the work is done"})
+            ),
+            "whatever order the statement's keys are in"
+        );
+        // Each with what it is compared with at the same length: a
+        // digest that hashed the length alone would not tell them apart.
+        assert_ne!(base, digest_of("ledgex", &heads, &statement));
+        assert_ne!(
+            base,
+            digest_of(
+                C,
+                &heads,
+                &json!({"why": "the work is dona", "by": "the first"})
+            )
+        );
+        let mut of_another = heads.clone();
+        let moved = of_another.remove(&origin_b).unwrap();
+        of_another.insert(super::change::Origin([4; 32]), moved);
+        assert_ne!(base, digest_of(C, &of_another, &statement));
+        let mut fewer = heads.clone();
+        fewer.remove(&origin_b);
+        assert_ne!(base, digest_of(C, &fewer, &statement));
+        let mut further = heads.clone();
+        further.get_mut(&origin_a).unwrap().oseq += 1;
+        assert_ne!(base, digest_of(C, &further, &statement));
+        let mut other_hash = heads.clone();
+        other_hash.get_mut(&origin_a).unwrap().hash = Hash([9; 32]);
+        assert_ne!(base, digest_of(C, &other_hash, &statement));
+    }
+}
+
+/// A rotated replica writes a new stream from 1 under a new journal id:
+/// the old stream stays where it ended and stays admitted, and a reader
+/// reads the journal from its start.
+#[test]
+fn a_rotated_replica_writes_a_new_stream_and_is_read_from_the_start() {
+    for engine in engines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = open_at(tmp.path(), engine, true);
+        a.create_collection(C).unwrap();
+        let listed = Admit::Listed(BTreeSet::new());
+        let before = a.enable_replication(C, listed, None).unwrap();
+        let first = before.origin;
+        let (_tb, b) = replica(engine);
+        a.insert_document(C, json!({"_id": "before"})).unwrap();
+        a.partial_update_document(C, "before", json!({"n": 1}))
+            .unwrap();
+        assert_eq!(read_on(&b, &a, "a"), vec![Outcome::Applied; 2]);
+
+        let rotated = a.rotate_replication(C).unwrap();
+        let second = rotated.origin;
+        assert_ne!(second, first);
+        assert_ne!(rotated.journal_id, before.journal_id);
+        assert_ne!(rotated.journal_id, JournalId::NONE);
+        assert_eq!(
+            rotated.admit,
+            Admit::Listed(BTreeSet::from([first])),
+            "its old stream stays admitted"
+        );
+        a.partial_update_document(C, "before", json!({"n": 2}))
+            .unwrap();
+        a.insert_document(C, json!({"_id": "after"})).unwrap();
+        let changes = all(&a);
+        let said: Vec<_> = changes
+            .iter()
+            .map(|one| (one.change.origin == first, one.change.oseq))
+            .collect();
+        assert_eq!(said, [(true, 1), (true, 2), (false, 1), (false, 2)]);
+        assert_eq!(changes[2].change.prev, Hash::NONE);
+        assert_eq!(
+            changes[2].change.base,
+            Some(changes[1].change.version()),
+            "written over the old stream's last version of the document"
+        );
+        for one in &changes {
+            assert_eq!(one.change.verify(C), Ok(()));
+        }
+
+        // A page of the new journal is not applied under the place the
+        // old one was read to: the reader reads from the start.
+        let page = a.changes_after(C, 2, 10).unwrap();
+        let stale = b.apply_read(
+            C,
+            Read {
+                source: "a",
+                after: 2,
+                journal_id: page.journal_id,
+                head: page.head,
+            },
+            page.changes,
+        );
+        assert!(
+            matches!(stale, Err(AppError::CheckpointMoved(_))),
+            "{stale:?}"
+        );
+        assert_eq!(
+            read_on(&b, &a, "a"),
+            [
+                Outcome::Same,
+                Outcome::Same,
+                Outcome::Applied,
+                Outcome::Applied
+            ]
+        );
+        assert_eq!(docs(&b), docs(&a));
+        let pulls = b.replication_status(C).unwrap().pulls;
+        assert_eq!(
+            (pulls[0].checkpoint, pulls[0].journal_id),
+            (4, Some(rotated.journal_id))
+        );
+
+        let status = a.replication_status(C).unwrap();
+        assert_eq!((status.origin, status.streams.len()), (second, 2));
+        drop(a);
+        let a = open_at(tmp.path(), engine, true);
+        let status = a.replication_status(C).unwrap();
+        assert_eq!(
+            (status.origin, status.journal_id),
+            (second, rotated.journal_id)
+        );
+        a.insert_document(C, json!({"_id": "later"})).unwrap();
+        assert_eq!(all(&a)[4].change.oseq, 3);
+    }
+}
+
+/// In an append-only collection every change is a new document of its
+/// own stream: this replica's writes are such, nothing is replaced,
+/// patched or deleted, and a change of another replica that is none is
+/// journaled and left out of the documents.
+#[test]
+fn an_append_only_collection_takes_new_documents_of_their_own_streams_and_nothing_else() {
+    for engine in engines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = open_at(tmp.path(), engine, true);
+        a.create_collection(C).unwrap();
+        let status = a.enable_replication(C, Admit::All, Some(true)).unwrap();
+        assert!(status.append_only);
+        let scope = format!("{}.", status.origin.to_hex());
+
+        // Its own writes: an id it makes or is given, under its stream.
+        let made = a.insert_document(C, json!({"kind": "note"})).unwrap();
+        assert!(made["_id"].as_str().unwrap().starts_with(&scope));
+        let given = format!("{scope}first");
+        a.insert_document(C, json!({"_id": given, "kind": "note"}))
+            .unwrap();
+        for id in ["first", "x.first", &format!("{}first", &scope[..64])] {
+            let refused = a.insert_document(C, json!({"_id": id})).unwrap_err();
+            assert!(
+                matches!(&refused, AppError::InvalidDocument(why) if why.contains(&scope)),
+                "{refused}"
+            );
+        }
+        let (inserted, errors) = a
+            .bulk_insert_documents(
+                C,
+                vec![
+                    json!({"kind": "task"}),
+                    json!({"_id": "elsewhere"}),
+                    json!({"_id": format!("{scope}second")}),
+                ],
+            )
+            .unwrap();
+        assert_eq!(inserted, 2);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Document 1:"), "{errors:?}");
+        // Nothing that is there is written again.
+        let refused = |refused: Option<AppError>| {
+            assert!(
+                matches!(refused, Some(AppError::AppendOnly(_))),
+                "{refused:?}"
+            )
+        };
+        let note = parse_filter(&json!({"kind": "note"})).unwrap();
+        refused(a.replace_document(C, &given, json!({"n": 1})).err());
+        refused(a.partial_update_document(C, &given, json!({"n": 1})).err());
+        refused(a.delete_document(C, &given).err());
+        refused(a.delete_by_query(C, &note).err());
+        refused(
+            a.update_by_query(C, &note, &json!({"$set": {"n": 1}}))
+                .err(),
+        );
+        assert_eq!(a.replication_status(C).unwrap().journal, 4);
+        // What it is was fixed when it was enabled.
+        assert!(matches!(
+            a.enable_replication(C, Admit::All, Some(false)),
+            Err(AppError::InvalidReplication(_))
+        ));
+        assert!(
+            a.enable_replication(C, Admit::All, None)
+                .unwrap()
+                .append_only
+        );
+
+        // Another replica takes them, and from a stream that breaks the
+        // rule nothing but the journal's record.
+        let tb = tempfile::TempDir::new().unwrap();
+        let b = open_at(tb.path(), engine, true);
+        b.create_collection(C).unwrap();
+        b.enable_replication(C, Admit::All, Some(true)).unwrap();
+        assert_eq!(read_on(&b, &a, "a"), vec![Outcome::Applied; 4]);
+        assert_eq!(docs(&b), docs(&a));
+        let held = docs(&b);
+        let rogue = StreamKey::generate().unwrap();
+        let rogue_scope = format!("{}.", rogue.origin().to_hex());
+        let first_of_a = all(&a)[1].change.clone();
+        assert_eq!(first_of_a.id, given);
+        // Under another stream's name; over another stream's document;
+        // a deletion of it; and a document of its own, which is taken.
+        let squat = put_of(
+            &rogue,
+            1,
+            Hash::NONE,
+            &format!("{scope}squat"),
+            None,
+            json!({}),
+        );
+        let over = put_of(
+            &rogue,
+            2,
+            squat.hash,
+            &given,
+            Some(first_of_a.version()),
+            json!({"kind": "forged"}),
+        );
+        let gone = Change::signed(
+            C,
+            &rogue,
+            Draft {
+                oseq: 3,
+                prev: over.hash,
+                op: Op::Delete,
+                id: given.clone(),
+                base: Some(first_of_a.version()),
+                doc: None,
+            },
+        );
+        let own = put_of(
+            &rogue,
+            4,
+            gone.hash,
+            &format!("{rogue_scope}own"),
+            None,
+            json!({"kind": "note"}),
+        );
+        // Its own id a second time: a change over a version that is not
+        // the document's.
+        let twice = put_of(
+            &rogue,
+            5,
+            own.hash,
+            &format!("{rogue_scope}own"),
+            None,
+            json!({"kind": "again"}),
+        );
+        // A change of its own document, and a deletion of nothing.
+        let rewritten = put_of(
+            &rogue,
+            6,
+            twice.hash,
+            &format!("{rogue_scope}own"),
+            Some(own.version()),
+            json!({"kind": "rewritten"}),
+        );
+        let unmade = Change::signed(
+            C,
+            &rogue,
+            Draft {
+                oseq: 7,
+                prev: rewritten.hash,
+                op: Op::Delete,
+                id: format!("{rogue_scope}never"),
+                base: None,
+                doc: None,
+            },
+        );
+        let offered: Vec<Offered> = [&squat, &over, &gone, &own, &twice, &rewritten, &unmade]
+            .iter()
+            .enumerate()
+            .map(|(at, change)| offered(at as u64 + 1, change))
+            .collect();
+        let mut expected = vec![Outcome::Conflict; 7];
+        expected[3] = Outcome::Applied;
+        assert_eq!(
+            b.apply_changes(C, None, offered).unwrap().outcomes,
+            expected
+        );
+        let mut with_own = held.clone();
+        with_own.push(own.doc.clone().unwrap());
+        with_own.sort_by(|x, y| x["_id"].as_str().cmp(&y["_id"].as_str()));
+        assert_eq!(docs(&b), with_own, "{engine}");
+        let whys: Vec<Why> = b
+            .replication_conflicts(C)
+            .unwrap()
+            .iter()
+            .map(|conflict| conflict.why)
+            .collect();
+        let mut expected = vec![Why::AppendOnly; 6];
+        expected[3] = Why::Version;
+        assert_eq!(whys, expected);
+        assert_eq!(all(&b).len(), 11, "each is in the journal");
+
+        drop(b);
+        let b = open_at(tb.path(), engine, true);
+        assert!(b.replication_status(C).unwrap().append_only);
+        refused(b.delete_document(C, &given).err());
+    }
+}
+
+/// A page is applied under the place it was read after: an apply that
+/// finds the journal read to another place writes nothing. A page without
+/// a change moves the checkpoint to the journal's head. A stream that is
+/// admitted later was passed by in every journal: each is read again.
+#[test]
+fn a_page_is_applied_under_the_place_it_was_read_after() {
+    for engine in engines() {
+        let (_ta, a) = replica(engine);
+        let (_tb, b) = replica(engine);
+        for n in 0..6 {
+            a.insert_document(C, json!({"_id": format!("k{n}")}))
+                .unwrap();
+        }
+        let journal_id = a.replication_status(C).unwrap().journal_id;
+        let read = |after: u64, head: u64| Read {
+            source: "a",
+            after,
+            journal_id,
+            head,
+        };
+        let page = a.changes_after(C, 0, 3).unwrap();
+        assert_eq!(page.journal_id, journal_id);
+        let first = b.apply_read(C, read(0, page.head), page.changes).unwrap();
+        assert_eq!(first.checkpoint, Some(3));
+        // The same page again, and a page read after a place this replica
+        // is not at: nothing is written.
+        let journal = b.replication_status(C).unwrap().journal;
+        for after in [0, 2, 4] {
+            let page = a.changes_after(C, after, 3).unwrap();
+            let stale = b.apply_read(C, read(after, page.head), page.changes);
+            assert!(
+                matches!(stale, Err(AppError::CheckpointMoved(_))),
+                "{stale:?}"
+            );
+        }
+        assert_eq!(b.replication_status(C).unwrap().journal, journal);
+        let page = a.changes_after(C, 3, 3).unwrap();
+        assert_eq!(
+            b.apply_read(C, read(3, page.head), page.changes)
+                .unwrap()
+                .checkpoint,
+            Some(6)
+        );
+        // A page without a change: the journal holds none up to its head.
+        let syncs = b.sync_count();
+        assert_eq!(
+            b.apply_read(C, read(6, 6), Vec::new()).unwrap().checkpoint,
+            Some(6)
+        );
+        assert_eq!(b.sync_count(), syncs, "and nothing is written for it");
+        assert_eq!(
+            b.apply_read(C, read(6, 9), Vec::new()).unwrap().checkpoint,
+            Some(9)
+        );
+        assert_eq!(
+            b.replication_status(C).unwrap().pulls,
+            [super::PullStatus {
+                source: "a".to_string(),
+                checkpoint: 9,
+                journal_id: Some(journal_id),
+            }]
+        );
+        // A page of another journal is not applied under this one's place.
+        let other = Read {
+            journal_id: JournalId([5; 16]),
+            ..read(9, 9)
+        };
+        assert!(matches!(
+            b.apply_read(C, other, Vec::new()),
+            Err(AppError::CheckpointMoved(_))
+        ));
+
+        // A collection that admits one stream passes the other by, and
+        // reads every journal again when it admits it.
+        let te = tempfile::TempDir::new().unwrap();
+        let e = open_at(te.path(), engine, true);
+        e.create_collection(C).unwrap();
+        let origin_b = b.replication_status(C).unwrap().origin;
+        let origin_a = a.replication_status(C).unwrap().origin;
+        e.enable_replication(C, Admit::Listed(BTreeSet::from([origin_b])), None)
+            .unwrap();
+        b.insert_document(C, json!({"_id": "of b"})).unwrap();
+        let passed = read_on(&e, &b, "b");
+        assert_eq!(passed[..6], [Outcome::Unadmitted; 6]);
+        assert_eq!(passed[6], Outcome::Applied);
+        assert_eq!(docs(&e).len(), 1);
+        // The same rule again, and a narrower one, keep what was read.
+        e.enable_replication(C, Admit::Listed(BTreeSet::from([origin_b])), None)
+            .unwrap();
+        e.enable_replication(C, Admit::Listed(BTreeSet::new()), None)
+            .unwrap();
+        assert_eq!(e.replication_status(C).unwrap().pulls.len(), 1);
+        e.enable_replication(C, Admit::Listed(BTreeSet::from([origin_a, origin_b])), None)
+            .unwrap();
+        assert!(e.replication_status(C).unwrap().pulls.is_empty());
+        let again = read_on(&e, &b, "b");
+        assert_eq!(again[..6], [Outcome::Applied; 6]);
+        assert_eq!(again[6], Outcome::Same);
+        assert_eq!(docs(&e), docs(&b));
+        // Every stream, after the listed ones: read again; and back to
+        // listed ones: kept.
+        assert_eq!(e.replication_status(C).unwrap().pulls.len(), 1);
+        let every = e.enable_replication(C, Admit::All, None).unwrap();
+        assert!(every.pulls.is_empty());
+        read_on(&e, &b, "b");
+        let listed = e
+            .enable_replication(C, Admit::Listed(BTreeSet::from([origin_a])), None)
+            .unwrap();
+        assert_eq!(listed.pulls.len(), 1);
+    }
+}
+
+/// A peer is kept across a restart. What was read under its name is kept
+/// while it is known by the same certificate, and forgotten when it is
+/// known by another one or removed. A peer that does not read is refused.
+#[test]
+fn a_peer_is_kept_and_another_certificate_under_its_name_is_read_from_the_start() {
+    use super::peers::{PeerConfig, Share};
+    use std::collections::BTreeMap;
+    let engine = engines()[0];
+    let pem = || {
+        rcgen::generate_simple_self_signed(vec!["replica.invalid".to_string()])
+            .unwrap()
+            .cert
+            .pem()
+    };
+    let (one, two) = (pem(), pem());
+    let config = |anchor: &str| PeerConfig {
+        anchor: anchor.to_string(),
+        addresses: vec!["192.0.2.7:8081".to_string()],
+        collections: BTreeMap::from([(
+            C.to_string(),
+            Share {
+                serve: true,
+                pull: false,
+            },
+        )]),
+    };
+    let tmp = tempfile::TempDir::new().unwrap();
+    let a = open_at(tmp.path(), engine, true);
+    a.create_collection(C).unwrap();
+    a.enable_replication(C, Admit::All, None).unwrap();
+    let (_tb, b) = replica(engine);
+    b.insert_document(C, json!({"_id": "one"})).unwrap();
+
+    let put = a.put_peer("b", config(&one)).unwrap();
+    assert_eq!((put.name.as_str(), put.anchor.len()), ("b", 64));
+    assert_eq!(put.addresses, ["192.0.2.7:8081"]);
+    let share = &put.collections[C];
+    assert_eq!(
+        (
+            share.serve,
+            share.pull,
+            share.checkpoint,
+            share.link.is_none()
+        ),
+        (true, false, Some(0), true)
+    );
+    let read_to = |storage: &Storage| storage.peer_status("b").unwrap().collections[C].checkpoint;
+    pull(&a, &b, "b");
+    assert_eq!(read_to(&a), Some(1));
+    // The same certificate again: what was read is kept. Another one:
+    // another replica, read from its start.
+    let again = a.put_peer("b", config(&one)).unwrap();
+    assert_eq!((again.anchor == put.anchor, read_to(&a)), (true, Some(1)));
+    let other = a.put_peer("b", config(&two)).unwrap();
+    assert_ne!(other.anchor, put.anchor);
+    assert_eq!(read_to(&a), Some(0));
+    assert!(a.replication_status(C).unwrap().pulls.is_empty());
+    pull(&a, &b, "b");
+    assert_eq!(read_to(&a), Some(1));
+
+    drop(a);
+    let a = open_at(tmp.path(), engine, true);
+    let kept = a.peers_status().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].anchor == other.anchor, read_to(&a)),
+        (true, Some(1))
+    );
+
+    a.remove_peer("b").unwrap();
+    assert!(a.replication_status(C).unwrap().pulls.is_empty());
+    for gone in [a.peer_status("b").err(), a.remove_peer("b").err()] {
+        assert!(matches!(gone, Some(AppError::PeerNotFound(_))), "{gone:?}");
+    }
+    assert!(a.peers_status().unwrap().is_empty());
+    drop(a);
+    let a = open_at(tmp.path(), engine, true);
+    assert!(a.peers_status().unwrap().is_empty());
+
+    // What does not read is refused, and nothing is kept of it.
+    let refused = |name: &str, config: PeerConfig| {
+        let refused = a.put_peer(name, config);
+        assert!(
+            matches!(refused, Err(AppError::InvalidReplication(_))),
+            "{name}: {refused:?}"
+        );
+    };
+    refused("b", config("no certificate"));
+    refused("b", config(&format!("{one}{two}")));
+    refused("b", config(""));
+    refused("a/b", config(&one));
+    refused("", config(&one));
+    refused(&"n".repeat(129), config(&one));
+    let mut many = config(&one);
+    many.addresses = vec!["192.0.2.7:8081".to_string(); 17];
+    refused("b", many);
+    let mut nowhere = config(&one);
+    nowhere.addresses = vec!["nowhere".to_string()];
+    refused("b", nowhere);
+    let mut unnamed = config(&one);
+    unnamed
+        .collections
+        .insert("a/b".to_string(), Share::default());
+    refused("b", unnamed);
+    assert!(a.peers_status().unwrap().is_empty());
+    let mut sixteen = config(&one);
+    sixteen.addresses = vec!["192.0.2.7:8081".to_string(); 16];
+    a.put_peer(&"n".repeat(128), sixteen).unwrap();
+
+    // Without `--replication` there are no peers to speak of.
+    let apart = tempfile::TempDir::new().unwrap();
+    let off = open_at(apart.path(), engine, false);
+    for said in [
+        off.put_peer("b", config(&one)).err(),
+        off.peers_status().err(),
+        off.peer_status("b").err(),
+        off.remove_peer("b").err(),
+    ] {
+        assert!(matches!(said, Some(AppError::ReplicationOff)), "{said:?}");
     }
 }

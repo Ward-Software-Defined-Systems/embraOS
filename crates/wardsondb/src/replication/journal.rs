@@ -13,8 +13,8 @@ use crate::engine::backend::{PartitionId, StorageBackend, WriteBatchWrapper};
 use crate::engine::storage::Storage;
 use crate::error::AppError;
 
-use super::change::{Change, Draft, Hash, KEY_LEN, Op, Origin, Version};
-use super::{Admit, Conflict, Head, PullStatus, Replicated, State, internal};
+use super::change::{Change, Draft, Hash, JOURNAL_ID_LEN, JournalId, KEY_LEN, Op, Origin, Version};
+use super::{Admit, Conflict, Head, PullStatus, Replicated, State, StreamHead, id_scope, internal};
 
 /// The largest document, as `engine::document` bounds it.
 const MAX_DOCUMENT_SIZE: usize = 16 * 1024 * 1024;
@@ -126,12 +126,42 @@ pub(crate) fn read_state(
         return Err(internal("a stream's head does not read"));
     }
     let conflicts = storage.engine.count_prefix(partition, b"c")?;
+    let discarded = storage.engine.count_prefix(partition, b"d")?;
+    // A seal takes the journal's last changes out and leaves their places
+    // unused: the last place is then one a set-aside change had.
+    storage
+        .engine
+        .scan_range_rev(partition, b"d", b"e", &mut |key, _| {
+            lseq = lseq.max(u64_of(&key[1..]).unwrap_or(0));
+            ControlFlow::Break(())
+        })?;
     Ok(State {
         lseq,
         heads,
         admit,
         conflicts,
+        journal_id: JournalId::NONE,
+        frozen: None,
+        sealing: None,
+        sealed: None,
+        discarded,
+        created_at: String::new(),
     })
+}
+
+/// A checkpoint as it is stored: the place, then the id of the journal
+/// that was read when the reader was told it.
+fn pull_of(value: &[u8]) -> Option<(u64, JournalId)> {
+    let checkpoint = u64_of(value.get(..8)?)?;
+    let journal_id = match value.get(8..) {
+        Some(id) if id.len() == JOURNAL_ID_LEN => {
+            let mut bytes = [0u8; JOURNAL_ID_LEN];
+            bytes.copy_from_slice(id);
+            JournalId(bytes)
+        }
+        _ => JournalId::NONE,
+    };
+    Some((checkpoint, journal_id))
 }
 
 pub(crate) fn read_pulls(
@@ -142,11 +172,13 @@ pub(crate) fn read_pulls(
     storage
         .engine
         .scan_prefix(partition, b"p", &mut |key, value| {
-            if let (Ok(source), Some(checkpoint)) = (std::str::from_utf8(&key[1..]), u64_of(value))
+            if let (Ok(source), Some((checkpoint, journal_id))) =
+                (std::str::from_utf8(&key[1..]), pull_of(value))
             {
                 pulls.push(PullStatus {
                     source: source.to_string(),
                     checkpoint,
+                    journal_id: (journal_id != JournalId::NONE).then_some(journal_id),
                 });
             }
             ControlFlow::Continue(())
@@ -163,12 +195,28 @@ pub(crate) fn version_of_doc(doc: &Value) -> Option<Version> {
 }
 
 /// One page of the feed.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct Page {
     pub changes: Vec<Offered>,
     /// The journal's last place that is on the disk: a reader that has it
     /// has everything this replica may hand out now.
     pub head: u64,
+    /// The journal's id: another one means another journal, to be read
+    /// from its start.
+    pub journal_id: JournalId,
+    /// This replica's own stream of the collection.
+    pub origin: Origin,
+    /// Each stream's head as this replica tells it: what it holds on its
+    /// disk, what it held when it was frozen while it is frozen, and the
+    /// seal's heads once it is sealed.
+    pub streams: Vec<StreamHead>,
+    /// The label the collection is frozen under here: this replica writes
+    /// nothing of its own to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<String>,
+    /// The collection's seal, once it is sealed here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<super::seal::Seal>,
 }
 
 /// A change with its place in the journal it was read from.
@@ -209,7 +257,7 @@ impl Replicated {
             .ok_or_else(|| internal("a stream's place does not read"))
     }
 
-    /// The journal lock, for a write of this replica's own or an apply.
+    /// The journal lock, for an apply or a seal.
     pub(crate) fn write(&self) -> JournalWriter<'_> {
         let state = self.state.lock();
         JournalWriter {
@@ -217,7 +265,44 @@ impl Replicated {
             heads: HashMap::new(),
             conflicts: 0,
             state,
+            key: self.key.read().clone(),
             replicated: self,
+        }
+    }
+
+    /// The journal lock, for a new document of this replica's own: refused
+    /// while the collection is frozen, and once it is sealed.
+    pub(crate) fn local_write(&self) -> Result<JournalWriter<'_>, AppError> {
+        let writer = self.write();
+        if writer.state.sealed.is_some() {
+            return Err(AppError::CollectionSealed(self.name.clone()));
+        }
+        if writer.state.frozen.is_some() || writer.state.sealing.is_some() {
+            return Err(AppError::CollectionFrozen(self.name.clone()));
+        }
+        Ok(writer)
+    }
+
+    /// The journal lock, for a write of this replica's own to a document
+    /// that is there: an append-only collection takes none.
+    pub(crate) fn local_rewrite(&self) -> Result<JournalWriter<'_>, AppError> {
+        if self.append_only {
+            return Err(AppError::AppendOnly(self.name.clone()));
+        }
+        self.local_write()
+    }
+
+    /// How far `source`'s journal was read here, and that journal's id.
+    pub(crate) fn pull_at(
+        &self,
+        storage: &Storage,
+        source: &str,
+    ) -> Result<(u64, JournalId), AppError> {
+        match storage.engine.get(&self.partition, &pull_key(source))? {
+            Some(value) => {
+                pull_of(&value).ok_or_else(|| internal("a source's checkpoint does not read"))
+            }
+            None => Ok((0, JournalId::NONE)),
         }
     }
 }
@@ -228,7 +313,9 @@ impl Replicated {
 /// is dropped leaves the state as it was.
 pub(crate) struct JournalWriter<'a> {
     replicated: &'a Replicated,
-    state: MutexGuard<'a, State>,
+    pub(crate) state: MutexGuard<'a, State>,
+    /// The stream's key as it was when the lock was taken.
+    key: std::sync::Arc<super::change::StreamKey>,
     lseq: u64,
     heads: HashMap<Origin, Head>,
     conflicts: u64,
@@ -236,7 +323,7 @@ pub(crate) struct JournalWriter<'a> {
 
 impl JournalWriter<'_> {
     pub(crate) fn admits(&self, origin: &Origin) -> bool {
-        *origin == self.replicated.key.origin() || self.state.admit.takes(origin)
+        *origin == self.key.origin() || self.state.admit.takes(origin)
     }
 
     /// The origin's head, with what this batch staged.
@@ -338,12 +425,14 @@ impl JournalWriter<'_> {
         batch: &mut WriteBatchWrapper,
         source: &str,
         checkpoint: u64,
+        journal_id: JournalId,
     ) -> Result<(), AppError> {
-        batch.insert(
-            &self.replicated.partition,
-            &pull_key(source),
-            &checkpoint.to_be_bytes(),
-        )?;
+        let mut value = Vec::with_capacity(8 + JOURNAL_ID_LEN);
+        value.extend_from_slice(&checkpoint.to_be_bytes());
+        if journal_id != JournalId::NONE {
+            value.extend_from_slice(&journal_id.0);
+        }
+        batch.insert(&self.replicated.partition, &pull_key(source), &value)?;
         Ok(())
     }
 
@@ -360,7 +449,16 @@ impl JournalWriter<'_> {
         base: Option<Version>,
         over_tomb: bool,
     ) -> Result<Vec<u8>, AppError> {
-        let origin = self.replicated.key.origin();
+        let origin = self.key.origin();
+        // The id was made before this lock was taken: a stream that was
+        // given a new key meanwhile is not the one the id names.
+        if self.replicated.append_only && (base.is_some() || !id.starts_with(&id_scope(&origin))) {
+            return Err(AppError::InvalidReplication(format!(
+                "a document of the append-only collection '{}' is a new one whose id begins with this replica's stream: {}",
+                self.replicated.name,
+                id_scope(&origin)
+            )));
+        }
         let head = self.head(&origin);
         let oseq = head.oseq + 1;
         let obj = doc
@@ -374,7 +472,7 @@ impl JournalWriter<'_> {
         }
         let change = Change::signed(
             &self.replicated.name,
-            &self.replicated.key,
+            &self.key,
             Draft {
                 oseq,
                 prev: head.hash,
@@ -398,11 +496,11 @@ impl JournalWriter<'_> {
         id: &str,
         base: Version,
     ) -> Result<(), AppError> {
-        let origin = self.replicated.key.origin();
+        let origin = self.key.origin();
         let head = self.head(&origin);
         let change = Change::signed(
             &self.replicated.name,
-            &self.replicated.key,
+            &self.key,
             Draft {
                 oseq: head.oseq + 1,
                 prev: head.hash,
@@ -431,14 +529,25 @@ impl JournalWriter<'_> {
             lseq,
             heads,
             conflicts,
+            ..
         } = self;
         storage.commit_batch(batch)?;
+        let moves: Vec<StreamHead> = heads
+            .iter()
+            .map(|(origin, head)| StreamHead {
+                origin: *origin,
+                oseq: head.oseq,
+                hash: head.hash,
+            })
+            .collect();
         state.lseq = lseq;
         state.heads.extend(heads);
         state.conflicts += conflicts;
+        // In the commits' order: the lock is still held.
+        replicated.held.lock().pending.push_back((lseq, moves));
         drop(state);
         storage.sync()?;
-        replicated.synced.fetch_max(lseq, Ordering::AcqRel);
+        replicated.settle(lseq);
         Ok(())
     }
 }
@@ -501,7 +610,16 @@ impl Storage {
         if fault {
             return Err(internal("a journaled change does not read"));
         }
-        Ok(Page { changes, head })
+        let state = replicated.state.lock();
+        Ok(Page {
+            changes,
+            head,
+            journal_id: state.journal_id,
+            origin: replicated.origin(),
+            streams: replicated.told(&state),
+            frozen: state.frozen.as_ref().map(|frozen| frozen.label.clone()),
+            sealed: state.sealed.clone(),
+        })
     }
 
     /// The changes that were journaled here and not applied to their

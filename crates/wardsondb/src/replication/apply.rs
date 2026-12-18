@@ -4,7 +4,9 @@
 //! replica's head of that stream as the one before it. It is then in the
 //! journal, whatever becomes of its document: a change whose document here
 //! is not at the version it was written over is a **conflict**, recorded
-//! and left out of the document, which keeps its local value.
+//! and left out of the document, which keeps its local value. In an
+//! append-only collection a change that is no new document of its own
+//! stream is a conflict too.
 //!
 //! Applying is idempotent: a change this replica took before is `same`,
 //! and writes nothing.
@@ -19,14 +21,14 @@ use crate::engine::document::segment_fault;
 use crate::engine::storage::Storage;
 use crate::error::AppError;
 
-use super::change::{Change, Hash, Op, Origin, Version};
+use super::change::{Change, Hash, JournalId, Op, Origin, Version};
 use super::journal::{Offered, PAGE_CHANGES, version_of_doc};
-use super::{Conflict, Replicated};
+use super::{Conflict, Replicated, Why, id_scope};
 
 /// The largest document, as `engine::document` bounds it.
 const MAX_DOCUMENT_SIZE: usize = 16 * 1024 * 1024;
 /// The longest name of a source a checkpoint is kept under.
-const SOURCE_MAX: usize = 128;
+pub(crate) const SOURCE_MAX: usize = 128;
 
 /// What became of one offered change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -36,14 +38,17 @@ pub enum Outcome {
     Applied,
     /// Taken here before: nothing was written.
     Same,
-    /// Journaled; its document here was at another version and is as it
-    /// was. The conflict is recorded.
+    /// Journaled; its document here is as it was. The conflict is
+    /// recorded.
     Conflict,
     /// Its stream is not one this collection admits.
     Unadmitted,
     /// It does not continue the history of its stream that is held here:
     /// the origin wrote two. The stream is followed no further.
     Forked,
+    /// The collection is being sealed here, and the change lies outside
+    /// the seal: nothing was written.
+    Outside,
 }
 
 /// Why the changes after a place were not looked at.
@@ -64,6 +69,40 @@ pub struct Applied {
     /// How far the source's journal is read now, when a source was named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<u64>,
+}
+
+/// One page of a source's journal, as the reader that applies it read it.
+#[derive(Clone, Copy, Debug)]
+pub struct Read<'a> {
+    /// The name the source's checkpoint is kept under here.
+    pub source: &'a str,
+    /// The place the page was read after. The apply is refused when the
+    /// checkpoint here is another one: the page is of a reading that was
+    /// overtaken.
+    pub after: u64,
+    /// The id of the journal the page was read from.
+    pub journal_id: JournalId,
+    /// The journal's last place on the source's disk, as the page said it:
+    /// a page without a change moves the checkpoint there.
+    pub head: u64,
+}
+
+/// Where the offered changes come from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Unnamed,
+    Named(&'a str),
+    Read(Read<'a>),
+}
+
+impl Source<'_> {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Source::Unnamed => None,
+            Source::Named(name) => Some(name),
+            Source::Read(read) => Some(read.source),
+        }
+    }
 }
 
 /// What a document id is at here.
@@ -104,6 +143,11 @@ fn storable(change: &Change) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
+/// Whether a source's name is one a checkpoint can be kept under.
+pub(crate) fn source_fault(source: &str) -> bool {
+    source.len() > SOURCE_MAX || segment_fault(source).is_some()
+}
+
 impl Storage {
     fn local_of(
         &self,
@@ -128,10 +172,40 @@ impl Storage {
     /// A change that is not its origin's next one stops the batch (a gap:
     /// the ones before it are missing), and so does one that does not
     /// verify. What came before it is committed.
+    ///
+    /// A sealed collection takes none; one that is being sealed takes the
+    /// changes its seal names, and is sealed by the apply that brings the
+    /// last of them.
     pub fn apply_changes(
         &self,
         collection: &str,
         source: Option<&str>,
+        offered: Vec<Offered>,
+    ) -> Result<Applied, AppError> {
+        let source = match source {
+            Some(name) => Source::Named(name),
+            None => Source::Unnamed,
+        };
+        self.apply(collection, source, offered)
+    }
+
+    /// Apply one page a reader read of a source's journal: as
+    /// [`Storage::apply_changes`], and only if the checkpoint here is
+    /// still the place the page was read after
+    /// ([`AppError::CheckpointMoved`] otherwise, and nothing is written).
+    pub fn apply_read(
+        &self,
+        collection: &str,
+        read: Read<'_>,
+        offered: Vec<Offered>,
+    ) -> Result<Applied, AppError> {
+        self.apply(collection, Source::Read(read), offered)
+    }
+
+    fn apply(
+        &self,
+        collection: &str,
+        source: Source<'_>,
         offered: Vec<Offered>,
     ) -> Result<Applied, AppError> {
         self.check_not_poisoned()?;
@@ -141,14 +215,13 @@ impl Storage {
                 "an apply takes {PAGE_CHANGES} changes at most"
             )));
         }
-        if let Some(source) = source
-            && (source.len() > SOURCE_MAX || segment_fault(source).is_some())
-        {
+        if source.name().is_some_and(source_fault) {
             return Err(AppError::InvalidReplication(
                 "a source's name is 1 to 128 bytes without a separator or a control character"
                     .to_string(),
             ));
         }
+        let page_is_empty = offered.is_empty();
 
         // What each change is by itself, before any lock is taken: a
         // signature is not verified under one.
@@ -171,9 +244,25 @@ impl Storage {
         let offered = &offered[..bytes_of.len()];
 
         let docs_partition = self.get_docs_partition(collection)?;
-        let _shards =
+        let shards =
             self.lock_documents(collection, offered.iter().map(|one| one.change.id.as_str()));
         let mut journal = replicated.write();
+        if journal.state.sealed.is_some() {
+            return Err(AppError::CollectionSealed(collection.to_string()));
+        }
+        // What is kept of the reading the page belongs to.
+        let mut kept = (0, JournalId::NONE);
+        if let Source::Read(read) = &source {
+            kept = replicated.pull_at(self, read.source)?;
+            let another_journal = kept.1 != JournalId::NONE && kept.1 != read.journal_id;
+            if kept.0 != read.after || another_journal {
+                return Err(AppError::CheckpointMoved(format!(
+                    "{collection}: the journal of '{}' is read as far as {} here, and the page was read after {}",
+                    read.source, kept.0, read.after
+                )));
+            }
+        }
+        let sealing = journal.state.sealing.clone();
         let mut batch = self.write_batch();
         let mut staged = false;
         let mut outcomes = Vec::with_capacity(offered.len());
@@ -190,6 +279,20 @@ impl Storage {
                 outcomes.push(Outcome::Unadmitted);
                 read_to = Some(one.lseq);
                 continue;
+            }
+            // A seal that waits here takes its own changes and no other: a
+            // stream as far as the seal names it, and at the seal's last
+            // number the change the seal names.
+            if let Some(seal) = &sealing {
+                let within = seal.heads.get(&change.origin).is_some_and(|head| {
+                    change.oseq < head.oseq
+                        || (change.oseq == head.oseq && change.hash == head.hash)
+                });
+                if !within {
+                    outcomes.push(Outcome::Outside);
+                    read_to = Some(one.lseq);
+                    continue;
+                }
             }
             let head = journal.head(&change.origin);
             if head.fork.is_some() {
@@ -254,10 +357,16 @@ impl Storage {
                 Local::Deleted(version) => Some(*version),
                 Local::Absent => None,
             };
+            // In an append-only collection a change is a new document of
+            // its own stream.
+            let allowed = !replicated.append_only
+                || (change.op == Op::Put
+                    && change.base.is_none()
+                    && id.starts_with(&id_scope(&change.origin)));
             // A delete is of a document that is there.
             let over = change.base == local_version
                 && (change.op == Op::Put || matches!(local, Local::Doc(_)));
-            if !over {
+            if !allowed || !over {
                 journal.stage_conflict(
                     &mut batch,
                     &Conflict {
@@ -266,6 +375,11 @@ impl Storage {
                         change: change.version(),
                         base: change.base,
                         local: local_version,
+                        why: if allowed {
+                            Why::Version
+                        } else {
+                            Why::AppendOnly
+                        },
                     },
                 )?;
                 outcomes.push(Outcome::Conflict);
@@ -310,19 +424,37 @@ impl Storage {
             outcomes.push(Outcome::Applied);
         }
 
-        let checkpoint = match (source, read_to) {
-            (Some(source), Some(read_to)) => {
-                journal.stage_pull(&mut batch, source, read_to)?;
-                staged = true;
+        let checkpoint = match source {
+            Source::Unnamed => None,
+            Source::Named(name) => match read_to {
+                Some(read_to) => {
+                    journal.stage_pull(&mut batch, name, read_to, JournalId::NONE)?;
+                    staged = true;
+                    Some(read_to)
+                }
+                None => None,
+            },
+            Source::Read(read) => {
+                // A page without a change says that the journal holds none
+                // from the place it was read after to its head.
+                let read_to = match read_to {
+                    Some(read_to) => read_to,
+                    None if page_is_empty => read.head.max(read.after),
+                    None => read.after,
+                };
+                if (read_to, read.journal_id) != kept {
+                    journal.stage_pull(&mut batch, read.source, read_to, read.journal_id)?;
+                    staged = true;
+                }
                 Some(read_to)
             }
-            _ => None,
         };
         if staged {
             journal.commit(self, batch)?;
         } else {
             drop(journal);
         }
+        drop(shards);
 
         let mut delta = 0i64;
         for effect in &effects {
@@ -342,6 +474,14 @@ impl Storage {
         }
         if delta != 0 {
             self.doc_counts.increment(collection, delta);
+        }
+
+        // The apply that brought the last change a waiting seal names
+        // seals the collection.
+        if sealing.is_some()
+            && let Err(e) = self.complete_seal(collection)
+        {
+            tracing::warn!(collection, error = %e, "A seal that waits could not be completed");
         }
 
         Ok(Applied {
