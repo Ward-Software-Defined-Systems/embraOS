@@ -572,6 +572,7 @@ mod tests {
         let written = machines[1].append("decision", "Where the archives disagree", "The third archive names another year.").await.unwrap();
         assert_eq!((written.kind.as_str(), written.title.as_str(), written.body.as_str()), ("decision", "Where the archives disagree", "The third archive names another year."));
         assert!(written.bound && written.member == 1 && written.oseq == 2 && written.id.starts_with(&format!("{}.", hex_of(&written.origin))), "{written:?}");
+        assert_eq!((written.held_by, written.settled), (1, false), "its writer holds it at once, and no other member yet");
         for (machine, asked) in machines.iter_mut().enumerate() {
             let mut read = Vec::new();
             for _ in 0..600 {

@@ -1346,9 +1346,16 @@ impl Runner {
             }
             self.stalled = None;
         }
+        // The intelligence is told of a refused close in the epoch's
+        // session, where the consoles stay while the leader's epoch is
+        // paused; the brain is not seated then, and takes no work.
+        if let (Some((which, why)), Standing::Paused(place, _)) = (&refused, &standing) {
+            let place = place.clone();
+            self.keep_for(Some(&place.epoch));
+            return self.tell_the_refusal(&place, *which, why.clone()).await;
+        }
         let place = match &standing {
             Standing::Running(place) => place.clone(),
-            Standing::Paused(place, _) if refused.is_some() => place.clone(),
             Standing::Ended(place) => {
                 self.keep_for(None);
                 self.close(place).await;
@@ -1364,20 +1371,12 @@ impl Runner {
         }
         // An answer the service did not take goes before any other turn: a
         // service that takes no work would not take the next answer either.
-        // (Not before the turn of a close that was refused: the epoch is
-        // paused, nothing is taken, and that turn sends no work.)
-        if refused.is_none() && !self.unsent.is_empty() {
+        if !self.unsent.is_empty() {
             self.send_what_was_kept().await;
             return if self.unsent.is_empty() { Next::Again } else { Next::At(tokio::time::Instant::now() + self.look_again) };
         }
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
-        let work = match &refused {
-            Some((_, why)) => Work::CloseRefused { why: why.clone() },
-            None => match self.pick(&place, &seat).await {
-                Some(work) => work,
-                None => return Next::Wait,
-            },
-        };
+        let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
         // A console that was asked something is answered first: its next
         // message is that answer, and a provider's setup is not run across.
         let ctx = &self.ctx;
@@ -1395,7 +1394,7 @@ impl Runner {
         // Never in line: an operator's message that waits goes first.
         let Some(pass) = self.mover.gate.try_enter_unqueued(Holder::Swarm) else { return Next::Wait };
         // Looked at before the gate was this turn's: is it still so?
-        if hub.standing() != standing || hub.seat().as_ref() != Some(&seat) || hub.close_refused() != refused {
+        if hub.standing() != standing || hub.seat().as_ref() != Some(&seat) {
             return Next::Again;
         }
         if self.mover.sessions.read().await.active_session.as_deref() != Some(seat.session.as_str()) {
@@ -1442,6 +1441,68 @@ impl Runner {
             return Next::Again;
         }
         self.run_one(&place, &seat, work, &cfg).await;
+        drop(pass);
+        Next::Again
+    }
+
+    /// The end this instance's intelligence declared was not written: it
+    /// is told in a turn of its own, in the epoch's session, where the
+    /// consoles stay while the leader's epoch is paused. No seat is asked
+    /// for (the brain takes no work while the epoch is paused) and no
+    /// console is moved: one that went to another session is waited for,
+    /// as the closing turn waits for none. The turn counts against the
+    /// hour's bound and goes through the gate like any swarm turn.
+    async fn tell_the_refusal(&mut self, place: &Place, which: u64, why: String) -> Next {
+        let hub = self.mover.hub.clone();
+        let look_again = tokio::time::Instant::now() + self.look_again;
+        let (store, active) = {
+            let mgr = self.mover.sessions.read().await;
+            (mgr.store(), mgr.active_session.clone())
+        };
+        let session = match newest_session(&store, place).await {
+            Ok((session, true)) => session,
+            // No turn of the epoch ran here: there is no session to tell it in.
+            Ok((_, false)) => {
+                hub.close_refused_told();
+                return Next::Again;
+            }
+            Err(why) => {
+                warn!("swarm: the refused end of epoch {} is not told yet: {why}", place.epoch);
+                return Next::At(look_again);
+            }
+        };
+        if active.as_deref() != Some(session.as_str()) {
+            return Next::At(look_again);
+        }
+        // A console that was asked something is answered first.
+        let ctx = &self.ctx;
+        if ctx.pending_key_setup.lock().await.is_some()
+            || ctx.pending_openai_compat_setup.lock().await.is_some()
+            || ctx.pending_backup_restore.lock().await.is_some()
+            || ctx.pending_session_delete.lock().await.is_some()
+        {
+            return Next::At(look_again);
+        }
+        if let Some(free) = hub.next_slot(std::time::Instant::now()) {
+            return Next::At(tokio::time::Instant::from_std(free));
+        }
+        let Some(pass) = self.mover.gate.try_enter_unqueued(Holder::Swarm) else { return Next::Wait };
+        // Looked at before the gate was this turn's: is it still so?
+        if hub.close_refused().map(|(told, _)| told) != Some(which) || self.mover.sessions.read().await.active_session.as_deref() != Some(session.as_str()) {
+            return Next::Again;
+        }
+        let cfg = match crate::config::load_config(&self.mover.db).await {
+            Ok(cfg) => cfg,
+            Err(why) => {
+                drop(pass);
+                return Next::At(self.not_read(&why.to_string()));
+            }
+        };
+        if !hub.take_turn(std::time::Instant::now()) {
+            return Next::Again;
+        }
+        let seat = Seat { epoch: place.epoch.clone(), session };
+        self.run_one(place, &seat, Work::CloseRefused { why }, &cfg).await;
         drop(pass);
         Next::Again
     }
@@ -3486,13 +3547,25 @@ mod tests {
         assert_eq!(runner.step().await, Next::Wait);
 
         brain.hub.told(refused(0, 20, WHY));
+        // As on a machine: the mover takes the seat away from a paused
+        // epoch. The consoles stay in its session.
+        brain.settle().await;
+        assert!(brain.hub.seat().is_none() && brain.active().await.as_deref() == Some(SESSION));
+        // A console that went to another session is waited for: the turn
+        // is told where the consoles are, and none is moved for it.
+        brain.sessions.write().await.active_session = Some("main".to_string());
+        assert!(matches!(runner.step().await, Next::At(_)));
+        assert!(model.asked().await.len() == 1, "no turn while the consoles are elsewhere");
+        brain.sessions.write().await.active_session = Some(SESSION.to_string());
         // The turn cannot run yet (the configuration does not read): the
         // consoles are told now, and not again when it runs.
         brain.mem.fail("config.system", true);
         assert!(matches!(runner.step().await, Next::At(_)));
         brain.mem.fail("config.system", false);
         model.script.then(calls("", "swarm_send", json!({"kind": "declare", "body": "satisfied: the map is whole"}))).then(says("I declared the end once more."));
+        let used = brain.hub.turns(std::time::Instant::now()).0;
         assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.hub.turns(std::time::Instant::now()).0, used + 1, "a slot of the hour's bound, as any swarm turn");
         let asked = model.asked().await;
         let told = last_of(&asked[1], "user");
         assert!(
@@ -3534,6 +3607,29 @@ mod tests {
         member.hub.told(refused(1, 20, WHY));
         assert_eq!(members_runner.step().await, Next::Wait);
         assert!(members_model.asked().await.is_empty() && notices(&mut member).is_empty());
+    }
+
+    /// A leader in whose epoch no turn ran here has no session of it to
+    /// tell a refused close in: no turn is run, and the refusal is not
+    /// looked at again.
+    #[tokio::test]
+    async fn a_refusal_where_the_epoch_has_no_session_here_is_told_in_no_turn() {
+        let (brain, model) = Brain::scripted(0).await;
+        let mut runner = brain.runner();
+        // Another epoch than the one this brain entered: no turn of it ran here.
+        let mut said = running(0);
+        said.seq = 20;
+        said.phase = wire::Phase::Paused as i32;
+        said.epoch.as_mut().unwrap().id = vec![0x77; 16];
+        said.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { stand: wire::LedgerStand::Paused as i32, refused: "The end was not written: a.".into(), ..Default::default() });
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
+        brain.settle().await;
+        assert!(brain.hub.close_refused().is_some());
+        assert!(!brain.sessions.read().await.store().session_exists("epoch-777777777777").await.unwrap());
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(model.asked().await.is_empty(), "no turn: there is no session of the epoch here");
+        assert_eq!(brain.hub.close_refused(), None, "and nothing left to tell");
+        assert_eq!(runner.step().await, Next::Wait);
     }
 
     /// A swarm turn that could not be run at all leaves no report: the

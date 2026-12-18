@@ -211,8 +211,10 @@ pub(crate) fn status_text(status: &wire::LedgerStatus, view: Option<&View>) -> S
         }
         head.push('.');
         lines.push(head);
-        if status.set_aside > 0 {
-            lines.push(format!("{} of this machine's changes lie past the seal and were set aside: its database keeps and lists them.", status.set_aside));
+        match status.set_aside {
+            0 => {}
+            1 => lines.push("1 change of this machine's lies past the seal and was set aside: its database keeps and lists it.".to_string()),
+            n => lines.push(format!("{n} changes of this machine's lie past the seal and were set aside: its database keeps and lists them.")),
         }
         for stream in &status.streams {
             let of = if stream.bound { name(stream.member) } else { "no member (not bound)".to_string() };
@@ -370,8 +372,10 @@ mod tests {
         over.epoch.as_mut().unwrap().ledger.as_mut().unwrap().stand = wire::LedgerStand::Sealed as i32;
         assert_eq!(
             status_text(&sealed, Some(&over)),
-            format!("The ledger of epoch 6e6e6e6e6e6e is sealed. Its digest: {}.\n2 of this machine's changes lie past the seal and were set aside: its database keeps and lists them.", "d1".repeat(32))
+            format!("The ledger of epoch 6e6e6e6e6e6e is sealed. Its digest: {}.\n2 changes of this machine's lie past the seal and were set aside: its database keeps and lists them.", "d1".repeat(32))
         );
+        let one = wire::LedgerStatus { set_aside: 1, ..sealed.clone() };
+        assert!(status_text(&one, Some(&over)).ends_with("\n1 change of this machine's lies past the seal and was set aside: its database keeps and lists it."), "{}", status_text(&one, Some(&over)));
         let waits = wire::LedgerStatus { seal_digest: "d1".repeat(32), sealed: false, peers: Vec::new(), streams: Vec::new(), held: Vec::new(), ..status() };
         assert!(status_text(&waits, Some(&over)).contains("Its seal waits for records this machine does not hold yet (digest d1d1"), "{}", status_text(&waits, Some(&over)));
         assert_eq!(status_text(&wire::LedgerStatus::default(), None), "This instance's swarm service keeps no ledger.");

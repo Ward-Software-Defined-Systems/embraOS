@@ -1266,6 +1266,11 @@ impl<D: Db> Worker<D> {
             _ => fault.to_string(),
         })?;
         self.streams.entry(self.replica.as_ref().map(|replica| replica.origin).unwrap_or_default()).or_insert(epoch.me);
+        // This machine holds the record from now on: its database is read
+        // again, so that the answer counts it (the last look did not have it).
+        if let Ok(replica) = self.db.replica(&collection).await {
+            self.replica = Some(replica);
+        }
         let told = self.told(&epoch, &collection);
         self.found(&epoch, &told, &stored).ok_or_else(|| "the ledger's database stored the record and its answer does not read".to_string())
     }
