@@ -310,6 +310,12 @@ fn prepare(pid: u32) -> Result<Cmdline> {
     // CA bundle is written to exists now.
     if pid == 1 {
         supervisor::scrub_boot_environment();
+        // Before any service, and so before any program of another user:
+        // `/run` and the ephemeral tmpfs are root's alone to write, and in
+        // the directories every user may write the kernel follows no link
+        // and opens no file that another user left there.
+        mount::set_root_modes();
+        boot::protect_links();
         // A program lost to a fault is written into the kernel's log from
         // here on: before any service, so that the first one is covered.
         boot::record_fatal_signals();

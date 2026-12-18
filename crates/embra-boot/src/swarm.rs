@@ -13,7 +13,7 @@
 //! read.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::net::Card;
 
@@ -382,18 +382,7 @@ pub fn write_status(path: &Path, status: &Status) -> std::io::Result<()> {
 /// A record written whole: a temporary file beside it, synced and renamed
 /// over, so a reader finds the old record or the new one.
 pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    crate::whole::write(path, text.as_bytes())
 }
 
 /// A record's text, or `None` when there is no file.
@@ -408,6 +397,7 @@ pub(crate) fn read_record(path: &Path, what: &str) -> Result<Option<String>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("embra-boot-swarm-{name}-{}", std::process::id()));

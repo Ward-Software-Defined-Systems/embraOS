@@ -777,21 +777,10 @@ fn once<T>(slot: &mut Option<T>, value: T, shown: &str) -> Result<(), String> {
 /// Writes a record whole: a temporary file beside the target, synced, then
 /// renamed over it, so a reader never sees half a record.
 fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // The record's whole name with `.tmp` after it, never its extension
-    // replaced: a record named after a model (`qwen3.5-4b`) has a dot in
-    // its name, and two such models would share one temporary file.
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    // The file beside it carries the record's whole name, never its
+    // extension replaced: a record named after a model (`qwen3.5-4b`) has
+    // a dot in its name, and two such models would share one file.
+    crate::whole::write(path, text.as_bytes())
 }
 
 /// A record's text, or `None` when there is no file.

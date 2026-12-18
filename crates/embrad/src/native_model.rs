@@ -554,7 +554,7 @@ pub(crate) fn trim_log(log: &Path) {
     if len <= LOG_MAX {
         return;
     }
-    let Ok(mut file) = std::fs::OpenOptions::new().read(true).append(true).open(log) else { return };
+    let Ok(mut file) = crate::supervisor::log_again().read(true).append(true).open(log) else { return };
     let mut kept = Vec::new();
     if file.seek(SeekFrom::Start(len - LOG_KEEP)).is_err() || file.read_to_end(&mut kept).is_err() {
         return;
@@ -1032,7 +1032,7 @@ impl Keeper {
         let log = {
             use std::os::unix::fs::OpenOptionsExt;
             // Root's alone, as every service's log.
-            std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.paths.log)
+            crate::supervisor::log_again().create(true).append(true).mode(0o600).open(&self.paths.log)
         };
         let (out, err) = match log.and_then(|f| Ok((f.try_clone()?, f))) {
             Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
@@ -2529,6 +2529,14 @@ mod tests {
         assert!(kept.starts_with(b"[embrad] the log passed 8 MiB; its last 1 MiB follows\n"));
         assert_eq!(last_log_line(&log).as_deref(), Some("the last line"));
         assert_eq!(last_log_line(&dir.join("none")), None);
+
+        // A link at the log's place is not followed: the file it names is not cut back.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, &long).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &log).unwrap();
+        trim_log(&log);
+        assert_eq!(std::fs::read(&elsewhere).unwrap().len(), long.len(), "what a link names is left as it is");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

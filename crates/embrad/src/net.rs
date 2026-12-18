@@ -620,12 +620,11 @@ mod this_machine {
         }
     }
 
-    /// Writes `text` through a temporary file beside `path` and a rename,
-    /// so a reader never sees half of it.
+    /// Writes `text` through a new file beside `path` and a rename, so a
+    /// reader never sees half of it and nothing is written through a name
+    /// that was left there (`embra_boot::whole`).
     fn write_whole(path: &Path, text: &str) {
-        let tmp = path.with_extension("tmp");
-        let done = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(e) = done {
+        if let Err(e) = embra_boot::whole::write(path, text.as_bytes()) {
             warn!("{} could not be written: {e}", path.display());
         }
     }

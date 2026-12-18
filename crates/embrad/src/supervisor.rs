@@ -720,7 +720,7 @@ impl Supervisor {
                     crate::console::emit_bytes(b.as_bytes());
                 }
                 info!("Redirecting embrad output to log file");
-                if let Ok(log) = std::fs::File::create("/embra/ephemeral/embrad.log") {
+                if let Ok(log) = new_log(Path::new("/embra/ephemeral/embrad.log")) {
                     use std::os::unix::io::AsRawFd;
                     let fd = log.as_raw_fd();
                     unsafe {
@@ -1909,12 +1909,35 @@ pub(crate) fn service_log(path: &Path) -> std::io::Result<std::fs::File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("{}: the log of the run before could not be kept ({e})", path.display()),
     }
-    // Root's alone from the moment it is made: a service's log can carry
-    // what other users must not read (the display console's carries the web
-    // console's token). The logs are on the ephemeral tmpfs, made by this
-    // boot's embrad alone.
+    new_log(path)
+}
+
+/// A log made new at `path`, root's alone from the moment it is made: a
+/// service's log can carry what other users must not read (the display
+/// console's carries the web console's token). What is at the place is
+/// removed and never opened: neither a log that could not be kept, nor a
+/// name another program left there, a link among them, which a create
+/// that opens what it finds wrote the log through. The logs are on the
+/// ephemeral tmpfs, made by this boot's embrad alone.
+pub(crate) fn new_log(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+    let make = || std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path);
+    match make() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            make()
+        }
+        made => made,
+    }
+}
+
+/// The options a log that is there is opened again with, by its path: a
+/// link at its place is not followed.
+pub(crate) fn log_again() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.custom_flags(libc::O_NOFOLLOW);
+    options
 }
 
 /// The display console's directories, before each spawn (a restart finds
@@ -4047,8 +4070,14 @@ mod display_console_tests {
         drop(service_log(&log).unwrap());
         assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600, "the next run's");
         assert_eq!(std::fs::metadata(dir.join("embra-kiosk.log.prev")).unwrap().permissions().mode() & 0o777, 0o600, "the run before, kept");
+        // The logs embrad opens by their path, each without following a
+        // link: the model server's, which it makes; the same log cut back;
+        // the swarm service's, opened again to append.
         let keeper = include_str!("native_model.rs");
-        assert!(keeper.contains("std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.paths.log)"), "the model server's log");
+        assert!(keeper.contains("crate::supervisor::log_again().create(true).append(true).mode(0o600).open(&self.paths.log)"), "the model server's log");
+        assert!(keeper.contains("crate::supervisor::log_again().read(true).append(true).open(log)"), "the log that is cut back");
+        assert!(include_str!("swarm.rs").contains("crate::supervisor::log_again().append(true).open(&self.paths.log)"), "the swarm service's log");
+        assert!(include_str!("supervisor.rs").contains("new_log(Path::new(\"/embra/ephemeral/embrad.log\"))"), "embrad's own");
         // The display console's profile, which holds what the page stored.
         prepare_kiosk_dirs_in(&dir.join("run-user"), &dir.join("kiosk"));
         for made in ["run-user", "kiosk"] {
@@ -4082,6 +4111,44 @@ mod display_console_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         // A directory that is not there fails as before, at the create.
         assert!(service_log(&dir.join("absent/embra-web.log")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A log is made new at its place and never opened through what is
+    /// there. A link that was left at a log's name (the moment after the
+    /// log of the run before is moved aside, by a program of another user
+    /// where it could write the directory) named the file the service's
+    /// output then went into, cut to nothing first. The link is removed,
+    /// the file it named keeps its bytes, and the log is a file of its own.
+    /// A log that is there is opened again without following a link.
+    #[test]
+    fn a_log_is_made_new_and_never_through_a_link_left_at_its_name() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("embrad-log-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (victim, log) = (dir.join("soul.sha256"), dir.join("embra-brain.log"));
+        std::fs::write(&victim, "the seal\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &log).unwrap();
+        // The link is no log of a run before: it cannot be kept, and is not followed.
+        let mut made = new_log(&log).unwrap();
+        made.write_all(b"the run's first line\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "the seal\n", "the file the link named is untouched");
+        assert!(std::fs::symlink_metadata(&log).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "the run's first line\n");
+
+        // Opened again by its path: a link put in its place meanwhile is refused.
+        assert!(log_again().append(true).open(&log).is_ok());
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&victim, &log).unwrap();
+        assert!(log_again().append(true).open(&log).is_err(), "no log is opened through a link");
+        assert!(log_again().create(true).append(true).open(&log).is_err(), "nor made through one");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "the seal\n");
+
+        // And a service's start goes through both: the link is moved aside as the run before, and the log is new.
+        drop(service_log(&log).unwrap());
+        assert!(std::fs::symlink_metadata(&log).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "the seal\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

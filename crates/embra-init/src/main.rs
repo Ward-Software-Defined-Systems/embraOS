@@ -98,6 +98,14 @@ const NEWROOT: &str = "/mnt/root";
 /// memory, and git runs no hook (the hooks path is pinned to an empty
 /// directory under STATE).
 #[cfg(target_os = "linux")]
+/// The mode every tmpfs of the initramfs is mounted with: its root is
+/// root's alone to write. A tmpfs mounted without a mode is 1777, and root
+/// writes fixed names into each of these: a program of another user that
+/// could make a name there made the one root would write next (embrad
+/// sets the modes again, `mount::TMPFS_ROOTS`).
+#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "the mounts are the initramfs's, on Linux"))]
+const ROOTS_ALONE: &str = "mode=0755";
+
 const DATA_FLAGS: nix::mount::MsFlags = nix::mount::MsFlags::MS_NOSUID.union(nix::mount::MsFlags::MS_NODEV).union(nix::mount::MsFlags::MS_NOEXEC);
 
 #[cfg(target_os = "linux")]
@@ -231,7 +239,7 @@ fn install_boot(console: &mut BootConsole, cmdline: &embra_boot::Cmdline) -> Res
     mount(Some(loop_dev.as_path()), NEWROOT, Some("squashfs"), MsFlags::MS_RDONLY, None::<&str>)?;
 
     // STATE and DATA: tmpfs, the flags of a disk boot.
-    for (sub, size) in [("state", "size=64M"), ("data", "size=256M")] {
+    for (sub, size) in [("state", "size=64M,mode=0755"), ("data", "size=256M,mode=0755")] {
         let path = format!("{NEWROOT}/embra/{sub}");
         std::fs::create_dir_all(&path)?;
         mount(Some("tmpfs"), path.as_str(), Some("tmpfs"), DATA_FLAGS, Some(size))?;
@@ -242,7 +250,7 @@ fn install_boot(console: &mut BootConsole, cmdline: &embra_boot::Cmdline) -> Res
     // skipped when /run is mounted already, so it survives.
     let run = format!("{NEWROOT}/run");
     std::fs::create_dir_all(&run)?;
-    mount(Some("tmpfs"), run.as_str(), Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, None::<&str>)?;
+    mount(Some("tmpfs"), run.as_str(), Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(ROOTS_ALONE))?;
     let media_in_root = format!("{NEWROOT}/run/embra/media");
     std::fs::create_dir_all(&media_in_root)?;
     mount(Some(MEDIA), media_in_root.as_str(), None::<&str>, MsFlags::MS_MOVE, None::<&str>)?;
@@ -274,7 +282,7 @@ impl View {
         use nix::mount::{mount, MsFlags};
         if !self.run {
             let run = format!("{NEWROOT}/run");
-            mount(Some("tmpfs"), run.as_str(), Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, None::<&str>)
+            mount(Some("tmpfs"), run.as_str(), Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(ROOTS_ALONE))
                 .map_err(|e| format!("mount tmpfs on {run}: {e}"))?;
             self.run = true;
         }
@@ -468,7 +476,7 @@ fn encryption_boot(console: &mut BootConsole, view: &mut View, asked: &volumes::
         volumes::Asked::Menu => say!(console, "Encryption boot: chosen in the boot menu (embra.mode=encrypt)"),
         volumes::Asked::Volumes(why) => say!(console, "Encryption boot: {why}"),
     }
-    for (sub, size) in [("state", "size=64M"), ("data", "size=256M")] {
+    for (sub, size) in [("state", "size=64M,mode=0755"), ("data", "size=256M,mode=0755")] {
         let path = format!("{NEWROOT}/embra/{sub}");
         std::fs::create_dir_all(&path)?;
         mount(Some("tmpfs"), path.as_str(), Some("tmpfs"), DATA_FLAGS, Some(size))?;
@@ -502,7 +510,7 @@ fn switch_and_exec(console: &mut BootConsole) -> Result<(), Box<dyn std::error::
         eph_path.as_str(),
         Some("tmpfs"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        Some("size=512M"),
+        Some("size=512M,mode=0755"),
     )?;
 
     // Step 6: Move mount points into new root
@@ -824,6 +832,25 @@ mod view_tests {
         assert!(src.contains("    if boot != volumes::Boot::Plain {\n        say!(console, \"{state_line}\");\n        say!(console, \"{data_line}\");\n    }\n"), "every other boot says both first");
     }
 
+    /// Every tmpfs the initramfs mounts names its root's mode, root's alone
+    /// to write: the ephemeral tmpfs, `/run` in the boots that mount it
+    /// here, and STATE and DATA in the two boots that put a tmpfs in their
+    /// place. One mounted without a mode is 1777: every user's to write,
+    /// with root's fixed names in it.
+    #[test]
+    fn every_tmpfs_the_initramfs_mounts_is_roots_alone_to_write() {
+        let code = include_str!("main.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        assert_eq!(code.matches("Some(\"tmpfs\"),").count(), 10, "five mounts, each naming tmpfs as its source and its type");
+        let without = code.lines().filter(|line| line.contains("Some(\"tmpfs\")") && line.contains("None::<&str>")).count();
+        assert_eq!(without, 0, "none is mounted without its options");
+        assert_eq!(code.matches("\"size=").count(), 5, "STATE and DATA twice, and the ephemeral tmpfs");
+        assert_eq!(code.matches(",mode=0755\"").count(), 5, "every size comes with the mode");
+        assert_eq!(code.matches("Some(ROOTS_ALONE))").count(), 2, "/run, in the install boot and in the view");
+        assert_eq!(code.matches("DATA_FLAGS, Some(size))?;").count(), 2);
+        assert!(code.contains("Some(\"size=512M,mode=0755\"),"), "the ephemeral tmpfs");
+        assert_eq!(crate::ROOTS_ALONE, "mode=0755");
+    }
+
     /// An encryption boot puts tmpfs where STATE and DATA go, mounts no
     /// volume, and leaves the mark under the root's /run, which the view
     /// keeps, with the text that says who asked.
@@ -832,7 +859,7 @@ mod view_tests {
         let src = include_str!("main.rs");
         let f = &src[src.find("\nfn encryption_boot(").expect("encryption_boot")..];
         let f = &f[..f.find("\n}\n").expect("its end")];
-        assert!(f.contains("for (sub, size) in [(\"state\", \"size=64M\"), (\"data\", \"size=256M\")] {"), "tmpfs for both");
+        assert!(f.contains("for (sub, size) in [(\"state\", \"size=64M,mode=0755\"), (\"data\", \"size=256M,mode=0755\")] {"), "tmpfs for both");
         assert!(f.contains("mount(Some(\"tmpfs\"), path.as_str(), Some(\"tmpfs\"), DATA_FLAGS, Some(size))?;"));
         assert!(!f.contains("mount_volume(") && !f.contains("open_volume(") && !f.contains("Some(\"ext4\")"), "no volume mounted or opened");
         assert!(f.contains("format!(\"{NEWROOT}{}\", embra_boot::luks::RESUME_MARK)") && f.contains("std::fs::write(&mark, volumes::mark_text(asked))"), "the mark, under the root");

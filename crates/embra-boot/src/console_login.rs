@@ -206,12 +206,7 @@ pub fn lock_now(path: &Path) -> io::Result<String> {
     let mut bytes = [0u8; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let stamp: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, format!("{stamp}\n"))?;
-    std::fs::rename(&tmp, path)?;
+    crate::whole::write(path, format!("{stamp}\n").as_bytes())?;
     Ok(stamp)
 }
 

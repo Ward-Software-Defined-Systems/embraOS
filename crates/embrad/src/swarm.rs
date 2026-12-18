@@ -469,7 +469,7 @@ impl Keeper {
         // of its own to write one. The run before is kept beside it, and
         // this one is opened to append, so that it can be cut back while
         // the service writes (`trim_log`): the log is on a tmpfs.
-        let log = crate::supervisor::service_log(&self.paths.log).and_then(|_| std::fs::OpenOptions::new().append(true).open(&self.paths.log));
+        let log = crate::supervisor::service_log(&self.paths.log).and_then(|_| crate::supervisor::log_again().append(true).open(&self.paths.log));
         let (out, err) = match log.and_then(|file| Ok((file.try_clone()?, file))) {
             Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
             Err(_) => (Stdio::null(), Stdio::null()),

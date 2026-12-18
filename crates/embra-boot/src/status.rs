@@ -73,15 +73,9 @@ pub fn with_state(text: &str, st: &BootState) -> String {
 /// `text` written beside `path` and renamed over it, so a reader finds the
 /// file before or after the write and never a part of it. The name beside
 /// it carries the writer's process id: embrad and the updater each have
-/// their own.
+/// their own ([`crate::whole`]).
 pub fn write_whole(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::whole::write(path, text.as_bytes())
 }
 
 /// The A/B state the updater has just written to GRUB's block, put into the
@@ -233,12 +227,7 @@ impl FailedSnapshot {
 
     /// Write the record whole: beside its place, then a rename.
     pub fn write_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.text())?;
-        std::fs::rename(&tmp, path)
+        crate::whole::write(path, self.text().as_bytes())
     }
 
     /// The record at `path`; none when the file is absent or is no record.
@@ -333,12 +322,7 @@ impl DisplayConsole {
 
     /// Write the record whole: beside its place, then a rename.
     pub fn write_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.text())?;
-        std::fs::rename(&tmp, path)
+        crate::whole::write(path, self.text().as_bytes())
     }
 
     /// The record at `path`; none when the file is absent or is no record.

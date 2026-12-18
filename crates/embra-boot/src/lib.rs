@@ -50,6 +50,7 @@ pub mod slot;
 pub mod virtual_gpu;
 pub mod vt;
 pub mod web_token;
+pub mod whole;
 pub mod wifi;
 pub mod state;
 pub mod status;

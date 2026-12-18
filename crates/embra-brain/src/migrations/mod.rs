@@ -48,7 +48,7 @@ pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
     // stored version down — and the refusal is left where embrad reads it.
     if current_version > CURRENT_SCHEMA_VERSION as i32 {
         let reason = schema_ahead_refusal(current_version, CURRENT_SCHEMA_VERSION, env!("CARGO_PKG_VERSION"));
-        if let Err(e) = std::fs::write(REFUSAL_PATH, &reason) {
+        if let Err(e) = embra_boot::whole::write(std::path::Path::new(REFUSAL_PATH), reason.as_bytes()) {
             warn!("the refusal could not be written to {REFUSAL_PATH}: {e}");
         }
         anyhow::bail!("embra-brain refused to start: {reason}");

@@ -410,13 +410,7 @@ impl ClockStatus {
     /// Written whole: a temporary file beside it, then a rename, so a
     /// reader never meets half a record.
     pub fn write(&self) -> std::io::Result<()> {
-        let path = std::path::Path::new(STATUS_PATH);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        crate::whole::write(std::path::Path::new(STATUS_PATH), self.to_text().as_bytes())
     }
 
     /// One line for a status surface.

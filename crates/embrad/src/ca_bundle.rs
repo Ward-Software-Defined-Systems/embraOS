@@ -205,7 +205,7 @@ pub fn setup_operator_ca_trust() {
         );
         return;
     };
-    if let Err(e) = std::fs::write(CA_MERGED_BUNDLE, &merged) {
+    if let Err(e) = embra_boot::whole::write(std::path::Path::new(CA_MERGED_BUNDLE), merged.as_bytes()) {
         warn!("Operator CA trust DISABLED: cannot write {}: {}", CA_MERGED_BUNDLE, e);
         return;
     }

@@ -217,6 +217,41 @@ pub fn record_fatal_signals_in(proc_sys: &Path) -> Vec<(&'static str, io::Error)
         .collect()
 }
 
+/// The kernel's link protections, under `/proc/sys`, each with the value
+/// it is given. In a directory every user may write that has the sticky
+/// bit (`/tmp`, `/dev/shm`): a link is followed only by its owner or when
+/// it is the directory owner's (`protected_symlinks`), and a file or a
+/// FIFO another user made there is not opened with `O_CREAT`
+/// (`protected_regular`, `protected_fifos`; 2 covers a directory a group
+/// may write as well). Everywhere: a hard link is made only to a file its
+/// maker owns or may read and write (`protected_hardlinks`). The kernel's
+/// own default for all four is off; a distribution's sysctl files turn
+/// them on, and this image has none.
+pub const LINK_PROTECTIONS: [(&str, &str); 4] =
+    [("fs/protected_symlinks", "1"), ("fs/protected_hardlinks", "1"), ("fs/protected_fifos", "2"), ("fs/protected_regular", "2")];
+
+/// The protections turned on under `proc_sys`. What comes back is each
+/// that could not be written, with the reason.
+pub fn protect_links_in(proc_sys: &Path) -> Vec<(&'static str, io::Error)> {
+    LINK_PROTECTIONS
+        .iter()
+        .filter_map(|(name, value)| std::fs::write(proc_sys.join(name), format!("{value}\n")).err().map(|e| (*name, e)))
+        .collect()
+}
+
+/// PID 1's own call, once at boot, before any service: root writes
+/// nothing through a link, and opens no file, that a program of another
+/// user left in a directory every user may write.
+pub fn protect_links() {
+    let failed = protect_links_in(Path::new("/proc/sys"));
+    for (name, e) in &failed {
+        warn!("the kernel's link protections: /proc/sys/{name} could not be set ({e})");
+    }
+    if failed.is_empty() {
+        info!("the kernel follows no link and opens no file that another user left in a directory every user may write");
+    }
+}
+
 /// PID 1's own call, once at boot, before any service: the display
 /// console's renderer died on a machine and nothing on it said of what
 /// (the kernel's log is where the tools read it, `system_logs`).
@@ -407,6 +442,37 @@ pub fn after_services_healthy(cmdline: &Cmdline, mode: BootMode) -> Confirmed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel's four link protections are turned on, each in its own
+    /// file with its own value; one the kernel does not have is named, and
+    /// the others are written all the same.
+    #[test]
+    fn the_kernels_link_protections_are_turned_on() {
+        let dir = std::env::temp_dir().join(format!("embrad-link-protections-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fs")).unwrap();
+        for (name, _) in LINK_PROTECTIONS {
+            std::fs::write(dir.join(name), "0\n").unwrap();
+        }
+        assert!(protect_links_in(&dir).is_empty());
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(
+            LINK_PROTECTIONS.map(|(name, _)| (name, read(name))),
+            [
+                ("fs/protected_symlinks", "1\n".to_string()),
+                ("fs/protected_hardlinks", "1\n".to_string()),
+                ("fs/protected_fifos", "2\n".to_string()),
+                ("fs/protected_regular", "2\n".to_string()),
+            ]
+        );
+        // A directory in a switch's place: it cannot be written, and is named.
+        std::fs::remove_file(dir.join("fs/protected_fifos")).unwrap();
+        std::fs::create_dir(dir.join("fs/protected_fifos")).unwrap();
+        std::fs::write(dir.join("fs/protected_regular"), "0\n").unwrap();
+        assert_eq!(protect_links_in(&dir).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["fs/protected_fifos"]);
+        assert_eq!(read("fs/protected_regular"), "2\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Both of the kernel's switches are turned on, each in its own file;
     /// a kernel without one of them is a record that is not kept and is
