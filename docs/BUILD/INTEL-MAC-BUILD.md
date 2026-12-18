@@ -138,7 +138,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 >   -smbios "type=11,value=embra.cols=$(tput cols) embra.rows=$(tput lines)" \
 >   -vga virtio -display cocoa -serial mon:stdio \
 >   -device qemu-xhci -device usb-tablet \
->   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345,hostfwd=tcp::3346-:3346,hostfwd=tcp::3347-:3347
+>   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345,hostfwd=tcp::3346-:3346,hostfwd=tcp::3347-:3347,hostfwd=tcp::3348-:3348
 > ```
 > This window shows the boot log and then the display console at 1920x1080, with
 > the keyboard, the pointer and a click. `-vga std` in place of `-vga virtio`
@@ -231,9 +231,9 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > The build fails if the model is missing from the rootfs rather than shipping an image whose
 > retrieval silently falls back to keyword-only.
 
-> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
-> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's two ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch);
-> other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those two ports, and nothing else. apid's REST port answers `/health`
+> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, the model server's, 8091, of a native model, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
+> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's three ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch, 3348 for the ledger's database);
+> other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those three ports, and nothing else. apid's REST port answers `/health`
 > to any caller, and nothing else (the version and the brain's status, the LLM provider's
 > probe among it, are on the web console's status strip). Test:
 > ```bash

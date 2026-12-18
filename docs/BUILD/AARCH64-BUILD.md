@@ -163,7 +163,7 @@ EMBRA_DISK_IF=nvme ./scripts/run-qemu-aarch64.sh disk.qcow2   # a disk on that b
 >   -smbios "type=11,value=embra.cols=$(tput cols) embra.rows=$(tput lines)" \
 >   -device virtio-gpu-pci -display cocoa -serial mon:stdio \
 >   -device qemu-xhci -device usb-kbd -device usb-tablet \
->   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345,hostfwd=tcp::3346-:3346,hostfwd=tcp::3347-:3347
+>   -nic user,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp::3345-:3345,hostfwd=tcp::3346-:3346,hostfwd=tcp::3347-:3347,hostfwd=tcp::3348-:3348
 > ```
 > `-device ramfb` in place of `-device virtio-gpu-pci` gives the firmware's own
 > framebuffer, which the kernel's `simpledrm` takes over: it shows GRUB's menu, the boot
@@ -250,9 +250,9 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > **skipped on macOS** and run by the Docker Buildroot pass instead. The build fails if the model is
 > missing from the rootfs rather than shipping keyword-only retrieval.
 
-> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, and the model server's, 8091, of a native model, bind the machine's loopback and are not forwarded),
-> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's two ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch);
-> other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those two ports, and nothing else. apid's REST port answers `/health`
+> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, the model server's, 8091, of a native model, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
+> and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's three ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch, 3348 for the ledger's database);
+> other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those three ports, and nothing else. apid's REST port answers `/health`
 > to any caller, and nothing else (the version and the brain's status, the LLM provider's
 > probe among it, are on the web console's status strip). Test:
 > ```bash
@@ -473,7 +473,7 @@ Only these lines differ — everything else (packages, overlay, filesystem) is i
 | Kernel image | `bzImage` | `Image` |
 | Consoles | `console=tty0 console=ttyS0` | `console=tty0 console=ttyAMA0` (the serial line, last, owns `/dev/console`; embra-init's and embrad's boot messages go to it and to the display both; both consoles rendered into `grub.cfg` by `post_build.sh`, the serial one alone passed by the direct path) |
 | Default UI | embra-web console; `EMBRA_TUI=1` → serial TUI | identical |
-| Port forwards | 127.0.0.1:8443; *:3345, *:3346, *:3347 (both UI modes; 100 higher for each `EMBRA_INSTANCE`) | identical |
+| Port forwards | 127.0.0.1:8443; *:3345, *:3346, *:3347, *:3348 (both UI modes; 100 higher for each `EMBRA_INSTANCE`) | identical |
 | Display | `EMBRA_VNC=1` — a VNC server on the host's loopback beside the serial line | the same switch, with a virtio-gpu, a USB keyboard and a USB tablet; for a window, `-device virtio-gpu-pci -display cocoa` with a USB keyboard and tablet by hand ([Boot](#3-boot)) |
 | Network | QEMU's user network; `EMBRA_DHCP_START=<address>` picks the leased address | identical; a bridged NIC through `vmnet-bridged` under `sudo` ([Boot](#3-boot)) |
 | Display console | the web console on the display through WPE WebKit and cog | the same stack, on a virtio-gpu display with a USB keyboard and tablet (1920x1080; the command under [Boot](#3-boot)) or on `ramfb`, the firmware's framebuffer (800x600), through `EMBRA_VNC=1` on the launcher or in a window by hand (WebKit's compile is the heaviest phase of the build: about 3.5 GiB of VM memory per job, the `JOBS` note above) |
