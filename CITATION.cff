@@ -27,8 +27,8 @@ identifiers:
     value: "10.5281/zenodo.20673525"
     description: "Concept DOI — resolves to the latest version"
   - type: doi
-    value: "10.5281/zenodo.25262536"
-    description: "Version DOI — v0.34.0-phase2"
+    value: "10.5281/zenodo.25339857"
+    description: "Version DOI — v0.36.0-phase2"
 keywords:
   - "operating system"
   - "artificial intelligence"
