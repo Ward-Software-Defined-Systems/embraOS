@@ -356,11 +356,25 @@ pub(crate) async fn query(hub: Option<&Hub>, args: LedgerQueryArgs) -> Result<St
     // The names and the count of the members are this epoch's: a ledger
     // of another epoch is shown without them.
     let view = in_an_epoch.then(|| hub.with_view(Clone::clone)).flatten();
-    if args.status == Some(true) {
-        let answer = ledger::ask(link.as_ref(), wire::ledger_ask::Ask::Status(true)).await.map_err(not_read)?;
-        return Ok(texts::defused(ledger::status_json(&answer.status.unwrap_or_default(), view.as_ref())).to_string());
-    }
     let named = args.epoch.as_deref().map(str::trim).filter(|digits| !digits.is_empty());
+    if args.status == Some(true) {
+        let status = ledger::ask(link.as_ref(), wire::ledger_ask::Ask::Status(true)).await.map_err(not_read)?.status.unwrap_or_default();
+        // An epoch named beside it is read first, as it is without it: digits
+        // that name no ledger this machine holds are refused, never answered
+        // with the status of the epoch this instance is in. The status is
+        // that epoch's and the list of what the machine holds: another
+        // epoch's ledger is read without it.
+        if let Some(digits) = named {
+            let id = ledger::named_among(&status.held, digits).map_err(|why| refused(format!("refused: {why}")))?;
+            if !(in_an_epoch && id == status.epoch_id) {
+                return Err(refused(format!(
+                    "refused: `status` shows the ledger of the epoch this instance is in and the ledgers this machine holds; the ledger of epoch {} is read with `epoch` alone",
+                    ledger::whole_id(&id)
+                )));
+            }
+        }
+        return Ok(texts::defused(ledger::status_json(&status, view.as_ref())).to_string());
+    }
     let (epoch_id, view) = match named {
         Some(digits) => {
             let status = ledger::ask(link.as_ref(), wire::ledger_ask::Ask::Status(true)).await.map_err(not_read)?.status.unwrap_or_default();
@@ -1084,5 +1098,38 @@ mod tests {
         answers(&idle_link, wire::LedgerAnswer { status: Some(held_alone), ..Default::default() });
         let listed: serde_json::Value = serde_json::from_str(&said(query(Some(&idle), LedgerQueryArgs { status: Some(true), ..asks() }).await)).unwrap();
         assert_eq!((&listed["holds"], listed.get("ledger")), (&json!(["32".repeat(16)]), None));
+    }
+
+    /// `status` with an epoch named beside it reads the name first, as the
+    /// query without `status` does: digits that are no name, and an epoch
+    /// whose ledger this machine does not hold, are refused, never answered
+    /// with the status of the epoch this instance is in; another epoch's
+    /// ledger is read without `status`; the epoch it is in, by its digits,
+    /// is its status (the instances' note 1937 on their tracker's #29).
+    #[tokio::test]
+    async fn a_status_beside_an_epoch_that_is_not_held_or_no_name_is_refused() {
+        let (hub, link) = hub_with_ledger(1, wire::Phase::Running, wire::LedgerStand::Open);
+        let this = vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let other = vec![0x32; 16];
+        let status = wire::LedgerStatus { kept: true, epoch_id: this.clone(), held: vec![this.clone(), other.clone()], ..Default::default() };
+        let status_beside = |digits: &str| LedgerQueryArgs { status: Some(true), epoch: Some(digits.to_string()), ..asks() };
+        for (digits, said_first) in [
+            ("abcd", "ERR refused: this machine holds no ledger of an epoch whose id begins with abcd. It holds: "),
+            ("3f", "ERR refused: an epoch is named by the first digits of its id, four at the least: \"3f\" is none"),
+            ("not an id", "ERR refused: an epoch is named by the first digits of its id, four at the least"),
+        ] {
+            answers(&link, wire::LedgerAnswer { status: Some(status.clone()), ..Default::default() });
+            let answer = said(query(Some(&hub), status_beside(digits)).await);
+            assert!(answer.starts_with(said_first), "{digits}: {answer}");
+        }
+        answers(&link, wire::LedgerAnswer { status: Some(status.clone()), ..Default::default() });
+        assert_eq!(
+            said(query(Some(&hub), status_beside("3232")).await),
+            format!("ERR refused: `status` shows the ledger of the epoch this instance is in and the ledgers this machine holds; the ledger of epoch {} is read with `epoch` alone", "32".repeat(16))
+        );
+        answers(&link, wire::LedgerAnswer { status: Some(status.clone()), ..Default::default() });
+        let own: serde_json::Value = serde_json::from_str(&said(query(Some(&hub), status_beside("3f9a1c")).await)).unwrap();
+        assert_eq!(own["holds"], json!([ledger::whole_id(&this), "32".repeat(16)]));
+        assert!(link.ledger_asked.lock().unwrap().iter().all(|asked| asked.ask == Some(wire::ledger_ask::Ask::Status(true))), "nothing but the status was asked");
     }
 }

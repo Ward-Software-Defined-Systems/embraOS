@@ -662,6 +662,12 @@ mod tests {
         assert_eq!(sealed[0].1.len(), 7, "three bindings, the charter's record, the frame's version and the two records");
         // What the seal says of itself is the leader's declare, with the key that signed it.
         let statement = net.of(&ders[1], |db| statement_of(&db.collections[&collection].sealed.as_ref().unwrap().statement)).expect("the seal carries the protocol's statement");
+        // A machine that fetched no ledger is not asked for the list of the
+        // ledgers it fetched once a peer tells a seal: no read of a
+        // collection that is not there, which the database counts as an error.
+        for der in &ders {
+            net.of(der, |db| assert!(!db.refused.iter().any(|(_, code)| code == "COLLECTION_NOT_FOUND"), "refused: {:?}", db.refused));
+        }
         assert_eq!(statement.epoch_id, epoch.id);
         assert!(statement.declare.is_some() && statement.key.is_some());
         // What each database was asked to be: frozen, thawed, frozen under the close's pause, sealed.
@@ -681,6 +687,56 @@ mod tests {
 
     fn hex_of(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The ledger's database refuses the service nothing at an epoch's
+    /// start, nor at the service's start again in an open epoch: the
+    /// epoch's collection is made before it is first read, and what a
+    /// stream holds (its binding, the charter's record) is not written into
+    /// it again; nor is an entry's, which the node does not hand over again. The database counts every refusal among its
+    /// clients' errors (its `[stats]` line), which the instances read as one
+    /// they could not attribute. The binding says when it was written, as
+    /// every record the service writes does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ledgers_database_refuses_nothing_at_an_epochs_start_or_at_a_services_start_again() {
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-quiet", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = crate::ledger::collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        let bindings = |der: &Vec<u8>| -> Vec<serde_json::Value> {
+            net.of(der, |db| db.collections.get(&collection).map(|held| held.documents().into_iter().filter(|document| document["kind"] == crate::ledger::KIND_BINDING).collect()).unwrap_or_default())
+        };
+        for der in &ders {
+            eventually("every stream's binding is in the machine's database", || bindings(der).len() == 3).await;
+            assert!(bindings(der).iter().all(|binding| binding["at_ms"].as_u64().is_some_and(|at| at > 0)), "{:?}", bindings(der));
+        }
+
+        // The machine that formed the epoch ratifies a version of the frame:
+        // its stream holds its binding, the charter's record and the
+        // entry's. Then its service stops and starts again, the epoch open,
+        // and is handed its entries again.
+        let kinds = |der: &Vec<u8>, kind: &str| net.of(der, |db| db.collections[&collection].documents().iter().filter(|document| document["kind"] == kind).count());
+        let mut next = machines[0].snapshot().await.frame.expect("the epoch's frame");
+        next.kinds.push(embra_swarm::proto::KindDecl { name: "challenge".to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
+        machines[0].control(Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })).await.unwrap();
+        eventually("the entry's record is in the machine's database", || kinds(&ders[0], crate::ledger::KIND_LOG) == 1).await;
+        let former = machines.remove(0);
+        let (port, dir) = (former.link_port, former.stop().await);
+        let mut back = Machine::start_with_ledger(dir, "Embra", &cas[0], port, &net).await;
+        back.until("the machine is in its epoch again, its ledger open", |s| s.epoch.as_ref().is_some_and(|held| held.id == epoch.id) && ledger_of(s).stand() == LedgerStand::Open).await;
+        let mut written = back.append("finding", "After a start again", "").await;
+        for _ in 0..600 {
+            if written.as_ref().is_err_and(|why| why == crate::ledger::NOT_BOUND) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                written = back.append("finding", "After a start again", "").await;
+            }
+        }
+        assert_eq!(written.unwrap().oseq, 4, "after the binding, the charter's record and the entry's its stream held before the start");
+        assert_eq!((bindings(&ders[0]).len(), kinds(&ders[0], crate::ledger::KIND_CHARTER), kinds(&ders[0], crate::ledger::KIND_LOG)), (3, 1, 1));
+        for der in &ders {
+            net.of(der, |db| assert!(db.refused.is_empty(), "refused: {:?}", db.refused));
+        }
     }
 
     /// A machine that was away while the epoch ended learns the end when

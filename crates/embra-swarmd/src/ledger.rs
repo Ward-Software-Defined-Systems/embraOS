@@ -586,8 +586,8 @@ pub fn peers_wanted(me: usize, members: u32, machines: &[Machine], collection: &
 
 /// The record that binds a stream to its member: written under the
 /// stream's own name, and only for the stream the binding names.
-pub fn binding_document(origin: &[u8; NAME_LEN], binding: &LedgerBinding) -> Option<Value> {
-    (binding.origin == origin).then(|| json!({"_id": format!("{}.binding", hex(origin)), "kind": KIND_BINDING, "binding": hex(&binding.encode_to_vec())}))
+pub fn binding_document(origin: &[u8; NAME_LEN], binding: &LedgerBinding, at_ms: u64) -> Option<Value> {
+    (binding.origin == origin).then(|| json!({"_id": format!("{}.binding", hex(origin)), "kind": KIND_BINDING, "binding": hex(&binding.encode_to_vec()), "at_ms": at_ms}))
 }
 
 /// Whether a peer the database holds is the one wanted.
@@ -1012,11 +1012,17 @@ impl<D: Db> Worker<D> {
         if let Some(listed) = &self.fetched {
             return Ok(listed.clone());
         }
-        // A machine that fetched none has no such list.
-        let found = match self.db.query(FETCHED, json!({"filter": {}, "limit": 1000})).await {
-            Ok((found, _)) => found,
-            Err(fault) if fault.is("COLLECTION_NOT_FOUND") => Vec::new(),
-            Err(fault) => return Err(fault),
+        // A machine that fetched none has no such list, and is not asked for
+        // one: a read of a collection that is not there is answered 404,
+        // which the database counts among its clients' errors.
+        let found = if self.db.collections().await?.iter().any(|held| held == FETCHED) {
+            match self.db.query(FETCHED, json!({"filter": {}, "limit": 1000})).await {
+                Ok((found, _)) => found,
+                Err(fault) if fault.is("COLLECTION_NOT_FOUND") => Vec::new(),
+                Err(fault) => return Err(fault),
+            }
+        } else {
+            Vec::new()
         };
         let listed: Vec<String> = found.iter().filter_map(|document| document.get("collection").and_then(Value::as_str).map(str::to_string)).collect();
         self.fetched = Some(listed.clone());
@@ -1091,6 +1097,12 @@ impl<D: Db> Worker<D> {
     }
 
     async fn reconcile(&mut self, epoch: &Epoch, collection: &str) -> Result<(), Fault> {
+        // An epoch's collection is made before it is first read: a read of
+        // one that is not there is answered 404, and the database counts it
+        // among its clients' errors.
+        if self.replica.is_none() && !self.db.collections().await?.iter().any(|held| held == collection) {
+            self.db.make(collection).await?;
+        }
         let mut replica = match self.db.replica(collection).await {
             Ok(replica) => replica,
             Err(fault) if fault.is("COLLECTION_NOT_FOUND") || fault.is("NOT_REPLICATED") => {
@@ -1129,18 +1141,30 @@ impl<D: Db> Worker<D> {
             }
         }
         let open = replica.frozen.is_none() && replica.sealing.is_none() && replica.sealed.is_none();
+        // How much of this machine's stream there was before this look: a
+        // stream that holds records was written by this service's life
+        // before (a start again in an open epoch), and the binding and the
+        // charter's record it holds are not written twice. A second write
+        // is refused, and the database counts the refusal among its
+        // clients' errors. A node started again hands over no entry that
+        // took effect before, so the entries' records need no such look.
+        let held_before = replica.streams.iter().find(|head| head.origin == replica.origin).map_or(0, |head| head.oseq);
         // This machine's stream is said to be its member's.
         if open && !self.bound.contains(&replica.origin) {
-            match self.binding.take().and_then(|binding| binding_document(&replica.origin, &binding)) {
-                Some(document) => {
-                    match self.db.insert(collection, document).await {
+            // The binding is its stream's first record (below): a stream
+            // that holds a record holds it, and it is not written again.
+            if held_before > 0 {
+                self.bound.push(replica.origin);
+            } else {
+                match self.binding.take().and_then(|binding| binding_document(&replica.origin, &binding, wall_ms())) {
+                    Some(document) => match self.db.insert(collection, document).await {
                         Ok(_) => self.bound.push(replica.origin),
                         Err(fault) if fault.is("DOCUMENT_CONFLICT") => self.bound.push(replica.origin),
                         Err(fault) => return Err(fault),
+                    },
+                    None => {
+                        let _ = self.out.send(Said::Unbound(replica.origin)).await;
                     }
-                }
-                None => {
-                    let _ = self.out.send(Said::Unbound(replica.origin)).await;
                 }
             }
         }
@@ -1150,6 +1174,11 @@ impl<D: Db> Worker<D> {
         let open = open && self.bound.contains(&replica.origin);
         // The charter's record, by the machine that formed the epoch, and
         // this machine's own entries that took effect.
+        if open && epoch.formed_here && !self.charter_written && held_before > 0 {
+            let id = format!("{}.charter", hex(&replica.origin));
+            let (found, _) = self.db.query(collection, json!({"filter": {"kind": KIND_CHARTER}, "limit": 1000})).await?;
+            self.charter_written = found.iter().any(|document| document["_id"] == id.as_str());
+        }
         if open && epoch.formed_here && !self.charter_written {
             let charter = &epoch.sealed.view.charter;
             let document = json!({
@@ -1516,6 +1545,9 @@ pub(crate) mod fake {
         pub(crate) made: Vec<String>,
         /// What was asked of it while it did not answer.
         pub(crate) asked_while_down: Vec<&'static str>,
+        /// Every call it refused, with the code: the real database counts
+        /// each among its clients' errors in its `[stats]` line.
+        pub(crate) refused: Vec<(&'static str, String)>,
         next_id: u64,
     }
 
@@ -1621,7 +1653,12 @@ pub(crate) mod fake {
                 return Err(Fault::Unreached(why));
             }
             shared.pull(self.me);
-            call(shared.dbs.get_mut(&self.me).unwrap())
+            let state = shared.dbs.get_mut(&self.me).unwrap();
+            let answer = call(state);
+            if let Err(Fault::Refused { code, .. }) = &answer {
+                state.refused.push((what, code.clone()));
+            }
+            answer
         }
 
         fn collection<'a>(state: &'a mut State, name: &str) -> Result<&'a mut Collection, Fault> {
@@ -1884,10 +1921,12 @@ mod tests {
 
         // The binding's record is written for the stream it names, under that stream's name.
         let binding = LedgerBinding { epoch_id: vec![1; 16], member: 2, origin: vec![9; NAME_LEN], key: None, signature: vec![3; 64] };
-        let document = binding_document(&[9; NAME_LEN], &binding).expect("the stream it names");
+        let document = binding_document(&[9; NAME_LEN], &binding, 1_784_505_600_000).expect("the stream it names");
         assert_eq!((document["_id"].as_str(), document["kind"].as_str()), (Some(format!("{}.binding", "09".repeat(32)).as_str()), Some(KIND_BINDING)));
         assert_eq!(document["binding"].as_str().and_then(bytes_of).and_then(|bytes| LedgerBinding::decode(bytes.as_slice()).ok()), Some(binding.clone()));
-        assert_eq!(binding_document(&[8; NAME_LEN], &binding), None, "another stream's binding binds none here");
+        // It says when it was written, as every record the service writes does.
+        assert_eq!(document["at_ms"].as_u64(), Some(1_784_505_600_000));
+        assert_eq!(binding_document(&[8; NAME_LEN], &binding, 1), None, "another stream's binding binds none here");
     }
 
     /// The protocol is told this machine's own database and each other

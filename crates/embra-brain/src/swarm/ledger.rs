@@ -82,9 +82,18 @@ pub(crate) fn named_among(held: &[Vec<u8>], digits: &str) -> Result<Vec<u8>, Str
     }
 }
 
+/// When a record was written, as its writer's clock said. A record that
+/// says no time (a stream's binding, written before bindings said one) is
+/// said so, never as the clock's zero.
 fn at(ms: u64) -> String {
+    if ms == 0 {
+        return AT_NOT_RECORDED.to_string();
+    }
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64).map_or_else(|| ms.to_string(), |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
+
+/// What a record that says no time shows for it.
+const AT_NOT_RECORDED: &str = "not recorded";
 
 /// Who wrote a record: the member its stream is bound to, by name where
 /// this instance is in that epoch; what the record says of itself where
@@ -285,6 +294,10 @@ mod tests {
         assert_eq!((whole["body"].as_str().unwrap().len(), whole.get("body_cut")), (BODY_LISTED + 50, None));
         let no_body = record_json(&wire::LedgerRecord { body: String::new(), refs: Vec::new(), ..record("ab.5", "") }, Some(&view), false);
         assert!(no_body.get("body").is_none() && no_body.get("refs").is_none());
+        // A record that says no time (a binding written before bindings
+        // said one) is not shown at the clock's zero.
+        let no_time = record_json(&wire::LedgerRecord { at_ms: 0, ..record("ab.binding", "") }, Some(&view), false);
+        assert_eq!(no_time["at"], json!("not recorded"));
 
         // A record is its writer's text, whatever that member's database
         // took: each part is shown on its line, without what cannot be
