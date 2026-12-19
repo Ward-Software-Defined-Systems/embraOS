@@ -2,9 +2,9 @@
 //! loopback serves TLS 1.3 with a certificate the machine's CA issued for
 //! its own name under `localhost` ([`name_of`]: `embra-brain.localhost`),
 //! and every client verifies that name and no other, never `localhost` or
-//! an address: the swarm service's link certificate carries `localhost` and
-//! the machine's addresses, and a client that verified those would take a
-//! swarm service on the port for any service. A server with a list of
+//! an address: the web console's certificate carries `localhost` and the
+//! machine's addresses, and a client that verified those would take a web
+//! console on the port for any service. A server with a list of
 //! callers takes a client certificate of a service on it alone, in the
 //! handshake ([`Callers`]), and a handler is told which service called
 //! ([`Caller`]).

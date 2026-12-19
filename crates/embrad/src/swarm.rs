@@ -26,8 +26,9 @@
 //! environment, under a user and a group of its own
 //! (`embra_boot::swarm::SERVICE_ID`), and unable to gain a privilege it
 //! was not started with. It listens to other machines, and it holds an
-//! epoch's key in memory: nothing else of the OS runs under that id, so no
-//! other process that is not root's can signal or trace it.
+//! epoch's key in memory: nothing else of the OS runs under that id but
+//! the ledger's database, started the same way, so no other process that
+//! is not root's can signal or trace it.
 
 use embra_boot::swarm::{self, ServiceState, Status, Switch};
 use embra_boot::{mdns, names, net_settings, web};
@@ -148,9 +149,10 @@ pub(crate) fn service_id() -> Option<u32> {
 /// ports for the bus and the links, trustd beside it, its directory,
 /// whether the swarm is on, and while mDNS is on the name the machine
 /// answers to, mDNS's port and the consoles it announces: the web console,
-/// and its swarm page while the swarm is on. The links are the one listener
-/// of the OS that other machines call besides the web console; the service
-/// binds them on every interface itself.
+/// and its swarm page while the swarm is on. The links are a listener of
+/// the OS that other machines call, beside the web console and the ledger's
+/// database's replication port; the service binds them on every interface
+/// itself.
 pub(crate) fn swarm_args(paths: &Paths, swarm: bool, local: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "--grpc".to_string(),
@@ -543,9 +545,9 @@ impl Keeper {
             self.followed = Some(followed.clone());
         }
         // The ledger's database runs while the swarm is on, and for mDNS
-        // alone it does not. It is started before the service, which is
-        // its one client; the service is not held back for it, and asks
-        // again for as long as it does not answer.
+        // alone it does not. It is started before the service, its client
+        // (embrad's own look aside); the service is not held back for it,
+        // and asks again for as long as it does not answer.
         let ledger = if followed.swarm == Swarm::On { Some(self.keep_ledger().await) } else { None };
         self.publish_ledger(match (&followed.swarm, ledger) {
             (Swarm::Refused(reason), _) => swarm_refused(reason),
