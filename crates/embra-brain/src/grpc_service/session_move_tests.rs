@@ -21,6 +21,8 @@ struct Brain {
     sessions: Arc<RwLock<SessionManager>>,
     bus: Arc<MirrorBus>,
     turns: Turns,
+    /// Every console's questions, as the service keeps them.
+    asked: questions::Asked,
 }
 
 /// One console: its stream of the service, and what the bus sends it.
@@ -48,7 +50,7 @@ impl Brain {
         store.create("research").await.unwrap();
         store.append_turn("research", &[Message::user("the plan?"), Message::assistant("Three steps.")], None, None).await.unwrap();
         manager.active_session = Some("main".to_string());
-        Brain { _server: server, db, sessions: Arc::new(RwLock::new(manager)), bus: MirrorBus::new(), turns: Turns::for_a_test() }
+        Brain { _server: server, db, sessions: Arc::new(RwLock::new(manager)), bus: MirrorBus::new(), turns: Turns::for_a_test(), asked: questions::Asked::default() }
     }
 
     /// A console attached to this brain: its stream reads the bus from its
@@ -57,15 +59,17 @@ impl Brain {
         let outlet = Arc::new(self.bus.outlet());
         let (tx, shown) = mpsc::channel(256);
         let reads = mirror::Shown::start(outlet.clone(), self.bus.subscribe(), tx);
+        let slots = self.asked.slots();
         let ctx = ServiceCtx {
             db: self.db.clone(),
             session_mgr: self.sessions.clone(),
             in_turn: Arc::new(AtomicBool::new(false)),
             pending_provider: Arc::new(Mutex::new(None)),
-            pending_key_setup: Arc::new(Mutex::new(None)),
-            pending_openai_compat_setup: Arc::new(Mutex::new(None)),
-            pending_session_delete: Arc::new(Mutex::new(None)),
-            pending_backup_restore: Arc::new(Mutex::new(None)),
+            pending_key_setup: slots.key_setup,
+            pending_openai_compat_setup: slots.openai_compat_setup,
+            pending_session_delete: slots.session_delete,
+            pending_backup_restore: slots.backup_restore,
+            asked: self.asked.clone(),
             license: license::Gate::without_a_text(),
             login: Arc::new(login::Flow::nowhere()),
             turns: self.turns.clone(),
@@ -270,6 +274,55 @@ async fn an_attach_that_changes_the_session_moves_the_other_consoles() {
     assert_eq!(second.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
 }
 
+/// A deletion that waits for its reason at another console ends when the
+/// consoles move (they move together): its turn would run in the session
+/// they moved to. Every console is told, after the move's replay, which
+/// would take the line away. A question that is no session's waits on.
+#[tokio::test]
+async fn a_move_ends_the_deletion_that_waits_at_another_console_and_says_so() {
+    let brain = Brain::new().await;
+    let first = brain.console();
+    let mut second = brain.console();
+    *second.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
+    *second.ctx.pending_backup_restore.lock().await = Some(update::PendingBackupRestore { name: "nightly".to_string() });
+
+    answered(&first.ctx, typed("/switch", "research")).await;
+    let told = second.through("info:Session delete flow").await;
+    assert_eq!(told[0], "reset:research", "{told:?}");
+    let moved = told.iter().position(|word| word == "info:Another console switched to session 'research'.").expect("the move's line");
+    assert_eq!(told[moved + 1..], ["info:Session delete flow for 'notes' cancelled: the consoles moved to session 'research'."]);
+    assert!(second.ctx.pending_session_delete.lock().await.is_none());
+    assert!(second.ctx.pending_backup_restore.lock().await.is_some(), "a restore's confirmation is no session's");
+}
+
+/// A console that attached while the first boot's setup ran, and that
+/// another console's setup carried past its questions, is answered when its
+/// stream reaches the session: the session's replay and its status line, as
+/// at any attach, and once.
+#[tokio::test]
+async fn an_attach_the_setup_passed_by_is_answered_when_the_stream_reaches_the_session() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let ctx = &console.ctx;
+    let (tx, mut frames) = mpsc::channel(256);
+    let door = update::SetupCommands::new(&tx, &ctx.pending_backup_restore, &ctx.login, &ctx.mirror);
+    assert_eq!(door.take(ConversationRequest { request_type: Some(attach("")) }).await, None, "the setup answers it with nothing");
+    let stop = ctx.turns.stop.subscribe();
+    answer_the_attach_passed_by(&door, &tx, ctx, "UTC", "", &stop).await;
+    answer_the_attach_passed_by(&door, &tx, ctx, "UTC", "", &stop).await;
+    drop((tx, door));
+    let mut words = Vec::new();
+    while let Some(frame) = frames.recv().await {
+        words.push(word(frame.expect("a frame")));
+    }
+    // This brain's soul is not sealed: its status line is Learning Mode's.
+    assert_eq!(
+        words,
+        ["reset:main", "row:[user] hello", "row:[assistant] hi", "length:2 main", "row:Session 'main' attached (2 messages restored)", "status:Learning Mode — Name: Embra — TZ: Etc/UTC — Brain: opus-5"],
+        "once"
+    );
+}
+
 /// The API's calls change the session every console is in: each moves every
 /// console, and says it was a call of the API.
 #[tokio::test]
@@ -278,6 +331,7 @@ async fn the_apis_calls_move_every_console() {
     let mut service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
     service.session_manager = brain.sessions.clone();
     service.swarm = crate::swarm::hub::Hub::new();
+    service.asked = brain.asked.clone();
     let (tx, shown) = mpsc::channel(256);
     let mut console = Console {
         ctx: brain.console().ctx,
@@ -285,10 +339,14 @@ async fn the_apis_calls_move_every_console() {
         _reads: mirror::Shown::start(Arc::new(service.mirror.outlet()), service.mirror.subscribe(), tx),
     };
 
+    // A deletion that waits at the console ends with the move.
+    *console.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
     service.switch_session(tonic::Request::new(SwitchSessionRequest { name: "research".into() })).await.expect("switched");
     let moved = console.through("info:").await;
     assert_eq!(moved[..4], ["reset:research", "row:[user] the plan?", "row:[assistant] Three steps.", "length:2 research"]);
     assert_eq!(moved[5], "info:A call to the API switched to session 'research'.");
+    assert_eq!(console.through("info:").await, ["info:Session delete flow for 'notes' cancelled: the consoles moved to session 'research'."]);
+    assert!(console.ctx.pending_session_delete.lock().await.is_none());
 
     service.close_session(tonic::Request::new(CloseSessionRequest {})).await.expect("closed");
     let moved = console.through("info:").await;

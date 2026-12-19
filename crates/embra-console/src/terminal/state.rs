@@ -442,6 +442,12 @@ pub struct AppState {
 pub const MESSAGE_HISTORY_CAP: usize = 2000;
 
 impl AppState {
+    /// Whether the console is in the mode a `ModeTransition` names by its
+    /// number (1 setup, 2 Learning Mode, 3 operational).
+    pub fn is_in_mode(&self, to_mode: i32) -> bool {
+        matches!((&self.mode, to_mode), (AppMode::Setup(_), 1) | (AppMode::Learning, 2) | (AppMode::Operational { .. }, 3))
+    }
+
     /// Drops the oldest rows past [`MESSAGE_HISTORY_CAP`]; the scroll
     /// offset counts from the bottom, so the view does not move.
     pub fn trim_history(&mut self) {

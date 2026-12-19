@@ -579,6 +579,15 @@ fn handle_console_event(event: ConsoleEvent, app: &mut AppState) {
             // step that asked is over.
             app.clear_live_reasoning();
             app.secret_prompt = false;
+            // A move into another mode ends the question of the mode before:
+            // the first boot's setup that another console finished leaves
+            // no selector whose default an Enter would send as a message. A
+            // status line in the same mode leaves open a question this
+            // console was asked (`/provider --setup`'s steps).
+            if !app.is_in_mode(to_mode) {
+                app.selector = None;
+                app.setup_default = None;
+            }
             // Parse name from message (format: "... — Name: <name> — ...")
             if let Some(name_part) = message.split("Name: ").nth(1) {
                 let name = name_part.split(" — ").next().unwrap_or(name_part).trim().to_string();
@@ -1659,6 +1668,44 @@ mod tool_row_tests {
     /// The history's length closes every replay and follows every saved
     /// turn; it is for a page that keeps its timeline across a reconnect.
     /// This console redraws a replay whole and draws nothing of it.
+    /// The first boot's setup another console finished: this console's
+    /// question of the setup (its selector, its default) ends when the mode
+    /// moves on, so an Enter sends no answer of the setup as a message. A
+    /// status line in the same mode keeps a question this console was asked.
+    #[test]
+    fn a_move_into_another_mode_ends_the_question_and_a_status_line_keeps_it() {
+        let mut app = AppState::new();
+        let ask = |app: &mut AppState| {
+            handle_console_event(
+                ConsoleEvent::SetupPrompt {
+                    field_type: "selector".to_string(),
+                    prompt: "Do you accept the licence?".to_string(),
+                    options: vec!["I do not accept".to_string(), "I accept".to_string()],
+                    default_value: "I do not accept".to_string(),
+                },
+                app,
+            );
+        };
+        let mode = |app: &mut AppState, to_mode: i32, message: &str| {
+            handle_console_event(ConsoleEvent::ModeTransition { to_mode, message: message.to_string() }, app);
+        };
+        mode(&mut app, 1, "Setup");
+        ask(&mut app);
+        assert!(app.selector.is_some() && app.setup_default.is_some());
+        mode(&mut app, 1, "Setup");
+        assert!(app.selector.is_some(), "the same mode keeps it");
+        mode(&mut app, 2, "Learning Mode — Name: Atlas — Phase: Identity — TZ: Etc/UTC — Brain: m");
+        assert_eq!((app.selector.is_none(), app.setup_default.as_deref()), (true, None), "Learning Mode ends the setup's question");
+        ask(&mut app);
+        mode(&mut app, 3, "Operational — Name: Atlas — Session: main — TZ: Etc/UTC — Brain: m");
+        assert_eq!((app.selector.is_none(), app.setup_default.as_deref()), (true, None), "and so does the operational mode");
+        // `/provider --setup`'s question, asked in the operational mode: a
+        // status line (another console's move, a turn's) leaves it open.
+        ask(&mut app);
+        mode(&mut app, 3, "Operational — Name: Atlas — Session: notes — TZ: Etc/UTC — Brain: m");
+        assert_eq!((app.selector.is_some(), app.setup_default.as_deref()), (true, Some("I do not accept")));
+    }
+
     #[test]
     fn a_history_length_frame_draws_no_row() {
         let mut app = AppState::new();

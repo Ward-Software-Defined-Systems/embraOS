@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use tonic::Status;
 use tracing::{info, warn};
 
@@ -24,7 +24,7 @@ use embra_common::proto::brain::{conversation_request, conversation_response, Co
 use super::mirror::{MirrorBus, Moved};
 use super::slash::SlashTurn;
 use super::turn_gate::{Holder, TurnGate};
-use super::{check_session_provider, PendingSessionDelete, ServiceCtx};
+use super::{check_session_provider, ServiceCtx};
 use crate::brain::Message;
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
@@ -416,7 +416,10 @@ pub(super) struct Mover {
     pub(super) sessions: Arc<RwLock<SessionManager>>,
     pub(super) gate: Arc<TurnGate>,
     pub(super) bus: Arc<MirrorBus>,
-    pub(super) pending_session_delete: Arc<Mutex<Option<PendingSessionDelete>>>,
+    /// Every console's questions (`questions`): the runner waits while one
+    /// is asked, and a move into the epoch's session ends the deletions
+    /// that wait.
+    pub(super) asked: super::questions::Asked,
     /// The timezone the brain started with, for a status line when the
     /// configuration cannot be read.
     pub(super) config_tz: String,
@@ -526,11 +529,9 @@ impl Mover {
             self.bus.notice(SystemMessageType::Warning, format!("The work of epoch {} goes on, and this instance does not take it up: its swarm turns are paused. {why}", place.epoch));
             return Ok(());
         }
-        // A deletion that waits for its reason was begun in the session
-        // the consoles leave: its turn would run in this one.
-        if let Some(flow) = self.pending_session_delete.lock().await.take() {
-            self.bus.notice(SystemMessageType::Info, format!("Session delete flow for '{}' cancelled: this instance moves to the session of its epoch.", flow.name));
-        }
+        // A deletion that waits for its reason, at any console, was begun
+        // in the session the consoles leave: its turn would run in this one.
+        self.asked.end_the_deletions(&self.bus, "this instance moves to the session of its epoch.").await;
         // A session of another epoch that is still open (its end, or its
         // putting away, was not seen to here) is closed now: the instance is
         // in one epoch at a time. Where its consoles were to go back to is
@@ -1391,12 +1392,7 @@ impl Runner {
         };
         // A console that was asked something is answered first: its next
         // message is that answer, and a provider's setup is not run across.
-        let ctx = &self.ctx;
-        if ctx.pending_key_setup.lock().await.is_some()
-            || ctx.pending_openai_compat_setup.lock().await.is_some()
-            || ctx.pending_backup_restore.lock().await.is_some()
-            || ctx.pending_session_delete.lock().await.is_some()
-        {
+        if self.mover.asked.any().await {
             return Next::At(tokio::time::Instant::now() + self.look_again);
         }
         // The bound: what arrived past it waits for the next free slot.
@@ -1487,12 +1483,7 @@ impl Runner {
             return Next::At(look_again);
         }
         // A console that was asked something is answered first.
-        let ctx = &self.ctx;
-        if ctx.pending_key_setup.lock().await.is_some()
-            || ctx.pending_openai_compat_setup.lock().await.is_some()
-            || ctx.pending_backup_restore.lock().await.is_some()
-            || ctx.pending_session_delete.lock().await.is_some()
-        {
+        if self.mover.asked.any().await {
             return Next::At(look_again);
         }
         if let Some(free) = hub.next_slot(std::time::Instant::now()) {
@@ -2171,7 +2162,7 @@ mod tests {
 
     use super::super::mirror::{self, BusEvent};
     use super::super::turn_gate::Turns;
-    use super::super::{console_request, trigger_refusal, ActBudget, BrainGrpcService, KeySetupStep, BRAIN_HELP};
+    use super::super::{console_request, trigger_refusal, ActBudget, BrainGrpcService, KeySetupStep, PendingSessionDelete, BRAIN_HELP};
     use crate::db::mem::MemDb;
     use crate::provider::ProviderKind;
     use crate::swarm::hub::test_support::hub_in_epoch;
@@ -2296,7 +2287,7 @@ mod tests {
             let sessions = Arc::new(RwLock::new(manager));
             let bus = MirrorBus::new();
             let events = bus.subscribe();
-            let mover = Mover { hub: hub.clone(), db: db.clone(), sessions: sessions.clone(), gate: TurnGate::new(), bus, pending_session_delete: Arc::new(tokio::sync::Mutex::new(None)), config_tz: "UTC".to_string(), retry: Duration::from_millis(20) };
+            let mover = Mover { hub: hub.clone(), db: db.clone(), sessions: sessions.clone(), gate: TurnGate::new(), bus, asked: Default::default(), config_tz: "UTC".to_string(), retry: Duration::from_millis(20) };
             let dir = std::env::temp_dir().join(format!("embra-brain-swarm-mover-{}-{}", std::process::id(), server.address().port()));
             let paths = Paths { settings: dir.join("settings"), known: dir.join("known"), net: dir.join("net"), network: dir.join("network") };
             Brain { _server: server, mem, db, sessions, hub, link, mover, paths, events }
@@ -2315,7 +2306,7 @@ mod tests {
             let sessions = Arc::new(RwLock::new(SessionManager::new((*db).clone())));
             let bus = MirrorBus::new();
             let events = bus.subscribe();
-            let mover = Mover { hub: hub.clone(), db: db.clone(), sessions: sessions.clone(), gate: TurnGate::new(), bus, pending_session_delete: Arc::new(tokio::sync::Mutex::new(None)), config_tz: "UTC".to_string(), retry: Duration::from_millis(20) };
+            let mover = Mover { hub: hub.clone(), db: db.clone(), sessions: sessions.clone(), gate: TurnGate::new(), bus, asked: Default::default(), config_tz: "UTC".to_string(), retry: Duration::from_millis(20) };
             Brain { _server: server, mem, db, sessions, hub, link, mover, paths: self.paths.clone(), events }
         }
 
@@ -2324,17 +2315,20 @@ mod tests {
             Console { frames, _shown: mirror::Shown::start(Arc::new(self.mover.bus.outlet()), self.mover.bus.subscribe(), tx) }
         }
 
-        /// A console's stream of this brain's service.
+        /// A console's stream of this brain's service: its questions its
+        /// own, on the brain's list.
         fn ctx(&self) -> ServiceCtx {
+            let slots = self.mover.asked.slots();
             ServiceCtx {
                 db: self.db.clone(),
                 session_mgr: self.sessions.clone(),
                 in_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_provider: Arc::new(tokio::sync::Mutex::new(None)),
-                pending_key_setup: Arc::new(tokio::sync::Mutex::new(None)),
-                pending_openai_compat_setup: Arc::new(tokio::sync::Mutex::new(None)),
-                pending_session_delete: self.mover.pending_session_delete.clone(),
-                pending_backup_restore: Arc::new(tokio::sync::Mutex::new(None)),
+                pending_key_setup: slots.key_setup,
+                pending_openai_compat_setup: slots.openai_compat_setup,
+                pending_session_delete: slots.session_delete,
+                pending_backup_restore: slots.backup_restore,
+                asked: self.mover.asked.clone(),
                 license: super::super::license::Gate::without_a_text(),
                 login: Arc::new(super::super::login::Flow::nowhere()),
                 turns: Turns { gate: self.mover.gate.clone(), stop: Arc::new(tokio::sync::watch::channel(0u64).0) },
@@ -2468,10 +2462,11 @@ mod tests {
     async fn the_leaders_consoles_are_in_the_epochs_session_while_it_runs() {
         let brain = Brain::in_epoch(0).await;
         let mut console = brain.console();
-        *brain.mover.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
+        let asked = brain.ctx();
+        *asked.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
         brain.settle().await;
         assert_eq!(brain.tag().await.map(|tag| tag.role), Some(Role::Leader));
-        assert!(brain.mover.pending_session_delete.lock().await.is_none());
+        assert!(asked.pending_session_delete.lock().await.is_none(), "the deletion that waited at a console");
         let told = console.through("info:Epoch").await;
         assert_eq!(told[0], "info:Session delete flow for 'notes' cancelled: this instance moves to the session of its epoch.");
         assert_eq!(
@@ -3803,9 +3798,11 @@ mod tests {
         let pass = brain.mover.gate.enter(Holder::Turn).await;
         assert_eq!(runner.step().await, Next::Wait);
         drop(pass);
-        *runner.ctx.pending_key_setup.lock().await = Some(KeySetupStep::Key(ProviderKind::Gemini));
+        // A question one console was asked: the runner's own stream is asked nothing.
+        let console = brain.ctx();
+        *console.pending_key_setup.lock().await = Some(KeySetupStep::Key(ProviderKind::Gemini));
         assert!(matches!(runner.step().await, Next::At(_)));
-        *runner.ctx.pending_key_setup.lock().await = None;
+        *console.pending_key_setup.lock().await = None;
         brain.hub.set_seat(None);
         assert_eq!(runner.step().await, Next::Wait);
         assert!(model.asked().await.is_empty() && brain.hub.owed().len() == 1);

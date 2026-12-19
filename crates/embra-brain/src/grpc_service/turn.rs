@@ -152,6 +152,7 @@ async fn run_request(
         pending_openai_compat_setup,
         pending_session_delete,
         pending_backup_restore,
+        asked,
         license: the_license,
         login: _,
         turns,
@@ -1916,6 +1917,7 @@ async fn run_request(
                             if was_active {
                                 let status = status_line_now(db, &loaded_config.timezone, None).await;
                                 mirror.moved_every_console(Moved { session: None, history: Vec::new(), status, why: String::new(), told: None });
+                                asked.end_the_deletions(mirror.bus(), &super::questions::moved_to(None)).await;
                             }
                         }
                         match result {

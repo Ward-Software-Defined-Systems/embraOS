@@ -192,6 +192,11 @@ impl Tee {
 }
 
 impl Outlet {
+    /// The bus this stream is on: what it says goes to every console.
+    pub(super) fn bus(&self) -> &MirrorBus {
+        &self.bus
+    }
+
     /// What an attach says: this stream is shown every turn of the brain's
     /// from now on, or its own alone.
     pub(super) fn set_all(&self, all: bool) {

@@ -316,15 +316,18 @@ impl Rig {
         sessions.active_session = Some(SESSION.to_string());
         let turns = Turns::for_a_test();
         let (stop_tx, stop_rx) = (turns.stop.clone(), turns.stop.subscribe());
+        let asked = super::questions::Asked::default();
+        let slots = asked.slots();
         let ctx = ServiceCtx {
             db: Arc::new(WardsonDbClient::from_url(&server.uri())),
             session_mgr: Arc::new(RwLock::new(sessions)),
             in_turn: Arc::new(AtomicBool::new(false)),
             pending_provider: Arc::new(Mutex::new(None)),
-            pending_key_setup: Arc::new(Mutex::new(None)),
-            pending_openai_compat_setup: Arc::new(Mutex::new(None)),
-            pending_session_delete: Arc::new(Mutex::new(None)),
-            pending_backup_restore: Arc::new(Mutex::new(None)),
+            pending_key_setup: slots.key_setup,
+            pending_openai_compat_setup: slots.openai_compat_setup,
+            pending_session_delete: slots.session_delete,
+            pending_backup_restore: slots.backup_restore,
+            asked,
             license: license::Gate::without_a_text(),
             login: Arc::new(super::login::Flow::nowhere()),
             turns,
@@ -381,19 +384,22 @@ impl Rig {
     }
 
     /// One more console of the same brain: a stream of its own, with its
-    /// own side of the mirror, over the same sessions, gate and stop. With
-    /// it comes the bus as that stream reads it from its start.
+    /// own side of the mirror and its own questions, over the same
+    /// sessions, gate and stop. With it comes the bus as that stream reads
+    /// it from its start.
     fn another_console(&self) -> (ServiceCtx, tokio::sync::broadcast::Receiver<mirror::BusEvent>) {
         let (outlet, events) = self.ctx.mirror.another_stream();
+        let slots = self.ctx.asked.slots();
         let ctx = ServiceCtx {
             db: self.ctx.db.clone(),
             session_mgr: self.ctx.session_mgr.clone(),
             in_turn: self.ctx.in_turn.clone(),
             pending_provider: self.ctx.pending_provider.clone(),
-            pending_key_setup: self.ctx.pending_key_setup.clone(),
-            pending_openai_compat_setup: self.ctx.pending_openai_compat_setup.clone(),
-            pending_session_delete: self.ctx.pending_session_delete.clone(),
-            pending_backup_restore: self.ctx.pending_backup_restore.clone(),
+            pending_key_setup: slots.key_setup,
+            pending_openai_compat_setup: slots.openai_compat_setup,
+            pending_session_delete: slots.session_delete,
+            pending_backup_restore: slots.backup_restore,
+            asked: self.ctx.asked.clone(),
             license: license::Gate::without_a_text(),
             login: Arc::new(super::login::Flow::nowhere()),
             turns: self.ctx.turns.clone(),
@@ -465,9 +471,14 @@ impl Rig {
     }
 
     async fn send(&self, request: conversation_request::RequestType) -> Vec<ResponseType> {
+        self.send_at(&self.ctx, request).await
+    }
+
+    /// A request of the console `ctx`, run to its end.
+    async fn send_at(&self, ctx: &ServiceCtx, request: conversation_request::RequestType) -> Vec<ResponseType> {
         let (tx, reader) = Self::read_while_it_runs();
         let request = ConversationRequest { request_type: Some(request) };
-        handle_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx)
+        handle_request(request, &tx, ctx, "UTC", "", &self.stop_rx)
             .await
             .expect("the turn returns without an error of its own");
         drop(tx);
@@ -1050,6 +1061,32 @@ async fn a_cut_reply_that_carries_the_delete_marker_deletes_nothing() {
     assert!(meta["deleted_at"].is_null(), "the session stands: {meta}");
     let said = complaints(&frames);
     assert!(said.iter().any(|m| m.contains("not executed")), "{said:?}");
+}
+
+/// A deletion that executes on the session the consoles are in moves every
+/// console into none: a deletion that waits at another console ends with
+/// it, said to every console after the move.
+#[tokio::test]
+async fn deleting_the_session_in_use_ends_the_deletion_that_waits_at_another_console() {
+    let rig = Rig::new().await;
+    let (second, mut events) = rig.another_console();
+    rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
+    *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: SESSION.to_string(), phase: DeleteFlowPhase::AwaitingReason });
+    *second.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
+
+    rig.say("it is finished").await;
+
+    assert!(!rig.meta.now()["deleted_at"].is_null(), "the session is deleted");
+    assert!(second.pending_session_delete.lock().await.is_none());
+    let mut said = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            mirror::BusEvent::Session(moved) => said.push(format!("moved:{:?}", moved.session)),
+            mirror::BusEvent::Notice { text, .. } => said.push(text),
+            _ => {}
+        }
+    }
+    assert_eq!(said, ["moved:None", "Session delete flow for 'notes' cancelled: the consoles are in no session now."]);
 }
 
 /// A provider whose request never comes back: it says when it was asked
@@ -2036,6 +2073,30 @@ async fn shown_to_the_end(frames: &mut mpsc::Receiver<Result<ConversationRespons
             return shown;
         }
     }
+}
+
+/// A question is the console's that was asked it (`questions`): another
+/// console's message is a turn of its own and answers nothing, and another
+/// console's command sets nothing aside. The console that was asked
+/// answers it with its next message, which reaches no model.
+#[tokio::test]
+async fn a_question_is_answered_by_the_console_that_was_asked_it_alone() {
+    let rig = Rig::new().await;
+    let (second, _events) = rig.another_console();
+    *rig.ctx.pending_backup_restore.lock().await = Some(super::update::PendingBackupRestore { name: "nightly".to_string() });
+    rig.then(says("Four."));
+    let message = |text: &str| conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), ..Default::default() });
+
+    let theirs = rig.send_at(&second, message("two plus two?")).await;
+    assert_eq!(dones(&theirs), ["Four."], "a turn of its own: {theirs:?}");
+    assert_eq!(rig.asked().await.len(), 1);
+    rig.send_at(&second, conversation_request::RequestType::SlashCommand(SlashCommand { command: "/help".to_string(), args: String::new() })).await;
+    assert!(rig.ctx.pending_backup_restore.lock().await.is_some(), "the question waits for the console that was asked it");
+
+    let answer = rig.say("not now").await;
+    assert!(answer.iter().any(|f| matches!(f, ResponseType::System(m) if m.content == "Restore of \"nightly\" not scheduled.")), "{answer:?}");
+    assert!(rig.ctx.pending_backup_restore.lock().await.is_none());
+    assert_eq!(rig.asked().await.len(), 1, "the answer reaches no model");
 }
 
 /// A turn's frames went to the console that started it and to no other. A

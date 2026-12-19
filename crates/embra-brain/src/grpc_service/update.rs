@@ -647,6 +647,10 @@ pub(crate) struct SetupCommands {
     /// pass by still says whether the console is shown every turn once its
     /// session runs.
     mirror: Arc<super::mirror::Outlet>,
+    /// That attach itself, the last one the stages passed by: no session
+    /// was there to show it, and it is answered once the stream reaches
+    /// its session (`attach_passed_by`).
+    attached: Arc<std::sync::Mutex<Option<embra_common::proto::brain::SessionAttach>>>,
 }
 
 impl SetupCommands {
@@ -656,7 +660,22 @@ impl SetupCommands {
         login: &Arc<super::login::Flow>,
         mirror: &Arc<super::mirror::Outlet>,
     ) -> Self {
-        SetupCommands { tx: tx.clone(), pending_restore: Arc::clone(pending_restore), login: Arc::clone(login), mirror: Arc::clone(mirror) }
+        SetupCommands {
+            tx: tx.clone(),
+            pending_restore: Arc::clone(pending_restore),
+            login: Arc::clone(login),
+            mirror: Arc::clone(mirror),
+            attached: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// The attach the console sent while the setup or Learning Mode ran,
+    /// once. It was answered with nothing then, and is answered as every
+    /// attach is when the stream reaches its session: the console that did
+    /// not finish the first boot's setup is shown the session it ended in,
+    /// and its status line, in place of the setup's question it still shows.
+    pub(super) fn attach_passed_by(&self) -> Option<embra_common::proto::brain::SessionAttach> {
+        self.attached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     /// The client's stream, which the door answers on: a stage that is
@@ -723,6 +742,7 @@ impl SetupCommands {
             }
             Some(conversation_request::RequestType::SessionAttach(attach)) => {
                 self.mirror.set_all(attach.mirror);
+                *self.attached.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attach);
                 None
             }
             None => None,
@@ -773,6 +793,9 @@ mod backup_tests {
         assert!(mirror.wants_all());
         assert_eq!(door.take(attach(false)).await, None);
         assert!(!mirror.wants_all(), "the last attach says");
+        // And the last attach is kept, for the stream's session to answer, once.
+        assert_eq!(door.attach_passed_by().map(|attach| attach.mirror), Some(false));
+        assert_eq!(door.attach_passed_by(), None);
     }
 
     /// `/backup create` schedules nothing when the updater says that the

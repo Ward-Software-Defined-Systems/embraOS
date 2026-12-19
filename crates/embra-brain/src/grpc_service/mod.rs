@@ -11,6 +11,7 @@ mod mirror;
 mod native;
 mod network;
 mod provider_setup;
+mod questions;
 mod slash;
 mod swarm;
 mod turn;
@@ -113,27 +114,12 @@ pub struct BrainGrpcService {
     /// Operator's queued provider switch. Drained between turns by the
     /// loop driver after `in_turn` clears. Stage 8 populates it.
     pending_provider: Arc<Mutex<Option<ProviderKind>>>,
-    /// Set by `/provider --setup <anthropic|gemini>`: the next user
-    /// message is the key for the given provider, then (once the key is
-    /// saved) the pick of its model, rather than a regular conversation
-    /// turn. The UserMessage handler intercepts each before the loop
-    /// driver runs. OpenAI-compat presets use the parallel
-    /// `pending_openai_compat_setup` multi-step state machine instead.
-    pending_key_setup: Arc<Mutex<Option<KeySetupStep>>>,
-    /// Multi-step state machine for `/provider --setup <ollama|lm_studio>`.
-    /// Parallel to `pending_key_setup` but for OpenAI-compat presets'
-    /// 4-step reconfigure flow (Endpoint → Bearer choice → Bearer
-    /// token? → Model selection). Cleared on completion or any slash
-    /// command cancel hatch.
-    pending_openai_compat_setup: Arc<Mutex<Option<OpenAiCompatSetupState>>>,
-    /// Guided `/sessions delete` flow state. Armed by the `/sessions
-    /// delete <name>` slash arm; advanced/consumed by the UserMessage
-    /// intercept; cancelled by any slash command. See
-    /// [`PendingSessionDelete`].
-    pending_session_delete: Arc<Mutex<Option<PendingSessionDelete>>>,
-    /// A `/backup restore <name>` waiting for its exact confirmation; the
-    /// next user message answers it, any slash command cancels it.
-    pending_backup_restore: Arc<Mutex<Option<update::PendingBackupRestore>>>,
+    /// The questions each console is asked, in its stream's own slots, on
+    /// the service's one list (`questions`): a provider's setup steps, a
+    /// restore's confirmation, a session's deletion that waits for its
+    /// reason. Only the console that was asked answers its question, with
+    /// its next message, and only its next command sets it aside.
+    asked: questions::Asked,
     /// Operator-stop generation counter (the `onboarding_stage` watch
     /// precedent). The unary `StopTurn` RPC bumps it while `in_turn` is
     /// set; every turn snapshots the value at start and treats "value >
@@ -196,10 +182,7 @@ impl BrainGrpcService {
             start_time: std::time::Instant::now(),
             in_turn: Arc::new(AtomicBool::new(false)),
             pending_provider: Arc::new(Mutex::new(None)),
-            pending_key_setup: Arc::new(Mutex::new(None)),
-            pending_openai_compat_setup: Arc::new(Mutex::new(None)),
-            pending_session_delete: Arc::new(Mutex::new(None)),
-            pending_backup_restore: Arc::new(Mutex::new(None)),
+            asked: questions::Asked::default(),
             onboarding_stage: Arc::new(stage_tx),
             stop_generation: Arc::new(watch::channel(0u64).0),
             turn_gate: TurnGate::new(),
@@ -219,7 +202,7 @@ impl BrainGrpcService {
             sessions: self.session_manager.clone(),
             gate: self.turn_gate.clone(),
             bus: self.mirror.clone(),
-            pending_session_delete: self.pending_session_delete.clone(),
+            asked: self.asked.clone(),
             config_tz: self.config_tz.clone(),
             retry: swarm::MOVE_RETRY,
         };
@@ -231,18 +214,22 @@ impl BrainGrpcService {
         // console behind it: the service's state, the gate, the stop every
         // console raises, and its own side of the mirror.
         let (in_turn, stop, bus, api_key) = (self.in_turn.clone(), self.stop_generation.clone(), self.mirror.clone(), self.api_key.clone());
-        let (pending_provider, pending_key_setup, pending_openai_compat_setup, pending_backup_restore) =
-            (self.pending_provider.clone(), self.pending_key_setup.clone(), self.pending_openai_compat_setup.clone(), self.pending_backup_restore.clone());
+        let pending_provider = self.pending_provider.clone();
         crate::proactive::supervise("swarm-turns", move || {
+            // Nobody is asked anything on the runner's stream: its slots are
+            // on no list. It waits while a console is being asked
+            // (`Runner::step`).
+            let slots = questions::Slots::default();
             let ctx = ServiceCtx {
                 db: mover.db.clone(),
                 session_mgr: mover.sessions.clone(),
                 in_turn: in_turn.clone(),
                 pending_provider: pending_provider.clone(),
-                pending_key_setup: pending_key_setup.clone(),
-                pending_openai_compat_setup: pending_openai_compat_setup.clone(),
-                pending_session_delete: mover.pending_session_delete.clone(),
-                pending_backup_restore: pending_backup_restore.clone(),
+                pending_key_setup: slots.key_setup,
+                pending_openai_compat_setup: slots.openai_compat_setup,
+                pending_session_delete: slots.session_delete,
+                pending_backup_restore: slots.backup_restore,
+                asked: mover.asked.clone(),
                 license: license::Gate::machine(),
                 login: Arc::new(login::Flow::machine()),
                 turns: Turns { gate: mover.gate.clone(), stop: stop.clone() },
@@ -273,10 +260,15 @@ impl BrainService for BrainGrpcService {
         let proactive_rx = self.proactive_rx.clone();
         let in_turn = self.in_turn.clone();
         let pending_provider = self.pending_provider.clone();
-        let pending_key_setup = self.pending_key_setup.clone();
-        let pending_openai_compat_setup = self.pending_openai_compat_setup.clone();
-        let pending_session_delete = self.pending_session_delete.clone();
-        let pending_backup_restore = self.pending_backup_restore.clone();
+        // This console's questions: its stream's own slots, on the
+        // service's list while the stream lives.
+        let asked = self.asked.clone();
+        let questions::Slots {
+            key_setup: pending_key_setup,
+            openai_compat_setup: pending_openai_compat_setup,
+            session_delete: pending_session_delete,
+            backup_restore: pending_backup_restore,
+        } = asked.slots();
         let onboarding_stage = self.onboarding_stage.clone();
         let stop_rx = self.stop_generation.subscribe();
         let turns = Turns { gate: self.turn_gate.clone(), stop: self.stop_generation.clone() };
@@ -296,6 +288,7 @@ impl BrainService for BrainGrpcService {
                 pending_openai_compat_setup: pending_openai_compat_setup.clone(),
                 pending_session_delete: pending_session_delete.clone(),
                 pending_backup_restore: pending_backup_restore.clone(),
+                asked: asked.clone(),
                 license: license::Gate::machine(),
                 login: Arc::new(login::Flow::machine()),
                 turns,
@@ -430,6 +423,8 @@ impl BrainService for BrainGrpcService {
             // (`mirror`): read from here on, before its first request is
             // answered, and for as long as this stream lives.
             let _shown = mirror::Shown::start(outlet, mirror_bus.subscribe(), tx.clone());
+
+            answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
 
             // Try to get proactive notifications (only one Converse stream gets them)
             let mut proactive = proactive_rx.try_lock().ok();
@@ -804,6 +799,7 @@ impl BrainService for BrainGrpcService {
         let status = status_line_now(&self.db, &self.config_tz, Some(&session.name)).await;
         let why = format!("A call to the API created session '{}' and switched to it.", session.name);
         self.mirror.moved(Moved { session: Some(session.name.clone()), history: Vec::new(), status, why, told: None });
+        self.asked.end_the_deletions(&self.mirror, &questions::moved_to(Some(&session.name))).await;
 
         Ok(Response::new(CreateSessionResponse {
             session: Some(SessionInfo {
@@ -873,6 +869,7 @@ impl BrainService for BrainGrpcService {
         let status = status_line_now(&self.db, &self.config_tz, Some(&name)).await;
         let why = format!("A call to the API switched to session '{name}'.");
         self.mirror.moved(Moved { session: Some(name.clone()), history, status, why, told: None });
+        self.asked.end_the_deletions(&self.mirror, &questions::moved_to(Some(&name))).await;
 
         Ok(Response::new(SwitchSessionResponse {
             session: Some(SessionInfo {
@@ -909,6 +906,7 @@ impl BrainService for BrainGrpcService {
             let status = status_line_now(&self.db, &self.config_tz, None).await;
             let why = format!("A call to the API closed session '{closed}'. No session is attached now: /switch <name> or /new <name>.");
             self.mirror.moved(Moved { session: None, history: Vec::new(), status, why, told: None });
+            self.asked.end_the_deletions(&self.mirror, &questions::moved_to(None)).await;
         }
         Ok(Response::new(CloseSessionResponse {
             closed_session: closed,
@@ -1039,6 +1037,9 @@ struct ServiceCtx {
     pending_openai_compat_setup: Arc<Mutex<Option<OpenAiCompatSetupState>>>,
     pending_session_delete: Arc<Mutex<Option<PendingSessionDelete>>>,
     pending_backup_restore: Arc<Mutex<Option<update::PendingBackupRestore>>>,
+    /// Every console's questions (`questions`): the four slots above are
+    /// this stream's own, on that list.
+    asked: questions::Asked,
     /// The licence's question on this console (`license::Gate`).
     license: license::Gate,
     /// The console login's question on this console (`login::Flow`): the
@@ -1101,6 +1102,25 @@ async fn console_request(
     }
 }
 
+/// The attach a console sent while the setup or Learning Mode ran, answered
+/// when its stream reaches the session, as at any attach: a console that did
+/// not finish the first boot's setup (another console did) shows the session
+/// and its status line, and no question of the setup is left that its next
+/// message would answer.
+async fn answer_the_attach_passed_by(
+    setup_commands: &SetupCommands,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) {
+    if let Some(attach) = setup_commands.attach_passed_by() {
+        let attach = ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(attach)) };
+        console_request(attach, tx, ctx, config_tz, api_key, stop_rx).await;
+    }
+}
+
 /// The Operational status line the console's status bar parses
 /// (`embra-console/src/terminal/mod.rs`): one literal for the five sites
 /// that build it (#38). The model is passed explicitly, because the
@@ -1130,6 +1150,9 @@ async fn status_line_now(db: &WardsonDbClient, config_tz: &str, session: Option<
 async fn move_the_other_consoles(ctx: &ServiceCtx, config_tz: &str, session: Option<&str>, history: Vec<Message>, why: String) {
     let status = status_line_now(&ctx.db, config_tz, session).await;
     ctx.mirror.moved_the_others(Moved { session: session.map(str::to_string), history, status, why, told: None });
+    // A deletion that waits at another console (this one's own was set
+    // aside by its command) would run its turn in the session they are in.
+    ctx.asked.end_the_deletions(ctx.mirror.bus(), &questions::moved_to(session)).await;
 }
 
 /// The gate, for a change of the session every console is in (`/switch`,

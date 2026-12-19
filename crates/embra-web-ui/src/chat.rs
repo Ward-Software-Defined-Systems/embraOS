@@ -924,6 +924,19 @@ pub struct Chat {
     /// What the timeline holds of its session, across reconnects. Nothing
     /// is drawn from it.
     catchup: StoredValue<Catchup>,
+    /// The mode the brain last named to this connection (`ServerMsg::Mode`'s
+    /// `to`), empty before the first: a move into another mode ends the
+    /// setup's question, a status line in the same mode does not.
+    mode: StoredValue<String>,
+}
+
+/// Whether a mode frame moves the page into another mode than `was`. A
+/// move ends the question of the mode before (the first boot's setup
+/// another console finished); a status line in the same mode keeps a
+/// question this page was asked (`/provider --setup`'s steps), which the
+/// brain answers with this page's next message alone.
+fn moves_the_mode(was: &str, to: &str) -> bool {
+    was != to
 }
 
 /// Ends a conversation's socket task when the view that started it is
@@ -964,6 +977,7 @@ impl Chat {
             next_local_id: RwSignal::new(0u32),
             outbound: RwSignal::new(None::<mpsc::UnboundedSender<ClientMsg>>),
             catchup: StoredValue::new(Catchup::default()),
+            mode: StoredValue::new(String::new()),
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::unbounded::<()>();
@@ -1566,7 +1580,7 @@ fn PaneBody(reading: bool) -> impl IntoView {
 /// page. The reasoning text stays its own signal so it can never reach the
 /// timeline.
 async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
-    let Chat { outbound, connected, thinking, streaming, reasoning, current_setup, .. } = chat;
+    let Chat { outbound, connected, thinking, streaming, reasoning, current_setup, mode, .. } = chat;
     let mut backoff_ms: u32 = 1000;
     loop {
         if stop.is_set() {
@@ -1590,8 +1604,10 @@ async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
         // with its end (the mirror), or with the replay of the next attach.
         reasoning.set(String::new());
         streaming.set(String::new());
-        // A stale in-flight wizard step belongs to the dead connection.
+        // A stale in-flight wizard step belongs to the dead connection, and
+        // so does the mode it named: the next connection names its own.
         current_setup.set(None);
+        mode.set_value(String::new());
 
         match exit {
             ExitReason::Ok => {
@@ -1718,7 +1734,7 @@ fn offer_downloads_by_itself(writes: bool, kiosk: bool) -> bool {
 }
 
 fn handle_server_msg(srv: ServerMsg, chat: Chat) {
-    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, writes, catchup, .. } = chat;
+    let Chat { messages, streaming, thinking, thinking_tool, session_name, reasoning, current_setup, writes, catchup, mode, .. } = chat;
     // The transcript-reset frame heads every history replay (an attach, a
     // /switch, a /new, a move of every console) and names the session.
     // Another session than the one shown: the timeline starts over and the
@@ -1860,10 +1876,16 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             } else {
                 format!("Mode: {from} → {to} — {message}")
             };
-            // Mode transitions end any in-flight reasoning shards AND
-            // dismiss any pending setup prompt (the wizard completed).
+            // Mode transitions end any in-flight reasoning shards, and a
+            // move into another mode the setup's question (the first boot's
+            // setup another console finished). A status line in the same
+            // mode keeps a question this page was asked: the brain reads
+            // the page's next message as its answer.
             reasoning.set(String::new());
-            current_setup.set(None);
+            if mode.with_value(|was| moves_the_mode(was, &to)) {
+                current_setup.set(None);
+            }
+            mode.set_value(to);
             messages.update(|m| {
                 m.push(Arc::new(Bubble::System {
                     content,
@@ -2674,6 +2696,23 @@ mod state_word_tests {
         for kind in ["info", "reconnection", "reset", ""] {
             assert_eq!(system_kind_word(kind, "anything"), "", "{kind}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::moves_the_mode;
+
+    /// The page's setup question ends when the mode moves on, and stays
+    /// for a status line in the same mode.
+    #[test]
+    fn a_move_into_another_mode_ends_the_question_and_a_status_line_keeps_it() {
+        assert!(moves_the_mode("", "setup"), "the first mode a connection is told");
+        assert!(moves_the_mode("setup", "learning"));
+        assert!(moves_the_mode("learning", "operational"));
+        assert!(moves_the_mode("setup", "operational"), "a setup that went past Learning Mode");
+        assert!(!moves_the_mode("operational", "operational"), "a status line");
+        assert!(!moves_the_mode("setup", "setup"));
     }
 }
 
