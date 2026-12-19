@@ -100,6 +100,10 @@ pub struct AppState {
     /// embrad's record of the swarm service (`embra_boot::swarm`), read at
     /// each status poll for the service's pill. No file in a test.
     pub swarm_status: Arc<std::path::Path>,
+    /// embrad's record of the swarm's ledger database
+    /// (`embra_boot::swarm::LEDGER_STATUS_PATH`), read at each status poll
+    /// for its pill. No file in a test.
+    pub ledger_status: Arc<std::path::Path>,
     /// embrad's record of mDNS's responder (`embra_boot::mdns`,
     /// experimental), read at each status poll for its pill and by
     /// `/api/console-url` for the URL at the machine's name under `.local`.
@@ -165,6 +169,7 @@ impl AppState {
             theme_file: Arc::from(theme_file.as_path()),
             doors: Doors::new(embra_boot::web::CONSOLE_PORT, embra_boot::web::SWARM_PORT),
             swarm_status: Arc::from(theme_file.with_file_name("swarm-status").as_path()),
+            ledger_status: Arc::from(theme_file.with_file_name("ledger-status").as_path()),
             mdns_status: Arc::from(theme_file.with_file_name("mdns-status").as_path()),
             swarm: crate::swarm_feed::SwarmFeed::new(crate::swarm_bridge::Here::default),
             swarm_control: Arc::new(tokio::sync::Mutex::new(())),

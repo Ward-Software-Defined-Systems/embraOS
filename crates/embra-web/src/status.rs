@@ -147,6 +147,32 @@ fn swarm_pill(status: Option<&embra_boot::swarm::Status>) -> Option<Value> {
     Some(svc_state(embra_boot::swarm::SERVICE_NAME, state, &detail))
 }
 
+/// The swarm's ledger database's pill (embraOS-Epoch-Swarm, experimental),
+/// from embrad's record of it: `up` while it answers, `down` while it
+/// starts, is given up or cannot be kept. None while the swarm is off or
+/// the kernel line holds it off (the ledger's database runs only while the
+/// swarm is on, and the swarm service's pill says why it is not), and on a
+/// machine without the record. Like the swarm service's, it is no probe.
+fn ledger_pill(status: Option<&embra_boot::swarm::Status>) -> Option<Value> {
+    use embra_boot::swarm::ServiceState;
+    let status = status?;
+    let (state, what) = match status.state {
+        ServiceState::Off | ServiceState::Disabled => return None,
+        ServiceState::Running => (
+            "up",
+            format!("HTTPS :{} on loopback, replication :{}", embra_boot::swarm::LEDGER_PORT, embra_boot::swarm::LEDGER_REPLICATION_PORT),
+        ),
+        ServiceState::Starting => ("down", "starting".to_string()),
+        ServiceState::Halted => ("down", "halted".to_string()),
+        ServiceState::Unavailable => ("down", "unavailable".to_string()),
+    };
+    let detail = match status.reason.as_deref() {
+        Some(reason) if !reason.is_empty() => format!("the swarm's ledger database (experimental): {what}: {reason}"),
+        _ => format!("the swarm's ledger database (experimental): {what}"),
+    };
+    Some(svc_state(embra_boot::swarm::LEDGER_SERVICE_NAME, state, &detail))
+}
+
 /// mDNS's pill (experimental), from embrad's record of the responder:
 /// `up` while it answers to the machine's name, `off` while `embra.swarm=0`
 /// holds it off, `down` while it starts or asks whether the name is
@@ -224,6 +250,9 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     }
     if let Some(swarm) = swarm_pill(embra_boot::swarm::read_status(&state.swarm_status).ok().flatten().as_ref()) {
         services.push(swarm);
+    }
+    if let Some(ledger) = ledger_pill(embra_boot::swarm::read_status(&state.ledger_status).ok().flatten().as_ref()) {
+        services.push(ledger);
     }
     if let Some(mdns) = mdns_pill(embra_boot::mdns::read_status(&state.mdns_status).ok().flatten().as_ref()) {
         services.push(mdns);
@@ -435,6 +464,41 @@ mod tests {
             json!({"name": "embra-swarmd", "state": "down", "detail": "the swarm service (experimental): halted: it ended three times before it answered"})
         );
         assert_eq!(pill(Status::because(ServiceState::Unavailable, "no program"))["state"], "down");
+    }
+
+    /// The ledger database's pill is embrad's word for it: absent while the
+    /// swarm is off or held off (the service's pill says so), up while the
+    /// database answers, down while it starts and when it is given up or
+    /// cannot run. The status route carries it after the service's pill,
+    /// from the record on disk.
+    #[tokio::test]
+    async fn the_ledger_databases_pill_is_absent_while_the_swarm_is_off_and_down_while_it_does_not_answer() {
+        use embra_boot::swarm::{ServiceState, Status};
+        assert_eq!(ledger_pill(None), None);
+        assert_eq!(ledger_pill(Some(&Status::of(ServiceState::Off))), None);
+        assert_eq!(ledger_pill(Some(&Status::because(ServiceState::Disabled, "the swarm is switched off on the kernel line (embra.swarm=0)"))), None);
+        assert_eq!(
+            ledger_pill(Some(&Status::of(ServiceState::Running))),
+            Some(json!({"name": "wardsondb-ledger", "state": "up", "detail": "the swarm's ledger database (experimental): HTTPS :8092 on loopback, replication :3348"}))
+        );
+        assert_eq!(
+            ledger_pill(Some(&Status::because(ServiceState::Halted, "it ended three times before it answered"))),
+            Some(json!({"name": "wardsondb-ledger", "state": "down", "detail": "the swarm's ledger database (experimental): halted: it ended three times before it answered"}))
+        );
+        for state in [ServiceState::Starting, ServiceState::Unavailable] {
+            assert_eq!(ledger_pill(Some(&Status::of(state))).unwrap()["state"], "down", "{state:?}");
+        }
+
+        let (st, _input) = AppState::stub();
+        let pills = |status: &Value| status["services"].as_array().unwrap().iter().map(|pill| pill["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let Json(status) = api_status(State(st.clone())).await;
+        assert!(!pills(&status).contains(&"wardsondb-ledger".to_string()), "no record: {status}");
+        embra_boot::swarm::write_status(&st.swarm_status, &Status::of(ServiceState::Running)).unwrap();
+        embra_boot::swarm::write_status(&st.ledger_status, &Status::of(ServiceState::Running)).unwrap();
+        let Json(status) = api_status(State(st.clone())).await;
+        let names = pills(&status);
+        let at = names.iter().position(|name| name == "embra-swarmd").expect("the service's pill");
+        assert_eq!(names.get(at + 1).map(String::as_str), Some("wardsondb-ledger"), "{names:?}");
     }
 
     /// mDNS's pill is embrad's word for the responder: absent while mDNS is

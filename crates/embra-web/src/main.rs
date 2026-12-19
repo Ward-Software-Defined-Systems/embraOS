@@ -150,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
         login: login::Gate::new(embra_boot::console_login::DIR, embra_boot::console_login::LOCK_PATH),
         doors: state::Doors::new(cfg.port, cfg.swarm_port),
         swarm_status: Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH)),
+        ledger_status: Arc::from(std::path::Path::new(embra_boot::swarm::LEDGER_STATUS_PATH)),
         mdns_status: Arc::from(std::path::Path::new(embra_boot::mdns::STATUS_PATH)),
         // One subscription to the swarm service's watch stream per
         // process, folded and fanned out to every `/ws/swarm` socket. It
