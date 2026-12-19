@@ -334,7 +334,7 @@ Full API documentation: [API.md](API.md)
 ### Replication (with `--replication`)
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/_replication` | The replicated collections, the certificate shown, the replication port, the peers |
+| GET | `/_replication` | The replicated collections, the certificates shown (the port's and the pullers'), the replication port, the peers |
 | PUT | `/{collection}/replication` | Replicate an empty collection; set which streams it admits, and whether it is append-only |
 | GET | `/{collection}/replication` | Status: this replica's stream, the journal, each stream's head, conflicts, the freeze, the seal |
 | GET | `/{collection}/replication/changes` | Read the journal, a page at a time; `wait` holds an answer without a change back |
@@ -493,6 +493,7 @@ WardSONDB is designed for trusted network environments. Below are security consi
 - [x] RSS memory optimization — verified at scale during pre-merge live testing: multi-day Linux runs at 40M+ documents with RSS stable and cache-proportional (jemalloc global allocator + bounded block-cache/memtable budgets)
 - [x] Query explain — shipped as response metadata: every query reports `scan_strategy`, `index_used`, and `docs_scanned`; a dedicated no-execute explain endpoint remains a possible future addition
 - [x] Performance profiling on Linux — README performance table now measured on Linux (Ryzen 7 5800X) against a live production-scale rig
+- [x] Replication — a collection replicated between databases by signed changes, over a replication port of its own (see API.md)
 - [ ] Streaming (NDJSON) — push large result sets over one response (cursors are the building block)
 - [ ] Schema validation — optional JSON Schema on collections
 - [ ] Performance profiling on Windows
