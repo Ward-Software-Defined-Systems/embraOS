@@ -44,7 +44,7 @@
 > hypervisors, processors and devices embraOS runs on, and which of them it has been
 > run on, is in [docs/VALIDATION-STATUS.md](docs/VALIDATION-STATUS.md).
 
-Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself, and through embraOS-Epoch-Swarm, several instances working toward one goal for the life of an epoch (both Phase 2, in progress and experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
+Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself, and through embraOS-Epoch-Swarm, several instances working toward one goal for the life of an epoch (both experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
 > **embraOS-Epoch-Swarm — experimental.** Two to sixteen embraOS instances on one network
 > work toward one goal for the life of an epoch. One leads, and its operator works there;
@@ -69,8 +69,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > intelligence gets a closing turn to keep what is worth keeping, and the OS writes the
 > epoch's record into that instance's knowledge graph. The swarm page,
 > `https://<address>:3346/embraOS_Epoch_Swarm`, is a second door of the web console: the
-> members around the leader, a card for each, the messages, the tasks, the frame and the
-> controls. It is a first step: the instances find each other on one segment (a machine on
+> members around the leader, a card for each, the epoch's ledger, the messages, the tasks,
+> the frame and the controls. It is a first step: the instances find each other on one segment (a machine on
 > another is invited by its IPv4 address), the members are fixed when the epoch starts, an
 > epoch's files are on the machines it was formed on and in no backup, and the swarm
 > service runs as a user of its own, without a sandbox.
@@ -145,8 +145,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > preset like any pulled model: nothing to fit in local memory, and nothing local about the
 > inference either (a model on the machine itself is a native model, above). The rule on active
 > parameters applies the same way, with one exception: `deepseek-v4.1-flash:cloud` runs
-> 16B active in decode (8B in prefill), below the rule, and the operator vetted it on
-> 2026-10-23. Operator-vetted for the full toolset: **`deepseek-v4.1-flash:cloud`** and
+> 16B active in decode (8B in prefill), below the rule, and the operator vetted it.
+> Operator-vetted for the full toolset: **`deepseek-v4.1-flash:cloud`** and
 > **`deepseek-v4-pro:cloud`**. V4.1 Flash is the preferred pick, in part because it takes
 > image input and V4 Pro does not. Under evaluation: `glm-5.4:cloud`, `kimi-k3.1-pro:cloud` and
 > `ergo:cloud`.
@@ -208,7 +208,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 
 On first boot, a six-phase guided setup (`crates/embra-brain/src/learning/mod.rs::LearningPhase`) collects an operator-provided name, identity, values, and initial toolset — or imports a pre-built intelligence from an `Imported_Intelligence/*.graph.json` file, offered after the user-profile phase. Approval transforms what was collected into a canonical IDENTITY+SOUL knowledge graph (`{format:"graph.v1", name, nodes, edges}`), serializes it with `serde_json::to_string_pretty`, writes it to `soul.invariant` in WardSONDB, and writes its SHA-256 hash to `/embra/state/soul.sha256`. `embra-trustd` recomputes that hash on every subsequent boot and HALTs the system on mismatch (first boot is allowed; instances sealed before the graph representation keep verifying their flat soul byte-identically).
 
-After setup, embraOS runs as a supervised service stack: a Rust PID-1 init (`embrad`) brings up the trust daemon, WardSONDB, the API gateway, the brain, and a UI (HTTPS console at `:3345` by default with the swarm page at `:3346`, serial TUI under `EMBRA_TUI=1`), and keeps the swarm service while the swarm or mDNS is on (experimental). The brain routes through one of six LLM backends (Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio, or a native model on the machine itself, which is experimental) via a neutral provider abstraction. Session history, the cross-session knowledge graph, and Guardian dynamic-tool definitions all live in WardSONDB; disconnect and reconnect, and the session resumes from where it stopped with a briefing on what changed.
+After setup, embraOS runs as a supervised service stack: a Rust PID-1 init (`embrad`) brings up the trust daemon, WardSONDB, the API gateway, the brain, and a UI (HTTPS console at `:3345` by default with the swarm page at `:3346`, serial TUI under `EMBRA_TUI=1`), and keeps the swarm service while the swarm or mDNS is on, and the ledger's database beside it while the swarm is on (experimental). The brain routes through one of six LLM backends (Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio, or a native model on the machine itself, which is experimental) via a neutral provider abstraction. Session history, the cross-session knowledge graph, and Guardian dynamic-tool definitions all live in WardSONDB; disconnect and reconnect, and the session resumes from where it stopped with a briefing on what changed.
 
 ---
 
@@ -268,7 +268,7 @@ The runtime services that implement those layers:
 | Service | Port | Role |
 |---|---|---|
 | `wardsondb` | 8090 | Rust JSON document database. Holds soul, memory, knowledge graph, sessions, schedules, and Guardian tool definitions. |
-| `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y; the certificates a browser or another machine verifies 1y, the services' own on loopback 1970 to 9999). |
+| `embra-trustd` | 50001 | Soul SHA-256 verification + PKI (Root CA 10y; the web console's certificate and the swarm's link certificate 1y; the services' own 1970 to 9999, the ledger's database's two among them, which other machines' ledger databases verify). |
 | `embra-apid` | 50000 / 8443 | gRPC gateway over TLS that proxies brain RPCs for the web console and the console alone, checked by their certificates in the handshake; REST on 8443 answers `/health` alone. |
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 127 tools, session manager, knowledge graph, Learning Mode. |
 | `embra-web` | 3345, 3346 | HTTPS web console (default UI), and on its second port the swarm page (embraOS-Epoch-Swarm, experimental); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
@@ -283,7 +283,7 @@ The runtime services that implement those layers:
 
 embrad also keeps helper processes that are no services of this table: one `udhcpc` for each card on DHCP and one `wpa_supplicant` for each Wi-Fi card, started and stopped as the cards come and go, and one `llama-server` on the machine's loopback while a native model is kept loaded (experimental).
 
-Persistence is [WardSONDB](https://github.com/ward-software-defined-systems/wardsondb) — a Rust JSON document database, vendored into this workspace at `crates/wardsondb` as a deliberate in-tree fork (the upstream project continues independently). Soul, memory, knowledge graph, sessions, schedules, and Guardian dynamic-tool definitions are all WardSONDB collections; there is no config file to edit, and the few settings outside the database (the provider keys, the network's settings) are small files on STATE that the operator's commands write. A pluggable LLM provider abstraction routes the Brain through one of six backends — **Anthropic Claude**, **Google Gemini**, **OpenAI**, **Ollama**, **LM Studio**, or a **native model** on the machine itself (experimental) — chosen at first boot and switchable at runtime via `/provider`; all 127 tools work identically across every backend.
+Persistence is [WardSONDB](https://github.com/ward-software-defined-systems/wardsondb) — a Rust JSON document database, vendored into this workspace at `crates/wardsondb` as a deliberate in-tree fork (the upstream project continues independently). Soul, memory, knowledge graph, sessions, schedules, and Guardian dynamic-tool definitions are all WardSONDB collections; there is no config file to edit, and the few settings outside the database (the provider keys, the network's settings, the swarm's and the native model's, the theme and the font, the console login, among others) are small files on STATE that the operator's commands write. A pluggable LLM provider abstraction routes the Brain through one of six backends — **Anthropic Claude**, **Google Gemini**, **OpenAI**, **Ollama**, **LM Studio**, or a **native model** on the machine itself (experimental) — chosen at first boot and switchable at runtime via `/provider`; all 127 tools work the same on every backend, but `guardian_propose` on a native model.
 
 Provider wire details, per-family reasoning controls, bearer storage, and the prompt-caching model: **[docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md)**.
 
@@ -299,7 +299,7 @@ The session model and keyboard shortcuts live in **[docs/OPERATIONS/OPERATION.md
 
 ## Tools
 
-embraOS ships **127 built-in tools** the intelligence invokes during conversation — spanning system status, memory and the cross-session knowledge graph, sessions, scheduling (reminders and cron jobs whose results the intelligence reads back and can act on), the filesystem (including atomic in-place patching, host-side file/tree copying, reading PDF, Office and OpenDocument files, and handing a file to the operator as a download), engineering / project management (git + GitHub + self-hosted GitLab), security / SSH, media (image, text-file and document input on every surface, image generation on Gemini or Higgsfield), the Guardian dynamic-tool gateway, a question to the native model (`native_ask`), and the work of an epoch with other instances (`swarm_status`, `swarm_send`, `swarm_await`, `ledger_append`, `ledger_query`; embraOS-Epoch-Swarm, experimental). All 127 work identically across all six LLM providers. That includes reading the OS's own service logs (`system_logs`) — the intelligence can diagnose its own retrieval, memory, and service behavior from inside a session.
+embraOS ships **127 built-in tools** the intelligence invokes during conversation — spanning system status, memory and the cross-session knowledge graph, sessions, scheduling (reminders and cron jobs whose results the intelligence reads back and can act on), the filesystem (including atomic in-place patching, host-side file/tree copying, reading PDF, Office and OpenDocument files, and handing a file to the operator as a download), engineering / project management (git + GitHub + self-hosted GitLab), security / SSH, media (image, text-file and document input on every surface, image generation on Gemini or Higgsfield), the Guardian dynamic-tool gateway, a question to the native model (`native_ask`), and the work of an epoch with other instances (`swarm_status`, `swarm_send`, `swarm_await`, `ledger_append`, `ledger_query`; embraOS-Epoch-Swarm, experimental). All 127 work the same on all six LLM providers, but `guardian_propose`, which a native model is refused (the replicant check is not run there). That includes reading the OS's own service logs (`system_logs`) — the intelligence can diagnose its own retrieval, memory, and service behavior from inside a session.
 
 The full per-tool catalog, plus the workspace-restriction, GitHub, and SSH safety notes: **[docs/OPERATIONS/TOOL-REFERENCE.md](docs/OPERATIONS/TOOL-REFERENCE.md)**.
 
@@ -326,7 +326,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Recommended Local Models](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)** | Vetted models and server configuration for the Ollama / LM Studio backends |
 | **[Nemotron vs Qwen3.8 Benchmark](docs/LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md)** | A long-context benchmark: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and LM Studio |
 | **[Local AI Gateway](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)** | Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks |
-| **[Epoch Swarm](docs/OPERATIONS/EPOCH-SWARM.md)** | embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch — what an epoch is and needs, forming one, the swarm page, the work and its messages, who may join, a leader that is gone, what is kept |
+| **[Epoch Swarm](docs/OPERATIONS/EPOCH-SWARM.md)** | embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch — what an epoch is and needs, forming one, the swarm page, the work and its messages, who may join, a leader that is gone, pausing, leaving and ending, the epoch's ledger, what is kept, the service |
 | **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the five models and what they need, a model's files, `/native`, the `native_ask` tool |
 | **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, and how to test it |
 | **[Guardian Tool Examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)** | Paste-ready dynamic-tool modules (embra-guardian-v1) |
