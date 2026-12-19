@@ -2733,6 +2733,41 @@ mod tests {
         assert_eq!(trigger_refusal(&ctx, &mut ActBudget::new()).await, None, "a paused member's turns are its operator's");
     }
 
+    /// A question waits at another console than the one whose stream holds
+    /// the notifications: a reminder or a job that asks for a turn gets
+    /// none meanwhile, as when that console is the one asked, and gets it
+    /// once the question is answered or its console left.
+    #[tokio::test]
+    async fn a_question_at_any_console_holds_a_trigger_turn() {
+        let brain = Brain::in_epoch(1).await;
+        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
+        brain.settle().await;
+        brain.hub.set_paused_here(true);
+        let (holder, other) = (brain.ctx(), brain.ctx());
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await, None);
+
+        *other.pending_key_setup.lock().await = Some(KeySetupStep::Key(ProviderKind::Gemini));
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await.as_deref(), Some("a provider setup is waiting for your answer"));
+        *other.pending_key_setup.lock().await = None;
+        *other.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await.as_deref(), Some("a session delete is waiting for your answer"));
+        *other.pending_session_delete.lock().await = None;
+        *other.pending_backup_restore.lock().await = Some(super::super::update::PendingBackupRestore { name: "nightly".to_string() });
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await.as_deref(), Some("a backup restore is waiting for your answer"));
+        *other.pending_backup_restore.lock().await = None;
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await, None, "answered: the trigger runs");
+
+        // The holder's own question holds it too.
+        *holder.pending_key_setup.lock().await = Some(KeySetupStep::Model(ProviderKind::Gemini));
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await.as_deref(), Some("a provider setup is waiting for your answer"));
+        *holder.pending_key_setup.lock().await = None;
+
+        // A console that left took its question with it.
+        *other.pending_key_setup.lock().await = Some(KeySetupStep::Key(ProviderKind::Gemini));
+        drop(other);
+        assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await, None, "the console that was asked left");
+    }
+
     /// A move that cannot be made is tried again, and nothing is seated
     /// meanwhile: no swarm turn runs in a session the brain could not
     /// make. The first failure of a run of them is said to the consoles,

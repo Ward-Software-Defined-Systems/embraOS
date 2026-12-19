@@ -89,21 +89,13 @@ pub(crate) fn trigger_turn_text(act: &crate::proactive::ActTrigger) -> String {
 
 /// Why a trigger turn cannot run now, or `None` when it can: the soul is
 /// sealed, a session is active, no turn is running on any stream, no
-/// setup or delete flow is waiting for the operator's answer, the work of
-/// no epoch goes on here (the turn would be saved into the epoch's
-/// session, among the swarm's), and the hourly cap has room.
+/// setup, restore or delete flow is waiting for an answer at any console
+/// (the trigger runs on the stream that holds the notifications, and the
+/// question may be another console's), the work of no epoch goes on here
+/// (the turn would be saved into the epoch's session, among the swarm's),
+/// and the hourly cap has room.
 pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) -> Option<String> {
-    let ServiceCtx {
-        db,
-        session_mgr,
-        in_turn,
-        pending_key_setup,
-        pending_openai_compat_setup,
-        pending_session_delete,
-        pending_backup_restore,
-        swarm,
-        ..
-    } = ctx;
+    let ServiceCtx { db, session_mgr, in_turn, asked, swarm, .. } = ctx;
     if !matches!(learning::is_soul_sealed(db).await, Ok(true)) {
         return Some("the soul is not sealed yet".to_string());
     }
@@ -116,14 +108,8 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
     if in_turn.load(Ordering::SeqCst) {
         return Some("a turn is running".to_string());
     }
-    if pending_key_setup.lock().await.is_some() || pending_openai_compat_setup.lock().await.is_some() {
-        return Some("a provider setup is waiting for your answer".to_string());
-    }
-    if pending_session_delete.lock().await.is_some() {
-        return Some("a session delete is waiting for your answer".to_string());
-    }
-    if pending_backup_restore.lock().await.is_some() {
-        return Some("a backup restore is waiting for your answer".to_string());
+    if let Some(why) = asked.waiting().await {
+        return Some(why.to_string());
     }
     if !budget.allow(std::time::Instant::now()) {
         return Some(format!(

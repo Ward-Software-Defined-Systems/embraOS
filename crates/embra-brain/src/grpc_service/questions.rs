@@ -93,18 +93,27 @@ impl Asked {
         held.iter().filter_map(Held::slots).collect()
     }
 
-    /// Whether a console is being asked a question now.
-    pub(super) async fn any(&self) -> bool {
+    /// What a console is being asked now, as the reason a turn the brain
+    /// would start by itself waits: none while no console is asked
+    /// anything.
+    pub(super) async fn waiting(&self) -> Option<&'static str> {
         for slots in self.live() {
-            if slots.key_setup.lock().await.is_some()
-                || slots.openai_compat_setup.lock().await.is_some()
-                || slots.backup_restore.lock().await.is_some()
-                || slots.session_delete.lock().await.is_some()
-            {
-                return true;
+            if slots.key_setup.lock().await.is_some() || slots.openai_compat_setup.lock().await.is_some() {
+                return Some("a provider setup is waiting for your answer");
+            }
+            if slots.session_delete.lock().await.is_some() {
+                return Some("a session delete is waiting for your answer");
+            }
+            if slots.backup_restore.lock().await.is_some() {
+                return Some("a backup restore is waiting for your answer");
             }
         }
-        false
+        None
+    }
+
+    /// Whether a console is being asked a question now.
+    pub(super) async fn any(&self) -> bool {
+        self.waiting().await.is_some()
     }
 
     /// Ends every deletion that waits, at whichever console: the consoles
