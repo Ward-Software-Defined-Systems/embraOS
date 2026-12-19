@@ -615,6 +615,11 @@ pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static s
     if lower.contains("nemotron-3.5-super") {
         return Some(&["medium"]);
     }
+    // Inkling 2 Mini's renderer in Ollama's source (`inkling2.go`), and its
+    // model card: `none` aside (no `/effort` level), six.
+    if lower.contains("inkling-2") || lower.contains("inkling2") {
+        return Some(&["minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
     None
 }
 
@@ -1631,6 +1636,10 @@ mod tests {
         for model in ["qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b-q4_K_M", "qwen/qwen4-35b-a3b"] {
             assert_eq!(known_effort_ladder(model), Some(&["low", "high", "xhigh"][..]), "{model}");
         }
+        // Inkling 2 Mini: the renderer's levels, `none` aside.
+        for model in ["inkling-2-mini:26b-a5b-nvfp4", "inkling2-mini:latest"] {
+            assert_eq!(known_effort_ladder(model), Some(&["minimal", "low", "medium", "high", "xhigh", "max"][..]), "{model}");
+        }
         // Qwen3.6 and Gemma 4 are on or off → no hint, no warning basis.
         assert_eq!(known_effort_ladder("qwen/qwen3.6-27b"), None);
         assert_eq!(known_effort_ladder("gemma4:12b-mlx"), None);
@@ -1687,11 +1696,11 @@ mod tests {
         // Nothing is sent to Inkling 2 Mini, and Ollama's renderer then
         // takes the model's own default, `high`, below the top of its
         // levels: the Effort column of the recommended models page says
-        // `none (high)`. No ladder is claimed either, so `/effort` neither
-        // hints nor warns.
+        // `none (high)`. Its levels are known, so `/effort` takes each of
+        // its five without a warning.
         let model = "inkling-2-mini:26b-a5b-nvfp4";
         assert_eq!(reasoning_effort_for_model(model), None);
-        assert_eq!(known_effort_ladder(model), None);
+        assert!(["low", "medium", "high", "xhigh", "max"].iter().all(|level| known_effort_ladder(model).is_some_and(|ladder| ladder.contains(level))));
         let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md")).unwrap();
         let row = page.lines().find(|line| line.starts_with("| Ollama |") && line.contains(&format!("`{model}`"))).expect("its row");
         assert!(row.contains("| none (`high`) | under evaluation |"), "{row}");
