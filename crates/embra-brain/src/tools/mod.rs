@@ -514,24 +514,26 @@ mod calculate_tests {
     }
 }
 
-async fn define(db: &WardsonDbClient, param: &str) -> String {
-    if param.is_empty() {
-        return "Usage: define <term> to look up, define <term> | <definition> to add/update, or define delete <term> to remove".into();
+/// What `define` is asked, field by field: a term is never parsed out of a
+/// joined string, so a term that begins with "delete " or holds " | " is a
+/// term.
+enum DefineAsk<'a> {
+    Get(&'a str),
+    Save { term: &'a str, definition: &'a str },
+    Delete(&'a str),
+}
+
+async fn define(db: &WardsonDbClient, ask: DefineAsk<'_>) -> String {
+    let term = match &ask {
+        DefineAsk::Get(term) | DefineAsk::Save { term, .. } | DefineAsk::Delete(term) => term.trim(),
+    };
+    if term.is_empty() {
+        return "define rejected (a term is required)".into();
     }
 
     ensure_collection(db, "knowledge.definitions").await;
 
-    // Delete form: `delete <term>` (case-insensitive prefix).
-    let trimmed = param.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("delete ")
-        .or_else(|| trimmed.strip_prefix("Delete "))
-        .or_else(|| trimmed.strip_prefix("DELETE "))
-    {
-        let term = rest.trim();
-        if term.is_empty() {
-            return "define rejected (delete requires a term)".into();
-        }
+    if let DefineAsk::Delete(_) = ask {
         let results = db
             .fetch_collection("knowledge.definitions")
             .await
@@ -553,13 +555,11 @@ async fn define(db: &WardsonDbClient, param: &str) -> String {
         };
     }
 
-    // DESIGN-003: If param contains ` | `, split into term + definition and write
-    if let Some(pipe_pos) = param.find(" | ") {
-        let term = param[..pipe_pos].trim();
-        let definition = param[pipe_pos + 3..].trim();
-
-        if term.is_empty() || definition.is_empty() {
-            return "Usage: define <term> | <definition>".into();
+    // DESIGN-003: a save writes the term and its definition, an upsert by term.
+    if let DefineAsk::Save { definition, .. } = ask {
+        let definition = definition.trim();
+        if definition.is_empty() {
+            return "define rejected (save requires a definition)".into();
         }
 
         let results = db
@@ -597,7 +597,6 @@ async fn define(db: &WardsonDbClient, param: &str) -> String {
     }
 
     // Lookup mode
-    let term = param;
     let term_lower = term.to_lowercase();
     let results = db
         .fetch_collection("knowledge.definitions")
@@ -618,66 +617,58 @@ async fn define(db: &WardsonDbClient, param: &str) -> String {
         }
     }
 
-    // Not found — offer to add (plain text, no tool tag syntax to avoid BUG-001 re-parse)
+    // Not found — say how to add one (plain text, no tool tag syntax to avoid BUG-001 re-parse)
     format!(
-        "No local definition found for '{}'. To add one, use: define {} | your definition here",
-        term, term
+        "No local definition found for '{}'. To add one, call define with action save, this term and its definition.",
+        term
     )
 }
 
-async fn draft(db: &WardsonDbClient, param: &str, session: &str) -> String {
-    if param.is_empty() {
-        return "draft rejected (missing arguments). Usage: draft <title> | <content> or draft delete <title>\nSeparate title and content with ' | '.\nExample: draft Meeting Notes | Key decisions: ...".into();
+/// What `draft` is asked, field by field: a title is never parsed out of a
+/// joined string, so a title that begins with "delete " or holds " | " is
+/// a title.
+enum DraftAsk<'a> {
+    Save { title: &'a str, content: &'a str },
+    Delete(&'a str),
+}
+
+async fn draft(db: &WardsonDbClient, ask: DraftAsk<'_>, session: &str) -> String {
+    let title = match &ask {
+        DraftAsk::Save { title, .. } | DraftAsk::Delete(title) => title.trim(),
+    };
+    if title.is_empty() {
+        return "draft rejected (a title is required)".into();
     }
 
     ensure_collection(db, "drafts").await;
 
-    // Delete form: `delete <title>` (case-insensitive prefix).
-    let trimmed = param.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("delete ")
-        .or_else(|| trimmed.strip_prefix("Delete "))
-        .or_else(|| trimmed.strip_prefix("DELETE "))
-    {
-        let title = rest.trim();
-        if title.is_empty() {
-            return "draft rejected (delete requires a title)".into();
+    let content = match ask {
+        DraftAsk::Delete(_) => {
+            let existing = match db.fetch_collection("drafts").await {
+                Ok(docs) => docs,
+                Err(e) => return format!("draft failed (could not read the drafts: {e})"),
+            };
+            let match_id = existing.iter().find_map(|doc| {
+                let doc_title = doc.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                if doc_title.eq_ignore_ascii_case(title) {
+                    doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            });
+            return match match_id {
+                Some(id) => match db.delete("drafts", &id).await {
+                    Ok(()) => format!("Draft deleted: '{}' (ID: {})", title, id),
+                    Err(e) => format!("draft failed (delete '{}': {})", title, e),
+                },
+                None => format!("draft rejected (no draft titled '{}' found)", title),
+            };
         }
-        let existing = match db.fetch_collection("drafts").await {
-            Ok(docs) => docs,
-            Err(e) => return format!("draft failed (could not read the drafts: {e})"),
-        };
-        let match_id = existing.iter().find_map(|doc| {
-            let doc_title = doc.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            if doc_title.eq_ignore_ascii_case(title) {
-                doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()).map(|s| s.to_string())
-            } else {
-                None
-            }
-        });
-        return match match_id {
-            Some(id) => match db.delete("drafts", &id).await {
-                Ok(()) => format!("Draft deleted: '{}' (ID: {})", title, id),
-                Err(e) => format!("draft failed (delete '{}': {})", title, e),
-            },
-            None => format!("draft rejected (no draft titled '{}' found)", title),
-        };
-    }
-
-    // Parse "title | content" or treat entire param as content with auto-title.
-    let (title, content) = if let Some(pos) = param.find(" | ") {
-        let t = param[..pos].trim();
-        let c = param[pos + 3..].trim();
-        if t.is_empty() {
-            return "draft rejected (title is empty before the '|')".into();
-        }
-        if c.is_empty() {
-            return "draft rejected (content is empty after the '|')".into();
-        }
-        (t, c)
-    } else {
-        ("Untitled Draft", param)
+        DraftAsk::Save { content, .. } => content.trim(),
     };
+    if content.is_empty() {
+        return "draft rejected (save requires content)".into();
+    }
 
     // DESIGN-001: Check for existing draft with same title and upsert. A
     // read that fails is reported: read as "none", it would create a second
@@ -948,15 +939,12 @@ fn default_define_action() -> DefineAction {
 
 impl DefineArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let param = match self.action {
-            DefineAction::Get => self.term,
-            DefineAction::Save => match self.definition {
-                Some(d) => format!("{} | {}", self.term, d),
-                None => self.term,
-            },
-            DefineAction::Delete => format!("delete {}", self.term),
+        let ask = match self.action {
+            DefineAction::Get => DefineAsk::Get(&self.term),
+            DefineAction::Save => DefineAsk::Save { term: &self.term, definition: self.definition.as_deref().unwrap_or("") },
+            DefineAction::Delete => DefineAsk::Delete(&self.term),
         };
-        Ok(define(ctx.db, &param).await)
+        Ok(define(ctx.db, ask).await)
     }
 }
 
@@ -990,14 +978,11 @@ fn default_draft_action() -> DraftAction {
 
 impl DraftArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let param = match self.action {
-            DraftAction::Save => match self.content {
-                Some(c) => format!("{} | {}", self.title, c),
-                None => self.title,
-            },
-            DraftAction::Delete => format!("delete {}", self.title),
+        let ask = match self.action {
+            DraftAction::Save => DraftAsk::Save { title: &self.title, content: self.content.as_deref().unwrap_or("") },
+            DraftAction::Delete => DraftAsk::Delete(&self.title),
         };
-        Ok(draft(ctx.db, &param, ctx.session_name).await)
+        Ok(draft(ctx.db, ask, ctx.session_name).await)
     }
 }
 
@@ -1118,7 +1103,7 @@ mod draft_read_failure_tests {
         Mock::given(method("POST")).and(path("/drafts/query")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
         Mock::given(method("GET")).and(path("/drafts/docs")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
         let db = WardsonDbClient::from_url(&server.uri());
-        let out = draft(&db, "Notes | first line", "s1").await;
+        let out = draft(&db, super::DraftAsk::Save { title: "Notes", content: "first line" }, "s1").await;
         assert!(out.starts_with("draft failed (could not check for an existing draft"), "{out}");
         let writes = server
             .received_requests()
@@ -1128,7 +1113,7 @@ mod draft_read_failure_tests {
             .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/drafts/docs")
             .count();
         assert_eq!(writes, 0, "nothing was written");
-        let out = draft(&db, "delete Notes", "s1").await;
+        let out = draft(&db, super::DraftAsk::Delete("Notes"), "s1").await;
         assert!(out.starts_with("draft failed (could not read the drafts"), "{out}");
     }
 }
@@ -1196,5 +1181,71 @@ mod subprocess_tests {
                 assert!(matches!(state, "Z" | "X"), "sleep {pid} is still alive in state {state:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fields_as_given_tests {
+    //! `define` and `draft` take their fields as given: a term or a title
+    //! that begins with "delete " or holds " | " is one, and nothing is
+    //! deleted or split on its account.
+    use super::{define, draft, DefineAsk, DraftAsk};
+    use crate::db::WardsonDbClient;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A database whose `collection` exists, holds nothing, and takes a write.
+    async fn server_with(collection: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path(format!("/{collection}"))).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/{collection}/query")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": [], "meta": {}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/{collection}/docs")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": {"_id": "d1"}, "meta": {}})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Each request the database was sent: its method, its path, its body.
+    async fn sent(server: &MockServer) -> Vec<(String, String, serde_json::Value)> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.method.to_string(), r.url.path().to_string(), serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_term_or_a_title_is_taken_as_given() {
+        let server = server_with("knowledge.definitions").await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let out = define(&db, DefineAsk::Get("delete notes")).await;
+        assert!(out.starts_with("No local definition found for 'delete notes'"), "a look-up: {out}");
+        let out = define(&db, DefineAsk::Save { term: "a | b", definition: "c" }).await;
+        assert!(out.starts_with("Definition saved: a | b — c"), "{out}");
+        let requests = sent(&server).await;
+        assert!(!requests.iter().any(|(m, ..)| m == "DELETE"), "nothing was deleted: {requests:?}");
+        let written: Vec<&serde_json::Value> = requests.iter().filter(|(m, p, _)| m == "POST" && p == "/knowledge.definitions/docs").map(|(.., b)| b).collect();
+        assert_eq!(written.len(), 1, "{requests:?}");
+        assert_eq!((written[0]["term"].as_str(), written[0]["definition"].as_str()), (Some("a | b"), Some("c")));
+        assert_eq!(define(&db, DefineAsk::Save { term: "a", definition: " " }).await, "define rejected (save requires a definition)");
+
+        let server = server_with("drafts").await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let out = draft(&db, DraftAsk::Save { title: "delete Notes", content: "x | y" }, "s1").await;
+        assert!(out.starts_with("Draft created: 'delete Notes'"), "{out}");
+        let requests = sent(&server).await;
+        assert!(!requests.iter().any(|(m, ..)| m == "DELETE"), "nothing was deleted: {requests:?}");
+        let written: Vec<&serde_json::Value> = requests.iter().filter(|(m, p, _)| m == "POST" && p == "/drafts/docs").map(|(.., b)| b).collect();
+        assert_eq!(written.len(), 1, "{requests:?}");
+        assert_eq!((written[0]["title"].as_str(), written[0]["content"].as_str()), (Some("delete Notes"), Some("x | y")));
+        assert_eq!(draft(&db, DraftAsk::Save { title: "Notes", content: " " }, "s1").await, "draft rejected (save requires content)");
     }
 }
