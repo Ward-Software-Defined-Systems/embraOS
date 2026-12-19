@@ -90,11 +90,30 @@ pub async fn gh_issues(db: &WardsonDbClient, repo: &str) -> String {
         Ok(v) => v,
         Err(e) => return format!("Failed to parse GitHub response: {}", e),
     };
+    issue_list_text(repo, &issues, more)
+}
+
+/// A page of open issues as the tool answers it. GitHub's issues endpoint
+/// lists the open pull requests too, each an issue with a `pull_request`
+/// key: they are left out and counted (`gh_prs` lists them).
+fn issue_list_text(repo: &str, page: &[serde_json::Value], more: bool) -> String {
+    let issues: Vec<&serde_json::Value> = page.iter().filter(|item| item.get("pull_request").is_none()).collect();
+    let pulls = page.len() - issues.len();
+    let left_out = match pulls {
+        0 => String::new(),
+        1 => "  (1 pull request on the page left out: gh_prs lists them)\n".to_string(),
+        n => format!("  ({n} pull requests on the page left out: gh_prs lists them)\n"),
+    };
     if issues.is_empty() {
-        return format!("No open issues for {}.", repo);
+        return if more {
+            format!("No open issues on the first page for {repo}: GitHub has more.\n{left_out}")
+        } else {
+            format!("No open issues for {repo}.\n{left_out}").trim_end().to_string()
+        };
     }
     let mut output = list_header("Open Issues", repo, issues.len(), more);
-    for issue in &issues {
+    output.push_str(&left_out);
+    for issue in issues {
         let number = issue.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
         let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("?");
         let (labels, _) = labels_and_assignees(issue);
@@ -1026,5 +1045,31 @@ mod list_tests {
         assert_eq!((page.as_array().map(Vec::len), more), (Some(100), true));
         let (page, more) = github_get_page("test-token", &format!("{}/repos/o/r/pulls?state=open&per_page=100", server.uri()), "PRs").await.unwrap();
         assert_eq!((page.as_array().map(Vec::len), more), (Some(3), false));
+    }
+}
+
+#[cfg(test)]
+mod issue_list_tests {
+    use super::issue_list_text;
+    use serde_json::json;
+
+    /// GitHub's issues endpoint lists the open pull requests among the
+    /// issues: `gh_issues` leaves them out and says how many it left.
+    #[test]
+    fn an_issue_page_leaves_the_pull_requests_out_and_counts_them() {
+        let page = [
+            json!({"number": 12, "title": "The cache misses", "labels": [{"name": "bug"}]}),
+            json!({"number": 13, "title": "Bump the lock", "pull_request": {"url": "https://api.github.com/repos/o/r/pulls/13"}}),
+            json!({"number": 14, "title": "A second issue"}),
+        ];
+        assert_eq!(
+            issue_list_text("o/r", &page, false),
+            "=== Open Issues: o/r (2) ===\n  (1 pull request on the page left out: gh_prs lists them)\n  #12 The cache misses [bug]\n  #14 A second issue\n"
+        );
+        assert_eq!(issue_list_text("o/r", &page[..1], true), "=== Open Issues: o/r (1 shown, the first page: GitHub has more) ===\n  #12 The cache misses [bug]\n");
+        let pulls = [page[1].clone(), page[1].clone()];
+        assert_eq!(issue_list_text("o/r", &pulls, false), "No open issues for o/r.\n  (2 pull requests on the page left out: gh_prs lists them)");
+        assert_eq!(issue_list_text("o/r", &pulls, true), "No open issues on the first page for o/r: GitHub has more.\n  (2 pull requests on the page left out: gh_prs lists them)\n");
+        assert_eq!(issue_list_text("o/r", &[], false), "No open issues for o/r.");
     }
 }
