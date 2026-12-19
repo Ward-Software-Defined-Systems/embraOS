@@ -155,12 +155,15 @@ box(420, 428, 308, 86, "embra-guardian · in-process", [
     "egress policy and secrets host-side · replicant check +",
     "operator approval · built by the in-OS Rust toolchain",
 ], GUARD, size=9.6, lead=11.6)
-box(880, 400, 280, 160, "Outside the OS", [
+box(880, 400, 280, 195, "Outside the OS", [
     "reached through any card, wired or Wi-Fi:",
     "AI providers · Anthropic, Gemini, OpenAI,",
     "Ollama, LM Studio (local or remote)",
+    "WSDS Local AI Gateway, when on: every request",
+    "to a provider through it (/local-ai-gateway)",
     "Brave Search (web_search) · Higgsfield (images)",
     "GitHub · GitLab (gh_*, gl_*, git)",
+    "SSH hosts (ssh_*) on private addresses only",
     "GitHub Releases · the signed OS update",
     "Hugging Face · a native model's files",
     "a time server · SNTP, asked by embrad",
@@ -200,12 +203,14 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "the installer, disk encryption, DATA's growth, models",
     "wardsondb · vendored fork, over HTTPS with a key",
 ], KERNEL, size=9.6, lead=10.2)
-box(880, 572, 280, 134, "Writable mounts", [
+box(880, 607, 280, 156, "Writable mounts", [
     "the root filesystem is a slot's read-only SquashFS",
-    "/embra/state ← STATE: soul.sha256, keys (0600), CA",
-    "drop-ins, imported-intelligence/, update-source,",
-    "network/, native-model/, swarm/, web-console/",
-    "(the token), last-known-time, license-acceptance",
+    "/embra/state ← STATE: soul.sha256, keys (0600),",
+    "pki/ (the CA and its key), CA drop-ins, timezone,",
+    "imported-intelligence/, update-source, network/,",
+    "native-model/, swarm/, web-console/ (the token),",
+    "console-login/ (the passphrase's hash), theme,",
+    "font, last-known-time, license-acceptance",
     "/embra/data ← DATA: WardSONDB, backups, models,",
     "native-model-cache/ (a GPU's shaders), swarm/,",
     "ledger/ (the swarm ledger's database)",

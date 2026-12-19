@@ -252,7 +252,7 @@ def draw(ctx):
     edge(ctx, i_val["right"], i_soul["left"], IDENT, 1.2, arrow=True, bend=-8, head=6)
     edge(ctx, i_self["br"], i_trait["left"], IDENT, 1.2, arrow=True, bend=24, head=6, alpha=0.75)
     text(ctx, 194, iy + 36, "holds_value", 7.0, IDENT, False, 0.1)
-    text(ctx, 414, iy + 36, "bounded_by", 7.0, IDENT, False, 0.1)
+    text(ctx, 414, iy + 36, "enables", 7.0, IDENT, False, 0.1)
     text(ctx, 714, iy + 36, "has_trait", 7.0, IDENT, False, 0.1)
 
     # Procedural nodes.
@@ -336,10 +336,15 @@ def draw(ctx):
         "identity 107 · procedural 33",
         "semantic 1,213 · entries 1,288 (69 sessions)",
     ])
+    # The parts are counted by origin and sum to the total. Brain-created is
+    # what knowledge_link wrote: the built-in relation buckets less the 335
+    # projected identity edges and the 73 seed edges that carry those names
+    # (knowledge/tools.rs, provenance_summary). Identity relations are the
+    # imported soul's 354 and the operator profile's 7.
     row(PY + 128, "433,325", "edges", [
         "auto-derived 430,271 (99.3 %)",
-        "brain-created 1,767 · derived_from 1,261",
-        "identity relations 354 · seed 73",
+        "brain-created 1,359 · derived_from 1,261",
+        "identity relations 361 · seed 73",
     ])
     row(PY + 198, "1,246", "vectors · 384-d · ~1.9 MB", [
         "bge-small-en-v1.5 in the OS (tract, CLS)",
@@ -366,7 +371,7 @@ def draw(ctx):
     items = [
         (AUTO, [3, 3], False, "same_session · temporal · tag_overlap"),
         (DERIVED, None, True, "derived_from"),
-        (BRAIN, None, True, "enables · refines · depends_on · related_to"),
+        (BRAIN, None, True, "enables · refines · depends_on · related_to · supersedes"),
         (CONTRA, [5, 4], True, "contradicts"),
         (IDENT, None, True, "identity relation"),
     ]
