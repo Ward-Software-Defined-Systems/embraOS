@@ -1587,7 +1587,7 @@ mod tests {
 
         ledger_answers(&link, vec![stands()]);
         let shown = rig.run(&hub, "ledger").await;
-        assert!(!shown.refused && shown.text.starts_with("The ledger of epoch 3f9a1c2e77b0 is not kept.") && shown.text.contains(&format!("Ledgers of other epochs this machine holds: {}.", "32".repeat(16))), "{}", shown.text);
+        assert!(!shown.refused && shown.text.starts_with("The ledger of epoch 3f9a1c2e77b00102030405060708090a is not kept.") && shown.text.contains(&format!("Ledgers of other epochs this machine holds: {}.", "32".repeat(16))), "{}", shown.text);
         assert_eq!(asked_of_the_ledger(&link), [wire::ledger_ask::Ask::Status(true)]);
 
         // A grant: the epoch this instance is in, one named by its digits, and where the machine is reached.

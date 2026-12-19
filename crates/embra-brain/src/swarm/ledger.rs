@@ -209,7 +209,8 @@ pub(crate) fn status_text(status: &wire::LedgerStatus, view: Option<&View>) -> S
         lines.push("This instance is in no epoch.".to_string());
     } else {
         let stand = view.map(|view| stand_word(stand_of(view))).unwrap_or("kept");
-        let mut head = format!("The ledger of epoch {} is {stand}", super::epoch_id(&status.epoch_id));
+        // The id whole: a machine granted this ledger fetches it by it.
+        let mut head = format!("The ledger of epoch {} is {stand}", whole_id(&status.epoch_id));
         if !status.frozen.is_empty() && !status.sealed {
             head.push_str(&format!(", frozen under \"{}\"", status.frozen));
         }
@@ -370,13 +371,14 @@ mod tests {
         assert_eq!(
             status_text(&status(), Some(&view)),
             format!(
-                "The ledger of epoch 6e6e6e6e6e6e is paused, frozen under \"pause 1.5\".\n\
+                "The ledger of epoch {} is paused, frozen under \"pause 1.5\".\n\
                  - stream abababababab of Aspen: 3 held here, 2 settled\n\
                  - stream cdcdcdcdcdcd of no member (not bound): 1 held here, 0 settled\n\
                  - Aspen: its database answers, frozen under \"pause 1.5\"\n\
                  - Cerulean: its database does not answer (no answer in time), 2 behind this machine\n\
                  Ledgers of other epochs this machine holds: {}.\n\
                  /swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.",
+                "6e".repeat(16),
                 "32".repeat(16)
             )
         );
@@ -385,7 +387,7 @@ mod tests {
         over.epoch.as_mut().unwrap().ledger.as_mut().unwrap().stand = wire::LedgerStand::Sealed as i32;
         assert_eq!(
             status_text(&sealed, Some(&over)),
-            format!("The ledger of epoch 6e6e6e6e6e6e is sealed. Its digest: {}.\n2 changes of this machine's lie past the seal and were set aside: its database keeps and lists them.", "d1".repeat(32))
+            format!("The ledger of epoch {} is sealed. Its digest: {}.\n2 changes of this machine's lie past the seal and were set aside: its database keeps and lists them.", "6e".repeat(16), "d1".repeat(32))
         );
         let one = wire::LedgerStatus { set_aside: 1, ..sealed.clone() };
         assert!(status_text(&one, Some(&over)).ends_with("\n1 change of this machine's lies past the seal and was set aside: its database keeps and lists it."), "{}", status_text(&one, Some(&over)));
