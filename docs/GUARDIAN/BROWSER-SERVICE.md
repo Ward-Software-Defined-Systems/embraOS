@@ -4,7 +4,7 @@ embraOS gives the intelligence no browser. The browser engine in the image
 (WPE WebKit under cog) is the display console: the web console on the
 machine's own display ([SYSTEM-DESIGN.md](../SYSTEM-DESIGN.md)). Buildroot
 packages no Chromium, a browser for the open web on the live OS would run
-untrusted JavaScript the egress guard never sees, and the VM has 4 GB. The
+untrusted JavaScript the egress guard never sees, and the launcher's VM has 4 GiB by default. The
 browser runs as a service on your network instead, and
 Embra reaches it with two shipped tools. `http_request`
 ([GUARDIAN-HTTP-REQUEST-EXAMPLE.md](./GUARDIAN-HTTP-REQUEST-EXAMPLE.md))
@@ -165,8 +165,8 @@ Ask in plain language; these are the inputs Embra sends:
   group. An image over 64 megapixels is refused before decode. A capture
   4,385 px tall is shown whole and stays readable (1.7×); one 8,000 px
   tall comes back as four tiles, readable down to the reference markers. A `fullPage`
-  capture shows only what had loaded: lazy-loaded pictures below the fold
-  came out as empty frames and scroll-triggered fades as blank cards. The
+  capture shows only what has loaded: lazy-loaded pictures below the fold
+  come out as empty frames and scroll-triggered fades as blank cards. The
   top-level `"scrollPage": true` together with
   `"gotoOptions": {"waitUntil": "networkidle0"}` scrolls the page and
   waits before the capture; on a long article every lazy-loaded picture
@@ -208,24 +208,24 @@ of one `guardian_call` to `websocket`. `<id>` is what `open` answered,
   `flatten` `{"id":2,"result":{"sessionId":"…"}}`; a command to the page
   carries that `sessionId` beside its `id`, and so does its reply.
 - **A command and its reply are one call.** `reply_id` answers the reply
-  alone, in 1 to 210 ms on those runs. The session's events stay in the
-  brain until a call reads them: `until` answered the seven frames through
-  `Page.loadEventFired`, and after a second navigation with `Network`
-  enabled, four seconds without a call left 21 frames waiting, read
-  afterwards in the order they arrived.
-- **What a page says is the page's.** `Runtime.evaluate` answered
+  alone. The session's events stay in the brain until a call reads them:
+  `until` answers the frames up to the one it names (`Page.loadEventFired`),
+  and frames that arrive between two calls wait and are read afterwards in
+  the order they arrived.
+- **What a page says is the page's.** `Runtime.evaluate` answers with the
+  page's own value, as in
   `{"id":5,"result":{"result":{"type":"string","value":"Example Domain"}},"sessionId":"…"}`.
   The tool scans every text frame and rewrites none;
   `injection_suspected` is false unless the scan matched.
 - **A long reply.** An answer carries 64 KiB of JSON text unless the call
-  asks more with `max_bytes`, 1 MiB at most. A reply of 200,104 bytes came
-  back cut, with `"truncated":{"bytes":200104,"needs_max_bytes":320122}`,
-  and the same command sent with `max_bytes` above that figure came back
-  whole. A reply of 1.5 MB is over what a connection keeps: 1 MiB of it
-  came back, marked. A screenshot or a PDF goes through `/screenshot` and
+  asks more with `max_bytes`, 1 MiB at most. A reply over it comes back cut,
+  marked with what it would need (`"truncated":{"bytes":200104,"needs_max_bytes":320122}`),
+  and the same command sent with `max_bytes` above that figure comes back
+  whole. A reply over what a connection keeps (1 MiB) comes back cut to it,
+  marked. A screenshot or a PDF goes through `/screenshot` and
   `/pdf` with `save_to`, above.
 - **The credential.** The bearer stored for the host rides the handshake.
-  An `open` without it answered `{"error":"the server answered the
+  An `open` without it is answered `{"error":"the server answered the
   handshake with HTTP 401, not a WebSocket","status":401,"body":"Bad or
   missing authentication."}`.
 
@@ -245,17 +245,15 @@ of one `guardian_call` to `websocket`. `<id>` is what `open` answered,
   connection, and lasts as long as it. MCP server modules under the
   governance proxy stay Phase 3 ([ROADMAP.md](../ROADMAP.md)).
 - Browserless's `TIMEOUT` (60 s in the compose) ends a session unless the
-  URL carries `?timeout=<ms>`: a connection opened with `?timeout=300000`
-  answered a command 85 s later, and one opened beside it without the
-  parameter had been closed by the service by then (close code 1013,
-  `Request has timed out`). On the OS side a connection is closed after
+  URL carries `?timeout=<ms>`: a connection opened without it is closed by
+  the service once the 60 s pass (close code 1013, `Request has timed out`),
+  and a longer `?timeout=` keeps one open past them. On the OS side a connection is closed after
   10 minutes without a call and after 60 minutes.
 - An open connection holds one of the service's `CONCURRENT` slots (2 in
   the compose) until it closes; the service queues what is over them.
-  With both held, a third `open` got no answer to its handshake and was
+  With both held, a third `open` gets no answer to its handshake and is
   given up after 10 s (`… did not complete the handshake within 10 s`).
   `/guardian connections` lists what holds the slots and closes it.
 - A new connection is a new browser: a page, a cookie or a login of one
-  connection is not in the next. `Target.getTargets` on a connection
-  opened after the first had closed listed one `about:blank` page of its
-  own.
+  connection is not in the next: `Target.getTargets` on a new connection
+  lists one `about:blank` page of its own.

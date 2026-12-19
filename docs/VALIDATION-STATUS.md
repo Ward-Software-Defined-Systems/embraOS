@@ -12,7 +12,7 @@ A cell has one of three states:
 | **In the image**, **Built**, **Scripted** | The driver is in the image, the file is built or the path is scripted, and nothing of that kind has run it yet. |
 | — | Not there. |
 
-A driver in the image is built into the kernel unless its row says module. The modules are the wireless drivers and three GPU drivers on both architectures (`xe`, `vmwgfx` and NVIDIA's), and `amdgpu` on aarch64. embrad loads a module for the device that needs it, and nothing else loads one.
+A driver in the image is built into the kernel unless its row says module. The modules embrad loads are the wireless drivers and three GPU drivers on both architectures (`xe`, `vmwgfx` and NVIDIA's), and `amdgpu` on aarch64; it loads one for the device that needs it, and nothing else loads one. On x86_64 these are the image's only modules. On aarch64 the base configuration's own modules stay in the image beside them, and nothing loads them unless they are wireless drivers.
 
 ## Requirements
 
@@ -145,7 +145,7 @@ The display console needs a card the kernel has a driver for. A card without one
 | Hyper-V's video | `hyperv_drm` | Validated | In the image | Hyper-V |
 | The firmware's framebuffer | `simpledrm` | Validated | Validated | ESXi; Fusion; a board's HDMI output |
 
-A driver that is a module is loaded for the card that asks for it, and `embra.gpu=0` on the kernel line loads none: the card then keeps the firmware's framebuffer (`simpledrm`). `vmwgfx` is loaded under VMware's own hypervisor alone: another hypervisor's emulation of VMware's card keeps the firmware's framebuffer. A card that Hyper-V assigns to a virtual machine whole (Discrete Device Assignment) arrives as a PCI device of its own and is driven by its row's driver: In the image.
+A driver that is a module is loaded for the card that asks for it, and `embra.gpu=0` on the kernel line loads none: the card then keeps the firmware's framebuffer (`simpledrm`). On x86_64 `vmwgfx` is loaded under VMware's own hypervisor alone: another hypervisor's emulation of VMware's card keeps the firmware's framebuffer. On aarch64 it is loaded for VMware's SVGA3 device. A card that Hyper-V assigns to a virtual machine whole (Discrete Device Assignment) arrives as a PCI device of its own and is driven by its row's driver: In the image.
 
 How the display console is drawn, and where a native model runs:
 

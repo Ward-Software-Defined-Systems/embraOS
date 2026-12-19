@@ -222,8 +222,8 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > The pin moves with its hash lines in `scripts/rust-toolchain.sha256`
 > ([QUICK-START.md](QUICK-START.md)); `RUST_TOOLCHAIN_VERSION` alone stops the
 > build at the download check. An image with a different
-> pin leaves existing Guardian tools unloaded until the operator runs
-> `/guardian rebuild --all`.
+> pin leaves the operator's own Guardian tools unloaded until the operator runs
+> `/guardian rebuild --all`; the shipped tools, unless edited, are built again at boot.
 
 > **Embedding model (Step 3.6):** Downloads `BAAI/bge-small-en-v1.5` (~133 MB, SHA-256-verified) into
 > `vendor/embedding-model` and bakes it into the rootfs for in-process semantic KG retrieval.

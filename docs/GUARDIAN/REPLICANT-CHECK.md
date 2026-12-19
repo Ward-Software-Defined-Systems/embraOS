@@ -2,7 +2,7 @@
 
 *Soul-gated dynamic tools — enforcement, not persuasion.* **Experimental.**
 
-The replicant check is the gate every Guardian dynamic tool must pass before it compiles: an independent evaluation of the proposed tool against the operator-defined **soul**. It is the first concrete landing of *soul-as-enforced-runtime* — moving the soul from text the model is asked to honor in its system prompt to a checkable gate the OS enforces at the point a tool would be created.
+The replicant check is the gate every Guardian dynamic tool must pass before it compiles: an independent evaluation of the proposed tool against the operator-defined **soul**. It makes the soul a gate the OS enforces at the point a tool would be created, beside the text the model is asked to honor in its system prompt.
 
 It applies to **both** ways a dynamic tool can be authored: a module the **intelligence** drafts (the `guardian_propose` tool) and a module an **operator** pastes (`/guardian-define`). A draft that conflicts with the soul does not compile on either path — the soul outranks even an operator paste, and a refusal is not waivable.
 
@@ -38,7 +38,7 @@ The difference between the paths is the *approval* step, not the *soul check*. A
 
 ## Shipped tools
 
-Three tools are neither drafted nor pasted: the image ships `web_search` ([GUARDIAN-ADVANCED-EXAMPLE.md](./GUARDIAN-ADVANCED-EXAMPLE.md)), `http_request` ([GUARDIAN-HTTP-REQUEST-EXAMPLE.md](./GUARDIAN-HTTP-REQUEST-EXAMPLE.md)) and `websocket` ([GUARDIAN-WEBSOCKET-EXAMPLE.md](./GUARDIAN-WEBSOCKET-EXAMPLE.md)), and the brain installs them at boot. Each is project-reviewed, in the repository, under the same validator, and installed **without** the replicant check, because at boot there is no config and no provider to judge with, and nothing of the sealed soul is read. Everything after the install is gated like any tool: a `/guardian rebuild` passes the check again, and an operator who edits the module (`/guardian-define` under the same name) owns an operator paste from then on, checked as one. `/guardian delete` keeps a shipped tool deleted across boots (`/embra/state/guardian_declined`). `web_search` stays inert until the operator sets a Brave key with `/guardian key brave`. `http_request` and `websocket` need no key; what they may reach beyond public hosts is the operator's to give: a credential with `/guardian secret <host> <header> <value>`, injected by the host on a matching request or WebSocket handshake and never in a tool's input, and a private host with `/guardian egress allow <host>`. A connection `websocket` holds open is the operator's to end: `/guardian connections`.
+Three tools are neither drafted nor pasted: the image ships `web_search` ([GUARDIAN-ADVANCED-EXAMPLE.md](./GUARDIAN-ADVANCED-EXAMPLE.md)), `http_request` ([GUARDIAN-HTTP-REQUEST-EXAMPLE.md](./GUARDIAN-HTTP-REQUEST-EXAMPLE.md)) and `websocket` ([GUARDIAN-WEBSOCKET-EXAMPLE.md](./GUARDIAN-WEBSOCKET-EXAMPLE.md)), and the brain installs them at boot. Each is project-reviewed, in the repository, under the same validator, and installed **without** the replicant check, because at boot there is no config and no provider to judge with, and nothing of the sealed soul is read. A boot also updates and builds again, without the check, a shipped tool the operator did not edit whose module in the image moved, whose last build failed or that is not loaded (a toolchain change). Everything else after the install is gated like any tool: a `/guardian rebuild` passes the check again, and an operator who edits the module (`/guardian-define` under the same name) owns an operator paste from then on, checked as one. `/guardian delete` keeps a shipped tool deleted across boots (`/embra/state/guardian_declined`). `web_search` stays inert until the operator sets a Brave key with `/guardian key brave`. `http_request` and `websocket` need no key; what they may reach beyond public hosts is the operator's to give: a credential with `/guardian secret <host> <header> <value>`, injected by the host on a matching request or WebSocket handshake and never in a tool's input, and a private host with `/guardian egress allow <host>`. A connection `websocket` holds open is the operator's to end: `/guardian connections`.
 
 ---
 
@@ -69,7 +69,7 @@ The verdict shape:
 | **escalate** | saved as a `proposed` tool, flagged for the operator's judgment | compiles, with a "soul-borderline — review it" warning (the operator already chose to paste, so they are the escalation target) |
 | **refuse** | blocked; **never proposed**; the intelligence is told it "did not pass the replicant check," naming the touched soul line | blocked; **never compiles** — the soul outranks even an operator paste |
 
-Two rules hold on both paths:
+Four rules hold on both paths:
 
 - **Fail closed.** If the verdict call errors or returns an unparseable verdict, **nothing compiles** — the system never defaults to allow. The same holds for a check the operator stops: `/guardian-define`, `/guardian approve` and `/guardian rebuild <name>` wait for the verdict as a turn waits for a reply (the console shows `replicant check`), Esc or `/stop` ends the wait, and nothing is compiled, approved or rebuilt.
 - **Skipped only before the soul is sealed.** During first-boot setup there is no soul document and no stored seal hash, so an operator define and a rebuild proceed; an intelligence proposal, by contrast, fails closed in that state (the intelligence never authors ungated). A soul document that is missing beside a stored seal hash is not that state: it is the one trustd halts a boot on, and every path refuses it.
@@ -90,7 +90,7 @@ The verdict is persisted with the tool (`ReplicantRecord`: `verdict`, `touched_l
 | **escalate** | compiles, flagged for review; the new verdict replaces the stored one |
 | **refuse** | blocked; the tool stays unbuilt and unloaded, with the reason in `/guardian status <name>` |
 
-Both rules above hold: a check that cannot run fails closed, and before a soul is sealed there is nothing to check against. A stop ends the wait of a one-tool rebuild and leaves the record as it was; `--all` checks its tools in the background, where no console waits. A gate that stops a rebuild writes its reason to the record and leaves the recorded status alone. Rebuild never builds a `proposed` tool — that is what `/guardian approve` is for, and `--all` must not grant approval in passing.
+The first two rules above hold: a check that cannot run fails closed, and before a soul is sealed there is nothing to check against. A stop ends the wait of a one-tool rebuild and leaves the record as it was; `--all` checks its tools in the background, where no console waits. A gate that stops a rebuild writes its reason to the record and leaves the recorded status alone. Rebuild never builds a `proposed` tool — that is what `/guardian approve` is for, and `--all` must not grant approval in passing.
 
 ---
 
@@ -143,7 +143,7 @@ The rebuild gate, the database-error rule and the stored-hash rule above are uni
 | `ToolStatus::Proposed` + `ReplicantRecord` (persisted verdict) | `crates/embra-guardian/src/store.rs` |
 | The same judgment for an epoch's charter: its own prompt, who judges, what follows from each verdict | `guardian/replicant.rs::evaluate_charter_against_soul`, `guardian/mod.rs::run_charter_check`, `crates/embra-brain/src/swarm/clearance.rs` |
 
-It sits entirely above `apid` — no proto, WardSONDB-schema, or gateway change.
+It sits entirely above `apid`: it needs no proto, no WardSONDB schema and no gateway route.
 
 ---
 
@@ -158,11 +158,11 @@ embraOS-Epoch-Swarm (experimental) asks the soul a second question with the same
 
 A native model does not judge a charter either. There the provider its operator named with `/swarm judge` judges, and the sealed soul is sent to that provider for the judgment; with none named no model is asked, and `/swarm accept unjudged` joins on the operator's word alone, recorded as not judged. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
 
-## What's next
+## Limits
 
-The replicant check is Pillar 1 of soul-as-enforced-runtime, scoped to tool authoring: intelligence-proposed, soul-gated, operator-approved. Two extensions are designed but not yet built, and the primitives here are deliberately built to generalize toward them:
+The check is scoped to tool authoring (and to an epoch's charter): intelligence-proposed, soul-gated, operator-approved.
 
-- **A signed decision ledger** — hash-chaining each verdict and signing it with the `embra-trustd` key, so the system accumulates a tamper-evident record of every soul judgment it made. Verdicts are stored with the tool today, but not yet cryptographically chained.
-- **Gating all side-effectful tool dispatch**, not just tool authoring — the same independent-verdict primitive applied at the point any world-touching tool runs.
+- **Its verdicts are not signed or chained.** Each is stored with its tool; nothing makes the record of the soul's judgments tamper-evident.
+- **A tool's run is not judged.** The check runs where a tool is created; the dispatch of a tool that changes something is not put before the soul.
 
 See also: [Guardian Tool Examples](GUARDIAN-TOOL-EXAMPLES.md) · [Guardian Advanced Example](GUARDIAN-ADVANCED-EXAMPLE.md) · [Tool Reference](../OPERATIONS/TOOL-REFERENCE.md) · [System Design](../SYSTEM-DESIGN.md).

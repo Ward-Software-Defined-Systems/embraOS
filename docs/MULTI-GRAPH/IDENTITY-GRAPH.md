@@ -6,12 +6,12 @@
 > `.graph.json` files (grammar, validation rules, crafting guidance) lives
 > in [`Imported_Intelligence/README.md`](../../Imported_Intelligence/README.md).
 
-## What changed
+## The documents
 
-Before this feature, Learning Mode produced three flat JSON documents —
-USER (`memory.user`), IDENTITY (`memory.identity`), and the sealed SOUL
-(`soul.invariant`). Now IDENTITY+SOUL are one **sealed graph** and the
-operator profile is a graph too:
+IDENTITY+SOUL are one **sealed graph**, and the operator profile is a graph
+too. An instance sealed with the three flat JSON documents — USER
+(`memory.user`), IDENTITY (`memory.identity`) and the sealed SOUL
+(`soul.invariant`) — keeps them (below):
 
 | Artifact | Where | Sealed? | Source |
 |---|---|---|---|
@@ -19,16 +19,15 @@ operator profile is a graph too:
 | USER subgraph | `memory.user`, doc `user`, same `graph.v1` shape | No (profiles are mutable in principle) | Deterministic transform of the Phase-1 flat profile at the seal/import transition |
 | Live KG projection | `identity.graph` collection (one doc per node, `_id` = graph node id) + `memory.edges` (one doc per edge) | Derived | Rebuilt insert-missing-only from the two docs above at every boot |
 
-**Legacy instances are untouched.** Graph mode is detected by the sealed
+**A flat soul is read as it is.** Graph mode is detected by the sealed
 inner value's `format == "graph.v1"` marker (plus a nodes array) — a flat
 soul can never trip it. Every consumer is dual-mode; the flat-soul render
-paths are byte-identical to the pre-feature build (pinned by golden-hash
-tests), so existing instances see zero prompt-cache resets and zero
-verification changes.
+paths are pinned by golden-hash tests, so an instance with a flat soul
+keeps its prompt byte for byte and its verification.
 
 ## Sealing
 
-`seal_soul` is unchanged: it pretty-prints the inner value, SHA-256s it,
+`seal_soul` pretty-prints the inner value, SHA-256s it,
 writes the envelope `{_id:"soul", soul, sha256, sealed_at, sealed:true}`
 and the hash to `/embra/state/soul.sha256`. embra-trustd recomputes the
 same bytes at every boot and embrad HALTs on mismatch. The canonical graph
@@ -91,7 +90,8 @@ sealed doc, never the live projection, so the prompt is byte-stable per
 seal and the provider cache stays warm. `/soul`, `introspect`, `/identity` where
 there is no identity document (an imported identity has none), and the
 guardian replicant check all render through the same seam
-(`render_constitution`'s graph arm), so a graph soul reads as prose
+(`render_sealed_graph`; the system prompt and the replicant check reach it
+through `render_constitution`'s graph arm), so a graph soul reads as prose
 everywhere.
 
 The `USER PROFILE` section renders the graph-shaped `memory.user` through

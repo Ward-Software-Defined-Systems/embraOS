@@ -116,6 +116,8 @@ EMBRA_NTP=off ./scripts/run-qemu-aarch64.sh    # the time server the OS asks in 
 EMBRA_VNC=1 ./scripts/run-qemu-aarch64.sh      # the display on a VNC server at 127.0.0.1:5900, password embraos: a virtio-gpu, a USB keyboard and a USB tablet
 EMBRA_VNC=1 EMBRA_KBD=de EMBRA_KIOSK_MODE=1280x800 ./scripts/run-qemu-aarch64.sh   # the display console's knobs, as on x86_64 (QUICK-START.md); EMBRA_KIOSK=0 boots without it
 EMBRA_VGPU=gl ./scripts/run-qemu-aarch64.sh    # on a Linux host: that virtio-gpu draws through the host's GPU, and the display console through it
+# EMBRA_VGPU_RENDERNODE=<node> names the host's render node for it (/dev/dri/renderD128)
+EMBRA_PCI_HOST=0000:01:00.0 ./scripts/run-qemu-aarch64.sh   # an aarch64 Linux host with KVM: a PCI device of this host in the VM through VFIO (scripts/lib/vfio.sh)
 # EMBRA_FW_CODE=<code.fd> EMBRA_FW_VARS=<vars.fd> name another firmware pair than the host's edk2
 EMBRA_BOOT=direct ./scripts/run-qemu-aarch64.sh    # kernel + initramfs from the host: no firmware, no GRUB menu
 EMBRA_DHCP_START=10.0.2.200 ./scripts/run-qemu-aarch64.sh   # QEMU's DHCP leases this address: the banner's second URL
@@ -241,8 +243,9 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > compressed in the SquashFS (the model server with its backends is about 180 MiB more). The pin moves with its hash lines in
 > `scripts/rust-toolchain.sha256` ([QUICK-START.md](QUICK-START.md));
 > `RUST_TOOLCHAIN_VERSION` alone stops the build at the download check. An
-> image with a different pin leaves existing Guardian tools unloaded until the operator
-> runs `/guardian rebuild --all`.
+> image with a different pin leaves the operator's own Guardian tools unloaded until the
+> operator runs `/guardian rebuild --all`; the shipped tools, unless edited, are built
+> again at boot.
 
 > **Embedding model (Step 3.6):** Downloads `BAAI/bge-small-en-v1.5` (~133 MB, SHA-256-verified) into
 > `vendor/embedding-model` and bakes it into the rootfs for in-process semantic KG retrieval.
@@ -328,7 +331,7 @@ runs itself again in Docker's `linux/arm64` container, which takes the bundle as
   --workspace --exclude embra-init`, and `embra-init` alone, static (`-C
   target-feature=+crt-static`: the initramfs carries no loader). Builds all 16
   workspace members including `wardsondb` (vendored at `crates/wardsondb` — no
-  sibling repo; the former Step 2 is gone).
+  sibling repository).
 - **Step 3 — initramfs.** `create_initramfs.sh` (RUST_TARGET-aware) packs `embra-init`
   as `/init` into `initramfs.cpio.gz`, which `post_build.sh` places in the slot's
   `/boot` beside the kernel.
@@ -413,24 +416,25 @@ runs them in a `wasmtime` sandbox. Step 3.5 stages that toolchain.
 | File | Purpose |
 |---|---|
 | `buildroot/configs/embraos_aarch64_defconfig` | ARM64 Buildroot configuration |
+| `buildroot/board/embraos/linux-aarch64.fragment` | The kernel options of aarch64 alone, merged after the shared `linux.fragment` |
 | `scripts/build-image-aarch64.sh` | A one-line shim: `build-image.sh --arch aarch64` |
 | `scripts/run-qemu-aarch64.sh` | QEMU launch with HVF acceleration |
 | `scripts/embraos-backup-mac.sh` | macOS wrapper for backup/restore via Docker (a tool of a macOS host, for either architecture) |
 | `scripts/seed-state-mac.sh` | macOS wrapper for STATE/DATA pre-seeding via Docker (a tool of a macOS host, for either architecture) |
 
-#### Modified files (backward-compatible — x86_64 build unchanged)
+#### Files both architectures share
 
-These are arch-**parameterized**, not arch-flipped: a single committed tree builds
-both arches, so there is **no per-arch sed** and nothing to revert.
+Each takes the architecture as a parameter: one committed tree builds both, and
+nothing is edited for either.
 
-| File | Change |
+| File | What it does |
 |---|---|
 | `scripts/create_initramfs.sh` | Respects `RUST_TARGET` env var; defaults to `x86_64-unknown-linux-gnu` when unset |
 | `buildroot/external.mk` | Defines `EMBRAOS_RUST_TARGET = $(if $(BR2_aarch64),aarch64-…,x86_64-…)` |
-| `buildroot/package/*/*.mk` (9) | `_SITE` now uses `target/$(EMBRAOS_RUST_TARGET)/release` — arch-neutral |
+| `buildroot/package/*/*.mk` (9) | `_SITE` is `target/$(EMBRAOS_RUST_TARGET)/release` |
 | `buildroot/board/embraos/post_image.sh` | Detects the kernel (`Image`/`bzImage`) in `BINARIES_DIR`, stages the ESP (GRUB's loader, the slot's `grub.cfg`, `grubenv`), renders `genimage.cfg.in` from `layout.sh`, runs genimage and checks the layout |
 | `buildroot/board/embraos/boot-menu.sh` | Renders `grub.cfg.in` with the kernel name and `console=ttyAMA0`; `post_build.sh` calls it for the slot's copy of the menu (`/usr/share/embra/grub.cfg`), the file `post_image.sh` gives the ESP |
-| `buildroot/board/embraos/genimage.cfg` → `…/genimage.cfg.in` | Static config replaced by a template: the sizes from `layout.sh` (resolved per build); the kernel lives inside each slot's SquashFS, so the template names no kernel |
+| `buildroot/board/embraos/genimage.cfg.in` | A template: the sizes from `layout.sh` (resolved per build); the kernel lives inside each slot's SquashFS, so the template names no kernel |
 
 #### How the aarch64 pipeline tracks canonical
 
@@ -438,9 +442,9 @@ both arches, so there is **no per-arch sed** and nothing to revert.
 |---|---|
 | Step 0.5 (Trunk → WASM) | Builds `crates/embra-web-ui` before the cargo cross-build; needs host `trunk` + `wasm32-unknown-unknown` |
 | Step 3.5 (in-OS Rust toolchain) | Stages `vendor/rust-toolchain` (aarch64 host triple); in the container on a Mac |
-| Buildroot pin | `2024.02` → `2026.02.1` with the idempotent safe-switch (refuses on local changes; wipes `output/` on switch) |
-| dirclean list | Adds `embra-web` and `embra-rust-toolchain` |
-| defconfig packages | Adds `BR2_PACKAGE_EMBRA_WEB=y` and `BR2_PACKAGE_EMBRA_RUST_TOOLCHAIN=y` |
+| Buildroot pin | `2026.02.1`, with the idempotent safe-switch (refuses on local changes; wipes `output/` on switch) |
+| dirclean list | The nine programs' packages, `embra-rust-toolchain`, `embra-embedding-model`, `git`, `openssl`, `libcurl` and `openssh` (`build-image.sh`) |
+| defconfig packages | `BR2_PACKAGE_EMBRA_WEB=y` and `BR2_PACKAGE_EMBRA_RUST_TOOLCHAIN=y`, as x86_64's |
 
 #### Defconfig differences (aarch64 vs x86_64)
 
@@ -582,6 +586,7 @@ release signing key of your own, is bound into the container as one read-only fi
 | `/work` | Project root | Disk image + scripts (read/write) |
 | `/mnt/image` | Image's directory | Only when the image lives outside the project root |
 | `/mnt/{phase0,import,seed,ca}` | The matching `--*-dir` | Only for directories outside the project root (read-only) |
+| `/mnt/update-key.pem` | The `--update-key` file | Only for a file outside the project root (read-only) |
 
 Host paths are translated automatically: anything inside the project root becomes a
 `/work/...` path, anything outside gets its own bind mount. The mapping is printed before
@@ -875,9 +880,9 @@ itself** didn't produce an image — not a config edit you need to make.
 ERROR: vfat(esp.vfat): failed to generate esp.vfat
 ```
 
-**Cause:** `dosfstools` isn't installed in the Docker container. Since the Phase 2
-layout both defconfigs build Buildroot's own `mkdosfs`
-(`BR2_PACKAGE_HOST_DOSFSTOOLS=y`), so this failure belongs to a Phase 1 tree.
+**Cause:** `dosfstools` isn't installed in the Docker container, and the tree is one
+whose defconfig does not build Buildroot's own `mkdosfs`: both defconfigs of this
+tree do (`BR2_PACKAGE_HOST_DOSFSTOOLS=y`), so the failure belongs to a Phase 1 tree.
 
 **Fix:** Ensure `dosfstools` is in the `apt-get install` list (the build's container
 installs it).

@@ -1,16 +1,13 @@
 # Guardian Example — `kg_scan` (the first intelligence-proposed tool)
 
 `kg_scan` scans a JSONL dump of the knowledge graph for four structural
-patterns. It is the first Guardian tool authored by the intelligence
-itself: drafted on a production instance via `guardian_propose`,
-`syn`-validated, judged against the sealed soul by the replicant check
-(fail-closed), and compiled only after operator approval — the full gated
-path, intelligence-proposed, soul-gated, operator-approved
-([REPLICANT-CHECK.md](./REPLICANT-CHECK.md)). The
-intelligence iterated it v1 → v5 in one day: v1's
-temporal-gating matcher was a stub; v5 added the Crockford-Base32
-timestamp decode with hyphen handling and corrected the
-sovereignty-shield matcher.
+patterns. It is a Guardian tool the intelligence authored itself, kept
+here byte for byte: drafted with `guardian_propose`, `syn`-validated,
+judged against the sealed soul by the replicant check (fail-closed), and
+compiled only after operator approval — the full gated path,
+intelligence-proposed, soul-gated, operator-approved
+([REPLICANT-CHECK.md](./REPLICANT-CHECK.md)). Its temporal-gating
+matcher decodes Crockford-Base32 timestamps, hyphens included.
 
 The module below is committed **byte-faithful to the v5 artifact**. The
 prose around it corrects three of the authoring intelligence's own
@@ -528,7 +525,7 @@ fn run(input: &str) -> String {
 ```
 
 On an instance where the intelligence has already authored its own
-`kg_scan` (it exists on the machine this example came from),
+`kg_scan`,
 `/guardian-define` replaces the record of that name with your paste, its
 build and replicant verdict included — `/guardian show kg_scan` first to
 keep a copy of its source, or rename the marker + `GUARDIAN_NAME` pair in

@@ -54,8 +54,9 @@ a graph the tagged commit does not hold.
   or `src` (edges) is skipped. Use them as section headers.
 - **`name`** (optional, top-level): the display name seeded into the system
   configuration at import. When absent, the `self` node's `id` is title-cased
-  (`meridian` → `Meridian`). The display name lives *outside* the sealed
-  content either way — a later rename never touches the seal.
+  (`meridian` → `Meridian`). The sealed graph keeps the name it was sealed
+  with; the name in use is the system configuration's, so a later rename
+  never touches the seal.
 
 ## Validation — what the importer enforces
 

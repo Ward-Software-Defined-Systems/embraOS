@@ -27,8 +27,9 @@ so what's here is exactly what the gate accepts.
    — you never type tool-call syntax.
 6. Manage: `/guardian list`, `/guardian show <name>`,
    `/guardian delete <name>`.
-7. After an OS update that changes the in-OS toolchain, built tools are
-   left unloaded at boot and `/guardian list` marks them `NOT LOADED`.
+7. After an OS update that changes the in-OS toolchain, the operator's own
+   tools are left unloaded at boot and `/guardian list` marks them `NOT LOADED`
+   (the shipped tools, unless edited, are built again at boot).
    `/guardian rebuild --all` (or `/guardian rebuild <name>`) builds them
    again from the stored modules — nothing is pasted again. Each module
    is validated and replicant-checked again before it compiles.
@@ -44,8 +45,8 @@ You paste **only** these items — the scaffold owns everything else
   with a built-in tool name nor `guardian_call`/`guardian_list` — the
   validator rejects with a precise message if it does).
 - `const GUARDIAN_NAME: &str = "<name>";` (must equal the marker)
-- `const GUARDIAN_DESC: &str = "…";`
-- `const GUARDIAN_SCHEMA: &str = r#"{ "type":"object", "properties":{…} }"#;`
+- `const GUARDIAN_DESC: &str = "…";` (1 to 600 bytes)
+- `const GUARDIAN_SCHEMA: &str = r#"{ "type":"object", "properties":{…} }"#;` (8 KiB at most, its root an object)
 - *(optional)* `const GUARDIAN_CAPS: &[&str] = &["http_get"];`
   (v1 capabilities: `"http_get"`, `"http_request"`, `"web_search"`,
   `"websocket"` — declare only what the tool uses; the validator refuses a capability it does not know, and

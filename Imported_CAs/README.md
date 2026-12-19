@@ -14,8 +14,8 @@ Nothing in this folder but this README is in git (`.gitignore`): every push of t
 
 ## What the build does
 
-- `scripts/build-image.sh` checks the folder before it compiles anything, for either architecture (`imported_cas_check`, `scripts/lib/imported-cas.sh`; on a Mac the web console's bundle is built first, before the build is handed to its container), and lists what will be baked: each certificate's subject, SHA-256 fingerprint and expiry, with a note on one that is not a CA certificate or has expired.
-- The build stops on a file that is not a PEM certificate file, that carries a private key or another kind of PEM block, that is larger than 256 KiB, whose name is outside the grammar above, or that is of another kind (a DER `.cer`, a `.key`, a folder). This README and dotfiles are left alone.
+- `scripts/build-image.sh` checks the folder before it compiles anything, for either architecture (`imported_cas_check`, `scripts/lib/imported-cas.sh`; on a Mac the web console's bundle is built first, before the build is handed to its container), and lists what will be baked: with `openssl` at hand, each certificate's subject, SHA-256 fingerprint and expiry, with a note on one that is not a CA certificate or has expired (without it, each is said not parsed).
+- The build stops on a file that cannot be read, that is not a PEM certificate file, that carries a certificate that does not parse (with `openssl` at hand), a private key or another kind of PEM block, that is larger than 256 KiB, whose name is outside the grammar above, or that is of another kind (a DER `.cer`, a `.key`, a folder). This README and dotfiles are left alone.
 - `buildroot/board/embraos/post_build.sh` copies the files into the root filesystem, at `/usr/share/embra/ca-certificates/`.
 - After Buildroot the build checks that the image holds exactly the folder's files, byte for byte (`assert_imported_cas`, `scripts/lib/image-common.sh`).
 
