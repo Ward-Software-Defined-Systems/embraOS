@@ -148,20 +148,23 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > 16B active in decode (8B in prefill), below the rule, and the operator vetted it on
 > 2026-10-23. Operator-vetted for the full toolset: **`deepseek-v4.1-flash:cloud`** and
 > **`deepseek-v4-pro:cloud`**. V4.1 Flash is the preferred pick, in part because it takes
-> image input and V4 Pro does not. Under evaluation: `glm-5.3:cloud` and `kimi-k3:cloud`.
+> image input and V4 Pro does not. Under evaluation: `glm-5.4:cloud`, `kimi-k3.1-pro:cloud` and
+> `ergo:cloud`.
 >
 > | Model | Tag | Parameters | Context | Input | Effort sent (default) | Status |
 > |---|---|---|---|---|---|---|
 > | DeepSeek V4 Pro | `deepseek-v4-pro:cloud` | 1.6T total, 49B active (MoE) | 1M | text | `max` | vetted |
 > | DeepSeek V4.1 Flash | `deepseek-v4.1-flash:cloud` | 763B total; 8B active in prefill, 16B in decode (MoE) | 1M | text, image | `max` | vetted, preferred |
-> | GLM 5.3 | `glm-5.3:cloud` | 753B | 1M | text | `max` | under evaluation |
-> | Kimi K3 | `kimi-k3:cloud` | 2.8T (MoE) | 1M | text, image | `max` | under evaluation |
+> | GLM 5.4 | `glm-5.4:cloud` | 744B | 1M | text, image | `max` | under evaluation |
+> | Kimi K3.1 Pro | `kimi-k3.1-pro:cloud` | 2.8T (MoE) | 1M | text, image | `max` | under evaluation |
+> | Ergo | `ergo:cloud` | 1.1T | 1M | text | none (thinking on) | under evaluation |
 >
 > Figures are the Ollama library's (2026-10-08; `deepseek-v4.1-flash:cloud` 2026-10-20, the effort
-> defaults 2026-10-22). `kimi-k3:cloud` and `deepseek-v4.1-flash:cloud` take image input; an
+> defaults 2026-10-22; `glm-5.4:cloud`, `kimi-k3.1-pro:cloud` and `ergo:cloud` 2026-12-18).
+> `deepseek-v4.1-flash:cloud`, `glm-5.4:cloud` and `kimi-k3.1-pro:cloud` take image input; an
 > image attached under the other two needs a vision-capable model. The brain sends
-> `reasoning_effort: max` to all four; ollama.com's own default is lower for V4 Pro (`low`) and
-> V4.1 Flash (`high`).
+> `reasoning_effort: max` to the four that list levels, and none to `ergo:cloud`, which lists none;
+> ollama.com's own default is lower for V4 Pro (`low`) and V4.1 Flash (`high`).
 
 > **Soul-gated dynamic tools: the replicant check.** *(Experimental.)* The intelligence
 > proposes its own dynamic tools (`guardian_propose`); operators paste them
