@@ -255,6 +255,18 @@ where
     }
 }
 
+/// The error of a link's last try, unless it reads as a closed channel. A
+/// handshake the server refused reads as its alert, or, where the server
+/// closed the connection before the client read the alert (a loaded
+/// machine), as a closed channel: a try that ends so is looked past, and
+/// the refusal is read at a try that reads it.
+fn past_a_closed_channel(error: &Value) -> Option<String> {
+    error
+        .as_str()
+        .filter(|why| !why.contains("channel closed"))
+        .map(str::to_string)
+}
+
 async fn until_equal(what: &str, one: &Replica, other: &Replica, collection: &str) {
     until(what, || async {
         let docs = one.docs(collection);
@@ -444,9 +456,7 @@ async fn a_peer_is_served_what_it_was_given_and_a_stranger_nothing() {
     )
     .await;
     let why = until("c is not let in", || async {
-        c.link("a", C).await["link"]["error"]
-            .as_str()
-            .map(str::to_string)
+        past_a_closed_channel(&c.link("a", C).await["link"]["error"])
     })
     .await;
     assert!(why.contains("AccessDenied"), "{why}");
@@ -588,9 +598,7 @@ async fn a_certificate_issued_under_the_anchor_is_the_peer() {
         .await;
     c.knows("a", &issuer_a.pem(), &a, both()).await;
     let why = until("a does not let c in", || async {
-        c.link("a", C).await["link"]["error"]
-            .as_str()
-            .map(str::to_string)
+        past_a_closed_channel(&c.link("a", C).await["link"]["error"])
     })
     .await;
     assert!(why.contains("AccessDenied"), "{why}");
@@ -607,11 +615,7 @@ async fn a_certificate_issued_under_the_anchor_is_the_peer() {
     port_only.knows("a", &issuer_a.pem(), &a, both()).await;
     let why = until(
         "a does not take a port's certificate from a reader",
-        || async {
-            port_only.link("a", C).await["link"]["error"]
-                .as_str()
-                .map(str::to_string)
-        },
+        || async { past_a_closed_channel(&port_only.link("a", C).await["link"]["error"]) },
     )
     .await;
     assert!(why.contains("AccessDenied"), "{why}");
