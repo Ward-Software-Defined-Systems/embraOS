@@ -71,10 +71,11 @@ A `:cloud` tag is served by ollama.com through the local Ollama daemon, so it re
 |---|---|---|---|---|---|---|
 | DeepSeek V4 Pro | `deepseek-v4-pro:cloud` | 1.6T total, 49B active (MoE) | 1M | text | `max` | vetted |
 | DeepSeek V4.1 Flash | `deepseek-v4.1-flash:cloud` | 763B total; 8B active in prefill, 16B in decode (MoE) | 1M | text, image | `max` | vetted, preferred |
-| GLM 5.3 | `glm-5.3:cloud` | 753B | 1M | text | `max` | under evaluation |
-| Kimi K3 | `kimi-k3:cloud` | 2.8T (MoE) | 1M | text, image | `max` | under evaluation |
+| GLM 5.4 | `glm-5.4:cloud` | 744B | 1M | text, image | `max` | under evaluation |
+| Kimi K3.1 Pro | `kimi-k3.1-pro:cloud` | 2.8T (MoE) | 1M | text, image | `max` | under evaluation |
+| Ergo | `ergo:cloud` | 1.1T | 1M | text | none (thinking on) | under evaluation |
 
-Figures are the Ollama library's, as read in October 2026. `kimi-k3:cloud` and `deepseek-v4.1-flash:cloud` take image input. The brain sends `reasoning_effort: max`, the top of each model's levels, to all four. ollama.com's own defaults are `low` for `deepseek-v4-pro:cloud`, `high` for `deepseek-v4.1-flash:cloud` and `max` for the other two (its `/api/show`). `/effort` sets a level for any of them (see [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md)).
+Figures are the Ollama library's, as read in October 2026 for the two DeepSeek models and in December 2026 for the other three. `deepseek-v4.1-flash:cloud`, `glm-5.4:cloud` and `kimi-k3.1-pro:cloud` take image input. The brain sends `reasoning_effort: max`, the top of each model's levels, to the four that list levels. ollama.com's own defaults are `low` for `deepseek-v4-pro:cloud`, `high` for `deepseek-v4.1-flash:cloud` and `max` for `glm-5.4:cloud` and `kimi-k3.1-pro:cloud` (its `/api/show`). `ergo:cloud` lists no levels: its thinking is on, and the brain sends it no level. `/effort` sets a level for any of them (see [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md)).
 
 ---
 
@@ -164,12 +165,13 @@ Every turn replays the whole session: the system prompt, the history, the turn's
 | Nemotron 3.5 Super | `medium` |
 | Inkling 2 Mini | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | Qwen4 35B-A3B | `low`, `medium`, `high`, `xhigh`, `max` (the model's own are `low`, `high` and `xhigh`) |
-| DeepSeek V4 Pro, DeepSeek V4.1 Flash, GLM 5.3, Kimi K3 | `low`, `high`, `max` |
-| Qwen3.6, Gemma 4 | none: thinking is on or off |
+| DeepSeek V4 Pro, DeepSeek V4.1 Flash, GLM 5.4 | `low`, `high`, `max` |
+| Kimi K3.1 Pro | `low`, `medium`, `high`, `max` |
+| Qwen3.6, Gemma 4, Ergo | none: thinking is on or off |
 
-The levels are each server's own, as read in October 2026, for Inkling 2 Mini in November 2026 and for Qwen4 35B-A3B in December 2026: Ollama's `/api/show`, from the model's renderer in Ollama's source; ollama.com's `/api/show` for the `:cloud` tags; LM Studio's model pages. Inkling 2 Mini's renderer (`model/renderers/inkling2.go`, v0.40.19) writes the level into the prompt as a number from 0 to 0.99, the same 0.99 for `xhigh` and `max`, and by its model card even the least level does not stop its reasoning; `/effort` takes five of the seven words, `low` to `max`. Qwen4's renderer (`model/renderers/qwen4.go`, v0.40.21) takes five words and writes one of the model's own three into the prompt: `medium` as `high`, `max` as `xhigh`, and `high` when none is sent. What the brain sends while no level is set, and the default the server then uses, is the Effort column of each table above.
+The levels are each server's own, as read in October 2026, for Inkling 2 Mini in November 2026 and for Qwen4 35B-A3B, GLM 5.4, Kimi K3.1 Pro and Ergo in December 2026: Ollama's `/api/show`, from the model's renderer in Ollama's source; ollama.com's `/api/show` for the `:cloud` tags; LM Studio's model pages. Inkling 2 Mini's renderer (`model/renderers/inkling2.go`, v0.40.19) writes the level into the prompt as a number from 0 to 0.99, the same 0.99 for `xhigh` and `max`, and by its model card even the least level does not stop its reasoning; `/effort` takes five of the seven words, `low` to `max`. Qwen4's renderer (`model/renderers/qwen4.go`, v0.40.21) takes five words and writes one of the model's own three into the prompt: `medium` as `high`, `max` as `xhigh`, and `high` when none is sent. What the brain sends while no level is set, and the default the server then uses, is the Effort column of each table above.
 
-Set a level with `/effort <level>` while the Ollama or LM Studio preset is active. The level is the active model's: each model keeps its own, and a switch brings back the new model's level, or its preset. The level is sent verbatim and the server validates it; Ollama runs a level the model does not list at the model's default ([docs.ollama.com/capabilities/thinking](https://docs.ollama.com/capabilities/thinking)). LM Studio applies the level to `qwen/qwen3.8-27b` and drops it for `mlx-community/Qwen3.8-27B-bf16`, which stays at `xhigh` (the Effort note above). `/effort` warns when a level is outside the set the brain knows for the model (`known_effort_ladder`). Unset (the default), the brain sends `max` to the four `:cloud` models and `xhigh` to Qwen3.8, the top of each one's levels, and no field to any other model; `/effort reset` clears the active model's level. See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
+Set a level with `/effort <level>` while the Ollama or LM Studio preset is active. The level is the active model's: each model keeps its own, and a switch brings back the new model's level, or its preset. The level is sent verbatim and the server validates it; Ollama runs a level the model does not list at the model's default ([docs.ollama.com/capabilities/thinking](https://docs.ollama.com/capabilities/thinking)). LM Studio applies the level to `qwen/qwen3.8-27b` and drops it for `mlx-community/Qwen3.8-27B-bf16`, which stays at `xhigh` (the Effort note above). `/effort` warns when a level is outside the set the brain knows for the model (`known_effort_ladder`). Unset (the default), the brain sends `max` to the four `:cloud` models that list levels and `xhigh` to Qwen3.8, the top of each one's levels, and no field to any other model; `/effort reset` clears the active model's level. See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
 
 ### Bearer auth
 

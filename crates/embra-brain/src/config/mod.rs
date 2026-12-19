@@ -2350,7 +2350,7 @@ mod anthropic_effort_serde_tests {
         oc.set_model(Ollama, "qwen3.8:27b-mxfp8");
         assert_eq!(oc.effort_for_preset(Ollama), Some("medium"));
         // The next switch files it under that model.
-        oc.set_model(Ollama, "glm-5.3:cloud");
+        oc.set_model(Ollama, "glm-5.4:cloud");
         assert_eq!(oc.effort_for_preset(Ollama), None);
         oc.set_model(Ollama, "qwen3.8:27b-mxfp8");
         assert_eq!(oc.effort_for_preset(Ollama), Some("medium"));

@@ -441,10 +441,14 @@ fn request_error(base_url: &str, e: reqwest::Error) -> ProviderError {
 ///   per openclaw#71584. Matches `deepseek-v4-pro` and
 ///   `deepseek-v4-pro:cloud`. Checked first so the substring won't
 ///   fall through to a later branch.
-/// - `deepseek-v4.1-flash`, `glm-5.3`, `kimi-k3` → `"max"` — the other
-///   Ollama Cloud models under evaluation get V4-Pro's preset, the top
-///   of their levels (William, 2026-10-22; `OLLAMA_CLOUD_MAX_FAMILIES`).
-///   The daemon passes a `:cloud` body to ollama.com as sent.
+/// - `deepseek-v4.1-flash`, `glm-5.4`, `kimi-k3.1-pro` → `"max"` — the
+///   other Ollama Cloud models get V4-Pro's preset, the top of their
+///   levels (William, 2026-10-22, and for the two that took GLM 5.3's and
+///   Kimi K3's places, 2026-12-18; `OLLAMA_CLOUD_MAX_FAMILIES`). The
+///   daemon passes a `:cloud` body to ollama.com as sent.
+/// - `ergo` (`ergo:cloud`, under evaluation since 2026-12-18) lists no
+///   levels on ollama.com, beside its thinking being on: it is sent none,
+///   as a level it does not list would run at its default.
 /// - `qwen3.8` → `"xhigh"` — the top of `low|medium|xhigh`, its model
 ///   card's default and LM Studio's. Ollama serves it at `medium` when
 ///   nothing is sent (`server/model_thinking.go`). Checked before the
@@ -562,24 +566,34 @@ pub(crate) fn bearer_for(preset: OpenAiCompatPreset) -> Option<String> {
     }
 }
 
-/// The Ollama Cloud models whose levels are `low|high|max` (ollama.com's
-/// `/api/show`, 2026-10-22, beside off). The auto-map sends each `max`.
+/// The Ollama Cloud models the auto-map sends `max`, the top of each one's
+/// levels (ollama.com's `/api/show`, beside off): `low|high|max` for the
+/// two DeepSeek models (read 2026-10-22) and GLM 5.4, `low|medium|high|max`
+/// for Kimi K3.1 Pro (both read 2026-12-18; [`KIMI_K31_PRO`]).
 const OLLAMA_CLOUD_MAX_FAMILIES: [&str; 4] =
-    ["deepseek-v4-pro", "deepseek-v4.1-flash", "glm-5.3", "kimi-k3"];
+    ["deepseek-v4-pro", "deepseek-v4.1-flash", "glm-5.4", KIMI_K31_PRO];
+
+/// Kimi K3.1 Pro on Ollama Cloud: the one of [`OLLAMA_CLOUD_MAX_FAMILIES`]
+/// that lists `medium` too.
+const KIMI_K31_PRO: &str = "kimi-k3.1-pro";
 
 /// The `reasoning_effort` values a model family DOCUMENTS, for `/effort`'s
 /// hint and warning only — nothing clamps to it (the server validates).
 /// Verified against primary docs 2026-09-17: Qwen3.8 model card
 /// (`xhigh` default | `medium` | `low`; no `high`), LM Studio's gpt-oss
 /// responses doc (`low|medium|high`). Read 2026-10-22: ollama.com's
-/// `/api/show` for the four Ollama Cloud models (`low|high|max`; off is
-/// not an `/effort` level), and Ollama's Nemotron 3.5 Super renderer
+/// `/api/show` for the Ollama Cloud models (`low|high|max`; off is not an
+/// `/effort` level; Kimi K3.1 Pro's, read 2026-12-18, add `medium`, and
+/// Ergo's list none), and Ollama's Nemotron 3.5 Super renderer
 /// (`medium`, beside on and off; its LM Studio build does not load yet).
 /// Read 2026-12-04: Qwen4-35B-A3B's model card (`xhigh` | `high`, its
 /// default | `low`; no `medium`; off is not an `/effort` level here).
 /// Unknown families return `None`.
 pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static str]> {
     let lower = model_id.to_lowercase();
+    if lower.contains(KIMI_K31_PRO) {
+        return Some(&["low", "medium", "high", "max"]);
+    }
     if OLLAMA_CLOUD_MAX_FAMILIES.iter().any(|f| lower.contains(f)) {
         return Some(&["low", "high", "max"]);
     }
@@ -1604,10 +1618,13 @@ mod tests {
         assert_eq!(known_effort_ladder("qwen3.8:27b"), Some(&["low", "medium", "xhigh"][..]));
         assert_eq!(known_effort_ladder("openai/gpt-oss-20b"), Some(&["low", "medium", "high"][..]));
         assert_eq!(known_effort_ladder("o3-mini"), Some(&["low", "medium", "high"][..]));
-        // ollama.com's `/api/show`, 2026-10-22 (off aside: not an `/effort` level).
-        for model in ["deepseek-v4-pro:cloud", "deepseek-v4.1-flash:cloud", "glm-5.3:cloud", "kimi-k3:cloud"] {
+        // ollama.com's `/api/show`, 2026-10-22 and 2026-12-18 (off aside:
+        // not an `/effort` level). Ergo lists none.
+        for model in ["deepseek-v4-pro:cloud", "deepseek-v4.1-flash:cloud", "glm-5.4:cloud"] {
             assert_eq!(known_effort_ladder(model), Some(&["low", "high", "max"][..]), "{model}");
         }
+        assert_eq!(known_effort_ladder("kimi-k3.1-pro:cloud"), Some(&["low", "medium", "high", "max"][..]));
+        assert_eq!(known_effort_ladder("ergo:cloud"), None);
         // Ollama's Nemotron 3.5 Super renderer: `medium`, beside on and off.
         assert_eq!(known_effort_ladder("nemotron-3.5-super:120b-a12b-nvfp4"), Some(&["medium"][..]));
         // Qwen4's model card: three levels, and no `medium` among them.
@@ -1623,10 +1640,13 @@ mod tests {
     #[test]
     fn reasoning_effort_for_model_sends_each_evaluated_model_its_top_level() {
         // William, 2026-10-22: the models under evaluation get a preset
-        // like V4-Pro's, the top of each one's levels.
-        for model in ["deepseek-v4.1-flash:cloud", "glm-5.3:cloud", "kimi-k3:cloud", "GLM-5.3:cloud"] {
+        // like V4-Pro's, the top of each one's levels; 2026-12-18: GLM 5.4
+        // and Kimi K3.1 Pro in GLM 5.3's and Kimi K3's places. Ergo lists
+        // no levels, and is sent none.
+        for model in ["deepseek-v4.1-flash:cloud", "glm-5.4:cloud", "kimi-k3.1-pro:cloud", "GLM-5.4:cloud"] {
             assert_eq!(reasoning_effort_for_model(model), Some("max"), "{model}");
         }
+        assert_eq!(reasoning_effort_for_model("ergo:cloud"), None);
         // Every Qwen3.8 build on the roster, on either server.
         for model in [
             "qwen3.8:27b-mxfp8",
@@ -1697,6 +1717,28 @@ mod tests {
             rows.push(tag);
         }
         assert!(rows.len() >= 13 && rows.contains(&"qwen4:35b-a3b-nvfp4") && rows.contains(&"qwen/qwen3.8-27b"), "the rows were found: {rows:?}");
+    }
+
+    /// The page's Ollama Cloud table against the routing: each row's Effort
+    /// column says the level the brain sends its tag, or `none (…)` where
+    /// it sends none. A cloud preset the page does not say, or one it says
+    /// and the code does not send, fails here.
+    #[test]
+    fn the_recommended_models_page_says_what_each_cloud_row_is_sent() {
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md")).unwrap();
+        let header = "| Model | Tag | Parameters | Context | Input | Effort sent (default) | Status |";
+        let table = page.split_once(header).expect("the cloud table's columns are the ones this test reads").1;
+        let mut tags = Vec::new();
+        for line in table.lines().skip(2).take_while(|line| line.starts_with("| ")) {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let (tag, effort) = (cells[2].trim_matches('`'), cells[6]);
+            match reasoning_effort_for_model(tag) {
+                Some(level) => assert_eq!(effort, format!("`{level}`"), "{tag} is sent {level}: {line}"),
+                None => assert!(effort.starts_with("none ("), "{tag} is sent nothing: {line}"),
+            }
+            tags.push(tag);
+        }
+        assert_eq!(tags, ["deepseek-v4-pro:cloud", "deepseek-v4.1-flash:cloud", "glm-5.4:cloud", "kimi-k3.1-pro:cloud", "ergo:cloud"]);
     }
 
     /// Every row of the two local servers on the recommended models page:
@@ -1781,8 +1823,8 @@ mod tests {
         for model in [
             "deepseek-v4-pro:cloud",
             "deepseek-v4.1-flash:cloud",
-            "glm-5.3:cloud",
-            "kimi-k3:cloud",
+            "glm-5.4:cloud",
+            "kimi-k3.1-pro:cloud",
             "qwen3.8:27b-mxfp8",
             "qwen/qwen3.8-27b",
             "qwen4:35b-a3b-nvfp4",
@@ -2423,7 +2465,7 @@ mod tests {
         // both presets and for a `:cloud` tag.
         for (preset, model, level) in [
             (OpenAiCompatPreset::Ollama, "qwen3.8:27b-mxfp8", "xhigh"),
-            (OpenAiCompatPreset::Ollama, "glm-5.3:cloud", "max"),
+            (OpenAiCompatPreset::Ollama, "glm-5.4:cloud", "max"),
             (OpenAiCompatPreset::LmStudio, "qwen/qwen3.8-27b", "xhigh"),
         ] {
             let server = MockServer::start().await;

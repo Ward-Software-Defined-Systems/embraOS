@@ -1412,7 +1412,7 @@ mod tests {
                  "runner": "llamacpp", "details": {"format": "gguf"}}
             ]
         }));
-        let ids = ["gemma4:12b", "gemma4:12b-mlx", "qwen3.8:27b", "qwen3.6:27b", "glm-5.3:cloud"];
+        let ids = ["gemma4:12b", "gemma4:12b-mlx", "qwen3.8:27b", "qwen3.6:27b", "glm-5.4:cloud"];
         let server = ollama_server(&ids, ps).await;
         let uri = server.uri();
 
@@ -1446,7 +1446,7 @@ mod tests {
 
         // A cloud model and an LM Studio target never ask /api/ps.
         let before = ps_requests(&server).await.len();
-        let p = probe(Some(&target(ProviderKind::Ollama, "glm-5.3:cloud", &uri))).await;
+        let p = probe(Some(&target(ProviderKind::Ollama, "glm-5.4:cloud", &uri))).await;
         assert!(p.model_present == Some(true) && p.context_window.is_none(), "{p:?}");
         let p = probe(Some(&target(ProviderKind::LmStudio, "gemma4:12b", &uri))).await;
         assert!(p.model_present == Some(true) && p.context_window.is_none(), "{p:?}");
@@ -1605,7 +1605,7 @@ mod tests {
 
     #[test]
     fn cloud_tags_are_recognized() {
-        for cloud in ["glm-5.3:cloud", "gpt-oss:120b-cloud", "deepseek-v4-pro:cloud"] {
+        for cloud in ["glm-5.4:cloud", "gpt-oss:120b-cloud", "deepseek-v4-pro:cloud"] {
             assert!(is_cloud_model(cloud), "{cloud}");
         }
         for local in ["cloudy:7b", "gemma4:12b-mlx", "qwen3.8:27b", "cloud"] {
