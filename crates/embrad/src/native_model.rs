@@ -1270,6 +1270,34 @@ mod tests {
             std::fs::read_to_string(self.dir.join("questions")).map(|s| s.lines().count()).unwrap_or(0)
         }
 
+        /// Wait until the stand-in has counted `count` questions. It counts
+        /// one before it answers it, and a shell takes its time to get there:
+        /// a test whose keeper ends a question after a few looks waits for
+        /// this first, or the look that ends it could come before the count.
+        async fn asked(&self, count: usize) {
+            for _ in 0..5_000 {
+                if self.questions() >= count {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the stand-in was not asked {count} times");
+        }
+
+        /// Wait until what the program that was asked wrote so far holds
+        /// `words`: what a question that hangs says before it hangs.
+        async fn said(&self, words: &str) {
+            for _ in 0..5_000 {
+                if std::fs::read_to_string(&self.paths.backend_answer).is_ok_and(|answer| answer.contains(words)) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the program that was asked never said {words:?}");
+        }
+
         /// Tick until the program that was asked has ended and the keeper
         /// has read its answer: its run is not the keeper's to await.
         async fn answered(&self, keeper: &mut Keeper) {
@@ -2091,13 +2119,18 @@ mod tests {
     /// What a machine with an NVIDIA card answers.
     const NAMES_CUDA: &str = "echo '0.00.9 I load_backend: loaded CUDA backend from /usr/lib/llama-cpp/libggml-cuda.so' >&2\necho 'Available devices:'\necho '0.00.427.675 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-haswell.so' >&2\necho '  CUDA0: NVIDIA GeForce RTX 3080 Ti (12288 MiB, 11850 MiB free)'";
 
-    /// Tick until the stand-in server has started `count` times. The looks
-    /// run out after a minute at the least, which no runner reaches: each
-    /// start is a shell's, and the questions before it are too.
+    /// Tick until the keeper starts the stand-in server once more, then wait
+    /// for the mark of that start, the one that makes `count`. The look that
+    /// starts it is the last one taken: a server that ends at once would be
+    /// found ended and started again by the next look, before a shell that
+    /// takes its time had written the mark of the first. The looks run out
+    /// after a minute at the least, which no runner reaches: each start is a
+    /// shell's, and the questions before it are too.
     async fn tick_until_started(rig: &Rig, keeper: &mut Keeper, count: usize) {
+        let before = keeper.pid();
         for _ in 0..60_000 {
             keeper.tick().await;
-            if rig.starts() >= count {
+            if keeper.pid().is_some_and(|pid| Some(pid) != before) {
                 return rig.started(count).await;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -2268,8 +2301,13 @@ mod tests {
         let mut keeper = rig.keeper();
         keeper.backend_ticks_max = 4;
         // The look that asks, and the three the question is left alone for.
+        // The stand-in counts the question before it hangs: the looks wait
+        // for that count, or the one that ends it could come first.
         for look in 0..4 {
             keeper.tick().await;
+            if look == 0 {
+                rig.asked(1).await;
+            }
             assert_eq!((rig.starts(), rig.status().state), (0, ServiceState::Starting), "look {look}");
         }
         // The look that ends it starts the server, on the processor.
@@ -2278,6 +2316,9 @@ mod tests {
         assert_eq!(rig.device_arg(), "none");
         assert!(keeper.ended_once && keeper.missed, "a list that did not come is one that is missing");
         // Asked again beside that start, and the server stays where it is.
+        // That answer is looked for as long as it takes: the bound on looks
+        // was the first question's to test.
+        keeper.backend_ticks_max = u32::MAX;
         rig.answered(&mut keeper).await;
         assert_eq!((rig.questions(), rig.starts()), (2, 1));
         assert!(!keeper.missed);
@@ -2305,7 +2346,21 @@ mod tests {
         rig.want(Some(&Wanted::new(MODEL)));
         let mut keeper = rig.keeper();
         keeper.backend_ticks_max = 2;
-        tick_until_started(&rig, &mut keeper, 1).await;
+        // The look that asks. The question names its backend before it
+        // hangs: the looks that end it wait for that.
+        keeper.tick().await;
+        rig.said("load_backend").await;
+        // The looks that end it: the last starts the server on the processor
+        // and asks again beside it. No look is taken after that one here: a
+        // look counts toward the second question's own bound.
+        for _ in 0..keeper.backend_ticks_max {
+            keeper.tick().await;
+        }
+        assert!(keeper.pid().is_some(), "the look that ended the question started the server");
+        rig.started(1).await;
+        // Asked again beside the start: that question counts itself before
+        // it hangs too.
+        rig.asked(2).await;
         assert_eq!((rig.device_arg().as_str(), rig.questions()), ("none", 2), "the processor, and asked again beside the start");
         assert!(matches!(keeper.backend, Backend::Asked(..)));
         assert_eq!(rig.status().backend.as_deref(), Some("zen4"), "the name of the first answer, while the program is asked again");

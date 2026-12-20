@@ -996,8 +996,11 @@ mod tests {
         }
 
         fn service_does(&self, behaviour: &str) {
-            let script =
-                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env'\necho service >> '{dir}/order'\necho started >> '{dir}/starts'\n{behaviour}\n", dir = self.dir.display());
+            let (traps, rest) = Self::traps_first(behaviour);
+            let script = format!(
+                "#!/bin/sh\n{traps}\nprintf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env'\necho service >> '{dir}/order'\necho started >> '{dir}/starts'\n{rest}\n",
+                dir = self.dir.display()
+            );
             std::fs::write(&self.paths.program, script).unwrap();
             std::fs::set_permissions(&self.paths.program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -1022,8 +1025,9 @@ mod tests {
         }
 
         fn ledger_does(&self, behaviour: &str) {
+            let (traps, rest) = Self::traps_first(behaviour);
             let script = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/ledger-args'\necho ledger >> '{dir}/order'\necho started >> '{dir}/ledger-starts'\n{behaviour}\n",
+                "#!/bin/sh\n{traps}\nprintf '%s\\n' \"$@\" > '{dir}/ledger-args'\necho ledger >> '{dir}/order'\necho started >> '{dir}/ledger-starts'\n{rest}\n",
                 dir = self.dir.display()
             );
             std::fs::write(&self.paths.ledger.program, script).unwrap();
@@ -1043,9 +1047,19 @@ mod tests {
             std::fs::read_to_string(self.dir.join("order")).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
         }
 
-        /// A stand-in that says when it is told to end, and ends.
+        /// A stand-in that says when it is told to end, and ends. Its trap
+        /// is set before the marks a test waits for ([`Rig::traps_first`]).
         fn says_its_end(&self, name: &str) -> String {
             format!("trap 'echo \"{name} ended\" >> {dir}/order; exit 0' TERM\nwhile :; do sleep 0.02; done", dir = self.dir.display())
+        }
+
+        /// A behaviour's traps, and the rest of it. A stand-in sets its traps
+        /// first and writes its marks after them, so that one a test saw
+        /// start hears the SIGTERM that ends it: a shell told to end before
+        /// its trap is set ends without a word.
+        fn traps_first(behaviour: &str) -> (String, String) {
+            let (traps, rest): (Vec<&str>, Vec<&str>) = behaviour.lines().partition(|line| line.starts_with("trap "));
+            (traps.join("\n"), rest.join("\n"))
         }
 
         fn keeper(&self) -> Keeper {
@@ -1229,10 +1243,13 @@ mod tests {
         rig.started(3).await;
         assert_eq!(rig.order()[4..], ["service ended", "ledger ended", "service"]);
         assert_eq!((rig.ledger_status(), keeper.pids().len()), (Status::of(ServiceState::Off), 1));
-        // On again: files made anew for the new start.
+        // On again: files made anew for the new start. The stop waits for
+        // the service as well, which the same look started after the
+        // database: stopped before it was seen to start, it could end
+        // before its trap was set, without a word.
         let first_key = std::fs::read(&files.api_key).unwrap();
         rig.switch(Switch::On);
-        rig.ticked_until(&mut keeper, "the ledger's database was not started again", |rig, _| rig.ledger_starts() == 2).await;
+        rig.ticked_until(&mut keeper, "the ledger's database and the service were not started again", |rig, _| rig.ledger_starts() == 2 && rig.starts() == 4).await;
         assert_ne!(std::fs::read(&files.api_key).unwrap(), first_key);
         keeper.stop().await;
         assert!(keeper.pids().is_empty());
