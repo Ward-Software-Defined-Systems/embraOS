@@ -624,8 +624,10 @@ fn bare_disk_name(v: &str) -> bool {
     !v.is_empty() && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
-/// Whether the display console runs: under the web console, on a machine
-/// with a display (`/dev/dri/card*`), unless `embra.kiosk=0`. `embra.kiosk=1`
+/// Whether the display console is wanted: under the web console, on a
+/// machine with a card (`/dev/dri/card*`), unless `embra.kiosk=0`. embrad
+/// registers none where the kernel lists cards and none of them has a
+/// connector (its `display::no_card_has_a_connector`). `embra.kiosk=1`
 /// conjures no display, and the serial TUI (`embra.tui=1`) never has it.
 pub fn display_console(web: bool, kiosk: Option<bool>, display_present: bool) -> bool {
     web && display_present && kiosk.unwrap_or(true)

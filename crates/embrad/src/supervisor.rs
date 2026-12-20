@@ -520,12 +520,18 @@ impl Supervisor {
             // through cog's DRM platform, input through libinput over
             // udev, which embrad starts first (`udevd`, seeded with the
             // input devices once it runs). `display_console` decides: on
-            // where a display exists unless `embra.kiosk=0`. Neither
-            // service is essential: a display console that cannot start
-            // is logged and the boot continues; the web console stays at
-            // its URLs.
+            // where a display exists unless `embra.kiosk=0`; and none
+            // where the kernel lists cards and none of them has a
+            // connector (`display::no_card_has_a_connector`: a compute
+            // card alone has nothing to show it on). Neither service is
+            // essential: a display console that cannot start is logged and
+            // the boot continues; the web console stays at its URLs.
             if embra_boot::cmdline::display_console(true, self.cmdline.kiosk(), display_present) {
-                if !kiosk_available {
+                let cards = crate::display::cards(&self.dev_dri, drm);
+                if crate::display::no_card_has_a_connector(&cards) {
+                    let labels: Vec<String> = cards.iter().map(crate::display::Card::label).collect();
+                    info!("Display console: not registered: no card has a display connector ({}); the web console stays at its URLs", labels.join(", "));
+                } else if !kiosk_available {
                     info!("A display is present, but this image carries no display console ({KIOSK_BIN} absent)");
                 } else {
                     info!("Display console: registering udevd and embra-kiosk after embra-web (embra.kiosk=0 boots without them)");
@@ -544,7 +550,6 @@ impl Supervisor {
                     // display which never answered is switched off first,
                     // so that neither cog nor the mode below takes it.
                     let forced = video_option_forces_a_connector(self.cmdline.tokens());
-                    let cards = crate::display::cards(&self.dev_dri, drm);
                     let card = crate::display::display_card(&cards).cloned();
                     if let Some(card) = &card {
                         for name in crate::display::switch_off_phantoms(drm, &card.name, forced) {
@@ -3790,6 +3795,31 @@ mod display_console_tests {
         sup
     }
 
+    /// A machine whose only card has no connector (a compute card: NVIDIA's
+    /// A2 in a virtual machine without a display of its own) gets neither
+    /// udevd nor the display console, no record of one, and a banner that
+    /// says the URL is shown on the consoles alone; a card whose connector
+    /// has nothing on it keeps the console.
+    #[cfg(unix)]
+    #[test]
+    fn no_display_console_is_registered_where_no_card_has_a_connector() {
+        let compute = one_card("compute", "nvidia");
+        std::fs::remove_dir_all(compute.join("sys/class/drm/card0-HDMI-A-1")).unwrap();
+        let sup = registered_with_card("embra.web=1", &compute);
+        let names: Vec<&str> = sup.services.iter().map(|s| s.def.name.as_str()).collect();
+        assert!(names.contains(&"embra-web"), "{names:?}");
+        assert!(!names.contains(&"embra-kiosk") && !names.contains(&"udevd"), "{names:?}");
+        assert!(!sup.kiosk);
+        assert_eq!(display_record(&sup), None, "no record of a console that is not there");
+        assert!(banner_token_note(true, sup.kiosk).contains("it is shown here only"));
+        let idle = one_card("idle", "i915");
+        std::fs::write(idle.join("sys/class/drm/card0-HDMI-A-1/status"), "disconnected").unwrap();
+        let sup = registered_with_card("embra.web=1", &idle);
+        assert!(sup.kiosk && sup.services.iter().any(|s| s.def.name == "embra-kiosk"), "a card with a connector keeps the console");
+        let _ = std::fs::remove_dir_all(&compute);
+        let _ = std::fs::remove_dir_all(&idle);
+    }
+
     /// The display console's record as the brain would read it.
     fn display_record(sup: &Supervisor) -> Option<(String, String)> {
         embra_boot::DisplayConsole::read_from(&sup.display_record).map(|r| (r.card, r.drawn))
@@ -4073,7 +4103,7 @@ mod display_console_tests {
     /// knob that asks for software.
     #[test]
     fn the_banner_names_the_display_consoles_card_and_how_it_is_drawn() {
-        let card = crate::display::Card { name: "card1".into(), driver: "amdgpu".into(), pci: Some("0000:c5:00.0".into()), listed: true, display: true };
+        let card = crate::display::Card { name: "card1".into(), driver: "amdgpu".into(), pci: Some("0000:c5:00.0".into()), listed: true, display: true, outputs: true };
         let gpu = banner_kiosk_line(Some(&card), Some(Profile::Gpu(Gl::Mesa("radeonsi"))));
         assert!(gpu.contains("card1 (amdgpu, 0000:c5:00.0)") && gpu.contains("radeonsi") && gpu.contains("embra.kioskgpu=off"), "{gpu}");
         let soft = banner_kiosk_line(Some(&card), Some(Profile::Software(Software::Asked)));

@@ -11,6 +11,13 @@
 //! takes the same card from the same directory and from sysfs, to know the
 //! card's driver before the console starts.
 //!
+//! A card with no connector drives no display, whatever is plugged in (a
+//! compute card: NVIDIA's A2). Where the kernel lists cards and none of them
+//! has one, there is nothing to show the console on, and the supervisor
+//! registers none ([`no_card_has_a_connector`]). A card with a connector and
+//! nothing on it keeps the console: a display can be plugged in later, and a
+//! switch between the card and the display may report none.
+//!
 //! The console is drawn on the GPU when the card's kernel driver has a GL in
 //! this image ([`GPU_DRIVERS`]: Mesa's for AMD's and Intel's GPUs and for a
 //! virtual machine's own card, NVIDIA's own for NVIDIA's): cog's GLES
@@ -122,6 +129,9 @@ pub struct Card {
     pub listed: bool,
     /// Whether one of its connectors reports a display connected.
     pub display: bool,
+    /// Whether it has a connector at all, connected or not: a card without
+    /// one drives no display (a compute card such as NVIDIA's A2).
+    pub outputs: bool,
 }
 
 impl Card {
@@ -235,8 +245,9 @@ fn card(sysfs_drm: &Path, name: &str) -> Card {
     let pci = (bus == "pci")
         .then(|| std::fs::canonicalize(&device).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
         .flatten();
-    let display = connectors(sysfs_drm, name).iter().any(|c| c.connected);
-    Card { name: name.to_string(), driver, pci, listed: LIBDRM_BUSES.contains(&bus.as_str()), display }
+    let list = connectors(sysfs_drm, name);
+    let display = list.iter().any(|c| c.connected);
+    Card { name: name.to_string(), driver, pci, listed: LIBDRM_BUSES.contains(&bus.as_str()), display, outputs: !list.is_empty() }
 }
 
 /// The card the display console shows, by cog's rule (the module's
@@ -250,6 +261,14 @@ pub fn display_card(cards: &[Card]) -> Option<&Card> {
         .or_else(|| by_number.iter().copied().find(|c| c.display))
         .or_else(|| cards.iter().find(|c| c.listed))
         .or_else(|| by_number.first().copied())
+}
+
+/// Whether the kernel lists cards and none of them has a connector: there is
+/// nothing to show the display console on, and none is registered. A card
+/// with a connector keeps it, whatever is on the connector; a list that could
+/// not be read (no card) keeps it too.
+pub fn no_card_has_a_connector(cards: &[Card]) -> bool {
+    !cards.is_empty() && cards.iter().all(|c| !c.outputs)
 }
 
 /// The render node of `card`'s device (`renderD128`), from the nodes sysfs
@@ -392,7 +411,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn card(name: &str, driver: &str, listed: bool, display: bool) -> Card {
-        Card { name: name.to_string(), driver: driver.to_string(), pci: None, listed, display }
+        Card { name: name.to_string(), driver: driver.to_string(), pci: None, listed, display, outputs: true }
     }
 
     /// libdrm's order is the directory's, each device at its first node, a
@@ -436,6 +455,21 @@ mod tests {
         let unlisted = [card("card3", "x", false, false), card("card2", "y", false, false)];
         assert_eq!(display_card(&unlisted).map(|c| c.name.as_str()), Some("card2"), "nothing listed: the first node");
         assert_eq!(display_card(&[]), None);
+    }
+
+    /// The console is left out only where cards are listed and none of them
+    /// has a connector: a card with a connector and nothing on it keeps it,
+    /// beside a compute card or alone, and so does a list that is empty.
+    #[test]
+    fn no_display_console_is_wanted_where_no_card_has_a_connector() {
+        let compute = Card { outputs: false, ..card("card0", "nvidia", true, false) };
+        assert!(no_card_has_a_connector(std::slice::from_ref(&compute)), "a compute card alone");
+        let second = Card { name: "card1".to_string(), ..compute.clone() };
+        assert!(no_card_has_a_connector(&[compute.clone(), second]), "two compute cards");
+        let nothing_on_it = card("card1", "i915", true, false);
+        assert!(!no_card_has_a_connector(&[compute, nothing_on_it.clone()]), "beside a card with a connector");
+        assert!(!no_card_has_a_connector(&[nothing_on_it]), "a connector with nothing on it");
+        assert!(!no_card_has_a_connector(&[]), "no card read");
     }
 
     /// The GPU where the image has the card's GL and the line does not say
