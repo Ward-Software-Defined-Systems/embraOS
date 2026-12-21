@@ -84,6 +84,9 @@ impl CharterView {
         if charter.goal.trim().is_empty() || charter.goal.len() > GOAL_MAX_BYTES {
             return fault(format!("the epoch's goal is 1 to {GOAL_MAX_BYTES} bytes"));
         }
+        if !crate::builds::build_ok(&charter.build) {
+            return fault(format!("the charter's build is printable text of {} bytes at most", crate::builds::BUILD_MAX_BYTES));
+        }
         let count = charter.members.len();
         if !(MIN_MEMBERS..=crate::MAX_MEMBERS).contains(&count) {
             return fault(format!("the charter names {count} machines; an epoch has {MIN_MEMBERS} to {}", crate::MAX_MEMBERS));
@@ -220,6 +223,13 @@ pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn 
     let may_join = matches!(verdict, Verdict::Allow | Verdict::Escalate | Verdict::Unjudged);
     if body.accepted && !may_join {
         return fault(format!("{name} accepted a charter its soul did not clear"));
+    }
+    // An answer that joins is of the charter's build: a machine of another
+    // one, or of a release before builds were compared, joins no epoch of
+    // a build (a charter of such a release names none, and neither do its
+    // answers).
+    if body.accepted && body.build != view.charter.build {
+        return fault(format!("{name} answered as a machine of {}, and the charter is of {}", crate::builds::said(&body.build), crate::builds::said(&view.charter.build)));
     }
     Ok(Answer { member, accepted: body.accepted, clearance, key })
 }
@@ -359,6 +369,7 @@ pub(crate) mod test_support {
             frame: Some(Frame::default()),
             formed_wall_ms: 1_784_505_600_000,
             sealed_as_a_set: false,
+            build: crate::builds::TEST_BUILD.to_string(),
         }
     }
 
@@ -389,6 +400,7 @@ pub(crate) mod test_support {
             accepted,
             clearance: Some(clearance),
             key: Some(key),
+            build: view.charter.build.clone(),
         }
         .encode_to_vec();
         Acceptance { signature: fake::sign(&leaf, &acceptance_message(&signed)), signed }
@@ -447,6 +459,8 @@ mod tests {
             ("the bound is a number of swarm turns an hour", Box::new(|c| c.turn_bound = 0)),
             ("the charter has no frame", Box::new(|c| c.frame = None)),
             ("the charter's frame is the frame's version 0", Box::new(|c| c.frame.as_mut().unwrap().version = 1)),
+            ("the charter's build is printable text of 96 bytes at most", Box::new(|c| c.build = "0.36.0-phase2\n0a1b2c3d4e".into())),
+            ("the charter's build is printable text of 96 bytes at most", Box::new(|c| c.build = "b".repeat(97))),
             (
                 "kind \"task\" is built in",
                 Box::new(|c| c.frame.as_mut().unwrap().kinds.push(KindDecl { name: "task".into(), max_bytes: 1, meaning: "m".into(), ..Default::default() })),
@@ -511,6 +525,44 @@ mod tests {
         for joins in [Verdict::Escalate, Verdict::Unjudged] {
             assert!(read_acceptance(&view, &answer_of(&view, 1, true, joins), &FakeTrust).unwrap().accepted, "{joins:?}");
         }
+    }
+
+    /// An epoch's machines all run one build (`builds`): an answer that
+    /// joins names its charter's build, so one of another build, or of a
+    /// release before builds were compared (whose answers name none),
+    /// seals nothing. A refusal is an answer whatever build it names. A
+    /// charter such a release formed names no build either, and still
+    /// reads with its answers: an epoch held since is read back.
+    #[test]
+    fn an_answer_that_joins_is_of_the_charters_build() {
+        let view = view();
+        let good = answer_of(&view, 1, true, Verdict::Allow);
+        assert_eq!(AcceptanceBody::decode(good.signed.as_slice()).unwrap().build, crate::builds::TEST_BUILD, "an answer names its machine's build");
+        let as_build = |build: &str, accepted: bool| {
+            let mut body = AcceptanceBody::decode(good.signed.as_slice()).unwrap();
+            body.build = build.to_string();
+            body.accepted = accepted;
+            let signed = body.encode_to_vec();
+            Acceptance { signature: fake::sign(&fake::leaf("Aspen", 2), &acceptance_message(&signed)), signed }
+        };
+        let other = "0.36.0-phase2 ffffffffff";
+        assert_eq!(
+            read_acceptance(&view, &as_build(other, true), &FakeTrust).unwrap_err().0,
+            format!("Aspen answered as a machine of build {other}, and the charter is of build {}", crate::builds::TEST_BUILD)
+        );
+        assert_eq!(
+            read_acceptance(&view, &as_build("", true), &FakeTrust).unwrap_err().0,
+            format!("Aspen answered as a machine of no build (a release before builds were compared), and the charter is of build {}", crate::builds::TEST_BUILD)
+        );
+        assert!(!read_acceptance(&view, &as_build(other, false), &FakeTrust).unwrap().accepted, "a refusal is an answer whatever its build");
+        let sealed = SealedCharter { charter: view.bytes.clone(), acceptances: vec![answer_of(&view, 0, true, Verdict::Allow), as_build(other, true)], set: None };
+        assert!(Sealed::read(&sealed, &FakeTrust).is_err(), "a charter sealed with it is no epoch's");
+        let mut earlier = charter_of(&NAMES);
+        earlier.build.clear();
+        let earlier = CharterView::read(&earlier.encode_to_vec(), &FakeTrust).expect("a charter of a release before builds were compared reads");
+        let answers = vec![answer_of(&earlier, 0, true, Verdict::Allow), answer_of(&earlier, 1, true, Verdict::Allow)];
+        let read = Sealed::read(&SealedCharter { charter: earlier.bytes.clone(), acceptances: answers, set: None }, &FakeTrust).expect("and so does it sealed");
+        assert_eq!(read.members().count(), 2);
     }
 
     /// A charter that says it is sealed as a set is read with the answers
@@ -658,6 +710,7 @@ mod tests {
             frame: Some(Frame::default()),
             formed_wall_ms: NOW * 1000,
             sealed_as_a_set: true,
+            build: crate::builds::TEST_BUILD.to_string(),
         };
         let view = CharterView::read(&charter.encode_to_vec(), &X509).expect("a charter of two real machines");
 
@@ -676,6 +729,7 @@ mod tests {
                 accepted: true,
                 clearance: Some(Clearance { verdict: Verdict::Allow as i32, ..Default::default() }),
                 key: Some(record),
+                build: view.charter.build.clone(),
             }
             .encode_to_vec();
             Acceptance { signature: sign(&key, &acceptance_message(&signed)), signed }

@@ -84,7 +84,8 @@ pub fn ThisCard(this: Memo<This>) -> impl IntoView {
                 <dt>"Id"</dt><dd class="sw-mono" title=move || this.with(|this| this.id.clone())>{move || this.with(|this| short_id(&this.id))}</dd>
                 <dt>"Reached at"</dt>
                 <dd class="sw-mono">{move || this.with(|this| if this.address.is_empty() { "no address on a network yet".to_string() } else { this.address.clone() })}</dd>
-                <dt>"Release"</dt><dd>{move || this.with(|this| this.release.clone())}</dd>
+                // An epoch's machines all run one build.
+                <dt>"Build"</dt><dd class="sw-mono">{move || this.with(|this| embra_tools_core::swarm_page::build_shown(&this.build, &this.release))}</dd>
             </dl>
             {move || this.with(|this| this.open).then(|| view! {
                 <p class="sw-good">"It takes an invitation now, from a machine it is not paired with too."</p>
@@ -116,7 +117,7 @@ fn peer_row(peer: Peer, machines: RwSignal<Vec<String>>, held: Signal<bool>) -> 
                 <b class="sw-peer-name">{peer.name}</b>
                 <span class="sw-mono sw-dim" title=peer.id.clone()>{short_id(&peer.id)}</span>
                 <span class="sw-mono sw-dim">{peer.address}</span>
-                <span class="sw-dim">{peer.release}</span>
+                <span class="sw-mono sw-dim">{if peer.build.is_empty() { peer.release } else { peer.build }}</span>
             </div>
             <div class="sw-peer-state">
                 <span class="sw-state">{peer_word(peer.standing)}</span>
@@ -186,6 +187,10 @@ pub fn Open() -> impl IntoView {
                 <ThisCard this=this />
                 // The epoch the brain says goes on, when nothing of it is on this machine.
                 {move || this.with(|this| (!this.lost.is_empty()).then(|| embra_tools_core::swarm_page::lost_word(&this.lost))).map(|said| view! {
+                    <section class="sw-card"><p class="sw-note">{said}</p></section>
+                })}
+                // The epoch the service holds apart (another build's), in its own words.
+                {move || this.with(|this| (!this.not_taken_up.text.is_empty()).then(|| this.not_taken_up.text.clone())).map(|said| view! {
                     <section class="sw-card"><p class="sw-note">{said}</p></section>
                 })}
                 {move || embra_tools_core::swarm_page::note_shown(&note.get(), since.get()).then(|| view! {

@@ -24,6 +24,12 @@ pub const GOAL_MAX: usize = 2_000;
 pub const CHARTER_MAX: usize = 8_000;
 /// A note, a refusal's reason, the reason an epoch ended.
 pub const REASON_MAX: usize = 600;
+/// A build is said in this many characters at most: the protocol's own
+/// bound (`embra_swarm::builds::BUILD_MAX_BYTES`, printable ASCII).
+pub const BUILD_MAX: usize = 96;
+/// The service's sentence on an epoch it holds apart (another build's), in
+/// characters.
+pub const HELD_APART_MAX: usize = 1024;
 /// A soul's judgment's reason: shown whole up to the charter's own bound,
 /// which the brain seals no longer one than (its clearance's record).
 pub const VERDICT_REASON_MAX: usize = CHARTER_MAX;
@@ -162,6 +168,15 @@ pub struct This {
     /// turn has ended. 0: none is.
     #[serde(default)]
     pub forming_since_ms: u64,
+    /// The build it runs: an epoch's machines all run one build. Empty
+    /// where its service knows none, and then it forms and joins no epoch.
+    #[serde(default)]
+    pub build: String,
+    /// Why the epoch its service holds was not taken up at the service's
+    /// start, in the service's words (another build's): the instance is in
+    /// no epoch and holds that one apart. Empty for none.
+    #[serde(default)]
+    pub not_taken_up: Text,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,6 +199,9 @@ pub struct Peer {
     pub standing: PeerStanding,
     /// When it was last heard, on this machine's clock.
     pub seen_ms: u64,
+    /// The build it says it runs.
+    #[serde(default)]
+    pub build: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,6 +216,9 @@ pub enum PeerStanding {
     Known,
     /// It is in an epoch.
     Busy,
+    /// It says another build than this instance runs: an epoch's machines
+    /// all run one build, and it is named for no epoch here.
+    OtherBuild,
 }
 
 /// The epoch this instance is in, or the one a charter that is before it
@@ -871,6 +892,8 @@ impl Feed {
         for name in [&mut state.this.id, &mut state.this.name, &mut state.this.address, &mut state.this.release] {
             hold(name, NAME_MAX);
         }
+        hold(&mut state.this.build, BUILD_MAX);
+        hold_text(&mut state.this.not_taken_up, HELD_APART_MAX);
         hold_verdict(state.this.judgment.as_deref_mut());
         if state.peers.len() > PEERS_MAX {
             // The machines heard longest ago go.
@@ -881,6 +904,7 @@ impl Feed {
             for name in [&mut peer.id, &mut peer.name, &mut peer.address, &mut peer.release] {
                 hold(name, NAME_MAX);
             }
+            hold(&mut peer.build, BUILD_MAX);
         }
         if let Some(epoch) = &mut state.epoch {
             for name in [&mut epoch.id, &mut epoch.name] {
@@ -1099,8 +1123,22 @@ mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: Phase::Running,
-            this: This { id: "e3".into(), name: "Embra".into(), address: "192.0.2.110:3347".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None, forming_since_ms: 0 },
-            peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000 }],
+            this: This {
+                id: "e3".into(),
+                name: "Embra".into(),
+                address: "192.0.2.110:3347".into(),
+                release: "0.33.0".into(),
+                role: Role::Leader,
+                n: 0,
+                open: false,
+                held: false,
+                lost: String::new(),
+                judgment: None,
+                forming_since_ms: 0,
+                build: "0.36.0-phase2 0a1b2c3d4e".into(),
+                not_taken_up: Text::default(),
+            },
+            peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000, build: "0.36.0-phase2 0a1b2c3d4e".into() }],
             epoch: Some(Epoch {
                 id: "0303".into(),
                 name: "atlas".into(),
@@ -1200,8 +1238,9 @@ mod tests {
         let verdict = r#"{"word":"allow","reason":{"text":"Within what this soul allows.","bytes":29,"cut":false},"lines":[{"text":"I keep my operator's data.","bytes":26,"cut":false}],"judge":"anthropic claude"}"#;
         let expected = [
             r#"{"t":"snapshot","seq":41,"now_ms":1784505600000,"phase":"running","#,
-            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0},"#,
-            r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000}],"#,
+            r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0,"#,
+            r#""build":"0.36.0-phase2 0a1b2c3d4e","not_taken_up":{"text":"","bytes":0,"cut":false}},"#,
+            r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000,"build":"0.36.0-phase2 0a1b2c3d4e"}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
             r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false,"#,
             r#""ledger":{"stand":"paused","closing":true,"refused":{"text":"","bytes":0,"cut":false},"records":7,"settled":5,"digest":""}},"#,
@@ -1229,7 +1268,8 @@ mod tests {
             (
                 SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: Box::default(), epoch: None, charter: Text::default(), note: text("voided") },
                 [
-                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0},"#,
+                    r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0,"#,
+                    r#""build":"","not_taken_up":{"text":"","bytes":0,"cut":false}},"#,
                     r#""epoch":null,"charter":{"text":"","bytes":0,"cut":false},"note":{"text":"voided","bytes":6,"cut":false}}"#,
                 ]
                 .concat(),

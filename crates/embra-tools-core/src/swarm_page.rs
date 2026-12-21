@@ -572,21 +572,30 @@ pub fn ledger_word(line: &crate::swarm::LedgerLine) -> String {
 /// its certificate's dates.
 pub const DATES_REFUSED: &str = "Its certificate is not good by this machine's clock: one of the two clocks is off.";
 
+/// This instance's build as the page shows it: an epoch's machines all run
+/// one build. Where its service knows none, its release, and that it
+/// forms and joins no epoch.
+pub fn build_shown(build: &str, release: &str) -> String {
+    if build.is_empty() { format!("{release}; its build is not known, and it forms and joins no epoch") } else { build.to_string() }
+}
+
 pub fn peer_word(standing: PeerStanding) -> &'static str {
     match standing {
         PeerStanding::Found => "heard; not open to an invitation",
         PeerStanding::Open => "takes an invitation now",
         PeerStanding::Known => "paired before: no code is asked",
         PeerStanding::Busy => "in an epoch",
+        PeerStanding::OtherBuild => "runs another build: named for no epoch here",
     }
 }
 
 /// Whether a machine that is heard can be named for an epoch now: one in
-/// an epoch takes no invitation. One that is neither open nor known is
-/// named all the same: its operator may open it before the epoch is
-/// formed, and the service says so when not.
+/// an epoch takes no invitation, and one of another build is named for
+/// none (an epoch's machines all run one build). One that is neither open
+/// nor known is named all the same: its operator may open it before the
+/// epoch is formed, and the service says so when not.
 pub fn invitable(standing: PeerStanding) -> bool {
-    standing != PeerStanding::Busy
+    !matches!(standing, PeerStanding::Busy | PeerStanding::OtherBuild)
 }
 
 pub fn standing_word(standing: InviteStanding) -> &'static str {
@@ -1244,7 +1253,7 @@ mod tests {
         distinct([Role::None, Role::Leader, Role::Member].map(role_word));
         distinct([Link::Own, Link::Up, Link::Lost, Link::Out].map(link_word));
         distinct([Doing::Away, Doing::Idle, Doing::Turn, Doing::Tool].map(doing_word));
-        distinct([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known, PeerStanding::Busy].map(peer_word));
+        distinct([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known, PeerStanding::Busy, PeerStanding::OtherBuild].map(peer_word));
         distinct(
             [InviteStanding::Calling, InviteStanding::Pairing, InviteStanding::Paired, InviteStanding::Proposed, InviteStanding::Accepted, InviteStanding::Declined, InviteStanding::Failed].map(standing_word),
         );
@@ -1255,6 +1264,12 @@ mod tests {
         distinct([TaskState::Open, TaskState::Reported, TaskState::Declined, TaskState::Answered].map(task_word));
         distinct([End::None, End::Satisfied, End::Broken, End::Voided].map(end_word));
         assert!([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known].into_iter().all(invitable) && !invitable(PeerStanding::Busy));
+        // An epoch's machines all run one build: one of another is named
+        // for none, and this instance's build is said, or that it knows
+        // none and forms nothing.
+        assert!(!invitable(PeerStanding::OtherBuild));
+        assert_eq!(build_shown("0.36.0-phase2 0a1b2c3d4e", "0.36.0-phase2"), "0.36.0-phase2 0a1b2c3d4e");
+        assert_eq!(build_shown("", "0.36.0-phase2"), "0.36.0-phase2; its build is not known, and it forms and joins no epoch");
     }
 
     /// A clock that is apart is said in whole minutes, ahead or behind,

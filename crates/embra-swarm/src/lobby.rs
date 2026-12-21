@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message as _;
 
+use crate::builds;
 use crate::chain::{LeafKey, Trust, voucher_message};
 use crate::charter::{CharterView, Sealed, acceptance_message, instance_name_ok, read_acceptance, set_message};
 use crate::crypto::{self, BusKey, Entropy};
@@ -66,6 +67,9 @@ fn paired_too_often() -> String {
     format!("its pairing was begun {PAIRINGS_MAX} times and never finished: the link between the two machines does not hold, or someone sits between them")
 }
 const RECALL_EVERY_MS: u64 = 3_000;
+/// What another machine said as it ended a pairing or an invitation is
+/// kept to this many characters.
+pub(crate) const RELAYED_MAX: usize = 120;
 
 /// This machine, as it shows itself to the others.
 #[derive(Clone, Debug)]
@@ -75,6 +79,10 @@ pub struct Machine {
     pub ca_certificate: Vec<u8>,
     pub soul_sha256: Vec<u8>,
     pub release: String,
+    /// The build it runs, as its release stamp says it (`builds`): what
+    /// every charter it forms names and every answer it gives. Empty when
+    /// the stamp did not read: it then forms, joins and takes up no epoch.
+    pub build: String,
     /// Where its service listens for links.
     pub link_port: u16,
 }
@@ -87,6 +95,9 @@ pub struct Found {
     pub name: String,
     pub reach: Endpoint,
     pub release: String,
+    /// The build it says it runs: empty from a release before builds were
+    /// compared.
+    pub build: String,
     /// Its operator opened it to an invitation.
     pub open: bool,
     /// It is in an epoch.
@@ -153,6 +164,7 @@ impl Beacons {
             epoch_tag: epoch_tag.to_vec(),
             release: machine.release.clone(),
             open,
+            build: machine.build.clone(),
         };
         let body = beacon.encode_to_vec();
         let signed = Signed { signature: bus.sign(CTX_BEACON, &body), body };
@@ -176,7 +188,7 @@ impl Beacons {
         let signed = Signed::decode(signed).ok()?;
         let beacon = Beacon::decode(signed.body.as_slice()).ok()?;
         let fp = KeyFp::from_slice(&beacon.ca_key_sha256)?;
-        if beacon.protocol != wire::PROTOCOL || fp == *me || !instance_name_ok(&beacon.instance) || beacon.release.len() > 32 {
+        if beacon.protocol != wire::PROTOCOL || fp == *me || !instance_name_ok(&beacon.instance) || beacon.release.len() > 32 || !builds::build_ok(&beacon.build) {
             return None;
         }
         let port = u16::try_from(beacon.link_port).ok().filter(|port| *port != 0)?;
@@ -203,6 +215,7 @@ impl Beacons {
             name: beacon.instance,
             reach,
             release: beacon.release,
+            build: beacon.build,
             open: beacon.open,
             busy: !beacon.epoch_tag.is_empty(),
             seen: now,
@@ -211,7 +224,7 @@ impl Beacons {
             session_ms: beacon.session_ms,
         };
         let news = held.is_none_or(|held| {
-            (&held.name, &held.reach, &held.release, held.open, held.busy) != (&found.name, &found.reach, &found.release, found.open, found.busy)
+            (&held.name, &held.reach, &held.release, &held.build, held.open, held.busy) != (&found.name, &found.reach, &found.release, &found.build, found.open, found.busy)
         });
         self.found.insert(fp, found.clone());
         Some(Heard { news: news.then_some(found), also })
@@ -704,6 +717,9 @@ impl Lobby {
         if form.bound == 0 {
             return Err("the bound is a number of swarm turns an hour, 1 or more".to_string());
         }
+        if self.machine.build.is_empty() {
+            return Err(builds::UNKNOWN.to_string());
+        }
         // The charter's frame is version 0, and its kinds are numbered here.
         let form = Form { frame: frame::numbered_first(form.frame), ..form };
         frame::check(&form.frame).map_err(|fault| fault.0)?;
@@ -715,6 +731,12 @@ impl Lobby {
             let (fp, reach) = match invite {
                 Invite::Machine(fp) if *fp == self.me => return Err("this instance leads the epoch it forms, and is not invited to it".to_string()),
                 Invite::Machine(fp) => match found.get(fp) {
+                    // What a beacon says is a claim: a machine that says
+                    // another build is named for nothing here, and one that
+                    // claims this one's and runs another refuses the charter.
+                    Some(found) if !builds::same_build(&found.build, &self.machine.build) => {
+                        return Err(builds::named_of_another_build(&found.name, &found.build, &self.machine.build));
+                    }
                     Some(found) => (Some(*fp), found.reach.clone()),
                     None => return Err("a machine that was named is not heard on the network any more".to_string()),
                 },
@@ -811,7 +833,7 @@ impl Lobby {
             charter_sha256: view.sha256.to_vec(),
         };
         let signed =
-            AcceptanceBody { charter_sha256: view.sha256.to_vec(), member: member as u32, accepted: accept, clearance: Some(clearance.clone()), key: Some(key) }
+            AcceptanceBody { charter_sha256: view.sha256.to_vec(), member: member as u32, accepted: accept, clearance: Some(clearance.clone()), key: Some(key), build: self.machine.build.clone() }
                 .encode_to_vec();
         let signature = self.leaf.sign(&acceptance_message(&signed)).ok_or("this machine's certificate key did not sign")?;
         let acceptance = Acceptance { signed, signature };
@@ -1199,7 +1221,7 @@ impl Lobby {
             Some(link_frame::Frame::Acceptance(acceptance)) => self.answered_by(link, &acceptance, out),
             Some(link_frame::Frame::SealedCharter(sealed)) => self.sealed(link, &fp, sealed, out),
             Some(link_frame::Frame::Bye(said)) => {
-                let why = format!("the other machine ended it, saying: {}", said.reason.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+                let why = format!("the other machine ended it, saying: {}", said.reason.chars().filter(|c| !c.is_control()).take(RELAYED_MAX).collect::<String>());
                 self.links.remove(&link);
                 out.push(LobbyOut::LinkClose { link, reason: "the other machine said goodbye".to_string() });
                 self.fail(&fp, &why, out);
@@ -1370,6 +1392,7 @@ impl Lobby {
             frame: Some(draft.frame.clone()),
             formed_wall_ms: wall_ms,
             sealed_as_a_set: true,
+            build: self.machine.build.clone(),
         };
         let view = match CharterView::read(&charter.encode_to_vec(), self.trust.as_ref()) {
             Ok(view) => view,
@@ -1399,6 +1422,7 @@ impl Lobby {
         let me = self.me;
         let name = self.machine.instance.clone();
         let seal = self.machine.soul_sha256.clone();
+        let build = self.machine.build.clone();
         let Some(invited) = &mut self.invited else { return };
         if invited.inviter.link != Some(link) || !matches!(invited.inviter.standing, Standing::Paired | Standing::Proposed) || invited.own.is_some() {
             return;
@@ -1429,6 +1453,10 @@ impl Lobby {
             }
         });
         match read {
+            // Before the soul is asked: no judgment is made of a charter
+            // this machine cannot take part in. The sentence goes to the
+            // inviter whole, which cuts it at 120 characters.
+            Ok(view) if !builds::same_build(&view.charter.build, &build) => self.fail(fp, &builds::not_this_build(&view.charter.build, &build), out),
             Ok(view) => {
                 if invited.charter.as_ref().is_some_and(|held| held.sha256 != view.sha256) {
                     self.fail(fp, "it proposed a second charter", out);
@@ -1768,6 +1796,7 @@ mod tests {
                 ca_certificate: fake::ca(NAMES[machine]),
                 soul_sha256: vec![machine as u8 + 7; 32],
                 release: "0.33.0".to_string(),
+                build: crate::builds::TEST_BUILD.to_string(),
                 link_port: 3347,
             };
             let leaf = FakeLeaf(fake::leaf(NAMES[machine], start));
@@ -2394,20 +2423,28 @@ mod tests {
             frame: Some(Frame::default()),
             formed_wall_ms: WALL,
             sealed_as_a_set: true,
+            build: crate::builds::TEST_BUILD.to_string(),
         };
         let another_soul = || {
             let mut members = members(&[0, 1]);
             members[1].soul_sha256 = vec![0x5a; 32];
             charter(members)
         };
-        let cases: [(Charter, u32, &str); 5] = [
-            (charter(members(&[0, 2])), 1, "it does not name this machine where it says it does"),
-            (charter(members(&[0, 1])), 0, "it does not name this machine where it says it does"),
-            (charter(members(&[2, 1])), 1, "the machine that sent it is not the one that leads it"),
-            (Charter { name: "other".into(), ..charter(members(&[0, 1])) }, 1, "it is of another epoch than the invitation"),
-            (another_soul(), 1, "it carries another soul's seal at this machine's place"),
+        // An epoch's machines all run one build: a charter of another, or of
+        // a release before builds were compared, is refused before this
+        // machine's soul is asked anything.
+        let other = "0.36.0-phase2 ffffffffff";
+        let cases: [(Charter, u32, String); 7] = [
+            (charter(members(&[0, 2])), 1, "it does not name this machine where it says it does".to_string()),
+            (charter(members(&[0, 1])), 0, "it does not name this machine where it says it does".to_string()),
+            (charter(members(&[2, 1])), 1, "the machine that sent it is not the one that leads it".to_string()),
+            (Charter { name: "other".into(), ..charter(members(&[0, 1])) }, 1, "it is of another epoch than the invitation".to_string()),
+            (another_soul(), 1, "it carries another soul's seal at this machine's place".to_string()),
+            (Charter { build: other.into(), ..charter(members(&[0, 1])) }, 1, builds::not_this_build(other, builds::TEST_BUILD)),
+            (Charter { build: String::new(), ..charter(members(&[0, 1])) }, 1, builds::not_this_build("", builds::TEST_BUILD)),
         ];
         for (charter, member, why) in cases {
+            let why = why.as_str();
             let mut room = paired();
             let link = link_of(&room, 1);
             let mut outs = Vec::new();
@@ -2417,6 +2454,7 @@ mod tests {
             assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "{why}");
             assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(said) if said.ends_with(why))), "{why}: {:?}", room.events[1].last());
             assert!(room.lobbies[1].charter().is_none());
+            assert!(!room.events[1].iter().any(|event| matches!(event, LobbyEvent::Charter { .. })), "{why}: no soul is asked about it");
         }
         // The charter of the machine that invited it, naming it in its place, is before its soul.
         let mut room = paired();
@@ -2432,6 +2470,43 @@ mod tests {
         let early = CharterProposal { charter: charter(members(&[0, 2])).encode_to_vec(), member: 1 };
         room.lobbies[2].link_frame(Time(room.now), WALL, link, frame_of(link_frame::Frame::CharterProposal(early)), &mut outs);
         assert!(room.lobbies[2].charter().is_none(), "the code was not compared yet");
+    }
+
+    /// An epoch's machines all run one build (`builds`): the list of
+    /// machines heard says the build each beacon names, a machine heard on
+    /// another build is named for no epoch formed here and nobody is
+    /// called, a beacon whose build is no build is not taken, and a
+    /// machine that does not know its own build forms nothing.
+    #[test]
+    fn a_machine_heard_on_another_build_is_named_for_no_epoch() {
+        let mut room = Room::new(3);
+        let other = "0.36.0-phase2 ffffffffff";
+        room.lobbies[1].machine.build = other.to_string();
+        room.now += 1_000;
+        room.hear_each_other();
+        assert_eq!(room.beacons[0].get(&room_fp(1)).map(|found| found.build.as_str()), Some(other), "the list says the build a beacon names");
+        assert_eq!(room.beacons[0].get(&room_fp(2)).map(|found| found.build.as_str()), Some(builds::TEST_BUILD));
+        let form = |invite: Vec<Invite>| Form { name: "atlas".into(), goal: "A goal.".into(), bound: 12, frame: Frame::default(), invite };
+        let refused = room.with(0, |lobby, found, now, outs| lobby.form(now, found, form(vec![Invite::Machine(room_fp(2)), Invite::Machine(room_fp(1))]), outs)).unwrap_err();
+        assert_eq!(refused, builds::named_of_another_build(NAMES[1], other, builds::TEST_BUILD));
+        assert!(room.links.is_empty() && room.lobbies[0].phase() == LobbyPhase::Idle, "nobody is called");
+        // A beacon whose build is no build is not taken.
+        let mut fresh = Room::new(2);
+        fresh.beacons[0] = Beacons::default();
+        fresh.lobbies[1].machine.build = "b".repeat(builds::BUILD_MAX_BYTES + 1);
+        fresh.hear_each_other();
+        assert!(fresh.beacons[0].get(&room_fp(1)).is_none());
+        fresh.lobbies[1].machine.build = "0.36.0-phase2\n0a1b2c3d4e".to_string();
+        fresh.hear_each_other();
+        assert!(fresh.beacons[0].get(&room_fp(1)).is_none());
+        // A machine of this machine's build is named as before; one that
+        // does not know its own build forms nothing.
+        room.with(2, |lobby, _, now, _| lobby.open(now));
+        room.with(0, |lobby, found, now, outs| lobby.form(now, found, form(vec![Invite::Machine(room_fp(2))]), outs)).expect("a machine of its build");
+        room.lobbies[1].machine.build.clear();
+        for invite in [Invite::Machine(room_fp(2)), Invite::Address(reach_of(2))] {
+            assert_eq!(room.with(1, |lobby, found, now, outs| lobby.form(now, found, form(vec![invite.clone()]), outs)).unwrap_err(), builds::UNKNOWN, "{invite:?}: by address too");
+        }
     }
 
     /// What can be told at the form is: nothing is called for an epoch

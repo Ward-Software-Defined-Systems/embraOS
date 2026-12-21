@@ -72,6 +72,19 @@ impl Release {
         Release::parse(&std::fs::read_to_string(path)?)
     }
 
+    /// The build the swarm compares (`embra_swarm::builds`: an epoch's
+    /// machines all run one build): the version and the commit, and when
+    /// the image was built where no commit names it whole (a build with
+    /// changes that were not committed, `-dirty`, or one made where git did
+    /// not answer, `unknown`): two images of such a build are one build
+    /// only when they are one image. The architecture and the storage
+    /// engine are no part of it, since an epoch's machines may differ in
+    /// both.
+    pub fn swarm_build(&self) -> String {
+        let named_whole = !self.build_id.ends_with("-dirty") && self.build_id != "unknown";
+        if named_whole { format!("{} {}", self.version, self.build_id) } else { format!("{} {} {}", self.version, self.build_id, self.built) }
+    }
+
     /// When the image was built, in seconds after the epoch: the earliest
     /// the clock can truthfully read while this release runs (embrad's
     /// floor, `clock.rs`). `None` when `BUILT` is not an RFC 3339 time.
@@ -107,6 +120,18 @@ mod tests {
         assert_eq!(undated.built_unix(), None, "a stamp that is no time gives no floor");
         assert!(err.to_string().contains("ENGINE"));
         assert!(matches!(Release::read_from(Path::new("/nonexistent/embraos-release")), Err(ReleaseError::Io(_))));
+    }
+
+    /// The swarm's build is the version and the commit; an image no commit
+    /// names whole is that image alone, by when it was built. Neither the
+    /// architecture nor the storage engine is part of it.
+    #[test]
+    fn the_swarms_build_is_the_version_and_the_commit_and_the_time_where_no_commit_names_the_image() {
+        let stamp = |build_id: &str, arch: &str, engine: &str| Release::parse(&format!("VERSION=0.36.0-phase2\nBUILD_ID={build_id}\nARCH={arch}\nENGINE={engine}\nBUILT=2026-12-21T15:40:00Z\n")).unwrap();
+        assert_eq!(stamp("0a1b2c3d4e", "x86_64", "fjall").swarm_build(), "0.36.0-phase2 0a1b2c3d4e");
+        assert_eq!(stamp("0a1b2c3d4e", "aarch64", "rocksdb").swarm_build(), "0.36.0-phase2 0a1b2c3d4e", "another architecture and engine, one build");
+        assert_eq!(stamp("0a1b2c3d4e-dirty", "x86_64", "fjall").swarm_build(), "0.36.0-phase2 0a1b2c3d4e-dirty 2026-12-21T15:40:00Z");
+        assert_eq!(stamp("unknown", "x86_64", "fjall").swarm_build(), "0.36.0-phase2 unknown 2026-12-21T15:40:00Z");
     }
 
     /// What a build leaves of its host in what it produces

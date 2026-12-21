@@ -1295,6 +1295,25 @@ fn options_for_this_source(rest: &str, apply: bool) -> Result<UpdateOptions, Str
     Ok(opts)
 }
 
+/// An update or a rollback boots another release at the machine's next
+/// start, and an epoch's machines all run one build
+/// (`embra_swarm::builds`): a member that starts on another build takes no
+/// part in its epoch. Neither is staged while this instance forms an epoch,
+/// has an invitation before it, or is in an epoch whose work goes on; one
+/// that is over, or none, holds nothing. `form` is the command's word.
+pub(super) fn held_by_the_swarm(standing: Option<&crate::swarm::Standing>, form: &str) -> Option<String> {
+    use crate::swarm::Standing;
+    let (what, first) = match standing? {
+        Standing::Running(place) | Standing::Paused(place, _) => (format!("is a member of epoch {}, whose work goes on", place.epoch), "/swarm leave leaves the epoch first, or the update waits for its end"),
+        Standing::Forming => ("forms an epoch".to_string(), "/swarm void ends what is being formed first"),
+        Standing::Invited => ("has an invitation to an epoch before it".to_string(), "/swarm decline declines it first"),
+        Standing::Off(_) | Standing::Idle | Standing::Ended(_) => return None,
+    };
+    Some(format!(
+        "Not run: /update {form}. This instance {what}, and an epoch's machines all run one build: at its next start on another release this machine would take no part in it. {first}."
+    ))
+}
+
 pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<ConversationResponse, Status>>) {
     let send = |content: String, kind: SystemMessageType| {
         let tx = tx.clone();
@@ -1315,6 +1334,12 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
     };
     // `/update --tag v…`: a check's options with no word before them.
     let (sub, rest) = if sub.starts_with("--") { ("check", args.trim()) } else { (sub, rest) };
+    if matches!(sub, "apply" | "rollback")
+        && let Some(why) = held_by_the_swarm(crate::swarm::hub::hub().map(|hub| hub.standing()).as_ref(), sub)
+    {
+        send(why, SystemMessageType::Error).await;
+        return;
+    }
     match sub {
         "" | "check" => {
             let opts = match options_for_this_source(rest, false) {
@@ -1485,6 +1510,34 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
 #[cfg(test)]
 mod update_tests {
     use super::*;
+
+    /// An update or a rollback boots another release at the next start,
+    /// and an epoch's machines all run one build: neither is staged while
+    /// this instance forms an epoch, has an invitation before it, or is in
+    /// an epoch whose work goes on, and the sentence names the way out. An
+    /// epoch that is over holds nothing, and neither does no swarm.
+    #[test]
+    fn an_update_waits_while_this_instance_forms_is_invited_to_or_is_in_an_epoch_that_goes_on() {
+        use crate::swarm::{Off, Pause, Place, Role, Standing};
+        let place = || Place { epoch: "3f9a1c2e77b0".to_string(), role: Role::Member };
+        for (standing, first) in [
+            (Standing::Running(place()), "/swarm leave leaves the epoch first, or the update waits for its end."),
+            (Standing::Paused(place(), Pause::Epoch), "/swarm leave leaves the epoch first, or the update waits for its end."),
+            (Standing::Paused(place(), Pause::Here), "/swarm leave leaves the epoch first, or the update waits for its end."),
+            (Standing::Forming, "/swarm void ends what is being formed first."),
+            (Standing::Invited, "/swarm decline declines it first."),
+        ] {
+            for form in ["apply", "rollback"] {
+                let said = held_by_the_swarm(Some(&standing), form).unwrap_or_else(|| panic!("{standing:?}: held"));
+                assert!(said.starts_with(&format!("Not run: /update {form}. This instance ")) && said.contains("an epoch's machines all run one build") && said.ends_with(first), "{said}");
+            }
+        }
+        assert!(held_by_the_swarm(Some(&Standing::Running(place())), "apply").unwrap().contains("epoch 3f9a1c2e77b0, whose work goes on"));
+        for standing in [Standing::Idle, Standing::Ended(place()), Standing::Off(Off::Switched), Standing::Off(Off::Away("the swarm service does not answer".into()))] {
+            assert_eq!(held_by_the_swarm(Some(&standing), "apply"), None, "{standing:?}");
+        }
+        assert_eq!(held_by_the_swarm(None, "apply"), None, "no swarm on this brain");
+    }
 
     #[test]
     fn a_source_is_shown_set_or_reset_and_only_https_or_a_private_http_is_stored() {

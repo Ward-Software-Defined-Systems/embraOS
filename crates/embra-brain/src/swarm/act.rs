@@ -243,6 +243,20 @@ fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool, cards: &[C
 const NOTE_LEAD: &str = embra_tools_core::swarm_page::NOTE_LEAD;
 
 /// Where the swarm stands on this instance, for its operator.
+/// The sentence the service says of an epoch it holds apart, shown to
+/// this length at most.
+const HELD_APART_SHOWN: usize = 1024;
+
+/// What this instance's build is, as `/swarm` says it: an epoch's machines
+/// all run one build (`embra_swarm::builds`).
+fn build_words(build: &str) -> String {
+    if build.is_empty() {
+        "It does not know its own build (its release stamp did not read): it forms and joins no epoch.".to_string()
+    } else {
+        format!("It runs build {}: an epoch's machines all run one build.", shown(build, embra_swarm::builds::BUILD_MAX_BYTES))
+    }
+}
+
 pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
     const WHAT: &str = "embraOS-Epoch-Swarm (experimental)";
     let standing = hub.standing();
@@ -257,8 +271,9 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
             .with_view(|view| {
                 let heard = view.peers.len();
                 let mut text = format!(
-                    "{WHAT} is on. This instance is called {} to the others and is in no epoch. {heard} other {} heard on the network (/swarm peers).",
+                    "{WHAT} is on. This instance is called {} to the others and is in no epoch. {} {heard} other {} heard on the network (/swarm peers).",
                     shown(&view.this.name, 64),
+                    build_words(&view.this.build),
                     if heard == 1 { "instance is" } else { "instances are" }
                 );
                 if view.this.open {
@@ -278,6 +293,12 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                     text.push_str(&format!(
                         "\nThe epoch {epoch} this instance's session goes on in is not on this machine any more: its swarm directory was lost. A member of the epoch hands it back once this machine has been unheard for five minutes, and this instance reads its own log back from the members before it takes part again. /swarm dismiss lets it go."
                     ));
+                }
+                // The service's own sentence: why the epoch it holds is not
+                // taken up, and what takes it up or puts it away.
+                if let Some(why) = hub.held_apart() {
+                    text.push('\n');
+                    text.push_str(&shown(&why, HELD_APART_SHOWN));
                 }
                 text
             })
@@ -415,15 +436,20 @@ fn peers_text(deps: &Deps) -> String {
     } else {
         text.push_str("Heard on the network (what an instance says of itself is its claim until it is paired):");
         for peer in &found {
-            let mut words = Vec::new();
+            let mut words: Vec<String> = Vec::new();
+            // An epoch's machines all run one build: a machine heard on
+            // another is named for no epoch formed here.
+            if peer.other_build {
+                words.push(format!("runs {}: named for no epoch here", embra_swarm::builds::said(&shown(&peer.build, embra_swarm::builds::BUILD_MAX_BYTES))));
+            }
             if peer.open {
-                words.push("takes an invitation now");
+                words.push("takes an invitation now".to_string());
             }
             if peer.busy {
-                words.push("in an epoch");
+                words.push("in an epoch".to_string());
             }
             if peer.known {
-                words.push("paired with this one before");
+                words.push("paired with this one before".to_string());
             }
             text.push_str(&format!(
                 "\n- {}  {}  {}{}",
@@ -452,7 +478,7 @@ fn charter_text(hub: &Hub) -> String {
         Ok(view) => {
             let names: Vec<String> = view.members.iter().map(|name| shown(name, 64)).collect();
             format!(
-                "Epoch \"{}\" ({})\nGoal: {}\nLeader: {}\nMembers, in the order the lead passes in: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nThis instance: {}\nCharter sha256: {}\n{}",
+                "Epoch \"{}\" ({})\nGoal: {}\nLeader: {}\nMembers, in the order the lead passes in: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nThis instance: {}\nCharter sha256: {}\n{}\n{}",
                 shown(&view.name, 64),
                 view.epoch,
                 shown(&view.goal, super::texts::WHOLE_GOAL),
@@ -461,10 +487,21 @@ fn charter_text(hub: &Hub) -> String {
                 view.bound,
                 shown(view.name_of(me), 64),
                 view.sha256,
+                charter_build(&view.build),
                 frame_lines(&view.frame)
             )
         }
         Err(why) => format!("The charter does not read: {}", sentence(&why)),
+    }
+}
+
+/// The build a charter names, as `/swarm charter` says it: every member
+/// runs it.
+fn charter_build(build: &str) -> String {
+    if build.is_empty() {
+        "Build: none named (a release before builds were compared formed it: no machine that knows its own build takes it up)".to_string()
+    } else {
+        format!("Build: {}, which every member runs", shown(build, embra_swarm::builds::BUILD_MAX_BYTES))
     }
 }
 
@@ -972,7 +1009,7 @@ mod tests {
             let standing = hub.standing();
             let invites = hub.invites();
             let lost = hub.lost();
-            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites, kept: None, lost: lost.as_deref(), reading: hub.reading() };
+            let facts = Facts { standing: &standing, sealed: true, paused_here: hub.paused_here(), settings, invites: &invites, kept: None, lost: lost.as_deref(), reading: hub.reading(), held_apart: hub.held_apart().is_some() };
             match plan(&action, &facts) {
                 Ok(planned) => carry_out(planned, action.word(), &Deps { hub, db: &self.db, paths: &self.paths }).await.0,
                 Err(reply) => Done::Said(reply),
@@ -997,9 +1034,48 @@ mod tests {
         let hub = Hub::new();
         let link = FakeLink::new(0);
         hub.up(link.clone());
-        let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), ..Default::default() };
+        let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), build: BUILD.into(), ..Default::default() };
         hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 1, phase: wire::Phase::Idle as i32, this: Some(this), can: vec!["form".into(), "open".into()], ..Default::default() })) });
         (hub, link)
+    }
+
+    /// The build the tests' instance runs: made up.
+    const BUILD: &str = "0.36.0-phase2 0a1b2c3d4e";
+
+    /// An epoch's machines all run one build (`embra_swarm::builds`):
+    /// `/swarm` says this instance's, `/swarm peers` marks a machine heard
+    /// on another as named for no epoch here, and an epoch the service holds
+    /// apart (it was formed under another build) is said in the service's
+    /// words, with `/swarm dismiss` putting it away. An instance whose
+    /// service knows no build says so.
+    #[tokio::test]
+    async fn this_instances_build_is_said_and_a_machine_of_another_is_marked() {
+        let rig = Rig::new("builds").await;
+        let (hub, link) = idle_hub();
+        let later = wire::FoundPeer { build: "0.37.0-phase2 ffffffffff".into(), other_build: true, ..peer(10, "cirrus", 14) };
+        let same = wire::FoundPeer { build: BUILD.into(), ..peer(7, "boreas", 11) };
+        for (seq, found) in [(2, same), (3, later)] {
+            hub.told(event(seq, Change::Peer(found)));
+        }
+        let idle = rig.run(&hub, "").await.text;
+        assert!(idle.contains(&format!("is in no epoch. It runs build {BUILD}: an epoch's machines all run one build. 2 other instances")), "{idle}");
+        let peers = rig.run(&hub, "peers").await.text;
+        assert!(peers.contains("\n- cirrus  0a0a0a0a  192.0.2.14  (runs build 0.37.0-phase2 ffffffffff: named for no epoch here; takes an invitation now)"), "{peers}");
+        assert!(peers.contains("\n- boreas  07070707  192.0.2.11  (takes an invitation now)"), "a machine of this build is not marked: {peers}");
+
+        let held = embra_swarm::builds::held_apart(BUILD, "0.37.0-phase2 ffffffffff");
+        let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), build: "0.37.0-phase2 ffffffffff".into(), not_taken_up: held.clone(), ..Default::default() };
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 9, phase: wire::Phase::Idle as i32, this: Some(this), ..Default::default() })) });
+        let idle = rig.run(&hub, "").await.text;
+        assert!(idle.ends_with(&format!("\n{held}")), "{idle}");
+        rig.run(&hub, "dismiss").await;
+        let controls = link.controls.lock().unwrap().clone();
+        assert!(controls.iter().any(|asked| asked.control == Some(Control::Dismiss(true))), "{controls:?}");
+
+        let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), ..Default::default() };
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 10, phase: wire::Phase::Idle as i32, this: Some(this), ..Default::default() })) });
+        assert!(rig.run(&hub, "").await.text.contains("It does not know its own build (its release stamp did not read): it forms and joins no epoch."));
+        assert_eq!(embra_tools_core::swarm::BUILD_MAX, embra_swarm::builds::BUILD_MAX_BYTES, "the page holds a build to the protocol's own bound");
     }
 
     fn peer(id: u8, name: &str, last: u8) -> wire::FoundPeer {
@@ -1100,7 +1176,7 @@ mod tests {
             hub.told(event(seq, Change::Peer(found)));
         }
         let idle = rig.run(&hub, "").await.text;
-        assert!(idle.starts_with("embraOS-Epoch-Swarm (experimental) is on. This instance is called atlas to the others and is in no epoch. 3 other instances are heard on the network (/swarm peers)."), "{idle}");
+        assert!(idle.starts_with(&format!("embraOS-Epoch-Swarm (experimental) is on. This instance is called atlas to the others and is in no epoch. It runs build {BUILD}: an epoch's machines all run one build. 3 other instances are heard on the network (/swarm peers).")), "{idle}");
         let peers = rig.run(&hub, "peers").await.text;
         assert!(peers.contains("\n- boreas  07070707  192.0.2.11  (takes an invitation now)") && peers.contains("\n- Embra  09090909  192.0.2.13"), "{peers}");
 
@@ -1240,6 +1316,7 @@ mod tests {
             frame: Some(wire::Frame::default()),
             formed_wall_ms: 0,
             sealed_as_a_set: true,
+            build: "0.36.0-phase2 0a1b2c3d4e".into(),
         };
         let mut snapshot = running(1);
         snapshot.seq = 60;
@@ -1332,6 +1409,7 @@ mod tests {
             frame: Some(wire::Frame::default()),
             formed_wall_ms: 0,
             sealed_as_a_set: true,
+            build: "0.36.0-phase2 0a1b2c3d4e".into(),
         };
         let mut snapshot = running(1);
         snapshot.seq = 60;
@@ -1340,6 +1418,7 @@ mod tests {
         hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) });
         let shown = rig.run(&hub, "charter").await.text;
         assert!(shown.starts_with("Epoch \"survey\" (3f9a1c2e77b0)\nGoal: Map the three archives.\nLeader: atlas\nMembers, in the order the lead passes in: atlas, boreas, cirrus\nBound: 20 swarm turns an hour for each instance; work past it waits\nThis instance: boreas\nCharter sha256: "), "{shown}");
+        assert!(shown.contains("\nBuild: 0.36.0-phase2 0a1b2c3d4e, which every member runs\nFrame, version 0: "), "the build every member runs: {shown}");
         assert!(shown.ends_with("\nFrame, version 0: no shared term and no kind of message beyond the built-in ones."), "{shown}");
         assert_eq!(rig.run(&hub, "frame").await.text, "Frame, version 2:\n- term K7: The seventh archive.\n- kind challenge (from anyone; answered; at most 2048 bytes): A member disputes a finding.");
         let off = Hub::new();

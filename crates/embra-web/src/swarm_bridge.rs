@@ -17,7 +17,7 @@ use embra_boot::net::{Card, LinkLocal};
 use embra_boot::net_lease::Lease;
 use embra_common::proto::swarm as wire;
 use embra_tools_core::swarm::{
-    Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, InviteStanding, Invitation, LedgerLine, LedgerStand, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot, VERDICT_REASON_MAX,
+    BUILD_MAX, Doing, End, Epoch, FrameKind, FrameTerm, FrameView, GOAL_MAX, CHARTER_MAX, HELD_APART_MAX, InviteStanding, Invitation, LedgerLine, LedgerStand, Link, MEANING_MAX, Member, NAME_MAX, PREVIEW_MAX, Peer, PeerStanding, Phase, REASON_MAX, Role, SOUL_LINE_MAX, Snapshot, VERDICT_REASON_MAX,
     SwarmMsg, TERM_MAX, Text, This, VerdictView, VerdictWord, WireRow, kind_number, shown, shown_block, shown_name, tasks_of,
 };
 use prost::Message as _;
@@ -132,6 +132,10 @@ fn this(this: Option<wire::ThisMachine>, here: &Here) -> This {
         lost: epoch_id(&this.lost_epoch),
         judgment: verdict(this.judgment.map(|judgment| *judgment)).map(Box::new),
         forming_since_ms: this.forming_since_ms,
+        build: shown(&this.build, BUILD_MAX).text,
+        // The service's own sentence: why the epoch it holds is not taken
+        // up, and what takes it up or puts it away.
+        not_taken_up: shown(&this.not_taken_up, HELD_APART_MAX),
     }
 }
 
@@ -142,9 +146,12 @@ fn peer(found: wire::FoundPeer, cards: &[Card]) -> Peer {
         address: address(found.reach.as_ref(), cards),
         release: shown_name(&found.release),
         // One word, the one that decides what an invitation needs: a
-        // machine in an epoch takes none, a known one needs no code, an
-        // open one takes one with a code.
-        standing: if found.busy {
+        // machine of another build is named for no epoch here (an epoch's
+        // machines all run one build), one in an epoch takes none, a known
+        // one needs no code, an open one takes one with a code.
+        standing: if found.other_build {
+            PeerStanding::OtherBuild
+        } else if found.busy {
             PeerStanding::Busy
         } else if found.known {
             PeerStanding::Known
@@ -154,6 +161,7 @@ fn peer(found: wire::FoundPeer, cards: &[Card]) -> Peer {
             PeerStanding::Found
         },
         seen_ms: found.seen_ms,
+        build: shown(&found.build, BUILD_MAX).text,
     }
 }
 
@@ -491,6 +499,7 @@ pub(crate) mod tests {
             }),
             formed_wall_ms: 1_784_505_000_000,
             sealed_as_a_set: true,
+            build: "0.36.0-phase2 0a1b2c3d4e".into(),
         }
     }
 
@@ -523,8 +532,26 @@ pub(crate) mod tests {
             seq: 41,
             now_ms: 1_784_505_600_000,
             phase: wire::Phase::Running as i32,
-            this: Some(wire::ThisMachine { id: vec![0xa0; 32], name: "Embra".into(), role: wire::Role::Leader as i32, member: 0, open: false, held: false, promised: 0, release: "0.33.0".into(), link_port: 3347, lost_epoch: Vec::new(), judgment: None, forming_since_ms: 0 }),
-            peers: vec![wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500 }],
+            this: Some(wire::ThisMachine {
+                id: vec![0xa0; 32],
+                name: "Embra".into(),
+                role: wire::Role::Leader as i32,
+                member: 0,
+                open: false,
+                held: false,
+                promised: 0,
+                release: "0.33.0".into(),
+                link_port: 3347,
+                lost_epoch: Vec::new(),
+                judgment: None,
+                forming_since_ms: 0,
+                build: "0.36.0-phase2 0a1b2c3d4e".into(),
+                not_taken_up: String::new(),
+            }),
+            peers: vec![
+                wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500, build: "0.36.0-phase2 0a1b2c3d4e".into(), other_build: false },
+                wire::FoundPeer { id: vec![0xe5; 32], name: "Echo".into(), reach: v4([192, 0, 2, 115], 3347), release: "0.33.0".into(), open: true, busy: false, known: true, seen_ms: 1_784_505_599_400, build: "0.37.0-phase2 ffffffffff".into(), other_build: true },
+            ],
             epoch: Some(wire::EpochInfo {
                 id: charter.epoch_id.clone(),
                 name: "atlas".into(),
@@ -601,8 +628,33 @@ pub(crate) mod tests {
     fn a_snapshot_of_the_service_is_the_pages_snapshot() {
         let page = snapshot_of(running());
         assert_eq!((page.seq, page.now_ms, page.phase), (41, 1_784_505_600_000, Phase::Running));
-        assert_eq!(page.this, This { id: "a0".repeat(32), name: "Embra".into(), address: "192.0.2.110".into(), release: "0.33.0".into(), role: Role::Leader, n: 0, open: false, held: false, lost: String::new(), judgment: None, forming_since_ms: 0 });
-        assert_eq!(page.peers, [Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500 }]);
+        assert_eq!(
+            page.this,
+            This {
+                id: "a0".repeat(32),
+                name: "Embra".into(),
+                address: "192.0.2.110".into(),
+                release: "0.33.0".into(),
+                role: Role::Leader,
+                n: 0,
+                open: false,
+                held: false,
+                lost: String::new(),
+                judgment: None,
+                forming_since_ms: 0,
+                build: "0.36.0-phase2 0a1b2c3d4e".into(),
+                not_taken_up: Text::default(),
+            }
+        );
+        // A machine of another build is that before it is anything else:
+        // named for no epoch here.
+        assert_eq!(
+            page.peers,
+            [
+                Peer { id: "d4".repeat(32), name: "Delta".into(), address: "192.0.2.114".into(), release: "0.33.0".into(), standing: PeerStanding::Open, seen_ms: 1_784_505_599_500, build: "0.36.0-phase2 0a1b2c3d4e".into() },
+                Peer { id: "e5".repeat(32), name: "Echo".into(), address: "192.0.2.115".into(), release: "0.33.0".into(), standing: PeerStanding::OtherBuild, seen_ms: 1_784_505_599_400, build: "0.37.0-phase2 ffffffffff".into() },
+            ]
+        );
         let epoch = page.epoch.as_ref().unwrap();
         assert_eq!((epoch.id.as_str(), epoch.name.as_str(), epoch.leader, epoch.order.as_slice(), epoch.term, epoch.bound), ("3f9a1c2e77b0", "atlas", 0, &[0, 1, 2][..], 1, 12));
         assert_eq!(epoch.goal.text, "Map the three archives\nand say where they disagree.", "a goal keeps its lines");

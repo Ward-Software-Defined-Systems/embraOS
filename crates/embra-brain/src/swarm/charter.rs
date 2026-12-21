@@ -32,6 +32,9 @@ pub(crate) struct CharterView {
     /// Swarm turns an hour, for each instance.
     pub bound: u32,
     pub frame: Frame,
+    /// The build every member runs (`embra_swarm::builds`); empty in a
+    /// charter a release before builds were compared formed.
+    pub build: String,
 }
 
 impl CharterView {
@@ -57,6 +60,7 @@ impl CharterView {
             order: charter.order,
             bound: charter.turn_bound,
             frame: charter.frame.unwrap_or_default(),
+            build: charter.build,
         })
     }
 
@@ -131,6 +135,7 @@ mod tests {
             frame: Some(Frame { version: 0, terms: vec![FrameTerm { term: "K7".into(), meaning: "The seventh archive.".into(), by: 0 }], kinds: Vec::new() }),
             formed_wall_ms: 1_800_000_000_000,
             sealed_as_a_set: true,
+            build: "0.36.0-phase2 0a1b2c3d4e".into(),
         }
     }
 

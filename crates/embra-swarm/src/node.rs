@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use prost::Message as _;
 
+use crate::builds;
 use crate::chain::{LeafKey, Trust, voucher_message};
 use crate::charter::Sealed;
 use crate::crypto::{BusKey, Entropy};
@@ -343,6 +344,11 @@ pub struct Node {
     /// where they are not the ones the node runs under yet
     /// ([`Self::brain_is`]).
     said: Option<(String, Vec<u8>)>,
+    /// Why the epoch the store holds was not taken up at this start
+    /// ([`Self::new_or_in_none`]): another build's, or one whose CA key is
+    /// not this machine's. The node is in no epoch and says so until that
+    /// epoch is put away or another is begun here.
+    not_taken_up: Option<String>,
 }
 
 impl Drop for Node {
@@ -457,10 +463,17 @@ impl Node {
             let_go: Vec::new(),
             handed_back_after_ms: HANDED_BACK_AFTER_MS,
             said: None,
+            not_taken_up: None,
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
             let read = Sealed::read_kept(&sealed, node.parts.trust.as_ref()).map_err(|fault| fault.0)?;
+            // An epoch's machines all run one build: a start on another one
+            // takes no part in it (`builds`), and a start on its own build
+            // takes it up again, since nothing of it was written meanwhile.
+            if !builds::same_build(&read.view.charter.build, &node.machine.build) {
+                return Err(builds::held_apart(&read.view.charter.build, &node.machine.build));
+            }
             node.begin(sealed, read, Vec::new(), stored.logs, &stored.acked, stored.taking_back.is_some())?;
             if let Some(run) = &mut node.run {
                 run.taken_back = stored.taking_back;
@@ -567,6 +580,9 @@ impl Node {
         let Some(index) = read.view.index_of(&self.me).filter(|index| read.is_member(*index)) else {
             return Err("this machine is no member of the epoch that is stored here".to_string());
         };
+        // An epoch begun here takes the store's place of the one held
+        // apart, which is put away by it.
+        self.not_taken_up = None;
         let bus = BusKey::from_seed(&self.seed);
         let voucher = self.parts.leaf.sign(&voucher_message(&read.view.epoch, self.start, &bus.public()));
         let key = KeyRecord {
@@ -649,7 +665,7 @@ impl Node {
         }
         let read = Sealed::read(sealed, self.parts.trust.as_ref()).ok()?;
         let id = read.view.epoch.0;
-        if !id.starts_with(&self.named) || self.put_away.contains(id.as_slice()) {
+        if !id.starts_with(&self.named) || self.put_away.contains(id.as_slice()) || !builds::same_build(&read.view.charter.build, &self.machine.build) {
             return None;
         }
         read.view.index_of(&self.me).filter(|me| read.is_member(*me))?;
@@ -709,12 +725,19 @@ impl Node {
     pub fn new_or_in_none(machine: Machine, start: StartId, bus_seed: [u8; 32], parts: impl Fn() -> Parts, stored: Stored, now: Time, wall_ms: u64) -> Result<Made, String> {
         let mut held = stored.put_away.clone();
         let stored_epoch = stored.sealed.as_ref().and_then(|sealed| <crate::proto::Charter as prost::Message>::decode(sealed.charter.as_slice()).ok()).map(|charter| charter.epoch_id);
+        let had_an_epoch = stored.sealed.is_some();
         if let Some(id) = stored_epoch.filter(|id| id.len() == 16 && !held.contains(id)) {
             held.push(id);
         }
         match Self::new(machine.clone(), start, bus_seed, parts(), stored, now, wall_ms) {
             Ok((node, outs)) => Ok(Made { node, outs, not_taken_up: None }),
-            Err(why) => Self::new(machine, start, bus_seed, parts(), Stored { put_away: held, ..Stored::default() }, now, wall_ms).map(|(node, outs)| Made { node, outs, not_taken_up: Some(why) }),
+            Err(why) => Self::new(machine, start, bus_seed, parts(), Stored { put_away: held, ..Stored::default() }, now, wall_ms).map(|(mut node, outs)| {
+                // Said to the operator, not only logged: the epoch is still
+                // on the disk, and what takes it up or puts it away is the
+                // operator's to know.
+                node.not_taken_up = had_an_epoch.then(|| why.clone());
+                Made { node, outs, not_taken_up: Some(why) }
+            }),
         }
     }
 
@@ -838,6 +861,8 @@ impl Node {
                         busy: found.busy,
                         known: self.lobby.knows(&found.fp),
                         seen_ms: wall_ms,
+                        other_build: self.other_build(&found.build),
+                        build: found.build,
                     };
                     self.watch(wall_ms, Change::Peer(peer), out);
                 }
@@ -1429,6 +1454,14 @@ impl Node {
                     Err("the epoch has not ended: leave it, or void it".to_string())
                 }
             }
+            (Control::Dismiss(_), None) if self.not_taken_up.is_some() => {
+                // The epoch held apart is put away: its id is among the
+                // epochs put away already, and the store names it its
+                // epoch no longer, so no start takes it up again.
+                self.not_taken_up = None;
+                out.push(Do::Closed);
+                Ok(("The epoch this machine held apart is put away: no start takes it up again.".to_string(), None))
+            }
             (Control::Dismiss(_), None) if lost => {
                 self.let_go.clone_from(&self.named);
                 Ok(("The epoch is let go: nothing of it is held here, and it is taken back from no member.".to_string(), None))
@@ -1515,7 +1548,16 @@ impl Node {
             lost_epoch: self.lost_epoch().map(<[u8]>::to_vec).unwrap_or_default(),
             judgment: self.lobby.judgment().map(Box::new),
             forming_since_ms: self.brain.map_or(0, |report| report.forming_since_ms),
+            build: self.machine.build.clone(),
+            not_taken_up: if self.run.is_none() { self.not_taken_up.clone().unwrap_or_default() } else { String::new() },
         }
+    }
+
+    /// Whether a machine heard says another build than this machine's:
+    /// it is named for no epoch formed here. A machine that does not know
+    /// its own build marks none, and forms nothing (`builds::UNKNOWN`).
+    fn other_build(&self, build: &str) -> bool {
+        !self.machine.build.is_empty() && !builds::same_build(build, &self.machine.build)
     }
 
     fn epoch_info(&self) -> Option<EpochInfo> {
@@ -1846,6 +1888,8 @@ impl Node {
                 busy: found.busy,
                 known: self.lobby.knows(&found.fp),
                 seen_ms: wall_ms.saturating_sub(now.since(found.seen)),
+                build: found.build.clone(),
+                other_build: self.other_build(&found.build),
             })
             .collect();
         let (frame, wire, wire_dropped) = match &self.run {
@@ -1990,7 +2034,7 @@ mod tests {
 
     impl Town {
         fn node_of(machine: usize, identity: usize, start: u64, disk: &Disk) -> (Node, Vec<Do>) {
-            let me = Machine { instance: NAMES[identity].to_string(), ca_certificate: fake::ca(NAMES[identity]), soul_sha256: vec![identity as u8 + 7; 32], release: "0.33.0".to_string(), link_port: 3347 };
+            let me = Machine { instance: NAMES[identity].to_string(), ca_certificate: fake::ca(NAMES[identity]), soul_sha256: vec![identity as u8 + 7; 32], release: "0.33.0".to_string(), build: crate::builds::TEST_BUILD.to_string(), link_port: 3347 };
             let mut stream = machine as u64 * 1_000 + start * 10;
             let parts = Parts {
                 trust: Arc::new(FakeTrust),
@@ -3977,7 +4021,7 @@ mod tests {
         let epoch = Sealed::read(&sealed, &FakeTrust).unwrap().view.epoch.0.to_vec();
         let earlier = vec![0x5a; 16];
         // The machine that was the member, under another CA key.
-        let me = Machine { instance: NAMES[3].to_string(), ca_certificate: fake::ca(NAMES[3]), soul_sha256: vec![10; 32], release: "0.33.0".to_string(), link_port: 3347 };
+        let me = Machine { instance: NAMES[3].to_string(), ca_certificate: fake::ca(NAMES[3]), soul_sha256: vec![10; 32], release: "0.33.0".to_string(), build: crate::builds::TEST_BUILD.to_string(), link_port: 3347 };
         let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[3], 9))), entropy: Box::new(|| Box::new(Rng(77))), ledger: false };
         let stored = || Stored { sealed: Some(sealed.clone()), logs: town.disks[1].logs.clone(), put_away: vec![earlier.clone()], ..Stored::default() };
         assert!(Node::new(me.clone(), StartId(9), [9; 32], parts(), stored(), Time(0), WALL0).is_err(), "the stored epoch is not this machine's");
@@ -3989,7 +4033,7 @@ mod tests {
             assert!(node.put_away.contains(id) && node.lobby.was_held(id), "held, and not begun again: {id:?}");
         }
         // An epoch that is taken up is held as before, and nothing is added.
-        let member = Machine { instance: NAMES[1].to_string(), ca_certificate: fake::ca(NAMES[1]), soul_sha256: vec![8; 32], release: "0.33.0".to_string(), link_port: 3347 };
+        let member = Machine { instance: NAMES[1].to_string(), ca_certificate: fake::ca(NAMES[1]), soul_sha256: vec![8; 32], release: "0.33.0".to_string(), build: crate::builds::TEST_BUILD.to_string(), link_port: 3347 };
         let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[1], 9))), entropy: Box::new(|| Box::new(Rng(78))), ledger: false };
         let Made { node, not_taken_up: why, .. } = Node::new_or_in_none(member, StartId(9), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
         assert!(why.is_none() && node.run.is_some());
@@ -3997,6 +4041,54 @@ mod tests {
         // A machine whose own CA certificate does not read has no node at all.
         let unread = Machine { ca_certificate: vec![1, 2, 3], ..me };
         assert!(Node::new_or_in_none(unread, StartId(9), [9; 32], parts, Stored::default(), Time(0), WALL0).is_err());
+    }
+
+    /// An epoch's machines all run one build (`builds`). A member that
+    /// starts on another build than its epoch's takes no part in it: it is
+    /// in no epoch, says why on its own line, and writes nothing of it, so
+    /// a start on the epoch's build takes it up again as it was. Its
+    /// operator puts it away with a dismissal: the store names it its epoch
+    /// no longer. A machine that does not know its own build takes up
+    /// nothing, and no machine takes back a charter of another build.
+    #[test]
+    fn a_start_on_another_build_takes_no_part_in_its_epoch_and_a_start_on_its_own_takes_it_up() {
+        let town = Town::formed(2);
+        let sealed = town.disks[1].sealed.clone().unwrap();
+        let read = Sealed::read(&sealed, &FakeTrust).unwrap();
+        let epoch = read.view.epoch.0.to_vec();
+        let member = |build: &str| Machine { instance: NAMES[1].to_string(), ca_certificate: fake::ca(NAMES[1]), soul_sha256: vec![8; 32], release: "0.33.0".to_string(), build: build.to_string(), link_port: 3347 };
+        let parts = || Parts { trust: Arc::new(FakeTrust), leaf: Arc::new(FakeLeaf(fake::leaf(NAMES[1], 9))), entropy: Box::new(|| Box::new(Rng(78))), ledger: false };
+        let stored = || Stored { sealed: Some(sealed.clone()), logs: town.disks[1].logs.clone(), ..Stored::default() };
+        let later = "0.37.0-phase2 ffffffffff";
+        let Made { mut node, outs, not_taken_up: why } = Node::new_or_in_none(member(later), StartId(9), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
+        let held = builds::held_apart(builds::TEST_BUILD, later);
+        assert_eq!(why.as_deref(), Some(held.as_str()));
+        assert!(node.run.is_none() && node.put_away.contains(&epoch), "in no epoch, and the epoch is held apart");
+        assert!(!outs.iter().any(|done| matches!(done, Do::Persist { .. } | Do::Seal(_) | Do::SealAgain { .. } | Do::Closed | Do::Settled { .. })), "nothing of it is written: {outs:?}");
+        let this = node.snapshot(Time(0), WALL0).this.unwrap();
+        assert_eq!((this.build.as_str(), this.not_taken_up.as_str()), (later, held.as_str()), "its operator is told");
+        // A start on the epoch's build takes it up again.
+        let Made { node: again, not_taken_up: why, .. } = Node::new_or_in_none(member(builds::TEST_BUILD), StartId(10), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
+        assert!(why.is_none() && again.run.is_some());
+        assert!(again.snapshot(Time(0), WALL0).this.unwrap().not_taken_up.is_empty());
+        // A machine that does not know its own build takes up nothing.
+        let Made { node: unknown, not_taken_up: why, .. } = Node::new_or_in_none(member(""), StartId(11), [9; 32], parts, stored(), Time(0), WALL0).ok().unwrap();
+        assert!(unknown.run.is_none() && why.is_some_and(|why| why.contains(builds::UNKNOWN)));
+        // Its operator puts it away.
+        let mut outs = Vec::new();
+        let (said, _) = node.control(Time(1), WALL0, ControlRequest { control: Some(Control::Dismiss(true)) }, &mut outs).unwrap();
+        assert_eq!(said, "The epoch this machine held apart is put away: no start takes it up again.");
+        assert!(outs.iter().any(|done| matches!(done, Do::Closed)), "the store names it its epoch no longer");
+        assert!(node.snapshot(Time(1), WALL0).this.unwrap().not_taken_up.is_empty());
+        assert!(node.control(Time(2), WALL0, ControlRequest { control: Some(Control::Dismiss(true)) }, &mut Vec::new()).is_err(), "nothing is left to put away");
+        // A machine whose swarm directory was lost takes back no charter of
+        // another build, and one of its own build as before.
+        let leader = read.view.fps[0];
+        for (build, taken) in [(later, false), (builds::TEST_BUILD, true)] {
+            let (mut lost, _) = Node::new(member(build), StartId(12), [9; 32], parts(), Stored::default(), Time(0), WALL0).unwrap();
+            lost.named = epoch[..6].to_vec();
+            assert_eq!(lost.taken_back_from(&leader, &sealed).is_some(), taken, "{build}");
+        }
     }
 
     /// The sealed charter names the members, the goal and what each soul

@@ -78,7 +78,7 @@ impl Desk<'_> {
             _ => None,
         };
         let (lost, reading) = (hub.lost(), hub.reading());
-        let facts = Facts { standing: &standing, sealed, paused_here: hub.paused_here(), settings: &settings, invites: &invites, kept: kept.as_ref(), lost: lost.as_deref(), reading };
+        let facts = Facts { standing: &standing, sealed, paused_here: hub.paused_here(), settings: &settings, invites: &invites, kept: kept.as_ref(), lost: lost.as_deref(), reading, held_apart: hub.held_apart().is_some() };
         let planned = match command::plan(action, &facts) {
             Ok(planned) => planned,
             Err(reply) => return reply,
@@ -89,10 +89,13 @@ impl Desk<'_> {
         // so; one lost here, or put away while its log was read back, is
         // lost. A dismissal is the operator's `/swarm dismiss` that the
         // service took, and the one `/swarm form` and `/swarm open` make by
-        // themselves before their own step.
+        // themselves before their own step. An epoch the service holds apart
+        // (it was formed under another build than this machine runs) is put
+        // away with the session that goes on in it.
         let held = match (&lost, standing.place()) {
             (Some(epoch), _) => Some((epoch.clone(), End::Lost)),
             (None, Some(place)) => Some((place.epoch.clone(), if reading { End::Lost } else { End::PutAway })),
+            (None, None) if hub.held_apart().is_some() => hub.open().map(|epoch| (epoch, End::PutAway)),
             _ => None,
         };
         let deps = Deps { hub, db, paths };
@@ -4782,6 +4785,15 @@ mod tests {
         wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 70, phase: wire::Phase::Idle as i32, this: Some(this), ..Default::default() })) }
     }
 
+    /// The service is in no epoch and holds the one it stored apart, of
+    /// another build than this machine runs now (`held`); or nothing once
+    /// that epoch is put away.
+    fn held_apart(me: u32, held: bool) -> wire::BrainDown {
+        let not_taken_up = if held { embra_swarm::builds::held_apart("0.36.0-phase2 0a1b2c3d4e", "0.37.0-phase2 ffffffffff") } else { String::new() };
+        let this = wire::ThisMachine { name: ["atlas", "boreas", "cirrus"][me as usize].into(), not_taken_up, ..Default::default() };
+        wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 71, phase: wire::Phase::Idle as i32, this: Some(this), ..Default::default() })) }
+    }
+
     /// The service took the epoch back from its leader, and reads its own
     /// log back until `whole`.
     fn taken(me: u32, whole: bool) -> wire::BrainDown {
@@ -4874,6 +4886,30 @@ mod tests {
             "{}",
             record.1
         );
+        assert_eq!(runner.step().await, Next::Wait, "once");
+    }
+
+    /// An epoch the service holds apart (it was formed under another build
+    /// than this machine runs now) that its operator puts away is put away
+    /// on the brain's side too: its session is closed as put away, with no
+    /// closing turn, the consoles are back in the session they came from,
+    /// and the brain names no open epoch any more.
+    #[tokio::test]
+    async fn an_epoch_held_apart_is_put_away_on_the_brains_side_too() {
+        let (brain, model) = Brain::scripted(1).await;
+        brain.settle().await;
+        let mut runner = brain.runner();
+        brain.hub.told(held_apart(1, true));
+        brain.settle().await;
+        assert!(!brain.swarm("dismiss").await.refused);
+        brain.hub.told(held_apart(1, false));
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(model.asked().await.is_empty(), "no closing turn");
+        assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+        assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("put away"));
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        assert_eq!(brain.hub.open(), None);
         assert_eq!(runner.step().await, Next::Wait, "once");
     }
 

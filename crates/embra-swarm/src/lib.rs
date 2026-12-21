@@ -10,6 +10,7 @@
 //!
 //! The wire's messages are `embra_common::proto::swarm` (`proto/swarm.proto`).
 
+pub mod builds;
 pub mod chain;
 pub mod charter;
 pub mod crypto;

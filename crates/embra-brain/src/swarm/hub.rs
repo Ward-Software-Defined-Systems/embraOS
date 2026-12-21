@@ -492,6 +492,16 @@ impl Hub {
         (view.phase == wire::Phase::Idle && named).then(|| open.clone())
     }
 
+    /// Why the epoch the service holds was not taken up at its start (it is
+    /// of another build than this machine's, or its CA key is not this
+    /// machine's): the service is in no epoch and holds that one apart
+    /// until it is put away (`/swarm dismiss`) or another is begun here.
+    pub(crate) fn held_apart(&self) -> Option<String> {
+        let inner = self.lock();
+        let view = inner.view.as_ref()?;
+        (view.phase == wire::Phase::Idle && !view.this.not_taken_up.is_empty()).then(|| view.this.not_taken_up.clone())
+    }
+
     /// The epoch the service took back after its swarm directory was lost:
     /// the name of the member that handed it, and whether the own log is
     /// read back yet.

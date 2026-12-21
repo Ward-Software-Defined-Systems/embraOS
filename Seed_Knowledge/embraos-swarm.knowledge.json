@@ -159,7 +159,7 @@
       "title": "Take the operator through forming an epoch",
       "description": "The operator's commands, in order, from switching the swarm on to the epoch's start. The operator types each: no tool runs one.",
       "steps": [
-        "On every instance that is to take part: /swarm on. /swarm peers then lists the instances heard on the network segment; one on another segment is named by its address.",
+        "On every instance that is to take part: /swarm on. Every one runs one build, the same image's version and commit: /swarm says this instance's, and /swarm peers marks one of another build, which is named for no epoch. /swarm peers lists the instances heard on the network segment; one on another segment is named by its address.",
         "On each instance that is to be invited: /swarm open, which takes an invitation for five minutes. Between two machines that were paired before it is not needed.",
         "On the instance that is to lead: /swarm bound <n>, the swarm turns an hour each instance runs. The number is the operator's, and the OS suggests none.",
         "There too: /swarm invite <machine> … in the order the lead should pass in (/swarm order <machine> … puts them in another), then /swarm form <name> <goal>. The intelligence drafts the frame in one turn, and the machines are called.",
@@ -169,7 +169,7 @@
       ],
       "outcomes": {
         "success": "The epoch runs: /swarm names its members, and the leader's first swarm turn asks each for its part.",
-        "failure": "A machine that is not found (another segment, the swarm off there, a network that passes no multicast: invite it by address), codes that differ (reject, and look at what stands between the machines), or a soul that refuses the charter: that instance does not join, and no command changes that."
+        "failure": "A machine that is not found (another segment, the swarm off there, a network that passes no multicast: invite it by address), a machine of another build (it refuses the charter: every machine of an epoch runs one build, and one is updated or imaged to the others' build first), codes that differ (reject, and look at what stands between the machines), or a soul that refuses the charter: that instance does not join, and no command changes that."
       },
       "tags": ["swarm", "operator", "workflow", "epoch"]
     }

@@ -80,6 +80,9 @@ pub(crate) struct Paths {
     /// The ledger's database, which runs beside the service while the
     /// swarm is on.
     pub ledger: LedgerPaths,
+    /// The image's release stamp, whose build the service is told
+    /// (`embra_boot::release`).
+    pub release: PathBuf,
 }
 
 /// The ledger's database (`embra_boot::swarm::LEDGER_*`): the second
@@ -133,6 +136,7 @@ impl Paths {
                 trust_dir: PathBuf::from(embra_common::tls::TOKENS_DIR),
                 trust: embra_common::tls::TRUST_ADDRESS,
             },
+            release: PathBuf::from(embra_boot::release::PATH),
         }
     }
 }
@@ -149,7 +153,10 @@ pub(crate) fn service_id() -> Option<u32> {
 /// ports for the bus and the links, trustd beside it, its directory,
 /// whether the swarm is on, and while mDNS is on the name the machine
 /// answers to, mDNS's port and the consoles it announces: the web console,
-/// and its swarm page while the swarm is on. The links are a listener of
+/// and its swarm page while the swarm is on. While the swarm is on it is
+/// told the image's build, from the release stamp (`--build`): an epoch's
+/// machines all run one build, and a service told none forms, joins and
+/// takes up no epoch. The links are a listener of
 /// the OS that other machines call, beside the web console and the ledger's
 /// database's replication port; the service binds them on every interface
 /// itself.
@@ -177,6 +184,9 @@ pub(crate) fn swarm_args(paths: &Paths, swarm: bool, local: Option<&str>) -> Vec
     }
     if swarm {
         args.extend(ledger_flags(&paths.ledger));
+        if let Ok(release) = embra_boot::Release::read_from(&paths.release) {
+            args.extend(["--build".to_string(), release.swarm_build()]);
+        }
     }
     args
 }
@@ -913,8 +923,10 @@ mod tests {
     fn the_swarm_service_is_told_to_serve_this_machine_on_loopback_alone() {
         let common = ["--grpc", "127.0.0.1:50003", "--link-port", "3347", "--bus-port", "3346", "--trust-addr", "127.0.0.1:50001", "--data-dir", "/embra/data/swarm"];
         let ledger = ["--ledger", "on", "--ledger-addr", "127.0.0.1:8092", "--ledger-key-file", "/run/embra/ledger/api.key", "--ledger-replication-port", "3348"];
+        // The build is the stamp's, told in its own test.
+        let unstamped = Paths { release: PathBuf::from("/nonexistent/embraos-release"), ..Paths::os() };
         let args = |swarm: bool, local: Option<&str>| {
-            let args = swarm_args(&Paths::os(), swarm, local);
+            let args = swarm_args(&unstamped, swarm, local);
             assert_eq!(args[..10], common);
             args[10..].to_vec()
         };
@@ -933,12 +945,37 @@ mod tests {
         // Every flag is the service's own.
         let service = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-swarmd/src/config.rs")).expect("the service's flags");
         let known = service.lines().find(|line| line.trim_start().starts_with("let known = [")).expect("the list of the service's flags");
-        let all = swarm_args(&Paths::os(), true, Some("orrery.local"));
+        let stamped = std::env::temp_dir().join(format!("embrad-stamp-{}", std::process::id()));
+        std::fs::write(&stamped, "VERSION=0.36.0-phase2\nBUILD_ID=0a1b2c3d4e\nARCH=x86_64\nENGINE=fjall\nBUILT=2026-12-21T15:40:00Z\n").unwrap();
+        let all = swarm_args(&Paths { release: stamped.clone(), ..Paths::os() }, true, Some("orrery.local"));
+        let _ = std::fs::remove_file(&stamped);
         let flags: Vec<&String> = all.iter().filter(|word| word.starts_with("--")).collect();
-        assert_eq!(flags.len(), 13, "{flags:?}");
+        assert_eq!(flags.len(), 14, "{flags:?}");
         for flag in flags {
             assert!(known.contains(&format!("\"{flag}\"")), "the service knows no {flag}");
         }
+    }
+
+    /// The service is told the image's build while the swarm is on: the
+    /// version and the commit the release stamp names, with the time of
+    /// the build where no commit names the image whole. An epoch's
+    /// machines all run one build (`embra_swarm::builds`). Off, the service
+    /// answers for mDNS alone and is told none; without a stamp it is told
+    /// none and forms, joins and takes up no epoch.
+    #[test]
+    fn the_swarm_service_is_told_the_images_build_while_the_swarm_is_on() {
+        let dir = std::env::temp_dir().join(format!("embrad-build-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { release: dir.join("embraos-release"), ..Paths::os() };
+        let build = |swarm: bool| swarm_args(&paths, swarm, None).windows(2).find(|pair| pair[0] == "--build").map(|pair| pair[1].clone());
+        assert_eq!(build(true), None, "no stamp, no build");
+        let stamp = |build_id: &str| std::fs::write(&paths.release, format!("VERSION=0.36.0-phase2\nBUILD_ID={build_id}\nARCH=aarch64\nENGINE=rocksdb\nBUILT=2026-12-21T15:40:00Z\n")).unwrap();
+        stamp("0a1b2c3d4e");
+        assert_eq!(build(true).as_deref(), Some("0.36.0-phase2 0a1b2c3d4e"));
+        assert_eq!(build(false), None, "the swarm off: mDNS alone");
+        stamp("0a1b2c3d4e-dirty");
+        assert_eq!(build(true).as_deref(), Some("0.36.0-phase2 0a1b2c3d4e-dirty 2026-12-21T15:40:00Z"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A scratch directory with a stand-in service and the keeper's paths
@@ -987,6 +1024,9 @@ mod tests {
                     trust_dir: dir.join("run/trust"),
                     trust: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
                 },
+                // No stamp is there until a test writes one: the service is
+                // then told no build.
+                release: dir.join("etc/embraos-release"),
             };
             // DATA is there, as on the OS: the keeper makes the service's directory in it.
             std::fs::create_dir_all(dir.join("data")).unwrap();

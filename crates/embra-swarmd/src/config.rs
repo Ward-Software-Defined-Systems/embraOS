@@ -81,6 +81,11 @@ pub struct Config {
     /// The ledger's database, where one runs beside this service
     /// (`--ledger on`: embrad says so while it keeps one).
     pub ledger: Option<crate::ledger::At>,
+    /// The build this machine runs, as embrad read it from the image's
+    /// release stamp (`--build`): an epoch's machines all run one build
+    /// (`embra_swarm::builds`). Empty without the flag: the service then
+    /// forms, joins and takes up no epoch.
+    pub build: String,
 }
 
 impl Config {
@@ -94,7 +99,7 @@ impl Config {
     /// flag without its value, or with one that does not read, is a
     /// configuration error, and the service stops there rather than guess.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I) -> Self {
-        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles", "--ledger", "--ledger-addr", "--ledger-key-file", "--ledger-replication-port"];
+        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles", "--ledger", "--ledger-addr", "--ledger-key-file", "--ledger-replication-port", "--build"];
         let flags = Flags::parse(args.into_iter().skip(1), &known).unwrap_or_else(|e| panic!("{e}"));
         let bus = match flags.value("--bus") {
             None | Some("cards") => BusCards::Leased,
@@ -115,6 +120,8 @@ impl Config {
             }),
             Some(other) => panic!("--ledger is on or off, not {other}"),
         };
+        let build = flags.value("--build").unwrap_or_default().to_string();
+        assert!(embra_swarm::builds::build_ok(&build), "--build is printable text of {} bytes at most, not {build:?}", embra_swarm::builds::BUILD_MAX_BYTES);
         let mdns = flags.value("--mdns-name").map(|name| {
             assert!(embra_boot::names::local_name_ok(name), "--mdns-name is a name under .local, not {name}");
             Mdns {
@@ -137,6 +144,7 @@ impl Config {
             bus_port: flags.value("--bus-port").map_or(swarm::BUS_PORT, |v| v.parse().expect("--bus-port is a port")),
             handed_back_after_ms: embra_swarm::time::HANDED_BACK_AFTER_MS,
             ledger,
+            build,
         }
     }
 }
@@ -165,6 +173,16 @@ mod tests {
         assert_eq!(config.handed_back_after_ms, 300_000, "the protocol's own absence time: no flag changes it");
         assert!(config.swarm && config.mdns.is_none(), "the swarm on, no mDNS");
         assert_eq!(config.ledger, None, "no ledger is kept unless embrad says a database runs for it");
+        assert_eq!(config.build, "", "no build unless embrad read one: the service then forms and joins no epoch");
+    }
+
+    /// The build is embrad's word, read from the release stamp: taken as
+    /// it is said, and refused when it is no build.
+    #[test]
+    fn the_build_is_read_from_its_flag_and_refused_when_it_is_no_build() {
+        assert_eq!(parse(&["--build", "0.36.0-phase2 0a1b2c3d4e"]).build, "0.36.0-phase2 0a1b2c3d4e");
+        assert!(std::panic::catch_unwind(|| parse(&["--build", "0.36.0\n0a1b2c3d4e"])).is_err());
+        assert!(std::panic::catch_unwind(|| parse(&["--build", &"b".repeat(97)])).is_err());
     }
 
     /// The ledger's database is where the contract says, asked with the

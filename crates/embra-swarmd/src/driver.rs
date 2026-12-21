@@ -455,7 +455,7 @@ impl Driver {
             self.hello = None;
             return;
         }
-        let machine = Machine { instance, ca_certificate: leaf.ca_certificate().to_vec(), soul_sha256, release, link_port: self.config.link_port };
+        let machine = Machine { instance, ca_certificate: leaf.ca_certificate().to_vec(), soul_sha256, release, build: self.config.build.clone(), link_port: self.config.link_port };
         let mut start = [0u8; 8];
         let mut seed = [0u8; 32];
         if self.random.fill(&mut start).is_err() || self.random.fill(&mut seed).is_err() {
@@ -516,7 +516,7 @@ impl Driver {
             None => Snapshot {
                 phase: Phase::Starting as i32,
                 now_ms: wall_ms(),
-                this: Some(ThisMachine { link_port: u32::from(self.config.link_port), release: env!("CARGO_PKG_VERSION").to_string(), ..ThisMachine::default() }),
+                this: Some(ThisMachine { link_port: u32::from(self.config.link_port), release: env!("CARGO_PKG_VERSION").to_string(), build: self.config.build.clone(), ..ThisMachine::default() }),
                 note: if self.leaf.is_none() { "waiting for its certificate" } else { "waiting for the brain" }.to_string(),
                 ..Snapshot::default()
             },

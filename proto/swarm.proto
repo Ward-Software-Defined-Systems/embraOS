@@ -41,6 +41,7 @@ message Beacon {
   bytes epoch_tag = 8;          // empty while the instance is in no epoch
   string release = 9;
   bool open = 10;               // its operator opened it to an invitation
+  string build = 11;            // the build it runs (`embra_boot::release::Release::swarm_build`); empty from a release before builds were compared
 }
 
 enum BrainState {
@@ -166,6 +167,8 @@ message Charter {
   Frame frame = 7;              // version 0: the leader's draft
   uint64 formed_wall_ms = 8;
   bool sealed_as_a_set = 9;     // its leader signs the answers it is sealed with (`SealedCharter.set`): sealed with other answers it is none
+  string build = 10;            // the build every member runs: an epoch is formed and run among machines of one build. Empty in a charter a
+                                // release before builds were compared formed: no machine that knows its own build takes it up
 }
 
 enum Verdict {
@@ -200,6 +203,7 @@ message AcceptanceBody {
   bool accepted = 3;
   Clearance clearance = 4;
   KeyRecord key = 5;
+  string build = 6;             // the build the answering machine runs: an acceptance names its charter's
 }
 
 // The leader's word over the answers a charter is sealed with.
@@ -598,6 +602,9 @@ message ThisMachine {
   Clearance judgment = 11;      // where it forms an epoch: its own soul's judgment of the charter, the note
                                 // while its operator decides, then the one its acceptance carries
   uint64 forming_since_ms = 12; // since when its brain forms an epoch and drafts its frame, before this service is handed it; 0: none
+  string build = 13;            // the build it runs; empty when its release stamp did not read (it then forms and joins no epoch)
+  string not_taken_up = 14;     // why the epoch this machine holds is not taken up at this start (another build, a CA key not
+                                // this machine's): it is in no epoch and takes no part in that one; empty for none
 }
 
 // A machine heard on the bus. What it says of itself is a claim.
@@ -610,6 +617,8 @@ message FoundPeer {
   bool busy = 6;                // it is in an epoch
   bool known = 7;               // paired with this machine before
   uint64 seen_ms = 8;           // this machine's clock
+  string build = 9;             // the build its beacon says it runs; empty from a release before builds were compared
+  bool other_build = 10;        // that build is not this machine's: it is named for no epoch formed here
 }
 
 message EpochInfo {

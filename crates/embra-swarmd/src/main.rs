@@ -208,7 +208,7 @@ mod tests {
     use crate::tls::test_support::Ca;
     use embra_swarm::proto::swarm_service_client::SwarmServiceClient;
     use embra_swarm::proto::{
-        AnswerCharter, BrainDown, BrainHello, BrainReport, BrainState, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteWhom, LedgerAnswer, LedgerAsk,
+        AnswerCharter, BrainDown, BrainHello, BrainReport, BrainState, BrainUp, Clearance, ConfirmCode, ControlRequest, Declare, Endpoint, EntryRef, FormEpoch, InviteStanding, InviteWhom, LedgerAnswer, LedgerAsk,
         LedgerQuery, LedgerRecord, LedgerShare, LedgerStand, MemberLink, Outcome, Phase, SendRequest, Snapshot, StatusRequest, Verdict, WatchRequest, brain_down, brain_up, control_request::Control, invite_whom,
         ledger_ask, watch_event, watch_frame,
     };
@@ -216,6 +216,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// The build the tests' services run (`--build`): made up.
+    const BUILD: &str = "0.36.0-phase2 0a1b2c3d4e";
     use tonic::transport::Channel;
 
     /// The longest any step of a test waits: a step that takes this long
@@ -310,6 +313,17 @@ mod tests {
         }
 
         async fn start_whole(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>, bind: IpAddr, ledger: Option<crate::ledger::fake::FakeDb>) -> Self {
+            Self::start_built(dir, name, leaf, link_port, epoch_open, bind, ledger, BUILD).await
+        }
+
+        /// A service of the build `build` (`--build`).
+        async fn start_of_build(dir: PathBuf, name: &str, ca: &Ca, build: &str) -> Self {
+            Self::start_built(dir, name, ca.peer(), 0, Vec::new(), Ipv4Addr::LOCALHOST.into(), None, build).await
+        }
+
+        #[expect(clippy::too_many_arguments, reason = "a test's service is started with each of its parts named")]
+        async fn start_built(dir: PathBuf, name: &str, leaf: crate::tls::Leaf, link_port: u16, epoch_open: Vec<u8>, bind: IpAddr, ledger: Option<crate::ledger::fake::FakeDb>, build: &str) -> Self {
+            let build = build.to_string();
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let leaf = Arc::new(leaf);
             let data_dir = dir.clone();
@@ -348,6 +362,7 @@ mod tests {
                     // A member whose call is refused is handed its charter back after two seconds here.
                     handed_back_after_ms: 2_000,
                     ledger: None,
+                    build,
                 };
                 let inputs = mpsc::channel(1024);
                 let keeper = ledger.map(|db| crate::ledger::spawn(db, LEDGER_PORT, inputs.0.clone(), driver::Input::Ledger));
@@ -1299,6 +1314,49 @@ mod tests {
         machines[0].until("the leader hears it again", |s| s.members[1].link == MemberLink::Up as i32).await;
     }
 
+    /// An epoch's machines all run one build, the one embrad hands each
+    /// service (`--build`, `embra_swarm::builds`). Two services of two
+    /// builds form nothing: the invited one refuses the charter before its
+    /// soul is asked, and the inviter's row says both builds. A member
+    /// whose service starts on another build is in no epoch and says why,
+    /// and is in its epoch again once it starts on the epoch's build.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn services_of_two_builds_form_nothing_and_a_start_on_another_build_takes_no_part() {
+        let later = "0.37.0-phase2 ffffffffff";
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let dir = |name: &str| std::env::temp_dir().join(format!("embra-swarmd-builds-{name}-{}", std::process::id()));
+        let mut machines = vec![Machine::start_of_build(dir("Embra"), "Embra", &cas[0], BUILD).await, Machine::start_of_build(dir("Aspen"), "Aspen", &cas[1], later).await];
+        assert_eq!(machines[1].snapshot().await.this.unwrap().build, later, "the service runs the build it was handed");
+        machines[1].control(Control::Open(true)).await.unwrap();
+        let atlas = FormEpoch { name: "atlas".to_string(), goal: "Map the archives and say where they disagree.".to_string(), bound: 12, frame: None, invite: vec![machines[1].reach()] };
+        machines[0].control(Control::Form(atlas)).await.unwrap();
+        let asked = machines[0].until("a code", |s| s.invitations.first().is_some_and(|row| row.asks_code)).await;
+        let theirs = machines[1].until("the invited machine's code", |s| s.invitations.first().is_some_and(|row| row.asks_code)).await;
+        let inviter = theirs.invitations[0].peer.clone();
+        machines[1].control(Control::Confirm(ConfirmCode { peer: inviter, same: true })).await.unwrap();
+        machines[0].control(Control::Confirm(ConfirmCode { peer: asked.invitations[0].peer.clone(), same: true })).await.unwrap();
+        let refused = embra_swarm::builds::not_this_build(BUILD, later);
+        let mine = format!("this machine runs build {later}");
+        machines[0]
+            .until("the invited machine's row says its build", |s| s.invitations.first().is_some_and(|row| row.standing == InviteStanding::Failed as i32 && row.why.contains(&mine)))
+            .await;
+        let invited = machines[1].until("the invited machine is in nothing, and says why", |s| s.phase == Phase::Idle as i32 && s.note == refused).await;
+        assert!(invited.charter.is_empty(), "no charter was before its soul");
+        drop(machines);
+
+        // A member that starts again on another build takes no part.
+        let mut machines = vec![Machine::start("builds-again", "Embra", &cas[0]).await, Machine::start("builds-again", "Aspen", &cas[1]).await];
+        form(&mut machines).await;
+        let dir = machines.pop().unwrap().stop().await;
+        let mut later_start = Machine::start_of_build(dir, "Aspen", &cas[1], later).await;
+        let held = embra_swarm::builds::held_apart(BUILD, later);
+        let said = later_start.until("in no epoch, saying why", |s| s.phase == Phase::Idle as i32 && s.this.as_ref().is_some_and(|this| this.not_taken_up == held)).await;
+        assert!(said.epoch.is_none());
+        let dir = later_start.stop().await;
+        let mut again = Machine::start_of_build(dir, "Aspen", &cas[1], BUILD).await;
+        again.until("in its epoch again", |s| s.phase == Phase::Running as i32 && s.this.as_ref().is_some_and(|this| this.not_taken_up.is_empty())).await;
+    }
+
     /// The third machine's service stops and its swarm directory is gone.
     /// It starts again on its port with nothing, and its brain names the
     /// epoch its session goes on in (or names it only later): the others'
@@ -1567,6 +1625,7 @@ mod tests {
             bus_port: embra_boot::swarm::BUS_PORT,
             handed_back_after_ms: 2_000,
             ledger: None,
+            build: BUILD.to_string(),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd(trust::Link::at("127.0.0.1:1".parse().unwrap())), async move {
