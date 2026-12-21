@@ -1031,7 +1031,7 @@ impl Driver {
                         });
                     }
                     brain_up::Up::Report(report) => {
-                        let state = BrainState::try_from(report.state).ok().filter(|state| *state != BrainState::Away).unwrap_or(BrainState::Idle);
+                        let state = reported_state(report.state);
                         self.brain_report = BrainReport { state, paused: report.paused, turns_this_hour: report.turns_this_hour, forming_since_ms: report.forming_since_ms };
                         let report = self.brain_report;
                         self.with_node(|node, now, wall, outs| node.brain(Some(report), now, wall, outs));
@@ -1203,6 +1203,13 @@ fn record_of(found: ledger::Found) -> LedgerRecord {
 }
 
 /// The ledger's status as the brain is answered it.
+/// The state the brain reports, as the node is told it: an attached brain
+/// that says it is away does not answer (its model calls failed) and is
+/// told so; a state this service does not know is idle.
+fn reported_state(state: i32) -> BrainState {
+    BrainState::try_from(state).unwrap_or(BrainState::Idle)
+}
+
 fn status_of(status: ledger::Status) -> LedgerStatus {
     LedgerStatus {
         kept: true,
@@ -1541,6 +1548,17 @@ mod tests {
         assert_eq!(status.streams.iter().map(|stream| (stream.bound, stream.held, stream.settled)).collect::<Vec<_>>(), [(false, 5, 3)]);
         assert_eq!(status.peers.iter().map(|peer| (peer.member, peer.answers, peer.error.as_str(), peer.frozen.as_str(), peer.behind)).collect::<Vec<_>>(), [(1, false, "refused", "", 4)]);
         assert!(status_of(ledger::Status { seal: Some(("d1".into(), true)), ..ledger::Status::default() }).sealed);
+    }
+
+    /// An attached brain that says it is away is told to the node as away:
+    /// it does not answer, and the members find it unable (the swarm
+    /// tracker's #60: the service made it idle).
+    #[test]
+    fn a_brain_that_says_it_is_away_is_told_to_the_node_as_away() {
+        assert_eq!(reported_state(BrainState::Away as i32), BrainState::Away, "attached, and it does not answer");
+        assert_eq!(reported_state(BrainState::Turn as i32), BrainState::Turn);
+        assert_eq!(reported_state(BrainState::Idle as i32), BrainState::Idle);
+        assert_eq!(reported_state(99), BrainState::Idle, "a state this service does not know");
     }
 
     #[test]

@@ -145,7 +145,17 @@ fn hello(env: &Env, me: &Me, open: Option<&str>) -> wire::BrainUp {
 /// What the loop says of the brain on its stream, when it changed.
 fn report(hub: &Hub) -> wire::BrainReport {
     let (used, _) = hub.turns(std::time::Instant::now());
-    wire::BrainReport { state: if hub.in_turn() { wire::BrainState::Turn } else { wire::BrainState::Idle } as i32, paused: hub.paused_here(), turns_this_hour: used, forming_since_ms: hub.forming().unwrap_or(0) }
+    // A brain whose swarm turns' model calls failed, two in a row, says it
+    // is away though it is attached, until a call completes: the members
+    // find it unable (`Hub::call_ended`). A turn that runs is no answer.
+    let state = if hub.not_answering() {
+        wire::BrainState::Away
+    } else if hub.in_turn() {
+        wire::BrainState::Turn
+    } else {
+        wire::BrainState::Idle
+    };
+    wire::BrainReport { state: state as i32, paused: hub.paused_here(), turns_this_hour: used, forming_since_ms: hub.forming().unwrap_or(0) }
 }
 
 /// The brain's own client configuration for the swarm service's loopback:
@@ -528,6 +538,22 @@ mod tests {
 
     /// A record of embrad's that does not read is no service to dial: the
     /// standing says why.
+    /// A brain whose swarm turns' model calls failed, two in a row, says it
+    /// is away though it is attached, a turn that runs included, until a
+    /// call completes (the swarm tracker's #60).
+    #[test]
+    fn a_brain_whose_calls_failed_twice_in_a_row_says_it_is_away() {
+        let hub = Hub::new();
+        assert_eq!(report(&hub).state, wire::BrainState::Idle as i32);
+        hub.call_ended(true);
+        hub.call_ended(true);
+        assert_eq!(report(&hub).state, wire::BrainState::Away as i32, "attached, and it does not answer");
+        hub.set_in_turn(true);
+        assert_eq!(report(&hub).state, wire::BrainState::Away as i32, "a turn that runs is no answer");
+        hub.call_ended(false);
+        assert_eq!(report(&hub).state, wire::BrainState::Turn as i32, "a call completed");
+    }
+
     /// The stream's loop registers at the hub before it looks at what the
     /// brain does and at which session is open, as the hub's other waiters
     /// do (`Hub::wait`, the runner's loop): a stir between a look and the

@@ -44,7 +44,7 @@ message Beacon {
 }
 
 enum BrainState {
-  BRAIN_STATE_AWAY = 0;         // no brain is attached to the service
+  BRAIN_STATE_AWAY = 0;         // no brain is attached to the service, or the one attached does not answer: its model calls failed
   BRAIN_STATE_IDLE = 1;
   BRAIN_STATE_TURN = 2;
   BRAIN_STATE_TOOL = 3;

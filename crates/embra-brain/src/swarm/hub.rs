@@ -134,6 +134,9 @@ struct Inner {
     /// A turn runs on this instance, whoever started it: what its peers
     /// are told its intelligence is doing.
     in_turn: bool,
+    /// The swarm turns in a row whose model call failed, none completed
+    /// since (`Hub::call_ended`).
+    failed_calls: u32,
     /// Handed over and not acknowledged, oldest first.
     owed: Vec<Arrival>,
     /// Read by the running turn through `swarm_await`: acknowledged when
@@ -261,6 +264,7 @@ impl Hub {
                 last_place: None,
                 seat: None,
                 in_turn: false,
+                failed_calls: 0,
                 owed: Vec::new(),
                 read: BTreeSet::new(),
                 kept: VecDeque::new(),
@@ -439,6 +443,28 @@ impl Hub {
 
     pub(crate) fn in_turn(&self) -> bool {
         self.lock().in_turn
+    }
+
+    /// How a swarm turn's model call ended. One that failed counts, one that
+    /// completed counts again from nothing: after [`CALLS_FAILED_AWAY`] in a
+    /// row this brain says on its stream that it does not answer, though it
+    /// is attached, until a call completes. The members then find it
+    /// unable, and the lead of a leader so placed passes (the swarm
+    /// tracker's #60: a leader whose provider refused every call was able on
+    /// every machine).
+    pub(crate) fn call_ended(&self, failed: bool) {
+        let mut inner = self.lock();
+        let before = inner.failed_calls >= CALLS_FAILED_AWAY;
+        inner.failed_calls = if failed { inner.failed_calls.saturating_add(1) } else { 0 };
+        if (inner.failed_calls >= CALLS_FAILED_AWAY) != before {
+            self.stir.notify_waiters();
+        }
+    }
+
+    /// The swarm turns' model calls failed [`CALLS_FAILED_AWAY`] times in a
+    /// row, and none completed since.
+    pub(crate) fn not_answering(&self) -> bool {
+        self.lock().failed_calls >= CALLS_FAILED_AWAY
     }
 
     /// The epoch the brain's open session goes on in, or none. The link
@@ -1015,6 +1041,11 @@ impl Hub {
 /// the dispatcher's limit for one tool call, less the time to say what ran
 /// out.
 pub(crate) const AWAIT_DEFAULT: Duration = Duration::from_secs(300);
+
+/// How many swarm turns in a row whose model call failed make the brain say
+/// it does not answer: two, as many as the runner runs one piece of work
+/// before it declines it.
+pub(crate) const CALLS_FAILED_AWAY: u32 = 2;
 pub(crate) const AWAIT_LIMIT: Duration = crate::tools::registry::MAX_TOOL_DURATION.saturating_sub(Duration::from_secs(30));
 
 fn expects_answer(view: Option<&View>, kind: &str) -> bool {
@@ -1978,6 +2009,24 @@ mod tests {
         hub.told(delivery(2, 6, "cirrus", "answer", &[1], Some((1, 3)), "K9."));
         let waited = hub.wait(&[poll], in_secs(60)).await.unwrap();
         assert!(waited.waiting_for.is_empty() && !waited.timed_out && waited.arrived.len() == 2);
+    }
+
+    /// Two swarm turns in a row whose model call failed make the brain say
+    /// it does not answer, until a call completes.
+    #[test]
+    fn two_failed_calls_in_a_row_make_the_brain_say_it_does_not_answer_until_one_completes() {
+        let hub = Hub::new();
+        hub.call_ended(true);
+        assert!(!hub.not_answering(), "one failed call is not two");
+        hub.call_ended(false);
+        hub.call_ended(true);
+        assert!(!hub.not_answering(), "a call completed between the two");
+        hub.call_ended(true);
+        assert!(hub.not_answering(), "two in a row");
+        hub.call_ended(true);
+        assert!(hub.not_answering());
+        hub.call_ended(false);
+        assert!(!hub.not_answering(), "a call that completes answers again");
     }
 
     /// Whom an old message asked is read inside the wait's own deadline: a

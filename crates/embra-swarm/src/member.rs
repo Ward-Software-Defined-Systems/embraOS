@@ -922,13 +922,20 @@ impl Member {
         self.brain.map_or(BrainState::Away, |report| report.state)
     }
 
+    /// Its own brain answers: it is attached, and does not say it is away,
+    /// as an attached brain says once its model calls failed, two in a row,
+    /// until one completes. Such a brain is handed its work all the same.
+    fn brain_answers(&self) -> bool {
+        self.brain.is_some_and(|report| report.state != BrainState::Away)
+    }
+
     /// Bit `i`: member `i` is heard and its brain answers. This machine's
-    /// own bit says whether its brain is attached.
+    /// own bit says whether its own brain answers ([`Self::brain_answers`]).
     fn able(&self, now: Time) -> u32 {
         let mut bits = 0u32;
         for member in 0..self.n() {
             let able = if member == self.me {
-                self.brain.is_some()
+                self.brain_answers()
             } else {
                 self.hears(member, now) && self.pulse_of(member).is_some_and(|pulse| pulse.brain != BrainState::Away as i32)
             };
@@ -2068,7 +2075,7 @@ impl Member {
     /// members says the leaders before it are gone, this machine holds
     /// every log as far as they held it, and its own brain answers.
     fn claim_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
-        if !self.wrote_key || self.forked[self.me] || self.brain.is_none() || self.leads() {
+        if !self.wrote_key || self.forked[self.me] || !self.brain_answers() || self.leads() {
             return;
         }
         // Every claim in the logs held here that can be judged is judged

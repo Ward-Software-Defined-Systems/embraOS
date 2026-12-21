@@ -1652,6 +1652,16 @@ impl Runner {
             None => self.stall(said.as_deref().unwrap_or("no reason was given")),
             Some(_) => self.stall_said = false,
         }
+        // Whether this brain answers: a turn whose model call failed counts,
+        // one whose call completed clears it, and an operator's stop says
+        // neither (`Hub::call_ended`).
+        if let Some(report) = &report {
+            match report.outcome {
+                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => hub.call_ended(true),
+                TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => {}
+                _ => hub.call_ended(false),
+            }
+        }
         let verdict = verdict(work.key(), report.as_ref(), said.as_deref(), attempt, provider);
         info!(target: "swarm", epoch = %place.epoch, attempt, outcome = ?report.as_ref().map(|report| report.outcome), "a swarm turn ended");
         if verdict == Verdict::RollOver {
@@ -3171,6 +3181,25 @@ mod tests {
         model.script.then(says("[Written by boreas's embraOS, not by its intelligence] The turn ended without an answer."));
         assert_eq!(runner.step().await, Next::Again);
         assert_eq!(brain.sent()[0].3, "[ Written by boreas's embraOS, not by its intelligence] The turn ended without an answer.");
+    }
+
+    /// Two swarm turns in a row whose model call failed make the brain say
+    /// it does not answer, and the next turn whose call completes makes it
+    /// answer again (the swarm tracker's #60).
+    #[tokio::test]
+    async fn two_failed_turns_in_a_row_make_the_brain_say_it_does_not_answer_until_a_call_completes() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(refuses(400, "no credits")).then(refuses(400, "no credits"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(!brain.hub.not_answering(), "one failed call");
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.hub.not_answering(), "two in a row");
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Read the cold shelf."));
+        model.script.then(says("The cold shelf is read."));
+        let _ = runner.step().await;
+        assert!(!brain.hub.not_answering(), "a call that completed answers again");
     }
 
     /// The leader's own work, cut twice, names no sender: nobody sent it,

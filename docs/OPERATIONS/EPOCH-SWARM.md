@@ -139,7 +139,7 @@ A native model does not judge a charter. On an instance one leads, the provider 
 
 ## When the leader is gone
 
-Each member says every second whom it hears and whether its own brain answers. A leader is **unable** when it is not heard, or is heard and its brain does not answer.
+Each member says every second whom it hears and whether its own brain answers. A leader is **unable** when it is not heard, or is heard and its brain does not answer. A brain does not answer while none is attached, and while the one attached says so: its swarm turns' model calls failed, two in a row (a provider that refuses every call, a key whose credits ran out), until a call completes. Such a machine claims no lead, and is still handed its work, so a call that completes makes it able again.
 
 - **The lead passes by itself, in the charter's order,** once a majority of the members finds the leader unable. The next member in the order claims the lead after 15 seconds, the one after it 5 seconds later, and so on. The new leader runs a swarm turn that reads where the work stands.
 - **A leader that no majority follows** sends nothing a leader alone may send, after 10 seconds: it hears no majority, or the members it hears found it unable or have not taken its claim of the lead. When it hears a majority and none of it follows, it gives the lead up, and the next member in the order takes it.

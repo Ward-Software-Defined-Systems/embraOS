@@ -29,6 +29,12 @@ pub(crate) const NAMES: [&str; 5] = ["Embra", "Aspen", "Cerulean", "Delta", "Ech
 /// The wall clock at the world's start: the middle of 2026.
 const WALL0: u64 = 1_784_505_600_000;
 
+/// What a simulated machine's attached brain says: it answers, or it says
+/// it is away though it is attached (its model calls failed).
+fn brain_report(answers: bool) -> BrainReport {
+    BrainReport { state: if answers { BrainState::Idle } else { BrainState::Away }, paused: false, turns_this_hour: 0, forming_since_ms: 0 }
+}
+
 /// SplitMix64: the run's one source of chance, written here so that no
 /// version of a crate changes a run.
 #[derive(Clone)]
@@ -258,6 +264,9 @@ pub(crate) struct Node {
     pub(crate) life: u64,
     /// Whether the brain is attached while the service runs.
     pub(crate) brain: bool,
+    /// Its attached brain answers, or says it is away: its model calls
+    /// failed.
+    pub(crate) answers: bool,
     /// Whether the brain acknowledges what it is handed at once.
     pub(crate) acks: bool,
     pub(crate) delivered: Vec<Entry>,
@@ -346,6 +355,7 @@ impl World {
                     lost: false,
                     life: 0,
                     brain: true,
+                    answers: true,
                     acks: true,
                     delivered: Vec::new(),
                     withdrawn: Vec::new(),
@@ -432,7 +442,7 @@ impl World {
         let mut member =
             Member::new(self.sealed.clone(), identity, self.nodes[node].disk.clone(), &self.nodes[node].acked, self.nodes[node].lost, Box::new(FakeTrust), Box::new(entropy));
         if self.nodes[node].brain {
-            member.set_brain(Some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }));
+            member.set_brain(Some(brain_report(self.nodes[node].answers)));
         }
         if self.nodes[node].ledger.is_some() {
             member.with_ledger();
@@ -480,9 +490,17 @@ impl World {
 
     /// Attaches or detaches a machine's brain.
     pub(crate) fn set_brain(&mut self, node: usize, attached: bool) {
+        self.set_brain_answering(node, attached, true);
+    }
+
+    /// The machine's brain: attached or away, and an attached one answers
+    /// or says it does not (its model calls failed: it says it is away
+    /// though it is attached).
+    pub(crate) fn set_brain_answering(&mut self, node: usize, attached: bool, answers: bool) {
         self.nodes[node].brain = attached;
+        self.nodes[node].answers = answers;
         if let Some(member) = self.nodes[node].member.as_mut() {
-            member.set_brain(attached.then_some(BrainReport { state: BrainState::Idle, paused: false, turns_this_hour: 0, forming_since_ms: 0 }));
+            member.set_brain(attached.then_some(brain_report(answers)));
         }
     }
 
@@ -1631,6 +1649,36 @@ mod tests {
         world.run(90_000);
         assert_eq!(world.member(0).state().term(), 2, "the first machine's brain is away, and so is the third's");
         world.set_brain(0, true);
+        assert!(world.run_until(40_000, |world| world.member(0).leads() && world.member(2).state().term() == 4), "term 3 was the third machine's; the first takes term 4");
+    }
+
+    /// With two members, a leader whose brain is attached and says it does
+    /// not answer (its model calls failed, two in a row: the swarm
+    /// tracker's #60) is found unable by both: its own service says so
+    /// too, so the two are the majority, and the other member takes over.
+    #[test]
+    fn two_members_agree_that_the_leaders_attached_brain_does_not_answer() {
+        let mut world = settled_world(32, 2);
+        world.set_brain_answering(0, true, false);
+        assert!(world.run_until(30_000, |world| world.agree() && world.leader() == Some(1)));
+        assert!(world.nodes[1].events.contains(&Event::Gone { member: 0, upto: 1 }) && world.nodes[1].events.contains(&Event::Gone { member: 1, upto: 1 }));
+    }
+
+    /// A leader whose brain is attached and does not answer gives way like
+    /// one whose brain is away, and a machine whose attached brain does not
+    /// answer claims nothing; a call that completes makes it able again.
+    #[test]
+    fn a_leader_whose_attached_brain_does_not_answer_gives_way() {
+        let mut world = settled_world(13, 3);
+        world.set_brain_answering(0, true, false);
+        assert!(world.run_until(40_000, |world| world.agree() && world.leader() == Some(1)));
+        assert!(world.nodes[1].events.contains(&Event::Gone { member: 0, upto: 1 }), "the leader's own service said so too");
+        assert_eq!(world.member(0).state().term(), 2);
+        world.set_brain_answering(2, true, false);
+        world.crash(1, true);
+        world.run(90_000);
+        assert_eq!(world.member(0).state().term(), 2, "neither the first machine's brain nor the third's answers");
+        world.set_brain_answering(0, true, true);
         assert!(world.run_until(40_000, |world| world.member(0).leads() && world.member(2).state().term() == 4), "term 3 was the third machine's; the first takes term 4");
     }
 
@@ -2990,8 +3038,10 @@ mod chaos {
             }
             10 => {
                 let node = any(rng);
-                let attached = rng.chance(600);
-                world.set_brain(node, attached);
+                // One draw, as before: an attached brain sometimes does not
+                // answer (its model calls failed), and says it is away.
+                let roll = rng.below(1000);
+                world.set_brain_answering(node, roll < 600, roll < 400);
             }
             11 => world.bus = !world.bus,
             12..=15 => {
