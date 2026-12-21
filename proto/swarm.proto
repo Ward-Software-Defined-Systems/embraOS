@@ -537,6 +537,16 @@ message LedgerStatus {
   repeated LedgerStream streams = 9;
   repeated LedgerPeer peers = 10;
   repeated bytes held = 11;     // the epochs whose ledgers this machine's database holds
+  repeated HeldLedger held_ledgers = 12; // where each of them stands, but the epoch this instance is in
+}
+// A ledger this machine holds of an epoch it is not in, as its database
+// says it now: the stand of the epoch this instance is in is the protocol's.
+message HeldLedger {
+  bytes epoch_id = 1;
+  string database = 2;          // why its database did not say it, when it did not
+  string frozen = 3;            // the label it is frozen under
+  string seal_digest = 4;       // the seal's digest, once a seal was asked of it
+  bool sealed = 5;              // the seal is taken; unset while it waits for its changes
 }
 
 message LedgerStream {

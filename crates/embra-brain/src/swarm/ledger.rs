@@ -61,6 +61,56 @@ pub(crate) fn stand_of(view: &View) -> wire::LedgerStand {
     view.epoch.as_ref().and_then(|epoch| epoch.ledger.as_ref()).map_or(wire::LedgerStand::Unspecified, wire::LedgerInfo::stand)
 }
 
+/// Where a ledger of another epoch stands, as this machine's database
+/// holds it, in the stand's words: sealed; not closed when it is frozen or
+/// a seal asked of it waits for its changes; open otherwise.
+pub(crate) fn held_stand_word(sealed: bool, frozen: &str, seal_digest: &str) -> &'static str {
+    if sealed {
+        "sealed"
+    } else if !frozen.is_empty() || !seal_digest.is_empty() {
+        "not closed"
+    } else {
+        "open"
+    }
+}
+
+/// A ledger of another epoch's stand put into a tool's result: the word
+/// and what it rests on, named as the status names them for the epoch this
+/// instance is in (the swarm tracker's #64: it was said nowhere).
+pub(crate) fn put_held_stand(out: &mut Value, database: &str, frozen: &str, seal_digest: &str, sealed: bool) {
+    if !database.is_empty() {
+        out["ledger"] = json!("not read");
+        out["database"] = json!(format!("the ledger's database did not say where it stands: {database}"));
+        return;
+    }
+    out["ledger"] = json!(held_stand_word(sealed, frozen, seal_digest));
+    if !frozen.is_empty() && !sealed {
+        out["frozen_under"] = json!(frozen);
+    }
+    if !seal_digest.is_empty() {
+        out[if sealed { "sealed_with_digest" } else { "seal_waits_with_digest" }] = json!(seal_digest);
+    }
+}
+
+/// A ledger of another epoch as `/swarm ledger` lists it: its id whole and
+/// where it stands.
+fn held_line(held: &wire::HeldLedger) -> String {
+    let id = whole_id(&held.epoch_id);
+    if !held.database.is_empty() {
+        return format!("- {id}: its database did not say where it stands ({})", held.database);
+    }
+    let mut line = format!("- {id}: {}", held_stand_word(held.sealed, &held.frozen, &held.seal_digest));
+    if !held.frozen.is_empty() && !held.sealed {
+        line.push_str(&format!(", frozen under \"{}\"", held.frozen));
+    }
+    match (held.seal_digest.is_empty(), held.sealed) {
+        (false, true) => line.push_str(&format!(", digest {}", held.seal_digest)),
+        (false, false) => line.push_str(&format!(", its seal waits for records this machine does not hold yet (digest {})", held.seal_digest)),
+        (true, _) => {}
+    }
+    line
+}
+
 /// An epoch's id whole, as a ledger is named by it: thirty-two digits.
 pub(crate) fn whole_id(id: &[u8]) -> String {
     hex::encode(id)
@@ -154,6 +204,17 @@ pub(crate) fn status_json(status: &wire::LedgerStatus, view: Option<&View>) -> V
     }
     let name = |member: u32| view.map_or_else(|| format!("member {member}"), |view| view.name_of(member));
     let mut out = json!({ "holds": status.held.iter().map(|id| whole_id(id)).collect::<Vec<_>>() });
+    if !status.held_ledgers.is_empty() {
+        out["held_ledgers"] = status
+            .held_ledgers
+            .iter()
+            .map(|held| {
+                let mut row = json!({ "epoch": whole_id(&held.epoch_id) });
+                put_held_stand(&mut row, &held.database, &held.frozen, &held.seal_digest, held.sealed);
+                row
+            })
+            .collect();
+    }
     if !status.database.is_empty() {
         out["database"] = json!(format!("the ledger's database does not answer: {}", status.database));
     }
@@ -238,7 +299,11 @@ pub(crate) fn status_text(status: &wire::LedgerStatus, view: Option<&View>) -> S
         }
     }
     let others: Vec<String> = status.held.iter().filter(|id| **id != status.epoch_id).map(|id| whole_id(id)).collect();
-    if !others.is_empty() {
+    if !status.held_ledgers.is_empty() {
+        lines.push("Ledgers of other epochs this machine holds:".to_string());
+        lines.extend(status.held_ledgers.iter().map(held_line));
+        lines.push("/swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.".to_string());
+    } else if !others.is_empty() {
         lines.push(format!("Ledgers of other epochs this machine holds: {}.", others.join(", ")));
         lines.push("/swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.".to_string());
     }
@@ -359,6 +424,7 @@ mod tests {
                 wire::LedgerPeer { member: 2, answers: false, error: "no answer in time".to_string(), frozen: String::new(), behind: 2 },
             ],
             held: vec![vec![0x6e; 16], vec![0x32; 16]],
+            held_ledgers: Vec::new(),
         }
     }
 
@@ -408,6 +474,60 @@ mod tests {
         assert_eq!(status_json(&sealed, Some(&over))["sealed_with_digest"], json!("d1".repeat(32)));
         assert_eq!(status_json(&waits, Some(&over))["seal_waits_with_digest"], json!("d1".repeat(32)));
         assert_eq!(status_json(&wire::LedgerStatus::default(), None), json!({"ledger": "not kept", "why": "this instance's swarm service keeps no ledger"}));
+    }
+
+    /// A ledger of another epoch this machine holds says where it stands,
+    /// as its database says it: sealed with its digest, not closed under the
+    /// label it is frozen under or with a seal that waits, open, or not
+    /// read (the swarm tracker's #64: the held ledgers were listed by their
+    /// ids alone).
+    #[test]
+    fn each_ledger_held_of_another_epoch_says_where_it_stands() {
+        let held = |byte: u8, frozen: &str, digest: &str, sealed: bool, database: &str| wire::HeldLedger {
+            epoch_id: vec![byte; 16],
+            database: database.to_string(),
+            frozen: frozen.to_string(),
+            seal_digest: digest.to_string(),
+            sealed,
+        };
+        let status = wire::LedgerStatus {
+            kept: true,
+            held: [0x32, 0x33, 0x34, 0x35, 0x36].map(|byte| vec![byte; 16]).to_vec(),
+            held_ledgers: vec![
+                held(0x32, "pause 0.9", &"d2".repeat(32), true, ""),
+                held(0x33, "void 0.4", "", false, ""),
+                held(0x34, "pause 1.2", &"d4".repeat(32), false, ""),
+                held(0x35, "", "", false, ""),
+                held(0x36, "", "", false, "no answer"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            status_text(&status, None),
+            [
+                "This instance is in no epoch.".to_string(),
+                "Ledgers of other epochs this machine holds:".to_string(),
+                format!("- {}: sealed, digest {}", "32".repeat(16), "d2".repeat(32)),
+                format!("- {}: not closed, frozen under \"void 0.4\"", "33".repeat(16)),
+                format!("- {}: not closed, frozen under \"pause 1.2\", its seal waits for records this machine does not hold yet (digest {})", "34".repeat(16), "d4".repeat(32)),
+                format!("- {}: open", "35".repeat(16)),
+                format!("- {}: its database did not say where it stands (no answer)", "36".repeat(16)),
+                "/swarm ledger grant <machine> <epoch> lets a machine this one was paired with read one that is sealed; that machine reads it with /swarm ledger fetch <machine> <epoch>.".to_string(),
+            ]
+            .join("\n")
+        );
+        let said = status_json(&status, None);
+        assert_eq!(
+            said["held_ledgers"],
+            json!([
+                {"epoch": "32".repeat(16), "ledger": "sealed", "sealed_with_digest": "d2".repeat(32)},
+                {"epoch": "33".repeat(16), "ledger": "not closed", "frozen_under": "void 0.4"},
+                {"epoch": "34".repeat(16), "ledger": "not closed", "frozen_under": "pause 1.2", "seal_waits_with_digest": "d4".repeat(32)},
+                {"epoch": "35".repeat(16), "ledger": "open"},
+                {"epoch": "36".repeat(16), "ledger": "not read", "database": "the ledger's database did not say where it stands: no answer"},
+            ])
+        );
+        assert_eq!(said["holds"].as_array().map(Vec::len), Some(5), "the ids as before");
     }
 
     #[test]

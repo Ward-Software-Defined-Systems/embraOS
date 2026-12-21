@@ -704,6 +704,20 @@ pub(crate) fn other_provider(session: &str, session_provider: &str, active_provi
 pub(crate) const TURN_RUNS: &str = "A swarm turn is running on this instance. Your turn starts after it.";
 
 /// What a tool of the swarm says on an instance that is in no epoch.
+/// What the swarm's tools say while the swarm is switched off or its
+/// service does not answer this brain: never the sentence of an instance in
+/// no epoch, which is the service's own word (the swarm tracker's #60: a
+/// brain whose stream to the service was down read "part of none").
+pub(crate) fn off_said(off: &super::Off) -> String {
+    match off {
+        super::Off::Switched => "the swarm is switched off on this instance: nothing of an epoch is read or sent here. Its operator switches it on with /swarm on.".to_string(),
+        super::Off::KernelLine => "the swarm is switched off on the kernel line for this boot (embra.swarm=0): nothing of an epoch is read or sent here.".to_string(),
+        super::Off::Away(why) => format!(
+            "where this instance stands in the swarm is not known now ({why}): nothing of an epoch is read or sent until the swarm service answers again, and this is no word that the instance is in no epoch."
+        ),
+    }
+}
+
 pub(crate) const NO_EPOCH: &str = "no epoch: this instance is part of none. The operator forms one with /swarm form, or joins one it was invited to with /swarm accept.";
 
 #[cfg(test)]

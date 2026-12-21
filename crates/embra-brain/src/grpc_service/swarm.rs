@@ -709,6 +709,9 @@ pub(super) struct Job {
     pub(super) policy: SwarmTurn,
     /// A turn that a failed model call cuts is run once more.
     again: bool,
+    /// Another member sent the work, and is told when it is not done (a
+    /// member's task, declined); the leader's own work tells nobody.
+    told: bool,
     /// The work's own text, which what this instance's memory holds of it
     /// is retrieved by (`/swarm enrich`); none for nothing to retrieve.
     pub(super) key: Option<String>,
@@ -718,7 +721,13 @@ pub(super) struct Job {
 
 impl Job {
     fn new(model_text: String, policy: SwarmTurn, again: bool) -> Self {
-        Job { model_text, policy, again, key: None, report: std::sync::Mutex::new(None) }
+        Job { model_text, policy, again, told: false, key: None, report: std::sync::Mutex::new(None) }
+    }
+
+    /// The job, saying whether whoever sent the work is told when it is not
+    /// done.
+    fn telling(self, told: bool) -> Self {
+        Job { told, ..self }
     }
 
     /// The job, with the work's own text to retrieve memory by.
@@ -801,7 +810,14 @@ fn at_the_window(outcome: TurnOutcome, provider: ProviderKind) -> bool {
 /// operator's words for it would name what no console does for a swarm
 /// turn (`/continue`, a new session). `None`: the words of every turn.
 pub(super) fn end_notice(job: &Job, outcome: TurnOutcome, provider: ProviderKind) -> Option<String> {
-    let once_more = if job.again { "the swarm runs it once more" } else { "it is not run again, and whoever sent the work is told" };
+    // Whoever sent the work is told only where another member sent it: the
+    // leader's own work (its lead, the members' reports, a refused close)
+    // and the turn that drafts the first frame tell nobody.
+    let once_more = match (job.again, job.told) {
+        (true, _) => "the swarm runs it once more",
+        (false, true) => "it is not run again, and whoever sent the work is told",
+        (false, false) => "it is not run again",
+    };
     if at_the_window(outcome, provider) {
         return Some(if job.again {
             "This swarm turn stopped at the end of the model's context window: the epoch's session no longer fits it. The epoch goes on in a new session of its own, where this turn is run once more.".to_string()
@@ -1627,7 +1643,7 @@ impl Runner {
             Some(why) => (None, Some(why), None),
             None => {
                 let Some((block, row, key)) = self.told(place, &work, read_only) else { return };
-                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key);
+                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key).telling(matches!(work, Work::Task { .. }));
                 let said = self.turn(&job, row, cfg).await;
                 (job.report(), said, hub.turn_untold())
             }
@@ -2056,6 +2072,23 @@ fn without_what_is_answered_here(hub: &Hub, owed: Vec<Arrival>) -> Vec<Arrival> 
 mod tests {
     use super::*;
     use crate::swarm::hub::test_support::{FakeLink, event};
+
+    /// A cut turn's notice says that whoever sent the work is told only
+    /// where another member sent it: a member's task is declined to its
+    /// sender, while the leader's own work (its lead, the members' reports,
+    /// a refused close) and the kickoff tell nobody.
+    #[test]
+    fn a_cut_turns_notice_names_a_sender_only_where_another_member_sent_the_work() {
+        let policy = SwarmTurn { read_only: false, closing: false };
+        let cut = TurnOutcome::EarlyStop(EarlyStopReason::CallFailed);
+        let notice = |job: Job| end_notice(&job, cut, ProviderKind::Anthropic).expect("a cut turn is said");
+        let task = notice(Job::new(String::new(), policy, false).telling(true));
+        assert!(task.ends_with("it is not run again, and whoever sent the work is told."), "{task}");
+        let own = notice(Job::new(String::new(), policy, false));
+        assert!(own.ends_with("it is not run again."), "{own}");
+        let again = notice(Job::new(String::new(), policy, true).telling(true));
+        assert!(again.ends_with("the swarm runs it once more."), "{again}");
+    }
     use embra_common::proto::swarm as wire;
     use std::sync::{Arc, Mutex};
     use wiremock::matchers::{method, path};
@@ -3138,6 +3171,24 @@ mod tests {
         model.script.then(says("[Written by boreas's embraOS, not by its intelligence] The turn ended without an answer."));
         assert_eq!(runner.step().await, Next::Again);
         assert_eq!(brain.sent()[0].3, "[ Written by boreas's embraOS, not by its intelligence] The turn ended without an answer.");
+    }
+
+    /// The leader's own work, cut twice, names no sender: nobody sent it,
+    /// and nobody is told (it read "whoever sent the work is told").
+    #[tokio::test]
+    async fn a_leaders_own_turn_cut_twice_names_no_sender() {
+        let (brain, model) = Brain::scripted(0).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        model.script.then(refuses(400, "no such model")).then(refuses(400, "no such model"));
+        assert_eq!(runner.step().await, Next::Again);
+        let first = console.through("end:").await;
+        assert!(first.iter().any(|frame| frame.ends_with("the swarm runs it once more.")), "{first:?}");
+        let _ = runner.step().await;
+        let shown = console.through("end:").await;
+        assert!(shown.iter().any(|frame| frame.ends_with("Its row and the reply so far are saved; it is not run again.")), "{shown:?}");
+        assert!(!shown.iter().any(|frame| frame.contains("whoever sent the work is told")), "{shown:?}");
+        assert!(brain.sent().is_empty(), "the leader's work sends nothing");
     }
 
     /// A swarm turn that a failed model call cuts is run once more: the

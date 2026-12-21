@@ -1033,6 +1033,7 @@ mod tests {
         assert!(net.of(&ders[0], |db| !db.peers.contains_key(&crate::ledger::peer_name(&delta.der()))), "the holder knows no such peer");
         let held = fourth.ledger(ledger_ask::Ask::Query(LedgerQuery { epoch_id: epoch.id.clone(), with_the_services_own: true, limit: 100, ..LedgerQuery::default() })).await;
         assert!(held.ok && held.records.is_empty(), "{}", held.said);
+        assert!(held.status.as_ref().is_some_and(|status| !status.sealed && status.seal_digest.is_empty() && status.epoch_id == epoch.id), "where it stands goes with the records: nothing sealed here yet");
 
         // With the holder's grant it is served the ledger, and seals as the holder did.
         let granted = machines[0].ledger(ledger_ask::Ask::Grant(share("Delta", Some(fourth_port)))).await;
@@ -1044,10 +1045,17 @@ mod tests {
         // The records, as a machine that holds no charter of the epoch reads them.
         let read = fourth.ledger(ledger_ask::Ask::Query(LedgerQuery { epoch_id: epoch.id.clone(), limit: 100, ..LedgerQuery::default() })).await;
         assert_eq!(read.records.iter().map(|record| (record.title.as_str(), record.member, record.bound, record.settled)).collect::<Vec<_>>(), [("What was found", 1, false, true)], "{}", read.said);
+        // The seal goes with the records (the swarm tracker's #64).
+        assert_eq!(read.status.as_ref().map(|status| (status.sealed, status.seal_digest.clone())), Some((true, sealed.0.clone())), "the holder's seal, as this database took it");
         let none = fourth.ledger(ledger_ask::Ask::Query(LedgerQuery { epoch_id: vec![7; 16], limit: 100, ..LedgerQuery::default() })).await;
         assert!(!none.ok && none.said == "this machine holds no ledger of that epoch", "{}", none.said);
         let status = fourth.ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
         assert_eq!(status.held, std::slice::from_ref(&epoch.id), "the ledger it holds");
+        assert_eq!(
+            status.held_ledgers.iter().map(|held| (held.epoch_id.clone(), held.database.as_str(), held.sealed, held.seal_digest.clone())).collect::<Vec<_>>(),
+            [(epoch.id.clone(), "", true, sealed.0.clone())],
+            "and where it stands"
+        );
         // The database's own list says that it was fetched: nothing else is ever sealed so.
         let listed = net.of(&delta.der(), |db| db.collections[crate::ledger::FETCHED].documents().iter().map(|document| document["collection"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>());
         assert_eq!(listed, std::slice::from_ref(&collection));

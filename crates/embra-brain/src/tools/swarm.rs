@@ -72,6 +72,9 @@ impl SwarmStatusArgs {
 /// `swarm_status` on `hub`.
 pub(crate) async fn status(hub: Option<&Hub>, args: SwarmStatusArgs) -> Result<String, DispatchError> {
     let Some(hub) = hub else { return Ok(NO_EPOCH.to_string()) };
+    if let Standing::Off(off) = hub.standing() {
+        return Ok(texts::off_said(&off));
+    }
     if let Some(id) = args.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
         let id = id_of(id, "id")?;
         if hub.with_view(|view| view.epoch.is_some()) != Some(true) {
@@ -190,7 +193,8 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
         Standing::Paused(_, Pause::Epoch) => return Err(refused("refused: the leader paused the epoch's work. Nothing is sent until it resumes.")),
         Standing::Paused(_, Pause::Here) => return Err(refused("refused: this instance's swarm turns are paused by its operator (/swarm resume). Nothing is sent meanwhile.")),
         Standing::Ended(_) => return Err(refused("refused: the epoch has ended. Nothing more is sent to its members.")),
-        Standing::Off(_) | Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
+        Standing::Off(off) => return Err(refused(texts::off_said(&off))),
+        Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
     };
     let Some(link) = hub.link() else { return Err(refused(NO_EPOCH)) };
     let re = args.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(|id| id_of(id, "in_reply_to")).transpose()?;
@@ -291,7 +295,8 @@ pub(crate) async fn append(hub: Option<&Hub>, from_cron: bool, args: LedgerAppen
         Standing::Paused(_, Pause::Epoch) => return Err(refused("refused: the leader paused the epoch's work, and its ledger takes no record until it resumes.")),
         Standing::Paused(_, Pause::Here) => return Err(refused("refused: this instance's swarm turns are paused by its operator (/swarm resume). It writes no record meanwhile.")),
         Standing::Ended(_) => return Err(refused("refused: the epoch has ended, and its ledger takes no record more.")),
-        Standing::Off(_) | Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
+        Standing::Off(off) => return Err(refused(texts::off_said(&off))),
+        Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
     }
     let Some(link) = hub.link() else { return Err(refused(NO_EPOCH)) };
     let record = wire::LedgerRecord {
@@ -350,6 +355,9 @@ impl LedgerQueryArgs {
 /// `ledger_query` on `hub`.
 pub(crate) async fn query(hub: Option<&Hub>, args: LedgerQueryArgs) -> Result<String, DispatchError> {
     let Some(hub) = hub else { return Ok(NO_EPOCH.to_string()) };
+    if let Standing::Off(off) = hub.standing() {
+        return Ok(texts::off_said(&off));
+    }
     let Some(link) = hub.link() else { return Ok(NO_EPOCH.to_string()) };
     let not_read = |why: String| refused(format!("the ledger was not read: {why}"));
     let in_an_epoch = matches!(hub.standing(), Standing::Running(_) | Standing::Paused(..) | Standing::Ended(_));
@@ -409,7 +417,13 @@ pub(crate) async fn query(hub: Option<&Hub>, args: LedgerQueryArgs) -> Result<St
         }
         None => {
             out["epoch"] = json!(ledger::whole_id(&epoch_id));
-            out["ledger"] = json!("of another epoch, as this machine holds it");
+            // Where it stands, as this machine's database holds it (the
+            // swarm tracker's #64); a service that says nothing of it is
+            // said so.
+            match &answer.status {
+                Some(status) => ledger::put_held_stand(&mut out, &status.database, &status.frozen, &status.seal_digest, status.sealed),
+                None => out["ledger"] = json!("of another epoch, as this machine holds it"),
+            }
         }
     }
     if !answer.next.is_empty() {
@@ -475,7 +489,8 @@ pub(crate) async fn wait(hub: Option<&Hub>, args: SwarmAwaitArgs) -> Result<Stri
     match hub.standing() {
         Standing::Running(_) => {}
         Standing::Paused(..) | Standing::Ended(_) => return Err(refused(NOT_HERE)),
-        Standing::Off(_) | Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
+        Standing::Off(off) => return Err(refused(texts::off_said(&off))),
+        Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
     }
     let mut ids = Vec::new();
     for id in args.ids.as_deref().unwrap_or_default().iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
@@ -689,7 +704,12 @@ mod tests {
     /// that, a `frame` without an epoch is refused like any message.
     #[tokio::test]
     async fn the_first_frame_of_an_epoch_that_is_being_formed_is_kept_as_its_draft() {
+        // The service says this instance is in no epoch: "no epoch" is its
+        // word, never the brain's guess.
         let hub = Hub::new();
+        let link = FakeLink::new(0);
+        hub.up(link.clone());
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 1, phase: wire::Phase::Idle as i32, ..Default::default() })) });
         assert_eq!(said(send(Some(&hub), false, message("frame", None, None, "{}")).await), format!("ERR {NO_EPOCH}"));
         hub.begin_draft();
         assert!(said(send(Some(&hub), false, message("frame", None, None, r#"{"kinds":[{"name":"task","meaning":"m"}]}"#)).await).starts_with("ERR refused: kind \"task\" is built in"));
@@ -1047,6 +1067,29 @@ mod tests {
         assert_eq!(link.ledger_asked.lock().unwrap()[0].ask, Some(wire::ledger_ask::Ask::Query(wire::LedgerQuery { limit: 20, ..Default::default() })));
     }
 
+    /// A brain whose stream to its service is down is never told it is in
+    /// no epoch: each tool says where the instance stands is not known (the
+    /// swarm tracker's #60: a seat read "part of none" while its service
+    /// did not answer). A swarm switched off is said so.
+    #[tokio::test]
+    async fn a_brain_whose_service_does_not_answer_is_not_told_it_is_in_no_epoch() {
+        let (hub, _link) = hub_in_epoch(0);
+        hub.down();
+        let all = || SwarmStatusArgs { section: None, limit: None, id: None };
+        let unknown = "where this instance stands in the swarm is not known now (the swarm service does not answer)";
+        for said in [
+            said(status(Some(&hub), all()).await),
+            said(wait(Some(&hub), SwarmAwaitArgs { ids: None, seconds: Some(0) }).await),
+            said(send(Some(&hub), false, message("finding", None, None, "x")).await),
+            said(query(Some(&hub), asks()).await),
+        ] {
+            assert!(said.contains(unknown) && !said.contains("part of none"), "{said}");
+        }
+        hub.set_status(Some(embra_boot::swarm::Status::of(embra_boot::swarm::ServiceState::Off)));
+        let off = said(status(Some(&hub), all()).await);
+        assert!(off.starts_with("the swarm is switched off on this instance"), "{off}");
+    }
+
     /// The ledger itself, and a ledger of another epoch. `status` asks the
     /// service where the ledger stands and shows no record. `epoch` names
     /// a ledger this machine holds by the first digits of its id: its
@@ -1066,9 +1109,11 @@ mod tests {
 
         // Another epoch's, by its digits: the status first, then that ledger.
         answers(&link, wire::LedgerAnswer { status: Some(status.clone()), ..Default::default() });
-        answers(&link, wire::LedgerAnswer { records: vec![wire::LedgerRecord { bound: false, ..written("ef.1", 2, "An older finding", "") }], ..Default::default() });
+        let sealed = wire::LedgerStatus { kept: true, epoch_id: other.clone(), frozen: "pause 0.9".into(), seal_digest: "d2".repeat(32), sealed: true, ..Default::default() };
+        answers(&link, wire::LedgerAnswer { records: vec![wire::LedgerRecord { bound: false, ..written("ef.1", 2, "An older finding", "") }], status: Some(sealed), ..Default::default() });
         let held: serde_json::Value = serde_json::from_str(&said(query(Some(&hub), LedgerQueryArgs { epoch: Some("3232".into()), ..asks() }).await)).unwrap();
-        assert_eq!((&held["epoch"], &held["ledger"]), (&json!("32".repeat(16)), &json!("of another epoch, as this machine holds it")));
+        assert_eq!((&held["epoch"], &held["ledger"], &held["sealed_with_digest"]), (&json!("32".repeat(16)), &json!("sealed"), &json!("d2".repeat(32))), "where it stands, as this machine's database holds it");
+        assert!(held.get("frozen_under").is_none(), "a sealed ledger is said sealed alone");
         assert_eq!(held["records"][0]["by"], json!("member 2 (as the record says: its stream is bound to none here)"));
         assert!(held["records"][0].get("held_by").is_none());
         assert_eq!(link.ledger_asked.lock().unwrap()[2].ask, Some(wire::ledger_ask::Ask::Query(wire::LedgerQuery { epoch_id: other.clone(), limit: 20, ..Default::default() })));

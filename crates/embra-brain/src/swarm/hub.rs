@@ -977,7 +977,11 @@ impl Hub {
     /// `deadline`. Work that starts a turn of its own is never returned.
     /// `None`: this instance is in no epoch that runs.
     pub(crate) async fn wait(&self, ids: &[MsgId], deadline: tokio::time::Instant) -> Option<Waited> {
-        self.read_whom_old_ones_asked(ids).await;
+        // Whom an old message asked is read inside the wait's own deadline:
+        // a service that is slow to say it shortens the wait and never
+        // lengthens it (the swarm tracker's #63), and a read cut off there
+        // is one that failed.
+        let _ = tokio::time::timeout_at(deadline, self.read_whom_old_ones_asked(ids)).await;
         loop {
             // Registered before the look, so that a stir between the look
             // and the wait wakes this.
@@ -1395,6 +1399,8 @@ pub(crate) mod test_support {
         pub ledger_answers: Mutex<std::collections::VecDeque<wire::LedgerAnswer>>,
         /// The service does not answer.
         pub away: Mutex<bool>,
+        /// How long `read` takes to answer, when the test says.
+        pub read_after: Mutex<Option<Duration>>,
         /// The stream is down: `tell` carries nothing.
         pub deaf: Mutex<bool>,
         pub next_seq: Mutex<u64>,
@@ -1436,6 +1442,10 @@ pub(crate) mod test_support {
         }
 
         async fn read(&self, request: wire::ReadRequest) -> Result<wire::ReadReply, String> {
+            let after = *self.read_after.lock().unwrap();
+            if let Some(after) = after {
+                tokio::time::sleep(after).await;
+            }
             let entries = self.entries.lock().unwrap().iter().filter(|entry| entry.body.as_ref().is_some_and(|body| body.author == request.author && body.seq >= request.from_seq && body.seq <= request.to_seq)).cloned().collect();
             Ok(wire::ReadReply { entries, head: 0 })
         }
@@ -1968,6 +1978,23 @@ mod tests {
         hub.told(delivery(2, 6, "cirrus", "answer", &[1], Some((1, 3)), "K9."));
         let waited = hub.wait(&[poll], in_secs(60)).await.unwrap();
         assert!(waited.waiting_for.is_empty() && !waited.timed_out && waited.arrived.len() == 2);
+    }
+
+    /// Whom an old message asked is read inside the wait's own deadline: a
+    /// service that is slow to say it ends the wait at its deadline, never
+    /// after the read (the swarm tracker's #63: the reads ran before the
+    /// deadline was waited for, and a call could pass its bound by their
+    /// time). Time is the test's own.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_at_its_deadline_though_the_service_is_slow_to_say_whom_an_old_message_asked() {
+        let (hub, link) = hub_in_epoch(1);
+        let poll = MsgId { author: 1, seq: 3 };
+        assert!(hub.with_view(|view| view.entry(poll).is_none()).unwrap(), "not among the entries kept");
+        *link.read_after.lock().unwrap() = Some(Duration::from_secs(20));
+        let start = tokio::time::Instant::now();
+        let waited = hub.wait(&[poll], start + Duration::from_secs(5)).await.unwrap();
+        assert!(waited.timed_out, "the wait ran out");
+        assert!(start.elapsed() <= Duration::from_secs(5), "the wait ends at its deadline, not after the read: {:?}", start.elapsed());
     }
 
     /// A machine that is out of the epoch is waited for by no message: a

@@ -729,6 +729,10 @@ pub struct Page {
     pub records: Vec<Found>,
     /// Where the next page begins, when there is more.
     pub next: String,
+    /// Where the ledger stands, as its database says it, for a ledger of
+    /// an epoch this machine is not in (`query_held`); none for the epoch
+    /// this instance is in, whose stand is the protocol's.
+    pub held: Option<Status>,
 }
 
 /// A stream as the ledger's status says it.
@@ -767,6 +771,32 @@ pub struct Status {
     pub peers: Vec<PeerSaid>,
     /// The ledgers this machine's database holds, by epoch.
     pub held: Vec<Vec<u8>>,
+    /// Where each of them stands but the epoch this instance is in's, as
+    /// the database says it now.
+    pub held_stands: Vec<HeldSaid>,
+}
+
+/// Where a ledger this machine holds of another epoch stands, as its
+/// database says it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldSaid {
+    pub epoch: Vec<u8>,
+    /// Why its database did not say it, when it did not.
+    pub database: String,
+    pub frozen: Option<String>,
+    /// The seal's digest, and whether it is taken.
+    pub seal: Option<(String, bool)>,
+}
+
+/// The label a collection is frozen under, as its replica says it.
+fn frozen_said(replica: &Replica) -> Option<String> {
+    replica.frozen.as_ref().map(|(label, _)| label.clone())
+}
+
+/// A collection's seal as its replica says it: the digest, and whether it
+/// is taken (a seal that waits for its changes is not).
+fn seal_said(replica: &Replica) -> Option<(String, bool)> {
+    replica.sealed.as_ref().map(|seal| (seal.digest.clone(), true)).or(replica.sealing.as_ref().map(|seal| (seal.digest.clone(), false)))
 }
 
 /// What the gRPC service asks of the task.
@@ -1320,6 +1350,7 @@ impl<D: Db> Worker<D> {
         Ok(Page {
             records: found.iter().filter_map(|document| self.found(&epoch, &told, document)).collect(),
             next: meta.get("next_cursor").and_then(Value::as_str).unwrap_or_default().to_string(),
+            held: None,
         })
     }
 
@@ -1353,20 +1384,37 @@ impl<D: Db> Worker<D> {
                 })
             })
             .collect();
-        Ok(Page { records, next: meta.get("next_cursor").and_then(Value::as_str).unwrap_or_default().to_string() })
+        // Where it stands goes with its records: sealed, frozen, or neither
+        // (the swarm tracker's #64: the seal was read here and said nowhere).
+        let held = Status { epoch: query.epoch.clone(), collection, frozen: frozen_said(&replica), seal: seal_said(&replica), ..Status::default() };
+        Ok(Page { records, next: meta.get("next_cursor").and_then(Value::as_str).unwrap_or_default().to_string(), held: Some(held) })
+    }
+
+    /// Where each ledger this machine holds of an epoch other than
+    /// `current` stands, as its database says it now.
+    async fn held_stands(&self, held: &[Vec<u8>], current: Option<&[u8]>) -> Vec<HeldSaid> {
+        let mut stands = Vec::new();
+        for epoch in held.iter().filter(|epoch| Some(epoch.as_slice()) != current) {
+            stands.push(match self.db.replica(&collection_of(epoch)).await {
+                Ok(replica) => HeldSaid { epoch: epoch.clone(), database: String::new(), frozen: frozen_said(&replica), seal: seal_said(&replica) },
+                Err(fault) => HeldSaid { epoch: epoch.clone(), database: fault.to_string(), ..HeldSaid::default() },
+            });
+        }
+        stands
     }
 
     async fn status(&mut self) -> Status {
-        let held = match self.db.collections().await {
+        let held: Vec<Vec<u8>> = match self.db.collections().await {
             Ok(collections) => collections.iter().filter_map(|collection| epoch_of(collection)).map(|epoch| epoch.to_vec()).collect(),
             Err(fault) => return Status { database: fault.to_string(), epoch: self.epoch.as_ref().map(|epoch| epoch.id.clone()).unwrap_or_default(), ..Status::default() },
         };
-        let Some(epoch) = self.epoch.clone() else { return Status { held, ..Status::default() } };
+        let held_stands = self.held_stands(&held, self.epoch.as_ref().map(|epoch| epoch.id.as_slice())).await;
+        let Some(epoch) = self.epoch.clone() else { return Status { held, held_stands, ..Status::default() } };
         let collection = collection_of(&epoch.id);
         // As the database is now, not as the last look found it.
         let replica = match self.db.replica(&collection).await {
             Ok(replica) => replica,
-            Err(fault) => return Status { database: fault.to_string(), epoch: epoch.id.clone(), collection, held, ..Status::default() },
+            Err(fault) => return Status { database: fault.to_string(), epoch: epoch.id.clone(), collection, held, held_stands, ..Status::default() },
         };
         self.bind_streams(&epoch, &collection, replica.streams.iter().map(|head| head.origin)).await;
         let told = told_by(epoch.me, epoch.members, &epoch.machines, &collection, Some(&replica), &self.peers);
@@ -1395,12 +1443,13 @@ impl<D: Db> Worker<D> {
             database: String::new(),
             epoch: epoch.id.clone(),
             collection,
-            frozen: replica.frozen.as_ref().map(|(label, _)| label.clone()),
-            seal: replica.sealed.as_ref().map(|seal| (seal.digest.clone(), true)).or(replica.sealing.as_ref().map(|seal| (seal.digest.clone(), false))),
+            frozen: frozen_said(&replica),
+            seal: seal_said(&replica),
             set_aside: replica.discarded,
             streams,
             peers,
             held,
+            held_stands,
         }
     }
 }

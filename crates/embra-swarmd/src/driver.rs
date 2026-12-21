@@ -24,7 +24,7 @@ use embra_swarm::lobby::{Known, LinkId, Machine, Shown};
 use embra_swarm::member::BrainReport;
 use embra_swarm::node::{DialTo, Do, Node, Parts, Stored};
 use embra_swarm::proto::{
-    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, LedgerAnswer, LedgerAsk, LedgerPeer, LedgerRecord,
+    BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, HeldLedger, LedgerAnswer, LedgerAsk, LedgerPeer, LedgerRecord,
     LedgerStatus, LedgerStream, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest, SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down,
     brain_up, control_request::Control, invite_whom, ledger_ask, watch_event,
 };
@@ -784,7 +784,7 @@ impl Driver {
                 }
                 tokio::spawn(async move {
                     let _ = reply.send(match answered.await {
-                        Ok(Ok(page)) => LedgerAnswer { ok: true, records: page.records.into_iter().map(record_of).collect(), next: page.next, ..LedgerAnswer::default() },
+                        Ok(Ok(page)) => LedgerAnswer { ok: true, records: page.records.into_iter().map(record_of).collect(), next: page.next, status: page.held.map(status_of), ..LedgerAnswer::default() },
                         Ok(Err(why)) => LedgerAnswer { ok: false, said: why, ..LedgerAnswer::default() },
                         Err(_) => LedgerAnswer { ok: false, said: gone.to_string(), ..LedgerAnswer::default() },
                     });
@@ -1224,6 +1224,17 @@ fn status_of(status: ledger::Status) -> LedgerStatus {
             .map(|peer| LedgerPeer { member: peer.member as u32, answers: peer.answers, error: peer.error, frozen: peer.frozen.unwrap_or_default(), behind: peer.behind })
             .collect(),
         held: status.held,
+        held_ledgers: status
+            .held_stands
+            .into_iter()
+            .map(|held| HeldLedger {
+                epoch_id: held.epoch,
+                database: held.database,
+                frozen: held.frozen.unwrap_or_default(),
+                seal_digest: held.seal.as_ref().map(|(digest, _)| digest.clone()).unwrap_or_default(),
+                sealed: held.seal.is_some_and(|(_, taken)| taken),
+            })
+            .collect(),
     }
 }
 
@@ -1515,9 +1526,18 @@ mod tests {
             set_aside: 2,
             streams: vec![ledger::StreamSaid { origin: [9; 32], member: None, held: 5, settled: 3 }],
             peers: vec![ledger::PeerSaid { member: 1, answers: false, error: "refused".into(), frozen: None, behind: 4 }],
-            held: vec![vec![1; 16]],
+            held: vec![vec![1; 16], vec![2; 16], vec![3; 16]],
+            held_stands: vec![
+                ledger::HeldSaid { epoch: vec![2; 16], database: String::new(), frozen: Some("pause 0.8".into()), seal: Some(("d2".into(), true)) },
+                ledger::HeldSaid { epoch: vec![3; 16], database: "refused".into(), ..ledger::HeldSaid::default() },
+            ],
         });
         assert!(status.kept && status.frozen == "pause 1.4" && status.seal_digest == "d1" && !status.sealed && status.set_aside == 2);
+        assert_eq!(
+            status.held_ledgers.iter().map(|held| (held.epoch_id.clone(), held.database.as_str(), held.frozen.as_str(), held.seal_digest.as_str(), held.sealed)).collect::<Vec<_>>(),
+            [(vec![2; 16], "", "pause 0.8", "d2", true), (vec![3; 16], "refused", "", "", false)],
+            "each held ledger's stand, as the keeper found it"
+        );
         assert_eq!(status.streams.iter().map(|stream| (stream.bound, stream.held, stream.settled)).collect::<Vec<_>>(), [(false, 5, 3)]);
         assert_eq!(status.peers.iter().map(|peer| (peer.member, peer.answers, peer.error.as_str(), peer.frozen.as_str(), peer.behind)).collect::<Vec<_>>(), [(1, false, "refused", "", 4)]);
         assert!(status_of(ledger::Status { seal: Some(("d1".into(), true)), ..ledger::Status::default() }).sealed);
