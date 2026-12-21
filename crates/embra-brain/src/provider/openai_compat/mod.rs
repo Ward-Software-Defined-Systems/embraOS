@@ -457,6 +457,11 @@ fn request_error(base_url: &str, e: reqwest::Error) -> ProviderError {
 ///   its model card runs at and Ollama's renderer writes when nothing is
 ///   sent (`model/renderers/qwen4.go`, which takes `medium` as `high` and
 ///   `max` as `xhigh`).
+/// - PrismML's Bonsai 2 and 2.5 ([`is_bonsai_2`]) → `"xhigh"`, as
+///   Qwen3.8 (William, 2026-12-21): ternary builds of Qwen3.8 27B on its
+///   chat template, whose default is `xhigh`; Ollama renders `bonsai-2:27b`
+///   with its `qwen3.8` renderer and runs it at `medium` when nothing is
+///   sent (`server/model_thinking.go`).
 /// - `gpt-oss*`, OpenAI o-series (`o1-mini`/`o1-preview`/`o3-mini`/
 ///   `o3-pro`/`o4-mini`), `-thinking`/`_thinking` variants, and
 ///   `deepseek-r1`/`deepseek-r2` → `"high"`.
@@ -474,7 +479,7 @@ pub(crate) fn reasoning_effort_for_model(model_id: &str) -> Option<&'static str>
     if OLLAMA_CLOUD_MAX_FAMILIES.iter().any(|f| lower.contains(f)) {
         return Some("max");
     }
-    if is_qwen38_or_qwen4(&lower) {
+    if is_qwen38_or_qwen4(&lower) || is_bonsai_2(&lower) {
         return Some("xhigh");
     }
     if lower.starts_with("gpt-oss") || lower.contains("/gpt-oss") {
@@ -504,17 +509,31 @@ fn is_qwen38_or_qwen4(lower: &str) -> bool {
     lower.contains("qwen3.8") || lower.contains("qwen4")
 }
 
+/// PrismML's Bonsai 2 or Bonsai 2.5, ternary builds of Qwen3.8 27B on
+/// Qwen3.8's chat template, by the name a server lists it under
+/// (`bonsai-2:27b`, `prism-ml/Ternary-Bonsai-2.5-27B-GGUF`,
+/// `ternary-bonsai-2-27b`); `lower` is the name in lower case. A digit after
+/// the "2" is another model: PrismML's earlier Bonsai 27B
+/// (`prism-ml/Bonsai-27B-gguf`) is a build of Qwen3.6, on its template.
+fn is_bonsai_2(lower: &str) -> bool {
+    lower
+        .match_indices("bonsai-2")
+        .any(|(at, found)| !lower[at + found.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// A model whose chat template writes the reasoning of earlier turns into
 /// its prompt, by the name a local server lists it under: a Qwen3.8 or
-/// Qwen4 build ([`is_qwen38_or_qwen4`]) and Inkling 2 Mini. Ollama's
-/// renderers for the three write every assistant message's thinking
-/// (`model/renderers/` in Ollama's source: `qwen3.8`, `qwen4`,
-/// `inkling2`), and the models' own templates do the same. Qwen3.5's
-/// renderer, which the Qwen3.6 tags use, Gemma 4's and Nemotron's write it
-/// only after the operator's last message, and those models are sent none.
+/// Qwen4 build ([`is_qwen38_or_qwen4`]), PrismML's Bonsai 2 and 2.5 on
+/// Qwen3.8's template ([`is_bonsai_2`]), and Inkling 2 Mini. Ollama's
+/// renderers for them write every assistant message's thinking
+/// (`model/renderers/` in Ollama's source: `qwen3.8`, which renders
+/// `bonsai-2:27b` too, `qwen4`, `inkling2`), and the models' own templates
+/// do the same. Qwen3.5's renderer, which the Qwen3.6 tags use, Gemma 4's
+/// and Nemotron's write it only after the operator's last message, and
+/// those models are sent none.
 fn reads_earlier_reasoning(model_id: &str) -> bool {
     let lower = model_id.to_lowercase();
-    is_qwen38_or_qwen4(&lower) || lower.contains("inkling-2") || lower.contains("inkling2")
+    is_qwen38_or_qwen4(&lower) || is_bonsai_2(&lower) || lower.contains("inkling-2") || lower.contains("inkling2")
 }
 
 /// Whether the reasoning of a session's earlier turns goes back to this
@@ -588,6 +607,8 @@ const KIMI_K31_PRO: &str = "kimi-k3.1-pro";
 /// (`medium`, beside on and off; its LM Studio build does not load yet).
 /// Read 2026-12-04: Qwen4-35B-A3B's model card (`xhigh` | `high`, its
 /// default | `low`; no `medium`; off is not an `/effort` level here).
+/// Read 2026-12-21: PrismML's Ternary Bonsai 2.5 27B card and its file's
+/// chat template, Qwen3.8's (`xhigh` default | `medium` | `low`).
 /// Unknown families return `None`.
 pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static str]> {
     let lower = model_id.to_lowercase();
@@ -606,7 +627,9 @@ pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static s
     {
         return Some(&["low", "medium", "high"]);
     }
-    if lower.contains("qwen3.8") {
+    // PrismML's Bonsai 2 and 2.5 are on Qwen3.8's template, and take its
+    // three words; their card says `low` runs close to `xhigh`.
+    if lower.contains("qwen3.8") || is_bonsai_2(&lower) {
         return Some(&["low", "medium", "xhigh"]);
     }
     if lower.contains("qwen4") {
@@ -1673,6 +1696,37 @@ mod tests {
         }
     }
 
+    /// PrismML's Bonsai 2 and 2.5 are ternary builds of Qwen3.8 27B on
+    /// Qwen3.8's chat template (William, 2026-12-21: "treat bonsai-2 like
+    /// Qwen3.8 on Ollama"): by any server's name for them they are sent
+    /// `xhigh`, take Qwen3.8's three levels and get their earlier reasoning
+    /// back. PrismML's earlier Bonsai 27B, whose names begin the same, is a
+    /// build of Qwen3.6 and is sent none of it.
+    #[test]
+    fn prismmls_bonsai_2_builds_are_sent_what_a_qwen38_build_is() {
+        for model in [
+            "bonsai-2:27b",
+            "bonsai-2:27b-q2_0",
+            "bonsai-2",
+            "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+            "ternary-bonsai-2-27b",
+            "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+        ] {
+            assert_eq!(reasoning_effort_for_model(model), Some("xhigh"), "{model}");
+            assert_eq!(known_effort_ladder(model), Some(&["low", "medium", "xhigh"][..]), "{model}");
+            for preset in [OpenAiCompatPreset::Ollama, OpenAiCompatPreset::LmStudio] {
+                assert!(keeps_reasoning(preset, model), "{model} on {preset:?}");
+            }
+        }
+        for model in ["prism-ml/Bonsai-27B-gguf", "bonsai-27b", "prism-ml/Ternary-Bonsai-27B-mlx-2bit", "lmstudio-community/Bonsai-27B-GGUF"] {
+            assert_eq!(reasoning_effort_for_model(model), None, "{model}");
+            assert_eq!(known_effort_ladder(model), None, "{model}");
+            for preset in [OpenAiCompatPreset::Ollama, OpenAiCompatPreset::LmStudio] {
+                assert!(!keeps_reasoning(preset, model), "{model} on {preset:?}");
+            }
+        }
+    }
+
     #[test]
     fn the_models_already_at_their_top_setting_get_no_level() {
         // With nothing sent these think at their highest setting: a level
@@ -1763,7 +1817,8 @@ mod tests {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
             let (model, tag) = (cells[2], cells[3].trim_matches('`'));
             let preset = if line.starts_with("| Ollama |") { OpenAiCompatPreset::Ollama } else { OpenAiCompatPreset::LmStudio };
-            let template_writes_it = ["Qwen3.8 ", "Qwen4 ", "Inkling 2 Mini "].iter().any(|family| model.starts_with(family));
+            // Bonsai 2 is a build of Qwen3.8 27B on its template.
+            let template_writes_it = ["Qwen3.8 ", "Qwen4 ", "Inkling 2 Mini ", "Bonsai 2 "].iter().any(|family| model.starts_with(family));
             assert_eq!(keeps_reasoning(preset, tag), template_writes_it, "{line}");
             if template_writes_it {
                 kept.push(tag);
