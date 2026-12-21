@@ -408,10 +408,16 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
-/// Stamp `cache_control: ephemeral` on the last text block of the
-/// second-to-last message. Preserves the pre-refactor caching
-/// breakpoint logic verbatim. Thinking and tool blocks serialize as-is
-/// — the API requires verbatim thinking-sequence preservation.
+/// Stamp `cache_control: ephemeral` on the newest message's last text
+/// block (its last block where it has no text, never an empty text).
+/// Anthropic writes a cache entry at a breakpoint and at no earlier
+/// position, and a request's lookback finds the entry the request before
+/// wrote at its own breakpoint, up to 20 blocks back. A turn is kept as it
+/// was sent (`brain::Message::sent`), so a request's newest message is
+/// history the next request repeats word for word: that one reads the
+/// conversation from the cache up to it, a tool step's request as much as
+/// a turn's first. Thinking and tool blocks serialize as-is — the API
+/// requires verbatim thinking-sequence preservation.
 fn build_cached_messages(messages: &[wire::AnthropicWireMessage]) -> Vec<serde_json::Value> {
     let len = messages.len();
     messages
@@ -419,8 +425,7 @@ fn build_cached_messages(messages: &[wire::AnthropicWireMessage]) -> Vec<serde_j
         .enumerate()
         .map(|(i, msg)| {
             let mut v = serde_json::to_value(msg).unwrap_or(json!({}));
-            if len >= 2
-                && i == len - 2
+            if i + 1 == len
                 && let Some(content) = v.get_mut("content").and_then(|c| c.as_array_mut())
             {
                 // Prefer the last text block; fall back to any
@@ -1023,8 +1028,14 @@ mod tests {
         assert_eq!(body["output_config"]["effort"], "high");
     }
 
+    /// The request's newest message carries the one breakpoint of the
+    /// messages, on its last text block: the turns are kept as they were
+    /// sent, so the next request repeats it word for word and its lookback
+    /// finds the entry written there. A tool step's newest message, its
+    /// results alone, carries it on its last block. The thinking and the
+    /// messages before carry none.
     #[test]
-    fn build_cached_api_messages_marks_penultimate_text_block() {
+    fn the_newest_messages_last_text_block_carries_the_breakpoint() {
         let msgs = vec![
             ApiMessage::user_text("first"),
             ApiMessage::assistant_blocks(vec![
@@ -1041,15 +1052,24 @@ mod tests {
         let out = build_cached_messages(&wire);
         let assistant_content = out[1]["content"].as_array().unwrap();
         assert_eq!(assistant_content.len(), 2);
-        // Thinking comes first, no cache_control on it.
         assert_eq!(assistant_content[0]["type"], "thinking");
-        assert!(assistant_content[0].get("cache_control").is_none());
-        // Text gets the cache breakpoint.
-        assert_eq!(assistant_content[1]["type"], "text");
-        assert_eq!(assistant_content[1]["cache_control"]["type"], "ephemeral");
+        assert!(assistant_content.iter().all(|block| block.get("cache_control").is_none()), "the message before carries none");
+        assert!(out[0]["content"][0].get("cache_control").is_none());
+        assert_eq!(out[2]["content"][0]["type"], "text");
+        assert_eq!(out[2]["content"][0]["cache_control"]["type"], "ephemeral");
+        let marked = out.iter().flat_map(|message| message["content"].as_array().cloned().unwrap_or_default()).filter(|block| block.get("cache_control").is_some()).count();
+        assert_eq!(marked, 1, "one breakpoint among the messages");
 
-        // Last message untouched.
-        assert!(out[2]["content"][0].get("cache_control").is_none());
+        // A tool step: the newest message holds the results alone.
+        let step = vec![
+            ApiMessage::user_text("first"),
+            ApiMessage::assistant_blocks(vec![Block::ToolCall { id: "toolu_1".into(), name: "calculate".into(), args: json!({"expression": "1+1"}), provider_opaque: None }]),
+            ApiMessage::User { content: vec![Block::ToolResult { call_id: "toolu_1".into(), content: "2".into(), is_error: false, images: Vec::new() }] },
+        ];
+        let out = build_cached_messages(&conv::ir_messages_to_wire(&step));
+        let results = out[2]["content"].as_array().unwrap();
+        assert_eq!(results.last().unwrap()["cache_control"]["type"], "ephemeral", "{results:?}");
+        assert!(out[1]["content"][0].get("cache_control").is_none());
     }
 
     #[test]
