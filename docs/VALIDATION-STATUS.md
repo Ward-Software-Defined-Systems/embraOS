@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-12.
+**As of:** 2026-12-21.
 
 A cell has one of three states:
 
@@ -172,6 +172,7 @@ Native models are experimental. A model runs on the processor of either architec
 | Qwen3.8 27B BF16 (`qwen3.8-27b-bf16`) | 54,156 MiB |
 | Inkling 2 Mini (`inkling-2-mini`) | 19,526 MiB |
 | Qwen4 35B-A3B (`qwen4-35b-a3b`) | 23,284 MiB |
+| Ternary Bonsai 2.5 27B (`bonsai-2.5-27b`) | 11,986 MiB |
 
 The model server grows from there as a session goes on. [NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) has the figures, the files' sizes and what a smaller window saves.
 

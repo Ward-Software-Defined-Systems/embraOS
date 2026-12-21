@@ -1095,13 +1095,13 @@ mod tests {
         let oc = config_of("anthropic", serde_json::json!({})).openai_compat;
         let (prompt, state) = native_model_selection(Some("qwen3.5-9b"), &oc, hands(&env));
         assert_eq!(prompt.field_type, SetupFieldType::Selector as i32);
-        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b"], "the model kept loaded first");
+        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b"], "the model kept loaded first");
         assert_eq!(prompt.default_value, "qwen3.5-9b");
         // Each model with what it takes when it is loaded: the 4B as it
         // stands here, without its image file; the 9B as an install brings it.
         assert_eq!(
             prompt.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded."
+            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded."
         );
         // The machine's memory beside them, when the kernel says it; and a
         // window stored for a model is the one its figure is for.
@@ -1110,7 +1110,7 @@ mod tests {
         let (with_machine, _) = native_model_selection(None, &narrowed, hands(&env));
         assert_eq!(
             with_machine.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
+            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
         );
         std::fs::remove_dir_all(&env.proc).unwrap();
         assert!(matches!(state.preset, OpenAiCompatPreset::Native) && state.model_only && state.native.is_some());
@@ -1118,7 +1118,7 @@ mod tests {
 
         // None kept loaded: the catalogue's own order.
         let (prompt, _) = native_model_selection(None, &oc, hands(&env));
-        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b"]);
+        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
         // Every model of the catalogue is offered, and each is a name `/model` takes.
         for model in &contract::CATALOGUE {
             assert!(prompt.options.iter().any(|id| id == model.id), "{}", model.id);
@@ -1127,7 +1127,7 @@ mod tests {
         }
         assert_eq!(
             native_model_choice("qwen3.5-27b").unwrap_err(),
-            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b. /model alone picks from the list."
+            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b. /model alone picks from the list."
         );
 
         // A download that stopped, and a file nobody checked.
@@ -1690,16 +1690,16 @@ mod tests {
         assert_eq!(parse_native("context 65,536"), stored(S::Context(ContextAction::Set(65_536))));
         assert_eq!(parse_native("Context Reset"), stored(S::Context(ContextAction::Reset)));
         for (bad, why) in [
-            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
-            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
+            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
             ("use qwen3.5-4b qwen3.5-9b", "'qwen3.5-9b' is not a number of tokens."),
-            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
-            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
+            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
             ("use qwen3.5-4b 4096 now", "/native use takes one model and, after it, one number of tokens."),
-            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
-            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
-            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
-            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b."),
+            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
             ("off now", "/native off takes nothing after it."),
             ("list all", "/native list takes nothing after it."),
             ("context many", "'many' is not a number of tokens."),
@@ -2063,7 +2063,8 @@ mod tests {
              qwen3.8-27b-bf16  Qwen3.8 27B BF16: Apache-2.0; nothing beside its licence.\n  \
              inkling-2-mini  Inkling 2 Mini: Apache-2.0, with its maker's Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, of July 15, 2026): \
              not accepted on this machine. /native terms inkling-2-mini shows it, and /native accept inkling-2-mini accepts it.\n  \
-             qwen4-35b-a3b  Qwen4 35B-A3B: Apache-2.0; nothing beside its licence."
+             qwen4-35b-a3b  Qwen4 35B-A3B: Apache-2.0; nothing beside its licence.
+  bonsai-2.5-27b  Ternary Bonsai 2.5 27B: Apache-2.0; nothing beside its licence."
         );
         handle_native_before_a_session("terms inkling-2-mini", &tx, &env, &jobs).await;
         assert_eq!(

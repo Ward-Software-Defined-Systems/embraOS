@@ -1207,8 +1207,9 @@ mod tests {
             "inkling-2-mini  Inkling 2 Mini (Q4_K_M, 16668 MB and 609 MB for images, Apache-2.0, with its maker's Model Acceptable Use Policy): not installed; its terms are not accepted here (/native terms inkling-2-mini)"
         );
         assert_eq!(lines[5], "qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB and 857 MB for images, Apache-2.0): not installed");
-        assert!(lines[6].starts_with("DATA has ") && lines[6].ends_with(" MB free"), "{said}");
-        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[6], "bonsai-2.5-27b  Ternary Bonsai 2.5 27B (Q2_0, 7545 MB and 600 MB for images, Apache-2.0): not installed");
+        assert!(lines[7].starts_with("DATA has ") && lines[7].ends_with(" MB free"), "{said}");
+        assert_eq!(lines.len(), 8);
         // Accepted: the line says how the files stand and nothing of the terms.
         let inkling = native::by_id("inkling-2-mini").unwrap();
         native::accept_terms(inkling, &terms_dir(&roots), 1_764_183_000, "console").unwrap().unwrap();

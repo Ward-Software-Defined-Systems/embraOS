@@ -365,6 +365,12 @@ pub struct NativeModel {
     /// metadata), which the model server uses in a boot that asks for it
     /// (`embra.nativedraft=on`) and leaves unread otherwise.
     pub drafts: bool,
+    /// Whether the two files are this project's own conversion of the
+    /// maker's weights, named `<name>-<quantisation>.gguf` and
+    /// `mmproj-<name>-F16.gguf` (BF16 for a model kept at BF16), or the
+    /// maker's own GGUF files, copied unchanged under the maker's names and
+    /// formats (Prism ML's Ternary Bonsai 2.5 27B).
+    pub converted: bool,
 }
 
 /// The checkpoints a prompt keeps at most: positions the server can return
@@ -378,6 +384,10 @@ pub const CHECKPOINTS_MAX: u64 = 32;
 const QWEN: &str = "Alibaba's Qwen family";
 /// The maker of Inkling, as the model is told.
 const THINKING_MACHINES: &str = "Thinking Machines Lab";
+/// The maker of Bonsai, as the model is told: a build of Qwen3.8 27B that
+/// Prism ML made, and the one model of the catalogue whose family (Qwen3.8's
+/// template) is another maker's.
+const PRISM_ML: &str = "Prism ML";
 
 /// What the operator is shown before Inkling 2 Mini is first installed,
 /// imported or loaded on a machine. The wording is the operator's licence
@@ -463,7 +473,38 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// in 155.1 s without AVX, and the model read the image's tokens in 164.7 s
 /// and in 2,082 s. Its size is its own, which the web console's page goes
 /// by to tell an upload's model.
-pub const CATALOGUE: [NativeModel; 6] = [
+///
+/// Ternary Bonsai 2.5 27B is the one entry that is no conversion of ours
+/// (William, 2026-12-21: "Let's catalogue 2.5 … download and re-upload to a
+/// repo in my space to keep it consistent"): its two files are Prism ML's
+/// own, copied byte for byte from `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` at
+/// revision `28a7093cc25bc151cc2b284c5570f12ce343fdcf` and published
+/// unchanged under Prism ML's names, beside its LICENSE and NOTICE.txt
+/// (`converted` is false). The model is Qwen3.8 27B with ternary weights
+/// (−1, 0 or +1, with one scale for each group of 128) in a basis rotated by
+/// a Hadamard transform that the file declares and the server applies to
+/// the activations (`prism.hadamard.*`, read and checked by llama.cpp
+/// 1.1.1's `load_hparams_hadamard`; a build without that runtime reads the
+/// file and writes garbage). Of Prism ML's three packings, `Q2_0` is the
+/// one the pinned llama.cpp reads (the other two need Prism ML's fork), and
+/// the file with the block for drafting (`-mtp`, block 64 at Q4_0) is the
+/// one taken, as the Qwen entries carry theirs. llama.cpp 1.1.1 multiplies
+/// `Q2_0` in vector code on Arm (NEON) and on x86 from AVX2 on
+/// (`ggml_vec_dot_q2_0_q8_0`); an x86 processor without AVX2 runs the
+/// generic loop, and llamafile's `sgemm.cpp` has no case for it. Its image
+/// file is Prism ML's Q8_0, as Prism ML ships no F16 one: llama.cpp has
+/// vector code for Q8_0 on Arm and on x86 alike, which is what F16 is
+/// chosen for elsewhere. Its chat template is Qwen3.8's, and so is its
+/// family. On an x86 processor with AVX2 it read a sample of 692 tokens at
+/// 5.2 tokens a second and wrote 4.4, where the Q4_K_M 27B read 13.2 and
+/// wrote 3.1 on the same processor (the server repacks Q4_K for the
+/// processor's matrix product, `ggml-cpu/repack.cpp`, and not `Q2_0`); with
+/// the backend of a processor without AVX it read and wrote about seven
+/// times slower (0.7 and 0.63 tokens a second after a short prompt). With
+/// its block for drafting it wrote about half as fast on that processor
+/// (2.2 against 4.4, 38 to 40 % of the drafted tokens accepted), as drafts
+/// have wherever they were measured but once.
+pub const CATALOGUE: [NativeModel; 7] = [
     NativeModel {
         id: "qwen3.5-4b",
         label: "Qwen3.5 4B",
@@ -488,6 +529,7 @@ pub const CATALOGUE: [NativeModel; 6] = [
         largest_context: 262_144,
         memory: Memory { at_32768: 3_780, per_32768: 1_025, images: 646, first_image: 315, checkpoint: 51, state_per_1024: 33 },
         drafts: true,
+        converted: true,
     },
     NativeModel {
         id: "qwen3.5-9b",
@@ -513,6 +555,7 @@ pub const CATALOGUE: [NativeModel; 6] = [
         largest_context: 262_144,
         memory: Memory { at_32768: 6_039, per_32768: 1_026, images: 880, first_image: 353, checkpoint: 51, state_per_1024: 33 },
         drafts: true,
+        converted: true,
     },
     NativeModel {
         id: "qwen3.8-27b",
@@ -540,6 +583,7 @@ pub const CATALOGUE: [NativeModel; 6] = [
         largest_context: 262_144,
         memory: Memory { at_32768: 17_586, per_32768: 2_050, images: 889, first_image: 587, checkpoint: 150, state_per_1024: 65 },
         drafts: true,
+        converted: true,
     },
     NativeModel {
         id: "qwen3.8-27b-bf16",
@@ -565,6 +609,7 @@ pub const CATALOGUE: [NativeModel; 6] = [
         largest_context: 262_144,
         memory: Memory { at_32768: 51_217, per_32768: 2_048, images: 891, first_image: 380, checkpoint: 150, state_per_1024: 65 },
         drafts: true,
+        converted: true,
     },
     NativeModel {
         id: "inkling-2-mini",
@@ -590,6 +635,7 @@ pub const CATALOGUE: [NativeModel; 6] = [
         largest_context: 1_048_576,
         memory: Memory { at_32768: 17_887, per_32768: 1_025, images: 614, first_image: 154, checkpoint: 164, state_per_1024: 32 },
         drafts: false,
+        converted: true,
     },
     NativeModel {
         id: "qwen4-35b-a3b",
@@ -615,6 +661,33 @@ pub const CATALOGUE: [NativeModel; 6] = [
         largest_context: 1_048_576,
         memory: Memory { at_32768: 21_621, per_32768: 800, images: 863, first_image: 323, checkpoint: 64, state_per_1024: 26 },
         drafts: true,
+        converted: true,
+    },
+    NativeModel {
+        id: "bonsai-2.5-27b",
+        label: "Ternary Bonsai 2.5 27B",
+        name: "Ternary Bonsai 2.5 27B",
+        maker: PRISM_ML,
+        family: Family::Qwen38,
+        file: "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+        quantisation: "Q2_0",
+        bytes: 7_912_178_944,
+        sha256: "b0f83de8481c3200c529aef5fb495dbfedf2a4a3f017f7a3ea0a69c67be1d306",
+        images: CatalogueFile {
+            file: "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+            bytes: 629_246_976,
+            sha256: "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903",
+        },
+        image_tokens: IMAGE_TOKENS,
+        repository: "William-WSDS/Ternary-Bonsai-2.5-27B-GGUF",
+        revision: "27a70732b0859844dd064948106f94906e7bdaf5",
+        licence: "Apache-2.0",
+        use_policy: None,
+        default_context: DEFAULT_CONTEXT,
+        largest_context: 262_144,
+        memory: Memory { at_32768: 9_311, per_32768: 2_049, images: 626, first_image: 314, checkpoint: 150, state_per_1024: 65 },
+        drafts: true,
+        converted: false,
     },
 ];
 
@@ -1643,9 +1716,26 @@ mod tests {
         // of the weights changes neither the recurrent state nor the cache.
         assert_eq!(bf16.cache_mib(65_536), big.cache_mib(65_536));
         assert_eq!(bf16.growth_mib(DEFAULT_CONTEXT, true), 32 * 150 + 9_111 + 380);
+        // Ternary Bonsai 2.5 27B, whose Q2_0 weights the server multiplies
+        // where they lie in the file: its own memory and the 6,985 MiB of
+        // its file it reads, measured in use: 9,311, 11,360 and 15,454 MiB,
+        // and 11,986 with its image file at the default window. It is
+        // Qwen3.8 27B's architecture, and what the server keeps of a prompt
+        // is the 27B's: a recurrent state of 149.6 MiB and 64 MiB for every
+        // 1,024 tokens, as the server said it of prompts of 22, 183 and
+        // 3,090 tokens.
+        let bonsai = by_id("bonsai-2.5-27b").unwrap();
+        assert_eq!([32_768, 65_536, 131_072].map(|window| bonsai.loaded_mib(window, false)), [9_311, 11_360, 15_458]);
+        assert_eq!(bonsai.loaded_mib(DEFAULT_CONTEXT, true), 11_986);
+        assert_eq!(bonsai.cache_mib(65_536), big.cache_mib(65_536));
+        assert_eq!(bonsai.growth_mib(DEFAULT_CONTEXT, true), 32 * 150 + 9_111 + 314);
         for model in &CATALOGUE {
             // A model takes more than its file, since the server copies the
-            // larger part of the weights. Two take less. 13,428 MiB of Qwen4
+            // larger part of the weights; Ternary Bonsai 2.5 27B, of whose
+            // Q2_0 file it copies nothing, since its caches at a window of
+            // 32,768 (2,326 MiB of its own) are more than the part of its
+            // file it does not read (its block for drafting, and the rows of
+            // its token embeddings a text does not use). Two take less. 13,428 MiB of Qwen4
             // 35B-A3B's file are its table of n-gram embeddings, of which a
             // text reads the rows it needs. The server reads a file at BF16
             // where it lies, all of it but its table of token embeddings
@@ -1704,7 +1794,7 @@ mod tests {
     #[test]
     fn the_catalogue_pins_two_files_of_one_revision_per_model() {
         let ids: Vec<&str> = CATALOGUE.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b"]);
+        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
         for model in &CATALOGUE {
             assert_eq!(by_id(model.id), Some(model));
             // The id is a directory's name and the name the server answers to.
@@ -1722,8 +1812,11 @@ mod tests {
                 format!("https://huggingface.co/{}/resolve/{}/{}", model.repository, model.revision, model.file)
             );
             assert!(!model.label.is_empty() && !model.licence.is_empty() && !model.quantisation.is_empty());
-            // Whose model it is, as the model is told: its family's maker.
+            // Whose model it is, as the model is told: its family's maker,
+            // but for Prism ML's ternary build of Qwen3.8 27B, which is on
+            // Qwen3.8's family and is Prism ML's model.
             let maker = match model.family {
+                _ if model.name.starts_with("Ternary Bonsai") => "Prism ML",
                 Family::Qwen35 | Family::Qwen38 | Family::Qwen4 => "Alibaba's Qwen family",
                 Family::Inkling2 => "Thinking Machines Lab",
             };
@@ -1738,10 +1831,17 @@ mod tests {
             assert!(!model.name.is_empty() && model.label.starts_with(model.name), "{}", model.id);
             let (name, format) = (model.name.replace(' ', "-"), if model.quantisation == "BF16" { "BF16" } else { "F16" });
             assert_eq!(model.repository, format!("William-WSDS/{}-GGUF", model.label.replace(' ', "-")));
-            assert_eq!(
-                (model.file, model.images.file),
-                (format!("{name}-{}.gguf", model.quantisation).as_str(), format!("mmproj-{name}-{format}.gguf").as_str())
-            );
+            if model.converted {
+                assert_eq!(
+                    (model.file, model.images.file),
+                    (format!("{name}-{}.gguf", model.quantisation).as_str(), format!("mmproj-{name}-{format}.gguf").as_str())
+                );
+            } else {
+                // The maker's own files, under the maker's names: each
+                // begins with the model's name and says its format.
+                let quantisation = format!("{name}-{}", model.quantisation);
+                assert!(model.file.starts_with(&quantisation) && model.images.file.starts_with(&format!("{name}-mmproj-")), "{}", model.id);
+            }
             // Its image file: another file of the same revision, with a name
             // and a size of its own, so that a size alone says which of the
             // two an upload brings.
@@ -1758,11 +1858,11 @@ mod tests {
             );
             assert_eq!(model.image_tokens, IMAGE_TOKENS);
         }
-        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936]);
-        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 931_145_952, 639_348_512, 899_283_168]);
-        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4]);
+        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936, 7_912_178_944]);
+        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 931_145_952, 639_348_512, 899_283_168, 629_246_976]);
+        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4, Family::Qwen38]);
         // The window each was trained for, as its own configuration gives it.
-        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 262_144, 1_048_576, 1_048_576]);
+        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 262_144, 1_048_576, 1_048_576, 262_144]);
         // No two files of the catalogue have one size: an upload that names
         // no model is told apart by its size as well.
         let mut sizes: Vec<u64> = CATALOGUE.iter().flat_map(|m| Part::ALL.map(|part| m.part(part).bytes)).collect();
@@ -2374,25 +2474,26 @@ mod tests {
         }
     }
 
-    /// LICENSE, Schedule A, lists the native models a release may offer, and
-    /// by its Section 16 "changes as models are added to or removed from
-    /// the Software's catalogue": every model of the catalogue is named
-    /// there as the operator reads it, with the repository of its maker
-    /// that it was made from. The text is the operator's; a model that
-    /// joins waits here for his line.
     /// Which files carry a block for drafting, as each file's own metadata
-    /// says (`nextn_predict_layers` 1 in the four Qwen files, the key
-    /// absent from Inkling 2 Mini's; read with llama.cpp's gguf-py). The
+    /// says (`nextn_predict_layers` 1 in the five Qwen files and in Ternary
+    /// Bonsai 2.5 27B's, the key absent from Inkling 2 Mini's; read with
+    /// llama.cpp's gguf-py). The
     /// model server is given the draft's argument for these and for no
     /// other: it ends at its start when asked to draft with a file that
     /// has no such block.
     #[test]
     fn the_models_that_draft_are_the_ones_whose_files_carry_the_block() {
         let drafting: Vec<&str> = CATALOGUE.iter().filter(|model| model.drafts).map(|model| model.id).collect();
-        assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b"]);
+        assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
         assert!(!by_id("inkling-2-mini").unwrap().drafts);
     }
 
+    /// LICENSE, Schedule A, lists the native models a release may offer, and
+    /// by its Section 16 "changes as models are added to or removed from
+    /// the Software's catalogue": every model of the catalogue is named
+    /// there as the operator reads it, with the repository of its maker
+    /// that it was made from. The text is the operator's; a model that
+    /// joins waits here for his line.
     #[test]
     fn the_licences_schedule_names_every_model_of_the_catalogue() {
         let text = include_str!("../../../LICENSE");
