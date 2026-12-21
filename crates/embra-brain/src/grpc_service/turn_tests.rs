@@ -886,8 +886,11 @@ async fn the_turn_after_a_cut_one_carries_the_interrupted_block_once() {
         Take the work up from there if the operator's message below asks for it.\n\
         </interrupted_turn>";
     assert_eq!(told, format!("{block}\nwhere were we?"));
-    // What it follows in the history: the operator's message, and the
-    // reply as far as it got.
+    // What it follows in the history: the operator's message as it was
+    // sent (its retrieval found the graph's reads failing, and said so),
+    // and the reply as far as it got.
+    let first = last_of(&asked[0], "user");
+    assert!(first.ends_with("two to the ten?") && first.starts_with("<retrieved_context"), "{first}");
     let before: Vec<(&str, &str)> = asked[2]["messages"]
         .as_array()
         .expect("messages")
@@ -898,12 +901,40 @@ async fn the_turn_after_a_cut_one_carries_the_interrupted_block_once() {
         .collect();
     assert_eq!(
         before,
-        [("user", "two to the ten?"), ("assistant", format!("Let me work it out.\n\n{CUT_AFTER_TEXT}").as_str())]
+        [("user", first.as_str()), ("assistant", format!("Let me work it out.\n\n{CUT_AFTER_TEXT}").as_str())]
     );
 
     assert_eq!(last_of(&asked[3], "user"), "and then?", "said once");
-    // Nothing of the block is kept: the history holds the operator's words.
+    // The history the consoles read holds the operator's words; the model
+    // reads the turn as it was sent, block and all (`Message::sent`).
     assert_eq!(rig.saved()[2], row("user", "where were we?"));
+    assert!(asked[3]["messages"].as_array().unwrap().iter().any(|m| m["content"] == format!("{block}\nwhere were we?")), "shown again as it was sent");
+}
+
+/// The model reads a turn as it was sent at every later turn
+/// (`Message::sent`): the history it is shown only grows, so a model
+/// server resumes its cache of the conversation where the last request
+/// ended, and reads the new message alone, where a history rewritten at
+/// its save was read again from the turn before. The turn after a cut one
+/// carried the note of the cut in its message; the next request is the one
+/// before, message for message, then the reply it got and the new message.
+#[tokio::test]
+async fn each_request_begins_with_the_one_before_it_as_it_was_sent() {
+    let rig = Rig::new().await;
+    rig.then(refuses(400, "no such model")).then(says("Four.")).then(says("Yes."));
+
+    rig.say("two plus two?").await;
+    rig.say("and now?").await;
+    rig.say("and then?").await;
+
+    let asked = rig.asked().await;
+    assert_eq!(asked.len(), 3);
+    assert!(last_of(&asked[1], "user").contains("<interrupted_turn>"), "the second message carries the note of the cut");
+    let messages = |request: &Value| request["messages"].as_array().expect("messages").clone();
+    let (second, third) = (messages(&asked[1]), messages(&asked[2]));
+    assert_eq!(third[..second.len()], second[..], "the second request is where the third begins");
+    assert_eq!(third[second.len()..].iter().map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect::<Vec<_>>(), [("assistant", "Four."), ("user", "and then?")]);
+    assert_eq!(rig.saved()[2], row("user", "and now?"), "the consoles' history keeps the words");
 }
 
 /// A turn cut at its first call ran no tool: the next turn is told the cut

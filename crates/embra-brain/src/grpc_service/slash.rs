@@ -645,7 +645,9 @@ pub(super) async fn handle_slash_command(
                     // return convention): the SlashCommand arm runs it as
                     // the briefing's own turn (`Handed::Briefing`), which
                     // substitutes the `<session_resumption>` wrapper. Raw
-                    // `[Session resumed]` is what persists. A message another
+                    // `[Session resumed]` is what the consoles read of it,
+                    // and the wrapper what the model reads (`Message::sent`).
+                    // A message another
                     // console sent meanwhile may get the gate first, and is
                     // no briefing.
                     // Unlike SessionAttach, /switch briefs unconditionally —

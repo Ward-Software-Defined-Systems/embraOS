@@ -3645,12 +3645,14 @@ mod replay_tests {
                     path: "/embra/workspace/MEDIA/poster.png".into(),
                 }]),
                 reasoning: None,
+                sent: None,
             },
             Message {
                 role: "assistant".into(),
                 content: "a poster".into(),
                 attachments: None,
                 reasoning: None,
+                sent: None,
             },
         ];
         replay_history(&tx, "main", &history).await;

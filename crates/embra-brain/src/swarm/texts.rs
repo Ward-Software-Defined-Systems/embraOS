@@ -207,10 +207,16 @@ pub(crate) struct Work<'a> {
     pub beside: &'a [Msg<'a>],
     /// How many more of those wait for the next turn.
     pub beside_later: usize,
-    /// The messages before this one, newest first.
+    /// The messages before this one, newest first: where an earlier block
+    /// of the epoch's session is in the model's view (`since_last`), those
+    /// no block listed since.
     pub recent: &'a [Msg<'a>],
     /// How many messages before those are not in `recent`.
     pub earlier: usize,
+    /// An earlier block of the epoch's session is in the model's view: it
+    /// is read at every turn as it was sent (`brain::Message::sent`), and
+    /// `recent` lists what came since.
+    pub since_last: bool,
     /// The work's body at most, in characters: its kind's size.
     pub body_max: usize,
 }
@@ -247,17 +253,21 @@ To decline, call swarm_send with kind \"decline\", in_reply_to \"{id}\" and your
     }
     if work.recent.is_empty() {
         if work.beside.is_empty() {
-            text.push_str("No message came before this one.\n");
+            text.push_str(if work.since_last { "No other message came since your last swarm turn's block.\n" } else { "No message came before this one.\n" });
         }
     } else {
-        text.push_str("Recent messages, newest first (swarm_status shows the rest):\n");
+        text.push_str(if work.since_last {
+            "Messages since your last swarm turn's block, newest first (swarm_status shows the rest):\n"
+        } else {
+            "Recent messages, newest first (swarm_status shows the rest):\n"
+        });
         for msg in work.recent.iter().take(RECENT_MAX) {
             text.push_str(&listed(msg, RECENT_SHOWN, true));
             text.push('\n');
         }
         let earlier = work.earlier + work.recent.len().saturating_sub(RECENT_MAX);
         if earlier > 0 {
-            text.push_str(&format!("({earlier} earlier ones are not listed here.)\n"));
+            text.push_str(&if work.since_last { format!("({earlier} more since then are not listed here.)\n") } else { format!("({earlier} earlier ones are not listed here.)\n") });
         }
     }
     text.push_str(&format!("The request:\n{}\n</swarm_work>", body(work.msg.body, work.body_max, work.msg.id)));
@@ -752,6 +762,7 @@ mod tests {
             earlier: 0,
             recent: &recent,
             body_max: 64 << 10,
+            since_last: false,
         };
         assert_eq!(
             work_block(&work),
@@ -799,6 +810,7 @@ The request:\n> Read archive K7\n> and list its gaps.\n</swarm_work>"
             recent: &recent,
             earlier: 30,
             body_max: 64 << 10,
+            since_last: false,
         };
         let text = work_block(&work);
         assert!(
@@ -845,6 +857,7 @@ The request:\n> Read archive K7.\n</swarm_work>"
             earlier: 0,
             recent: &[],
             body_max: 64 << 10,
+            since_last: false,
         };
         let block = work_block(&work);
         for (text, rows) in [(&reports, 1), (&block, 1)] {
@@ -903,6 +916,7 @@ The request:\n> Read archive K7.\n</swarm_work>"
             earlier: 0,
             recent: &recent,
             body_max: 64 << 10,
+            since_last: false,
         };
         let text = work_block(&work);
         let lower = text.to_ascii_lowercase();
@@ -949,6 +963,7 @@ The request:\n> Read archive K7.\n</swarm_work>"
             earlier: 0,
             recent: &many,
             body_max: 1000,
+            since_last: false,
         };
         let text = work_block(&work);
         assert!(text.contains(&format!("Goal of the epoch: {}…\n", "x".repeat(GOAL_SHOWN))), "the goal is cut and says so");

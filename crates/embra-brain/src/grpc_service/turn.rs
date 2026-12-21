@@ -606,8 +606,11 @@ async fn run_request(
             // Auto-KG-enrichment: wrap the user message in a <retrieved_context>
             // block when the knowledge graph has relevant prior knowledge. The
             // system prompt is left untouched so Anthropic prompt caching stays
-            // warm. History persistence below saves `msg.content` (raw), so the
-            // wrapper never leaks into subsequent turns.
+            // warm. The turn is saved with `msg.content` (what the consoles and
+            // the session tools read) and with what the model was sent
+            // (`Message::sent`), which every later turn reads it as: the
+            // history the model is shown only grows, and a model server's
+            // cache of the conversation holds across turns.
             // Media on this turn: the client's explicit `attachment_ids` ∪
             // whatever `/attach` staged for the session. Synthetic turns
             // (resume briefing, delete-flow memorize) never consume the
@@ -857,12 +860,15 @@ async fn run_request(
                 media::replay::put_back_reasoning(&mut api_messages, &history);
             }
             // Attached files ride the model-facing text ahead of the
-            // operator's words, inside the turn's one text block. What is
-            // persisted stays `msg.content` plus the refs.
+            // operator's words, inside the turn's one text block. They are
+            // saved as their refs, and read again from them between the two
+            // parts of what the turn was sent (`Message::sent`).
             let files_block = media::text::render_attached_files(&turn_files);
             // What happened since this session's last turn — fired
             // reminders, cron runs — ahead of the files and the words,
-            // rendered once and never persisted. A briefing carries
+            // rendered once: the turn is read as it was sent at every later
+            // turn (`Message::sent`), and the next one is told only what
+            // came since. A briefing carries
             // <while_away> instead, and the delete flow carries nothing.
             // The turn before this one was cut by a failed model call: the
             // model is told so, and which of that turn's tool calls are on
@@ -914,26 +920,32 @@ async fn run_request(
                 }
                 _ => None,
             };
-            let mut parts: Vec<String> = Vec::new();
+            // What stands before the files, the files, and what stands after
+            // them: the turn is saved with the two parts as it is sent
+            // (`Message::sent`), and its files are read again from their
+            // references, between them (`media::replay::model_text`).
+            let mut before: Vec<String> = Vec::new();
             if let Some(interrupted) = interrupted_block {
-                parts.push(interrupted);
+                before.push(interrupted);
             }
             if let Some(events) = events_block {
-                parts.push(events);
+                before.push(events);
             }
-            if !files_block.is_empty() {
-                parts.push(files_block);
-            }
+            let mut after: Vec<String> = Vec::new();
             // The operator's own turn on the leader, in the session of the
             // epoch it leads: where the epoch stands, in one line.
             if job.is_none()
                 && swarm.seat().is_some_and(|seat| seat.session == session_name)
                 && let Some(header) = swarm.leader_header()
             {
-                parts.push(header);
+                after.push(header);
             }
-            parts.push(enriched);
-            let model_text = parts.join("\n");
+            after.push(enriched);
+            let sent = crate::brain::Sent { before: before.join("\n"), after: after.join("\n") };
+            let model_text = media::replay::model_text(&sent.before, &files_block, &sent.after);
+            // A continued turn sends the cut call's messages again, and no
+            // message of its own.
+            let sent = (!continuing).then_some(sent);
             api_messages.push(if turn_images.is_empty() {
                 ApiMessage::user_text(&model_text)
             } else {
@@ -1773,13 +1785,13 @@ async fn run_request(
 
             // Save conversation to session history.
             //
-            // Persistence still uses the legacy Message { role, content: String }
-            // shape — Stage 8 introduces format_version-aware typed-block
-            // storage. We store the raw user message (pre-enrichment) and the
-            // concatenated text of the final assistant response. Thinking
-            // signatures and tool_use/tool_result blocks are NOT persisted in
-            // Stage 5; the model doesn't require cross-turn thinking
-            // preservation, and tool results are dropped silently (they reconstruct
+            // Persistence uses the Message { role, content } shape, with the
+            // fields added since: the operator's message as the consoles read
+            // it, with what the model was sent in its place (`Message::sent`:
+            // the context around the words, a wrapper, a swarm turn's block),
+            // which every later turn reads it as; and the concatenated text of
+            // the reply. Thinking signatures and tool_use/tool_result blocks
+            // are not persisted: tool results are dropped (they reconstruct
             // on re-runs if the user asks again).
             if cut && is_briefing {
                 info!(
@@ -1802,7 +1814,7 @@ async fn run_request(
                 // call failed showed the model nothing of it: the watermark
                 // stays, and the next turn carries the same events.
                 let turn = [
-                    Message::user_with_attachments(&msg.content, turn_refs.clone()),
+                    Message::user_with_attachments(&msg.content, turn_refs.clone()).with_sent(sent.clone()),
                     Message::assistant_with_attachments(&final_text, turn_assistant_refs.clone())
                         .with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),
                 ];
@@ -1817,6 +1829,13 @@ async fn run_request(
                     // the rows past this count (`send_history_length`).
                     Ok(held) => {
                         on_the_hub.saved();
+                        // What the block of a swarm turn showed is in the
+                        // model's view from now on: the next block shows
+                        // the frame whole only where it moved, and lists
+                        // what no block listed (`Hub::note_shown`).
+                        if let Some(shows) = job.and_then(|job| job.shows.as_ref()).filter(|shows| shows.session == session_name) {
+                            swarm.note_shown(shows);
+                        }
                         if let Some(len) = held {
                             send_history_length(tx, &session_name, len).await;
                         }

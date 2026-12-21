@@ -4,9 +4,11 @@
 //! It queries the knowledge graph with the raw user message, and if there are
 //! qualifying results, wraps the user message in a `<retrieved_context>` block
 //! before handing it to the Brain. The system prompt is untouched so Anthropic
-//! prompt caching stays warm. The wrapped message is only used for the in-flight
-//! API call — `grpc_service` persists `msg.content` (the raw version) to session
-//! history, so enrichment never leaks into subsequent turns.
+//! prompt caching stays warm. The turn is saved with `msg.content` (the raw
+//! version, what the consoles and the session tools read) and with the wrapped
+//! message (`brain::Message::sent`), which the model reads it as at every later
+//! turn: a node an earlier turn was sent is in its view, and is not recalled a
+//! second time while it reads the same (`not_in_view`).
 
 use crate::brain::Message;
 use crate::config::SystemConfig;
@@ -168,6 +170,14 @@ pub async fn retrieved_block(
         .filter(|r| qualifies(r))
         .take(MAX_INJECTED)
         .collect();
+    // A node an earlier turn of this session was sent as it reads now is
+    // in the model's view already (`Message::sent`), and is not shown a
+    // second time: one revised since is, in its new words, and so is one
+    // superseded since, with its successor named.
+    let superseders = if qualifying.is_empty() { HashMap::new() } else { super::supersession::superseders(db).await };
+    let recalled = qualifying.len();
+    let qualifying = not_in_view(qualifying, history, &superseders);
+    let in_view = recalled - qualifying.len();
 
     // Funnel observability (2026-07-31): the candidates_* fields are
     // PRE-threshold counts across the whole retrieval funnel — the journal
@@ -195,6 +205,7 @@ pub async fn retrieved_block(
         top_cosine_raw = %cosine_field(stats.top_cosine_raw),
         top_cosine_expanded = %cosine_field(stats.top_cosine_expanded),
         failed_reads = %stats.failed_reads.join(","),
+        in_view,
         result_count = qualifying.len(),
         top_score = qualifying.first().map(|r| r.score).unwrap_or(0.0),
         injected = %injected.join(","),
@@ -210,8 +221,30 @@ pub async fn retrieved_block(
 
     // A superseded node is still injected, with its successor named: the
     // ranking is unchanged and the mark tells the model which claim stands.
-    let superseders = super::supersession::superseders(db).await;
     Some(retrieved_context_block(&qualifying, &superseders, "", &stats.failed_reads))
+}
+
+/// What a block's line says of a node, its score aside: the part an
+/// earlier turn's message holds word for word where it showed the node as
+/// it reads now.
+fn line_of(r: &RankedNode) -> String {
+    format!("[{}:{}] {} (score: ", r.node.collection, r.node.id, r.node.content_preview)
+}
+
+/// The nodes that are not in the model's view already: a node an earlier
+/// turn of this session was sent with, as it reads now, is shown there at
+/// every turn (`Message::sent`), and is left out. One whose words changed
+/// since reads otherwise and stays, and so does one superseded now, whose
+/// line names its successor.
+fn not_in_view<'a>(qualifying: Vec<&'a RankedNode>, history: &[Message], superseders: &HashMap<NodeKey, NodeKey>) -> Vec<&'a RankedNode> {
+    let sent: Vec<&crate::brain::Sent> = history.iter().filter_map(|m| m.sent.as_ref()).collect();
+    qualifying
+        .into_iter()
+        .filter(|r| {
+            let line = line_of(r);
+            successor_of(superseders, &r.node.collection, &r.node.id).is_some() || !sent.iter().any(|sent| sent.after.contains(&line) || sent.before.contains(&line))
+        })
+        .collect()
 }
 
 /// The `<retrieved_context>` block and the operator's message after it.
@@ -256,10 +289,11 @@ fn retrieved_context_block(
 
 /// Brain-facing wrapper for a resume-briefing turn. Used in place of
 /// `build_turn_context` when the turn is handed a briefing
-/// (`Handed::Briefing`). The wrapper is per-turn only — the synthetic UserMessage's
-/// raw content (`[Session resumed]`) is what persists to history, so
-/// this instruction never leaks into subsequent turns. The system
-/// prompt is untouched, so prompt caching stays warm.
+/// (`Handed::Briefing`). The synthetic UserMessage's raw content
+/// (`[Session resumed]`) is what the consoles read of the turn; the model
+/// reads it as it was sent, this wrapper (`brain::Message::sent`), whose
+/// words say it was that turn's. The system prompt is untouched, so prompt
+/// caching stays warm.
 ///
 /// `away` is the digest of what happened while the operator was away
 /// (`sessions::away::render`), when anything did.
@@ -348,8 +382,9 @@ fn is_chatty_filler(s: &str) -> bool {
 mod resumption_context_tests {
     //! Verifies the brain-facing wrapper used in place of
     //! `build_turn_context` when the turn is handed a briefing
-    //! (`Handed::Briefing`). The wrapper is per-turn only — raw `msg.content`
-    //! (`[Session resumed]`) is what persists to history.
+    //! (`Handed::Briefing`). Raw `msg.content` (`[Session resumed]`) is what
+    //! the consoles read of the turn, and the wrapper what the model reads
+    //! (`brain::Message::sent`).
     use super::*;
 
     #[test]
@@ -430,6 +465,35 @@ mod injection_gate_tests {
         assert!(block.ends_with("</retrieved_context>\n\nwhat do we know?"), "{block}");
         let clean = retrieved_context_block(&[], &superseders, "what do we know?", &[]);
         assert!(!clean.contains("failed"), "{clean}");
+    }
+
+    /// A node an earlier turn of the session was sent with, as it reads
+    /// now, is in the model's view (`Message::sent`) and is not recalled a
+    /// second time; one whose words changed since is, in its new words, and
+    /// so is one superseded since. A turn the session saved before the
+    /// sent text, whose words were all it kept, holds none.
+    #[test]
+    fn a_node_in_the_view_already_is_not_recalled_a_second_time() {
+        let node = |id: &str, preview: &str| {
+            let mut r = ranked(0.7, MIN_RELEVANCE);
+            r.node.id = id.to_string();
+            r.node.content_preview = preview.to_string();
+            r
+        };
+        let (shown, revised, other, replaced) =
+            (node("cron", "the backup job runs at two"), node("guardian", "the tool rebuilds at boot"), node("ssh", "keys live on STATE"), node("old", "the clone lives in repos/"));
+        let earlier = retrieved_context_block(&[&shown, &node("guardian", "the tool rebuilt at boot"), &replaced], &HashMap::new(), "", &[]);
+        let history = vec![
+            Message::user("when does it run?").with_sent(Some(crate::brain::Sent { before: String::new(), after: format!("{earlier}when does it run?") })),
+            Message::assistant("At two."),
+            Message::user(format!("{earlier}an older turn's words")),
+        ];
+        let superseders: HashMap<NodeKey, NodeKey> =
+            [(("memory.semantic".to_string(), "old".to_string()), ("memory.semantic".to_string(), "new".to_string()))].into_iter().collect();
+        let kept = not_in_view(vec![&shown, &revised, &other, &replaced], &history, &superseders);
+        let ids: Vec<&str> = kept.iter().map(|r| r.node.id.as_str()).collect();
+        assert_eq!(ids, ["guardian", "ssh", "old"], "the node shown as it reads is left out; the revised, the new and the superseded stay");
+        assert_eq!(not_in_view(vec![&shown], &history[1..], &HashMap::new()).len(), 1, "words saved without what was sent hold no node");
     }
 
     #[test]

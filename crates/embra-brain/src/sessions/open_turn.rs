@@ -88,7 +88,8 @@ pub(crate) fn restart_reply(text: &str) -> String {
 #[derive(Debug)]
 pub(crate) enum Recovered {
     /// The turn, as a cut one: the operator's message and the reply so far.
-    Turn([Message; 2]),
+    /// Boxed: a message carries what it was sent as well (`Message::sent`).
+    Turn(Box<[Message; 2]>),
     /// The history holds the message already: the turn was saved, and the
     /// process ended before the meta followed.
     AlreadySaved,
@@ -101,7 +102,7 @@ pub(crate) fn recover_record(turns: &[Message], record: &OpenTurn) -> Recovered 
     if saved {
         Recovered::AlreadySaved
     } else {
-        Recovered::Turn([record.message.clone(), Message::assistant(restart_reply(&record.text))])
+        Recovered::Turn(Box::new([record.message.clone(), Message::assistant(restart_reply(&record.text))]))
     }
 }
 
@@ -191,7 +192,7 @@ async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMet
     let mut appended: Vec<&OpenTurn> = Vec::new();
     for record in &records {
         if let Recovered::Turn(turn) = recover_record(&history.turns, record) {
-            history.turns.extend(turn);
+            history.turns.extend(*turn);
             appended.push(record);
         }
     }
@@ -304,16 +305,18 @@ mod tests {
     #[test]
     fn a_record_left_by_a_restart_becomes_a_cut_turn() {
         let earlier = [Message::user("hello"), Message::assistant("Hello.")];
-        let Recovered::Turn([asked, reply]) = recover_record(&earlier, &record("read the files", 2, "", 0)) else {
+        let Recovered::Turn(turn) = recover_record(&earlier, &record("read the files", 2, "", 0)) else {
             panic!("the turn is not in the history yet")
         };
+        let [asked, reply] = *turn;
         assert_eq!((asked.role.as_str(), asked.content.as_str()), ("user", "read the files"));
         assert_eq!(reply.content, "(turn interrupted by an embraOS restart)");
 
-        let Recovered::Turn([_, reply]) = recover_record(&earlier, &record("read the files", 2, "Two are read.\n", 3))
+        let Recovered::Turn(turn) = recover_record(&earlier, &record("read the files", 2, "Two are read.\n", 3))
         else {
             panic!("the turn is not in the history yet")
         };
+        let [_, reply] = *turn;
         assert_eq!(reply.content, "Two are read.\n\n(response interrupted by an embraOS restart)");
     }
 

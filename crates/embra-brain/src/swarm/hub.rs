@@ -197,6 +197,36 @@ struct Inner {
     /// An epoch its operator put away here (`/swarm dismiss`), and how: the
     /// runner closes its sessions that are still open.
     put_away: Option<(String, End)>,
+    /// What the saved blocks of the swarm turns in an epoch's session show
+    /// the model, which reads every turn as it was sent
+    /// (`brain::Message::sent`).
+    shown: Shown,
+}
+
+/// What the blocks of the swarm turns saved in one session of an epoch in
+/// this start of the brain show the model already: the version of the frame
+/// the last of them showed, and the messages they listed or carried. A block
+/// shows the frame whole where its version is another, and lists what no
+/// block listed (`grpc_service::swarm::told`). By session: the model reads
+/// the turns of the session it is in, and an epoch that goes on in a new one
+/// (`epoch-<id>-2`) holds nothing there yet. In memory: the first block
+/// after a start, or in another session, shows everything; one whose turn is
+/// not saved moves nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Shown {
+    /// The session, by its name; empty for none.
+    pub session: String,
+    pub frame: Option<u64>,
+    pub listed: BTreeSet<MsgId>,
+}
+
+/// What one block showed: the session it was sent in, the frame's version
+/// where it showed one, and the messages it listed or carried.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Shows {
+    pub session: String,
+    pub frame: Option<u64>,
+    pub listed: Vec<MsgId>,
 }
 
 pub(crate) struct Hub {
@@ -287,6 +317,7 @@ impl Hub {
                 clearance: None,
                 open: None,
                 put_away: None,
+                shown: Shown::default(),
             }),
             standing,
             stir: Notify::new(),
@@ -373,6 +404,31 @@ impl Hub {
 
     pub(crate) fn standing(&self) -> Standing {
         self.standing.borrow().clone()
+    }
+
+    /// What the saved blocks of the swarm turns in `session` show the model
+    /// already; nothing for another session.
+    pub(crate) fn shown(&self, session: &str) -> Shown {
+        let inner = self.lock();
+        if inner.shown.session == session { inner.shown.clone() } else { Shown::default() }
+    }
+
+    /// A block's turn is saved: what it showed is in the model's view from
+    /// now on. A block in another session starts over; the messages listed
+    /// are kept while the view keeps them, which a later block could list.
+    pub(crate) fn note_shown(&self, shows: &Shows) {
+        let mut inner = self.lock();
+        if inner.shown.session != shows.session {
+            inner.shown = Shown { session: shows.session.clone(), ..Shown::default() };
+        }
+        if shows.frame.is_some() {
+            inner.shown.frame = shows.frame;
+        }
+        inner.shown.listed.extend(shows.listed.iter().copied());
+        let Inner { view, shown, .. } = &mut *inner;
+        if let Some(view) = view.as_ref() {
+            shown.listed.retain(|id| view.entry(*id).is_some());
+        }
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Standing> {
@@ -1536,6 +1592,30 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    /// What the saved blocks of the turns in an epoch's session show the
+    /// model is kept for that session: the frame's version where a block
+    /// showed one, and the messages listed while the view keeps them, for a
+    /// later block could list one it holds no more. A block in another
+    /// session (the epoch's next one, another epoch's) starts over, and a
+    /// block that shows no frame keeps the version it found.
+    #[test]
+    fn what_saved_blocks_show_is_kept_for_their_session_while_the_view_keeps_their_messages() {
+        use crate::swarm::view::test_support::entry;
+        let (hub, _link) = hub_in_epoch(1);
+        hub.told(event(20, wire::watch_event::Change::Entry(entry(2, 10, "finding", &[0], None, "A note."))));
+        let (kept, gone) = (MsgId { author: 2, seq: 10 }, MsgId { author: 2, seq: 99 });
+        let (session, next) = ("epoch-3f9a1c2e77b0", "epoch-3f9a1c2e77b0-2");
+        assert_eq!(hub.shown(session), Shown::default(), "nothing before a block is saved");
+        hub.note_shown(&Shows { session: session.into(), frame: Some(2), listed: vec![kept, gone] });
+        assert_eq!(hub.shown(session), Shown { session: session.into(), frame: Some(2), listed: [kept].into_iter().collect() });
+        hub.note_shown(&Shows { session: session.into(), frame: None, listed: Vec::new() });
+        assert_eq!(hub.shown(session).frame, Some(2), "a block without a frame keeps the version");
+        assert_eq!(hub.shown(next), Shown::default(), "nothing of another session: the epoch's next one holds none of it");
+        hub.note_shown(&Shows { session: next.into(), frame: Some(0), listed: Vec::new() });
+        assert_eq!(hub.shown(session), Shown::default(), "a block in another session starts over");
+        assert_eq!(hub.shown(next).frame, Some(0));
+    }
     use crate::swarm::view::test_support::{entry, member, running};
     use crate::swarm::Place;
     use embra_boot::swarm::ServiceState;

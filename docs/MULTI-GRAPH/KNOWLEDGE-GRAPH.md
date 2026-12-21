@@ -310,16 +310,16 @@ Each line names its node as `<collection>:<id>`, the form `knowledge_traverse` p
 
 The wrapper instructs the model to treat injected context as background rather than user instructions — important because retrieved content can include arbitrary past text (potentially adversarial in shared environments).
 
-### Per-turn-only invariant
+### Kept as it was sent
 
-The wrapped message is used for the in-flight provider call only. `grpc_service/turn.rs` persists the raw `msg.content` to session history. On the next turn, the model sees the previous turn's raw user message without the wrapper. Two consequences:
+The wrapped message is what the model is sent, and the turn is saved with it. `grpc_service/turn.rs` writes the raw `msg.content`, which the consoles and the session tools read, and beside it what the model was sent (`brain::Message::sent`), which every later turn reads it as. The history the model is shown only grows, so a model server that keeps a conversation's cache (Ollama, LM Studio, the native model server, a cloud provider's prompt cache) resumes it where the last request ended and reads the new message alone. Two consequences:
 
-- The wrapper never appears in conversation history. There is no leakage.
+- A node an earlier turn of the session was sent is in the model's view. Retrieval leaves it out of the next block while it reads the same (`enrichment::not_in_view`, by its line's `[<collection>:<id>] <preview>`), shows it again in its new words once it changed, and with its successor named once it was superseded.
 - The system prompt is never modified by enrichment, so Anthropic ephemeral prompt caching stays warm across turns. The cost of enrichment is the retrieval pipeline itself — a handful of windowed fetches plus indexed edge hops (measured ~2 s worst-case, sub-second typical, against a ~99k-edge production graph) — not a cache invalidation.
 
 ### Resume briefing variant
 
-When a session resumes (`SessionManager.pending_resume_briefing` is set), `build_resumption_context` (`enrichment.rs`) substitutes a different wrapper that instructs the model to recap the prior session in 2-4 sentences. The raw user message in this case is the synthetic `[Session resumed]` marker — not operator-typed input — so it never surfaces back through history. `SessionAttach` sets the flag only when the session has been idle ≥ 30 minutes (`RESUME_BRIEFING_MIN_IDLE_SECS`, vs `meta.last_active`) and no briefing started in the last 120 s — transport reconnects (mobile WS flaps) resume silently; `/switch` sets it unconditionally. (The dispatch sites are `SessionAttach` and `/switch` in `crates/embra-brain/src/grpc_service/` (`turn.rs`, `slash.rs`); the gate's constants are `RESUME_BRIEFING_MIN_IDLE_SECS` and `RESUME_BRIEFING_ATTEMPT_COOLDOWN_SECS`.)
+When a session resumes (`SessionManager.pending_resume_briefing` is set), `build_resumption_context` (`enrichment.rs`) substitutes a different wrapper that instructs the model to recap the prior session in 2-4 sentences. The raw user message in this case is the synthetic `[Session resumed]` marker, not operator-typed input: the consoles read the marker, and the model reads the wrapper the turn was sent, whose words say it was that turn's. `SessionAttach` sets the flag only when the session has been idle ≥ 30 minutes (`RESUME_BRIEFING_MIN_IDLE_SECS`, vs `meta.last_active`) and no briefing started in the last 120 s — transport reconnects (mobile WS flaps) resume silently; `/switch` sets it unconditionally. (The dispatch sites are `SessionAttach` and `/switch` in `crates/embra-brain/src/grpc_service/` (`turn.rs`, `slash.rs`); the gate's constants are `RESUME_BRIEFING_MIN_IDLE_SECS` and `RESUME_BRIEFING_ATTEMPT_COOLDOWN_SECS`.)
 
 ---
 

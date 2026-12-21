@@ -2,8 +2,9 @@
 //! digest a resume briefing carries. The brain builds it from what is stored
 //! — memory entries created, sessions created and deleted, cron jobs that
 //! ran, reminders that fired — so the briefing needs no tool call. It rides
-//! the briefing turn's user message and is not persisted: the history keeps
-//! `[Session resumed]`.
+//! the briefing turn's user message: the history the consoles read keeps
+//! `[Session resumed]`, and the model reads the turn as it was sent
+//! (`brain::Message::sent`).
 
 use chrono::{DateTime, Utc};
 

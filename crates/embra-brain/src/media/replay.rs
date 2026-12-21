@@ -38,7 +38,10 @@ pub const IMAGE_ONLY_PLACEHOLDER: &str = "(see attached image)";
 /// Text-only history conversion — the pre-media shape, kept as the fast
 /// path so sessions without attachments are untouched.
 pub fn legacy_message_to_api(m: &Message) -> ApiMessage {
-    let block = Block::Text(m.content.clone());
+    let block = Block::Text(match (m.role.as_str(), &m.sent) {
+        ("user", Some(sent)) => model_text(&sent.before, "", &sent.after),
+        _ => m.content.clone(),
+    });
     match m.role.as_str() {
         "user" => ApiMessage::User { content: vec![block] },
         _ => ApiMessage::Assistant { content: vec![block] },
@@ -64,6 +67,17 @@ pub fn not_inlined_file_placeholder(r: &AttachmentRef) -> String {
 /// What a text ref costs inline: its size, capped at what a turn shows.
 fn inline_text_cost(r: &AttachmentRef) -> u64 {
     r.bytes.min(TEXT_INLINE_MAX as u64)
+}
+
+/// A user message's text as the model is sent it: what stands before the
+/// turn's attached files and the files, each on a line of its own where
+/// it is there, then what stands after them, always. The turn that is sent
+/// and every later reading of it (`history_to_api`) are joined here, so a
+/// turn reads back as it was sent, files and all, while they are inlined.
+pub fn model_text(before: &str, files_block: &str, after: &str) -> String {
+    let mut parts: Vec<&str> = [before, files_block].into_iter().filter(|part| !part.is_empty()).collect();
+    parts.push(after);
+    parts.join("\n")
 }
 
 /// Put the reasoning a turn kept back in front of its answer, for a model
@@ -147,6 +161,9 @@ pub async fn history_to_api(
                 }
                 if inline[ti][ri] {
                     match text::read_text_file(std::path::Path::new(&r.path)).await {
+                        // A turn read back as it was sent names its file as
+                        // it was sent: by the reference's name and size.
+                        Ok((upload, text)) if m.sent.is_some() => files.push((TextUpload { name: r.name.clone(), media_type: r.media_type.clone(), bytes: r.bytes, ..upload }, text)),
                         Ok(read) => files.push(read),
                         Err(e) => {
                             tracing::warn!(target: "media", path = %r.path, error = %e, "history text file not loadable; placeholder");
@@ -171,21 +188,22 @@ pub async fn history_to_api(
                 placeholders.push(not_inlined_placeholder(r));
             }
         }
-        let mut text = if !m.content.trim().is_empty() {
-            m.content.clone()
-        } else if has_image_ref {
-            IMAGE_ONLY_PLACEHOLDER.to_string()
-        } else {
-            FILE_ONLY_PLACEHOLDER.to_string()
+        let files_block = text::render_attached_files(&files);
+        let mut text = match &m.sent {
+            // As it was sent: the files between the two parts, where they
+            // stood, and what is no longer inlined named after them.
+            Some(sent) => model_text(&sent.before, &files_block, &sent.after),
+            None if !m.content.trim().is_empty() => m.content.clone(),
+            None if has_image_ref => IMAGE_ONLY_PLACEHOLDER.to_string(),
+            None => FILE_ONLY_PLACEHOLDER.to_string(),
         };
         for p in placeholders {
             text.push('\n');
             text.push_str(&p);
         }
-        // As on the turn it arrived: the files ahead of the words, in the
-        // one text block.
-        let files_block = text::render_attached_files(&files);
-        if !files_block.is_empty() {
+        // A turn saved before the sent text: the files ahead of the words,
+        // in the one text block.
+        if m.sent.is_none() && !files_block.is_empty() {
             text = format!("{files_block}\n{text}");
         }
         out.push(if images.is_empty() {
@@ -501,6 +519,48 @@ mod tests {
         assert!(t.starts_with("where\n[file: gone.md (2 KB) — not inlined; path "), "{t}");
         assert!(t.ends_with("; use file_read to read it]"), "{t}");
         assert!(!t.contains("<attached_file"), "{t}");
+    }
+
+    /// A turn saved with what it was sent reads back as it was sent: the
+    /// part before its files, the files as the turn showed them (named and
+    /// sized by their references, whatever the file on the disk is called),
+    /// and the part after them, joined as the turn joined them. Without
+    /// files it is the two parts; a reply and a turn saved before it read as
+    /// before. A file that is not there any more is named after it, as on
+    /// every turn.
+    #[tokio::test]
+    async fn a_turn_reads_back_as_it_was_sent_with_its_files_where_they_stood() {
+        let tmp = TempDir::new();
+        let store = MediaStore::at(&tmp.0);
+        let mut r = text_ref_at(&tmp.0, "stored-7f3a.md", "the map", 7);
+        r.name = "map.md".into();
+        let sent = crate::brain::Sent { before: "<events_since_last_turn>\nnone\n</events_since_last_turn>".into(), after: "<retrieved_context>x</retrieved_context>\n\nread it".into() };
+        let turn = Message::user_with_attachments("read it", vec![r.clone()]).with_sent(Some(sent.clone()));
+        let out = history_to_api(&store, &[turn.clone(), Message::assistant("Read.")], MEDIA_HISTORY_MAX_BYTES).await;
+        let upload = TextUpload { name: "map.md".into(), path: std::path::PathBuf::from(&r.path), bytes: 7, media_type: "text/markdown".into() };
+        let as_sent = model_text(&sent.before, &text::render_attached_files(&[(upload, "the map".to_string())]), &sent.after);
+        assert_eq!(user_text(&out[0]), as_sent);
+        assert!(as_sent.contains("<attached_file name=\"map.md\"") && as_sent.ends_with("read it"));
+        assert!(matches!(&out[1], ApiMessage::Assistant { .. }));
+        let words = Message::user("hello there").with_sent(Some(crate::brain::Sent { before: String::new(), after: "<retrieved_context>y</retrieved_context>\n\nhello there".into() }));
+        assert_eq!(user_text(&history_to_api(&store, &[words], MEDIA_HISTORY_MAX_BYTES).await[0]), "<retrieved_context>y</retrieved_context>\n\nhello there");
+        assert_eq!(user_text(&history_to_api(&store, &[Message::user("hello there")], MEDIA_HISTORY_MAX_BYTES).await[0]), "hello there");
+        // A file that is gone is named, not shown: the turn's text is what it was otherwise.
+        let mut gone = turn;
+        gone.attachments.as_mut().unwrap()[0].bytes = 4 << 20;
+        std::fs::remove_file(&r.path).unwrap();
+        let t = user_text(&history_to_api(&store, &[gone], MEDIA_HISTORY_MAX_BYTES).await[0]);
+        assert!(t.starts_with(&format!("{}\n{}\n[file: map.md (4096 KB) — not inlined", sent.before, sent.after)), "{t}");
+    }
+
+    /// The join: what stands before the files and the files each where they
+    /// are there, then what stands after them, always.
+    #[test]
+    fn a_messages_parts_are_joined_as_the_turn_joined_them() {
+        assert_eq!(model_text("", "", "words"), "words");
+        assert_eq!(model_text("before", "", "words"), "before\nwords");
+        assert_eq!(model_text("", "files", "words"), "files\nwords");
+        assert_eq!(model_text("before", "files", ""), "before\nfiles\n");
     }
 
     #[tokio::test]

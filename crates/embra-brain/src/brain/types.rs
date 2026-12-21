@@ -30,6 +30,37 @@ pub struct Message {
     /// console and no session tool shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// What the model was sent in this user message's place, where that is
+    /// more than `content`: the operator's words with the turn's context
+    /// (what was recalled for them, the events since the last turn, the
+    /// note of a turn that was cut, the leader's line), a briefing's or a
+    /// trigger's wrapper, or the block of a swarm turn. The model reads the
+    /// turn as it was sent at every later turn
+    /// (`media::replay::history_to_api`): a history the model is shown
+    /// again as it was is one a model server resumes from its cache of the
+    /// conversation, where one rewritten at its save is read again from
+    /// the change. Every other reader (the consoles' replay, the session
+    /// tools, the summaries, retrieval's topic) reads `content`.
+    /// Serde-additive: absent where nothing was added, and on every turn
+    /// saved before it, which reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Sent>,
+}
+
+/// A user message as it was sent, around the turn's attached files: the
+/// files are read again from their references when the turn is read back,
+/// under the same budget as before (`media::replay`), and stand between
+/// the two parts, where they stood. `media::replay::model_text` joins the
+/// three, for the turn that is sent and for every later reading of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    /// What stood before the files: the note of a turn that was cut, the
+    /// events since the last turn.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub before: String,
+    /// What stood after them: the leader's line, the words with what was
+    /// recalled for them, a wrapper, or a swarm turn's block.
+    pub after: String,
 }
 
 /// Persisted pointer to one attachment. An image: `id` names it in the
@@ -62,6 +93,7 @@ impl Message {
             content: content.into(),
             attachments: None,
             reasoning: None,
+            sent: None,
         }
     }
 
@@ -71,6 +103,7 @@ impl Message {
             content: content.into(),
             attachments: None,
             reasoning: None,
+            sent: None,
         }
     }
 
@@ -95,6 +128,16 @@ impl Message {
         self.reasoning = reasoning.filter(|r| !r.trim().is_empty());
         self
     }
+
+    /// The message as it was sent; none where that was its `content` and
+    /// nothing more, with no attachment, which the model then reads. A
+    /// message with attachments keeps it, so its files read back named as
+    /// they were sent (`media::replay::history_to_api`).
+    pub fn with_sent(mut self, sent: Option<Sent>) -> Self {
+        let words_alone = |sent: &Sent| sent.before.is_empty() && sent.after == self.content && self.attachments.is_none();
+        self.sent = sent.filter(|sent| !words_alone(sent));
+        self
+    }
 }
 
 #[cfg(test)]
@@ -108,6 +151,32 @@ mod attachment_serde_tests {
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"role":"user","content":"hi"}"#);
         let m = Message::user_with_attachments("hi", vec![]);
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"role":"user","content":"hi"}"#);
+    }
+
+    /// A turn is saved with what it was sent where that was more than its
+    /// words, and with nothing more where it was not: such a message keeps
+    /// the shape it had before. The sent text reads back, an older release
+    /// reads the message's words past it, and a turn saved before it reads
+    /// with none.
+    #[test]
+    fn a_message_keeps_what_it_was_sent_only_where_that_was_more_than_its_words() {
+        let words = Message::user("Map the archives.").with_sent(Some(Sent { before: String::new(), after: "Map the archives.".into() }));
+        assert_eq!(serde_json::to_string(&words).unwrap(), r#"{"role":"user","content":"Map the archives."}"#, "nothing was added");
+        let sent = Sent { before: "<events_since_last_turn>a reminder fired</events_since_last_turn>".into(), after: "<retrieved_context>…</retrieved_context>\n\nMap the archives.".into() };
+        let more = Message::user("Map the archives.").with_sent(Some(sent.clone()));
+        let json = serde_json::to_string(&more).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&json).unwrap().sent, Some(sent));
+        let row = Message::user("[Swarm task 1.4 from atlas] Map it.").with_sent(Some(Sent { before: String::new(), after: "<swarm_work>…</swarm_work>".into() }));
+        assert_eq!(serde_json::to_value(&row).unwrap()["sent"], serde_json::json!({"after": "<swarm_work>…</swarm_work>"}), "an empty part is left out");
+        #[derive(serde::Deserialize)]
+        struct Earlier {
+            content: String,
+        }
+        assert_eq!(serde_json::from_str::<Earlier>(&json).unwrap().content, "Map the archives.", "a release before it reads the words");
+        assert_eq!(serde_json::from_str::<Message>(r#"{"role":"user","content":"hi"}"#).unwrap().sent, None);
+        let file = AttachmentRef { id: String::new(), name: "map.md".into(), media_type: "text/markdown".into(), width: 0, height: 0, bytes: 7, path: "/embra/workspace/map.md".into() };
+        let with_a_file = Message::user_with_attachments("read it", vec![file]).with_sent(Some(Sent { before: String::new(), after: "read it".into() }));
+        assert!(with_a_file.sent.is_some(), "a message with a file keeps it: its file reads back named as it was sent");
     }
 
     #[test]

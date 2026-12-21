@@ -34,7 +34,7 @@ use crate::provider::ir::{EarlyStopReason, TurnOutcome};
 use crate::provider::ProviderKind;
 use crate::swarm::clearance::{self, Checked};
 use crate::swarm::command::{self, Accept, Action, Facts, Invites, NotAForm};
-use crate::swarm::hub::{Arrival, Hub, Kickoff, Seat, Sent};
+use crate::swarm::hub::{Arrival, Hub, Kickoff, Seat, Sent, Shows};
 use crate::swarm::view::View;
 use crate::swarm::texts::End;
 use crate::swarm::{kinds, texts, MsgId, Off, Pause, Place, Role, Standing, SwarmTurn, ToolPolicy, SESSION_PREFIX};
@@ -720,11 +720,19 @@ pub(super) struct Job {
     pub(super) key: Option<String>,
     /// How the turn ended, said by the turn after its save.
     report: std::sync::Mutex<Option<Report>>,
+    /// What its block shows the model, in its view once the turn is saved
+    /// (`Hub::note_shown`); none for a turn that is no block of the work.
+    pub(super) shows: Option<Shows>,
 }
 
 impl Job {
     fn new(model_text: String, policy: SwarmTurn, again: bool) -> Self {
-        Job { model_text, policy, again, told: false, key: None, report: std::sync::Mutex::new(None) }
+        Job { model_text, policy, again, told: false, key: None, report: std::sync::Mutex::new(None), shows: None }
+    }
+
+    /// The job, with what its block shows.
+    fn showing(self, shows: Shows) -> Self {
+        Job { shows: Some(shows), ..self }
     }
 
     /// The job, saying whether whoever sent the work is told when it is not
@@ -1558,22 +1566,33 @@ impl Runner {
     /// service last said; the hub keeps the frame the block shows for the
     /// turn (`Hub::turn_told`). `None`: the service says nothing of the
     /// epoch.
-    fn told(&self, place: &Place, work: &Work, read_only: bool) -> Option<(String, String, String)> {
+    fn told(&self, place: &Place, session: &str, work: &Work, read_only: bool) -> Option<(String, String, String, Shows)> {
+        // What the saved blocks of the turns in the session this one runs in
+        // show the model, which reads every turn as it was sent
+        // (`brain::Message::sent`): the frame is shown whole where its
+        // version moved since, and the messages no block listed. Read before
+        // the view: the hub's lock is held while it is read.
+        let shown = self.mover.hub.shown(session);
+        let since_last = !shown.session.is_empty();
         let (told, frame) = self.mover.hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
-            let frame = crate::swarm::frame::render(&view.frame);
+            let version = view.frame.version;
+            let frame = if shown.frame == Some(u64::from(version)) { crate::swarm::frame::as_shown(version) } else { crate::swarm::frame::render(&view.frame) };
+            let showing = |listed: Vec<MsgId>| Shows { session: session.to_string(), frame: Some(u64::from(version)), listed };
             let told = match work {
                 Work::Task { arrival, beside, later } => {
-                    let shown: Vec<MsgId> = std::iter::once(arrival.id).chain(beside.iter().map(|arrival| arrival.id)).collect();
-                    let (before, earlier) = recent(view, &shown);
+                    let shown_here: Vec<MsgId> = std::iter::once(arrival.id).chain(beside.iter().map(|arrival| arrival.id)).collect();
+                    let but: Vec<MsgId> = shown_here.iter().copied().chain(shown.listed.iter().copied()).collect();
+                    let (before, earlier) = recent(view, &but);
+                    let listed: Vec<MsgId> = shown_here.iter().copied().chain(before.iter().map(|listed| listed.id)).collect();
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
                     let beside: Vec<Listed> = beside.iter().map(|arrival| Listed::of_arrival(view, arrival)).collect();
                     let beside: Vec<texts::Msg> = beside.iter().map(Listed::msg).collect();
                     let (beside_later, beside) = (*later, beside.as_slice());
                     let it = Listed::of_arrival(view, arrival);
                     let body_max = rules::rule(&view.frame, &arrival.kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
-                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, beside, beside_later, recent: &before, earlier, body_max });
-                    (block, texts::work_row(&it.msg()), key_of(work, &epoch.goal))
+                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, beside, beside_later, recent: &before, earlier, body_max, since_last });
+                    (block, texts::work_row(&it.msg()), key_of(work, &epoch.goal), showing(listed))
                 }
                 Work::Reports { batch, waiting } => {
                     let arrived: Vec<Listed> = batch.iter().map(|arrival| Listed::of_arrival(view, arrival)).collect();
@@ -1581,7 +1600,7 @@ impl Runner {
                     let open = open_tasks(view);
                     let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
                     let block = texts::reports_block(&texts::Reports { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, open: &open, arrived: &arrived, waiting: *waiting });
-                    (block, texts::reports_row(&arrived), key_of(work, &epoch.goal))
+                    (block, texts::reports_row(&arrived), key_of(work, &epoch.goal), showing(batch.iter().map(|arrival| arrival.id).collect()))
                 }
                 Work::Lead { term } => {
                     let took_over = *term > 1;
@@ -1604,8 +1623,9 @@ impl Runner {
                     let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
                     let (before, _) = recent(view, &[]);
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
+                    let listed: Vec<MsgId> = if took_over { before.iter().map(|msg| msg.id).collect() } else { Vec::new() };
                     let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
-                    (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal))
+                    (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal), showing(listed))
                 }
                 Work::CloseRefused { why, .. } => {
                     let members: Vec<(String, &str)> = view
@@ -1616,7 +1636,8 @@ impl Runner {
                         .collect();
                     let members: Vec<(&str, &str)> = members.iter().map(|(name, state)| (name.as_str(), *state)).collect();
                     let block = texts::close_refused_block(&texts::CloseRefused { epoch: &place.epoch, goal: &epoch.goal, why, paused: view.phase == wire::Phase::Paused, members: &members });
-                    (block, texts::close_refused_row(&place.epoch), key_of(work, &epoch.goal))
+                    // It shows no frame.
+                    (block, texts::close_refused_row(&place.epoch), key_of(work, &epoch.goal), Shows { session: session.to_string(), frame: None, listed: Vec::new() })
                 }
             };
             Some((told, view.frame.clone()))
@@ -1645,8 +1666,8 @@ impl Runner {
         let (report, said, untold) = match self.another_soul() {
             Some(why) => (None, Some(why), None),
             None => {
-                let Some((block, row, key)) = self.told(place, &work, read_only) else { return };
-                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key).telling(matches!(work, Work::Task { .. }));
+                let Some((block, row, key, shows)) = self.told(place, &seat.session, &work, read_only) else { return };
+                let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key).telling(matches!(work, Work::Task { .. })).showing(shows);
                 let said = self.turn(&job, row, cfg).await;
                 (job.report(), said, hub.turn_untold())
             }
@@ -3253,9 +3274,12 @@ mod tests {
         assert!(shown.iter().any(|frame| frame.ends_with("it is not run again, and whoever sent the work is told.")), "{shown:?}");
         assert_eq!(runner.step().await, Next::Wait);
         assert_eq!(model.asked().await.len(), 2);
-        // The second turn was told of the first: what was cut, then the work once more.
+        // The second turn was told of the first: the first as it was sent
+        // (`Message::sent`), what was cut, then the work once more.
         let told = last_of(&model.asked().await[1], "user");
-        let (cut, work) = (told.find("<interrupted_turn>").expect("the cut turn is told"), told.find("<swarm_work ").expect("the work is told again"));
+        let first = last_of(&model.asked().await[0], "user");
+        assert!(told.starts_with(&first), "the cut turn's message is read as it was sent: {told}");
+        let (cut, work) = (told.find("<interrupted_turn>").expect("the cut turn is told"), told.rfind("<swarm_work ").expect("the work is told again"));
         assert!(cut < work, "{told}");
     }
 
@@ -3400,6 +3424,53 @@ mod tests {
         assert!(runner.unsent.is_empty() && runner.tries.is_empty(), "nothing of the epoch before is kept");
         assert_eq!(runner.kept_for.as_deref(), Some("5e5e5e5e5e5e"));
         assert!(brain.sent().is_empty(), "and its answer is not sent into the next one");
+    }
+
+    /// The model reads every swarm turn as it was sent
+    /// (`brain::Message::sent`), so a member's next block carries what the
+    /// epoch's session does not hold yet: the frame in one line while the
+    /// version an earlier block showed is in force, and whole once it moved;
+    /// and the messages no block listed. What a block showed counts once its
+    /// turn is saved; a brain that starts again holds nothing of it, and
+    /// shows everything.
+    #[tokio::test]
+    async fn a_members_next_block_carries_what_its_session_does_not_hold_yet() {
+        use crate::swarm::hub::test_support::event as seen;
+        use crate::swarm::view::test_support::entry;
+        use wire::watch_event::Change;
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        for n in 0..3u64 {
+            brain.hub.told(seen(20 + n, Change::Entry(entry(2, 10 + n, "finding", &[0], None, &format!("Note {n} for the leader.")))));
+        }
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped.")).then(says("Listed.")).then(says("Compared."));
+        assert_eq!(runner.step().await, Next::Again);
+        let first = last_of(&model.asked().await[0], "user");
+        assert!(first.contains("<swarm_frame version=\"0\">") && !first.contains("Unchanged:"), "{first}");
+        assert!(first.contains("Recent messages, newest first") && first.matches("\n- finding 2.").count() == 3, "{first}");
+        assert_eq!(brain.hub.shown(SESSION).frame, Some(0), "counted once the turn is saved");
+
+        // One finding more, then the next task: the frame in one line, and the new finding alone.
+        brain.hub.told(seen(30, Change::Entry(entry(2, 13, "finding", &[0], None, "Note 3 for the leader."))));
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "List the cellar."));
+        assert_eq!(runner.step().await, Next::Again);
+        let second = last_of(&model.asked().await[1], "user");
+        assert!(second.contains(&crate::swarm::frame::as_shown(0)), "{second}");
+        assert!(second.contains("Messages since your last swarm turn's block, newest first"), "{second}");
+        assert_eq!(second.matches("\n- finding 2.").count(), 1, "the new one alone: {second}");
+        assert!(second.contains("Note 3 for the leader.") && !second.contains("Note 0 for the leader."), "{second}");
+        assert!(second.contains("Goal of the epoch: "), "the goal stays in every block: {second}");
+
+        // The leader ratifies version 1: the next block shows it whole.
+        brain.hub.told(ratified(40, 1));
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Compare the two."));
+        assert_eq!(runner.step().await, Next::Again);
+        let third = last_of(&model.asked().await[2], "user");
+        assert!(third.contains("<swarm_frame version=\"1\">\nTerms:\n- K7: The seventh archive."), "{third}");
+        assert!(third.contains("No other message came since your last swarm turn's block."), "{third}");
+        assert_eq!(Hub::new().shown(SESSION), crate::swarm::hub::Shown::default(), "a brain that starts again holds nothing of it");
+        assert_eq!(brain.hub.shown(&format!("{SESSION}-2")), crate::swarm::hub::Shown::default(), "nor does the session the epoch goes on in next");
     }
 
     /// What arrived for a member beside its work is taken with the turn

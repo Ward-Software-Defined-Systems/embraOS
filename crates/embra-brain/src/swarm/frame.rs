@@ -190,6 +190,14 @@ pub(crate) fn changes(before: &Frame, after: &Frame) -> String {
 }
 
 /// The frame as a turn carries it.
+/// The frame of `version`, where an earlier block of the epoch's session
+/// showed it whole: the model reads that block at every turn
+/// (`brain::Message::sent`), and a block shows the frame whole again only
+/// when its version moved (`hub::Shown`).
+pub(crate) fn as_shown(version: u32) -> String {
+    format!("<swarm_frame version=\"{version}\">\nUnchanged: an earlier block of this session shows this version whole.\n</swarm_frame>")
+}
+
 pub(crate) fn render(frame: &Frame) -> String {
     let mut text = format!("<swarm_frame version=\"{}\">\n", frame.version);
     if frame.terms.is_empty() && frame.kinds.is_empty() {
