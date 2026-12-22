@@ -85,6 +85,36 @@ pub(crate) struct Dialect {
     /// answer and replays both (the module's account says which templates
     /// write it).
     pub(crate) keeps_reasoning: bool,
+    /// What the model server reads again when the level a session's prompt
+    /// carries changes: the level is text in the prompt, at the place the
+    /// family's chat template writes it.
+    pub(crate) rereads: Rereads,
+    /// Words of the family that its template writes alike, the first as
+    /// the second: a change from one to the other changes no prompt.
+    pub(crate) same_prompt: &'static [(&'static str, &'static str)],
+}
+
+/// What a model server reads again for the first message after the level
+/// its prompt carries changed. Read in each family's chat template and
+/// measured with llama.cpp's build b13494 on 2026-12-22: two requests of
+/// one session at one level and two at another, and the server's own count
+/// of the tokens it read and of those it kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rereads {
+    /// Nothing: the template writes the switch at the prompt's end
+    /// (Qwen3.5).
+    Nothing,
+    /// The conversation, and the tool list as well when the session's
+    /// first message was longer than some 500 tokens. Inkling 2's template
+    /// writes the level just before the first message, and the server goes
+    /// back, for this model, only to a place it kept: 512 tokens before
+    /// the end of a request, or where a message starts.
+    Conversation,
+    /// The whole prompt. Qwen3.8's and Qwen4's templates write the level
+    /// as the prompt's first line; Muse Glimmer 1.5's writes it after the
+    /// tool list, where a session leaves the server no place before it to
+    /// go back to.
+    Prompt,
 }
 
 /// Qwen3.5's model card (read 2026-11-22, the same for the 4B and the 9B;
@@ -105,6 +135,8 @@ const QWEN35: Dialect = Dialect {
     off: "low",
     least: None,
     keeps_reasoning: false,
+    rereads: Rereads::Nothing,
+    same_prompt: &[],
 };
 
 /// Qwen3.8's model card and chat template (read 2026-11-23): thinking is
@@ -121,6 +153,8 @@ const QWEN38: Dialect = Dialect {
     off: "off",
     least: None,
     keeps_reasoning: true,
+    rereads: Rereads::Prompt,
+    same_prompt: &[],
 };
 
 /// Inkling 2's model card and chat template (read 2026-11-25, and tried on
@@ -150,6 +184,9 @@ const INKLING2: Dialect = Dialect {
     off: "none",
     least: Some("none"),
     keeps_reasoning: true,
+    rereads: Rereads::Conversation,
+    // The template writes both as 0.99.
+    same_prompt: &[("max", "xhigh")],
 };
 
 /// Qwen4's model card and chat template (read 2026-12-04, and tried on the
@@ -179,6 +216,8 @@ const QWEN4: Dialect = Dialect {
     off: "off",
     least: None,
     keeps_reasoning: true,
+    rereads: Rereads::Prompt,
+    same_prompt: &[],
 };
 
 /// Muse Glimmer 1.5's model card and chat template (read 2026-12-22, and
@@ -215,6 +254,8 @@ const GLIMMER15: Dialect = Dialect {
     off: "off",
     least: Some("low"),
     keeps_reasoning: true,
+    rereads: Rereads::Prompt,
+    same_prompt: &[],
 };
 
 /// What a family takes.
@@ -261,6 +302,20 @@ pub(crate) fn thinking(family: Family, effort: Option<&str>) -> Thinks {
         Some(word) => Thinks::On(dialect.levels.iter().copied().find(|level| *level == word)),
         None => Thinks::On(None),
     }
+}
+
+/// The level a model's prompt carries for the operator's `/effort`: the
+/// word its chat template is given, the family's own where none is named,
+/// and for off the family's least level or, where it has a switch, `off`.
+/// Two settings with the same word here make the same prompt.
+pub(crate) fn prompt_level(family: Family, effort: Option<&str>) -> &'static str {
+    let dialect = dialect(family);
+    let word = match thinking(family, effort) {
+        Thinks::Off => dialect.least.unwrap_or("off"),
+        Thinks::On(Some(level)) => level,
+        Thinks::On(None) => dialect.own_level.unwrap_or("on"),
+    };
+    dialect.same_prompt.iter().find(|(one, _)| *one == word).map_or(word, |(_, other)| *other)
 }
 
 /// Whether the reasoning of earlier turns goes back to this model with
@@ -585,6 +640,40 @@ mod tests {
             let on = body["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap();
             assert!(on || body.get("reasoning_effort").is_none(), "{stored:?}: {body}");
             assert_ne!(body.get("reasoning_effort").and_then(|v| v.as_str()), Some("off"), "{stored:?}");
+        }
+    }
+
+    /// The level a prompt carries: a family's own level where none is
+    /// named, the switch or the least level for off, and one word for two
+    /// that a template writes alike. What a change of it has the server
+    /// read again is the family's (`Rereads`), as measured on 2026-12-22.
+    #[test]
+    fn the_level_a_prompt_carries_says_when_a_change_is_one_of_the_prompt() {
+        use Family::{Glimmer15, Inkling2, Qwen4, Qwen35, Qwen38};
+        // Unset is the family's own level, by either name.
+        for (family, own) in [(Qwen38, "xhigh"), (Inkling2, "high"), (Qwen4, "high"), (Glimmer15, "xhigh")] {
+            assert_eq!(prompt_level(family, None), own, "{family:?}");
+            assert_eq!(prompt_level(family, Some(own)), own, "{family:?}");
+            assert_eq!(prompt_level(family, Some("on")), own, "a word that is no level is on, at the family's own");
+        }
+        // Off: the switch where there is one, the least level where there is none.
+        assert_eq!((prompt_level(Qwen38, Some("off")), prompt_level(Qwen4, Some("off"))), ("off", "off"));
+        assert_eq!((prompt_level(Inkling2, Some("none")), prompt_level(Inkling2, Some("off"))), ("none", "none"));
+        assert_eq!((prompt_level(Glimmer15, Some("off")), prompt_level(Glimmer15, Some("low"))), ("low", "low"), "off and low are one prompt");
+        // Inkling 2's template writes xhigh and max as one number.
+        assert_eq!((prompt_level(Inkling2, Some("xhigh")), prompt_level(Inkling2, Some("max"))), ("xhigh", "xhigh"));
+        assert_ne!(prompt_level(Inkling2, Some("high")), prompt_level(Inkling2, Some("xhigh")));
+        // A family without levels thinks or does not.
+        assert_eq!((prompt_level(Qwen35, None), prompt_level(Qwen35, Some("low"))), ("on", "off"));
+        // What a change costs, by family. A new family states its own: the field has no default.
+        assert_eq!(
+            [Qwen35, Qwen38, Inkling2, Qwen4, Glimmer15].map(|family| dialect(family).rereads),
+            [Rereads::Nothing, Rereads::Prompt, Rereads::Conversation, Rereads::Prompt, Rereads::Prompt]
+        );
+        // A word a template writes as another is a level of the family, and so is the other.
+        for family in [Qwen35, Qwen38, Inkling2, Qwen4, Glimmer15] {
+            let dialect = dialect(family);
+            assert!(dialect.same_prompt.iter().all(|(one, other)| dialect.levels.contains(one) && dialect.levels.contains(other) && one != other), "{family:?}");
         }
     }
 

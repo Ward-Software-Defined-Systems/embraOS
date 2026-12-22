@@ -393,7 +393,9 @@ pub(super) async fn handle_native_model_command(
 /// level `low`, so that the one set of levels stays the configuration's; a
 /// family with levels takes its own, and no other word reaches the server;
 /// a family whose template has no switch is at its least level where the
-/// others are off, and is told so.
+/// others are off, and is told so. A family with levels carries its level
+/// in its prompt, so the reply to a change says what the next message
+/// reads again for it ([`takes_effect`]).
 pub(super) fn apply_native_effort(args: &str, oc: &mut config::OpenAiCompatConfig) -> (bool, String, SystemMessageType) {
     let Some(model) = non_empty(&oc.native_model) else {
         return (false, config::PresetNotReady::NoModel(OpenAiCompatPreset::Native).to_string(), SystemMessageType::Error);
@@ -401,9 +403,40 @@ pub(super) fn apply_native_effort(args: &str, oc: &mut config::OpenAiCompatConfi
     native_effort(crate::provider::openai_compat::native::family_of(&model), &model, args, oc)
 }
 
+/// What `/effort` says of the next message on a native model whose family
+/// has levels: that the change takes effect there, and, when the level the
+/// prompt carries is another than `before`, what the model server reads
+/// again for it (`native::Rereads`). A setting that leaves the prompt as it
+/// was (the family's own level by its name, `off` at the least level of a
+/// family without a switch) costs no reading and is told none.
+fn takes_effect(family: contract::Family, before: &'static str, oc: &config::OpenAiCompatConfig) -> &'static str {
+    use crate::provider::openai_compat::native::{Rereads, dialect, prompt_level};
+    let another = prompt_level(family, oc.effort_for_preset(OpenAiCompatPreset::Native)) != before;
+    match dialect(family).rereads {
+        Rereads::Prompt if another => {
+            "Takes effect on your next message, which reads the whole prompt again, the tool list included: this model's level is part of its prompt."
+        }
+        Rereads::Conversation if another => {
+            "Takes effect on your next message, which reads the conversation again, and the tool list too unless the session began with a short message: this model's level is part of its prompt."
+        }
+        Rereads::Nothing | Rereads::Conversation | Rereads::Prompt => "Takes effect on your next message.",
+    }
+}
+
+/// What `/effort` alone says of a change, by what the family's server
+/// reads again for one.
+fn a_change_takes_effect(family: contract::Family) -> &'static str {
+    use crate::provider::openai_compat::native::{Rereads, dialect};
+    match dialect(family).rereads {
+        Rereads::Nothing => "A change takes effect on your next message.",
+        Rereads::Conversation => "A change takes effect on your next message, which then reads the conversation again.",
+        Rereads::Prompt => "A change takes effect on your next message, which then reads the whole prompt again.",
+    }
+}
+
 /// [`apply_native_effort`] for a model of `family`.
 fn native_effort(family: contract::Family, model: &str, args: &str, oc: &mut config::OpenAiCompatConfig) -> (bool, String, SystemMessageType) {
-    use crate::provider::openai_compat::native::{Thinks, dialect, thinking};
+    use crate::provider::openai_compat::native::{Thinks, dialect, prompt_level, thinking};
     let dialect = dialect(family);
     let word = args.trim().to_ascii_lowercase();
     let next = "Takes effect on your next message.";
@@ -440,6 +473,9 @@ fn native_effort(family: contract::Family, model: &str, args: &str, oc: &mut con
     };
     // Levels of its own: the template refuses any other word, so none is stored.
     let levels = dialect.levels.join(", ");
+    // The level the prompt carries now: a change of it is a change of the
+    // prompt, and the reply says what the next message reads again for it.
+    let before = prompt_level(family, oc.effort_for_preset(OpenAiCompatPreset::Native));
     // What off comes to: no thinking, or the least level of a family whose
     // template has no switch.
     let off_is = match dialect.least {
@@ -457,10 +493,11 @@ fn native_effort(family: contract::Family, model: &str, args: &str, oc: &mut con
                 (Thinks::On(None), _) => format!("on at the model's own level, {own} (the default)"),
                 (Thinks::On(Some(level)), _) => format!("on at {level}"),
             };
-            (false, format!("Thinking is {now} for {model}. {how} A change takes effect on your next message."), SystemMessageType::Info)
+            (false, format!("Thinking is {now} for {model}. {how} {}", a_change_takes_effect(family)), SystemMessageType::Info)
         }
         off if off == "off" || off == dialect.off => {
             oc.set_effort(OpenAiCompatPreset::Native, Some(dialect.off.to_string()));
+            let next = takes_effect(family, before, oc);
             let said = match dialect.least {
                 None => format!("Thinking is off for {model}: it answers without thinking first. /effort on brings it back. {next}"),
                 Some(least) => format!(
@@ -471,10 +508,12 @@ fn native_effort(family: contract::Family, model: &str, args: &str, oc: &mut con
         }
         "on" | "reset" => {
             oc.set_effort(OpenAiCompatPreset::Native, None);
+            let next = takes_effect(family, before, oc);
             (true, format!("Thinking is on for {model} at its own level, {own} (the default). {next}"), SystemMessageType::Info)
         }
         level if dialect.levels.contains(&level) => {
             oc.set_effort(OpenAiCompatPreset::Native, Some(level.to_string()));
+            let next = takes_effect(family, before, oc);
             (true, format!("Thinking is on for {model} at {level}. {next}"), SystemMessageType::Info)
         }
         level if parse_effort_choice(level).is_some() => {
@@ -1529,6 +1568,41 @@ mod tests {
 
     // ── /native ──────────────────────────────────────────────────────────
 
+    /// What `/effort` says of the next message after a change of the level
+    /// a model's prompt carries: the whole prompt is read again (Qwen3.8,
+    /// Qwen4, Muse Glimmer 1.5), or the conversation (Inkling 2).
+    const READS_PROMPT: &str =
+        "Takes effect on your next message, which reads the whole prompt again, the tool list included: this model's level is part of its prompt.";
+    const READS_CONVERSATION: &str = "Takes effect on your next message, which reads the conversation again, and the tool list too unless the session began with a short message: this model's level is part of its prompt.";
+
+    /// The reply says what the next message reads again only when the level
+    /// the prompt carries is another: the model's own level by its name,
+    /// `off` at the least level of a model without a switch, and two words
+    /// a template writes alike change no prompt, and neither does the
+    /// switch of a model without levels, which stands at the prompt's end.
+    #[test]
+    fn effort_on_a_native_model_says_what_is_read_again_only_when_the_prompt_changes() {
+        let plain = "Takes effect on your next message.";
+        let mut oc = config::OpenAiCompatConfig::default();
+        let said = |args: &str, oc: &mut config::OpenAiCompatConfig| apply_native_effort(args, oc).1;
+        oc.set_model(OpenAiCompatPreset::Native, "qwen3.8-27b");
+        assert!(said("", &mut oc).ends_with("A change takes effect on your next message, which then reads the whole prompt again."));
+        assert!(said("xhigh", &mut oc).ends_with(&format!("at xhigh. {plain}")), "its own level by its name");
+        assert!(said("low", &mut oc).ends_with(&format!("at low. {READS_PROMPT}")));
+        assert!(said("low", &mut oc).ends_with(&format!("at low. {plain}")), "the same level again");
+        assert!(said("off", &mut oc).ends_with(&format!("/effort on brings it back. {READS_PROMPT}")), "the switch is the prompt's first line too");
+        oc.set_model(OpenAiCompatPreset::Native, "muse-glimmer-1.5-30b");
+        assert!(said("low", &mut oc).ends_with(&format!("at low. {READS_PROMPT}")));
+        assert!(said("off", &mut oc).ends_with(&format!("brings its own level back. {plain}")), "off is the level it was at");
+        oc.set_model(OpenAiCompatPreset::Native, "inkling-2-mini");
+        assert!(said("", &mut oc).ends_with("A change takes effect on your next message, which then reads the conversation again."));
+        assert!(said("xhigh", &mut oc).ends_with(&format!("at xhigh. {READS_CONVERSATION}")));
+        assert!(said("max", &mut oc).ends_with(&format!("at max. {plain}")), "its template writes max as xhigh");
+        oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
+        assert!(said("", &mut oc).ends_with("/effort on thinks first. A change takes effect on your next message."));
+        assert!(said("off", &mut oc).ends_with(&format!("/effort on brings it back. {plain}")), "a switch at the prompt's end");
+    }
+
     /// A model whose family has levels: `/effort` shows the level, takes
     /// each of the family's and no other, and `off` is its own word, since
     /// `low` is a level here. Nothing but the family's own words is stored.
@@ -1543,12 +1617,12 @@ mod tests {
         assert_eq!((changed, kind), (false, SystemMessageType::Info));
         assert_eq!(
             said,
-            "Thinking is on at the model's own level, xhigh (the default) for qwen3.8-27b. This native model (experimental) thinks at one of its levels (low, medium, xhigh): /effort <level> sets one, /effort on is its own (xhigh), and /effort off answers without thinking first. A change takes effect on your next message."
+            "Thinking is on at the model's own level, xhigh (the default) for qwen3.8-27b. This native model (experimental) thinks at one of its levels (low, medium, xhigh): /effort <level> sets one, /effort on is its own (xhigh), and /effort off answers without thinking first. A change takes effect on your next message, which then reads the whole prompt again."
         );
         for level in ["low", "medium", "xhigh"] {
             let (changed, said, kind) = run(level, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info));
-            assert_eq!(said, format!("Thinking is on for qwen3.8-27b at {level}. Takes effect on your next message."));
+            assert_eq!(said, format!("Thinking is on for qwen3.8-27b at {level}. {READS_PROMPT}"), "each is another level than the one before");
             assert_eq!(stored(&oc).as_deref(), Some(level));
         }
         assert!(run("", &mut oc).1.starts_with("Thinking is on at xhigh for qwen3.8-27b. "));
@@ -1563,10 +1637,11 @@ mod tests {
         assert!(changed && said.starts_with("Thinking is off for qwen3.8-27b: it answers without thinking first."), "{said}");
         assert_eq!(stored(&oc).as_deref(), Some("off"));
         assert!(run("", &mut oc).1.starts_with("Thinking is off for qwen3.8-27b. "));
-        for back in ["on", "reset"] {
+        // Back on from off the prompt is another; `reset` after it leaves the prompt as it is.
+        for (back, next) in [("on", READS_PROMPT), ("reset", "Takes effect on your next message.")] {
             let (changed, said, _) = run(back, &mut oc);
             assert!(changed);
-            assert_eq!(said, "Thinking is on for qwen3.8-27b at its own level, xhigh (the default). Takes effect on your next message.");
+            assert_eq!(said, format!("Thinking is on for qwen3.8-27b at its own level, xhigh (the default). {next}"));
             assert_eq!(stored(&oc), None);
         }
         let (changed, said, kind) = run("sometimes", &mut oc);
@@ -1574,7 +1649,7 @@ mod tests {
         assert!(said.starts_with("'sometimes' is not on, off or a level. "), "{said}");
         // The command finds the family by the model the configuration names.
         let (changed, said, _) = apply_native_effort("medium", &mut oc);
-        assert!(changed && said == "Thinking is on for qwen3.8-27b at medium. Takes effect on your next message.", "{said}");
+        assert!(changed && said == format!("Thinking is on for qwen3.8-27b at medium. {READS_PROMPT}"), "{said}");
         oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
         let (_, said, _) = apply_native_effort("medium", &mut oc);
         assert!(said.starts_with("Thinking is on for qwen3.5-4b. A native model has no levels (experimental)"), "{said}");
@@ -1594,12 +1669,12 @@ mod tests {
         assert_eq!((changed, kind), (false, SystemMessageType::Info));
         assert_eq!(
             said,
-            "Thinking is on at the model's own level, high (the default) for qwen4-35b-a3b. This native model (experimental) thinks at one of its levels (low, high, xhigh): /effort <level> sets one, /effort on is its own (high), and /effort off answers without thinking first. A change takes effect on your next message."
+            "Thinking is on at the model's own level, high (the default) for qwen4-35b-a3b. This native model (experimental) thinks at one of its levels (low, high, xhigh): /effort <level> sets one, /effort on is its own (high), and /effort off answers without thinking first. A change takes effect on your next message, which then reads the whole prompt again."
         );
         for level in ["low", "high", "xhigh"] {
             let (changed, said, kind) = run(level, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info));
-            assert_eq!(said, format!("Thinking is on for qwen4-35b-a3b at {level}. Takes effect on your next message."));
+            assert_eq!(said, format!("Thinking is on for qwen4-35b-a3b at {level}. {READS_PROMPT}"), "each is another level than the one before");
             assert_eq!(stored(&oc).as_deref(), Some(level));
         }
         for no_level in ["medium", "max"] {
@@ -1611,10 +1686,10 @@ mod tests {
         let (changed, said, _) = run("off", &mut oc);
         assert!(changed && said.starts_with("Thinking is off for qwen4-35b-a3b: it answers without thinking first."), "{said}");
         assert_eq!(stored(&oc).as_deref(), Some("off"));
-        for back in ["on", "reset"] {
+        for (back, next) in [("on", READS_PROMPT), ("reset", "Takes effect on your next message.")] {
             let (changed, said, _) = run(back, &mut oc);
             assert!(changed);
-            assert_eq!(said, "Thinking is on for qwen4-35b-a3b at its own level, high (the default). Takes effect on your next message.");
+            assert_eq!(said, format!("Thinking is on for qwen4-35b-a3b at its own level, high (the default). {next}"));
             assert_eq!(stored(&oc), None);
         }
     }
@@ -1634,28 +1709,30 @@ mod tests {
         assert_eq!((changed, kind), (false, SystemMessageType::Info));
         assert_eq!(
             said,
-            "Thinking is on at the model's own level, high (the default) for inkling-2-mini. This native model (experimental) thinks at one of its levels (minimal, low, medium, high, xhigh, max): /effort <level> sets one, /effort on is its own (high), and /effort off is its least (none): it has no switch, and thinks a little even then. A change takes effect on your next message."
+            "Thinking is on at the model's own level, high (the default) for inkling-2-mini. This native model (experimental) thinks at one of its levels (minimal, low, medium, high, xhigh, max): /effort <level> sets one, /effort on is its own (high), and /effort off is its least (none): it has no switch, and thinks a little even then. A change takes effect on your next message, which then reads the conversation again."
         );
-        for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        // Each is another level than the one before but `max`, which the template writes as `xhigh`.
+        let plain = "Takes effect on your next message.";
+        for (level, next) in [("minimal", READS_CONVERSATION), ("low", READS_CONVERSATION), ("medium", READS_CONVERSATION), ("high", READS_CONVERSATION), ("xhigh", READS_CONVERSATION), ("max", plain)] {
             let (changed, said, kind) = run(level, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info));
-            assert_eq!(said, format!("Thinking is on for inkling-2-mini at {level}. Takes effect on your next message."));
+            assert_eq!(said, format!("Thinking is on for inkling-2-mini at {level}. {next}"));
             assert_eq!(stored(&oc).as_deref(), Some(level));
         }
-        for off in ["off", "none", "NONE"] {
+        for (off, next) in [("off", READS_CONVERSATION), ("none", plain), ("NONE", plain)] {
             let (changed, said, kind) = run(off, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info), "{off}");
             assert_eq!(
                 said,
-                "Thinking is at its least (none) for inkling-2-mini: it has no switch, and thinks a little before it answers even then. /effort on brings its own level back. Takes effect on your next message."
+                format!("Thinking is at its least (none) for inkling-2-mini: it has no switch, and thinks a little before it answers even then. /effort on brings its own level back. {next}")
             );
             assert_eq!(stored(&oc).as_deref(), Some("none"));
         }
         assert!(run("", &mut oc).1.starts_with("Thinking is at its least (none) for inkling-2-mini. "));
-        for back in ["on", "reset"] {
+        for (back, next) in [("on", READS_CONVERSATION), ("reset", plain)] {
             let (changed, said, _) = run(back, &mut oc);
             assert!(changed);
-            assert_eq!(said, "Thinking is on for inkling-2-mini at its own level, high (the default). Takes effect on your next message.");
+            assert_eq!(said, format!("Thinking is on for inkling-2-mini at its own level, high (the default). {next}"));
             assert_eq!(stored(&oc), None);
         }
         let (changed, said, kind) = run("sometimes", &mut oc);
@@ -1679,20 +1756,20 @@ mod tests {
         assert_eq!((changed, kind), (false, SystemMessageType::Info));
         assert_eq!(
             said,
-            "Thinking is on at the model's own level, xhigh (the default) for muse-glimmer-1.5-30b. This native model (experimental) thinks at one of its levels (low, medium, high, xhigh): /effort <level> sets one, /effort on is its own (xhigh), and /effort off is its least (low): it has no switch, and thinks a little even then. A change takes effect on your next message."
+            "Thinking is on at the model's own level, xhigh (the default) for muse-glimmer-1.5-30b. This native model (experimental) thinks at one of its levels (low, medium, high, xhigh): /effort <level> sets one, /effort on is its own (xhigh), and /effort off is its least (low): it has no switch, and thinks a little even then. A change takes effect on your next message, which then reads the whole prompt again."
         );
         for level in ["low", "medium", "high", "xhigh"] {
             let (changed, said, kind) = run(level, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info));
-            assert_eq!(said, format!("Thinking is on for muse-glimmer-1.5-30b at {level}. Takes effect on your next message."));
+            assert_eq!(said, format!("Thinking is on for muse-glimmer-1.5-30b at {level}. {READS_PROMPT}"), "each is another level than the one before");
             assert_eq!(stored(&oc).as_deref(), Some(level));
         }
-        for off in ["off", "OFF"] {
+        for (off, next) in [("off", READS_PROMPT), ("OFF", "Takes effect on your next message.")] {
             let (changed, said, kind) = run(off, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info), "{off}");
             assert_eq!(
                 said,
-                "Thinking is at its least (low) for muse-glimmer-1.5-30b: it has no switch, and thinks a little before it answers even then. /effort on brings its own level back. Takes effect on your next message."
+                format!("Thinking is at its least (low) for muse-glimmer-1.5-30b: it has no switch, and thinks a little before it answers even then. /effort on brings its own level back. {next}")
             );
             assert_eq!(stored(&oc).as_deref(), Some("off"));
         }
@@ -1710,10 +1787,10 @@ mod tests {
             assert!(said.starts_with(&format!("'{other}' is not on, off or a level. This native model (experimental) thinks at one of its levels (low, medium, high, xhigh)")), "{said}");
         }
         assert_eq!(stored(&oc).as_deref(), Some("off"));
-        for back in ["on", "reset"] {
+        for (back, next) in [("on", READS_PROMPT), ("reset", "Takes effect on your next message.")] {
             let (changed, said, _) = run(back, &mut oc);
             assert!(changed);
-            assert_eq!(said, "Thinking is on for muse-glimmer-1.5-30b at its own level, xhigh (the default). Takes effect on your next message.");
+            assert_eq!(said, format!("Thinking is on for muse-glimmer-1.5-30b at its own level, xhigh (the default). {next}"));
             assert_eq!(stored(&oc), None);
         }
     }
