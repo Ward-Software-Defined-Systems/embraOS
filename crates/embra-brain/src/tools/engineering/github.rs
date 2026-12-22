@@ -625,6 +625,25 @@ fn classic_projects_gone_msg(owner: &str) -> String {
     )
 }
 
+/// A line a project, by the number `gh_project_view` takes. A project has
+/// an id as well, another figure: the list printed that one, and a number
+/// read from the list found no project.
+fn project_lines(projects: &[serde_json::Value]) -> String {
+    let mut lines = String::new();
+    for proj in projects {
+        let number = proj.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+        let name = proj.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let state = proj.get("state").and_then(|v| v.as_str()).unwrap_or("?");
+        lines.push_str(&format!("  #{} {} ({})\n", number, name, state));
+    }
+    lines
+}
+
+/// The project of that number among an owner's.
+fn project_numbered(projects: &[serde_json::Value], number: u64) -> Option<&serde_json::Value> {
+    projects.iter().find(|p| p.get("number").and_then(|v| v.as_u64()) == Some(number))
+}
+
 /// List GitHub projects for a user or org (classic REST API).
 pub async fn gh_project_list(db: &WardsonDbClient, owner: &str) -> String {
     let token = match resolve_github_token(db).await {
@@ -638,14 +657,7 @@ pub async fn gh_project_list(db: &WardsonDbClient, owner: &str) -> String {
             if projects.is_empty() {
                 return format!("No projects found for {}.", owner);
             }
-            let mut output = format!("=== Projects: {} ({}) ===\n", owner, projects.len());
-            for proj in &projects {
-                let id = proj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                let name = proj.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                let state = proj.get("state").and_then(|v| v.as_str()).unwrap_or("?");
-                output.push_str(&format!("  #{} {} ({})\n", id, name, state));
-            }
-            output
+            format!("=== Projects: {} ({}) ===\n{}", owner, projects.len(), project_lines(&projects))
         }
         ProjectsFetch::NotFound => classic_projects_not_found_msg(owner),
         ProjectsFetch::Gone => classic_projects_gone_msg(owner),
@@ -665,9 +677,7 @@ pub async fn gh_project_view(db: &WardsonDbClient, owner: &str, number: u32) -> 
 
     match fetch_classic_projects(&token, owner).await {
         ProjectsFetch::Ok(projects) => {
-            if let Some(proj) = projects.iter().find(|p| {
-                p.get("number").and_then(|v| v.as_u64()).unwrap_or(0) == target_num
-            }) {
+            if let Some(proj) = project_numbered(&projects, target_num) {
                 serde_json::to_string_pretty(proj).unwrap_or_else(|_| "Failed to format project".into())
             } else {
                 format!("Project #{} not found for {}", number, owner)
@@ -1012,6 +1022,29 @@ mod request_builder_tests {
         assert!(!outside.contains("\"Authorization\""), "a token set outside the builder");
         let (bare, fresh) = (["net::", "client()"].concat(), ["Client::", "new()"].concat());
         assert!(!outside.contains(&bare) && !outside.contains(&fresh), "a client built outside the builder");
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::{project_lines, project_numbered};
+    use serde_json::json;
+
+    /// The list shows the number the view takes: it showed each project's
+    /// id, by which the view finds none.
+    #[test]
+    fn a_project_is_listed_by_the_number_its_view_takes() {
+        let projects = vec![
+            json!({"id": 1002604, "number": 3, "name": "Roadmap", "state": "open"}),
+            json!({"id": 1002699, "number": 7, "name": "Fixes", "state": "closed"}),
+        ];
+        assert_eq!(project_lines(&projects), "  #3 Roadmap (open)\n  #7 Fixes (closed)\n");
+        assert_eq!(project_numbered(&projects, 3).map(|p| p["name"].clone()), Some(json!("Roadmap")));
+        assert!(project_numbered(&projects, 1002604).is_none(), "an id is not a number");
+        // A project without a number is listed as 0 and found by no number.
+        let unnumbered = vec![json!({"id": 5, "name": "Old"})];
+        assert_eq!(project_lines(&unnumbered), "  #0 Old (?)\n");
+        assert!(project_numbered(&unnumbered, 0).is_none());
     }
 }
 
