@@ -183,7 +183,7 @@ EMBRA_DISK_IF=nvme ./scripts/run-qemu-aarch64.sh disk.qcow2   # a disk on that b
 > names that address; the browser warns about the machine's own CA until its
 > certificate is imported once, `/api/ca.crt`: QUICK-START.md, The web console's certificate).
 
-Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (the licence's question, the console passphrase, the name, the provider gateway or direct, LLM provider
+Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (the licence's question, the console passphrase, the name, the providers reached directly, through the gateway or not at all with a native model (experimental), LLM provider
 + credentials, timezone), then Learning Mode forms and seals the soul.
 Once the soul is sealed, run `/embeddings backfill` once: the seed knowledge packs
 load before the wizard writes a configuration, so their nodes have no vectors until
@@ -219,7 +219,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > WebKit 2.50.5 (GCC 14.3.0, `-O2 -g0`), a WebCore unified-source bundle compiles in a
 > 3 GiB process, the heaviest in 5 GiB, and the link of libWPEWebKit takes 1.1 GiB.
 > The script runs WebKit's ninja at `JOBS`, every core by default, so plan about
-> 3.5 GiB of VM memory per job: 56 GiB at 16 jobs, 16 GiB at 4. Give the VM the memory
+> 3.5 GiB of VM memory per job: 56 GiB at 16 jobs, 14 GiB at 4. Give the VM the memory
 > (OrbStack: `orb config set memory_mib 61440 && orb restart`; Docker Desktop:
 > Settings, Resources) or cap the jobs with `JOBS`, which the script passes
 > into the container: the script hands it to the make-based packages through make's jobserver, to
@@ -249,8 +249,8 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 
 > **Embedding model (Step 3.6):** Downloads `BAAI/bge-small-en-v1.5` (~133 MB, SHA-256-verified) into
 > `vendor/embedding-model` and bakes it into the rootfs for in-process semantic KG retrieval.
-> Architecture-independent — the same bytes serve x86_64 and aarch64 — and, like Step 3.5, it is
-> **skipped on macOS** and run by the Docker Buildroot pass instead. The build fails if the model is
+> Architecture-independent — the same bytes serve x86_64 and aarch64 — and, like Step 3.5, on a
+> Mac it runs in the container with the rest of the build. The build fails if the model is
 > missing from the rootfs rather than shipping keyword-only retrieval.
 
 > **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, the model server's, 8091, of a native model, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
@@ -649,9 +649,9 @@ the script installs `xz-utils` and `curl` there (`sha256sum` ships in
 
 #### `ERROR: rust-1.98.1-aarch64-unknown-linux-gnu.tar.xz does not match its pin`
 
-**Cause:** Truncated/corrupt download, or a stale partial stage.
+**Cause:** A truncated or altered download. The tarball is verified in a temporary directory before `vendor/rust-toolchain` is touched, so the staged tree is not involved.
 
-**Fix:** Remove the staged tree and re-run the build:
+**Fix:** Run the build again; removing the staged tree makes it stage anew:
 
 ```bash
 rm -rf vendor/rust-toolchain
@@ -942,7 +942,7 @@ The regression checklist for this host. Run it after any canonical-build bump:
    console (`EMBRA_BOOT=direct` boots the kernel from the
    host as before, no firmware and no menu).
 2. **Config Wizard + Learning Mode** in the browser at the URL embraOS printed at
-   boot (`https://localhost:3345/embraOS?token=…`; accept the embraOS-CA cert) — name, the provider gateway or direct, LLM provider
+   boot (`https://localhost:3345/embraOS?token=…`; accept the embraOS-CA cert) — the licence's question, the console passphrase, name, the providers direct, through the gateway or a native model, LLM provider
    + credentials, timezone; full soul-formation conversation; soul sealed.
 3. **REST gateway:** from the host, `curl http://localhost:8443/health` → healthy, and nothing else answers there; the brain's status, the version and the LLM provider's probe are the web console's status strip.
 4. **Conversation session** — tool dispatch, memory writes to WardSONDB, session

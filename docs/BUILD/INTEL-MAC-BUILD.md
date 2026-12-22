@@ -116,7 +116,7 @@ handed to the VM (`EMBRA_USB_HOST`), the VM's memory, processors and processor m
 (`EMBRA_INSTANCE`, `EMBRA_SWARM_NET`), the firmware pair and the display
 switches (the note below says what `EMBRA_VNC=1` meets on a Mac).
 
-Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (the licence's question, the console passphrase, name, the provider gateway or direct, LLM
+Press `Ctrl-A X` to exit QEMU. On first boot the Config Wizard runs (the licence's question, the console passphrase, name, the providers reached directly, through the gateway or not at all with a native model (experimental), LLM
 provider + credentials, timezone), then Learning Mode forms and seals the soul.
 Once the soul is sealed, run `/embeddings backfill` once: the seed knowledge packs
 load before the wizard writes a configuration, so their nodes have no vectors until
@@ -283,7 +283,7 @@ the regression checklist after any canonical-build bump.
    (the UEFI path; `EMBRA_BOOT=direct` is
    the older path). No kernel panic on `ttyS0`.
 2. **Config Wizard + Learning Mode** in the browser at the URL embraOS printed at
-   boot (`https://localhost:3345/embraOS?token=…`; accept the embraOS-CA cert) — name, the provider gateway or direct, LLM
+   boot (`https://localhost:3345/embraOS?token=…`; accept the embraOS-CA cert) — the licence's question, the console passphrase, name, the providers direct, through the gateway or a native model, LLM
    provider + credentials, timezone; full soul-formation conversation; soul
    sealed.
 3. **REST gateway:** from the host, `curl http://localhost:8443/health` →

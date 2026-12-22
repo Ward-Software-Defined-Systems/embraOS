@@ -90,8 +90,8 @@ sealed doc, never the live projection, so the prompt is byte-stable per
 seal and the provider cache stays warm. `/soul`, `introspect`, `/identity` where
 there is no identity document (an imported identity has none), and the
 guardian replicant check all render through the same seam
-(`render_sealed_graph`; the system prompt and the replicant check reach it
-through `render_constitution`'s graph arm), so a graph soul reads as prose
+(`render_sealed_graph`; the replicant check reaches it through
+`render_constitution`'s graph arm, the others call it directly), so a graph soul reads as prose
 everywhere.
 
 The `USER PROFILE` section renders the graph-shaped `memory.user` through
@@ -159,7 +159,8 @@ from the host, using the workspace's own `wardsondb` binary against the
 loop-mounted partition. The steps are written for a raw disk image
 (`embraos.img`) on the build host. A machine installed from the ISO and a
 disk converted for a hypervisor have no image file to loop-mount: these
-steps do not cover them.
+steps do not cover them. Nor do they cover an image whose STATE and DATA are
+encrypted: a LUKS2 partition is not mounted from the host.
 
 1. **Back up** (`scripts/embraos-backup.sh` or a raw image copy).
 2. Stop the instance.

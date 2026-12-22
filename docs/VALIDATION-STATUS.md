@@ -128,7 +128,7 @@ Each driver is a module, with its firmware in the image. A network is joined wit
 
 ## Graphics
 
-The display console needs a card the kernel has a driver for. A card without one shows the firmware's own picture, through `simpledrm`.
+The display console runs on every card below that has a display connector. A card without a driver of its own keeps the firmware's framebuffer (`simpledrm`): the console is drawn there in software, in the one mode the firmware left.
 
 | Hardware | Driver | x86_64 | aarch64 | Validated with |
 |---|---|---|---|---|

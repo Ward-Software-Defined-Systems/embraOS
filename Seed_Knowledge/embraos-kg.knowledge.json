@@ -51,7 +51,7 @@
       "id": "seed_kg_enrichment",
       "kind": "semantic",
       "category": "fact",
-      "content": "Every substantive operator message automatically retrieves the most relevant memories (the top five above a score threshold) and injects them as background context before the model call — no tool invocation needed. Very short or filler messages skip retrieval.",
+      "content": "Every substantive operator message automatically retrieves the most relevant memories (at most five, above a score threshold and a relevance floor) and puts those the session has not already been shown before the message as background context — no tool invocation needed. Very short or filler messages skip retrieval.",
       "tags": ["retrieval", "enrichment", "memory"]
     },
     {

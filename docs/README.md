@@ -22,9 +22,9 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 - [OPERATIONS/COMMAND-REFERENCE.md](OPERATIONS/COMMAND-REFERENCE.md) — Every slash command.
 - [OPERATIONS/UPDATES-AND-BACKUPS.md](OPERATIONS/UPDATES-AND-BACKUPS.md) — The two OS slots and GRUB's A/B state, the in-OS backups (`/backup`, the boot menu), restoring, the signed OS update, and disk encryption.
 - [OPERATIONS/TOOL-REFERENCE.md](OPERATIONS/TOOL-REFERENCE.md) — All 127 built-in tools by category, plus workspace/GitHub/SSH safety notes.
-- [OPERATIONS/LOCAL-AI-GATEWAY.md](OPERATIONS/LOCAL-AI-GATEWAY.md) — Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks; under evaluation for vendoring.
-- [OPERATIONS/EPOCH-SWARM.md](OPERATIONS/EPOCH-SWARM.md) — embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch. What an epoch is and needs, forming one, the swarm page, the work and its messages, who may join (pairing, the soul's judgment of the charter), a leader that is gone, what is kept and where, the swarm service.
-- [OPERATIONS/NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) — Native models (experimental): a model that runs on the machine itself. The five models and what they need, a model's files, the terms a model comes with and their acceptance, `/native`, a native model as the provider, the `native_ask` tool, the model server.
+- [OPERATIONS/LOCAL-AI-GATEWAY.md](OPERATIONS/LOCAL-AI-GATEWAY.md) — Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks; under evaluation as the companion of embraOS.
+- [OPERATIONS/EPOCH-SWARM.md](OPERATIONS/EPOCH-SWARM.md) — embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch. What an epoch is and needs, forming one, the swarm page, the work and its messages, who may join (pairing, the soul's judgment of the charter, one build), a leader that is gone, pausing, leaving and ending, the epoch's ledger, what is kept and where, a machine whose swarm directory was lost, a machine that starts on another build, the swarm service.
+- [OPERATIONS/NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) — Native models (experimental): a model that runs on the machine itself. The six models and what they need, a model's files, the terms a model comes with and their acceptance, `/native`, a native model as the provider, the `native_ask` tool, the model server.
 
 ## Local models — `LOCAL-MODELS/`
 
@@ -41,7 +41,7 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 
 Dynamic tools and the replicant check.
 
-- [GUARDIAN/REPLICANT-CHECK.md](GUARDIAN/REPLICANT-CHECK.md) — The soul-spec gate every dynamic tool passes before it compiles: how it works, both authoring paths, and how to test it.
+- [GUARDIAN/REPLICANT-CHECK.md](GUARDIAN/REPLICANT-CHECK.md) — The soul-spec gate every dynamic tool passes before it compiles: how it works, both authoring paths, how to test it, the same judgment for an epoch's charter, and its limits.
 - [GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md](GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md) — Paste-ready dynamic-tool modules (embra-guardian-v1).
 - [GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md](GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md) — The shipped flagship: a worked, prompt-injection-hardened end-to-end Guardian tool.
 - [GUARDIAN/GUARDIAN-HTTP-REQUEST-EXAMPLE.md](GUARDIAN/GUARDIAN-HTTP-REQUEST-EXAMPLE.md) — The second shipped tool: `http_request`, a guarded curl for pages, resources and API work; credentials host-side, private hosts by allowlist, `save_to` for a file into the workspace.

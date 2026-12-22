@@ -54,7 +54,9 @@ a graph the tagged commit does not hold.
   or `src` (edges) is skipped. Use them as section headers.
 - **`name`** (optional, top-level): the display name seeded into the system
   configuration at import. When absent, the `self` node's `id` is title-cased
-  (`meridian` → `Meridian`). The sealed graph keeps the name it was sealed
+  (`meridian` → `Meridian`). A name is 1–40 characters on one line, without
+  ` — `; one that is not is left out, and the instance keeps the name it has.
+  The sealed graph keeps the name it was sealed
   with; the name in use is the system configuration's, so a later rename
   never touches the seal.
 
@@ -75,6 +77,7 @@ excluded from the import selector:
 5. Parseable JSON with `nodes` and `edges` arrays, a top-level `name` that is a string when
    it is there, a node's `id`, `type` and `text` and an edge's `src`, `dst` and `relation`
    strings, and no edge with an empty `relation`.
+6. At most 4 MiB: a larger file is reported and not read.
 
 ## Vocabulary is yours
 
@@ -92,9 +95,9 @@ renders them faithfully. The two committed examples are deliberate contrasts:
 
 Where a relation you need matches one of the knowledge graph's brain-created
 edge types — `enables`, `refines`, `contradicts`, `depends_on`, `related_to`
-— prefer reusing it: those edges are first-class citizens of the existing
-traversal and retrieval semantics. Everything else imports as a free-form
-relation and traverses identically. `supersedes` is a brain-created type
+— prefer reusing it, so the edges read uniformly beside the ones the brain
+authors. Everything else imports as a free-form relation. Every relation
+traverses identically, and retrieval follows none of them. `supersedes` is a brain-created type
 too, but in an identity graph it is a relation name only: a declared
 supersession joins two knowledge nodes and is written by `knowledge_link`.
 
