@@ -756,32 +756,26 @@ pub fn resolve_timezone(input: &str) -> String {
 
 // ── Helpers ──
 
+/// A duration in seconds: a number with a unit's letter ("5m", "30s",
+/// "1h"), a number with a unit's word ("20 minutes", "1 hour"), or a bare
+/// number of seconds. 0 is what does not read. The words are tried before
+/// the letters: "minutes" ends in `s`, and read as a count of seconds every
+/// plural was nothing.
 pub fn parse_duration(s: &str) -> u64 {
     let s = s.trim().to_lowercase();
-
-    // Try "5m", "30s", "1h" patterns
-    if let Some(num) = s.strip_suffix('s') {
-        return num.parse().unwrap_or(0);
+    for (words, unit) in [(["minutes", "minute"], 60u64), (["seconds", "second"], 1), (["hours", "hour"], 3600)] {
+        for word in words {
+            if let Some(num) = s.strip_suffix(word) {
+                return num.trim().parse::<u64>().map_or(0, |n| n.saturating_mul(unit));
+            }
+        }
     }
-    if let Some(num) = s.strip_suffix('m') {
-        return num.parse::<u64>().unwrap_or(0) * 60;
+    for (letter, unit) in [('s', 1u64), ('m', 60), ('h', 3600)] {
+        if let Some(num) = s.strip_suffix(letter) {
+            return num.parse::<u64>().map_or(0, |n| n.saturating_mul(unit));
+        }
     }
-    if let Some(num) = s.strip_suffix('h') {
-        return num.parse::<u64>().unwrap_or(0) * 3600;
-    }
-
-    // Try "5 minutes", "30 seconds", "1 hour"
-    if let Some(num) = s.strip_suffix("minutes").or(s.strip_suffix("minute")) {
-        return num.trim().parse::<u64>().unwrap_or(0) * 60;
-    }
-    if let Some(num) = s.strip_suffix("seconds").or(s.strip_suffix("second")) {
-        return num.trim().parse::<u64>().unwrap_or(0);
-    }
-    if let Some(num) = s.strip_suffix("hours").or(s.strip_suffix("hour")) {
-        return num.trim().parse::<u64>().unwrap_or(0) * 3600;
-    }
-
-    // Try bare number as seconds
+    // A bare number is seconds.
     s.parse().unwrap_or(0)
 }
 

@@ -11,23 +11,15 @@ use super::{ensure_collection, parse_duration};
 use crate::db::WardsonDbClient;
 use crate::tools::registry::DispatchContext;
 
-async fn countdown(db: &WardsonDbClient, param: &str, act: bool) -> String {
-    if param.is_empty() {
+async fn countdown(db: &WardsonDbClient, duration: &str, message: &str, act: bool) -> String {
+    if duration.trim().is_empty() {
         return "Usage: countdown <duration> <message>\nExample: countdown 5m Check the build".into();
     }
-
-    // Parse: "5m Check the build" or "20 minutes reminder text"
-    let parts: Vec<&str> = param.splitn(2, ' ').collect();
-    let (duration_str, message) = if parts.len() == 2 {
-        (parts[0], parts[1])
-    } else {
-        (parts[0], "Reminder")
+    let Some((seconds, message)) = duration_and_message(duration, message) else {
+        return format!("Could not parse duration '{}'. Use formats like: 5m, 30s, 1h, '20 minutes'", duration.trim());
     };
-
-    let seconds = parse_duration(duration_str);
-    if seconds == 0 {
-        return format!("Could not parse duration '{}'. Use formats like: 5m, 30s, 1h, '20 minutes'", duration_str);
-    }
+    let message = if message.trim().is_empty() { default_countdown_message() } else { message };
+    let message = message.as_str();
 
     let now = Utc::now();
     let trigger_at = now + chrono::Duration::seconds(seconds as i64);
@@ -46,6 +38,38 @@ async fn countdown(db: &WardsonDbClient, param: &str, act: bool) -> String {
         ),
         Err(e) => format!("Failed to set reminder: {}", e),
     }
+}
+
+/// A countdown's duration in seconds, and its message. The duration is
+/// read whole first: "20 minutes" is one duration, and cut at its space it
+/// was 20 seconds with "minutes" at the head of the message. A duration
+/// that carries the message too ("5m Check the build", "20 minutes Check
+/// the build") is read by its leading words that are one, two before one,
+/// and the rest goes before the message. A bare number followed by words
+/// is not taken for seconds. `None`: no duration reads.
+fn duration_and_message(duration: &str, message: &str) -> Option<(u64, String)> {
+    let duration = duration.trim();
+    let whole = parse_duration(duration);
+    if whole > 0 {
+        return Some((whole, message.to_string()));
+    }
+    let words: Vec<&str> = duration.split_whitespace().collect();
+    for take in [2, 1] {
+        if words.len() <= take {
+            continue;
+        }
+        let head = words[..take].join(" ");
+        if take == 1 && head.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let seconds = parse_duration(&head);
+        if seconds > 0 {
+            let rest = words[take..].join(" ");
+            let message = if message.trim().is_empty() || message == default_countdown_message() { rest } else { format!("{rest} {message}") };
+            return Some((seconds, message));
+        }
+    }
+    None
 }
 
 /// A reminder as it is stored. `act` asks for a model turn when it fires
@@ -366,12 +390,7 @@ impl ReminderListArgs {
 
 impl CountdownArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let joined = if self.message.is_empty() {
-            self.duration
-        } else {
-            format!("{} {}", self.duration, self.message)
-        };
-        Ok(countdown(ctx.db, &joined, self.act.unwrap_or(false)).await)
+        Ok(countdown(ctx.db, &self.duration, &self.message, self.act.unwrap_or(false)).await)
     }
 }
 
@@ -595,5 +614,54 @@ mod mark_first_tests {
             fired_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true}))).await,
             vec!["stretch".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    /// A unit's word reads as its letter does. "minutes" ends in `s`, and
+    /// with the letters tried first every plural read as nothing.
+    #[test]
+    fn a_duration_reads_with_a_units_word_as_with_its_letter() {
+        for (text, seconds) in [
+            ("5m", 300),
+            ("30s", 30),
+            ("1h", 3600),
+            ("200h", 720_000),
+            ("20 minutes", 1200),
+            ("1 minute", 60),
+            ("45 seconds", 45),
+            ("1 second", 1),
+            ("2 hours", 7200),
+            ("1 hour", 3600),
+            ("90", 90),
+            (" 5M ", 300),
+            ("20 Minutes", 1200),
+        ] {
+            assert_eq!(parse_duration(text), seconds, "{text:?}");
+        }
+        for text in ["", "minutes", "m", "five minutes", "5 m", "20 minutes and a bit", "-5m", "1.5h"] {
+            assert_eq!(parse_duration(text), 0, "{text:?}");
+        }
+    }
+
+    /// The duration is read whole: cut at its first space, "20 minutes" set
+    /// a reminder of 20 seconds whose message began "minutes".
+    #[test]
+    fn a_countdowns_duration_is_read_whole_and_by_its_leading_words_where_it_carries_the_message() {
+        let read = |duration: &str, message: &str| duration_and_message(duration, message);
+        assert_eq!(read("20 minutes", "Check the build"), Some((1200, "Check the build".to_string())));
+        assert_eq!(read("5m", "Check the build"), Some((300, "Check the build".to_string())));
+        assert_eq!(read("90", "Reminder"), Some((90, "Reminder".to_string())), "a bare number alone is seconds");
+        // The message in the duration's field, as a model sometimes writes it.
+        assert_eq!(read("5m Check the build", "Reminder"), Some((300, "Check the build".to_string())));
+        assert_eq!(read("20 minutes Check the build", ""), Some((1200, "Check the build".to_string())));
+        assert_eq!(read("5m Check", "the build"), Some((300, "Check the build".to_string())));
+        // No duration reads: nothing is set, where 20 seconds were.
+        assert_eq!(read("20 and a bit", "x"), None);
+        assert_eq!(read("soon", "x"), None);
+        assert_eq!(read("", "x"), None);
     }
 }
