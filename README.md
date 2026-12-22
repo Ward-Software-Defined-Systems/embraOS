@@ -46,8 +46,8 @@
 
 Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself, and through embraOS-Epoch-Swarm, several instances working toward one goal for the life of an epoch (both experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
-> **embraOS-Epoch-Swarm — experimental.** Two to sixteen embraOS instances on one network
-> work toward one goal for the life of an epoch. One leads, and its operator works there;
+> **embraOS-Epoch-Swarm — experimental.** Two to sixteen embraOS instances on one network,
+> all on one build of embraOS, work toward one goal for the life of an epoch. One leads, and its operator works there;
 > the others are members. Each keeps its own sealed soul, provider, tools, memory and
 > workspace: nothing of one reaches another except what its intelligence writes in a
 > message. The swarm is off until `/swarm on`. The instances find each other on a multicast
@@ -62,7 +62,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > named with `/swarm judge` does, or the operator's word alone joins). The intelligences
 > work through five tools, `swarm_status`, `swarm_send` and `swarm_await` for their messages, and
 > `ledger_append` and `ledger_query` for the epoch's ledger, which every member keeps in a database of its own,
-> replicated between the members' databases and sealed at the same records at all of them when the epoch ends: a
+> replicated between the members' databases and sealed at the same records at all of them once the leader's declared end closes it (a void seals nothing): a
 > message that expects an answer starts a swarm turn on the instance it is for, and a peer's message is
 > a request, never a command. The lead passes by itself, in the charter's order, once a
 > majority of the members finds the leader unable. When an epoch is over, each instance's
@@ -93,7 +93,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/),
 > which you accept by installing or using it. Nothing leaves the machine and there is no
 > key. It is a first step: the models answer slower than a hosted model, the two small ones
-> with less judgement, and none is vetted for the full toolset in its four-bit build, and
+> with less judgement, and none is vetted for the full toolset in its four-bit or its ternary build, and
 > the Guardian's replicant check is not run while one leads. A
 > model reads images through a second file that an install brings. A session on any
 > provider can ask the native model through the `native_ask` tool.
@@ -124,8 +124,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > no direct endpoint; with the gateway off, such a preset says so.
 > **[Routing the providers through the gateway →](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)**
 
-> **Local inference — model selection matters.** All 127 tools dispatch identically on
-> every backend, but a locally-served model has to handle a large tool schema without
+> **Local inference — model selection matters.** All 127 tools are sent to every backend (a native
+> model is refused `guardian_propose` alone), but a locally-served model has to handle a large tool schema without
 > truncating or hallucinating calls, and plenty of otherwise-capable ones cannot. For
 > MoE models the number that matters is *active* parameters, not total: below ~27–49B
 > active they have enough stored knowledge to sound authoritative and not enough
@@ -135,7 +135,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > `Qwen3.8-27b` at BF16 on Ollama, `qwen3.8:27b-mlx-bf16`. Experiment freely with
 > others; these are the confirmed two. The native models that run on the machine
 > itself (above) run on its GPU or its processor and are not among them: four-bit
-> conversions, two of them far smaller, and Qwen3.8 27B at BF16, as Qwen stores its weights. This is about the
+> conversions, two of them far smaller, Qwen3.8 27B at BF16, as Qwen stores its weights, and Prism ML's
+> Ternary Bonsai 2.5 27B, a ternary build. This is about the
 > **conversational** model only: the knowledge graph's semantic search uses a separate,
 > much smaller sentence-embedding model that ships inside the image and runs in-process —
 > nothing to pull, configure or pay for, whichever backend you pick, and it stays local
@@ -275,7 +276,7 @@ The runtime services that implement those layers:
 | `embra-brain` | 50002 | LLM runtime — provider abstraction, 127 tools, session manager, knowledge graph, Learning Mode. |
 | `embra-web` | 3345, 3346 | HTTPS web console (default UI), and on its second port the swarm page (embraOS-Epoch-Swarm, experimental); wraps embra-console in xterm.js over a PTY→WebSocket bridge, and a chat page for a phone over `/ws/chat`. Eight themes, one for the whole machine (`/theme`); each holds WCAG 2.1 AA contrast for text, two hold AAA. Five fonts and the size of the text, one for the whole machine as well (`/font`). |
 | `embra-swarmd` | 3346/udp, 3347, 5353/udp, 50003 | The swarm service (embraOS-Epoch-Swarm, experimental), kept by embrad while the operator has the swarm or mDNS switched on: a multicast group a family on which instances find each other, TLS links between the members of an epoch over IPv4 or IPv6 link-local addresses, mDNS (the machine's name under `.local`, its web console and swarm page by DNS-SD), and a loopback gRPC for the brain, the web console and embrad. Off by default. |
-| `wardsondb` (the ledger's) | 3348, 8092 | The ledger's database (embraOS-Epoch-Swarm, experimental): a second instance of the database, kept by embrad beside the swarm service while the operator has the swarm switched on, as the service's user and with files of its own. Its API is on loopback for the swarm service alone; its replication port takes another machine's ledger database by its certificate, and no other caller. |
+| `wardsondb` (the ledger's) | 3348, 8092 | The ledger's database (embraOS-Epoch-Swarm, experimental): a second instance of the database, kept by embrad beside the swarm service while the operator has the swarm switched on, as the service's user and with files of its own. Its API is on loopback, for the swarm service and for embrad, which checks its health and that its key is in force; its replication port takes another machine's ledger database by its certificate, and no other caller. |
 | `udevd` | — | eudev, for the display console's keyboard and mouse. Not essential: a boot goes on without it. |
 | `embra-kiosk` | — | The display console: the web console rendered on the machine's own display by cog (WPE WebKit), drawn on the GPU where the image has a driver for the card (Mesa's for AMD's and Intel's, and for a virtual machine's own GPU where the hypervisor offers OpenGL; NVIDIA's own for NVIDIA's) and in software elsewhere. Started where the machine has a display; not essential. |
 | `embra-console` | — | Conversational TUI (serial; PTY-child of embra-web in default mode). |
@@ -328,9 +329,9 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Recommended Local Models](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)** | Vetted models and server configuration for the Ollama / LM Studio backends |
 | **[Nemotron vs Qwen3.8 Benchmark](docs/LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md)** | A long-context benchmark: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and LM Studio |
 | **[Local AI Gateway](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)** | Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks |
-| **[Epoch Swarm](docs/OPERATIONS/EPOCH-SWARM.md)** | embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch — what an epoch is and needs, forming one, the swarm page, the work and its messages, who may join, a leader that is gone, pausing, leaving and ending, the epoch's ledger, what is kept, the service |
-| **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the five models and what they need, a model's files, `/native`, the `native_ask` tool |
-| **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, and how to test it |
+| **[Epoch Swarm](docs/OPERATIONS/EPOCH-SWARM.md)** | embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch — what an epoch is and needs, forming one, the swarm page, the work and its messages, who may join, a leader that is gone, pausing, leaving and ending, the epoch's ledger, what is kept, a machine whose swarm directory was lost, a machine that starts on another build, the service |
+| **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the six models and what they need, a model's files, `/native`, the `native_ask` tool |
+| **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, how to test it, the same judgment for an epoch's charter, and its limits |
 | **[Guardian Tool Examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)** | Paste-ready dynamic-tool modules (embra-guardian-v1) |
 | **[Guardian Advanced Example](docs/GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md)** | The shipped flagship: a worked end-to-end Guardian tool |
 | **[Guardian HTTP Request Example](docs/GUARDIAN/GUARDIAN-HTTP-REQUEST-EXAMPLE.md)** | The second shipped tool: `http_request`, a guarded curl for pages, resources and API work |
