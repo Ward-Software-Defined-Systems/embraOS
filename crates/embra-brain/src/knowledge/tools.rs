@@ -13,7 +13,7 @@ use super::promotion::{node_of_entry, promote_to_procedural, promote_to_semantic
 use super::node_store::NodeStore;
 use super::retrieval::{retrieve_relevant_knowledge, RetrievalStats};
 use super::traversal::{spawn_access_touches, traverse_multi};
-use super::types::{content_preview, EdgeType, NodeType, SemanticCategory, SUPERSESSION_KEY};
+use super::types::{content_preview, EdgeType, GraphNode, KnowledgeEdge, NodeType, SemanticCategory, TraversalResult, SUPERSESSION_KEY};
 
 /// `knowledge_promote <entry_id> | <type> | <data>`
 pub async fn knowledge_promote(
@@ -1340,27 +1340,9 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
         ));
     }
 
-    // Group edges by depth of the target node
-    let mut max_seen = 0u32;
-    for d in 1..=result.depth_reached {
-        let at_depth: Vec<_> = result.nodes.iter().filter(|n| n.depth == d).collect();
-        if at_depth.is_empty() { continue; }
-        max_seen = max_seen.max(d);
-        out.push_str(&format!("Depth {} ({} nodes):\n", d, at_depth.len()));
-        for node in at_depth {
-            // Find the edge that leads to this node
-            let edge = result.edges.iter()
-                .find(|e| e.target_id == node.id && e.target_collection == node.collection);
-            let (etype, w) = edge
-                .map(|e| (e.edge_type.as_str(), e.weight))
-                .unwrap_or(("?", 0.0));
-            out.push_str(&format!(
-                "  → {}:{} via {} (w={:.2}){}\n    \"{}\"\n",
-                node.collection, node.id, etype, w, mark(&node.collection, &node.id), node.content_preview
-            ));
-        }
-        out.push('\n');
-    }
+    // The nodes by their depth, each with the edge the walk reached it by.
+    let (blocks, max_seen) = depth_blocks(&result, &mark);
+    out.push_str(&blocks);
 
     // Edge type distribution
     let mut type_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -1383,6 +1365,68 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
     );
     let _ = max_seen;
     out
+}
+
+/// The edge each node of a traversal was reached by, and whether it points
+/// at the node. The walk records a node and its witness edge together
+/// (`traverse_multi`), so the nodes past the start and the edges pair in
+/// order. A witness edge is as it is stored: the node is its target, or its
+/// source where the walk followed the edge backwards. A pair that does not
+/// touch its node is not taken, and an edge that names the node is looked
+/// for among the others.
+fn reached_by(result: &TraversalResult) -> Vec<(&GraphNode, Option<(&KnowledgeEdge, bool)>)> {
+    let touches = |edge: &KnowledgeEdge, node: &GraphNode| -> Option<bool> {
+        if edge.target_id == node.id && edge.target_collection == node.collection {
+            Some(true)
+        } else if edge.source_id == node.id && edge.source_collection == node.collection {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    result
+        .nodes
+        .iter()
+        .filter(|node| node.depth > 0)
+        .enumerate()
+        .map(|(place, node)| {
+            let own = result.edges.get(place).and_then(|edge| touches(edge, node).map(|forward| (edge, forward)));
+            let found = own.or_else(|| result.edges.iter().find_map(|edge| touches(edge, node).map(|forward| (edge, forward))));
+            (node, found)
+        })
+        .collect()
+}
+
+/// `knowledge_traverse`'s nodes, a block a depth, and the deepest depth
+/// that has one. A line names the node and the edge it was reached by, in
+/// the edge's stored direction: `→` where the edge points at the node, `←`
+/// where the node is the edge's source. The edge was looked for among the
+/// result's edges by its target alone, so a node reached against its
+/// edge's direction was printed with `via ?` or with another edge's type.
+fn depth_blocks(result: &TraversalResult, mark: &dyn Fn(&str, &str) -> String) -> (String, u32) {
+    let reached = reached_by(result);
+    let (mut out, mut max_seen) = (String::new(), 0u32);
+    for d in 1..=result.depth_reached {
+        let at_depth: Vec<_> = reached.iter().filter(|(node, _)| node.depth == d).collect();
+        if at_depth.is_empty() {
+            continue;
+        }
+        max_seen = max_seen.max(d);
+        out.push_str(&format!("Depth {} ({} nodes):\n", d, at_depth.len()));
+        for (node, edge) in at_depth {
+            let (arrow, etype, w) = match edge {
+                Some((edge, true)) => ("→", edge.edge_type.as_str(), edge.weight),
+                Some((edge, false)) => ("←", edge.edge_type.as_str(), edge.weight),
+                None => ("→", "?", 0.0),
+            };
+            out.push_str(&format!(
+                "  {} {}:{} via {} (w={:.2}){}\n    \"{}\"\n",
+                arrow, node.collection, node.id, etype, w, mark(&node.collection, &node.id), node.content_preview
+            ));
+        }
+        out.push('\n');
+    }
+    (out, max_seen)
 }
 
 /// What retrieval considered before ranking, so "few results" is told from
@@ -4997,5 +5041,75 @@ mod argument_tests {
         assert!(out.starts_with("Knowledge query: \"deploy | rollback plan\" (0 results)"), "{out}");
         let out = knowledge_query("  ", Some(5), None, &db, "s", &config()).await;
         assert!(out.starts_with("Error: the query is empty"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod traverse_render_tests {
+    use super::*;
+
+    fn node(id: &str, depth: u32) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            collection: "memory.semantic".to_string(),
+            content_preview: format!("node {id}"),
+            node_type: NodeType::Semantic { category: SemanticCategory::Fact },
+            depth,
+        }
+    }
+
+    fn edge(source: &str, target: &str, edge_type: EdgeType, weight: f64) -> KnowledgeEdge {
+        KnowledgeEdge {
+            _id: None,
+            source_id: source.to_string(),
+            source_collection: "memory.semantic".to_string(),
+            target_id: target.to_string(),
+            target_collection: "memory.semantic".to_string(),
+            edge_type,
+            weight,
+            metadata: serde_json::json!({}),
+            created_at: String::new(),
+        }
+    }
+
+    /// The walk follows an edge from either end, and keeps it as it is
+    /// stored. A node that is its edge's source was looked for as a target:
+    /// it was printed with `via ?`, or with the type of another edge that
+    /// happened to point at it.
+    #[test]
+    fn a_node_is_printed_with_the_edge_it_was_reached_by_in_that_edges_own_direction() {
+        // From s: a by `s enables a`; b by `b refines s`, followed backwards;
+        // then c by `c depends_on a`, backwards again. One more edge of the
+        // result points at b from c, and is not how b was reached.
+        let result = TraversalResult {
+            nodes: vec![node("s", 0), node("a", 1), node("b", 1), node("c", 2)],
+            edges: vec![
+                edge("s", "a", EdgeType::Enables, 0.9),
+                edge("b", "s", EdgeType::Refines, 0.8),
+                edge("c", "a", EdgeType::DependsOn, 0.7),
+                edge("c", "b", EdgeType::Contradicts, 0.4),
+            ],
+            depth_reached: 2,
+            nodes_visited: 4,
+            truncated: false,
+        };
+        let (out, deepest) = depth_blocks(&result, &|_, _| String::new());
+        assert_eq!(deepest, 2);
+        assert_eq!(
+            out,
+            "Depth 1 (2 nodes):\n  → memory.semantic:a via enables (w=0.90)\n    \"node a\"\n  ← memory.semantic:b via refines (w=0.80)\n    \"node b\"\n\n\
+             Depth 2 (1 nodes):\n  ← memory.semantic:c via depends_on (w=0.70)\n    \"node c\"\n\n"
+        );
+        // A node whose paired edge does not name it takes one that does; one
+        // that no edge names is said so, as before.
+        let odd = TraversalResult {
+            nodes: vec![node("s", 0), node("a", 1), node("z", 1)],
+            edges: vec![edge("s", "q", EdgeType::Enables, 0.5), edge("a", "s", EdgeType::Refines, 0.6)],
+            depth_reached: 1,
+            nodes_visited: 3,
+            truncated: false,
+        };
+        let (out, _) = depth_blocks(&odd, &|_, _| String::new());
+        assert!(out.contains("  ← memory.semantic:a via refines (w=0.60)") && out.contains("  → memory.semantic:z via ? (w=0.00)"), "{out}");
     }
 }
