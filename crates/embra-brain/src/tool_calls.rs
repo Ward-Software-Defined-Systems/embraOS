@@ -210,6 +210,18 @@ pub fn turn_query_body(session: &str, turn_index: usize, limit: usize) -> serde_
     })
 }
 
+/// The `tools.turn_trace` query for a session's newest record. The turn
+/// it names is the newest turn the session recorded a call in.
+pub fn newest_query_body(session: &str) -> serde_json::Value {
+    list_query_body(1, "", session)
+}
+
+/// The newest turn among `tools.turn_trace` documents, by the number each
+/// carries.
+pub fn newest_turn(docs: &[serde_json::Value]) -> Option<usize> {
+    docs.iter().filter_map(|doc| doc.get("turn_index").and_then(|v| v.as_u64())).max().map(|turn| turn as usize)
+}
+
 /// A `tools.turn_trace` document read back as a record: the previews are
 /// the content, the byte totals are unknown (zero), `from_record` is set.
 /// A document without a readable `started_at` is skipped.

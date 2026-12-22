@@ -2298,7 +2298,7 @@ impl SessionExtractArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "turn_trace",
-    description = "Inspect tool calls made in the current or recent turns (tool name, args preview, outcome, elapsed_ms). turn_index_back=0 (default) returns the current turn in-memory; pass turn_index_back=1,2,... for prior turns from persisted history. session (optional) defaults to the current session."
+    description = "Inspect tool calls made in the current or recent turns (tool name, args preview, outcome, elapsed_ms). turn_index_back=0 (default) returns the current turn in-memory; pass turn_index_back=1,2,... for prior turns from persisted history. session (optional) defaults to the current session; another session's turns are counted back from the newest turn it recorded a call in (turn_index_back=0 is that turn)."
 )]
 pub struct TurnTraceArgs {
     /// Max entries to return (default 20, capped 100).
@@ -2308,7 +2308,9 @@ pub struct TurnTraceArgs {
     /// current turn's in-memory trace; >=1 queries tools.turn_trace.
     #[serde(default)]
     pub turn_index_back: Option<usize>,
-    /// Narrow to a specific session. Default: current session.
+    /// Another session's calls in place of this one's, its turns counted
+    /// back from the newest turn it recorded a call in. Default: current
+    /// session.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -2341,10 +2343,29 @@ impl TurnTraceArgs {
         // "no entries" because `unwrap_or_default()` swallowed the error.
         // Surface query errors explicitly so a broken shape is loud, not
         // silent.
-        let sess = self
-            .session
-            .unwrap_or_else(|| ctx.session_name.to_string());
-        let target_index = ctx.turn_index.saturating_sub(back);
+        let (sess, target_index) = match self.session {
+            // Another session's turns are counted back from the newest one
+            // it recorded a call in. This turn's number is this session's:
+            // asked of another session's records it named one of its turns
+            // only where the two sessions' numbers happened to agree.
+            Some(other) if other != ctx.session_name => {
+                let newest = match ctx.db.query("tools.turn_trace", &crate::tool_calls::newest_query_body(&other)).await {
+                    Ok(docs) => crate::tool_calls::newest_turn(&docs),
+                    Err(e) => return Ok(format!("turn_trace query failed (session='{other}'): {e}")),
+                };
+                let Some(newest) = newest else {
+                    return Ok(format!("turn_trace (session='{other}'): no entries."));
+                };
+                let Some(target) = newest.checked_sub(back) else {
+                    return Ok(format!(
+                        "turn_trace (session='{other}'): its newest recorded turn is {newest}; no turn lies {back} before it."
+                    ));
+                };
+                (other, target)
+            }
+            Some(own) => (own, ctx.turn_index.saturating_sub(back)),
+            None => (ctx.session_name.to_string(), ctx.turn_index.saturating_sub(back)),
+        };
         let filter = crate::tool_calls::turn_query_body(&sess, target_index, n);
         let docs = match ctx.db.query("tools.turn_trace", &filter).await {
             Ok(d) => d,
@@ -2362,6 +2383,67 @@ impl TurnTraceArgs {
             ));
         }
         Ok(serde_json::to_string_pretty(&docs).unwrap_or_else(|_| "[]".into()))
+    }
+}
+
+#[cfg(test)]
+mod turn_trace_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `session` names another session, whose turns have numbers of their
+    /// own: they are counted back from the newest turn that session recorded
+    /// a call in. Asked for by this session's turn number, another session's
+    /// calls were found only where the two numbers happened to agree.
+    #[tokio::test]
+    async fn another_sessions_turns_are_counted_back_from_its_own_newest_turn() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.make("tools.turn_trace");
+        for (session, turn, tool, at) in [
+            ("ops", 7, "git_status", "2026-12-10T20:00:00+00:00"),
+            ("ops", 9, "file_read", "2026-12-10T21:00:00+00:00"),
+            ("ops", 9, "file_write", "2026-12-10T21:00:05+00:00"),
+            ("main", 3, "recall", "2026-12-10T19:00:00+00:00"),
+            ("main", 9, "remember", "2026-12-10T22:00:00+00:00"),
+        ] {
+            mem.put("tools.turn_trace", json!({"session": session, "turn_index": turn, "name": tool, "started_at": at}));
+        }
+        let config: crate::config::SystemConfig = serde_json::from_value(json!({
+            "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
+            "created_at": "", "version": "test", "embedding_enabled": false
+        }))
+        .expect("minimal config deserializes");
+        let trace = embra_tools_core::new_turn_trace_handle();
+        // This session, `main`, is at its turn 4.
+        let ask = |session: Option<&'static str>, back: usize| {
+            let (db, config, trace) = (&db, &config, &trace);
+            async move {
+                let ctx = crate::tools::registry::DispatchContext {
+                    db,
+                    config,
+                    session_name: "main",
+                    config_tz: "UTC",
+                    trace,
+                    turn_index: 4,
+                    deleting_session: None,
+                    swarm_turn: None,
+                    swarm: None,
+                };
+                TurnTraceArgs { limit: None, turn_index_back: Some(back), session: session.map(str::to_string) }.run(ctx).await.unwrap()
+            }
+        };
+        let names = |out: &str| -> Vec<String> {
+            serde_json::from_str::<Vec<serde_json::Value>>(out).unwrap_or_default().iter().map(|doc| doc["name"].as_str().unwrap_or("?").to_string()).collect()
+        };
+        // The other session's newest turn, and the ones before it by its own numbers.
+        assert_eq!(names(&ask(Some("ops"), 0).await), ["file_read", "file_write"], "its turn 9, not this session's turn 4");
+        assert_eq!(names(&ask(Some("ops"), 2).await), ["git_status"], "its turn 7");
+        assert_eq!(ask(Some("ops"), 1).await, "turn_trace (session='ops', turn_index=8): no entries.", "its turn 8 called no tool");
+        assert_eq!(ask(Some("ops"), 10).await, "turn_trace (session='ops'): its newest recorded turn is 9; no turn lies 10 before it.");
+        assert_eq!(ask(Some("elsewhere"), 0).await, "turn_trace (session='elsewhere'): no entries.");
+        // This session, named or not, is counted from the turn it is in.
+        assert_eq!(names(&ask(Some("main"), 1).await), ["recall"], "its turn 3");
+        assert_eq!(names(&ask(None, 1).await), ["recall"]);
     }
 }
 
