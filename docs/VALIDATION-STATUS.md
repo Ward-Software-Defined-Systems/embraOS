@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-21.
+**As of:** 2026-12-22.
 
 A cell has one of three states:
 
@@ -158,8 +158,8 @@ How the display console is drawn, and where a native model runs:
 
 | Card | The display console | A native model |
 |---|---|---|
-| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: Validated on x86_64, In the image on aarch64 | On the GPU, through Vulkan: Validated on x86_64, In the image on aarch64 |
-| Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On the GPU, through Vulkan: Validated under `i915`, In the image under `xe` on either architecture |
+| AMD (`amdgpu`) | On the GPU, through Mesa's radeonsi: Validated on x86_64, In the image on aarch64 | On the GPU, through Vulkan: In the image |
+| Intel (`i915`, `xe`) | On the GPU, through Mesa's iris: Validated under `i915`, In the image under `xe` on either architecture | On the GPU, through Vulkan: In the image |
 | NVIDIA | On the GPU, through NVIDIA's own libraries: Validated on x86_64, In the image on aarch64 | On the GPU, through CUDA: Validated on x86_64, In the image on aarch64 |
 | A virtual machine's virtio-gpu, where the hypervisor offers OpenGL | On the host's GPU, through Mesa's virgl: In the image | On the host's GPU, through Vulkan (Mesa's Venus), where the hypervisor offers Vulkan: In the image; on the processor elsewhere: Validated |
 | VMware's virtual GPU, with 3D on for the virtual machine | On the host's GPU, through Mesa's svga: In the image | On the processor: Validated |
