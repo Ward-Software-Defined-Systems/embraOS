@@ -1108,7 +1108,7 @@ EOF
 }
 
 # license_version_line <file>: the text's version line, its third ("Version
-# 2.0, November 26, 2026"): what the installer and the OS name the text by,
+# 2.1, December 22, 2026"): what the installer and the OS name the text by,
 # beside its sha256. Empty when the third line is not one.
 license_version_line() { sed -n '3s/^\(Version [0-9][^[:cntrl:]]*\)$/\1/p' "$1"; }
 

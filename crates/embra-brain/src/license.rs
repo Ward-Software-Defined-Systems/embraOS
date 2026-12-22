@@ -72,7 +72,7 @@ const LINES_A_MESSAGE: usize = 150;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Text {
     pub(crate) text: String,
-    /// Its version line ("Version 2.0, November 26, 2026").
+    /// Its version line ("Version 2.1, December 22, 2026").
     pub(crate) version: String,
     /// The SHA-256 of its bytes, in hex.
     pub(crate) sha256: String,
@@ -491,16 +491,16 @@ mod tests {
         );
 
         // An update that brings another text: the record is of the one before, and the licence is open again.
-        std::fs::write(root.join("image/LICENSE"), REPOSITORY_TEXT.replacen("Version 2.0, November 26, 2026", "Version 2.1, January 5, 2027", 1)).unwrap();
+        std::fs::write(root.join("image/LICENSE"), REPOSITORY_TEXT.replacen(text.version.as_str(), "Version 2.2, January 5, 2027", 1)).unwrap();
         let updated = License::at(root.join("image/LICENSE"), root.join("state/license-acceptance"));
         assert_eq!(
             updated.standing(),
-            Standing::Open(format!("the acceptance recorded is of another text of the license ({}), and this release carries Version 2.1, January 5, 2027", text.version))
+            Standing::Open(format!("the acceptance recorded is of another text of the license ({}), and this release carries Version 2.2, January 5, 2027", text.version))
         );
         assert!(updated.open());
-        assert!(updated.question().unwrap().0.contains("\nVersion 2.1, January 5, 2027. It is for personal and academic\n"));
+        assert!(updated.question().unwrap().0.contains("\nVersion 2.2, January 5, 2027. It is for personal and academic\n"));
         let second = updated.accept(AT_A_SESSION).unwrap();
-        assert_eq!((second.version.as_str(), second.by.as_str()), ("Version 2.1, January 5, 2027", "session"));
+        assert_eq!((second.version.as_str(), second.by.as_str()), ("Version 2.2, January 5, 2027", "session"));
         assert!(!updated.open());
 
         // The same version with another text, as a release brings that has another catalogue of native models:

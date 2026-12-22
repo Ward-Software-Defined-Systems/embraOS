@@ -19,7 +19,7 @@ pub const TITLE: &str = "embraOS PROPRIETARY LICENSE";
 /// The longest version line that is taken for one.
 const VERSION_LINE_MAX: usize = 80;
 
-/// The text's version line, its third ("Version 2.0, November 26, 2026").
+/// The text's version line, its third ("Version 2.1, December 22, 2026").
 /// `None` when the text has not the licence's shape: the title on its first
 /// line, and on its third a line of printable ASCII that begins with
 /// `Version` and a number.
