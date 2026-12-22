@@ -608,7 +608,10 @@ const KIMI_K31_PRO: &str = "kimi-k3.1-pro";
 /// Read 2026-12-04: Qwen4-35B-A3B's model card (`xhigh` | `high`, its
 /// default | `low`; no `medium`; off is not an `/effort` level here).
 /// Read 2026-12-21: PrismML's Ternary Bonsai 2.5 27B card and its file's
-/// chat template, Qwen3.8's (`xhigh` default | `medium` | `low`).
+/// chat template, Qwen3.8's (`xhigh` default | `medium` | `low`); and
+/// Ollama's renderer of Meta's Muse Glimmer 1.5 (`glimmer15.go`: `low`,
+/// `medium`, `high`, `xhigh`, the last where no word is sent, so the brain
+/// sends none by itself).
 /// Unknown families return `None`.
 pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static str]> {
     let lower = model_id.to_lowercase();
@@ -637,6 +640,10 @@ pub(crate) fn known_effort_ladder(model_id: &str) -> Option<&'static [&'static s
     }
     if lower.contains("nemotron-3.5-super") {
         return Some(&["medium"]);
+    }
+    // The levels are 1.5's renderer's: another version is not known by them.
+    if lower.contains("muse-glimmer-1.5") {
+        return Some(&["low", "medium", "high", "xhigh"]);
     }
     // Inkling 2 Mini's renderer in Ollama's source (`inkling2.go`), and its
     // model card: `none` aside (no `/effort` level), six.
@@ -1663,6 +1670,15 @@ mod tests {
         for model in ["inkling-2-mini:26b-a5b-nvfp4", "inkling2-mini:latest"] {
             assert_eq!(known_effort_ladder(model), Some(&["minimal", "low", "medium", "high", "xhigh", "max"][..]), "{model}");
         }
+        // Muse Glimmer 1.5: its renderer's four words, by either tag and by a
+        // name of another server's; no word is sent while none is set, since
+        // the renderer is at its top strength by itself. Another version of
+        // the model is not known by 1.5's levels.
+        for model in ["muse-glimmer-1.5:30b-nvfp4", "muse-glimmer-1.5:30b-mlx-bf16", "meta-models/Muse-Glimmer-1.5-30B-GGUF"] {
+            assert_eq!(known_effort_ladder(model), Some(&["low", "medium", "high", "xhigh"][..]), "{model}");
+            assert_eq!(reasoning_effort_for_model(model), None, "{model}");
+        }
+        assert_eq!(known_effort_ladder("muse-glimmer-2:30b"), None);
         // Qwen3.6 and Gemma 4 are on or off → no hint, no warning basis.
         assert_eq!(known_effort_ladder("qwen/qwen3.6-27b"), None);
         assert_eq!(known_effort_ladder("gemma4:12b-mlx"), None);
