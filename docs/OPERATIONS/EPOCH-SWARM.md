@@ -1,6 +1,6 @@
 # embraOS-Epoch-Swarm (experimental)
 
-Several embraOS instances on one network work toward one goal for the life of an **epoch**. One instance leads, and its operator works there; the others are members. Each instance keeps its own sealed soul, its own provider, tools, memory and workspace: nothing of one reaches another except what its intelligence writes in a message. The instances speak through a service of their own, `embra-swarmd`, and the swarm has a page of its own in the web console, on a second port: `https://<address>:3346/embraOS_Epoch_Swarm`.
+Several embraOS instances on one network work toward one goal for the life of an **epoch**. One instance leads, and its operator works there; the others are members. Each instance keeps its own sealed soul, its own provider, tools, memory and workspace: nothing of one reaches another except what its intelligence writes, in a message or in the epoch's ledger, and what its soul's judgment of the charter says: its reason and at most twelve lines of the soul. The instances speak through a service of their own, `embra-swarmd`, and the swarm has a page of its own in the web console, on a second port: `https://<address>:3346/embraOS_Epoch_Swarm`.
 
 **Experimental.** Every surface that names the swarm says so. This is what it means:
 

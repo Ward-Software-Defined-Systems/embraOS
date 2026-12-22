@@ -49,8 +49,9 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > **embraOS-Epoch-Swarm — experimental.** Two to sixteen embraOS instances on one network,
 > all on one build of embraOS, work toward one goal for the life of an epoch. One leads, and its operator works there;
 > the others are members. Each keeps its own sealed soul, provider, tools, memory and
-> workspace: nothing of one reaches another except what its intelligence writes in a
-> message. The swarm is off until `/swarm on`. The instances find each other on a multicast
+> workspace: nothing of one reaches another except what its intelligence writes, in a
+> message or in the epoch's ledger, and what its soul's judgment of the charter says: its reason and
+> at most twelve lines of the soul. The swarm is off until `/swarm on`. The instances find each other on a multicast
 > group of their segment, over IPv4 or IPv6 link-local addresses, and every two members
 > speak over TLS 1.3 with a certificate at both ends: a member is known by its machine's own
 > certificate authority. At the instance that leads, the operator names the machines
@@ -105,9 +106,9 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > `/local-ai-gateway https://<host>:4000` sends Anthropic, Gemini, OpenAI, Ollama and LM Studio
 > requests through its unified listener, each in the provider's own format and with the
 > operator's own key, and `/local-ai-gateway off` restores the direct path. The requests
-> `image_generate` makes of Higgsfield take the same route through a gateway built from its
-> [`higgsfield` branch](https://github.com/Ward-Software-Defined-Systems/Local-AI-Gateway/tree/higgsfield),
-> which has that route. A URL is stored
+> `image_generate` makes of Higgsfield take the same route through a gateway of version 0.2.0 or
+> later, which has that route (its
+> [`higgsfield` branch](https://github.com/Ward-Software-Defined-Systems/Local-AI-Gateway/tree/higgsfield)). A URL is stored
 > only once the listener has identified itself with the gateway's `x-local-ai-gateway`
 > header, and the gateway's own certificate authority is trusted through the operator's
 > CA drop-ins (`/ca import` on a running machine, `seed-state.sh --ca-dir` on a stopped
@@ -115,9 +116,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > The gateway records every request with its bodies, tokens, timing and routing for
 > inspection, prices cloud traffic at list rates, and blocks a request that carries a
 > secret before it leaves the network — embraOS reports such a block as the turn's error,
-> naming the rule. The operator is evaluating the gateway as the companion of embraOS and
-> for vendoring into this workspace the way WardSONDB was; until then it is a separate
-> install beside the OS. The first-boot wizard asks whether the providers are reached
+> naming the rule. The gateway is under evaluation as the companion of embraOS, and is a
+> separate install beside the OS. The first-boot wizard asks whether the providers are reached
 > directly or through the gateway (its third answer, a model that runs natively on the
 > machine, needs neither), and `/provider --setup` lists the Ollama or LM Studio
 > models through it while it is on, so a server reachable only through the gateway needs
