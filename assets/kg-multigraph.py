@@ -278,7 +278,7 @@ def draw(ctx):
     text(ctx, 46, ey + 54, "one entry per memory, per session — remember writes the entry and its node in one call",
          7.5, GREY, False, 0.1)
     text(ctx, 46, ey + 66, "same_session · temporal · tag_overlap: derived at write time, double-written —", 7.5, AUTO, False, 0.1)
-    text(ctx, 46, ey + 78, "99.3 % of the edges; retrieval reads none of them per turn, a traversal reads 500 per node", 7.5, AUTO, False, 0.1)
+    text(ctx, 46, ey + 78, "99.3 % of the edges; per turn retrieval reads same_session alone, a traversal 500 per node", 7.5, AUTO, False, 0.1)
 
     # Auto-derived edges among entries (thin, dashed).
     dash = [3, 3]

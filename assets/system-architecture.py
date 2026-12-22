@@ -257,7 +257,7 @@ box(60, 694, 580, 64, "embra-swarmd", [
 # service is its one client, and the members' databases read each other's
 box(60, 794, 580, 64, "wardsondb-ledger", [
     "the epoch's ledger (experimental) · a second wardsondb, kept by embrad while the swarm is on",
-    "on loopback, embra-swarmd its one client · replication TLS :3348: the members' databases read each other's",
+    "on loopback, for embra-swarmd and embrad's check · replication TLS :3348 between the members' databases",
     "/embra/data/ledger · the swarm service's user · a key and two certificates from embrad at each start",
 ], DB, port="HTTPS :8092 · TLS :3348", dash="5 3", size=9.4, lead=11.0)
 arrow([(350, 758), (350, 793)], "HTTPS :8092 · the records, freeze, seal, the peers", (362, 779))
@@ -278,7 +278,7 @@ Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 97
 assert Y_HOST + H_HOST + 37 == H, "the canvas ends 37 px under the last slab"
 
 slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB, [
-    "starts the services in order ① → ⑤, then ⑥ ⑦ where the machine has a display (a boot goes on without those two) · soul gate: VerifySoul through trustd — a mismatch halts the boot, a missing soul is a first run",
+    "starts the services in order ① → ⑤, then ⑥ ⑦ where the machine has a display (a boot goes on without those two) · soul gate: VerifySoul through trustd — a mismatch halts the boot, no soul and no hash is a first run",
     "any exit is restarted, 1 s · 2ⁿ up to 30 s, ten in a burst halts the service · 5 s reconciliation loop · bind-mounts /embra/workspace · makes the web token once, keeps it on STATE and prints the URL on both consoles",
     "before the services: their ports given to no client · CA certificates merged · DATA grown to the end of its disk · a trial boot (embra.trial=1) snapshots STATE and DATA and is confirmed once every service is healthy",
     "embra.mode=update|backup|restore|install|encrypt|passphrase runs embra-update on both consoles in place of the services: an update, a snapshot, a restore, the installer, the disk's encryption, its passphrase",
@@ -291,7 +291,7 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "a stop — /reboot now (SIGTERM, a restart) or /reboot halt (SIGUSR2, a power-off): the services stopped in reverse order, every other process ended, the workspace, DATA and STATE unmounted",
 ])
 slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initramfs /init = embra-init", KERNEL, [
-    "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi and the GPUs' · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
+    "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi, some GPUs' · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
     "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console, on the GPU or in software",
     "on the kernel line: console=tty0 console=ttyS0 | ttyAMA0 · embra.slot=a|b",
     "embra-init (sync, no tokio): mounts proc, sys, dev → / from the slot's partition by GPT name (rootfs_a | rootfs_b), read-only → /embra/state from state → /embra/data from data → chroot → exec /sbin/embrad",
