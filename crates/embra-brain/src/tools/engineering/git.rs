@@ -1378,7 +1378,7 @@ impl GitAddArgs {
 #[embra_tool(
     name = "git_commit",
     is_side_effectful = true,
-    description = "Commit staged changes in a workspace repository. The message is passed to git exactly as given: a blank line after the first line separates the subject from the body. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Commit staged changes in a workspace repository. The message is passed to git as given but for the whitespace at its two ends: a blank line after the first line separates the subject from the body. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
 )]
 pub struct GitCommitArgs {
     pub path: String,
@@ -1455,7 +1455,7 @@ impl GitFetchArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "git_diff",
-    description = "Show uncommitted changes in a workspace repository. Optional file narrows the diff to a single path. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Show unstaged changes in a workspace repository: the working tree against the index, so what git_add staged is not shown. Optional file narrows the diff to a single path. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
 )]
 pub struct GitDiffArgs {
     pub path: String,
@@ -1524,7 +1524,7 @@ impl GitBranchArgs {
 #[embra_tool(
     name = "git_checkout",
     is_side_effectful = true,
-    description = "Switch to a branch in a workspace repository (refuses unclean working directory). path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Switch to a branch in a workspace repository. Uncommitted changes are carried over, and git refuses the switch where it would overwrite one. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
 )]
 pub struct GitCheckoutArgs {
     pub path: String,

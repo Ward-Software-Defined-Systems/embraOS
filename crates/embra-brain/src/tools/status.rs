@@ -960,7 +960,7 @@ async fn changelog(db: &WardsonDbClient, current_session: &str) -> String {
         .and_then(|docs| docs.into_iter().next())
         .and_then(|doc| doc.get("created_at").and_then(|v| v.as_str()).map(|s| s.to_string()));
 
-    let mut output = String::from("Changes since last session:\n");
+    let mut output = String::from("Changes since this session began:\n");
 
     // Recent memory entries, newest first. The window and its order are
     // explicit: a body that carries a projection and nothing else is
@@ -1338,7 +1338,7 @@ impl SystemLogsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "uptime_report",
-    description = "Detailed system report with uptime, memory usage, session age, and lifetime counters."
+    description = "Detailed system report: the running kernel, the process's uptime, the current session's age, the database's health and collection count, the instance's counts of sessions, messages exchanged and memory entries stored, and the soul's seal."
 )]
 pub struct UptimeReportArgs {}
 
@@ -1351,7 +1351,7 @@ impl UptimeReportArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "changelog",
-    description = "Report what changed in embraOS since the previous session: new memory entries, new sessions, key activity."
+    description = "Report what changed in embraOS since the current session began: the memory entries saved since then (the newest five listed) and how many sessions there are."
 )]
 pub struct ChangelogArgs {}
 

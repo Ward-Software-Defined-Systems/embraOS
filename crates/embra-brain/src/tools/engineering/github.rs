@@ -700,7 +700,7 @@ impl GhIssuesArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gh_issue_view",
-    description = "Fetch a single GitHub issue by number. Returns title, body, author, state, labels, assignees, and the full conversation-thread comments as JSON. Use this before acting on an issue so the body and prior discussion are in context — the list view only carries the title."
+    description = "Fetch a single GitHub issue by number. Returns title, body, author, state, labels, assignees, and the conversation thread's comments (the first 100) as JSON. Use this before acting on an issue so the body and prior discussion are in context — the list view only carries the title."
 )]
 pub struct GhIssueViewArgs {
     /// owner/repo, e.g. `Ward-Software-Defined-Systems/embraOS`.
