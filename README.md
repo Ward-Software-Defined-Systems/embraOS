@@ -81,18 +81,22 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > the conversational model on the
 > machine itself. The image carries llama.cpp's model server, and the first-boot wizard's
 > third answer, or `/native install <model>` and `/native use <model>` in a session, puts
-> one of six models on the machine itself, on its GPU where the image has the GPU's backend
+> one of seven models on the machine itself, on its GPU where the image has the GPU's backend
 > (CUDA for NVIDIA's GPUs, and Vulkan for AMD's and Intel's and for the host's GPU behind
 > a virtual machine's) and on its processor elsewhere: Qwen3.5 4B or 9B; Prism ML's Ternary
-> Bonsai 2.5 27B, Qwen3.8 27B with each weight −1, 0 or +1 (about 11 GB in use); or, on a
+> Bonsai 2.5 27B, Qwen3.8 27B with each weight −1, 0 or +1 (about 11 GB in use); Meta's Muse
+> Glimmer 1.5 30B (about 15 GB in use); or, on a
 > machine with the memory for it (about 20 GB in use), Qwen3.8 27B, Inkling 2 Mini or Qwen4
-> 35B-A3B, and Qwen3.8 27B at BF16, as Qwen stores its weights: about 52 GB in use, a model
-> for a GPU that holds it. They are this
-> project's own conversions of their makers' weights, and Prism ML's own files for Bonsai,
+> 35B-A3B; and Qwen3.8 27B and Muse Glimmer 1.5 30B at BF16, as their makers store their
+> weights: about 50 to 52 GB in use, models for a GPU that holds them. They are this
+> project's own conversions of their makers' weights, and their makers' own files for Bonsai
+> and for Muse Glimmer at four bits,
 > downloaded at your request or uploaded through the web console. Each keeps its maker's
-> license, and Inkling 2 Mini also comes with
-> Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/),
-> which you accept by installing or using it. Nothing leaves the machine and there is no
+> license; Inkling 2 Mini also comes with
+> Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/)
+> and Muse Glimmer 1.5 30B with Meta's
+> [Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md),
+> which you accept by installing or using the model. Nothing leaves the machine and there is no
 > key. It is a first step: the models answer slower than a hosted model, the two small ones
 > with less judgement, and none is vetted for the full toolset in its four-bit or its ternary build, and
 > the Guardian's replicant check is not run while one leads. A
@@ -135,8 +139,8 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 > `Qwen3.8-27b` at BF16 on Ollama, `qwen3.8:27b-mlx-bf16`. Experiment freely with
 > others; these are the confirmed two. The native models that run on the machine
 > itself (above) run on its GPU or its processor and are not among them: four-bit
-> conversions, two of them far smaller, Qwen3.8 27B at BF16, as Qwen stores its weights, and Prism ML's
-> Ternary Bonsai 2.5 27B, a ternary build. This is about the
+> builds, two of them far smaller, Qwen3.8 27B and Muse Glimmer 1.5 30B at BF16, as their makers
+> store their weights, and Prism ML's Ternary Bonsai 2.5 27B, a ternary build. This is about the
 > **conversational** model only: the knowledge graph's semantic search uses a separate,
 > much smaller sentence-embedding model that ships inside the image and runs in-process —
 > nothing to pull, configure or pay for, whichever backend you pick, and it stays local
@@ -330,7 +334,7 @@ The full embraOS manual lives in [docs/](docs/).
 | **[Nemotron vs Qwen3.8 Benchmark](docs/LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md)** | A long-context benchmark: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and LM Studio |
 | **[Local AI Gateway](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)** | Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks |
 | **[Epoch Swarm](docs/OPERATIONS/EPOCH-SWARM.md)** | embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch — what an epoch is and needs, forming one, the swarm page, the work and its messages, who may join, a leader that is gone, pausing, leaving and ending, the epoch's ledger, what is kept, a machine whose swarm directory was lost, a machine that starts on another build, the service |
-| **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the six models and what they need, a model's files, `/native`, the `native_ask` tool |
+| **[Native Models](docs/OPERATIONS/NATIVE-MODELS.md)** | Native models (experimental): a model that runs on the machine itself — the seven models and what they need, a model's files, `/native`, the `native_ask` tool |
 | **[Replicant Check](docs/GUARDIAN/REPLICANT-CHECK.md)** | The soul-spec gate every dynamic tool passes before it compiles — how it works, both authoring paths, how to test it, the same judgment for an epoch's charter, and its limits |
 | **[Guardian Tool Examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)** | Paste-ready dynamic-tool modules (embra-guardian-v1) |
 | **[Guardian Advanced Example](docs/GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md)** | The shipped flagship: a worked end-to-end Guardian tool |
