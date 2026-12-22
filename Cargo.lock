@@ -1470,7 +1470,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "embra-apid"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1487,14 +1487,14 @@ dependencies = [
 
 [[package]]
 name = "embra-boot"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "embra-brain"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "embra-common"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "hyper-util",
  "prost",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "embra-console"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "embra-guardian"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "embra-init"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "embra-boot",
  "nix 0.29.0",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "embra-swarm"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "embra-common",
  "embra-tools-core",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "embra-swarmd"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "embra-boot",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "embra-tool-macro"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "embra-tools-core",
  "inventory",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "embra-tools-core"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "argon2",
  "serde",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "embra-trustd"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "embra-boot",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "embra-update"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "embra-web"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "embrad"
-version = "0.36.0-phase2"
+version = "0.37.0-phase2"
 dependencies = [
  "anyhow",
  "embra-boot",
