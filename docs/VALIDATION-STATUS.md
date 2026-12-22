@@ -35,6 +35,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | Hypervisor | Architecture | Image | The image | The installer |
 |---|---|---|---|---|
 | QEMU with KVM, on Linux | x86_64 | `embraos.img` | Validated | Validated |
+| QEMU with KVM, on an aarch64 Linux host | aarch64 | `embraos.img` | Scripted | Scripted |
 | QEMU with HVF, on an Intel Mac | x86_64 | `embraos.img` | Validated | Built |
 | QEMU with HVF, on Apple Silicon | aarch64 | `embraos.img` | Validated | Validated |
 | VMware ESXi 8 | x86_64 | `vmware/embraos.ova` | Validated | Validated |
@@ -67,15 +68,19 @@ A driver in the image is built into the kernel unless its row says module. The m
 | Hardware | Driver | x86_64 | aarch64 | Validated with |
 |---|---|---|---|---|
 | NVMe SSDs | `nvme` | Validated | Validated | NVMe SSDs on x86_64; a virtual NVMe disk on aarch64 |
+| NVMe SSDs behind Intel's Volume Management Device ("VMD" or "RAID On" in the firmware's setup) | `vmd` | In the image | — | |
 | SATA disks on AHCI | `ahci` | Validated | In the image | a SATA SSD |
+| SATA controllers that are not AHCI: Silicon Image, NVIDIA nForce, VIA and Promise, and the generic ATA driver | `sata_sil24`, `sata_sil`, `sata_nv`, `sata_via`, `sata_promise`, `ata_generic` | In the image | In the image | |
 | eMMC and SD cards on SDHCI | `sdhci`, `sdhci-pci`, `sdhci-acpi` | Validated | Validated | eMMC on x86_64; an SD card on aarch64 |
 | USB disks and sticks | `usb-storage` | Validated | Validated | sticks as the installer's medium |
 | USB disks that attach as UAS | `uas` | Validated | In the image | a virtual stick |
 | DVD drives, for the installer | `sr_mod` | Validated | Validated | a virtual drive |
 | Broadcom and LSI SAS HBAs and their RAID volumes | `mpt3sas` | Validated | In the image | LSI SAS2008, a RAID volume of 30 TB |
 | Broadcom and LSI MegaRAID | `megaraid_sas` | Validated | In the image | SAS3108 (a PERC H730P), a RAID volume |
+| Broadcom MPI3 storage and RAID controllers | `mpi3mr` | In the image | In the image | |
 | Microchip and Adaptec SmartRAID, SmartHBA and RAID | `smartpqi`, `aacraid` | In the image | In the image | |
 | HPE Smart Array | `hpsa` | In the image | In the image | |
+| Areca RAID | `arcmsr` | In the image | In the image | |
 | VMware's LSI Logic Parallel and SAS controllers | `mptspi`, `mptsas` | Validated | In the image | ESXi |
 | VMware's paravirtual SCSI controller | `vmw_pvscsi` | Validated | — | ESXi |
 | virtio disks | `virtio_blk`, `virtio_scsi` | Validated | Validated | QEMU |
@@ -102,7 +107,9 @@ A machine may hold more than one installed disk: each boots as itself.
 | NVIDIA and Mellanox ConnectX | `mlx4_en`, `mlx5_core` | Validated | In the image | ConnectX-4 Lx at 10 Gb/s, on `mlx5_core` |
 | Marvell AQtion | `atlantic` | In the image | In the image | |
 | Qualcomm Atheros Killer and AR81xx | `alx` | In the image | In the image | |
-| USB Ethernet adapters | `r8152`, `ax88179_178a`, `asix`, `cdc_ether`, `cdc_ncm` | Validated | In the image | AX88179A, through `cdc_ncm` |
+| Marvell and QLogic FastLinQ, up to 100 GbE | `qede` | In the image | In the image | |
+| Chelsio T4, T5 and T6 | `cxgb4` | In the image | In the image | |
+| USB Ethernet adapters | `r8152`, `ax88179_178a`, `asix`, `cdc_ether`, `cdc_ncm`, `cdc_eem`, `rndis_host` | Validated | In the image | AX88179A, through `cdc_ncm` |
 | virtio cards | `virtio_net` | Validated | Validated | QEMU |
 | VMware's VMXNET3 | `vmxnet3` | Validated | In the image | ESXi |
 | Hyper-V's network adapter | `hv_netvsc` | Validated | In the image | Hyper-V |
@@ -195,6 +202,7 @@ The OS keeps nothing in a TPM. It has no sound.
 | Build host | The x86_64 image | The aarch64 image |
 |---|---|---|
 | Ubuntu 24.04 on x86_64 | Validated | Validated |
+| Ubuntu 26.04 on x86_64 | Validated | Scripted |
 | An Intel Mac, in the build's Linux container | Validated | Scripted |
 | Apple Silicon, in the build's Linux container | Scripted | Validated |
 

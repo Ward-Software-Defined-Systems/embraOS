@@ -3163,12 +3163,14 @@ mod tests {
             ("usb-storage", "USB_STORAGE"), ("uas", "USB_UAS"), ("sr_mod", "BLK_DEV_SR"), ("mpt3sas", "SCSI_MPT3SAS"), ("megaraid_sas", "MEGARAID_SAS"),
             ("smartpqi", "SCSI_SMARTPQI"), ("aacraid", "SCSI_AACRAID"), ("hpsa", "SCSI_HPSA"), ("mptspi", "FUSION_SPI"), ("mptsas", "FUSION_SAS"),
             ("vmw_pvscsi", "VMWARE_PVSCSI"), ("virtio_blk", "VIRTIO_BLK"), ("virtio_scsi", "SCSI_VIRTIO"), ("hv_storvsc", "HYPERV_STORAGE"), ("ata_piix", "ATA_PIIX"),
-            ("dm-crypt", "DM_CRYPT"),
+            ("dm-crypt", "DM_CRYPT"), ("vmd", "VMD"), ("mpi3mr", "SCSI_MPI3MR"), ("arcmsr", "SCSI_ARCMSR"), ("ata_generic", "ATA_GENERIC"),
+            ("sata_sil24", "SATA_SIL24"), ("sata_sil", "SATA_SIL"), ("sata_nv", "SATA_NV"), ("sata_via", "SATA_VIA"), ("sata_promise", "SATA_PROMISE"),
             ("e1000", "E1000"), ("e1000e", "E1000E"), ("igb", "IGB"), ("igc", "IGC"), ("ixgbe", "IXGBE"), ("i40e", "I40E"), ("ice", "ICE"),
             ("r8169", "R8169"), ("8139cp", "8139CP"), ("tg3", "TIGON3"), ("bnx2", "BNX2"), ("bnx2x", "BNX2X"), ("bnxt_en", "BNXT"),
             ("mlx4_en", "MLX4_EN"), ("mlx5_core", "MLX5_CORE"), ("atlantic", "AQTION"), ("alx", "ALX"), ("r8152", "USB_RTL8152"),
             ("ax88179_178a", "USB_NET_AX88179_178A"), ("asix", "USB_NET_AX8817X"), ("cdc_ether", "USB_NET_CDCETHER"), ("cdc_ncm", "USB_NET_CDC_NCM"),
             ("virtio_net", "VIRTIO_NET"), ("vmxnet3", "VMXNET3"), ("hv_netvsc", "HYPERV_NET"),
+            ("qede", "QEDE"), ("cxgb4", "CHELSIO_T4"), ("cdc_eem", "USB_NET_CDC_EEM"), ("rndis_host", "USB_NET_RNDIS_HOST"),
             ("iwlwifi", "IWLWIFI"), ("mt7921e", "MT7921E"), ("mt7921u", "MT7921U"), ("mt7921s", "MT7921S"), ("mt7925e", "MT7925E"), ("mt7925u", "MT7925U"),
             ("mt7615e", "MT7615E"), ("mt7663u", "MT7663U"), ("mt76x0u", "MT76x0U"), ("mt76x0e", "MT76x0E"), ("mt76x2u", "MT76x2U"), ("mt76x2e", "MT76x2E"),
             ("mt7601u", "MT7601U"), ("rt2800usb", "RT2800USB"), ("rt2800pci", "RT2800PCI"), ("rtw88", "RTW88"), ("rtw89", "RTW89"), ("rtl8xxxu", "RTL8XXXU"),
@@ -3225,7 +3227,7 @@ mod tests {
                 }
             }
         }
-        assert!(rows >= 60 && named >= 180, "the driver tables were read: {rows} rows, {named} drivers by architecture");
+        assert!(rows >= 66 && named >= 206, "the driver tables were read: {rows} rows, {named} drivers by architecture");
 
         // A model's memory: loaded at its default window with its image file.
         for model in &crate::native_model::CATALOGUE {
