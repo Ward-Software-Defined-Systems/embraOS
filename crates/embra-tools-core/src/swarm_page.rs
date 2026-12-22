@@ -506,9 +506,12 @@ pub fn link_word(link: Link) -> &'static str {
     }
 }
 
+/// What a member's intelligence is doing. `Away` is a brain that does not
+/// answer: none is attached, or the one attached says so (its swarm turns'
+/// model calls failed), and the word is true of both.
 pub fn doing_word(doing: Doing) -> &'static str {
     match doing {
-        Doing::Away => "no intelligence attached",
+        Doing::Away => "no intelligence answers",
         Doing::Idle => "idle",
         Doing::Turn => "in a turn",
         Doing::Tool => "runs a tool",
@@ -1253,6 +1256,8 @@ mod tests {
         distinct([Role::None, Role::Leader, Role::Member].map(role_word));
         distinct([Link::Own, Link::Up, Link::Lost, Link::Out].map(link_word));
         distinct([Doing::Away, Doing::Idle, Doing::Turn, Doing::Tool].map(doing_word));
+        // A brain that is attached and does not answer is away too: the word is true of both.
+        assert_eq!(doing_word(Doing::Away), "no intelligence answers");
         distinct([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known, PeerStanding::Busy, PeerStanding::OtherBuild].map(peer_word));
         distinct(
             [InviteStanding::Calling, InviteStanding::Pairing, InviteStanding::Paired, InviteStanding::Proposed, InviteStanding::Accepted, InviteStanding::Declined, InviteStanding::Failed].map(standing_word),

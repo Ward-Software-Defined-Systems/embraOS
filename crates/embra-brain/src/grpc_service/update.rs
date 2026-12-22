@@ -1304,7 +1304,19 @@ fn options_for_this_source(rest: &str, apply: bool) -> Result<UpdateOptions, Str
 pub(super) fn held_by_the_swarm(standing: Option<&crate::swarm::Standing>, form: &str) -> Option<String> {
     use crate::swarm::Standing;
     let (what, first) = match standing? {
-        Standing::Running(place) | Standing::Paused(place, _) => (format!("is a member of epoch {}, whose work goes on", place.epoch), "/swarm leave leaves the epoch first, or the update waits for its end"),
+        Standing::Running(place) | Standing::Paused(place, _) => {
+            // The epoch is not over, paused or not. Its leader does not
+            // leave it (`/swarm leave` is not run there): its way out is
+            // the epoch's end.
+            let how = if matches!(standing, Some(Standing::Paused(..))) { "which is paused and not over" } else { "whose work goes on" };
+            match place.role {
+                crate::swarm::Role::Leader => (
+                    format!("leads epoch {}, {how}", place.epoch),
+                    "/swarm void confirm ends the epoch for every member first (its leader does not leave it), or the update waits for its end",
+                ),
+                crate::swarm::Role::Member => (format!("is a member of epoch {}, {how}", place.epoch), "/swarm leave leaves the epoch first, or the update waits for its end"),
+            }
+        }
         Standing::Forming => ("forms an epoch".to_string(), "/swarm void ends what is being formed first"),
         Standing::Invited => ("has an invitation to an epoch before it".to_string(), "/swarm decline declines it first"),
         Standing::Off(_) | Standing::Idle | Standing::Ended(_) => return None,
@@ -1532,7 +1544,19 @@ mod update_tests {
                 assert!(said.starts_with(&format!("Not run: /update {form}. This instance ")) && said.contains("an epoch's machines all run one build") && said.ends_with(first), "{said}");
             }
         }
-        assert!(held_by_the_swarm(Some(&Standing::Running(place())), "apply").unwrap().contains("epoch 3f9a1c2e77b0, whose work goes on"));
+        assert!(held_by_the_swarm(Some(&Standing::Running(place())), "apply").unwrap().contains("is a member of epoch 3f9a1c2e77b0, whose work goes on"));
+        assert!(held_by_the_swarm(Some(&Standing::Paused(place(), Pause::Here)), "apply").unwrap().contains("is a member of epoch 3f9a1c2e77b0, which is paused and not over"));
+        // Its leader does not leave an epoch: the sentence names the way out that a leader has.
+        let leads = || Place { epoch: "3f9a1c2e77b0".to_string(), role: Role::Leader };
+        for (standing, how) in [(Standing::Running(leads()), "whose work goes on"), (Standing::Paused(leads(), Pause::Epoch), "which is paused and not over")] {
+            let said = held_by_the_swarm(Some(&standing), "rollback").unwrap();
+            assert!(
+                said.contains(&format!("This instance leads epoch 3f9a1c2e77b0, {how}"))
+                    && said.ends_with("/swarm void confirm ends the epoch for every member first (its leader does not leave it), or the update waits for its end.")
+                    && !said.contains("/swarm leave"),
+                "{said}"
+            );
+        }
         for standing in [Standing::Idle, Standing::Ended(place()), Standing::Off(Off::Switched), Standing::Off(Off::Away("the swarm service does not answer".into()))] {
             assert_eq!(held_by_the_swarm(Some(&standing), "apply"), None, "{standing:?}");
         }
