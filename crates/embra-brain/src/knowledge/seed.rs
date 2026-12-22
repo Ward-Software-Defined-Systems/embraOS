@@ -714,18 +714,23 @@ fn tags_moved(patch: &serde_json::Map<String, serde_json::Value>) -> bool {
 /// stamped `seed_revised_at`, and re-embedded when its text moved. An
 /// edited node is left as it is and named in the journal. A node the pack
 /// no longer lists stays: removing it is the operator's call.
-async fn revise_nodes(
+///
+/// Returns how many were revised, and the listed nodes that are not among
+/// the pack's stored ones, from the same read: a collection whose read
+/// failed or filled its window names none.
+async fn revise_nodes<'a>(
     db: &WardsonDbClient,
-    pack: &SeedPack,
+    pack: &'a SeedPack,
     config: Option<&SystemConfig>,
     now: &str,
-) -> usize {
+) -> (usize, Vec<&'a SeedNode>) {
     let mut by_collection: HashMap<&'static str, Vec<&SeedNode>> = HashMap::new();
     for node in &pack.nodes {
         by_collection.entry(node.collection()).or_default().push(node);
     }
     let mut revised = 0usize;
     let mut edited: Vec<String> = Vec::new();
+    let mut absent: Vec<&SeedNode> = Vec::new();
     for (collection, nodes) in by_collection {
         let stored = match db.query(collection, &seed_nodes_query_body(&pack.name)).await {
             Ok(docs) => docs,
@@ -738,7 +743,8 @@ async fn revise_nodes(
                 continue;
             }
         };
-        if crate::db::client::window_saturated(stored.len(), SEED_REVISION_WINDOW) {
+        let window_full = crate::db::client::window_saturated(stored.len(), SEED_REVISION_WINDOW);
+        if window_full {
             warn!(
                 target: "knowledge_seed",
                 collection,
@@ -752,7 +758,14 @@ async fn revise_nodes(
             .filter_map(|d| d.get("_id").and_then(|v| v.as_str()).map(|id| (id, d)))
             .collect();
         for node in nodes {
-            let Some(doc) = by_id.get(node.id.as_str()) else { continue };
+            let Some(doc) = by_id.get(node.id.as_str()) else {
+                // Not among the pack's stored nodes, where the read saw
+                // them all: deleted, or never written.
+                if !window_full {
+                    absent.push(node);
+                }
+                continue;
+            };
             if operator_edited(doc) {
                 edited.push(node.id.clone());
             }
@@ -815,7 +828,7 @@ async fn revise_nodes(
             edited.join(", ")
         );
     }
-    revised
+    (revised, absent)
 }
 
 /// The ids of the stored edges whose (source, target, relation) the pack
@@ -927,6 +940,43 @@ pub async fn ensure_seed_knowledge(db: &WardsonDbClient) {
     }
 }
 
+/// Writes a pack's node where no document has its id, and embeds it.
+/// Whether it was written: a node that exists is the revision pass's
+/// business, and a write that failed is tried again at the next boot.
+async fn write_if_missing(
+    db: &WardsonDbClient,
+    pack: &SeedPack,
+    node: &SeedNode,
+    now: &str,
+    config: Option<&SystemConfig>,
+) -> bool {
+    if db.read(node.collection(), &node.id).await.is_ok() {
+        return false;
+    }
+    let doc = seed_node_doc(node, &pack.name, now);
+    match db.write(node.collection(), &doc).await {
+        Ok(_) => {
+            // Best-effort, like every other seed write: an unembedded
+            // seed node is fully usable and backfill collects it.
+            // Seeds run in the migrations tail where config may not be
+            // loaded yet; with no config there is no model choice to
+            // honour, so skip rather than guess.
+            if let Some(cfg) = config {
+                crate::embedding::write::embed_node(db, cfg, node.collection(), &node.id, &doc, true).await;
+            }
+            true
+        }
+        Err(e) => {
+            warn!(
+                target: "knowledge_seed",
+                "seed[{}]: writing node '{}' failed (next boot heals): {}",
+                pack.name, node.id, e
+            );
+            false
+        }
+    }
+}
+
 /// One pack's nodes: the missing ones inserted, the changed ones revised.
 /// Returns `(inserted, revised)`.
 async fn reconcile_nodes(
@@ -968,37 +1018,32 @@ async fn reconcile_nodes(
         // below), which patches what the pack changed and leaves what the
         // operator edited.
         for node in &pack.nodes {
-            if db.read(node.collection(), &node.id).await.is_ok() {
-                continue;
-            }
-            let doc = seed_node_doc(node, &pack.name, &now);
-            match db.write(node.collection(), &doc).await {
-                Ok(_) => {
-                    healed_nodes += 1;
-                    fresh.push(node);
-                    // Best-effort, like every other seed write: an unembedded
-                    // seed node is fully usable and backfill collects it.
-                    // Seeds run in the migrations tail where config may not be
-                    // loaded yet; with no config there is no model choice to
-                    // honour, so skip rather than guess.
-                    if let Some(cfg) = config {
-                        crate::embedding::write::embed_node(
-                            db, cfg, node.collection(), &node.id, &doc, true,
-                        )
-                        .await;
-                    }
-                }
-                Err(e) => warn!(
-                    target: "knowledge_seed",
-                    "seed[{}]: writing node '{}' failed (next boot heals): {}",
-                    pack.name, node.id, e
-                ),
+            if write_if_missing(db, pack, node, &now, config).await {
+                healed_nodes += 1;
+                fresh.push(node);
             }
         }
     }
 
-    // The nodes that exist: a changed pack reaches them too.
-    let revised_nodes = revise_nodes(db, pack, config, &now).await;
+    // The nodes that exist: a changed pack reaches them too. The same read
+    // names the listed nodes that are not among the pack's stored ones.
+    let (revised_nodes, absent) = revise_nodes(db, pack, config, &now).await;
+
+    // A listed node that is gone while the counts above still cover the
+    // list. A node the pack once listed and dropped stays, with the pack's
+    // mark, so the count does not miss the listed one that was deleted or
+    // merged away since: it was not written back, though a pack's node comes
+    // back at the next boot. It is written here, by its id, as the walk
+    // writes one; a node that exists without the pack's mark is left alone.
+    for node in absent {
+        if fresh.iter().any(|written| written.id == node.id) {
+            continue;
+        }
+        if write_if_missing(db, pack, node, &now, config).await {
+            healed_nodes += 1;
+            fresh.push(node);
+        }
+    }
 
     // Auto-edge enrichment for FRESHLY inserted nodes only: session=""
     // matches nothing (seeds carry no source_session), so no same_session
@@ -1658,6 +1703,98 @@ mod tests {
         );
         // The edge to a node no pack provides is neither probed nor written.
         assert!(requests.iter().all(|r| !String::from_utf8_lossy(&r.body).contains("seed_gone")));
+    }
+
+    /// A database of one collection's seed nodes. `marked` are the documents
+    /// that carry the pack's mark: the count and the revision read answer
+    /// with them. A read by id finds those and the ids of `unmarked`; a write
+    /// is taken.
+    async fn node_store(marked: Vec<serde_json::Value>, unmarked: &'static [&'static str]) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        fn data(v: serde_json::Value) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": v, "meta": {}}))
+        }
+        let server = MockServer::start().await;
+        let docs = marked.clone();
+        Mock::given(method("POST"))
+            .and(path("/memory.semantic/query"))
+            .respond_with(move |req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if body["count_only"] == json!(true) {
+                    return data(json!({"count": docs.len()}));
+                }
+                data(json!(docs))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/memory\\.semantic/docs/[^/]+$"))
+            .respond_with(move |req: &Request| {
+                let id = req.url.path().rsplit('/').next().unwrap_or("");
+                if let Some(doc) = marked.iter().find(|doc| doc["_id"] == json!(id)) {
+                    data(doc.clone())
+                } else if unmarked.contains(&id) {
+                    data(json!({"_id": id, "content": "the operator's own"}))
+                } else {
+                    ResponseTemplate::new(404).set_body_json(json!({"ok": false, "error": {"code": "DOCUMENT_NOT_FOUND", "message": "no such document"}}))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/memory.semantic/docs")).respond_with(data(json!({"_id": "written"}))).mount(&server).await;
+        server
+    }
+
+    /// The ids a store was asked to write.
+    async fn written_ids(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/memory.semantic/docs")
+            .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["_id"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// A pack's node that was deleted comes back at the next boot. The
+    /// counts cover the list here: a node the pack once listed and dropped
+    /// stays, with the pack's mark, so three of the pack's are stored for a
+    /// list of three, and the first of the list is there. The walk that
+    /// writes missing nodes did not run, and the deleted one stayed gone.
+    #[tokio::test]
+    async fn a_listed_node_that_is_gone_is_written_back_where_the_counts_still_cover_the_list() {
+        let file = pack_file("kg", json!([sem_node("seed_a"), sem_node("seed_b"), sem_node("seed_c")]), json!([]));
+        let pack = &file.pack;
+        let at = "2026-10-03T00:00:00Z";
+        let stored = || -> Vec<serde_json::Value> {
+            let mut docs: Vec<serde_json::Value> = [&pack.nodes[0], &pack.nodes[2]].iter().map(|node| seed_node_doc(node, &pack.name, at)).collect();
+            let mut dropped = seed_node_doc(&pack.nodes[1], &pack.name, at);
+            dropped["_id"] = json!("seed_dropped");
+            docs.push(dropped);
+            docs
+        };
+        assert!(nodes_fast_path_ok(3, 0, 3, 0, true), "the counts cover the list, and its first node is there");
+
+        let server = node_store(stored(), &[]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        assert_eq!(reconcile_nodes(&db, pack, None).await, (1, 0), "one written, none revised");
+        assert_eq!(written_ids(&server).await, ["seed_b"]);
+
+        // A document of that id without the pack's mark is the operator's: nothing is written over it.
+        let server = node_store(stored(), &["seed_b"]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        assert_eq!(reconcile_nodes(&db, pack, None).await, (0, 0));
+        assert!(written_ids(&server).await.is_empty());
+
+        // With every listed node stored, nothing is read by id but the first and nothing is written.
+        let all: Vec<serde_json::Value> = pack.nodes.iter().map(|node| seed_node_doc(node, &pack.name, at)).collect();
+        let server = node_store(all, &[]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        assert_eq!(reconcile_nodes(&db, pack, None).await, (0, 0));
+        let reads = server.received_requests().await.unwrap_or_default().iter().filter(|r| r.method.as_str() == "GET").count();
+        assert_eq!((reads, written_ids(&server).await.len()), (1, 0), "a healthy boot costs what it did");
     }
 
     #[tokio::test]

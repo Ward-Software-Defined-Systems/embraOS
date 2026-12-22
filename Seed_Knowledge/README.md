@@ -157,7 +157,9 @@ that retires the edges the pack no longer lists, and one edge count; on
 mismatch, an insert-missing walk writes absent nodes (and gives
 each **freshly inserted** node one auto-edge derivation pass, wiring its
 tags into the operator's existing knowledge), then probe-inserts absent
-edges. The nodes of every pack come before any edge, so an edge into
+edges. A listed node that the revision pass's read does not find among the
+pack's stored nodes is written back the same way, whatever the counts say:
+a node the pack once listed and dropped stays, and would cover for it. The nodes of every pack come before any edge, so an edge into
 another pack finds its node. An edge that already exists is left alone,
 whoever made it: a link the intelligence made by hand before a pack listed
 it stands in for the pack's edge. Everything is warn-don't-fail — a broken
