@@ -211,7 +211,11 @@ pub struct CatalogueFile {
 /// Mini with 1.1.0. With 1.1.1 as the image builds it now, under glibc, the
 /// three Qwen3 figures came out 34 to 36 MiB higher at a window of 32,768
 /// tokens and Inkling 2 Mini's own memory 6 MiB higher, and the lines
-/// stayed as they are.
+/// stayed as they are. With llama.cpp's build b13494, which the image
+/// builds now, the server's own memory came out 8 to 17 MiB above what it
+/// was with 1.1.1 for each of the seven models at that window, the sizes
+/// the server names when it loads a model (its attention cache, its
+/// recurrent state) were the same, and the lines stayed as they are again.
 ///
 /// A model that is a mixture of experts reads, of the part of its file it
 /// reads in place, the experts a token is routed to, so two short answers
@@ -458,8 +462,9 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// weights, BF16 (William, 2026-12-12: "I want to add the BF16 version to
 /// the catalog"). The BF16 file is the one the Q4_K_M file was quantised
 /// from, and the converters of llama.cpp 1.0.0 and 1.1.1 write it byte for
-/// byte the same, as they write its projector. llama.cpp 1.1.1 multiplies
-/// BF16 weights in vector code on x86 from AVX on and on a GPU through CUDA
+/// byte the same, as they write its projector. llama.cpp multiplies BF16
+/// weights (read in 1.1.1, and the same text in build b13494) in vector code
+/// on x86 from AVX on and on a GPU through CUDA
 /// and Vulkan (`ggml_vec_dot_bf16`, the `GGML_TYPE_BF16` case of
 /// `llamafile/sgemm.cpp`, the backends' matrix products), and an Arm
 /// processor or an x86 processor without AVX one value at a time: on an
@@ -483,14 +488,14 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// (`converted` is false). The model is Qwen3.8 27B with ternary weights
 /// (−1, 0 or +1, with one scale for each group of 128) in a basis rotated by
 /// a Hadamard transform that the file declares and the server applies to
-/// the activations (`prism.hadamard.*`, read and checked by llama.cpp
-/// 1.1.1's `load_hparams_hadamard`; a build without that runtime reads the
-/// file and writes garbage). Of Prism ML's three packings, `Q2_0` is the
+/// the activations (`prism.hadamard.*`, read and checked by llama.cpp's
+/// `load_hparams_hadamard`, which 1.1.1 has and build b13494 has; a build
+/// without that runtime reads the file and writes garbage). Of Prism ML's three packings, `Q2_0` is the
 /// one the pinned llama.cpp reads (the other two need Prism ML's fork), and
 /// the file with the block for drafting (`-mtp`, block 64 at Q4_0) is the
-/// one taken, as the Qwen entries carry theirs. llama.cpp 1.1.1 multiplies
-/// `Q2_0` in vector code on Arm (NEON) and on x86 from AVX2 on
-/// (`ggml_vec_dot_q2_0_q8_0`); an x86 processor without AVX2 runs the
+/// one taken, as the Qwen entries carry theirs. llama.cpp multiplies `Q2_0`
+/// (read in 1.1.1, and the same text in build b13494) in vector code on Arm
+/// (NEON) and on x86 from AVX2 on (`ggml_vec_dot_q2_0_q8_0`); an x86 processor without AVX2 runs the
 /// generic loop, and llamafile's `sgemm.cpp` has no case for it. Its image
 /// file is Prism ML's Q8_0, as Prism ML ships no F16 one: llama.cpp has
 /// vector code for Q8_0 on Arm and on x86 alike, which is what F16 is
@@ -1985,6 +1990,25 @@ mod tests {
         );
         assert_eq!(chosen_device(&devices).map(|d| d.name.as_str()), Some("Vulkan0"), "a shared GPU before the processor");
         assert_eq!(backend_of_answer(strix), Some("zen4"), "the processor's backend is read from the same answer");
+
+        // The answer of llama.cpp's build b13494 on an Intel processor's GPU, as the image's own program gave it:
+        // the Vulkan backend's line for a device has a field more, and a line of its own says how its shaders
+        // are made. CUDA's backend loads without a device and lists none.
+        let intel = "0.00.281.591 E ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected\n\
+                     0.00.281.599 I load_backend: loaded CUDA backend from /usr/lib/llama-cpp/libggml-cuda.so\n\
+                     0.00.291.742 D ggml_vulkan: Found 1 Vulkan devices:\n\
+                     0.00.291.847 D ggml_vulkan: 0 = Intel(R) Iris(R) Xe Graphics (RPL-P) (Intel open-source Mesa driver) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp8: 0 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none\n\
+                     0.00.291.848 D ggml_vulkan: codegen: on (shaderc)\n\
+                     0.00.291.849 I load_backend: loaded Vulkan backend from /usr/lib/llama-cpp/libggml-vulkan.so\n\
+                     0.00.297.098 I load_backend: loaded CPU backend from /usr/lib/llama-cpp/libggml-cpu-alderlake.so\n\
+                     Available devices:\n\
+                     \x20 Vulkan0: Intel(R) Iris(R) Xe Graphics (RPL-P) (70479 MiB, 63431 MiB free)\n";
+        assert_eq!(
+            devices_of_answer(intel),
+            [Device { name: "Vulkan0".into(), description: "Intel(R) Iris(R) Xe Graphics (RPL-P)".into(), total_mib: 70479, free_mib: 63431, unified: true }]
+        );
+        assert_eq!(backend_of_answer(intel), Some("alderlake"), "the processor's backend, after the two GPU backends' lines");
+        assert!(answer_has_the_list(intel));
 
         let both = "0.00.1 I ggml_cuda_init: found 1 CUDA devices:\n\
                     0.00.1 I   Device 0: NVIDIA GeForce RTX 3080 Ti, compute capability 8.6, VMM: yes\n\

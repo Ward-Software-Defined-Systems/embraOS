@@ -2668,7 +2668,8 @@ mod tests {
 
     /// The model server's GPU backends are built for both images. Vulkan's
     /// under no condition of an architecture, in the recipe and in what the
-    /// recipe selects. CUDA's from a table: the compiler's two parts are the
+    /// recipe selects, with its shader compiler built from the sources
+    /// llama.cpp names for it and nothing fetched. CUDA's from a table: the compiler's two parts are the
     /// build host's platform's, the five others the image's, the hash file
     /// has NVIDIA's published sha256 of every part for both platforms at the
     /// recipe's versions, Kconfig lets each host build what NVIDIA has a
@@ -2685,9 +2686,29 @@ mod tests {
         assert!(!code.contains("BR2_x86_64"), "the model server's recipe has no condition on x86_64");
         assert!(code.contains("\t$(INSTALL) -m 0755 -t $(TARGET_DIR)/usr/lib/llama-cpp $(EMBRA_LLAMA_CPP_BIN)/libggml-vulkan.so\n"), "and installed");
         let selects = read("buildroot/package/embra-llama-cpp/Config.in");
-        for package in ["VULKAN_HEADERS", "VULKAN_LOADER", "SPIRV_HEADERS"] {
+        for package in ["VULKAN_HEADERS", "VULKAN_LOADER"] {
             assert!(selects.lines().any(|l| l.trim() == format!("select BR2_PACKAGE_{package}")), "the recipe selects {package} on either architecture");
         }
+        // The backend compiles its shaders on the machine, with a shader compiler built into it. Its sources
+        // are embra-shaderc's, the four llama.cpp's own list names: left to itself llama.cpp's build fetches
+        // them, and a build with other sources than that list's is a compiler llama.cpp never ran.
+        assert!(code.contains("\t-DGGML_VULKAN_SHADERC_SOURCE_DIR=$(HOST_EMBRA_SHADERC_DIR) \\\n"), "the backend's shader compiler is built from embra-shaderc's sources, and the build fetches none");
+        assert!(code.contains("EMBRA_LLAMA_CPP_DEPENDENCIES += vulkan-headers vulkan-loader host-embra-shaderc host-python3\n"), "which are unpacked before the server is configured");
+        assert!(code.contains("EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_SHADERC_PINS\n"), "the build stops when embra-shaderc's pins are not the sources llama.cpp names");
+        let shaderc = read("buildroot/package/embra-shaderc/embra-shaderc.mk");
+        for pin in ["EMBRA_SHADERC_COMMIT", "EMBRA_SHADERC_GLSLANG", "EMBRA_SHADERC_SPIRV_TOOLS", "EMBRA_SHADERC_SPIRV_HEADERS"] {
+            let commit = shaderc.lines().find_map(|l| l.strip_prefix(&format!("{pin} = "))).unwrap_or_else(|| panic!("the shaderc recipe sets {pin}"));
+            assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "{pin} is a commit: {commit}");
+            assert!(code.contains(&format!("$({pin})")), "the server's build compares {pin} with llama.cpp's list");
+        }
+        assert!(shaderc.contains("\n$(eval $(host-generic-package))\n"), "embra-shaderc builds nothing: llama.cpp's build compiles its sources for the image");
+        // The server names its build in every answer. Left to itself the build asks git, and finds Buildroot's.
+        let pin = |name: &str| server.lines().find_map(|l| l.strip_prefix(&format!("{name} = "))).unwrap_or_else(|| panic!("the server's recipe sets {name}")).to_string();
+        let (number, commit) = (pin("EMBRA_LLAMA_CPP_VERSION"), pin("EMBRA_LLAMA_CPP_COMMIT"));
+        assert!(number.starts_with(|c: char| c.is_ascii_digit()), "the version starts with a digit, as the build directory's name must: {number}");
+        assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "the commit the build was made from: {commit}");
+        assert!(code.contains("\t-DLLAMA_BUILD_NUMBER=$(EMBRA_LLAMA_CPP_VERSION) \\\n\t-DLLAMA_BUILD_COMMIT=$(EMBRA_LLAMA_CPP_COMMIT) \\\n"), "the build is handed its number and its commit");
+        assert!(code.contains("EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_IDENTITY\n"), "and stops at an archive that was not made from that commit");
         assert!(code.contains("EMBRA_LLAMA_CPP_CUDA_ARCHITECTURES = 75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real$(if $(BR2_aarch64),;121a-real)\n"), "the CUDA architectures, GB10's on aarch64 alone");
         // CUDA's table.
         let cuda = read("buildroot/package/embra-cuda/embra-cuda.mk");

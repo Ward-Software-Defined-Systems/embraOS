@@ -267,9 +267,10 @@ llama_cpp_version() {
 # package's (host-<package>-<version>), whose install puts its files back in
 # the host directory. The build directory is all such a package keeps
 # outside the target and host directories, which the builds repopulate.
-# A package named after it was built with what it made (a compiler of the
-# build host: embra-shaderc's glslc), so when a build directory of the
-# package was removed, so are that package's: it builds again after it.
+# A package named after it was built with what it holds (embra-shaderc's
+# sources, which the model server's Vulkan backend is built from; embra-cuda's
+# compiler), so when a build directory of the package was removed, so are
+# that package's: it builds again after it.
 # Called by the image script for the recipes its table lists (RECIPES_CLEANED).
 clean_package_with_changed_recipe() {
     local br="$1" pkg="$2" dir stamp have sum d dep removed=""
@@ -1497,7 +1498,8 @@ NEEDED
 
     count=0
     for lic in "LICENSE:LICENSE" "vendor/cpp-httplib/LICENSE:LICENSE-cpp-httplib" "licenses/LICENSE-jsonhpp:LICENSE-nlohmann-json" \
-               "vendor/hash/xxhash/LICENSE:LICENSE-xxhash" "vendor/hash/rotate-bits/LICENSE.md:LICENSE-rotate-bits"; do
+               "vendor/hash/xxhash/LICENSE:LICENSE-xxhash" "vendor/hash/rotate-bits/LICENSE.md:LICENSE-rotate-bits" \
+               "vendor/wuffs/LICENSE:LICENSE-wuffs" "licenses/LICENSE-shaderc:LICENSE-shaderc"; do
         cmp -s "$src/${lic%%:*}" "$tgt/usr/share/licenses/llama.cpp/${lic##*:}" \
             || reject_image "/usr/share/licenses/llama.cpp/${lic##*:} in the rootfs is missing or is not ${lic%%:*} of llama.cpp $version: the licence texts travel with the binaries"
         count=$((count + 1))

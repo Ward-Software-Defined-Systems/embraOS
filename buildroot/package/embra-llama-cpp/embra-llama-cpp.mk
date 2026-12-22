@@ -7,11 +7,26 @@
 # and has no switch for the CPU backends as libraries, so the server is this
 # recipe's and Buildroot's package is not selected (Config.in says so).
 #
-# The pin is two lines that move together: the version below and the
-# archive's sha256 in embra-llama-cpp.hash. The archive is GitHub's tarball
-# of the tag. Buildroot stops the build at an archive whose sha256 is not the
-# hash file's. scripts/lib/image-common.sh reads the version from the line
-# below (llama_cpp_version) for the checks of the root filesystem
+# The pin is three lines that move together: the version and the commit
+# below, and the archive's sha256 in embra-llama-cpp.hash. The version is the
+# number of a build of llama.cpp's main branch, the commit is the one that
+# build was made from, and the archive is GitHub's tarball of the build's tag
+# (b13494: the SOURCE line writes the letter). It is the build Ollama 0.40.25
+# carries: it reads Muse Glimmer 1.5's image file, which the release before
+# it (v1.2.0) does not. A release's tag is v<number>, and the SOURCE line's
+# letter moves with it. The version starts with a digit either way: the
+# build directory's name does then, which is how
+# clean_package_with_changed_recipe knows the package's directories.
+#
+# Buildroot stops the build at an archive whose sha256 is not the hash
+# file's, and this recipe at one that was not made from the commit
+# (EMBRA_LLAMA_CPP_IDENTITY). The server says which build it is in every
+# answer (system_fingerprint) and in /props: left to itself the build asks
+# git for the number and the commit, and the git it finds from Buildroot's
+# build directory is Buildroot's own, so both are handed to it.
+#
+# scripts/lib/image-common.sh reads the version from the line below
+# (llama_cpp_version) for the checks of the root filesystem
 # (assert_native_model_runtime): keep the line's form. A change of this
 # directory builds the package again from its tarball
 # (clean_package_with_changed_recipe): Buildroot rebuilds nothing whose
@@ -28,12 +43,22 @@
 #   runs on have no AVX. GGML_NATIVE off: the build host's processor decides
 #   nothing;
 # - threads of its own, no OpenMP runtime; no BLAS;
+# - what reads an image's file (Wuffs, in the multi-modal library) without
+#   its routines for one instruction set (WUFFS_CONFIG__AVOID_CPU_ARCH): it
+#   carries AVX2 ones for a JPEG and would choose them where it runs, and
+#   below the AVX backends no file of the server holds an AVX instruction
+#   (assert_native_model_runtime reads each back, and stops the build at
+#   one that does);
 # - the Vulkan backend beside the CPU ones, for AMD's and Intel's GPUs
-#   through Mesa's RADV and ANV, in both images. Its compute shaders are
-#   compiled at build time by shaderc's glslc (package/embra-shaderc), and
-#   the program that generates them runs on the build host: it is built by
-#   the host's own compilers, named in a toolchain file of this recipe's
-#   rather than guessed by ggml.
+#   through Mesa's RADV and ANV, in both images. It compiles its compute
+#   shaders on the machine it runs on, when it first uses each, with a
+#   shader compiler built into the backend (Shaderc, with glslang and
+#   SPIRV-Tools): llama.cpp's build would fetch that compiler's sources,
+#   and is handed package/embra-shaderc's instead, which are the four its
+#   own list names (EMBRA_LLAMA_CPP_SHADERC_PINS stops the build when they
+#   are not). The program that writes the list of the shaders' variants
+#   runs on the build host: it is built by the host's own compilers, named
+#   in a toolchain file of this recipe's rather than guessed by ggml.
 #
 # The compiler is handed the stand-in for Buildroot's directory
 # (EMBRAOS_BUILD_DIR_MAP, external.mk): every file of llama.cpp names its
@@ -45,24 +70,29 @@
 #
 ################################################################################
 
-EMBRA_LLAMA_CPP_VERSION = 1.1.1
+EMBRA_LLAMA_CPP_VERSION = 13494
+EMBRA_LLAMA_CPP_COMMIT = 22089e2be17c78565b3a63f3d3a2285ff008f83e
 EMBRA_LLAMA_CPP_SITE = https://github.com/ggml-org/llama.cpp/archive/refs/tags
-EMBRA_LLAMA_CPP_SOURCE = v$(EMBRA_LLAMA_CPP_VERSION).tar.gz
-EMBRA_LLAMA_CPP_LICENSE = MIT, BSD-2-Clause (xxhash)
+EMBRA_LLAMA_CPP_SOURCE = b$(EMBRA_LLAMA_CPP_VERSION).tar.gz
+EMBRA_LLAMA_CPP_LICENSE = MIT, BSD-2-Clause (xxhash), MIT or Apache-2.0 (Wuffs), Apache-2.0 (Shaderc, SPIRV-Tools), BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0 (glslang), MIT (SPIRV-Headers)
 EMBRA_LLAMA_CPP_LICENSE_FILES = \
 	LICENSE \
 	vendor/cpp-httplib/LICENSE \
 	licenses/LICENSE-jsonhpp \
 	vendor/hash/xxhash/LICENSE \
-	vendor/hash/rotate-bits/LICENSE.md
+	vendor/hash/rotate-bits/LICENSE.md \
+	vendor/wuffs/LICENSE \
+	licenses/LICENSE-shaderc
 EMBRA_LLAMA_CPP_CPE_ID_VENDOR = ggml
 EMBRA_LLAMA_CPP_CPE_ID_PRODUCT = llama.cpp
 EMBRA_LLAMA_CPP_SUPPORTS_IN_SOURCE_BUILD = NO
 
 EMBRA_LLAMA_CPP_CONF_OPTS = \
-	-DCMAKE_C_FLAGS="$(TARGET_CFLAGS) $(EMBRAOS_BUILD_DIR_MAP)" \
+	-DCMAKE_C_FLAGS="$(TARGET_CFLAGS) $(EMBRAOS_BUILD_DIR_MAP) -DWUFFS_CONFIG__AVOID_CPU_ARCH" \
 	-DCMAKE_CXX_FLAGS="$(TARGET_CXXFLAGS) $(EMBRAOS_BUILD_DIR_MAP)" \
 	-DCMAKE_SKIP_RPATH=ON \
+	-DLLAMA_BUILD_NUMBER=$(EMBRA_LLAMA_CPP_VERSION) \
+	-DLLAMA_BUILD_COMMIT=$(EMBRA_LLAMA_CPP_COMMIT) \
 	-DGGML_BACKEND_DL=ON \
 	-DGGML_CPU_ALL_VARIANTS=ON \
 	-DGGML_NATIVE=OFF \
@@ -87,9 +117,11 @@ EMBRA_LLAMA_CPP_CONF_OPTS = \
 # server lives under tools/, so LLAMA_BUILD_TOOLS is on above).
 EMBRA_LLAMA_CPP_BUILD_OPTS = --target llama-server
 
-EMBRA_LLAMA_CPP_DEPENDENCIES += vulkan-headers vulkan-loader spirv-headers host-embra-shaderc
+# host-python3: the shader compiler's sources write tables of their own with
+# it when they are built.
+EMBRA_LLAMA_CPP_DEPENDENCIES += vulkan-headers vulkan-loader host-embra-shaderc host-python3
 EMBRA_LLAMA_CPP_CONF_OPTS += \
-	-DVulkan_GLSLC_EXECUTABLE=$(HOST_DIR)/bin/glslc \
+	-DGGML_VULKAN_SHADERC_SOURCE_DIR=$(HOST_EMBRA_SHADERC_DIR) \
 	-DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=$(@D)/host-toolchain.cmake
 define EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
 	printf '%s\n' \
@@ -101,6 +133,37 @@ define EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
 		> $(@D)/host-toolchain.cmake
 endef
 EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_HOST_TOOLCHAIN
+
+# The archive is the tag's, and GitHub writes the commit a tag's archive was
+# made from into the archive's first block: the commit above is that one, or
+# the server would name a build it is not.
+define EMBRA_LLAMA_CPP_IDENTITY
+	gzip -dc $(EMBRA_LLAMA_CPP_DL_DIR)/$(EMBRA_LLAMA_CPP_SOURCE) | head -c 1024 | grep -a -q 'comment=$(EMBRA_LLAMA_CPP_COMMIT)' || { \
+		echo "embra-llama-cpp: the archive $(EMBRA_LLAMA_CPP_SOURCE) was not made from the commit the recipe names ($(EMBRA_LLAMA_CPP_COMMIT)): the version, the commit and the hash move together" >&2; \
+		exit 1; }
+endef
+EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_IDENTITY
+
+# The shader compiler is built from the four sources llama.cpp itself names
+# for it, or not at all: its list (sources.json) names each by its commit,
+# and package/embra-shaderc's pins are those commits. shaderc's own archive
+# is its tag's, and GitHub writes the commit a tag's archive was made from
+# into the archive's first block.
+EMBRA_LLAMA_CPP_SHADERC_LIST = $(@D)/ggml/src/ggml-vulkan/cmake/shaderc/sources.json
+define EMBRA_LLAMA_CPP_SHADERC_PINS
+	for pin in $(EMBRA_SHADERC_COMMIT) $(EMBRA_SHADERC_GLSLANG) $(EMBRA_SHADERC_SPIRV_TOOLS) $(EMBRA_SHADERC_SPIRV_HEADERS); do \
+		grep -q "/tar.gz/$$pin\"" $(EMBRA_LLAMA_CPP_SHADERC_LIST) || { \
+			echo "embra-llama-cpp: package/embra-shaderc pins $$pin, which llama.cpp $(EMBRA_LLAMA_CPP_VERSION) does not name among its shader compiler's sources ($(EMBRA_LLAMA_CPP_SHADERC_LIST)): move embra-shaderc's pins to that list's" >&2; \
+			exit 1; }; \
+	done
+	test "$$(grep -c '"url"' $(EMBRA_LLAMA_CPP_SHADERC_LIST))" = 4 || { \
+		echo "embra-llama-cpp: llama.cpp $(EMBRA_LLAMA_CPP_VERSION) names other than four sources for its shader compiler ($(EMBRA_LLAMA_CPP_SHADERC_LIST)): package/embra-shaderc carries four" >&2; \
+		exit 1; }
+	gzip -dc $(HOST_EMBRA_SHADERC_DL_DIR)/$(HOST_EMBRA_SHADERC_SOURCE) | head -c 1024 | grep -a -q 'comment=$(EMBRA_SHADERC_COMMIT)' || { \
+		echo "embra-llama-cpp: shaderc's archive ($(HOST_EMBRA_SHADERC_SOURCE)) was not made from the commit package/embra-shaderc names ($(EMBRA_SHADERC_COMMIT))" >&2; \
+		exit 1; }
+endef
+EMBRA_LLAMA_CPP_PRE_CONFIGURE_HOOKS += EMBRA_LLAMA_CPP_SHADERC_PINS
 EMBRA_LLAMA_CPP_BUILD_OPTS += --target ggml-vulkan
 
 # The CUDA backend, for NVIDIA's GPUs (package/embra-cuda, its toolkit in the
@@ -137,7 +200,9 @@ EMBRA_LLAMA_CPP_LICENSES = $(TARGET_DIR)/usr/share/licenses/llama.cpp
 # install wants every target built and brings headers and build files. The
 # backends' directory is written whole: a backend a later release drops must
 # not ride on from the release before. The licence texts travel with the
-# binaries: llama.cpp's, and those of the code it vendors that ask for it.
+# binaries: llama.cpp's, those of the code it vendors that ask for it (Wuffs
+# reads an image's file for the model), and the one llama.cpp keeps for the
+# shader compiler inside the Vulkan backend.
 define EMBRA_LLAMA_CPP_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(EMBRA_LLAMA_CPP_BIN)/llama-server $(TARGET_DIR)/usr/bin/llama-server
 	$(INSTALL) -D -m 0755 $(EMBRA_LLAMA_CPP_BIN)/libllama-server-impl.so $(TARGET_DIR)/usr/lib/libllama-server-impl.so
@@ -155,6 +220,8 @@ define EMBRA_LLAMA_CPP_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0644 $(@D)/licenses/LICENSE-jsonhpp $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-nlohmann-json
 	$(INSTALL) -D -m 0644 $(@D)/vendor/hash/xxhash/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-xxhash
 	$(INSTALL) -D -m 0644 $(@D)/vendor/hash/rotate-bits/LICENSE.md $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-rotate-bits
+	$(INSTALL) -D -m 0644 $(@D)/vendor/wuffs/LICENSE $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-wuffs
+	$(INSTALL) -D -m 0644 $(@D)/licenses/LICENSE-shaderc $(EMBRA_LLAMA_CPP_LICENSES)/LICENSE-shaderc
 endef
 
 $(eval $(cmake-package))
