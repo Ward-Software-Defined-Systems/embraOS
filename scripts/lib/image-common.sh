@@ -5,8 +5,7 @@
 # the build is handed to); it defines variables and functions and runs
 # nothing.
 #
-# The callers set BUILDROOT_DIR before the post-Buildroot checks, and
-# EMBED_MODEL_NAME where they stage the model.
+# The callers set BUILDROOT_DIR before the post-Buildroot checks.
 #
 # No text is piped into `grep -q` here or in any script of this tree: the
 # scripts run under pipefail, a grep that has found its line ends at once,
@@ -107,6 +106,12 @@ AMD_MICROCODE_PINS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroo
 # aarch64.
 EMBED_ONNX_SHA="828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35"
 EMBED_TOKENIZER_SHA="d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+# The model's name in the image. It is no knob: the recipe installs under it
+# (EMBRA_EMBEDDING_MODEL_DIRNAME), the brain reads the model from it, and the
+# two pins above are this model's files. EMBED_MODEL_REPO names another
+# repository that carries the same two files; an EMBED_MODEL_NAME from the
+# environment is refused by the image script before anything is compiled.
+EMBED_MODEL_NAME_PIN="bge-small-en-v1.5"
 
 # verify_toolchain_tarball <tarball name without .tar.xz> <directory it was
 # downloaded to>: the expected hash is the pin in the repository, never a
@@ -1174,7 +1179,7 @@ assert_rootfs_invariants() {
     # variable, so using it for the install directory redirects the payload to
     # .../models/embra-embedding-model. Either way the image builds fine and the
     # brain reports "model at: NOT FOUND" only at runtime. Fail here instead.
-    EMBED_TARGET="$BUILDROOT_DIR/output/target/usr/share/embra/models/${EMBED_MODEL_NAME:-bge-small-en-v1.5}"
+    EMBED_TARGET="$BUILDROOT_DIR/output/target/usr/share/embra/models/$EMBED_MODEL_NAME_PIN"
     for f in model.onnx tokenizer.json; do
         if [ ! -s "$EMBED_TARGET/$f" ]; then
             echo "ERROR: embedding model missing from the rootfs: $EMBED_TARGET/$f" >&2

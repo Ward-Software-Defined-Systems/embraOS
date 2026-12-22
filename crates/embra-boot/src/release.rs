@@ -543,6 +543,34 @@ mod tests {
         assert!(shim.starts_with("#!/bin/bash\n"));
     }
 
+    /// The embedding model has one name in the image: the recipe installs
+    /// under it, the image script's check looks there, and the brain reads
+    /// the model from it. It is no knob of the build: the script took a name
+    /// from the environment for its check's path alone, so another name
+    /// failed the finished image's check. The script refuses one before the
+    /// first step that compiles.
+    #[test]
+    fn the_embedding_models_name_is_the_images_own_in_the_script_the_recipe_and_the_brain() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let common = read("scripts/lib/image-common.sh");
+        let name = common
+            .lines()
+            .find_map(|l| l.strip_prefix("EMBED_MODEL_NAME_PIN=\"").and_then(|rest| rest.strip_suffix('"')))
+            .expect("the library pins the name");
+        assert!(!name.is_empty());
+        assert!(read("buildroot/package/embra-embedding-model/embra-embedding-model.mk").contains(&format!("\nEMBRA_EMBEDDING_MODEL_DIRNAME = {name}\n")), "the recipe's directory");
+        assert!(read("crates/embra-brain/src/embedding/mod.rs").contains(&format!("Self::Local => \"{name}\",")), "the brain's name for the local model");
+        assert!(common.contains("/usr/share/embra/models/$EMBED_MODEL_NAME_PIN\"\n"), "the check looks under the pinned name");
+        assert!(!common.contains("${EMBED_MODEL_NAME:-"), "the library reads no name from the environment");
+        let script = read("scripts/build-image.sh");
+        assert!(!script.contains("${EMBED_MODEL_NAME:-bge"), "the script takes no default over the pin");
+        let refusal = script.find("if [ -n \"${EMBED_MODEL_NAME:-}\" ] && [ \"$EMBED_MODEL_NAME\" != \"$EMBED_MODEL_NAME_PIN\" ]; then\n").expect("another name is refused");
+        let first_step = script.find("\necho \"=== Step ").expect("the script's first step");
+        assert!(refusal < first_step, "before anything is compiled");
+        assert!(script.contains("\nEMBED_MODEL_NAME=\"$EMBED_MODEL_NAME_PIN\"\n"), "the stage's messages name the pinned model");
+    }
+
     /// Every place that names the image's Rust target names the same C
     /// library, and it is the one the defconfigs build: the two rows of the
     /// image script's table, the recipes' EMBRAOS_RUST_TARGET (external.mk), the

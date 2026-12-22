@@ -170,6 +170,18 @@ source "$(cd "$(dirname "$0")" && pwd)/lib/image-common.sh"
 # The defconfig names the pinned kernel and its headers series, or the build
 # stops here, before anything is compiled.
 assert_kernel_pin_in_defconfig "buildroot/configs/$BUILDROOT_DEFCONFIG"
+# The embedding model's name is the image's own (EMBED_MODEL_NAME_PIN,
+# scripts/lib/image-common.sh), and another one from the environment stops
+# the build here. It was taken for the finished image's check alone, which
+# then looked for the model in a directory the recipe never writes: the
+# build failed at its end, an hour in.
+if [ -n "${EMBED_MODEL_NAME:-}" ] && [ "$EMBED_MODEL_NAME" != "$EMBED_MODEL_NAME_PIN" ]; then
+    echo "ERROR: EMBED_MODEL_NAME=$EMBED_MODEL_NAME: the embedding model's name is not a knob." >&2
+    echo "       The image carries $EMBED_MODEL_NAME_PIN: the recipe's directory, the brain's path and the" >&2
+    echo "       pinned hashes are that model's. EMBED_MODEL_REPO names another repository that" >&2
+    echo "       carries the same two files." >&2
+    exit 1
+fi
 # The builder's own certificate authorities (Imported_CAs/) are checked here,
 # before anything is compiled: a file that cannot be baked stops the build
 # now, and what will be trusted is listed (scripts/lib/imported-cas.sh).
@@ -263,7 +275,8 @@ fi
     if [ "$current" != "$BUILDROOT_VERSION" ]; then
         if ! git diff-index --quiet HEAD --; then
             echo "ERROR: $BUILDROOT_DIR has local changes; refusing to switch to $BUILDROOT_VERSION." >&2
-            echo "       Commit/stash them, or set BUILDROOT_VERSION=${current:-<your-version>} to pin to the current checkout." >&2
+            echo "       Commit or stash them and run the build again. Staying on ${current:-the release it is at} is no way out:" >&2
+            echo "       the tree builds on $BUILDROOT_VERSION alone." >&2
             exit 1
         fi
         echo "=== Buildroot: switching ${current:-unknown} -> $BUILDROOT_VERSION (wiping output/) ==="
@@ -405,7 +418,7 @@ stage_rust_toolchain "$PWD/vendor/rust-toolchain" "$RUST_TARGET"
 
 # SITE rsync needs vendor/embedding-model present before Step 4.
 echo "=== Step 3.6: Stage the embedding model (KG-02) ==="
-EMBED_MODEL_NAME="${EMBED_MODEL_NAME:-bge-small-en-v1.5}"
+EMBED_MODEL_NAME="$EMBED_MODEL_NAME_PIN"
 EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-BAAI/bge-small-en-v1.5}"
 EMBED_STAGE="$PWD/vendor/embedding-model"
 # Pinned by sha256 (EMBED_ONNX_SHA, EMBED_TOKENIZER_SHA in
