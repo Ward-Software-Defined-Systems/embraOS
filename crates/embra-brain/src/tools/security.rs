@@ -100,38 +100,24 @@ pub async fn security_check(db: &WardsonDbClient) -> String {
         Err(_) => output.push_str("Load average: unavailable\n"),
     }
 
-    // Open listening ports from /proc/net/tcp
-    match tokio::fs::read_to_string("/proc/net/tcp").await {
-        Ok(tcp) => {
-            let listening: Vec<String> = tcp
-                .lines()
-                .skip(1) // header
-                .filter_map(|line| {
-                    let fields: Vec<&str> = line.split_whitespace().collect();
-                    if fields.len() > 3 {
-                        let state = fields[3];
-                        if state == "0A" {
-                            // 0A = LISTEN
-                            // Parse port from local_address (hex)
-                            let local = fields[1];
-                            if let Some(port_hex) = local.split(':').nth(1)
-                                && let Ok(port) = u16::from_str_radix(port_hex, 16)
-                            {
-                                return Some(format!("{}", port));
-                            }
-                        }
-                    }
-                    None
-                })
-                .collect();
-
-            if listening.is_empty() {
-                output.push_str("Listening ports: none detected\n");
-            } else {
-                output.push_str(&format!("Listening ports: {}\n", listening.join(", ")));
-            }
+    // The TCP ports something listens on, from the kernel's two tables: a
+    // socket bound on `::` (the web console's two ports, the swarm's link
+    // port) is in `/proc/net/tcp6` alone.
+    let mut tables = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = tokio::fs::read_to_string(table).await {
+            tables.push(text);
         }
-        Err(_) => output.push_str("Listening ports: /proc/net/tcp unavailable\n"),
+    }
+    if tables.is_empty() {
+        output.push_str("Listening ports: /proc/net/tcp unavailable\n");
+    } else {
+        let listening: Vec<String> = listening_tcp_ports(&tables).iter().map(u16::to_string).collect();
+        if listening.is_empty() {
+            output.push_str("Listening ports: none detected\n");
+        } else {
+            output.push_str(&format!("Listening ports: {}\n", listening.join(", ")));
+        }
     }
 
     // The seal as the other status surfaces print it (`system_status`,
@@ -245,6 +231,29 @@ fn port_label(p: u16) -> String {
 
 /// Max number of ports selected from a user-supplied spec (comma/range mix).
 /// Presets (`low`, `all`) are exempt — the operator has explicitly asked for them.
+/// The ports of the listening sockets in the kernel's TCP tables
+/// (`/proc/net/tcp`, `/proc/net/tcp6`), each once, in order. A line is a
+/// socket: its second field the local address and port in hex, with the
+/// port after the last colon, its fourth the state, `0A` for one that
+/// listens. A socket bound on `::` takes both families and is listed in
+/// the second table alone, which is why both are read.
+fn listening_tcp_ports(tables: &[String]) -> Vec<u16> {
+    let mut ports = std::collections::BTreeSet::new();
+    for table in tables {
+        for line in table.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() > 3
+                && fields[3] == "0A"
+                && let Some((_, port_hex)) = fields[1].rsplit_once(':')
+                && let Ok(port) = u16::from_str_radix(port_hex, 16)
+            {
+                ports.insert(port);
+            }
+        }
+    }
+    ports.into_iter().collect()
+}
+
 const MAX_USER_PORTS: usize = 2048;
 
 /// The scan's own budget. An `all` scan is 65,535 connects at two seconds
@@ -1387,6 +1396,25 @@ mod parse_port_spec_tests {
         let out = parse_port_spec("");
         assert_eq!(out.len(), 17); // matches COMMON_PORTS
         assert!(out.iter().any(|(p, _)| *p == 22));
+    }
+
+    /// The web console's two ports are bound on `::`, and the kernel lists
+    /// such a socket in its second table alone: the overview read the first,
+    /// and left out the ports that are open to the network.
+    #[test]
+    fn a_listener_on_both_families_is_listed_from_the_second_table() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:C352 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1234 1 0000000000000000 100 0 0 10 0\n\
+   1: 0100007F:C352 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 1235 1 0000000000000000 20 4 30 10 -1\n"
+            .to_string();
+        let tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000000000000:0D12 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 5678 1 0000000000000000 100 0 0 10 0\n\
+   1: 00000000000000000000000000000000:0D11 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 5679 1 0000000000000000 100 0 0 10 0\n\
+   2: 00000000000000000000000001000000:C352 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 5680 1 0000000000000000 100 0 0 10 0\n"
+            .to_string();
+        assert_eq!(super::listening_tcp_ports(std::slice::from_ref(&tcp)), [50002], "the first table has neither door");
+        assert_eq!(super::listening_tcp_ports(&[tcp, tcp6]), [3345, 3346, 50002], "each port once, in order");
+        assert!(super::listening_tcp_ports(&[]).is_empty());
     }
 
     #[test]
