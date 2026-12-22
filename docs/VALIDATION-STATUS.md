@@ -180,6 +180,8 @@ Native models are experimental. A model runs on the processor of either architec
 | Inkling 2 Mini (`inkling-2-mini`) | 19,526 MiB |
 | Qwen4 35B-A3B (`qwen4-35b-a3b`) | 23,284 MiB |
 | Ternary Bonsai 2.5 27B (`bonsai-2.5-27b`) | 11,986 MiB |
+| Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b`) | 16,957 MiB |
+| Muse Glimmer 1.5 30B BF16 (`muse-glimmer-1.5-30b-bf16`) | 55,380 MiB |
 
 The model server grows from there as a session goes on. [NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) has the figures, the files' sizes and what a smaller window saves.
 

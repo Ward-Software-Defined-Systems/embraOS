@@ -19,9 +19,9 @@
 //! - The reasoning of an earlier turn goes back with it to a family whose
 //!   chat template writes an earlier turn's reasoning into the prompt
 //!   (`Dialect::keeps_reasoning`): Qwen3.8 and Qwen4, whose cards keep it
-//!   unless told otherwise (`preserve_thinking`), and Inkling 2 Mini, whose
-//!   template writes the reasoning of every answer that carries it (its
-//!   card says nothing of it). The brain stores a turn's reasoning beside
+//!   unless told otherwise (`preserve_thinking`), and Inkling 2 Mini and
+//!   Muse Glimmer 1.5, whose templates write the reasoning of every answer
+//!   that carries it (their cards say nothing of it). The brain stores a turn's reasoning beside
 //!   its answer for such a family (`brain::Message::reasoning`) and puts it
 //!   back in front of the answer when the history is replayed
 //!   (`media::replay::put_back_reasoning`). Qwen3.5 is sent none: its card
@@ -181,6 +181,42 @@ const QWEN4: Dialect = Dialect {
     keeps_reasoning: true,
 };
 
+/// Muse Glimmer 1.5's model card and chat template (read 2026-12-22, and
+/// tried on the build server with llama.cpp's build b13494, the first that
+/// reads the model's image file). The template writes the depth of thinking
+/// as a number from a word: `low` 8, `medium` 32, `high` 256 and `xhigh`
+/// 512, and `xhigh` when none is named ("Reasoning strength: 512."). It has
+/// no switch (`enable_thinking` is read by nothing in it), so off is its
+/// least level, `low`, at which the model still thinks a little. Another
+/// word is refused: by the server itself with HTTP 400 when it is a word
+/// the server knows (`minimal`, `max`: "not supported by the chat template,
+/// supported levels: low, medium, high, xhigh"), by the template with HTTP
+/// 500 otherwise ("Unsupported reasoning_effort"). The card's sampling is a
+/// temperature, a top_p and a top_k (its generation configuration and the
+/// file itself say the same three), and the rest is the model server's own,
+/// as Meta's own instructions for llama.cpp leave it. The template writes
+/// the reasoning of every assistant message that carries one as
+/// `reasoning_content`, a message the model addressed to itself, earlier
+/// turns included, so embraOS keeps it for this family (`keeps_reasoning`)
+/// though the card says nothing of it. Tried on that server: a number that
+/// stood in an earlier turn's reasoning alone was named when that reasoning
+/// went back as `reasoning_content`, and not under `reasoning` nor without
+/// it; the server says at its start that the template preserves reasoning.
+/// Two things of the template that a session meets: it names the day in
+/// its first lines ("Current date"), so the first request after midnight
+/// reads the whole prompt again; and a system prompt that itself says
+/// "Reasoning effort:" or "Reasoning strength:" takes the level's place,
+/// which embraOS's own text does not.
+const GLIMMER15: Dialect = Dialect {
+    thinking: Sampling { temperature: 1.0, top_p: 0.95, top_k: 64, min_p: 0.05, presence_penalty: 0.0 },
+    direct: Sampling { temperature: 1.0, top_p: 0.95, top_k: 64, min_p: 0.05, presence_penalty: 0.0 },
+    levels: &["low", "medium", "high", "xhigh"],
+    own_level: Some("xhigh"),
+    off: "off",
+    least: Some("low"),
+    keeps_reasoning: true,
+};
+
 /// What a family takes.
 pub(crate) fn dialect(family: Family) -> &'static Dialect {
     match family {
@@ -188,6 +224,7 @@ pub(crate) fn dialect(family: Family) -> &'static Dialect {
         Family::Qwen38 => &QWEN38,
         Family::Inkling2 => &INKLING2,
         Family::Qwen4 => &QWEN4,
+        Family::Glimmer15 => &GLIMMER15,
     }
 }
 
@@ -551,6 +588,55 @@ mod tests {
         }
     }
 
+    /// The fifth family has no switch and four levels, of which `low` is
+    /// the least: each is sent as it is, off is sent as `low`, no word is
+    /// the template's own (`xhigh`), and a word the template does not know
+    /// never leaves, the first family's `none` and another provider's
+    /// `minimal` and `max` among them, which the server would refuse.
+    #[test]
+    fn a_family_whose_least_level_is_one_of_its_levels_is_asked_for_it_when_off() {
+        let d = dialect(Family::Glimmer15);
+        assert_eq!((d.levels, d.own_level, d.off, d.least), (&["low", "medium", "high", "xhigh"][..], Some("xhigh"), "off", Some("low")));
+        assert!(d.levels.contains(&d.least.unwrap()) && d.keeps_reasoning);
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(thinking(Family::Glimmer15, Some(level)), Thinks::On(Some(level)));
+        }
+        for off in ["off", " off "] {
+            assert_eq!(thinking(Family::Glimmer15, Some(off)), Thinks::Off, "{off:?}");
+        }
+        for no_level in [None, Some("none"), Some("minimal"), Some("max"), Some("extreme"), Some(""), Some("XHIGH")] {
+            assert_eq!(thinking(Family::Glimmer15, no_level), Thinks::On(None), "{no_level:?}");
+        }
+
+        let shaped = |effort: Option<&str>| {
+            let mut body = request();
+            body.reasoning_effort = Some("max".to_string());
+            shape(&mut body, Family::Glimmer15, effort);
+            serde_json::to_value(&body).unwrap()
+        };
+        // Every word the template knows, and only those, as the request's `reasoning_effort`.
+        for (stored, sent) in [("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("off", "low")] {
+            let body = shaped(Some(stored));
+            assert_eq!(body["reasoning_effort"], sent, "{stored}");
+            // The card's three figures, with the server's own beside them, whatever the level.
+            assert_eq!(
+                (body["temperature"].as_f64(), body["top_p"].as_f64(), body["top_k"].as_u64(), body["min_p"].as_f64(), body["presence_penalty"].as_f64()),
+                (Some(1.0), Some(0.95), Some(64), Some(0.05), Some(0.0)),
+                "{stored}"
+            );
+            assert_eq!(body["return_progress"], json!(true));
+        }
+        // No word, and a word that is none of the template's: nothing is sent, and the template takes its own.
+        for effort in [None, Some("none"), Some("minimal"), Some("max"), Some("")] {
+            let body = shaped(effort);
+            assert!(body.get("reasoning_effort").is_none(), "{effort:?}: {body}");
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}));
+        }
+        // The switch still travels (the template reads nothing of it): one shape of request for every family.
+        assert_eq!(shaped(Some("off"))["chat_template_kwargs"], json!({"enable_thinking": false}));
+        assert_eq!(shaped(Some("low"))["chat_template_kwargs"], json!({"enable_thinking": true}));
+    }
+
     fn request() -> OpenAIChatRequest {
         OpenAIChatRequest {
             model: "qwen3.5-4b".into(),
@@ -598,18 +684,18 @@ mod tests {
     }
 
     /// The reasoning of earlier turns goes back to the families whose chat
-    /// templates write it into the prompt, Qwen3.8, Qwen4 and Inkling 2
-    /// Mini, by the model's name in the catalogue: not to Qwen3.5, whose
+    /// templates write it into the prompt, Qwen3.8, Qwen4, Inkling 2
+    /// Mini and Muse Glimmer 1.5, by the model's name in the catalogue: not to Qwen3.5, whose
     /// template writes reasoning only after the operator's last message; a
     /// name the catalogue does not have is given none.
     #[test]
     fn earlier_reasoning_goes_back_to_the_families_whose_templates_write_it() {
         for model in contract::CATALOGUE.iter() {
-            let keeps = matches!(model.family, Family::Qwen38 | Family::Qwen4 | Family::Inkling2);
+            let keeps = matches!(model.family, Family::Qwen38 | Family::Qwen4 | Family::Inkling2 | Family::Glimmer15);
             assert_eq!(dialect(model.family).keeps_reasoning, keeps, "{}", model.id);
             assert_eq!(keeps_reasoning(model.id), keeps, "{}", model.id);
         }
-        for kept in ["qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "inkling-2-mini", "bonsai-2.5-27b"] {
+        for kept in ["qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "inkling-2-mini", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"] {
             assert!(keeps_reasoning(kept), "{kept}");
         }
         for other in ["qwen3.5-4b", "qwen3.5-9b", "qwen4", "qwen3.8:27b-mxfp8", "qwen4:35b-a3b-nvfp4", ""] {

@@ -1095,13 +1095,13 @@ mod tests {
         let oc = config_of("anthropic", serde_json::json!({})).openai_compat;
         let (prompt, state) = native_model_selection(Some("qwen3.5-9b"), &oc, hands(&env));
         assert_eq!(prompt.field_type, SetupFieldType::Selector as i32);
-        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b"], "the model kept loaded first");
+        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"], "the model kept loaded first");
         assert_eq!(prompt.default_value, "qwen3.5-9b");
         // Each model with what it takes when it is loaded: the 4B as it
         // stands here, without its image file; the 9B as an install brings it.
         assert_eq!(
             prompt.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded."
+            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded."
         );
         // The machine's memory beside them, when the kernel says it; and a
         // window stored for a model is the one its figure is for.
@@ -1110,7 +1110,7 @@ mod tests {
         let (with_machine, _) = native_model_selection(None, &narrowed, hands(&env));
         assert_eq!(
             with_machine.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
+            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
         );
         std::fs::remove_dir_all(&env.proc).unwrap();
         assert!(matches!(state.preset, OpenAiCompatPreset::Native) && state.model_only && state.native.is_some());
@@ -1118,7 +1118,7 @@ mod tests {
 
         // None kept loaded: the catalogue's own order.
         let (prompt, _) = native_model_selection(None, &oc, hands(&env));
-        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
+        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"]);
         // Every model of the catalogue is offered, and each is a name `/model` takes.
         for model in &contract::CATALOGUE {
             assert!(prompt.options.iter().any(|id| id == model.id), "{}", model.id);
@@ -1127,7 +1127,7 @@ mod tests {
         }
         assert_eq!(
             native_model_choice("qwen3.5-27b").unwrap_err(),
-            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b. /model alone picks from the list."
+            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /model alone picks from the list."
         );
 
         // A download that stopped, and a file nobody checked.
@@ -1664,6 +1664,60 @@ mod tests {
         assert_eq!(stored(&oc), None, "a word that is none of its own stores nothing");
     }
 
+    /// A model without a switch whose least level is one of its levels
+    /// (Muse Glimmer 1.5 30B): `/effort off` stores the family's word for off
+    /// and says the least level it comes to, `/effort low` sets that level
+    /// by its own name, and a level of another model is refused by name.
+    #[test]
+    fn effort_on_a_native_model_whose_least_is_one_of_its_levels_says_so_for_off_alone() {
+        let mut oc = config::OpenAiCompatConfig::default();
+        oc.set_model(OpenAiCompatPreset::Native, "muse-glimmer-1.5-30b");
+        let stored = |oc: &config::OpenAiCompatConfig| oc.effort_for_preset(OpenAiCompatPreset::Native).map(str::to_string);
+        let run = |args: &str, oc: &mut config::OpenAiCompatConfig| native_effort(contract::Family::Glimmer15, "muse-glimmer-1.5-30b", args, oc);
+
+        let (changed, said, kind) = run("", &mut oc);
+        assert_eq!((changed, kind), (false, SystemMessageType::Info));
+        assert_eq!(
+            said,
+            "Thinking is on at the model's own level, xhigh (the default) for muse-glimmer-1.5-30b. This native model (experimental) thinks at one of its levels (low, medium, high, xhigh): /effort <level> sets one, /effort on is its own (xhigh), and /effort off is its least (low): it has no switch, and thinks a little even then. A change takes effect on your next message."
+        );
+        for level in ["low", "medium", "high", "xhigh"] {
+            let (changed, said, kind) = run(level, &mut oc);
+            assert_eq!((changed, kind), (true, SystemMessageType::Info));
+            assert_eq!(said, format!("Thinking is on for muse-glimmer-1.5-30b at {level}. Takes effect on your next message."));
+            assert_eq!(stored(&oc).as_deref(), Some(level));
+        }
+        for off in ["off", "OFF"] {
+            let (changed, said, kind) = run(off, &mut oc);
+            assert_eq!((changed, kind), (true, SystemMessageType::Info), "{off}");
+            assert_eq!(
+                said,
+                "Thinking is at its least (low) for muse-glimmer-1.5-30b: it has no switch, and thinks a little before it answers even then. /effort on brings its own level back. Takes effect on your next message."
+            );
+            assert_eq!(stored(&oc).as_deref(), Some("off"));
+        }
+        assert!(run("", &mut oc).1.starts_with("Thinking is at its least (low) for muse-glimmer-1.5-30b. "));
+        // Levels of other models, which the server would answer with an
+        // error: `max`, a level of the providers', is refused by name, and
+        // `minimal` and `none`, words of one other family alone, as words
+        // that are none of this command's. Nothing is stored for either.
+        let (changed, said, kind) = run("max", &mut oc);
+        assert_eq!((changed, kind), (false, SystemMessageType::Error));
+        assert_eq!(said, "'max' is no level of muse-glimmer-1.5-30b: it takes low, medium, high, xhigh. Nothing was changed.");
+        for other in ["minimal", "none"] {
+            let (changed, said, kind) = run(other, &mut oc);
+            assert_eq!((changed, kind), (false, SystemMessageType::Error), "{other}");
+            assert!(said.starts_with(&format!("'{other}' is not on, off or a level. This native model (experimental) thinks at one of its levels (low, medium, high, xhigh)")), "{said}");
+        }
+        assert_eq!(stored(&oc).as_deref(), Some("off"));
+        for back in ["on", "reset"] {
+            let (changed, said, _) = run(back, &mut oc);
+            assert!(changed);
+            assert_eq!(said, "Thinking is on for muse-glimmer-1.5-30b at its own level, xhigh (the default). Takes effect on your next message.");
+            assert_eq!(stored(&oc), None);
+        }
+    }
+
     #[test]
     fn native_is_read_into_its_forms() {
         use {MachineAction as M, StoredAction as S};
@@ -1690,16 +1744,16 @@ mod tests {
         assert_eq!(parse_native("context 65,536"), stored(S::Context(ContextAction::Set(65_536))));
         assert_eq!(parse_native("Context Reset"), stored(S::Context(ContextAction::Reset)));
         for (bad, why) in [
-            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
-            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("use qwen3.5-4b qwen3.5-9b", "'qwen3.5-9b' is not a number of tokens."),
-            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
-            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("use qwen3.5-4b 4096 now", "/native use takes one model and, after it, one number of tokens."),
-            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
-            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
-            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
-            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b."),
+            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("off now", "/native off takes nothing after it."),
             ("list all", "/native list takes nothing after it."),
             ("context many", "'many' is not a number of tokens."),
@@ -2063,8 +2117,12 @@ mod tests {
              qwen3.8-27b-bf16  Qwen3.8 27B BF16: Apache-2.0; nothing beside its licence.\n  \
              inkling-2-mini  Inkling 2 Mini: Apache-2.0, with its maker's Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, of July 15, 2026): \
              not accepted on this machine. /native terms inkling-2-mini shows it, and /native accept inkling-2-mini accepts it.\n  \
-             qwen4-35b-a3b  Qwen4 35B-A3B: Apache-2.0; nothing beside its licence.
-  bonsai-2.5-27b  Ternary Bonsai 2.5 27B: Apache-2.0; nothing beside its licence."
+             qwen4-35b-a3b  Qwen4 35B-A3B: Apache-2.0; nothing beside its licence.\n  \
+             bonsai-2.5-27b  Ternary Bonsai 2.5 27B: Apache-2.0; nothing beside its licence.\n  \
+             muse-glimmer-1.5-30b  Muse Glimmer 1.5 30B: Apache-2.0, with its maker's Muse Glimmer Usage Policy (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md, of December 18, 2026): \
+             not accepted on this machine. /native terms muse-glimmer-1.5-30b shows it, and /native accept muse-glimmer-1.5-30b accepts it.\n  \
+             muse-glimmer-1.5-30b-bf16  Muse Glimmer 1.5 30B BF16: Apache-2.0, with its maker's Muse Glimmer Usage Policy (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md, of December 18, 2026): \
+             not accepted on this machine. /native terms muse-glimmer-1.5-30b-bf16 shows it, and /native accept muse-glimmer-1.5-30b-bf16 accepts it."
         );
         handle_native_before_a_session("terms inkling-2-mini", &tx, &env, &jobs).await;
         assert_eq!(

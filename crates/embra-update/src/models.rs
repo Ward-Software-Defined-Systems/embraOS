@@ -1208,8 +1208,16 @@ mod tests {
         );
         assert_eq!(lines[5], "qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB and 857 MB for images, Apache-2.0): not installed");
         assert_eq!(lines[6], "bonsai-2.5-27b  Ternary Bonsai 2.5 27B (Q2_0, 7545 MB and 600 MB for images, Apache-2.0): not installed");
-        assert!(lines[7].starts_with("DATA has ") && lines[7].ends_with(" MB free"), "{said}");
-        assert_eq!(lines.len(), 8);
+        assert_eq!(
+            lines[7],
+            "muse-glimmer-1.5-30b  Muse Glimmer 1.5 30B (Q4_K, 14959 MB and 1587 MB for images, Apache-2.0, with its maker's Muse Glimmer Usage Policy): not installed; its terms are not accepted here (/native terms muse-glimmer-1.5-30b)"
+        );
+        assert_eq!(
+            lines[8],
+            "muse-glimmer-1.5-30b-bf16  Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB and 3674 MB for images, Apache-2.0, with its maker's Muse Glimmer Usage Policy): not installed; its terms are not accepted here (/native terms muse-glimmer-1.5-30b-bf16)"
+        );
+        assert!(lines[9].starts_with("DATA has ") && lines[9].ends_with(" MB free"), "{said}");
+        assert_eq!(lines.len(), 10);
         // Accepted: the line says how the files stand and nothing of the terms.
         let inkling = native::by_id("inkling-2-mini").unwrap();
         native::accept_terms(inkling, &terms_dir(&roots), 1_764_183_000, "console").unwrap().unwrap();

@@ -633,7 +633,7 @@ WSDS, AND RELEASE CLAIMS AGAINST WSDS.
 
 SCHEDULE A: THIRD-PARTY MODEL TERMS FOR NATIVE MODELS
 
-As of December 21, 2026
+As of December 22, 2026
 
 A.1 ABOUT NATIVE MODELS
 
@@ -679,6 +679,17 @@ A.2 MODELS AND WHERE THEIR TERMS ARE FOUND
    License:     Apache License, Version 2.0
    Notice:      The NOTICE file published with the model. Its attribution
                 notices go with every copy of the model's files.
+
+   Muse Glimmer 1.5 30B
+   Licensor:    Meta Platforms, Inc. ("Meta")
+   Source:      meta-models/Muse-Glimmer-1.5-30B and
+                meta-models/Muse-Glimmer-1.5-30B-GGUF on huggingface.co
+   License:     Apache License, Version 2.0
+   Use policy:  Muse Glimmer Usage Policy (the "Usage Policy"), undated,
+                as published with the model on December 18, 2026, as of
+                the date above: the file USAGE_POLICY.md at
+                https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B
+   More terms:  Section A.4
 
    The text of the Apache License, Version 2.0, is at:
    https://www.apache.org/licenses/LICENSE-2.0
@@ -754,3 +765,89 @@ A.3 INKLING 2 MINI: ADDITIONAL TERMS
       has not endorsed, tested, or approved the Software or the files WSDS
       makes available. "Inkling" and "Thinking Machines" are names that
       belong to Thinking Machines.
+
+A.4 MUSE GLIMMER 1.5 30B: ADDITIONAL TERMS
+
+   These terms apply if you install, import, load, or use Muse Glimmer 1.5
+   30B through the Software.
+
+   1. The Usage Policy applies. By its own terms the Usage Policy applies
+      to your access to or use of Muse Glimmer, and Meta's model card says
+      that the model must not be used in any way that the Usage Policy
+      prohibits. The files WSDS makes available for Muse Glimmer 1.5 30B
+      are Meta's own quantized files, copied unchanged, and Meta's
+      full-precision weights, converted to the file format the Software's
+      model server reads. The Usage Policy applies to your use of either.
+
+   2. You accept it. By installing, importing, loading, or using Muse
+      Glimmer 1.5 30B through the Software, you accept the Usage Policy
+      and agree with WSDS to comply with it, as Meta publishes it at the
+      time of your use, together with the Apache License, Version 2.0.
+      Read the Usage Policy first. If you do not accept it, do not install
+      or use Muse Glimmer 1.5 30B.
+
+   3. Not for anyone under 18. Meta states that Muse Glimmer is not
+      intended for individuals under the age of 18, to download or to
+      use. If anyone under 18 may use it through your installation of the
+      Software, or through anything you build with it, you are responsible
+      for assessing and mitigating the risks of that use and for complying
+      with every law that applies to it.
+
+   4. Prohibited uses. You may not use Muse Glimmer 1.5 30B, or let it be
+      used, for anything the Usage Policy prohibits. Among other things,
+      the Usage Policy prohibits using the model for unlawful activity; to
+      exploit or harm children; to harass, abuse, threaten, or bully
+      people, or to discriminate against them in employment, credit,
+      housing, or other essential goods and services; to practice a
+      profession such as finance, law, or medicine without authorization
+      or a license; to collect, disclose, or infer private or sensitive
+      information about people without the right to do so; to violate
+      anyone's rights; to create malicious code or interfere with computer
+      systems; to circumvent usage restrictions or safety measures; for
+      activities that present a risk of death or bodily harm, including
+      military, warfare, nuclear, and espionage uses, weapons, illegal
+      drugs, and the operation of critical infrastructure, transportation
+      technologies, or heavy machinery; and to deceive or mislead others,
+      including through fraud, disinformation, defamation, spam,
+      impersonation, fake online engagement, or presenting the model's
+      output as human generated. This summary is incomplete and is given
+      for convenience only. The Usage Policy controls.
+
+   5. People you let use it. If you let anyone else use Muse Glimmer 1.5
+      30B through your installation of the Software, or through anything
+      you build with it, you must require them to comply with the Usage
+      Policy, and you are responsible for their compliance.
+
+   6. Disclosures you must give. The Usage Policy prohibits failing to
+      appropriately disclose to end users any known dangers of your AI
+      system, and it prohibits representing that the use of the model or
+      its output is human generated. You must tell the people you let use
+      the model what is known about the dangers of the AI system, and you
+      may not present its output to them as the work of a person.
+
+   7. Known limitations and risks. The Muse Glimmer 1.5 model card says
+      that the model may produce inaccurate, biased, or objectionable
+      responses, that it may make errors in multi-step reasoning, that it
+      has not been evaluated on every language, and that quantized
+      inference may differ in quality from full precision. It says that
+      the safeguards built into the model can be weakened or removed by
+      modifying it. It recommends deploying the model as part of a system
+      with protections suited to its intended uses, and further
+      guardrails, such as a person's confirmation before irreversible
+      actions, where the model can take real-world actions. Read the model
+      card for the current list. Section A.1 applies as well: in the
+      Software, an Intelligence that this model leads has the Software's
+      tools, and the replicant check does not run.
+
+   8. The Usage Policy can change. Meta publishes the most recent copy of
+      the Usage Policy at the address in Section A.2. You are responsible
+      for checking the current version there.
+
+   9. What WSDS may do. WSDS may remove Muse Glimmer 1.5 30B from the
+      Software's catalogue or stop making its files available at any
+      time. A violation of the Usage Policy through the Software is a
+      breach of this License (Section 15), and Section 12 applies to it.
+
+   10. No affiliation. Meta is not a party to this License and has not
+       endorsed, tested, or approved the Software or the files WSDS makes
+       available. "Muse Glimmer" and "Meta" are names that belong to Meta.

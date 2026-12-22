@@ -418,10 +418,28 @@ const NATIVE_PROGRESS: &str = "progress";
 pub fn native_notice() -> String {
     let models: Vec<&str> = native::CATALOGUE.iter().map(|m| m.label).collect();
     // The terms the models come with, beside the licence each keeps: a
-    // policy on a model's use is named here and asked for at the pick.
-    let terms: String = native::CATALOGUE
+    // policy on a model's use is named here and asked for at the pick. Two
+    // files of one model come with one policy, which is named once.
+    let mut policies: Vec<(native::UsePolicy, Vec<&str>)> = Vec::new();
+    for model in &native::CATALOGUE {
+        if let Some(policy) = model.use_policy {
+            match policies.iter_mut().find(|(known, _)| *known == policy) {
+                Some((_, labels)) => labels.push(model.label),
+                None => policies.push((policy, vec![model.label])),
+            }
+        }
+    }
+    let terms: String = policies
         .iter()
-        .filter_map(|m| m.use_policy.map(|policy| format!(" {} also comes with its maker's {} ({}), which you are asked to accept when you pick it.", m.label, policy.name, policy.url)))
+        .map(|(policy, labels)| match labels.as_slice() {
+            [one] => format!(" {one} also comes with its maker's {} ({}), which you are asked to accept when you pick it.", policy.name, policy.url),
+            several => format!(
+                " {} also come with their maker's {} ({}), which you are asked to accept when you pick one of them.",
+                several.join(" and "),
+                policy.name,
+                policy.url
+            ),
+        })
         .collect();
     format!(
         "A native model (experimental) runs on this machine: {}. They answer slower than a hosted model, and the smaller ones with less judgement. \
@@ -1336,7 +1354,7 @@ mod tests {
             assert_eq!(said(&mut resp_rx).await, native_notice());
             let asked = question(&mut resp_rx).await;
             assert_eq!(asked.field_type, SetupFieldType::Selector as i32);
-            assert_eq!(asked.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", NATIVE_BACK], "the catalogue, then the way back");
+            assert_eq!(asked.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16", NATIVE_BACK], "the catalogue, then the way back");
             assert_eq!(asked.default_value, "qwen3.5-4b");
             assert!(
                 asked.prompt.starts_with("Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): not installed, downloaded first, about 5.3 GB of memory when loaded; "),
@@ -1370,7 +1388,7 @@ mod tests {
             user_tx.send("cancel".to_string()).await.unwrap();
             assert_eq!(said(&mut resp_rx).await, "Stopping the install of qwen3.5-9b.");
             assert_eq!(said(&mut resp_rx).await, "The install of qwen3.5-9b was stopped. What arrived is kept, and the next install goes on from it.");
-            assert_eq!(question(&mut resp_rx).await.options.len(), 8);
+            assert_eq!(question(&mut resp_rx).await.options.len(), 10);
             assert_eq!(native::read_settings(&env.settings), Ok(None));
 
             // Picked again, and this time the file comes.
@@ -1414,7 +1432,7 @@ mod tests {
             let asked = question(&mut resp_rx).await;
             assert_eq!(
                 asked.prompt,
-                "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): installed, about 6.9 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded. This machine has 7.5 GB of memory, 6.3 GB of it free for a model now."
+                "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): installed, about 6.9 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded. This machine has 7.5 GB of memory, 6.3 GB of it free for a model now."
             );
             // The 9B takes more at its load than the machine has free: said, and asked again.
             user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
@@ -1531,7 +1549,7 @@ mod tests {
     fn the_native_notice_says_what_the_model_leads_and_names_the_identity_import() {
         let notice = native_notice();
         assert!(
-            notice.starts_with("A native model (experimental) runs on this machine: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, Qwen3.8 27B BF16, Inkling 2 Mini, Qwen4 35B-A3B or Ternary Bonsai 2.5 27B. They answer slower than a hosted model, and the smaller ones with less judgement. "),
+            notice.starts_with("A native model (experimental) runs on this machine: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, Qwen3.8 27B BF16, Inkling 2 Mini, Qwen4 35B-A3B, Ternary Bonsai 2.5 27B, Muse Glimmer 1.5 30B or Muse Glimmer 1.5 30B BF16. They answer slower than a hosted model, and the smaller ones with less judgement. "),
             "{notice}"
         );
         for must in ["leads Learning Mode", "the seal is permanent", "can be imported instead", "Imported_Intelligence", "/provider --setup"] {
@@ -1541,12 +1559,17 @@ mod tests {
         // policy on a model's use with the model it is of.
         assert!(
             notice.contains(
-                " Each keeps its maker's licence. Inkling 2 Mini also comes with its maker's Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/), which you are asked to accept when you pick it. "
+                " Each keeps its maker's licence. Inkling 2 Mini also comes with its maker's Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/), which you are asked to accept when you pick it. \
+                 Muse Glimmer 1.5 30B and Muse Glimmer 1.5 30B BF16 also come with their maker's Muse Glimmer Usage Policy (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md), which you are asked to accept when you pick one of them. "
             ),
             "{notice}"
         );
+        // Each model that comes with a policy is named in the sentences
+        // about the terms, and no other is.
+        let (_, terms) = notice.split_once(" Each keeps its maker's licence.").expect("the licence's sentence");
+        let (terms, _) = terms.split_once(" The model you pick leads").expect("what the model leads");
         for model in &native::CATALOGUE {
-            assert_eq!(notice.contains(&format!("{} also comes with", model.label)), model.use_policy.is_some(), "{}", model.id);
+            assert_eq!(terms.contains(model.label), model.use_policy.is_some(), "{}", model.id);
         }
     }
 
@@ -1583,7 +1606,7 @@ mod tests {
                     "Not accepted: inkling-2-mini was not picked, and nothing was changed. Pick another model, or go back to a provider.",
                     "{answer:?}"
                 );
-                assert_eq!(question(&mut resp_rx).await.options.len(), 8, "the model question again");
+                assert_eq!(question(&mut resp_rx).await.options.len(), 10, "the model question again");
                 assert!(!native::terms_settled(inkling, &env.terms()), "{answer:?}");
                 assert_eq!(native::read_settings(&env.settings), Ok(None), "{answer:?}: nothing was asked of embrad");
             }

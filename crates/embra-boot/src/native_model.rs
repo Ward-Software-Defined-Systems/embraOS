@@ -26,6 +26,7 @@
 //!     reviewed=July 15, 2026                terms the model's maker releases it with, as
 //!     at=1764183000                         the catalogue read them; without the record
 //!     by=command                            such a model is not installed, imported or loaded
+//!                                           (Inkling 2 Mini, and Muse Glimmer 1.5 30B's two)
 //! /run/embra/native-model-status            embrad writes, the brain reads
 //!     state=ready
 //!     model=qwen3.5-4b
@@ -137,7 +138,10 @@ pub const SMALLEST_CONTEXT: u32 = 1_024;
 /// at the server's own default, read right at this. For Inkling 2 Mini it
 /// is the most alone: its server reads an image at the image's own size and
 /// scales none up, so a small image is fewer tokens (a screenshot of 1,280
-/// by 800 is 672).
+/// by 800 is 672). For Muse Glimmer 1.5 30B it is the most alone as well:
+/// its projector sizes an image itself (its card allows 4,096 tokens an
+/// image): a screenshot of 1,280 by 800 came to 1,002 tokens under this
+/// ceiling, and a picture of 448 by 448 to 258.
 pub const IMAGE_TOKENS: u32 = 1_024;
 
 /// The name of a model's verification record, in the model's directory.
@@ -213,9 +217,12 @@ pub struct CatalogueFile {
 /// tokens and Inkling 2 Mini's own memory 6 MiB higher, and the lines
 /// stayed as they are. With llama.cpp's build b13494, which the image
 /// builds now, the server's own memory came out 8 to 17 MiB above what it
-/// was with 1.1.1 for each of the seven models at that window, the sizes
-/// the server names when it loads a model (its attention cache, its
-/// recurrent state) were the same, and the lines stayed as they are again.
+/// was with 1.1.1 for each of the seven models measured with both at that
+/// window, the sizes the server names when it loads a model (its attention
+/// cache, its recurrent state) were the same, and the lines stayed as they
+/// are again.
+/// Muse Glimmer 1.5 30B's two files were measured with that build, the
+/// first that reads its image file.
 ///
 /// A model that is a mixture of experts reads, of the part of its file it
 /// reads in place, the experts a token is routed to, so two short answers
@@ -244,6 +251,17 @@ pub struct CatalogueFile {
 /// the table of token embeddings (2,425 MiB, of which a token reads one
 /// row) and the block for drafting (810 MiB, which it does not read). It
 /// was measured with llama.cpp 1.1.1 as the image builds it under glibc.
+///
+/// Muse Glimmer 1.5 30B is a dense model of 52 layers, of which every
+/// fourth attends to the whole prompt and the other 39 to a window of 2,048
+/// tokens. So its window costs little: the server keeps the keys and values
+/// of 13 layers for every token (416 MiB for 32,768 tokens, as it says when
+/// it loads the model) and those of the 39 for the window alone (97.5 MiB
+/// whatever the window). Of Meta's own Q4_K file it copies everything but
+/// the table of token embeddings (721 MiB, a row a token), so the figure is
+/// a little under the file's size at a window of 32,768 tokens. Of the file
+/// at BF16 it copies nothing: its own memory is 691 MiB at that window, and
+/// the rest is the file but its table of token embeddings (2,565 MiB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
     /// In use when the model is loaded with a window of 32,768 tokens,
@@ -262,14 +280,20 @@ pub struct Memory {
     /// (3.66 MiB) and the caches of the layers that attend to a window of
     /// 1,024 tokens: 163.67 MiB for a position past that window, as the
     /// server says when it keeps one. Qwen4 35B-A3B's is its recurrent
-    /// state, 63.09 MiB.
+    /// state, 63.09 MiB. Muse Glimmer 1.5 30B has no recurrent state: a
+    /// position is the caches of its 39 layers that attend to a window of
+    /// 2,048 tokens, 78.02 MiB for a position past that window, as the
+    /// server says when it keeps one (39 KiB a token before it).
     pub checkpoint: u32,
     /// What a prompt the server keeps for later takes for every 1,024
     /// tokens of it: the attention cache of that many tokens (32 MiB with
     /// the eight attention layers of the 4B and the 9B, 64 MiB with the
     /// 27B's sixteen, 32 MiB with the eight passes of Inkling 2 Mini's
     /// layers that attend to the whole prompt, 25 MiB with Qwen4 35B-A3B's
-    /// ten, which keep two heads' keys and values and an index's keys).
+    /// ten, which keep two heads' keys and values and an index's keys, 13
+    /// MiB with the thirteen layers of Muse Glimmer 1.5 30B that attend to
+    /// the whole prompt: a prompt of 3,355 tokens came to 120.66 MiB with
+    /// the 78 of the other layers' window).
     pub state_per_1024: u32,
 }
 
@@ -284,8 +308,9 @@ pub struct UsePolicy {
     /// Where its maker publishes it.
     pub url: &'static str,
     /// The policy's own date ("last updated") as it was read when the
-    /// catalogue took the model. An acceptance is of the policy of that
-    /// date: a release that read a later one asks again.
+    /// catalogue took the model; for a policy that carries no date, the day
+    /// its maker published the text that was read. An acceptance is of the
+    /// policy of that date: a release that read a later one asks again.
     pub reviewed: &'static str,
     /// What the operator is shown before accepting, word for word: one
     /// constant a model, so that a change of wording is one edit.
@@ -311,6 +336,11 @@ pub enum Family {
     /// named. It refuses any other word, and a level beside the switch
     /// turned off.
     Qwen4,
+    /// Thinking has no switch: the model always thinks, at one of the four
+    /// levels of effort its chat template names, the highest when none is
+    /// named, and at the least it still thinks a little. It refuses any
+    /// other word.
+    Glimmer15,
 }
 
 /// A model of the catalogue: two files of one revision of a repository.
@@ -392,6 +422,11 @@ const THINKING_MACHINES: &str = "Thinking Machines Lab";
 /// Prism ML made, and the one model of the catalogue whose family (Qwen3.8's
 /// template) is another maker's.
 const PRISM_ML: &str = "Prism ML";
+/// The maker of Muse Glimmer, as the model is told: the name its own chat
+/// template gives it ("trained by Meta Superintelligence Labs"), so that
+/// the two sentences it reads agree. LICENSE's Schedule A names the
+/// licensor.
+const META: &str = "Meta Superintelligence Labs";
 
 /// What the operator is shown before Inkling 2 Mini is first installed,
 /// imported or loaded on a machine. The wording is the operator's licence
@@ -419,6 +454,41 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
     url: "https://thinkingmachines.ai/model-acceptable-use-policy/",
     reviewed: "July 15, 2026",
     notice: INKLING_2_MINI_NOTICE,
+};
+
+/// What the operator is shown before Muse Glimmer 1.5 30B is first installed,
+/// imported or loaded on a machine, for each of its two files. The
+/// wording is the operator's (2026-12-22) and stays in step with LICENSE,
+/// Schedule A, Section A.4: it is changed there first, and here as it is
+/// given. It names the model's repository and the policy's file: the
+/// policy's own address is longer than a line of a console.
+const MUSE_GLIMMER_1_5_NOTICE: &str = "\
+Muse Glimmer 1.5 30B is a model of Meta Platforms, Inc. It is licensed
+under the Apache License 2.0 and comes with Meta's Muse Glimmer Usage
+Policy, the file USAGE_POLICY.md in the model's repository:
+https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B
+By installing or using it you accept that policy, and you answer for
+anyone you let use it through this machine (LICENSE, Section 5 and
+Schedule A). Meta does not intend the model for anyone under 18.
+
+Known limitations, from its model card: it can give inaccurate, biased
+or objectionable answers and make errors in multi-step reasoning, and
+its safeguards can be weakened by modifying it. Meta recommends a
+person's confirmation before actions that cannot be undone. The
+replicant check does not run while a native model leads.";
+
+/// Meta's policy for Muse Glimmer, as read on 2026-12-22 in the model's
+/// repository at revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`
+/// (`USAGE_POLICY.md`, sha256 `d04f6dc1…81056af`, the same file in the
+/// repository of Meta's GGUF files). The policy carries no date: Meta
+/// published the file with the model on 2026-12-18, the day both
+/// repositories' histories begin with, and that is the date an acceptance
+/// is of.
+const META_GLIMMER_POLICY: UsePolicy = UsePolicy {
+    name: "Muse Glimmer Usage Policy",
+    url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md",
+    reviewed: "December 18, 2026",
+    notice: MUSE_GLIMMER_1_5_NOTICE,
 };
 
 /// The native models: this project's own conversions of their makers'
@@ -509,7 +579,40 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 /// its block for drafting it wrote about half as fast on that processor
 /// (2.2 against 4.4, 38 to 40 % of the drafted tokens accepted), as drafts
 /// have wherever they were measured but once.
-pub const CATALOGUE: [NativeModel; 7] = [
+///
+/// Muse Glimmer 1.5 30B is here twice, as Qwen3.8 27B is (William,
+/// 2026-12-21: "two quants of muse-glimmer-1.5:30b (similar to how we have
+/// two quants for Qwen3.8-27b)"). Its 4-bit entry is no conversion of ours:
+/// Meta trained the model's weights at four bits and publishes them as a
+/// Q4_K file with an image file of its own ("stored losslessly as Q4_K", as
+/// the file says of itself; the image file's weights are Q8_0 and Q4_1),
+/// and the two are copied byte for byte from
+/// `meta-models/Muse-Glimmer-1.5-30B-GGUF` at revision
+/// `916bf4e6737f6e99751310a7d4c569f21da516aa` under Meta's names, beside
+/// its LICENSE and USAGE_POLICY.md (`converted` is false). Its BF16 entry is
+/// our conversion of Meta's full-precision weights
+/// (`meta-models/Muse-Glimmer-1.5-30B` at revision
+/// `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`) with the converter of
+/// llama.cpp's build b13494, the first that writes the model's image file,
+/// and its image file is BF16 for the reason the 27B's is: where a model
+/// at BF16 runs at all, BF16 is multiplied in vector code. The converter
+/// names the tokenizer `llama4` where Meta's own file says `inkling2`; the
+/// two differ in one rule of the server (a word that is a token is taken
+/// whole), and the server gave both files the same tokens on each of
+/// 89,856 lines of text in twenty languages and of code (1.7 million
+/// tokens). Its tensors have the names and shapes of Meta's file, and its
+/// norm weights are the full-precision checkpoint's own, where Meta's file,
+/// made from a checkpoint trained at four bits, differs. llama.cpp 1.1.1
+/// ends at the model's image file ("unknown projector type:
+/// muse-glimmer-1.5", the type both image files declare).
+/// Neither file carries a block for drafting: Meta's drafter is a model of
+/// its own (`dflash-…`), which embrad does not load. The model's own
+/// largest window is 1,048,576 tokens. On an x86 processor with AVX2 the
+/// Q4_K file read a sample of 604 tokens at 14 tokens a second and wrote
+/// 3.4, where the Q4_K_M 27B read 13.2 and wrote 3.1 on the same processor,
+/// and the BF16 file read 4.0 and wrote 1.2. The brain's tool list comes to
+/// about 25,000 tokens in this model's chat template.
+pub const CATALOGUE: [NativeModel; 9] = [
     NativeModel {
         id: "qwen3.5-4b",
         label: "Qwen3.5 4B",
@@ -693,6 +796,58 @@ pub const CATALOGUE: [NativeModel; 7] = [
         memory: Memory { at_32768: 9_311, per_32768: 2_049, images: 626, first_image: 314, checkpoint: 150, state_per_1024: 65 },
         drafts: true,
         converted: false,
+    },
+    NativeModel {
+        id: "muse-glimmer-1.5-30b",
+        label: "Muse Glimmer 1.5 30B",
+        name: "Muse Glimmer 1.5 30B",
+        maker: META,
+        family: Family::Glimmer15,
+        file: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        quantisation: "Q4_K",
+        bytes: 15_686_273_440,
+        sha256: "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+        images: CatalogueFile {
+            file: "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+            bytes: 1_664_293_760,
+            sha256: "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+        },
+        image_tokens: IMAGE_TOKENS,
+        repository: "William-WSDS/Muse-Glimmer-1.5-30B-GGUF",
+        revision: "c684e70b631bacc68d7e43fbe17a924840224312",
+        licence: "Apache-2.0",
+        use_policy: Some(META_GLIMMER_POLICY),
+        default_context: DEFAULT_CONTEXT,
+        largest_context: 1_048_576,
+        memory: Memory { at_32768: 14_941, per_32768: 417, images: 1_599, first_image: 495, checkpoint: 78, state_per_1024: 13 },
+        drafts: false,
+        converted: false,
+    },
+    NativeModel {
+        id: "muse-glimmer-1.5-30b-bf16",
+        label: "Muse Glimmer 1.5 30B BF16",
+        name: "Muse Glimmer 1.5 30B",
+        maker: META,
+        family: Family::Glimmer15,
+        file: "Muse-Glimmer-1.5-30B-BF16.gguf",
+        quantisation: "BF16",
+        bytes: 55_725_521_152,
+        sha256: "73083611e89b1bc0104c01107200b87b0ba7764caeba8f3da842fc677194226e",
+        images: CatalogueFile {
+            file: "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+            bytes: 3_852_786_816,
+            sha256: "44a077021f6f10132d6b3d1d5d2da60474b7177c74ee21c7a6fcfa5856abd790",
+        },
+        image_tokens: IMAGE_TOKENS,
+        repository: "William-WSDS/Muse-Glimmer-1.5-30B-BF16-GGUF",
+        revision: "aa186ce181898b9b13efd6e92ec82242f14f5bbe",
+        licence: "Apache-2.0",
+        use_policy: Some(META_GLIMMER_POLICY),
+        default_context: DEFAULT_CONTEXT,
+        largest_context: 1_048_576,
+        memory: Memory { at_32768: 51_278, per_32768: 416, images: 3_686, first_image: 533, checkpoint: 78, state_per_1024: 13 },
+        drafts: false,
+        converted: true,
     },
 ];
 
@@ -1734,6 +1889,29 @@ mod tests {
         assert_eq!(bonsai.loaded_mib(DEFAULT_CONTEXT, true), 11_986);
         assert_eq!(bonsai.cache_mib(65_536), big.cache_mib(65_536));
         assert_eq!(bonsai.growth_mib(DEFAULT_CONTEXT, true), 32 * 150 + 9_111 + 314);
+        // Muse Glimmer 1.5 30B, a dense model of which 13 layers in 52 keep
+        // every token: Meta's Q4_K file, measured in use: 14,941, 15,358 and
+        // 16,193 MiB, and 16,957 with its image file at the default window.
+        // A position it keeps is the caches of the 39 layers that attend to
+        // a window of 2,048 tokens (78.02 MiB), and a kept prompt 13 MiB for
+        // every 1,024 tokens.
+        let glimmer = by_id("muse-glimmer-1.5-30b").unwrap();
+        assert_eq!([32_768, 65_536, 131_072].map(|window| glimmer.loaded_mib(window, false)), [14_941, 15_358, 16_192]);
+        assert_eq!(glimmer.loaded_mib(DEFAULT_CONTEXT, true), 16_957);
+        assert_eq!(glimmer.cache_mib(65_536), 79 + 32 * 78 + 64 * 13);
+        assert_eq!(glimmer.cache_mib(65_536), 3_407);
+        assert_eq!(glimmer.growth_mib(DEFAULT_CONTEXT, true), 32 * 78 + 3_407 + 495);
+        // The same model at BF16, of which the server copies nothing:
+        // measured in use 51,278 and 51,694 MiB, and 55,380 with its image
+        // file at the default window. What it keeps of a prompt is the
+        // other file's.
+        let glimmer_bf16 = by_id("muse-glimmer-1.5-30b-bf16").unwrap();
+        assert_eq!([32_768, 65_536].map(|window| glimmer_bf16.loaded_mib(window, false)), [51_278, 51_694]);
+        assert_eq!(glimmer_bf16.loaded_mib(DEFAULT_CONTEXT, true), 55_380);
+        assert_eq!(glimmer_bf16.cache_mib(65_536), glimmer.cache_mib(65_536));
+        // Its largest window, 1,048,576 tokens, takes 12,927 MiB more than
+        // one of 32,768: thirty-one times the 417 of the line.
+        assert_eq!(glimmer.loaded_mib(1_048_576, false) - glimmer.loaded_mib(32_768, false), 12_927);
         for model in &CATALOGUE {
             // A model takes more than its file, since the server copies the
             // larger part of the weights; Ternary Bonsai 2.5 27B, of whose
@@ -1746,12 +1924,21 @@ mod tests {
             // where it lies, all of it but its table of token embeddings
             // (2,425 MiB for the 27B, a row a token) and its block for
             // drafting (810 MiB, not read).
+            // Muse Glimmer 1.5 30B takes less than either of its files: its
+            // caches at that window are small (514 MiB), and the server
+            // reads its table of token embeddings where it lies, a row a
+            // token (721 MiB of the Q4_K file, 2,565 MiB of the BF16 one).
             let file = model.bytes / (1024 * 1024);
             let takes = u64::from(model.memory.at_32768);
-            if model.family == Family::Qwen4 {
-                assert!(file - 13_428 < takes && takes < file, "{}: less than its file, by less than its table", model.id);
-            } else if model.quantisation == "BF16" {
-                assert!(file - 2_425 - 810 < takes && takes < file, "{}: less than its file, by less than what it does not read", model.id);
+            let unread = match (model.family, model.quantisation) {
+                (Family::Qwen4, _) => 13_428,
+                (Family::Glimmer15, "BF16") => 2_565,
+                (Family::Glimmer15, _) => 721,
+                (_, "BF16") => 2_425 + 810,
+                _ => 0,
+            };
+            if unread > 0 {
+                assert!(file - unread < takes && takes < file, "{}: less than its file, by less than what it does not read", model.id);
             } else {
                 assert!(takes > file, "{}: more than its file", model.id);
             }
@@ -1771,7 +1958,8 @@ mod tests {
         assert_eq!(sizes.len(), CATALOGUE.len() * 2, "two files of the catalogue have one size");
     }
 
-    /// Qwen3.8 27B is in the catalogue twice, at Q4_K_M and at BF16. Two
+    /// Qwen3.8 27B is in the catalogue twice, at Q4_K_M and at BF16, and Muse
+    /// Glimmer 1.5 30B at Q4_K and at BF16. Two
     /// entries of one model differ in their files and in what follows from
     /// them (the label the operator reads, the repository, the memory), and
     /// in nothing the model is: its name, its maker, its family, its windows,
@@ -1785,7 +1973,10 @@ mod tests {
         assert_eq!(labels.len(), CATALOGUE.len(), "two entries have one label");
         let pairs: Vec<(&NativeModel, &NativeModel)> =
             CATALOGUE.iter().flat_map(|a| CATALOGUE.iter().map(move |b| (a, b))).filter(|(a, b)| a.id < b.id && a.name == b.name).collect();
-        assert_eq!(pairs.iter().map(|(a, b)| (a.id, b.id)).collect::<Vec<_>>(), [("qwen3.8-27b", "qwen3.8-27b-bf16")]);
+        assert_eq!(
+            pairs.iter().map(|(a, b)| (a.id, b.id)).collect::<Vec<_>>(),
+            [("qwen3.8-27b", "qwen3.8-27b-bf16"), ("muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16")]
+        );
         for (a, b) in pairs {
             let model = |m: &NativeModel| (m.maker, m.family, m.licence, m.use_policy, m.default_context, m.largest_context, m.image_tokens, m.drafts);
             assert_eq!(model(a), model(b), "{} and {}", a.id, b.id);
@@ -1799,7 +1990,10 @@ mod tests {
     #[test]
     fn the_catalogue_pins_two_files_of_one_revision_per_model() {
         let ids: Vec<&str> = CATALOGUE.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
+        assert_eq!(
+            ids,
+            ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"]
+        );
         for model in &CATALOGUE {
             assert_eq!(by_id(model.id), Some(model));
             // The id is a directory's name and the name the server answers to.
@@ -1824,6 +2018,7 @@ mod tests {
                 _ if model.name.starts_with("Ternary Bonsai") => "Prism ML",
                 Family::Qwen35 | Family::Qwen38 | Family::Qwen4 => "Alibaba's Qwen family",
                 Family::Inkling2 => "Thinking Machines Lab",
+                Family::Glimmer15 => "Meta Superintelligence Labs",
             };
             assert_eq!(model.maker, maker);
             // Our own conversion, in a repository of its own, and each file
@@ -1843,9 +2038,12 @@ mod tests {
                 );
             } else {
                 // The maker's own files, under the maker's names: each
-                // begins with the model's name and says its format.
-                let quantisation = format!("{name}-{}", model.quantisation);
-                assert!(model.file.starts_with(&quantisation) && model.images.file.starts_with(&format!("{name}-mmproj-")), "{}", model.id);
+                // carries the model's name, the model file begins with it
+                // and says its format, and the image file says what it is
+                // (Prism ML's `<name>-mmproj-Q8_0.gguf`, Meta's
+                // `mmproj-<name>-INT4.gguf`).
+                assert!(model.file.starts_with(&format!("{name}-")) && model.file.contains(&format!("-{}", model.quantisation)), "{}", model.id);
+                assert!(model.images.file.contains(&name) && model.images.file.contains("mmproj"), "{}", model.id);
             }
             // Its image file: another file of the same revision, with a name
             // and a size of its own, so that a size alone says which of the
@@ -1863,11 +2061,20 @@ mod tests {
             );
             assert_eq!(model.image_tokens, IMAGE_TOKENS);
         }
-        assert_eq!(CATALOGUE.map(|m| m.bytes), [2_815_884_544, 5_831_992_608, 17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936, 7_912_178_944]);
-        assert_eq!(CATALOGUE.map(|m| m.images.bytes), [672_423_488, 918_165_952, 927_607_008, 931_145_952, 639_348_512, 899_283_168, 629_246_976]);
-        assert_eq!(CATALOGUE.map(|m| m.family), [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4, Family::Qwen38]);
+        assert_eq!(
+            CATALOGUE.map(|m| m.bytes),
+            [2_815_884_544, 5_831_992_608, 17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936, 7_912_178_944, 15_686_273_440, 55_725_521_152]
+        );
+        assert_eq!(
+            CATALOGUE.map(|m| m.images.bytes),
+            [672_423_488, 918_165_952, 927_607_008, 931_145_952, 639_348_512, 899_283_168, 629_246_976, 1_664_293_760, 3_852_786_816]
+        );
+        assert_eq!(
+            CATALOGUE.map(|m| m.family),
+            [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4, Family::Qwen38, Family::Glimmer15, Family::Glimmer15]
+        );
         // The window each was trained for, as its own configuration gives it.
-        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 262_144, 1_048_576, 1_048_576, 262_144]);
+        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 262_144, 1_048_576, 1_048_576, 262_144, 1_048_576, 1_048_576]);
         // No two files of the catalogue have one size: an upload that names
         // no model is told apart by its size as well.
         let mut sizes: Vec<u64> = CATALOGUE.iter().flat_map(|m| Part::ALL.map(|part| m.part(part).bytes)).collect();
@@ -2472,12 +2679,24 @@ mod tests {
     }
 
     /// What a model's terms are, in the catalogue: the Qwen models come with
-    /// their licence alone, Inkling 2 Mini with its maker's policy. The
+    /// their licence alone, Inkling 2 Mini and Muse Glimmer 1.5 30B each with
+    /// its maker's policy. The
     /// notice is what a console shows: plain text of the installer's width,
     /// naming the policy's address, the maker and where the licence passes
-    /// the terms on.
+    /// the terms on. Meta's policy is a file of the model's repository whose
+    /// address is longer than that width: its notice names the repository
+    /// and the file.
     #[test]
     fn a_policy_on_a_models_use_is_named_with_its_licence_and_its_notice_fits_a_console() {
+        let fits = |policy: &UsePolicy, must: &[&str]| {
+            assert!(terms_value_ok(policy.name) && terms_value_ok(policy.reviewed), "both go into a record's line");
+            let notice = policy.notice;
+            assert!(notice.is_ascii() && notice.lines().all(|line| line.len() <= 74 && line.trim_end() == line), "{notice}");
+            assert!(!notice.starts_with('\n') && !notice.ends_with('\n'));
+            for must in must.iter().chain(&["Apache License 2.0", "LICENSE, Section 5 and", "Schedule A", "Known limitations"]) {
+                assert!(notice.contains(must), "{must}: {notice}");
+            }
+        };
         for model in &CATALOGUE {
             match (model.family, model.use_policy) {
                 (Family::Qwen35 | Family::Qwen38 | Family::Qwen4, None) => assert_eq!(model.licence_words(), "Apache-2.0"),
@@ -2485,23 +2704,52 @@ mod tests {
                     assert_eq!(model.licence_words(), "Apache-2.0, with its maker's Model Acceptable Use Policy");
                     assert_eq!((policy.name, policy.reviewed), ("Model Acceptable Use Policy", "July 15, 2026"));
                     assert_eq!(policy.url, "https://thinkingmachines.ai/model-acceptable-use-policy/");
-                    assert!(terms_value_ok(policy.name) && terms_value_ok(policy.reviewed), "both go into a record's line");
-                    let notice = policy.notice;
-                    assert!(notice.is_ascii() && notice.lines().all(|line| line.len() <= 74 && line.trim_end() == line), "{notice}");
-                    assert!(!notice.starts_with('\n') && !notice.ends_with('\n'));
-                    for must in [policy.url, model.label, "Thinking Machines Lab, Inc.", "Apache License 2.0", "LICENSE, Section 5 and", "Schedule A", "Known limitations"] {
-                        assert!(notice.contains(must), "{must}: {notice}");
-                    }
+                    fits(&policy, &[policy.url, model.label, "Thinking Machines Lab, Inc."]);
+                }
+                (Family::Glimmer15, Some(policy)) => {
+                    assert_eq!(model.licence_words(), "Apache-2.0, with its maker's Muse Glimmer Usage Policy");
+                    assert_eq!((policy.name, policy.reviewed), ("Muse Glimmer Usage Policy", "December 18, 2026"));
+                    assert_eq!(policy.url, "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md");
+                    assert!(policy.url.len() > 74, "longer than a line of the notice");
+                    let (repository, file) = policy.url.split_once("/blob/main/").unwrap();
+                    // The notice is one for the model's two files: it names
+                    // the model, which both labels begin with.
+                    fits(&policy, &[repository, file, model.name, "Meta Platforms, Inc.", "under 18"]);
+                    assert!(model.label.starts_with(model.name));
                 }
                 (family, policy) => panic!("{}: {family:?} with {policy:?}", model.id),
             }
         }
+        // One policy, and one notice, for the two files of one model.
+        assert_eq!(by_id("muse-glimmer-1.5-30b").unwrap().use_policy, by_id("muse-glimmer-1.5-30b-bf16").unwrap().use_policy);
+    }
+
+    /// Two files of one model are two entries, and an acceptance is an
+    /// entry's: the record is named after the entry, so the operator who
+    /// accepted Meta's policy for one file of Muse Glimmer 1.5 30B is asked
+    /// again before the other is first installed.
+    #[test]
+    fn an_acceptance_is_of_one_entry_and_two_files_of_one_model_are_asked_for_each() {
+        let state = crate::net::tests::scratch("native-terms-two-files");
+        let terms = terms_dir(&state.join("native-model").join("settings"));
+        let (glimmer, bf16) = (by_id("muse-glimmer-1.5-30b").unwrap(), by_id("muse-glimmer-1.5-30b-bf16").unwrap());
+        assert_eq!(
+            terms_open_words(bf16).as_deref(),
+            Some("muse-glimmer-1.5-30b-bf16 comes with its maker's Muse Glimmer Usage Policy, which is not accepted on this machine: /native terms muse-glimmer-1.5-30b-bf16 shows it, and /native accept muse-glimmer-1.5-30b-bf16 accepts it")
+        );
+        let accepted = accept_terms(glimmer, &terms, 1_766_400_000, "command").unwrap().unwrap();
+        assert_eq!(accepted.to_text(), "policy=Muse Glimmer Usage Policy\nreviewed=December 18, 2026\nat=1766400000\nby=command\n");
+        assert!(terms_settled(glimmer, &terms) && !terms_settled(bf16, &terms));
+        assert_eq!(terms_of(bf16, &terms), Terms::Open(NO_ACCEPTANCE.to_string()));
+        accept_terms(bf16, &terms, 1_766_400_060, "question").unwrap().unwrap();
+        assert!(terms_settled(glimmer, &terms) && terms_settled(bf16, &terms));
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     /// Which files carry a block for drafting, as each file's own metadata
     /// says (`nextn_predict_layers` 1 in the five Qwen files and in Ternary
-    /// Bonsai 2.5 27B's, the key absent from Inkling 2 Mini's; read with
-    /// llama.cpp's gguf-py). The
+    /// Bonsai 2.5 27B's, the key absent from Inkling 2 Mini's and from Muse
+    /// Glimmer 1.5 30B's two; read with llama.cpp's gguf-py). The
     /// model server is given the draft's argument for these and for no
     /// other: it ends at its start when asked to draft with a file that
     /// has no such block.
@@ -2510,6 +2758,7 @@ mod tests {
         let drafting: Vec<&str> = CATALOGUE.iter().filter(|model| model.drafts).map(|model| model.id).collect();
         assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
         assert!(!by_id("inkling-2-mini").unwrap().drafts);
+        assert!(!by_id("muse-glimmer-1.5-30b").unwrap().drafts && !by_id("muse-glimmer-1.5-30b-bf16").unwrap().drafts);
     }
 
     /// LICENSE, Schedule A, lists the native models a release may offer, and

@@ -605,6 +605,16 @@ mod tests {
         }
         assert_eq!(level_of(Family::Qwen4, Some("xhigh"), false), None, "a call that does not think has no level");
         assert_eq!((dialect(Family::Qwen4).off, dialect(Family::Qwen4).least), ("off", None));
+        // The fifth family has no switch either: its four levels, and a call
+        // that does not think is asked for the least of them.
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(level_of(Family::Glimmer15, Some(level), true), Some(level));
+        }
+        for no_level in [None, Some("minimal"), Some("max"), Some("none"), Some("off")] {
+            assert_eq!(level_of(Family::Glimmer15, no_level, true), None, "{no_level:?}");
+        }
+        assert_eq!(level_of(Family::Glimmer15, Some("high"), false), None, "a call that does not think has no level");
+        assert_eq!((dialect(Family::Glimmer15).off, dialect(Family::Glimmer15).least), ("off", Some("low")));
     }
 
     /// A PNG of one colour, as a file a call can name.

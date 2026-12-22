@@ -24,7 +24,7 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 - [OPERATIONS/TOOL-REFERENCE.md](OPERATIONS/TOOL-REFERENCE.md) — All 127 built-in tools by category, plus workspace/GitHub/SSH safety notes.
 - [OPERATIONS/LOCAL-AI-GATEWAY.md](OPERATIONS/LOCAL-AI-GATEWAY.md) — Routing every provider through WSDS Local AI Gateway with `/local-ai-gateway`: what goes through, what stays direct, what the gateway records and blocks; under evaluation as the companion of embraOS.
 - [OPERATIONS/EPOCH-SWARM.md](OPERATIONS/EPOCH-SWARM.md) — embraOS-Epoch-Swarm (experimental): several instances on one network working toward one goal for the life of an epoch. What an epoch is and needs, forming one, the swarm page, the work and its messages, who may join (pairing, the soul's judgment of the charter, one build), a leader that is gone, pausing, leaving and ending, the epoch's ledger, what is kept and where, a machine whose swarm directory was lost, a machine that starts on another build, the swarm service.
-- [OPERATIONS/NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) — Native models (experimental): a model that runs on the machine itself. The six models and what they need, a model's files, the terms a model comes with and their acceptance, `/native`, a native model as the provider, the `native_ask` tool, the model server.
+- [OPERATIONS/NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) — Native models (experimental): a model that runs on the machine itself. The seven models and what they need, a model's files, the terms a model comes with and their acceptance, `/native`, a native model as the provider, the `native_ask` tool, the model server.
 
 ## Local models — `LOCAL-MODELS/`
 
