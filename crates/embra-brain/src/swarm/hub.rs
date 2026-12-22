@@ -338,6 +338,11 @@ impl Hub {
         if inner.view.as_ref().is_some_and(|view| matches!(view.phase, wire::Phase::Idle | wire::Phase::Forming | wire::Phase::Invited | wire::Phase::Ended)) {
             inner.last_place = None;
             inner.paused_here = false;
+            // Nor does the count of its swarm turns' failed calls outlive
+            // the epoch: left standing, a brain that failed twice at the
+            // end of one epoch said itself unable from the first moment of
+            // the next, and its lead passed before a turn of its own ran.
+            inner.failed_calls = 0;
         }
         // What was handed over is its epoch's work. Once the service says
         // that the epoch is over, what arrived and never ran is nobody's
@@ -2117,6 +2122,32 @@ mod tests {
         assert!(hub.not_answering());
         hub.call_ended(false);
         assert!(!hub.not_answering(), "a call that completes answers again");
+    }
+
+    /// The count is an epoch's: the calls that failed in one that is over
+    /// say nothing of the next, whose leader was otherwise unable from its
+    /// first moment and lost the lead before a swarm turn of its own ran.
+    #[test]
+    fn the_calls_that_failed_in_one_epoch_say_nothing_of_the_next() {
+        for phase in [wire::Phase::Ended, wire::Phase::Idle, wire::Phase::Forming, wire::Phase::Invited] {
+            let (hub, _link) = hub_in_epoch(1);
+            hub.call_ended(true);
+            hub.call_ended(true);
+            assert!(hub.not_answering(), "two in a row, in the epoch");
+            let mut said = running(1);
+            said.seq = 40;
+            said.phase = phase as i32;
+            hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
+            assert!(!hub.not_answering(), "{phase:?}: the epoch is over, and its count with it");
+        }
+        // While the epoch goes on the count stands, whatever the service says again.
+        let (hub, _link) = hub_in_epoch(1);
+        hub.call_ended(true);
+        hub.call_ended(true);
+        let mut said = running(1);
+        said.seq = 41;
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
+        assert!(hub.not_answering(), "a snapshot of the running epoch clears nothing");
     }
 
     /// Whom an old message asked is read inside the wait's own deadline: a
