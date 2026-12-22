@@ -349,7 +349,9 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     if canonical.starts_with(embra_boot::swarm::LEDGER_FILES_DIR) {
         return Some("the ledger's database's keys");
     }
-    if canonical == Path::new("/embra/workspace/.ssh/id_ed25519") {
+    // The key by either of its names: the workspace is DATA's `workspace`
+    // directory, bound at its own path, and a real path crosses no mount.
+    if by_its_workspace_name(canonical).as_ref() == Path::new("/embra/workspace/.ssh/id_ed25519") {
         return Some("the workspace SSH key");
     }
     // The supplicant's configuration as embrad renders it: the stored
@@ -383,6 +385,22 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
 // `pub(crate)`: every writer's canonical check (`jail::real`) and
 // file_patch's re-verification run against this root.
 pub(crate) const WORKSPACE_ROOT: &str = "/embra/workspace";
+
+/// Where the workspace's files are on DATA: embrad binds this directory at
+/// [`WORKSPACE_ROOT`] (`embrad/src/mount.rs`), so a file of the workspace
+/// has two names, and `canonicalize` resolves links, not mounts. The
+/// writers take the workspace's own name alone; a reader that refuses a
+/// file of the workspace refuses it by both.
+const WORKSPACE_ON_DATA: &str = "/embra/data/workspace";
+
+/// A path by its name under the workspace, where it names a file of
+/// DATA's `workspace` directory; any other path as it is.
+fn by_its_workspace_name(canonical: &Path) -> std::borrow::Cow<'_, Path> {
+    match canonical.strip_prefix(WORKSPACE_ON_DATA) {
+        Ok(rest) => std::borrow::Cow::Owned(Path::new(WORKSPACE_ROOT).join(rest)),
+        Err(_) => std::borrow::Cow::Borrowed(canonical),
+    }
+}
 
 /// Resolve a workspace-scoped tool path: the lexical half of the jail
 /// (`jail::lexical` under `WORKSPACE_ROOT`). Accepts either an absolute
@@ -659,6 +677,19 @@ mod tests {
 mod read_tests {
     use super::*;
 
+    /// The workspace's other name is the directory embrad binds: the two
+    /// constants are the two paths of that mount, and a path under the one
+    /// is read by its name under the other.
+    #[test]
+    fn the_workspaces_name_on_data_is_the_directory_embrad_binds() {
+        let mount = include_str!("../../../embrad/src/mount.rs");
+        assert!(mount.contains(&format!("let workspace_data = \"{WORKSPACE_ON_DATA}\";")), "embrad binds another directory");
+        assert!(mount.contains(&format!("let workspace_mount = \"{WORKSPACE_ROOT}\";")), "embrad binds it at another path");
+        assert_eq!(by_its_workspace_name(Path::new("/embra/data/workspace/a/b")).as_ref(), Path::new("/embra/workspace/a/b"));
+        assert_eq!(by_its_workspace_name(Path::new("/embra/data/workspacex/a")).as_ref(), Path::new("/embra/data/workspacex/a"));
+        assert_eq!(by_its_workspace_name(Path::new("/embra/workspace/a")).as_ref(), Path::new("/embra/workspace/a"));
+    }
+
     #[test]
     fn the_readers_refuse_the_state_partition_the_database_and_proc() {
         for (path, reason) in [
@@ -689,6 +720,8 @@ mod read_tests {
             ("/run/embra/ledger/api.key", "the ledger's database's keys"),
             ("/run/embra/ledger/server.key", "the ledger's database's keys"),
             ("/embra/workspace/.ssh/id_ed25519", "the workspace SSH key"),
+            // The same file by its name on DATA: the workspace is a bind mount.
+            ("/embra/data/workspace/.ssh/id_ed25519", "the workspace SSH key"),
             ("/embra/state/network/wifi", "the operator's STATE partition"),
             ("/embra/state/web-console", "the operator's STATE partition"),
             ("/embra/state/web-console/token", "the operator's STATE partition"),
@@ -709,6 +742,9 @@ mod read_tests {
             "/embra/workspace/notes.txt",
             "/embra/workspace/.ssh/id_ed25519.pub",
             "/embra/workspace/.ssh",
+            "/embra/data/workspace/.ssh/id_ed25519.pub",
+            "/embra/data/workspace/notes.txt",
+            "/embra/data/workspace",
             "/embra/data/other",
             "/embra/state/ca-certificates/internal.crt",
             "/embra/state/seed-knowledge/pack.json",
