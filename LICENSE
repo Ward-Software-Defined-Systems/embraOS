@@ -658,6 +658,7 @@ A.2 MODELS AND WHERE THEIR TERMS ARE FOUND
    A release of the Software may offer some or all of the models below.
 
    Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, and Qwen4 35B-A3B
+   Licensor:    Alibaba Cloud
    Source:      Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B, Qwen/Qwen3.8-27B, and
                 Qwen/Qwen4-35B-A3B on huggingface.co
    License:     Apache License, Version 2.0
