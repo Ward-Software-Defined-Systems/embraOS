@@ -718,6 +718,45 @@ mod native_loop_tests {
         assert_eq!(display_model_for("native", &cfg), "native");
     }
 
+    /// The word `/effort` stores for a native model is its family's own,
+    /// and the turn it leads is built with that word: the switch of the
+    /// families that have one, Inkling 2 Mini's least and its lowest
+    /// level. None of the three is one of the five levels the other
+    /// providers take, and read against those they were dropped: the model
+    /// thought on while `/effort` and `/native` said it did not.
+    #[test]
+    fn a_native_models_own_word_reaches_the_turn_it_leads() {
+        use crate::provider::openai_compat::native::{thinking, Thinks};
+        for (model, word, thinks) in [
+            ("qwen3.5-4b", "low", Thinks::Off),
+            ("qwen3.8-27b", "off", Thinks::Off),
+            ("qwen3.8-27b-bf16", "off", Thinks::Off),
+            ("bonsai-2.5-27b", "off", Thinks::Off),
+            ("qwen4-35b-a3b", "off", Thinks::Off),
+            ("inkling-2-mini", "none", Thinks::Off),
+            ("inkling-2-mini", "minimal", Thinks::On(Some("minimal"))),
+            ("qwen3.8-27b", "medium", Thinks::On(Some("medium"))),
+            ("qwen4-35b-a3b", "xhigh", Thinks::On(Some("xhigh"))),
+        ] {
+            let mut cfg = empty_config();
+            cfg.api_provider = "native".to_string();
+            cfg.openai_compat.native_model = model.to_string();
+            set_effort_field(&mut cfg, ProviderKind::Native, Some(word.to_string()));
+            let resolved = resolve_provider_effort(ProviderKind::Native, &cfg);
+            assert_eq!(resolved.as_deref(), Some(word), "{model}: the word as it was stored");
+            let family = embra_boot::native_model::by_id(model).expect("a model of the catalogue").family;
+            assert_eq!(thinking(family, resolved.as_deref()), thinks, "{model} at {word}");
+        }
+        // Nothing stored is nothing sent: the model's own level.
+        let mut cfg = empty_config();
+        cfg.openai_compat.native_model = "qwen3.8-27b".to_string();
+        assert_eq!(resolve_provider_effort(ProviderKind::Native, &cfg), None);
+        // The other presets keep the five levels: a word that is none of them is not sent.
+        assert_eq!(resolve_native_effort_inner(None, Some("  OFF ")).as_deref(), Some("off"));
+        assert_eq!(resolve_native_effort_inner(Some(""), Some("none")).as_deref(), Some("none"));
+        assert_eq!(resolve_optional_effort_inner(None, Some("off")), None);
+    }
+
     #[test]
     fn a_switch_never_carries_a_level_and_says_what_the_new_model_runs_at() {
         use crate::provider::openai_compat::OpenAiCompatPreset::Ollama;

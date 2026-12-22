@@ -2021,8 +2021,11 @@ pub(super) fn resolve_anthropic_effort_inner(env: Option<&str>, cfg_field: Optio
 /// before the knob existed. Precedence env (`EMBRA_GEMINI_EFFORT`, or a
 /// preset's `effort_env_var`: `EMBRA_OLLAMA_EFFORT`, `EMBRA_LM_STUDIO_EFFORT`,
 /// `EMBRA_NATIVE_EFFORT`; dev-only: embrad plumbs none of them) > config;
-/// invalid values fall through.
+/// invalid values fall through. A native model's word is the exception:
+/// it is its family's own and is handed on as it was stored
+/// (`resolve_native_effort_inner`).
 pub(super) fn resolve_provider_effort(kind: ProviderKind, cfg: &config::SystemConfig) -> Option<String> {
+    use crate::provider::openai_compat::OpenAiCompatPreset;
     let (env_name, cfg_field) = match kind.wire() {
         Wire::Anthropic => return Some(resolve_anthropic_effort(cfg)),
         Wire::OpenAi => {
@@ -2033,10 +2036,26 @@ pub(super) fn resolve_provider_effort(kind: ProviderKind, cfg: &config::SystemCo
             );
         }
         Wire::Gemini => ("EMBRA_GEMINI_EFFORT", cfg.gemini_effort.as_deref()),
+        Wire::OpenAiCompat(OpenAiCompatPreset::Native) => {
+            let env_override = std::env::var(OpenAiCompatPreset::Native.effort_env_var()).ok();
+            return resolve_native_effort_inner(env_override.as_deref(), cfg.openai_compat.effort_for_preset(OpenAiCompatPreset::Native));
+        }
         Wire::OpenAiCompat(preset) => (preset.effort_env_var(), cfg.openai_compat.effort_for_preset(preset)),
     };
     let env_override = std::env::var(env_name).ok();
     resolve_optional_effort_inner(env_override.as_deref(), cfg_field)
+}
+
+/// A native model's `/effort` word, as it was stored. It is the word of
+/// the model's own family: the switch (`off`), a level of its chat
+/// template (`minimal` among Inkling 2 Mini's), the least level of a
+/// family that has no switch (`none`). `native::shape` reads it against
+/// the family, and a word it does not know leaves the model at its own
+/// level. Read against the five levels of the other providers, `off`,
+/// `none` and `minimal` were dropped, and a session the model led thought
+/// on while `/effort` said it did not.
+pub(super) fn resolve_native_effort_inner(env: Option<&str>, cfg_field: Option<&str>) -> Option<String> {
+    [env, cfg_field].into_iter().flatten().map(|word| word.trim().to_ascii_lowercase()).find(|word| !word.is_empty())
 }
 
 pub(super) fn resolve_optional_effort_inner(env: Option<&str>, cfg_field: Option<&str>) -> Option<String> {
