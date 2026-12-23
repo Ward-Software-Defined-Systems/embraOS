@@ -142,7 +142,7 @@ The server logs its default at startup as `vram-based default context`; on the x
 
 ### When a session outgrows the context length
 
-Every turn replays the whole session: the system prompt, the history, the turn's attachments and, within the turn, every tool result. Nothing is trimmed on the brain's side, and no `num_ctx` is sent; the server's context length is the one limit. At that limit a server either refuses the request, and the brain says so, or trims it, and nobody is told.
+Every turn replays the whole session: the system prompt, the history with each earlier turn's tool calls and their results, the turn's attachments and the turn's own tool results. A session so grows by what its tools return. Nothing is trimmed on the brain's side, and no `num_ctx` is sent; the server's context length is the one limit. At that limit a server either refuses the request, and the brain says so, or trims it, and nobody is told.
 
 | Server | At the limit | What the operator sees |
 |---|---|---|
@@ -249,4 +249,4 @@ See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
 
 ---
 
-*Last updated: 2026-12-22.*
+*Last updated: 2026-12-23.*

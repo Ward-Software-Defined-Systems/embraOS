@@ -843,8 +843,10 @@ async fn run_request(
             // Build neutral-IR message history. Persistence is role+String
             // (+ optional attachment refs): text maps to `Block::Text`,
             // user-turn attachments reload from the MEDIA store under the
-            // inline-replay ceiling (`media::replay`). Thinking signatures
-            // were never persisted so cross-turn replay is out of scope.
+            // inline-replay ceiling (`media::replay`), and a turn that ran
+            // tools reads back as its steps (`sessions::steps`). Thinking
+            // signatures were never persisted so cross-turn replay is out
+            // of scope.
             // Within a single turn, the loop pushes the assistant turn's
             // full content (including any ProviderOpaque thinking blocks)
             // verbatim between iterations — the API requires this.
@@ -962,6 +964,10 @@ async fn run_request(
                 Some(messages) => messages,
                 None => crate::sessions::model_view::fold_stopped_turns(api_messages),
             };
+            // Where this turn's own messages begin: every model call and
+            // every tool answer pushed from here on is the turn's, and what
+            // it is saved with when it ran tools (`sessions::steps`).
+            let turn_begins = api_messages.len();
 
             // The turn goes on record before its first model call: the
             // operator's message, on the session's meta document
@@ -1789,10 +1795,12 @@ async fn run_request(
             // fields added since: the operator's message as the consoles read
             // it, with what the model was sent in its place (`Message::sent`:
             // the context around the words, a wrapper, a swarm turn's block),
-            // which every later turn reads it as; and the concatenated text of
-            // the reply. Thinking signatures and tool_use/tool_result blocks
-            // are not persisted: tool results are dropped (they reconstruct
-            // on re-runs if the user asks again).
+            // which every later turn reads it as; the concatenated text of
+            // the reply, which every reader but the model reads; and, for a
+            // turn that ran tools, its steps as they were sent
+            // (`Message::steps`), which the model reads it as. A provider's
+            // own state of a call (a thinking block, a signature) is not
+            // persisted.
             if cut && is_briefing {
                 info!(
                     target: "sessions",
@@ -1813,10 +1821,32 @@ async fn run_request(
                 // time only once the turn is on record. A turn whose first
                 // call failed showed the model nothing of it: the watermark
                 // stays, and the next turn carries the same events.
+                // A turn that ran tools is saved with its steps, as its
+                // requests carried them: each model call, each tool answer,
+                // each call's reasoning with it for a model that is sent
+                // reasoning back. Only a turn that ran to its end: one the
+                // operator stopped or a failed call cut is saved as its
+                // text and its marker, as before, and tells the next turn
+                // of its tool calls in the note it carries
+                // (`sessions::interrupted`). The last call's text, where
+                // the model wrote none, is what the OS said in its place,
+                // or the names of the tools.
+                let steps = ran_to_its_end(&current_turn)
+                    .then(|| api_messages.get(turn_begins..))
+                    .flatten()
+                    .and_then(|own| {
+                        let closing = if the_models_own.is_some() { last_response_text.clone() } else { render_tool_only_placeholder(&tool_names_in_turn) };
+                        // A call's arguments as every record of a call
+                        // carries them: no credential the model passed and
+                        // no stored secret is saved with the turn.
+                        let secrets = crate::secrets::collect(Some(&loaded_config));
+                        crate::sessions::steps::of_turn(own, keeps_reasoning, &closing, &|args| crate::tool_calls::arguments_for_record(args, &secrets))
+                    });
                 let turn = [
                     Message::user_with_attachments(&msg.content, turn_refs.clone()).with_sent(sent.clone()),
                     Message::assistant_with_attachments(&final_text, turn_assistant_refs.clone())
-                        .with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),
+                        .with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments))
+                        .with_steps(steps),
                 ];
                 // A swarm turn was shown no events, and moves no watermark:
                 // the operator's next turn in this session carries them.
@@ -2573,8 +2603,14 @@ pub(super) fn turn_reasoning(turn: &AssistantTurn) -> String {
 /// failed call cut is stored without: what it reasoned is no part of a
 /// conversation the model goes on from.
 pub(super) fn kept_reasoning(keeps: bool, last: &AssistantTurn, calls: &TranscriptSegments) -> Option<String> {
-    let ran_to_its_end = !matches!(last.outcome, TurnOutcome::EarlyStop(_) | TurnOutcome::Pause);
-    (keeps && ran_to_its_end).then(|| calls.joined()).filter(|reasoning| !reasoning.is_empty())
+    (keeps && ran_to_its_end(last)).then(|| calls.joined()).filter(|reasoning| !reasoning.is_empty())
+}
+
+/// A turn the model ended itself: not one the operator stopped, a failed
+/// call cut, or the provider ended early. Such a turn is what the model
+/// goes on from, and is saved with its reasoning and its tool steps.
+pub(super) fn ran_to_its_end(last: &AssistantTurn) -> bool {
+    !matches!(last.outcome, TurnOutcome::EarlyStop(_) | TurnOutcome::Pause)
 }
 
 pub(super) fn turn_text(turn: &AssistantTurn) -> String {

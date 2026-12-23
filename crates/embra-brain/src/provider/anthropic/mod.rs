@@ -409,57 +409,70 @@ impl LlmProvider for AnthropicProvider {
 }
 
 /// Stamp `cache_control: ephemeral` on the newest message's last text
-/// block (its last block where it has no text, never an empty text).
+/// block (its last block where it has no text, never an empty text), and
+/// on the last text block of the operator's message before it.
 /// Anthropic writes a cache entry at a breakpoint and at no earlier
 /// position, and a request's lookback finds the entry the request before
-/// wrote at its own breakpoint, up to 20 blocks back. A turn is kept as it
-/// was sent (`brain::Message::sent`), so a request's newest message is
+/// wrote at its own breakpoint, up to 20 positions back. A turn is kept as
+/// it was sent (`brain::Message::sent`), so a request's newest message is
 /// history the next request repeats word for word: that one reads the
 /// conversation from the cache up to it, a tool step's request as much as
-/// a turn's first. Thinking and tool blocks serialize as-is — the API
+/// a turn's first.
+///
+/// The second breakpoint is for the turn after one that ran tools. Such a
+/// turn reads back as its steps (`sessions::steps`): text, tool calls and
+/// answers, three positions a round, without the thinking blocks its own
+/// requests carried, which are that turn's alone. So no entry those
+/// requests wrote matches, and the entry at the turn's first message, the
+/// operator's, is more than 20 positions back once the turn ran seven
+/// rounds: the lookback would miss it and the whole conversation would be
+/// read at full price. Named as a breakpoint, that entry is found wherever
+/// it stands, and the turn's steps are written once more. Within a turn it
+/// names the turn's own first message, which the lookback finds anyway.
+/// With the last tool and the system prompt that is four breakpoints, the
+/// most a request takes. Thinking and tool blocks serialize as-is: the API
 /// requires verbatim thinking-sequence preservation.
 fn build_cached_messages(messages: &[wire::AnthropicWireMessage]) -> Vec<serde_json::Value> {
-    let len = messages.len();
-    messages
-        .iter()
-        .enumerate()
-        .map(|(i, msg)| {
-            let mut v = serde_json::to_value(msg).unwrap_or(json!({}));
-            if i + 1 == len
-                && let Some(content) = v.get_mut("content").and_then(|c| c.as_array_mut())
-            {
-                // Prefer the last text block; fall back to any
-                // block. Avoids placing cache_control on a
-                // tool_result whenever a text block exists.
-                let text_idx = content
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, b)| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                    .map(|(i, _)| i);
-                let target_idx = text_idx.unwrap_or_else(|| content.len().saturating_sub(1));
-                if let Some(block) = content.get_mut(target_idx)
-                    && let Some(obj) = block.as_object_mut()
-                {
-                    // Refuse to stamp on an empty text block —
-                    // Anthropic rejects cache_control on empty
-                    // content. (Empty assistant turns can
-                    // happen when the model ends silently.)
-                    let is_empty_text = obj.get("type").and_then(|t| t.as_str())
-                        == Some("text")
-                        && obj
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .map(str::is_empty)
-                            .unwrap_or(false);
-                    if !is_empty_text {
-                        obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
-                    }
-                }
-            }
-            v
-        })
-        .collect()
+    let mut out: Vec<serde_json::Value> = messages.iter().map(|msg| serde_json::to_value(msg).unwrap_or(json!({}))).collect();
+    let Some(newest) = out.len().checked_sub(1) else { return out };
+    // The operator's message before the newest: the last earlier one of the
+    // user's that holds words (a tool step's answers hold none).
+    let before = (0..newest).rev().find(|&i| out[i]["role"] == "user" && last_text_block(&out[i]).is_some());
+    if let Some(i) = before
+        && let Some(at) = last_text_block(&out[i])
+    {
+        stamp(&mut out[i], at);
+    }
+    // Prefer the last text block; fall back to any block. Avoids placing
+    // cache_control on a tool_result whenever a text block exists.
+    let last = out[newest].get("content").and_then(|c| c.as_array()).map(|content| content.len().saturating_sub(1));
+    if let Some(at) = last_text_block_or_empty(&out[newest]).or(last) {
+        stamp(&mut out[newest], at);
+    }
+    out
+}
+
+/// Where a message's last text block with words stands.
+fn last_text_block(message: &serde_json::Value) -> Option<usize> {
+    last_text_block_or_empty(message).filter(|&at| message["content"][at]["text"].as_str().is_some_and(|text| !text.is_empty()))
+}
+
+/// Where a message's last text block stands, words or none.
+fn last_text_block_or_empty(message: &serde_json::Value) -> Option<usize> {
+    message.get("content")?.as_array()?.iter().rposition(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
+}
+
+/// Put the breakpoint on a message's block; never on an empty text block,
+/// which Anthropic rejects it on (an empty assistant turn can happen when
+/// the model ends silently).
+fn stamp(message: &mut serde_json::Value, at: usize) {
+    let Some(obj) = message.get_mut("content").and_then(|c| c.as_array_mut()).and_then(|content| content.get_mut(at)).and_then(|block| block.as_object_mut()) else {
+        return;
+    };
+    let is_empty_text = obj.get("type").and_then(|t| t.as_str()) == Some("text") && obj.get("text").and_then(|t| t.as_str()).is_some_and(str::is_empty);
+    if !is_empty_text {
+        obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+    }
 }
 
 /// Terminal failure from [`send_with_retry`]. Private — it exists only
@@ -1028,12 +1041,14 @@ mod tests {
         assert_eq!(body["output_config"]["effort"], "high");
     }
 
-    /// The request's newest message carries the one breakpoint of the
-    /// messages, on its last text block: the turns are kept as they were
-    /// sent, so the next request repeats it word for word and its lookback
-    /// finds the entry written there. A tool step's newest message, its
-    /// results alone, carries it on its last block. The thinking and the
-    /// messages before carry none.
+    /// The request's newest message carries a breakpoint on its last text
+    /// block: the turns are kept as they were sent, so the next request
+    /// repeats it word for word and its lookback finds the entry written
+    /// there. A tool step's newest message, its results alone, carries it
+    /// on its last block. The operator's message before the newest carries
+    /// the messages' other breakpoint
+    /// (`the_operators_message_before_the_newest_carries_a_breakpoint`);
+    /// the thinking and every other message carry none.
     #[test]
     fn the_newest_messages_last_text_block_carries_the_breakpoint() {
         let msgs = vec![
@@ -1053,12 +1068,12 @@ mod tests {
         let assistant_content = out[1]["content"].as_array().unwrap();
         assert_eq!(assistant_content.len(), 2);
         assert_eq!(assistant_content[0]["type"], "thinking");
-        assert!(assistant_content.iter().all(|block| block.get("cache_control").is_none()), "the message before carries none");
-        assert!(out[0]["content"][0].get("cache_control").is_none());
+        assert!(assistant_content.iter().all(|block| block.get("cache_control").is_none()), "the assistant's message carries none");
         assert_eq!(out[2]["content"][0]["type"], "text");
         assert_eq!(out[2]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(out[0]["content"][0]["cache_control"]["type"], "ephemeral", "the operator's message before the newest");
         let marked = out.iter().flat_map(|message| message["content"].as_array().cloned().unwrap_or_default()).filter(|block| block.get("cache_control").is_some()).count();
-        assert_eq!(marked, 1, "one breakpoint among the messages");
+        assert_eq!(marked, 2, "two breakpoints among the messages");
 
         // A tool step: the newest message holds the results alone.
         let step = vec![
@@ -1070,6 +1085,47 @@ mod tests {
         let results = out[2]["content"].as_array().unwrap();
         assert_eq!(results.last().unwrap()["cache_control"]["type"], "ephemeral", "{results:?}");
         assert!(out[1]["content"][0].get("cache_control").is_none());
+        assert_eq!(out[0]["content"][0]["cache_control"]["type"], "ephemeral", "the turn's own first message, within the turn");
+    }
+
+    /// The operator's message before the newest one carries a breakpoint
+    /// of its own. After a turn of many tool rounds, read back as its
+    /// steps, that message is more than 20 positions before the newest
+    /// (three a round: the text, the calls, the answers), where the
+    /// lookback from the newest no longer reaches the entry the turn's
+    /// first request wrote: without the breakpoint the whole conversation
+    /// was read at full price. The steps' own messages carry none, a
+    /// conversation of one message has one breakpoint, and a request never
+    /// carries more than two among its messages (four in all, with the
+    /// last tool and the system prompt: the most Anthropic takes).
+    #[test]
+    fn the_operators_message_before_the_newest_carries_a_breakpoint() {
+        let mut msgs = vec![ApiMessage::user_text("zero"), ApiMessage::assistant_blocks(vec![Block::Text("Noted.".into())]), ApiMessage::user_text("first")];
+        for round in 0..9 {
+            let id = format!("toolu_{round}");
+            msgs.push(ApiMessage::assistant_blocks(vec![
+                Block::Text(format!("Round {round}.")),
+                Block::ToolCall { id: id.clone(), name: "calculate".into(), args: json!({"expression": "1+1"}), provider_opaque: None },
+            ]));
+            msgs.push(ApiMessage::User { content: vec![Block::ToolResult { call_id: id, content: "2".into(), is_error: false, images: Vec::new() }] });
+        }
+        msgs.push(ApiMessage::assistant_blocks(vec![Block::Text("Nine rounds, all 2.".into())]));
+        msgs.push(ApiMessage::user_text("second"));
+        let out = build_cached_messages(&conv::ir_messages_to_wire(&msgs));
+        let marked: Vec<(usize, usize)> = out
+            .iter()
+            .enumerate()
+            .flat_map(|(m, message)| message["content"].as_array().unwrap().iter().enumerate().filter(|(_, block)| block.get("cache_control").is_some()).map(move |(b, _)| (m, b)).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(marked, [(2, 0), (out.len() - 1, 0)], "the operator's message before the newest, and the newest");
+        assert_eq!(out[2]["content"][0]["text"], json!("first"));
+        let between: usize = out[3..out.len() - 1].iter().map(|message| message["content"].as_array().unwrap().len()).sum();
+        assert!(between > 20, "the turn between them is past the lookback: {between} blocks");
+
+        let alone = build_cached_messages(&conv::ir_messages_to_wire(&[ApiMessage::user_text("only")]));
+        assert_eq!(alone[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(alone.len(), 1);
+        assert!(build_cached_messages(&[]).is_empty());
     }
 
     #[test]

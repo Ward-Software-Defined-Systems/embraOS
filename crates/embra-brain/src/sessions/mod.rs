@@ -14,6 +14,7 @@ pub(crate) mod interrupted;
 
 pub(crate) mod model_view;
 pub(crate) mod open_turn;
+pub(crate) mod steps;
 /// Session document format version.
 ///
 /// Set to `CURRENT_SESSION_FORMAT` on every session created post-v7

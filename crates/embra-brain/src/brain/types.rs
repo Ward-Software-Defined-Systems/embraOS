@@ -45,6 +45,67 @@ pub struct Message {
     /// saved before it, which reads as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Sent>,
+    /// An assistant turn that ran tools, as it was sent: every model call
+    /// of the turn and every answer of its tools, in order, the last call's
+    /// text at the end. The model reads the turn as these at every later
+    /// turn (`media::replay::history_to_api`), which is what the turn's own
+    /// requests carried: a turn saved as its joined text alone shows the
+    /// model a report with no read behind it, and reads differently from
+    /// the request a model server kept. Every other reader (the consoles'
+    /// replay, the session tools, the summaries) reads `content`, which
+    /// stays the turn's text. Serde-additive: absent on a turn that ran no
+    /// tool, on one that did not run to its end, and on every turn saved
+    /// before it, each of which reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<Step>>,
+}
+
+/// One message of a turn after the operator's, as the turn's next request
+/// carried it (`sessions::steps`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// What the model wrote in one call.
+    Model(ModelStep),
+    /// What its tools answered: one answer a call, in the order they were
+    /// sent.
+    Tools(Vec<ToolAnswer>),
+}
+
+/// One model call of a turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelStep {
+    /// What the call reasoned, for a model that is sent the reasoning of
+    /// earlier turns back (`openai_compat::keeps_reasoning`); absent for
+    /// every other, and for a call that reasoned nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Its text and its tool calls, in the order it wrote them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// One block of a model call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Text(String),
+    /// A tool call: the id the model's server gave it, the tool and the
+    /// arguments. What a provider attached to the call for itself (a
+    /// thinking block, a signature) is not kept: it is that provider's,
+    /// for the turn it was made in.
+    Call { id: String, name: String, args: serde_json::Value },
+}
+
+/// What a tool answered to one call, as the model was sent it: after the
+/// stored secrets were taken out, with the mark of a failed call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolAnswer {
+    /// The call's id.
+    pub id: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 /// A user message as it was sent, around the turn's attached files: the
@@ -94,6 +155,7 @@ impl Message {
             attachments: None,
             reasoning: None,
             sent: None,
+            steps: None,
         }
     }
 
@@ -104,6 +166,7 @@ impl Message {
             attachments: None,
             reasoning: None,
             sent: None,
+            steps: None,
         }
     }
 
@@ -126,6 +189,17 @@ impl Message {
     /// The turn's reasoning beside its answer; none when there was none.
     pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
         self.reasoning = reasoning.filter(|r| !r.trim().is_empty());
+        self
+    }
+
+    /// The turn's steps as they were sent; none for a turn that ran no
+    /// tool. Each step carries its own reasoning, so the turn's joined
+    /// reasoning is not kept a second time beside them.
+    pub fn with_steps(mut self, steps: Option<Vec<Step>>) -> Self {
+        if steps.is_some() {
+            self.reasoning = None;
+        }
+        self.steps = steps;
         self
     }
 

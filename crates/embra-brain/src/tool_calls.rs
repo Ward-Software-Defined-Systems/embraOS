@@ -136,6 +136,14 @@ pub fn input_for_record(args: &serde_json::Value, secrets: &SecretSet) -> String
     secrets.redact(&text).unwrap_or(text)
 }
 
+/// [`input_for_record`] as a value, for the record that keeps a call's
+/// arguments whole: the turn's saved steps (`sessions::steps`), which the
+/// model is sent again at every later turn. No arguments where what the
+/// masks left is not JSON any more.
+pub fn arguments_for_record(args: &serde_json::Value, secrets: &SecretSet) -> serde_json::Value {
+    serde_json::from_str(&input_for_record(args, secrets)).unwrap_or_else(|_| serde_json::json!({}))
+}
+
 /// The record of a dispatch the operator stopped: an error that says so.
 pub fn stopped_record(c: Call<'_>) -> ToolCallRecord {
     let mut rec = record(Call {

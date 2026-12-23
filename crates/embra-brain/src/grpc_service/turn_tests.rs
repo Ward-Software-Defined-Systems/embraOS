@@ -937,6 +937,218 @@ async fn each_request_begins_with_the_one_before_it_as_it_was_sent() {
     assert_eq!(rig.saved()[2], row("user", "and now?"), "the consoles' history keeps the words");
 }
 
+/// A turn that ran tools is saved with its steps, as its requests carried
+/// them: the model call with its text and its tool call, the tool's answer,
+/// the last call's words. The next turn's request begins with that turn's
+/// last request, message for message, and goes on with the last call's
+/// words and the new message. Saved as its joined text alone, the turn came
+/// back as a reply with no tool call behind it: a model that reads enough
+/// such replies writes its next report without a read (33 between
+/// 2026-12-20 and 2026-12-23), and a model server that kept the turn's
+/// last request reads the turn again from its first tool call. Every other
+/// reader still reads the text.
+#[tokio::test]
+async fn a_turn_that_ran_tools_is_saved_with_its_steps_and_read_back_as_it_was_sent() {
+    let rig = Rig::new().await;
+    rig.then(calculates("Let me work it out.", "2 ** 10")).then(says("It is 1024.")).then(says("Yes."));
+
+    rig.say("two to the ten?").await;
+    rig.say("and now?").await;
+
+    let saved = rig.history.now();
+    let reply = &saved["turns"][1];
+    assert_eq!(reply["content"], json!("Let me work it out.\n\nIt is 1024."), "the consoles and the session tools read the text, as before");
+    assert_eq!(
+        reply["steps"],
+        json!([
+            {"model": {"parts": [{"text": "Let me work it out."}, {"call": {"id": "call_1", "name": "calculate", "args": {"expression": "2 ** 10"}}}]}},
+            {"tools": [{"id": "call_1", "content": "2 ** 10 = 1024"}]},
+            {"model": {"parts": [{"text": "It is 1024."}]}},
+        ])
+    );
+    assert!(saved["turns"][3].get("steps").is_none(), "a turn that ran no tool is saved as its text alone: {}", saved["turns"][3]);
+
+    let asked = rig.asked().await;
+    assert_eq!(asked.len(), 3);
+    let messages = |request: &Value| request["messages"].as_array().expect("messages").clone();
+    let (second, third) = (messages(&asked[1]), messages(&asked[2]));
+    assert_eq!(second.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["system", "user", "assistant", "tool"]);
+    assert_eq!(third[..second.len()], second[..], "the turn's last request is where the next turn's begins");
+    assert_eq!(
+        third[second.len()..].iter().map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("assistant", "It is 1024."), ("user", "and now?")]
+    );
+    assert!(third[second.len()].get("tool_calls").is_none(), "the last call asked for no tool");
+}
+
+/// The model reasons `thought`, says `text` and calls `calculate` on
+/// `expression`.
+fn reasons_and_calculates(thought: &str, text: &str, expression: &str) -> ResponseTemplate {
+    let call = json!({"tool_calls": [{
+        "index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "calculate", "arguments": json!({"expression": expression}).to_string()},
+    }]});
+    stream(format!(
+        "{}{}{}{}data: [DONE]\n\n",
+        chunk(json!({"reasoning_content": thought}), None),
+        chunk(json!({"content": text}), None),
+        chunk(call, None),
+        chunk(json!({}), Some("tool_calls"))
+    ))
+}
+
+/// The model reasons `thought` and answers `text`.
+fn reasons_and_says(thought: &str, text: &str) -> ResponseTemplate {
+    stream(format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(json!({"reasoning_content": thought}), None),
+        chunk(json!({"content": text}), None),
+        chunk(json!({}), Some("stop"))
+    ))
+}
+
+/// A model whose chat template writes the reasoning of earlier turns into
+/// its prompt is sent each model call's reasoning back with that call, as
+/// the turn's own requests carried it: the next turn's request begins with
+/// the turn's last request here too. Joined into one block in front of the
+/// turn's text, the reasoning of a later call, which speaks of what a tool
+/// answered, stood before any tool call the model could see.
+#[tokio::test]
+async fn a_model_that_reads_its_reasoning_is_sent_each_calls_own_with_that_call() {
+    let rig = Rig::new().await;
+    rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!("qwen3.8-27b");
+    rig.then(reasons_and_calculates("A power of two: the tool has it.", "Let me work it out.", "2 ** 10"))
+        .then(reasons_and_says("The tool says 1024.", "It is 1024."))
+        .then(says("Yes."));
+
+    rig.say("two to the ten?").await;
+    rig.say("and now?").await;
+
+    let saved = rig.history.now();
+    let reply = &saved["turns"][1];
+    assert_eq!(reply["steps"][0]["model"]["reasoning"], json!("A power of two: the tool has it."));
+    assert_eq!(reply["steps"][2]["model"]["reasoning"], json!("The tool says 1024."));
+    assert!(reply.get("reasoning").is_none(), "the reasoning is kept once, with its calls: {reply}");
+
+    let asked = rig.asked().await;
+    let messages = |request: &Value| request["messages"].as_array().expect("messages").clone();
+    let (second, third) = (messages(&asked[1]), messages(&asked[2]));
+    assert_eq!(second[2]["reasoning"], json!("A power of two: the tool has it."), "within the turn, the call goes back with its reasoning");
+    assert_eq!(third[..second.len()], second[..], "the turn's last request is where the next turn's begins");
+    assert_eq!(third[second.len()]["reasoning"], json!("The tool says 1024."), "the last call's reasoning stands with the last call");
+    assert_eq!(third[second.len()]["content"], json!("It is 1024."));
+}
+
+/// A turn a failed call cut is saved as its text and its marker, without
+/// steps: the tool call it made is told to the next turn in the note that
+/// turn carries, as before, and no call stands in the history without the
+/// model's words after its answer.
+#[tokio::test]
+async fn a_turn_that_was_cut_is_saved_without_steps() {
+    let rig = Rig::new().await;
+    rig.then(calculates("Let me work it out.", "2 ** 10")).then(refuses(400, "context length exceeded")).then(says("It was 1024."));
+
+    rig.say("two to the ten?").await;
+    rig.say("and now?").await;
+
+    let saved = rig.history.now();
+    assert_eq!(saved["turns"][1]["content"], json!(format!("Let me work it out.\n\n{CUT_AFTER_TEXT}")));
+    assert!(saved["turns"][1].get("steps").is_none(), "{}", saved["turns"][1]);
+    let asked = rig.asked().await;
+    let third: Vec<&str> = asked[2]["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(third, ["system", "user", "assistant", "user"], "the cut turn reads back as its words and its marker");
+    assert!(last_of(&asked[2], "user").contains("<interrupted_turn>"), "and the next message says what was on record");
+}
+
+/// A turn saved before the steps reads back as it always did: its joined
+/// text, one message. A session's earlier turns are not rewritten, so a
+/// model server that kept them goes on from them.
+#[tokio::test]
+async fn a_turn_saved_before_the_steps_reads_back_as_its_text() {
+    let rig = Rig::new().await;
+    rig.history.doc.lock().unwrap()["turns"] = json!([
+        {"role": "user", "content": "two to the ten?"},
+        {"role": "assistant", "content": "Let me work it out.\n\nIt is 1024."},
+    ]);
+    rig.then(says("Yes."));
+
+    rig.say("and now?").await;
+
+    let asked = rig.asked().await;
+    let first: Vec<(&str, &str)> =
+        asked[0]["messages"].as_array().unwrap().iter().filter(|m| m["role"] != "system").map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect();
+    assert_eq!(first, [("user", "two to the ten?"), ("assistant", "Let me work it out.\n\nIt is 1024."), ("user", "and now?")]);
+}
+
+/// A turn saved with its steps on one provider is sent to each of the
+/// others in that provider's own form: the call and its answer under the
+/// call's id, and nothing of a provider's own state of a call, which no
+/// provider asks for in a turn before the current one. (Anthropic takes an
+/// earlier turn's `tool_use` without its thinking block; Gemini checks
+/// thought signatures in the current turn alone; OpenAI takes a function
+/// call written from its id, name and arguments.)
+#[tokio::test]
+async fn a_turn_saved_with_its_steps_is_sent_to_every_provider_in_its_own_form() {
+    type Says = fn(&str, bool) -> ResponseTemplate;
+    let cases: [(&str, &str, Says); 3] = [("anthropic", "/anthropic/", anthropic_says), ("gemini", "/gemini/", gemini_says), ("openai", "/openai/", openai_says)];
+    for (provider, prefix, says) in cases {
+        let rig = Rig::on(provider).await;
+        rig.history.doc.lock().unwrap()["turns"] = json!([
+            {"role": "user", "content": "two to the ten?"},
+            {"role": "assistant", "content": "Let me work it out.\n\nIt is 1024.", "steps": [
+                {"model": {"reasoning": "kept for a model that reads it", "parts": [{"text": "Let me work it out."}, {"call": {"id": "call_1", "name": "calculate", "args": {"expression": "2 ** 10"}}}]}},
+                {"tools": [{"id": "call_1", "content": "2 ** 10 = 1024"}]},
+                {"model": {"parts": [{"text": "It is 1024."}]}},
+            ]},
+        ]);
+        rig.then(says("Yes.", true));
+
+        let frames = rig.say("and now?").await;
+
+        assert_eq!(complaints(&frames), [] as [&str; 0], "{provider}");
+        let asked = rig.asked_at(prefix).await;
+        assert_eq!(asked.len(), 1, "{provider}");
+        let body = asked[0].to_string();
+        assert!(!body.contains("kept for a model that reads it"), "{provider}: no reasoning goes to a provider that is sent none between turns");
+        match provider {
+            "anthropic" => {
+                let shape: Vec<(&str, Vec<&str>)> = asked[0]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| (m["role"].as_str().unwrap(), m["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect()))
+                    .collect();
+                assert_eq!(
+                    shape,
+                    [("user", vec!["text"]), ("assistant", vec!["text", "tool_use"]), ("user", vec!["tool_result"]), ("assistant", vec!["text"]), ("user", vec!["text"])]
+                );
+                let call = &asked[0]["messages"][1]["content"][1];
+                assert_eq!((call["id"].as_str(), call["name"].as_str(), &call["input"]), (Some("call_1"), Some("calculate"), &json!({"expression": "2 ** 10"})));
+                let answer = &asked[0]["messages"][2]["content"][0];
+                assert_eq!((answer["tool_use_id"].as_str(), answer["content"].as_str()), (Some("call_1"), Some("2 ** 10 = 1024")));
+            }
+            "gemini" => {
+                let contents = asked[0]["contents"].as_array().unwrap();
+                assert_eq!(contents.iter().map(|c| c["role"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "model", "user", "model", "user"]);
+                let call = &contents[1]["parts"][1]["functionCall"];
+                assert_eq!((call["name"].as_str(), &call["args"]), (Some("calculate"), &json!({"expression": "2 ** 10"})));
+                assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], json!("calculate"), "the answer is named by its call");
+                assert!(!body.contains("thoughtSignature") && !body.contains("thought_signature"), "no signature is made up for an earlier turn's call");
+            }
+            _ => {
+                let items: Vec<&Value> = asked[0]["input"].as_array().unwrap().iter().filter(|item| item["role"] != "developer").collect();
+                assert_eq!(
+                    items.iter().map(|item| item["type"].as_str().unwrap_or("message")).collect::<Vec<_>>(),
+                    ["message", "message", "function_call", "function_call_output", "message", "message"]
+                );
+                assert_eq!((items[2]["call_id"].as_str(), items[2]["name"].as_str()), (Some("call_1"), Some("calculate")));
+                assert!(items[2].get("id").is_none(), "a call written from the history names no item of a response: {}", items[2]);
+                assert_eq!((items[3]["call_id"].as_str(), items[3]["output"].as_str()), (Some("call_1"), Some("2 ** 10 = 1024")));
+            }
+        }
+    }
+}
+
 /// A turn cut at its first call ran no tool: the next turn is told the cut
 /// and that nothing is on record, inside the one message the cut folded
 /// into.

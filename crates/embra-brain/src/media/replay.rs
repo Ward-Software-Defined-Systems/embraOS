@@ -22,9 +22,15 @@
 //!
 //! Assistant turns never get image blocks (the APIs reject them); their
 //! refs are display/transcript state only.
+//!
+//! A turn that ran tools is read back as the messages its own requests
+//! carried, model call by model call and answer by answer
+//! (`sessions::steps`), not as its joined text: one stored message is then
+//! several here.
 
 use crate::brain::{AttachmentRef, Message};
 use crate::provider::ir::{ApiMessage, Block, ImageData};
+use crate::sessions::steps;
 
 use super::store::{to_image_data, MediaStore};
 use super::text::{self, FILE_ONLY_PLACEHOLDER, TEXT_HISTORY_MAX_BYTES, TEXT_INLINE_MAX, TextUpload};
@@ -83,15 +89,38 @@ pub fn model_text(before: &str, files_block: &str, after: &str) -> String {
 /// Put the reasoning a turn kept back in front of its answer, for a model
 /// whose chat template writes the reasoning of earlier turns into its prompt
 /// (`openai_compat::keeps_reasoning`; the caller asks that). `api` is
-/// [`history_to_api`]'s list for `history`, one message for one. A turn
-/// that kept none is left as it is, and so is every operator's turn.
+/// [`history_to_api`]'s list for `history`: one message for a stored one,
+/// or as many as the turn has steps (`sessions::steps`), each model call
+/// of which gets its own reasoning back, as the turn's requests carried
+/// it. A turn that kept none is left as it is, and so is every operator's
+/// turn.
 pub fn put_back_reasoning(api: &mut [ApiMessage], history: &[Message]) {
-    debug_assert_eq!(api.len(), history.len(), "one message of the list for one of the history");
-    for (message, stored) in api.iter_mut().zip(history) {
-        let (ApiMessage::Assistant { content }, Some(reasoning)) = (message, stored.reasoning.as_deref()) else { continue };
+    debug_assert_eq!(api.len(), history.iter().map(steps::messages_of).sum::<usize>(), "the list is the history's, message for message and step for step");
+    let mut rest = api;
+    for stored in history {
+        let Some((own, later)) = std::mem::take(&mut rest).split_at_mut_checked(steps::messages_of(stored)) else { return };
+        rest = later;
+        if let Some(saved) = steps::read_as(stored) {
+            for (message, step) in own.iter_mut().zip(saved) {
+                if let (ApiMessage::Assistant { content }, Some(reasoning)) = (message, steps::reasoning_of_step(step)) {
+                    content.insert(0, reasoning);
+                }
+            }
+            continue;
+        }
+        let ([ApiMessage::Assistant { content }], Some(reasoning)) = (own, stored.reasoning.as_deref()) else { continue };
         if stored.role == "assistant" && !reasoning.trim().is_empty() {
             content.insert(0, crate::provider::openai_compat::conv::reasoning_block(reasoning));
         }
+    }
+}
+
+/// A stored message as the model reads it: a turn that ran tools as the
+/// messages its requests carried (`sessions::steps`), every other as one.
+fn message_to_api(m: &Message) -> Vec<ApiMessage> {
+    match steps::read_as(m) {
+        Some(saved) => steps::to_api(saved),
+        None => vec![legacy_message_to_api(m)],
     }
 }
 
@@ -104,7 +133,7 @@ pub async fn history_to_api(
     image_bytes_max: u64,
 ) -> Vec<ApiMessage> {
     if history.iter().all(|m| m.attachments.is_none()) {
-        return history.iter().map(legacy_message_to_api).collect();
+        return history.iter().flat_map(message_to_api).collect();
     }
     // Budget pass: newest user turn first, refs in turn order. Images and
     // text files each have their own ceiling.
@@ -138,7 +167,7 @@ pub async fn history_to_api(
     let mut out = Vec::with_capacity(history.len());
     for (ti, m) in history.iter().enumerate() {
         if m.role != "user" || m.attachments.is_none() {
-            out.push(legacy_message_to_api(m));
+            out.extend(message_to_api(m));
             continue;
         }
         let mut images: Vec<ImageData> = Vec::new();
@@ -281,6 +310,61 @@ mod tests {
         assert_eq!(wire[1]["reasoning"], "I pick 7391.", "{wire}");
         assert_eq!(wire[1]["content"], "I have chosen one.");
         assert!(wire[3].get("reasoning").is_none() && wire[3].get("reasoning_content").is_none(), "{wire}");
+    }
+
+    /// A turn saved with its steps reads back as the messages they were,
+    /// and each model call gets its own reasoning back, where it kept one.
+    /// The turns around it read as before: an operator's message is one
+    /// message, a turn that ran no tool is its text with its joined
+    /// reasoning in front. With an attachment in the history, the same.
+    #[tokio::test]
+    async fn a_turn_with_steps_reads_back_as_them_with_each_calls_reasoning() {
+        use crate::brain::{ModelStep, Part, Step, ToolAnswer};
+        let dir = TempDir::new();
+        let store = MediaStore::at(&dir.0);
+        let steps = vec![
+            Step::Model(ModelStep { reasoning: Some("Read first.".into()), parts: vec![Part::Text("Reading.".into()), Part::Call { id: "call_r1".into(), name: "file_read".into(), args: serde_json::json!({"path": "/embra/workspace/a"}) }] }),
+            Step::Tools(vec![ToolAnswer { id: "call_r1".into(), content: "alpha".into(), is_error: false }]),
+            Step::Model(ModelStep { reasoning: None, parts: vec![Part::Text("It says alpha.".into())] }),
+        ];
+        let history = vec![
+            Message::user("what does a say?"),
+            Message::assistant("Reading.\n\nIt says alpha.").with_steps(Some(steps)),
+            Message::user("and twice?"),
+            Message::assistant("alpha alpha").with_reasoning(Some("Twice the word.".into())),
+        ];
+        let shape = |api: &[ApiMessage]| -> Vec<String> {
+            api.iter()
+                .map(|message| {
+                    let role = if matches!(message, ApiMessage::User { .. }) { "user" } else { "assistant" };
+                    let blocks: Vec<&str> = message
+                        .content()
+                        .iter()
+                        .map(|block| match block {
+                            Block::Text(_) => "text",
+                            Block::ToolCall { .. } => "call",
+                            Block::ToolResult { .. } => "answer",
+                            Block::ProviderOpaque(_) => "reasoning",
+                            Block::Image(_) => "image",
+                        })
+                        .collect();
+                    format!("{role}: {}", blocks.join(" "))
+                })
+                .collect()
+        };
+        let plain = history_to_api(&store, &history, MEDIA_HISTORY_MAX_BYTES).await;
+        assert_eq!(shape(&plain), ["user: text", "assistant: text call", "user: answer", "assistant: text", "user: text", "assistant: text"]);
+        let mut kept = plain.clone();
+        put_back_reasoning(&mut kept, &history);
+        assert_eq!(shape(&kept), ["user: text", "assistant: reasoning text call", "user: answer", "assistant: text", "user: text", "assistant: reasoning text"]);
+        let said = |message: &ApiMessage| crate::provider::openai_compat::conv::reasoning_of(message.content());
+        assert_eq!(said(&kept[1]).as_deref(), Some("Read first."));
+        assert_eq!(said(&kept[5]).as_deref(), Some("Twice the word."), "the turn after it gets its own, not a neighbour's");
+
+        let mut with_a_file = history.clone();
+        with_a_file[2] = Message::user_with_attachments("and twice?", vec![stored(&store, 4).await]);
+        let slow = history_to_api(&store, &with_a_file, MEDIA_HISTORY_MAX_BYTES).await;
+        assert_eq!(shape(&slow), ["user: text", "assistant: text call", "user: answer", "assistant: text", "user: image text", "assistant: text"]);
     }
 
     #[tokio::test]

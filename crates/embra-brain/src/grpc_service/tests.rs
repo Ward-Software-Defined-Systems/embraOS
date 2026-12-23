@@ -95,7 +95,8 @@ mod transcript_segments_tests {
     /// joins the turn's record at the four places a call's answer does
     /// (the first call, a resumed one, each call after tool results, the
     /// summary after the iteration cap), and the record is stored with
-    /// the answer.
+    /// the answer: joined for a turn that ran no tool, and with each model
+    /// call in the turn's steps for one that did (`sessions::steps`).
     #[test]
     fn the_turn_loop_puts_back_records_and_stores_reasoning() {
         let code = include_str!("turn.rs");
@@ -103,7 +104,10 @@ mod transcript_segments_tests {
             "let keeps_reasoning = match provider_kind.wire() {",
             "crate::provider::openai_compat::keeps_reasoning(preset, loaded_config.openai_compat.fields(preset).1)",
             "media::replay::put_back_reasoning(&mut api_messages, &history);",
-            ".with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments)),",
+            ".with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments))",
+            "crate::sessions::steps::of_turn(own, keeps_reasoning, &closing, &|args| crate::tool_calls::arguments_for_record(args, &secrets))",
+            ".with_steps(steps),",
+            "let turn_begins = api_messages.len();",
         ] {
             assert_eq!(code.matches(line).count(), 1, "{line}");
         }
@@ -112,6 +116,11 @@ mod transcript_segments_tests {
         let put_back = code.find("media::replay::put_back_reasoning(").unwrap();
         let first_call = code.find("let mut current_turn = call.run(&api_messages, &mut stop_check).await;").expect("the turn's first call");
         assert!(put_back < first_call, "the reasoning is back before the first call reads the messages");
+        // The turn's own messages begin once the history is folded or the
+        // continued call's are taken, and before its first call: what is
+        // pushed after that is what the turn is saved with.
+        let begins = code.find("let turn_begins = api_messages.len();").unwrap();
+        assert!(code.find("crate::sessions::model_view::fold_stopped_turns(api_messages)").unwrap() < begins && begins < first_call);
     }
 
     #[test]
@@ -3685,6 +3694,7 @@ mod replay_tests {
                 }]),
                 reasoning: None,
                 sent: None,
+                steps: None,
             },
             Message {
                 role: "assistant".into(),
@@ -3692,6 +3702,7 @@ mod replay_tests {
                 attachments: None,
                 reasoning: None,
                 sent: None,
+                steps: None,
             },
         ];
         replay_history(&tx, "main", &history).await;
