@@ -24,6 +24,7 @@
 pub(crate) mod act;
 pub(crate) mod budget;
 pub(crate) mod charter;
+pub(crate) mod cited;
 pub(crate) mod clearance;
 pub(crate) mod command;
 pub(crate) mod frame;

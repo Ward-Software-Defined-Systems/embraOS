@@ -164,6 +164,10 @@ struct Inner {
     drafted: Option<Option<wire::Frame>>,
     /// What this instance's intelligence sent in the running turn.
     sent: Vec<Sent>,
+    /// The calls the running swarm turn may cite, as the turn loop last
+    /// counted them before a `swarm_send` of the turn ran
+    /// (`cited::Calls`); none outside a swarm turn.
+    cites: Option<Arc<super::cited::Calls>>,
     /// Whom a message waited for was for, read from the service where it
     /// is older than the entries the view keeps.
     asked_to: BTreeMap<MsgId, Vec<u32>>,
@@ -302,6 +306,7 @@ impl Hub {
                 unsent: Vec::new(),
                 asked_to: BTreeMap::new(),
                 carried: BTreeSet::new(),
+                cites: None,
                 arrivals_of: Vec::new(),
                 budget: HourlyBudget::new(0),
                 invites: Vec::new(),
@@ -780,10 +785,23 @@ impl Hub {
         let mut inner = self.lock();
         inner.sent.clear();
         inner.carried.clear();
+        inner.cites = None;
         let read: Vec<MsgId> = std::mem::take(&mut inner.read).into_iter().collect();
         if saved {
             Self::take(&mut inner, &read, true);
         }
+    }
+
+    /// The calls the running swarm turn may cite, before a tool of the
+    /// turn sends a message of the intelligence's (`cited::Calls`).
+    pub(crate) fn turn_cites(&self, calls: super::cited::Calls) {
+        self.lock().cites = Some(Arc::new(calls));
+    }
+
+    /// What a message sent in the running swarm turn is held against; none
+    /// in another turn.
+    pub(crate) fn cites(&self) -> Option<Arc<super::cited::Calls>> {
+        self.lock().cites.clone()
     }
 
     /// What this instance's intelligence sent in the running turn.

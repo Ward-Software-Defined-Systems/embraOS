@@ -968,6 +968,21 @@ async fn run_request(
             // every tool answer pushed from here on is the turn's, and what
             // it is saved with when it ran tools (`sessions::steps`).
             let turn_begins = api_messages.len();
+            // A swarm turn's text is held against the calls it may cite
+            // before it leaves for the epoch (`swarm::cited`). What a call
+            // id looks like is learned from the calls the session made:
+            // the history shows them, but for a turn saved before a turn's
+            // steps were kept, so the session's newest records stand in.
+            let made_earlier: Vec<String> = if job.is_some() {
+                db.query("tools.turn_trace", &tool_calls::list_query_body(crate::swarm::cited::RECORDS_READ, "", &session_name))
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|doc| doc.get("tool_use_id").and_then(|id| id.as_str()).map(str::to_string))
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             // The turn goes on record before its first model call: the
             // operator's message, on the session's meta document
@@ -1300,6 +1315,14 @@ async fn run_request(
                             break;
                         }
                         tool_iter += 1;
+
+                        // A message the intelligence sends in a swarm turn
+                        // is held against the calls the turn may cite: they
+                        // are counted here, before the round's tools run.
+                        if job.is_some() && current_turn.content.iter().any(|block| matches!(block, Block::ToolCall { name, .. } if name == "swarm_send")) {
+                            let (before, own) = api_messages.split_at(turn_begins.min(api_messages.len()));
+                            swarm.turn_cites(crate::swarm::cited::Calls::of(before, own, &made_earlier));
+                        }
 
                         let mut result_blocks: Vec<Block> = Vec::new();
                         // The writes of this batch's trace documents, which
@@ -1919,20 +1942,28 @@ async fn run_request(
             // A swarm turn says how it ended to the runner that started it:
             // what its answer is, and what the intelligence sent itself.
             if let Some(job) = job {
+                let answer = match the_models_own {
+                    Some(own) => own,
+                    None if last_response_text.trim().is_empty() => persisted_segments.joined(),
+                    None => last_response_text.clone(),
+                };
+                // The call ids the answer cites that no call has
+                // (`swarm::cited`): its first line says so where it is sent.
+                let unknown_ids = {
+                    let (before, own) = api_messages.split_at(turn_begins.min(api_messages.len()));
+                    crate::swarm::cited::Calls::of(before, own, &made_earlier).unknown_in(&answer)
+                };
                 job.ended(super::swarm::Report {
                     outcome: ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)),
                     category: match summary {
                         Some((_, category)) => category,
                         None => current_turn.stop_details.as_ref().and_then(|details| details.category.clone()),
                     },
-                    answer: match the_models_own {
-                        Some(own) => own,
-                        None if last_response_text.trim().is_empty() => persisted_segments.joined(),
-                        None => last_response_text.clone(),
-                    },
+                    answer,
                     tools: tool_names_in_turn.clone(),
                     saved: on_the_hub.was_saved(),
                     sent: swarm.sent_in_turn(),
+                    unknown_ids,
                 });
             }
 

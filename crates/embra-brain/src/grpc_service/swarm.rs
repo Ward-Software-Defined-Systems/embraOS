@@ -771,6 +771,9 @@ pub(super) struct Report {
     pub(super) saved: bool,
     /// What the intelligence sent itself in the turn.
     pub(super) sent: Vec<Sent>,
+    /// The call ids the answer cites that no tool call of the session has
+    /// and nothing the intelligence was sent holds (`cited::Calls`).
+    pub(super) unknown_ids: Vec<String>,
 }
 
 /// The swarm's hub hears of a turn for as long as this lives: every turn
@@ -1710,6 +1713,13 @@ impl Runner {
                         // The intelligence's own words: no line of them
                         // reads as one the brain marks as its own.
                         let text = texts::intelligences_own(&text);
+                        // An answer that cites call ids no tool call has
+                        // says so first, in the brain's own words: it is
+                        // sent, and read for what it rests on.
+                        let text = match report.as_ref().and_then(|report| crate::swarm::cited::note(&report.unknown_ids, report.tools.is_empty())) {
+                            Some(note) => format!("{}\n\n{text}", texts::brains_own(&me(), &note)),
+                            None => text,
+                        };
                         // An answer written without the frame the epoch had
                         // by the turn's end says so first, in the brain's
                         // own words, where no cut reaches it.
@@ -2905,6 +2915,13 @@ mod tests {
         stream(format!("{}{}{}data: [DONE]\n\n", chunk(json!({"content": text}), None), chunk(call, None), chunk(json!({}), Some("tool_calls"))))
     }
 
+    /// [`calls`], under an id as a model server gives one: what an id looks
+    /// like is learned from the calls that were made (`swarm::cited`).
+    fn calls_as(id: &str, tool: &str, args: serde_json::Value) -> wiremock::ResponseTemplate {
+        let call = json!({"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": tool, "arguments": args.to_string()}}]});
+        stream(format!("{}{}data: [DONE]\n\n", chunk(call, None), chunk(json!({}), Some("tool_calls"))))
+    }
+
     /// What the model is told last in a call: its last message of `role`, as text.
     fn last_of(call: &serde_json::Value, role: &str) -> String {
         let message = call["messages"].as_array().and_then(|messages| messages.iter().rev().find(|message| message["role"] == role)).unwrap_or_else(|| panic!("a {role} message in {call}"));
@@ -3064,6 +3081,75 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again);
         let note = "[Written by boreas's embraOS, not by its intelligence] This answer was written in a turn that knew the frame's version 0; the epoch's frame is version 1 now.";
         assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), format!("{note}\n\nMapped: three rooms."))]);
+    }
+
+    /// An answer that cites a call id no tool call has says so first, in
+    /// the brain's own words, and is sent: the leader reads it knowing what
+    /// it rests on. The id of the call the turn did make is left alone. A
+    /// report used to leave as the model wrote it, and 33 between
+    /// 2026-12-20 and 2026-12-23 cited reads that never happened.
+    #[tokio::test]
+    async fn an_answer_that_cites_a_call_id_no_tool_call_has_says_so_first() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let answer = "Three rooms, 42 doors (call_a1b2c3d4); the fourth room is 1,214 square feet (call_x7k2m9qd).";
+        model.script.then(calls_as("call_a1b2c3d4", "calculate", json!({"expression": "6*7"}))).then(says(answer));
+        assert_eq!(runner.step().await, Next::Again);
+        let note = "[Written by boreas's embraOS, not by its intelligence] The text below cites a call id that no tool call of this instance's session has, and that stood in nothing its intelligence was sent: call_x7k2m9qd. What it says of the id rests on no read embraOS has on record.";
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), format!("{note}\n\n{answer}"))]);
+    }
+
+    /// A turn that ran no tool at all is held against the calls the session
+    /// made before it, which its newest records name (the epoch's session:
+    /// a swarm turn runs there): a session from before a turn's steps were
+    /// kept shows no call in its history. The line says
+    /// that the turn ran no tool. An id the task itself named is one the
+    /// intelligence was sent, and is left alone.
+    #[tokio::test]
+    async fn a_report_from_a_turn_that_ran_no_tool_is_held_against_the_sessions_records() {
+        let (brain, model) = Brain::scripted(1).await;
+        brain.mem.put(
+            "tools.turn_trace",
+            json!({"session": SESSION, "turn_index": 0, "seq": 1, "tool_use_id": "call_a1b2c3d4", "tool_name": "file_read", "input_preview": "{}", "started_at": "2026-12-01T09:00:00Z", "elapsed_ms": 2, "is_error": false, "result_preview": "x"}),
+        );
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, "Read berth.rs whole. Meridian cited call_zz99yy88 for it."));
+        let answer = "berth.rs read whole, 16,738 bytes (call_k1l2m3n4). Meridian's call_zz99yy88 found the same.";
+        model.script.then(says(answer));
+        assert_eq!(runner.step().await, Next::Again);
+        let sent = brain.sent();
+        assert!(
+            sent[0].3.starts_with("[Written by boreas's embraOS, not by its intelligence] The turn that wrote the text below ran no tool. The text below cites a call id that no tool call of this instance's session has, and that stood in nothing its intelligence was sent: call_k1l2m3n4."),
+            "{}",
+            sent[0].3
+        );
+        assert!(sent[0].3.ends_with(answer) && !sent[0].3[..sent[0].3.len() - answer.len()].contains("call_zz99yy88"), "the id the task named is not counted: {}", sent[0].3);
+    }
+
+    /// A message the intelligence sends itself in a swarm turn is held
+    /// against the same calls: one that cites an id no call has leaves
+    /// with the line in front, and the tool's answer says so, so that the
+    /// intelligence can send a correction.
+    #[tokio::test]
+    async fn a_message_sent_in_a_swarm_turn_that_cites_an_id_no_call_has_is_sent_with_the_line() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let body = "Three rooms, 42 doors (call_a1b2c3d4); the fourth room is 1,214 square feet (call_x7k2m9qd).";
+        model
+            .script
+            .then(calls_as("call_a1b2c3d4", "calculate", json!({"expression": "6*7"})))
+            .then(calls_as("call_e5f6g7h8", "swarm_send", json!({"kind": "report", "in_reply_to": "0.4", "body": body})))
+            .then(says("The report is sent."));
+        assert_eq!(runner.step().await, Next::Again);
+        let sent = brain.sent();
+        assert_eq!(sent.len(), 1, "the intelligence answered itself: {sent:?}");
+        assert!(sent[0].3.starts_with("[Written by boreas's embraOS, not by its intelligence] The text below cites a call id that no tool call of this instance's session has"), "{}", sent[0].3);
+        assert!(sent[0].3.contains(": call_x7k2m9qd. ") && sent[0].3.ends_with(body), "{}", sent[0].3);
+        let told = last_of(&model.asked().await[2], "tool");
+        assert!(told.starts_with("sent: report ") && told.contains("with a line of embraOS's in front of it") && told.contains("call_x7k2m9qd"), "{told}");
+        assert!(brain.hub.cites().is_none(), "what the turn could cite is forgotten with the turn");
     }
 
     /// A turn that ends with nothing said answers its work all the same:
@@ -4110,7 +4196,7 @@ mod tests {
         let id = MsgId { author: 0, seq: 4 };
         let lm = ProviderKind::from_str("lm_studio").unwrap();
         let native = ProviderKind::from_str("native").unwrap();
-        let report = |outcome: TurnOutcome, answer: &str| Report { outcome, category: None, answer: answer.to_string(), tools: Vec::new(), saved: true, sent: Vec::new() };
+        let report = |outcome: TurnOutcome, answer: &str| Report { outcome, category: None, answer: answer.to_string(), tools: Vec::new(), saved: true, sent: Vec::new(), unknown_ids: Vec::new() };
         let early = |reason| TurnOutcome::EarlyStop(reason);
         let declined = |why: &str| Verdict::Decline { why: why.to_string(), stalls: false };
 

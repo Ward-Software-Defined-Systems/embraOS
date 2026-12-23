@@ -208,8 +208,26 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
                 return Err(refused(format!("refused: a {kind} is {max_bytes} bytes at most, and this one is {}", args.body.len())));
             }
             let (to, to_words) = hub.with_view(|view| addressed(view, kind, args.to.as_deref(), re)).ok_or_else(|| refused(NO_EPOCH))?.map_err(refused)?;
+            // A message of a swarm turn that cites call ids no tool call
+            // has leaves with a first line that says so, in the brain's
+            // own words (`cited`): it is sent, and read for what it rests
+            // on. The intelligence is told, and can send a correction.
+            let unknown = hub.cites().map(|calls| (calls.unknown_in(&args.body), calls.ran_no_tool())).unwrap_or_default();
+            let line = crate::swarm::cited::note(&unknown.0, unknown.1).map(|note| texts::brains_own(&hub.with_view(|view| view.this.name.clone()).unwrap_or_default(), &note));
+            let own = texts::intelligences_own(&args.body);
+            let payload = match &line {
+                Some(line) => format!("{line}\n\n{own}"),
+                None => own,
+            };
+            if payload.len() > max_bytes {
+                return Err(refused(format!(
+                    "refused: this {kind} cites call ids that no tool call of this session has ({}), and with the line embraOS sends in front of such a message it is {} bytes, where a {kind} is {max_bytes} at most. Send it shorter, or with the ids of calls that were made.",
+                    unknown.0.join(", "),
+                    payload.len()
+                )));
+            }
             let reply = link
-                .send(wire::SendRequest { kind: kind.to_string(), to, re: re.map(MsgId::to_ref), payload: texts::intelligences_own(&args.body).into_bytes() })
+                .send(wire::SendRequest { kind: kind.to_string(), to, re: re.map(MsgId::to_ref), payload: payload.into_bytes() })
                 .await
                 .map_err(|why| refused(format!("the message was not sent: {why}")))?;
             let Some(at) = reply.at.filter(|_| reply.refused.is_empty()) else {
@@ -217,7 +235,10 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             };
             let id = MsgId::of(&at);
             hub.note_sent(id, re, kind);
-            Ok(format!("sent: {kind} {id} to {to_words}"))
+            Ok(match line {
+                Some(_) => format!("sent: {kind} {id} to {to_words}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
+                None => format!("sent: {kind} {id} to {to_words}"),
+            })
         }
         Route::Ratify => {
             // A change of the frame takes a proposal, or none; what is new
@@ -755,6 +776,38 @@ mod tests {
         assert!(said(send(Some(&hub), false, message("finding", None, None, marked)).await).starts_with("sent: finding"));
         let sent = link.sent.lock().unwrap().clone();
         assert_eq!(String::from_utf8_lossy(&sent[0].payload), format!("[ {}", &marked[1..]));
+    }
+
+    /// `swarm_send` in a swarm turn holds a message against the calls the
+    /// turn may cite. One that cites an id no call has is sent with the
+    /// brain's line in front and the tool says so; one that cites a real id
+    /// or none is sent as it is; one too long to carry the line is refused
+    /// with the ids named; and outside a swarm turn nothing is held against
+    /// anything.
+    #[tokio::test]
+    async fn a_message_that_cites_an_id_no_call_has_is_sent_with_the_brains_line_in_front() {
+        let (hub, link) = hub_in_epoch(1);
+        let invented = "The limit is 90 (call_x7k2m9qd).";
+        let plain = said(send(Some(&hub), false, message("finding", None, None, invented)).await);
+        assert!(plain.starts_with("sent: finding ") && plain.ends_with(" to all"), "no swarm turn runs, so there is nothing to hold it against: {plain}");
+
+        hub.turn_cites(crate::swarm::cited::Calls::of(&[], &[], &["call_a1b2c3d4".to_string()]));
+        let result = said(send(Some(&hub), false, message("finding", None, None, invented)).await);
+        assert!(result.starts_with("sent: finding ") && result.contains("with a line of embraOS's in front of it") && result.contains("(call_x7k2m9qd)"), "{result}");
+        assert!(said(send(Some(&hub), false, message("finding", None, None, "The limit is 37 (call_a1b2c3d4).")).await).ends_with(" to all"));
+        assert!(said(send(Some(&hub), false, message("finding", None, None, "The limit is 37.")).await).ends_with(" to all"));
+        let sent: Vec<String> = link.sent.lock().unwrap().iter().map(|request| String::from_utf8_lossy(&request.payload).into_owned()).collect();
+        assert_eq!(sent[0], invented);
+        assert_eq!(
+            sent[1],
+            format!("[Written by boreas's embraOS, not by its intelligence] The turn that wrote the text below ran no tool. The text below cites a call id that no tool call of this instance's session has, and that stood in nothing its intelligence was sent: call_x7k2m9qd. What it says of the id rests on no read embraOS has on record.\n\n{invented}")
+        );
+        assert_eq!((sent[2].as_str(), sent[3].as_str()), ("The limit is 37 (call_a1b2c3d4).", "The limit is 37."));
+
+        let long = format!("{} (call_x7k2m9qd)", "x".repeat((16 << 10) - 40));
+        let refused = said(send(Some(&hub), false, message("decline", None, Some("0.4"), &long)).await);
+        assert!(refused.starts_with("ERR refused: this decline cites call ids that no tool call of this session has (call_x7k2m9qd), and with the line embraOS sends in front of such a message it is "), "{refused}");
+        assert_eq!(link.sent.lock().unwrap().len(), 4, "nothing was sent for it");
     }
 
     /// What `swarm_status` and `swarm_await` return carries no mark a swarm
