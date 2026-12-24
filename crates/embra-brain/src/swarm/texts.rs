@@ -5,9 +5,12 @@
 //! with one block that says so, who sent what, the epoch's goal and frame
 //! and the messages before it. Everything in such a block that comes from
 //! another instance — a name, a goal, a term, a body — is that instance's
-//! text: it is shown without the characters a page or a prompt hides, and
-//! with the marks the blocks are framed with broken (`<swarm_`), so that no
-//! text of a peer's ends the block it stands in or opens one of its own.
+//! text: it is shown without the characters a page or a prompt hides,
+//! without control markup of a chat format (`chat_markup`: a note of the
+//! OS's own stands in its place), and with the marks the blocks are framed
+//! with broken (`<swarm_`), so that no text of a peer's ends the block it
+//! stands in or opens one of its own, and none is structure to the model
+//! that reads it or to its server.
 //! The system prompt and the tool manifest are the same in a swarm turn as
 //! in any other.
 
@@ -75,14 +78,79 @@ pub(crate) fn broken(text: &str) -> String {
     out
 }
 
+/// What stands in another instance's text where control markup of a chat
+/// format stood (`chat_markup`): a model's reasoning or tool-call tags, a
+/// template's special tokens. Such markup is never shown: to a reader's
+/// model it is structure and no text, and a model that quotes it into its
+/// own reasoning is cut off there by its server. It is replaced and never
+/// spelt apart: a tag with a space in it is read as the tag, and written
+/// out again whole. The note says whose doing it is and what a fragment
+/// after it may be: a reader took a shorter note for damage to the
+/// message, and one that said nothing of the fragment a botched call
+/// leaves behind had its reader puzzle over that fragment until its
+/// tokens ran out. It names no tag, and is true as well where the sender
+/// named one on purpose.
+pub(crate) const MARKUP_REMOVED: &str =
+    "[embraOS removed control markup of a chat format here; where the sender's call went wrong, what stands after this note may be the rest of that call]";
+
+/// The same at every further place of one text.
+pub(crate) const MARKUP_REMOVED_AGAIN: &str = "[embraOS removed such markup here too]";
+
+/// `text` with a note in place of each run of such markup.
+pub(crate) fn unmarked(text: &str) -> std::borrow::Cow<'_, str> {
+    let runs = crate::chat_markup::runs(text);
+    if runs.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + MARKUP_REMOVED.len());
+    let mut at = 0;
+    for (n, run) in runs.iter().enumerate() {
+        out.push_str(&text[at..run.start]);
+        out.push_str(if n == 0 { MARKUP_REMOVED } else { MARKUP_REMOVED_AGAIN });
+        at = run.end;
+    }
+    out.push_str(&text[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Why a text of the intelligence's own (`what`: a message's body, a
+/// record's title) does not leave with such markup in it, when it holds
+/// any: where the first of it stands, and the two ways on. The sentence
+/// names no tag: a model told of one writes it out.
+pub(crate) fn markup_refused(what: &str, text: &str) -> Option<String> {
+    let runs = crate::chat_markup::runs(text);
+    let first = runs.first()?;
+    let before = text[..first.start].trim_end();
+    let lead = before.char_indices().rev().nth(39).map_or(before, |(at, _)| &before[at..]);
+    let whereabouts = if lead.is_empty() { "at its very start".to_string() } else { format!("the first of it after \"{}\"", shown(lead, 40)) };
+    let places = if runs.len() == 1 { "in one place".to_string() } else { format!("in {} places", runs.len()) };
+    Some(format!(
+        "refused: {what} holds control markup of a chat format ({places}, {whereabouts}), and none leaves in a message or a record. If a call went wrong while this was written, send it again with its text alone; if the markup is what the text is about, name it in words."
+    ))
+}
+
+/// Another instance's text as it is shown: without what a page or a prompt
+/// hides, without control markup of a chat format, `max` characters of it
+/// at most, and with the marks a block is framed with broken. The markup
+/// goes before the cut, so that no half of a tag is left at the cut; a
+/// text that grew by a note is cut like any other.
+fn readable(text: &str, max: usize, lines: bool) -> page::Text {
+    let pass = |text: &str, max: usize| if lines { page::shown_block(text, max) } else { page::shown(text, max) };
+    let whole = pass(text, usize::MAX);
+    let mut out = pass(&unmarked(&whole.text), max);
+    out.bytes = whole.bytes;
+    out.text = broken(&out.text);
+    out
+}
+
 /// What a swarm turn is told of the memories put before its work.
 pub(crate) const RECALLED_FOR_THE_WORK: &str = "The nodes above are this instance's own memory, found by the text of the work below. A message to the epoch carries only what you write in it.";
 
 /// One line of another instance's text, as a block carries it: at most
 /// `max` characters, an ellipsis when it was longer.
 pub(crate) fn shown(text: &str, max: usize) -> String {
-    let line = page::shown(text, max);
-    let mut out = broken(&line.text);
+    let line = readable(text, max, false);
+    let mut out = line.text;
     if line.cut {
         out.push('…');
     }
@@ -122,33 +190,34 @@ fn cut_note(block: &page::Text, id: MsgId) -> String {
 /// that was longer says how much of it is left out and how the whole is
 /// read, in a line of the OS's own.
 pub(crate) fn body(text: &str, max: usize, id: MsgId) -> String {
-    let block = page::shown_block(text, max);
-    format!("{}{}", quoted(&broken(&block.text), true), cut_note(&block, id))
+    let block = readable(text, max, true);
+    format!("{}{}", quoted(&block.text, true), cut_note(&block, id))
 }
 
 /// Another instance's text as a field of a tool's result holds it: its
 /// marks broken and its cut said, and no line marked, since a field is
 /// nobody's row.
 pub(crate) fn field(text: &str, max: usize, id: MsgId) -> String {
-    let block = page::shown_block(text, max);
-    format!("{}{}", broken(&block.text), cut_note(&block, id))
+    let block = readable(text, max, true);
+    format!("{}{}", block.text, cut_note(&block, id))
 }
 
 /// The same after a row's own words, on the row's line: the first line
 /// follows them as it is, and every later one is behind [`QUOTE`].
 pub(crate) fn row_body(text: &str, max: usize, id: MsgId) -> String {
-    let block = page::shown_block(text, max);
-    format!("{}{}", quoted(&broken(&block.text), false), cut_note(&block, id))
+    let block = readable(text, max, true);
+    format!("{}{}", quoted(&block.text, false), cut_note(&block, id))
 }
 
 /// A tool's result that carries other instances' texts (`swarm_status`,
 /// `swarm_await`), with the marks a swarm turn is framed with broken in
-/// every string of it: a block tells the intelligence to read the rest
-/// there, and the marks a block breaks arrived whole in the tool's result.
+/// every string of it, and a note in place of control markup of a chat
+/// format: a block tells the intelligence to read the rest there, and what
+/// a block breaks and removes arrived whole in the tool's result.
 pub(crate) fn defused(value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match value {
-        Value::String(text) => Value::String(broken(&text)),
+        Value::String(text) => Value::String(broken(&unmarked(&text))),
         Value::Array(items) => Value::Array(items.into_iter().map(defused).collect()),
         Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, value)| (key, defused(value))).collect()),
         other => other,
@@ -739,6 +808,74 @@ mod tests {
     }
 
     const FRAME: &str = "<swarm_frame version=\"1\">\nTerms:\n- K7: The seventh archive.\n</swarm_frame>";
+
+    /// How a message ended whose call went wrong while it was written: the
+    /// leftover of the call is the message's text.
+    const WENT_WRONG: &str = "  - meta b3: started 09:12:20, elapsed_ms=1\n</think>\n\n<tool_call>\n<function=swarm_send>\n<parameter=in_reply_to>\n0.4";
+
+    /// Control markup of a chat format in another instance's text is shown
+    /// nowhere: a note of the OS's own stands where each run of it stood,
+    /// the long one once a text, and what was written around it stays.
+    /// Shown as it came, a reader's model quoted the closing tag into its
+    /// own reasoning, where its server took it for the reasoning's end;
+    /// spelt apart, as the blocks' own marks are broken, it was read as the
+    /// tag and written out whole.
+    #[test]
+    fn control_markup_of_a_chat_format_in_another_instances_text_is_replaced_by_a_note() {
+        let id = MsgId { author: 3, seq: 2 };
+        let expected = format!("  - meta b3: started 09:12:20, elapsed_ms=1\n{MARKUP_REMOVED}\n0.4");
+        assert_eq!(unmarked(WENT_WRONG), expected);
+        assert_eq!(field(WENT_WRONG, 4096, id), expected);
+        assert_eq!(body(WENT_WRONG, 4096, id), format!(">   - meta b3: started 09:12:20, elapsed_ms=1\n> {MARKUP_REMOVED}\n> 0.4"));
+        assert_eq!(shown("it ends </think> there", 400), format!("it ends {MARKUP_REMOVED} there"));
+        // Spelt apart it is the same markup, and a second place gets the short note.
+        let twice = unmarked("a < think> b <|im_end|> c </ tool_call> d").into_owned();
+        assert_eq!(twice, format!("a {MARKUP_REMOVED} b {MARKUP_REMOVED_AGAIN} c {MARKUP_REMOVED_AGAIN} d"));
+        let in_a_row = row_body(WENT_WRONG, 4096, id);
+        let in_a_result = defused(serde_json::json!({"body": WENT_WRONG}))["body"].as_str().unwrap().to_string();
+        for out in [expected.as_str(), twice.as_str(), in_a_row.as_str(), in_a_result.as_str()] {
+            assert!(!crate::chat_markup::holds(out), "{out}");
+            assert!(out.contains(MARKUP_REMOVED));
+        }
+        // The notes hold no markup themselves, and name no tag.
+        for note in [MARKUP_REMOVED, MARKUP_REMOVED_AGAIN] {
+            assert!(!crate::chat_markup::holds(note) && !note.contains("think") && !note.contains('<'), "{note}");
+        }
+        // The markup goes before the cut: a cut that falls inside a tag
+        // leaves no half of one.
+        let cut_in_a_tag = shown("abcdefgh </think> and more", 12);
+        assert!(!cut_in_a_tag.contains('<') && cut_in_a_tag.starts_with("abcdefgh [em"), "{cut_in_a_tag}");
+        // A tag written around a character a prompt hides is the tag.
+        assert_eq!(shown("x </thi\u{200b}nk> y", 400), format!("x {MARKUP_REMOVED} y"));
+    }
+
+    /// A text without such markup is shown as it was before the markup was
+    /// looked for: an angle bracket in prose or code is none.
+    #[test]
+    fn a_text_without_chat_markup_is_shown_as_it_was() {
+        let id = MsgId { author: 1, seq: 9 };
+        for text in ["a < b and Vec<function>, then <div> and x <think about it>", "plain", "line one\nline two <= three", "<swarm_work> is broken, not removed"] {
+            assert!(matches!(unmarked(text), std::borrow::Cow::Borrowed(_)), "{text}");
+            assert_eq!(field(text, 4096, id), broken(&page::shown_block(text, 4096).text));
+            assert_eq!(shown(text, 4096), broken(&page::shown(text, 4096).text));
+        }
+    }
+
+    /// The refusal of a text of the intelligence's own with such markup in
+    /// it says where the first of it stands and names no tag: a model told
+    /// of a tag writes it out.
+    #[test]
+    fn a_text_with_chat_markup_is_refused_in_a_sentence_that_names_no_tag() {
+        let why = markup_refused("the body", WENT_WRONG).expect("refused");
+        assert_eq!(
+            why,
+            "refused: the body holds control markup of a chat format (in one place, the first of it after \" meta b3: started 09:12:20, elapsed_ms=1\"), and none leaves in a message or a record. If a call went wrong while this was written, send it again with its text alone; if the markup is what the text is about, name it in words."
+        );
+        assert!(!crate::chat_markup::holds(&why) && !why.contains("think"));
+        let two = markup_refused("the record's title", "<|im_end|> and </think>").expect("refused");
+        assert!(two.starts_with("refused: the record's title holds control markup of a chat format (in 2 places, at its very start)"), "{two}");
+        assert_eq!(markup_refused("the body", "a < b, Vec<function>"), None);
+    }
 
     /// What a member's swarm turn is told, whole: that the operator did not
     /// type, who asks and as what, that the soul outranks all of it, what

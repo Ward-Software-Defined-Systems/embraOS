@@ -257,6 +257,7 @@ fn ended_words(outcome: TurnOutcome) -> &'static str {
         TurnOutcome::MaxTokens => "max_tokens",
         TurnOutcome::Pause => "pause",
         TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded) => "cut: the server's answer ended before it said why",
+        TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled) => "cut: the visible text read as the rest of the reasoning, and is in `reasoning`",
         TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => "cut: the context window was full",
         TurnOutcome::EarlyStop(_) => "cut",
     }

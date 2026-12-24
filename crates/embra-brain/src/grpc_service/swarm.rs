@@ -844,6 +844,9 @@ pub(super) fn end_notice(job: &Job, outcome: TurnOutcome, provider: ProviderKind
         TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded) => {
             Some(format!("This swarm turn was cut: the model server closed the stream before the reply was finished. Its row and the reply so far are saved; {once_more}."))
         }
+        TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled) => Some(format!(
+            "This swarm turn was cut: the model server ended the model's reasoning before the model did, so the text above is the rest of that reasoning, with any answer somewhere in it. Its row and the reply up to that call are saved, the text above is not; {once_more}."
+        )),
         _ => None,
     }
 }
@@ -926,8 +929,11 @@ fn verdict(id: MsgId, report: Option<&Report>, said: Option<&str>, attempt: u32,
             Verdict::Decline { why: format!("the provider of this instance's model refused the request{category}. No other model was asked."), stalls: false }
         }
         TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => Verdict::Decline { why: "this instance's operator stopped the turn.".to_string(), stalls: false },
-        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) | TurnOutcome::ToolUse | TurnOutcome::Pause if first => Verdict::Again,
-        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) | TurnOutcome::ToolUse | TurnOutcome::Pause => {
+        // A reply whose visible text was the rest of its reasoning is no
+        // answer either: run once more, and then declined in the words of
+        // a failed call, which name no tag to whoever reads the decline.
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled) | TurnOutcome::ToolUse | TurnOutcome::Pause if first => Verdict::Again,
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled) | TurnOutcome::ToolUse | TurnOutcome::Pause => {
             Verdict::Decline { why: "the model call of its turn failed, twice.".to_string(), stalls: false }
         }
         TurnOutcome::EarlyStop(reason) => Verdict::Decline { why: format!("the provider of this instance's model stopped the reply early ({reason:?})."), stalls: false },
@@ -1671,7 +1677,16 @@ impl Runner {
             None => {
                 let Some((block, row, key, shows)) = self.told(place, &seat.session, &work, read_only) else { return };
                 let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key).telling(matches!(work, Work::Task { .. })).showing(shows);
+                // While the turn runs, an answer its intelligence sends
+                // itself without naming what it answers is taken to
+                // answer the work the turn was started for, where that is
+                // one message (`tools::swarm::send`).
+                hub.turn_works_on(match &work {
+                    Work::Task { arrival, .. } => Some(arrival.id),
+                    Work::Lead { .. } | Work::Reports { .. } | Work::CloseRefused { .. } => None,
+                });
                 let said = self.turn(&job, row, cfg).await;
+                hub.turn_works_on(None);
                 (job.report(), said, hub.turn_untold())
             }
         };
@@ -1686,6 +1701,9 @@ impl Runner {
             match report.outcome {
                 TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => hub.call_ended(true),
                 TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => {}
+                // A reply whose visible text was the rest of its reasoning
+                // among them: the model server answered, and the turn is
+                // run once more.
                 _ => hub.call_ended(false),
             }
         }
@@ -1850,7 +1868,7 @@ impl Runner {
             None => Some(format!("the turn that drafts its frame could not be run. {}", act::sentence(said.as_deref().unwrap_or("no reason was given")))),
             Some(report) => match report.outcome {
                 TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => Some("the turn that drafts its frame was stopped.".to_string()),
-                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => Some("a model call of the turn that drafts its frame failed. /swarm form forms it again.".to_string()),
+                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled) => Some("a model call of the turn that drafts its frame failed. /swarm form forms it again.".to_string()),
                 _ => None,
             },
         };
@@ -3328,6 +3346,91 @@ mod tests {
         assert!(shown.iter().any(|frame| frame.ends_with("Its row and the reply so far are saved; it is not run again.")), "{shown:?}");
         assert!(!shown.iter().any(|frame| frame.contains("whoever sent the work is told")), "{shown:?}");
         assert!(brain.sent().is_empty(), "the leader's work sends nothing");
+    }
+
+    /// The model reasons `thought` and its reply's visible text is `text`.
+    fn reasons_and_says(thought: &str, text: &str) -> wiremock::ResponseTemplate {
+        stream(format!("{}{}{}data: [DONE]\n\n", chunk(json!({"reasoning": thought}), None), chunk(json!({"content": text}), None), chunk(json!({}), Some("stop"))))
+    }
+
+    /// A member answers its work itself with `swarm_send` and names no
+    /// message: the answer is the work's, sent to whoever sent the work,
+    /// and the turn's closing words are sent as no second answer. The
+    /// message used to go to every member as an answer to nothing, and the
+    /// closing words, a line that said the answer was sent, were recorded
+    /// as the work's answer.
+    #[tokio::test]
+    async fn an_answer_a_member_sends_without_naming_its_work_answers_the_work_and_its_closing_words_are_not_sent() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(calls("", "swarm_send", json!({"kind": "report", "body": "Three rooms, 42 doors."}))).then(says("Report sent to atlas."));
+
+        assert_eq!(runner.step().await, Next::Again);
+
+        assert_eq!(brain.sent(), [("report".to_string(), vec![0], Some("0.4".to_string()), "Three rooms, 42 doors.".to_string())]);
+        assert_eq!(brain.acked(), ["0.4"]);
+        let told = last_of(&model.asked().await[1], "tool");
+        assert!(told.starts_with("sent: report ") && told.ends_with("to atlas, as the answer to 0.4: `in_reply_to` was left out, and this turn was started for 0.4"), "{told}");
+        assert_eq!(brain.hub.turn_work(), None, "the turn is over");
+    }
+
+    /// A swarm turn whose last reply is the rest of the model's reasoning
+    /// (its server ended the reasoning at a tag the model wrote out) has
+    /// no answer: nothing of that text is sent to the epoch, the turn is
+    /// run once more, and cut again the work is declined in the brain's
+    /// own words, which name no tag. A brain whose server answered is not
+    /// counted as one that does not answer. The text used to be the turn's
+    /// answer, sent to whoever asked.
+    #[tokio::test]
+    async fn a_swarm_turn_whose_reply_is_the_rest_of_its_reasoning_sends_none_of_it_and_is_run_once_more() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        let spill = || reasons_and_says("The message ends with the tag `", "`. So its call went wrong, and the answer is in here somewhere.");
+        model.script.then(spill()).then(spill());
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(brain.sent().is_empty() && brain.acked().is_empty(), "nothing of it is sent");
+        let shown = console.through("end:").await;
+        assert!(
+            shown.iter().any(|frame| frame.starts_with("warning:This swarm turn was cut: the model server ended the model's reasoning before the model did") && frame.ends_with("the swarm runs it once more.")),
+            "{shown:?}"
+        );
+        assert!(brain.sessions.read().await.cut_turn().is_none(), "nothing is kept for /continue");
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent(),
+            [("decline".to_string(), vec![0], Some("0.4".to_string()), "[Written by boreas's embraOS, not by its intelligence] The work was not done: the model call of its turn failed, twice.".to_string())]
+        );
+        assert!(!brain.hub.not_answering(), "its model server answered both times");
+        let saved = serde_json::Value::Array(brain.mem.docs("sessions.epoch-3f9a1c2e77b0.history")).to_string();
+        assert!(saved.contains("[Swarm task 0.4 from atlas]"), "the turn's row is on record: {saved}");
+        assert!(!saved.contains("somewhere"), "none of the text is: {saved}");
+    }
+
+    /// A member's message whose text holds control markup of a chat format
+    /// (the leftover of a call that went wrong) reaches the turn with a
+    /// note of the OS's own in the markup's place: the model is shown no
+    /// tag it could quote into its own reasoning.
+    #[tokio::test]
+    async fn a_peers_message_with_chat_markup_reaches_the_turn_with_a_note_in_its_place() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let went_wrong = "Count the doors.\n</think>\n\n<tool_call>\n<function=swarm_send>\n<parameter=in_reply_to>\n0.2";
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, went_wrong));
+        model.script.then(says("42 doors."));
+
+        assert_eq!(runner.step().await, Next::Again);
+
+        let told = last_of(&model.asked().await[0], "user");
+        assert!(!crate::chat_markup::holds(&told), "{told}");
+        assert!(told.contains(&format!("> Count the doors.\n> {}\n> 0.2", texts::MARKUP_REMOVED)), "{told}");
+        let rows = serde_json::Value::Array(brain.mem.docs("sessions.epoch-3f9a1c2e77b0.history")).to_string();
+        assert!(rows.contains("[Swarm task 0.4 from atlas] Count the doors."), "the turn's row is on record: {rows}");
+        assert!(!rows.contains("</think>") && !rows.contains("<tool_call>"), "and holds no markup either: {rows}");
     }
 
     /// A swarm turn that a failed model call cuts is run once more: the

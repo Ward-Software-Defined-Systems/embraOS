@@ -358,11 +358,19 @@ mod activity_tests {
         let out = dispatch("time", serde_json::json!({}), ctx).await;
         assert!(out.is_ok(), "{out:?}");
 
-        let mine: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok())
-            .filter(|e| {
-                matches!(e, Event::ToolStarted { name, .. } | Event::ToolFinished { name, .. } if name == "time")
-            })
-            .collect();
+        // The bus is the process's: every other test's events are on it
+        // too. A receiver that fell behind them is told so once and reads
+        // on from the oldest event kept, which this dispatch's two are
+        // newer than: the word that it lagged ends nothing.
+        let mine: Vec<Event> = std::iter::from_fn(|| loop {
+            match events.try_recv() {
+                Ok(event) => return Some(event),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        })
+        .filter(|e| matches!(e, Event::ToolStarted { name, .. } | Event::ToolFinished { name, .. } if name == "time"))
+        .collect();
         assert!(
             matches!(mine.first(), Some(Event::ToolStarted { origin: ToolOrigin::Cron, .. })),
             "{mine:?}"

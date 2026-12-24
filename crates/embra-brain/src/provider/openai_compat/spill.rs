@@ -1,0 +1,459 @@
+//! Whether a reply's visible text is the rest of its reasoning.
+//!
+//! A model server hands a reply over in two parts, the reasoning and the
+//! visible text, and the reasoning ends at the first tag that closes it,
+//! whoever wrote the tag and why. A model that writes the tag out inside
+//! its reasoning (it quotes a message that holds one, or it thinks about
+//! chat formats) is cut off there, and the rest of what it thinks arrives
+//! as its reply: shown to the operator, kept in the session, sent to the
+//! other members of an epoch. It happens on a server that finds the tag by
+//! reading the text, whatever the model, and on one that matches the
+//! model's own token with a model that writes the tag as that token. The
+//! brain cannot see which it speaks to, and asks every reply of an
+//! OpenAI-compatible server the same question.
+//!
+//! The question is asked of the cut alone: how the reasoning stops and how
+//! the visible text begins. A reply that is one begins a sentence; the
+//! rest of a thought begins in the middle of one, and leaves open what the
+//! reasoning had opened. No model is named and no server: the signs are of
+//! the text.
+//!
+//! - the visible text begins in the middle of a sentence: with closing
+//!   punctuation, a backslash, or a quotation mark that closes;
+//! - it begins with control markup of a chat format (`chat_markup`);
+//! - the reasoning ends on a quotation mark that opens, and the visible
+//!   text begins with the one that closes it: a quoted tag was cut out;
+//! - the end of the reasoning opens a reasoning tag that nothing closes;
+//! - the reasoning stops inside a sentence and the visible text goes on in
+//!   lower case;
+//! - the reasoning stops inside a code span its last line opened, or
+//!   inside a code block, and the visible text closes it: a model that
+//!   sketches a chat template writes the tags inside one.
+//!
+//! The last three are weak signs: a short reply in lower case after a
+//! reasoning that ended without a full stop shows one too, and so does a
+//! reply after a reasoning whose last line was written carelessly. Alone
+//! they decide only at the reply's end ([`weak`], [`rest_of_the_reasoning`]):
+//! where the visible text holds a tag a reasoning is framed with, as the
+//! rest of a reasoning that was cut at one does and a reply does not; and,
+//! for a text that goes on in lower case, where the reply goes on to call
+//! a tool, and a wrong guess costs a line of narration.
+//!
+//! White space at the cut says nothing (a server may drop it, and another
+//! may leave a line's end before every reply), and what the reasoning
+//! quoted long before the cut is no sign: it is read at its end, and for
+//! what is still open there. How often each sign is right and wrong on
+//! replies that were kept is counted by the ignored test below, over a
+//! file of cuts.
+
+use crate::chat_markup;
+
+/// How much of the reasoning's end is read, in characters.
+const WINDOW: usize = 200;
+
+/// How much visible text is waited for before the cut is read, in
+/// characters past its white space: a quotation mark, a full stop and what
+/// follows it.
+const ENOUGH: usize = 3;
+
+/// The same for a text that begins with `<`: a tag with its value.
+const ENOUGH_FOR_A_TAG: usize = 48;
+
+/// What the cut shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sign {
+    MidSentence,
+    Markup,
+    QuoteCutInTwo,
+    TagLeftOpen,
+    GoesOnInLowerCase,
+    CodeSpanLeftOpen,
+    CodeBlockLeftOpen,
+}
+
+impl Sign {
+    fn is_weak(self) -> bool {
+        matches!(self, Sign::GoesOnInLowerCase | Sign::CodeSpanLeftOpen | Sign::CodeBlockLeftOpen)
+    }
+}
+
+/// Whether the signs are too weak to decide by themselves: weak ones with
+/// no other beside them.
+pub(super) fn weak(signs: &[Sign]) -> bool {
+    !signs.is_empty() && signs.iter().all(|sign| sign.is_weak())
+}
+
+/// Whether a visible text that showed weak signs alone is the rest of the
+/// reasoning, asked once the reply has ended and `visible` is all of it.
+/// A text that holds a tag a reasoning is framed with is, when it goes on
+/// in lower case or closes the code span or block the reasoning left
+/// open: the rest of a reasoning that was cut at such a tag names it
+/// again, and a reply does not. Without one, only a text that goes on in
+/// lower case in a reply that calls a tool is: a careless last line of
+/// reasoning before a step's narration leaves a code span open too, and
+/// five of 3,886 kept steps did.
+pub(super) fn rest_of_the_reasoning(signs: &[Sign], visible: &str, calls_a_tool: bool) -> bool {
+    let visible = visible.trim_start();
+    let goes_on = signs.contains(&Sign::GoesOnInLowerCase);
+    let closes = signs.iter().any(|sign| match sign {
+        Sign::CodeSpanLeftOpen => visible.lines().next().is_some_and(|line| line.contains('`')),
+        Sign::CodeBlockLeftOpen => visible.lines().any(fences),
+        Sign::GoesOnInLowerCase | Sign::MidSentence | Sign::Markup | Sign::QuoteCutInTwo | Sign::TagLeftOpen => false,
+    });
+    (goes_on && calls_a_tool) || ((goes_on || closes) && chat_markup::holds_reasoning_tag(visible))
+}
+
+/// A line that opens or closes a code block.
+fn fences(line: &str) -> bool {
+    line.trim_start().starts_with("```")
+}
+
+/// The tag a reasoning opens with where a template writes it as text.
+const OPENS: &str = "<think>";
+const CLOSES: &str = "</think>";
+
+/// Punctuation that closes and begins no sentence, in the scripts'
+/// own forms: a comma, a full stop, a bracket that closes, a quotation
+/// mark that only ever closes.
+fn closes(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '?' | ')' | ']' | '}' | '…'
+            | '。' | '、' | '，' | '；' | '：' | '？' | '）' | '］' | '｝' | '」' | '』' | '】' | '》' | '〉'
+            | '»' | '›' | '،' | '؛' | '؟' | '।' | '॥'
+    )
+}
+
+/// A quotation mark that may close.
+fn closing_quote(c: char) -> bool {
+    matches!(c, '"' | '\'' | '`' | '’' | '”')
+}
+
+/// The mark that closes what `c` opens.
+fn partner(c: char) -> &'static [char] {
+    match c {
+        '`' => &['`'],
+        '"' => &['"'],
+        '\'' => &['\''],
+        '“' => &['”'],
+        '‘' => &['’'],
+        '„' => &['“', '”'],
+        '‚' => &['‘', '’'],
+        '«' => &['»'],
+        '‹' => &['›'],
+        '「' => &['」'],
+        '『' => &['』'],
+        '《' => &['》'],
+        '〈' => &['〉'],
+        _ => &[],
+    }
+}
+
+/// What a sentence, a quotation or a line of a list can end on: after it
+/// a text that begins in lower case is no sign.
+fn ends_a_sentence(c: char) -> bool {
+    (closes(c) && !matches!(c, ',' | '、' | '，' | '،')) || matches!(c, '!' | '！' | '"' | '\'' | '`' | '’' | '”' | '*' | '>')
+}
+
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether the visible text begins in the middle of a sentence.
+fn mid_sentence(visible: &str) -> bool {
+    let mut chars = visible.chars();
+    let Some(first) = chars.next() else { return false };
+    let second = chars.next();
+    let third = chars.next();
+    // A full stop before a word is a name's own (`.env`), and a colon or a
+    // semicolon before anything but a space is a face.
+    let stop_alone = |after: Option<char>| after.is_none_or(|c| !word(c));
+    match first {
+        '\\' => true,
+        '.' => stop_alone(second),
+        ':' | ';' => second.is_none_or(char::is_whitespace),
+        c if closes(c) => true,
+        c if closing_quote(c) => match second {
+            None => true,
+            Some('.') => stop_alone(third),
+            Some(c) => c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '—' | '–' | '-'),
+        },
+        _ => false,
+    }
+}
+
+/// The last `WINDOW` characters of `text`.
+fn end_of(text: &str) -> &str {
+    match text.char_indices().rev().nth(WINDOW - 1) {
+        Some((at, _)) => &text[at..],
+        None => text,
+    }
+}
+
+/// What the cut between `reasoning` and `visible` shows. `whole`: the
+/// reply has ended, and `visible` is all of its visible text. `None`: not
+/// enough of the visible text has arrived to read the cut.
+pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Sign>> {
+    let visible = visible.trim_start();
+    let enough = if visible.starts_with('<') { ENOUGH_FOR_A_TAG } else { ENOUGH };
+    if !whole && visible.chars().nth(enough - 1).is_none() {
+        return None;
+    }
+    let mut signs = Vec::new();
+    let Some(first) = visible.chars().next() else { return Some(signs) };
+    let all = reasoning.trim();
+    let end = end_of(all);
+    if mid_sentence(visible) {
+        signs.push(Sign::MidSentence);
+    }
+    if chat_markup::at(visible).is_some() {
+        signs.push(Sign::Markup);
+    }
+    let last = end.chars().next_back();
+    if last.is_some_and(|last| partner(last).contains(&first)) {
+        signs.push(Sign::QuoteCutInTwo);
+    }
+    // A tag a server left at the reasoning's very start opened the
+    // reasoning itself, and is not one the model wrote out.
+    if let Some(at) = end.rfind(OPENS)
+        && !end[at..].contains(CLOSES)
+        && !(at == 0 && end.len() == all.len())
+    {
+        signs.push(Sign::TagLeftOpen);
+    }
+    if first.is_lowercase() && last.is_some_and(|last| !ends_a_sentence(last)) {
+        signs.push(Sign::GoesOnInLowerCase);
+    }
+    // What the reasoning opened and did not close: a code block, by the
+    // lines that open and close one over all of it, or else a code span
+    // on its last line, by that line's back ticks.
+    if all.lines().filter(|line| fences(line)).count() % 2 == 1 {
+        signs.push(Sign::CodeBlockLeftOpen);
+    } else if all.lines().next_back().is_some_and(|line| line.replace("```", "").matches('`').count() % 2 == 1) {
+        signs.push(Sign::CodeSpanLeftOpen);
+    }
+    Some(signs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signs(reasoning: &str, visible: &str) -> Vec<Sign> {
+        read(reasoning, visible, true).unwrap()
+    }
+
+    /// A reply that begins a sentence after a reasoning that ended one
+    /// shows no sign, whatever white space the server left at the cut.
+    #[test]
+    fn a_reply_that_begins_a_sentence_shows_no_sign() {
+        let reasoning = "The user asks for the limit. I read the file; it is 37.";
+        for visible in [
+            "The limit is 37.",
+            "\n\nThe limit is 37.",
+            "37",
+            "`limits.rs` sets it to 37.",
+            "\"Harbor\" is the project's name.",
+            ".env holds it.",
+            ":) it is 37",
+            "- 37\n- 90",
+            "**37**",
+            "(37, as the file says)",
+            "{\"limit\": 37}",
+            "¿Cuál? 37.",
+            "限度は37です。",
+            "ok, 37.",
+        ] {
+            assert_eq!(signs(reasoning, visible), [], "{visible:?}");
+        }
+        assert_eq!(signs("", "anything, even this"), [], "a reply without reasoning has no cut");
+    }
+
+    /// The rest of a thought begins in the middle of a sentence: closing
+    /// punctuation, a backslash, a quotation mark that closes, in any
+    /// script, and behind any white space.
+    #[test]
+    fn a_text_that_begins_mid_sentence_is_the_rest_of_the_reasoning() {
+        let reasoning = "The message ends with the tag";
+        for visible in [
+            ". Then the call begins again.",
+            "\n\n, which closes the block.",
+            ") and after it the call.",
+            "` is what the template writes.",
+            "\" is the last line.",
+            "”, and nothing follows.",
+            "\\n\\n and then the call",
+            "'. So the sender's call went wrong.",
+            "`.",
+            "\"",
+            "。それから",
+            "」と書いてある",
+            "… and so on",
+            ": so it was never closed",
+        ] {
+            assert!(signs(reasoning, visible).contains(&Sign::MidSentence), "{visible:?}");
+        }
+    }
+
+    /// A visible text that begins with markup of a chat format is no
+    /// reply, spelt apart or not.
+    #[test]
+    fn a_text_that_begins_with_chat_markup_is_the_rest_of_the_reasoning() {
+        let reasoning = "I should look at how the message ends.";
+        for visible in ["<tool_call>\n<function=swarm_send>", "\n\n< tool_call>\n< function=swarm_send>", "</think>\n\nNow the answer", "<|im_end|>", "<｜end▁of▁sentence｜>"] {
+            assert_eq!(signs(reasoning, visible), [Sign::Markup], "{visible:?}");
+        }
+        assert_eq!(signs(reasoning, "<details>\nA normal reply."), []);
+    }
+
+    /// A quoted tag that was cut out leaves its two quotation marks on
+    /// either side of the cut.
+    #[test]
+    fn a_quotation_cut_in_two_is_the_rest_of_the_reasoning() {
+        assert_eq!(signs("the block ends with `", "` and then"), [Sign::MidSentence, Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]);
+        assert_eq!(signs("the block ends with `", "`tool_call` follows"), [Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]);
+        assert_eq!(signs("it says “", "”which is odd"), [Sign::QuoteCutInTwo]);
+        assert_eq!(signs("it says «", "»which is odd"), [Sign::MidSentence, Sign::QuoteCutInTwo]);
+        assert_eq!(signs("it says \"", "'which is odd"), [], "another mark closes nothing");
+    }
+
+    /// The end of the reasoning opens a reasoning tag that nothing closes:
+    /// the closing one was taken for the reasoning's end. The tag a server
+    /// leaves at the reasoning's own start is none the model wrote, and
+    /// what the reasoning quoted long before its end is not read.
+    #[test]
+    fn a_reasoning_tag_left_open_at_the_reasonings_end_is_a_sign() {
+        assert_eq!(signs("Templates wrap it: <think> the thought ", "Then the answer"), [Sign::TagLeftOpen]);
+        assert_eq!(signs("Templates wrap it: <think> the thought </think> and so on.", "Then the answer"), []);
+        assert_eq!(signs("<think> I read the file. It is 37.", "The limit is 37."), [], "the reasoning's own opening");
+        let long_ago = format!("A template writes <think> first. {} So the limit is 37.", "The file has many lines. ".repeat(20));
+        assert_eq!(signs(&long_ago, "The limit is 37."), []);
+    }
+
+    /// A reasoning that stops inside a sentence, and a visible text that
+    /// goes on in lower case, are one sentence cut in two. A reasoning
+    /// that ended its sentence, and a text that begins with a capital,
+    /// are not.
+    #[test]
+    fn a_sentence_that_goes_on_in_lower_case_is_the_rest_of_the_reasoning() {
+        assert_eq!(signs("the closing tag is", "what ends the block, so the rest"), [Sign::GoesOnInLowerCase]);
+        assert_eq!(signs("the closing tag is", "What ends the block is the tag."), []);
+        assert_eq!(signs("I have the answer.", "it is 37"), []);
+        assert_eq!(signs("Let me answer:", "it is 37"), []);
+        assert_eq!(signs("答えは次の通り。", "it is 37"), []);
+        assert_eq!(signs("the limit, as read,", "is 37"), [Sign::GoesOnInLowerCase], "a comma ends no sentence");
+        // Alone it is weak; beside another sign the other decides.
+        assert!(weak(&signs("the closing tag is", "what ends the block")));
+        assert!(!weak(&signs("the block ends with `", "` and then")) && !weak(&[]));
+    }
+
+    /// A reasoning that stops inside a code span or a code block it opened
+    /// was cut there: a model that sketches a chat template writes the
+    /// tags inside one, and the visible text then begins with the rest of
+    /// the sketch, which no other sign sees. The sign is weak: a careless
+    /// last line shows it too.
+    #[test]
+    fn a_reasoning_that_stops_inside_a_code_span_or_a_code_block_shows_a_weak_sign() {
+        let span = signs("In the template the assistant turn is:\n\n`<|user|>{prompt}<|assistant|>", "{reasoning}</think>{answer}`\n\nAnother family writes it");
+        assert_eq!(span, [Sign::CodeSpanLeftOpen]);
+        let block = signs("The template:\n```\n<|assistant|>", "{reasoning}\n```\nSo the block ends there.");
+        assert_eq!(block, [Sign::CodeBlockLeftOpen]);
+        assert!(weak(&span) && weak(&block));
+        // A span or a block the reasoning closed is none, nor is a block's own last line.
+        assert_eq!(signs("I will call `file_read` on `limits.rs`.", "The limit is 37."), []);
+        assert_eq!(signs("The file:\n```\nLIMIT = 37\n```", "The limit is 37."), []);
+        assert_eq!(signs("One earlier line has ` a stray tick.\nThe last line has none.", "The limit is 37."), []);
+    }
+
+    /// Weak signs decide at the reply's end: the text closes what the
+    /// reasoning left open, and the reply calls a tool or the text holds a
+    /// reasoning tag. A reply in lower case, or one after a careless last
+    /// line of reasoning, is the reply.
+    #[test]
+    fn weak_signs_decide_at_the_replys_end() {
+        let span = [Sign::CodeSpanLeftOpen];
+        let rest = "{reasoning}</think>{answer}`\n\nAnother family writes it";
+        assert!(rest_of_the_reasoning(&span, rest, false) && rest_of_the_reasoning(&span, rest, true), "the text holds a reasoning tag");
+        assert!(!rest_of_the_reasoning(&span, "`limits.rs` sets the limit.", true), "a step's narration after a careless last line");
+        assert!(!rest_of_the_reasoning(&span, "The limit is 37.\n`LIMIT` says so, as </think> would not.", true), "the first line closes no span");
+        let block = [Sign::CodeBlockLeftOpen];
+        assert!(rest_of_the_reasoning(&block, "{reasoning}</think>\n```\nSo it ends.", false));
+        assert!(!rest_of_the_reasoning(&block, "{reasoning}\n```\nSo it ends.", true), "no reasoning tag in it");
+        assert!(!rest_of_the_reasoning(&block, "The limit is 37, and </think> is a tag.", true), "no line closes the block");
+        let lower = [Sign::GoesOnInLowerCase];
+        assert!(rest_of_the_reasoning(&lower, "and then the file", true) && !rest_of_the_reasoning(&lower, "ok, done", false));
+        assert!(rest_of_the_reasoning(&lower, "and so </think> closes it", false));
+    }
+
+    /// The cut is read once enough of the visible text is here: three
+    /// characters past its white space, a tag's length when it begins
+    /// with `<`, or all of it when the reply has ended.
+    #[test]
+    fn the_cut_is_read_once_enough_of_the_text_has_arrived() {
+        let reasoning = "the tag is `";
+        assert_eq!(read(reasoning, "", false), None);
+        assert_eq!(read(reasoning, "\n\n", false), None);
+        assert_eq!(read(reasoning, "`", false), None, "one character says nothing yet");
+        assert_eq!(read(reasoning, "\n `.", false), None);
+        assert_eq!(read(reasoning, "\n `.e", false), Some(vec![Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]), "`.env` is a name, and no sentence's end");
+        assert_eq!(read(reasoning, "`. T", false), Some(vec![Sign::MidSentence, Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]));
+        assert_eq!(read(reasoning, "<tool_c", false), None, "a tag is waited for");
+        assert_eq!(read("I think.", "<tool_c", true), Some(vec![]), "the reply ended: what is here is read");
+        assert_eq!(read("I think.", &format!("<tool_call>{}", " ".repeat(48)), false), Some(vec![Sign::Markup]));
+        assert_eq!(read("I think.", "", true), Some(vec![]), "no visible text, no cut");
+        assert_eq!(read("I think.", "The", false), Some(vec![]));
+    }
+
+    /// The rule over a file of cuts, one a line: a label, the end of a
+    /// reasoning and the start of the visible text, each in hex, parted
+    /// by tabs, and `tool` where the reply went on to call one. It prints
+    /// how many of each label are taken for the rest of the reasoning, as
+    /// the parser takes them (a weak sign by what the reply's end shows),
+    /// and by which signs, and fails when a line labelled `normal… last
+    /// step` is: such a reply's turn would have been cut. A step that
+    /// calls a tool loses a line of narration to a wrong guess, and its
+    /// count is printed. The file is
+    /// made from replies that were kept (a model gateway's records, a
+    /// test's runs), which stay outside the repository:
+    /// `EMBRA_SPILL_CUTS=<file> cargo test -p embra-brain the_rule_over_a_file_of_cuts -- --ignored --nocapture`.
+    /// With `EMBRA_SPILL_CUTS_LINES` set it prints the lines that show a
+    /// sign as well, by their numbers.
+    #[test]
+    #[ignore = "reads a file of recorded cuts named by EMBRA_SPILL_CUTS"]
+    fn the_rule_over_a_file_of_cuts() {
+        let path = std::env::var("EMBRA_SPILL_CUTS").expect("EMBRA_SPILL_CUTS names the file");
+        let unhex = |hex: &str| -> String {
+            let bytes: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex")).collect();
+            String::from_utf8(bytes).expect("UTF-8")
+        };
+        let lines = std::env::var_os("EMBRA_SPILL_CUTS_LINES").is_some();
+        let mut counts: std::collections::BTreeMap<String, (usize, usize, std::collections::BTreeMap<String, usize>)> = std::collections::BTreeMap::new();
+        for (number, line) in std::fs::read_to_string(&path).expect("the file reads").lines().enumerate() {
+            let mut parts = line.split('\t');
+            let (Some(label), Some(reasoning), Some(visible)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let calls_a_tool = parts.next() == Some("tool");
+            let visible = unhex(visible);
+            let mut found = signs(&unhex(reasoning), &visible);
+            if weak(&found) && !rest_of_the_reasoning(&found, &visible, calls_a_tool) {
+                found.clear();
+            }
+            if lines && !found.is_empty() {
+                println!("line {} {found:?}", number + 1);
+            }
+            let row = counts.entry(label.to_string()).or_default();
+            row.0 += 1;
+            row.1 += usize::from(!found.is_empty());
+            for sign in found {
+                *row.2.entry(format!("{sign:?}")).or_default() += 1;
+            }
+        }
+        let mut wrong = 0;
+        for (label, (all, flagged, by_sign)) in &counts {
+            println!("{label:40} {flagged:5} of {all:5}   {by_sign:?}");
+            if label.starts_with("normal") && label.contains("last step") {
+                wrong += flagged;
+            }
+        }
+        assert_eq!(wrong, 0, "a turn's last reply that was kept as normal is taken for the rest of its reasoning");
+    }
+}

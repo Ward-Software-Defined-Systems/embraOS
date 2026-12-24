@@ -237,6 +237,14 @@ server reads the model's file.
 
 ---
 
+## When a Reply Is the Rest of the Reasoning
+
+A model's reasoning ends at the first tag that closes it. A model that writes that tag out inside its reasoning, because it quotes a text that holds one or thinks about chat formats, is cut off there, and the rest of what it thinks arrives as its reply. Ollama and LM Studio find the tag by reading the text, so a model of any family can be cut this way there; a model that writes the tag as its own token is cut on any server.
+
+embraOS reads the place between the reasoning and the visible text in every reply of these servers and of a native model. A text that is the rest of the reasoning is shown as reasoning and kept out of the reply and the session; in a turn's last reply it is shown once with a notice, none of it is saved, and `/continue` sends the call again. A cut that falls where a sentence ended is not recognised. [OPERATION.md](../OPERATIONS/OPERATION.md), "When a reply is the rest of the model's reasoning", has the whole of it.
+
+---
+
 ## If a Model Gets Stuck
 
 Local models occasionally fall into reasoning loops — one unbounded streaming

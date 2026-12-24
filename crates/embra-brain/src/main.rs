@@ -17,6 +17,7 @@ mod activity;
 mod tool_calls;
 mod brain;
 mod ca;
+mod chat_markup;
 mod tools;
 mod db;
 mod durable;

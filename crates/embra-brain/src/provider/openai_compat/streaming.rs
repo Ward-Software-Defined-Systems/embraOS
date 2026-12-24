@@ -51,6 +51,14 @@
 //!   fails with its message (`sse::in_stream_error`) and no `Complete`
 //!   follows. LM Studio answers a prompt over its context length this way,
 //!   inside an open 200 stream, and closes.
+//! - A reply's visible text that comes after reasoning is held until the
+//!   cut between the two can be read (`spill`): a text that is the rest of
+//!   the reasoning (the server ended the reasoning at a tag the model
+//!   wrote out) goes on as reasoning and is no part of the reply's text.
+//!   A reply that calls no tool then ends as
+//!   `EarlyStop(ReasoningSpilled)`, with the text sent once as text so
+//!   that the turn can show it. A text that shows weak signs alone is
+//!   held to the reply's end, which decides (`spill::rest_of_the_reasoning`).
 //! - A chunk's `timings` (llama.cpp's server, which runs the native models,
 //!   sends one with the finish reason) ends nothing. The latest block read
 //!   is what `pump` returns, for the call's one line in the log.
@@ -65,6 +73,7 @@ use tokio::sync::mpsc;
 use crate::provider::ir::{AssistantTurn, Block, EarlyStopReason, TurnOutcome};
 use crate::provider::openai_compat::conv::reasoning_block;
 use crate::provider::openai_compat::sanitize::sanitize_harmony_tokens;
+use crate::provider::openai_compat::spill;
 use crate::provider::openai_compat::wire::{OpenAIChatChunk, ProgressSink, ReadProgress, Timings};
 use crate::provider::sse::{LineBuffer, Next, in_stream_error, next_chunk};
 use crate::provider::StreamEvent;
@@ -262,6 +271,30 @@ pub(super) struct ParserState {
     pub(super) timings: Option<Timings>,
     /// Where the latest `prompt_progress` goes, when the caller wants it.
     pub(super) progress: Option<ProgressSink>,
+    /// What the reply's visible text is taken for (`spill`).
+    pub(super) visible: Visible,
+}
+
+/// What a reply's visible text is taken for. A text that comes after
+/// reasoning is held until enough of it is here to read the cut between
+/// the two, and is then the reply's text or the rest of the reasoning, to
+/// the reply's end.
+#[derive(Debug, Default)]
+pub(super) enum Visible {
+    /// None has arrived.
+    #[default]
+    None,
+    /// Held: the cut is not read yet.
+    Held(String),
+    /// The reply's text: sent on as it arrives.
+    Text,
+    /// The rest of the reasoning.
+    Reasoning(String),
+    /// Held to the reply's end: the cut shows weak signs alone
+    /// (`spill::weak`), and the whole text and whether the reply calls a
+    /// tool decide (`spill::rest_of_the_reasoning`): the rest of the
+    /// reasoning, or the reply's text.
+    Doubted(Vec<spill::Sign>, String),
 }
 
 #[derive(Default, Debug)]
@@ -285,6 +318,7 @@ impl ParserState {
             saw_done: false,
             timings: None,
             progress: None,
+            visible: Visible::None,
         }
     }
 
@@ -315,13 +349,6 @@ impl ParserState {
             self.timings = Some(timings);
         }
         for choice in chunk.choices {
-            // Text content — emit live + accumulate.
-            if let Some(content) = choice.delta.content
-                && !content.is_empty()
-            {
-                self.text_buffer.push_str(&content);
-                self.send(tx, StreamEvent::TextDelta(content)).await;
-            }
             // Reasoning content — accumulate for round-trip and (when
             // operator opted in) emit as ReasoningDelta for the live
             // expression panel. NEVER emitted as TextDelta — the
@@ -338,6 +365,16 @@ impl ParserState {
                 if self.include_reasoning {
                     self.send(tx, StreamEvent::ReasoningDelta(r)).await;
                 }
+            }
+            // Text content — emit live + accumulate, once it is known to
+            // be the reply's text and not the rest of the reasoning. After
+            // the delta's reasoning: a server or a gateway that hands a
+            // reply over in one piece carries both in it, and the place
+            // between the two is read all the same.
+            if let Some(content) = choice.delta.content
+                && !content.is_empty()
+            {
+                self.visible_piece(content, tx).await;
             }
             // Tool-call deltas — accumulate per index.
             if let Some(deltas) = choice.delta.tool_calls {
@@ -369,11 +406,104 @@ impl ParserState {
         }
     }
 
+    /// One piece of the reply's visible text. With no reasoning before it
+    /// there is no cut to read, and it is the reply's text at once.
+    async fn visible_piece(&mut self, piece: String, tx: &mpsc::Sender<StreamEvent>) {
+        match &mut self.visible {
+            Visible::Text => {
+                self.text_buffer.push_str(&piece);
+                self.send(tx, StreamEvent::TextDelta(piece)).await;
+            }
+            Visible::Reasoning(text) => {
+                text.push_str(&piece);
+                if self.include_reasoning {
+                    self.send(tx, StreamEvent::ReasoningDelta(piece)).await;
+                }
+            }
+            Visible::Doubted(_, text) => text.push_str(&piece),
+            Visible::None if self.reasoning_buffer.trim().is_empty() => {
+                self.visible = Visible::Text;
+                self.text_buffer.push_str(&piece);
+                self.send(tx, StreamEvent::TextDelta(piece)).await;
+            }
+            Visible::None => self.settle(piece, false, tx).await,
+            Visible::Held(held) => {
+                let mut held = std::mem::take(held);
+                held.push_str(&piece);
+                self.settle(held, false, tx).await;
+            }
+        }
+    }
+
+    /// Read the cut between the reasoning and `held`, the visible text so
+    /// far, when enough of it is here (`whole`: the reply ended, and all of
+    /// it is). The reply's text is sent on from here; the rest of the
+    /// reasoning goes where reasoning goes.
+    async fn settle(&mut self, held: String, whole: bool, tx: &mpsc::Sender<StreamEvent>) {
+        match spill::read(&self.reasoning_buffer, &held, whole) {
+            None => self.visible = Visible::Held(held),
+            Some(signs) if signs.is_empty() => {
+                self.visible = Visible::Text;
+                self.text_buffer.push_str(&held);
+                self.send(tx, StreamEvent::TextDelta(held)).await;
+            }
+            Some(signs) if spill::weak(&signs) => self.visible = Visible::Doubted(signs, held),
+            Some(signs) => {
+                self.taken_for_reasoning(&signs);
+                if self.include_reasoning {
+                    self.send(tx, StreamEvent::ReasoningDelta(held.clone())).await;
+                }
+                self.visible = Visible::Reasoning(held);
+            }
+        }
+    }
+
+    /// The log's line for a visible text that is taken for the rest of the
+    /// reasoning: the signs and no text, since a log is read by the
+    /// intelligence too (`system_logs`).
+    fn taken_for_reasoning(&self, signs: &[spill::Sign]) {
+        tracing::warn!(
+            target: "provider::openai_compat::streaming",
+            model = %self.model_id,
+            signs = ?signs,
+            "the visible text of a reply is taken for the rest of its reasoning: the model server ended the reasoning before the model did"
+        );
+    }
+
     pub(super) async fn emit_complete(&mut self, tx: &mpsc::Sender<StreamEvent>) {
         if self.completed {
             return;
         }
         self.completed = true;
+
+        // A visible text too short to have been read is read as it is.
+        match std::mem::take(&mut self.visible) {
+            Visible::Held(held) => self.settle(held, true, tx).await,
+            other => self.visible = other,
+        }
+        let calls_a_tool = self.tool_calls.values().any(|call| call.id.is_some() && call.name.is_some());
+        let spilled = match std::mem::take(&mut self.visible) {
+            Visible::Reasoning(text) => Some(text),
+            // Weak signs alone: the reply's end decides.
+            Visible::Doubted(signs, text) if spill::rest_of_the_reasoning(&signs, &text, calls_a_tool) => {
+                self.taken_for_reasoning(&signs);
+                if self.include_reasoning {
+                    self.send(tx, StreamEvent::ReasoningDelta(text.clone())).await;
+                }
+                Some(text)
+            }
+            Visible::Doubted(_, text) => {
+                self.text_buffer.push_str(&text);
+                self.send(tx, StreamEvent::TextDelta(text)).await;
+                None
+            }
+            Visible::None | Visible::Held(_) | Visible::Text => None,
+        };
+        // The rest of the reasoning is reasoning: the block the reply goes
+        // back with holds both parts, and the reply has no text.
+        if let Some(text) = &spilled {
+            self.reasoning_buffer.push_str(text);
+        }
 
         let mut content: Vec<Block> = Vec::new();
 
@@ -415,7 +545,15 @@ impl ParserState {
             });
         }
 
-        let outcome = map_finish_reason(self.finish_reason.as_deref(), &content, self.saw_done);
+        let mut outcome = map_finish_reason(self.finish_reason.as_deref(), &content, self.saw_done);
+        // A reply that ends the turn with nothing but that text is no
+        // answer: the turn is cut, and is shown the text once, as text, so
+        // that it can show it. In a reply that calls a tool nothing is
+        // lost, and the turn goes on.
+        if let Some(text) = spilled.filter(|_| outcome == TurnOutcome::EndTurn) {
+            outcome = TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled);
+            self.send(tx, StreamEvent::TextDelta(text)).await;
+        }
         self.send(
             tx,
             StreamEvent::Complete(AssistantTurn {
@@ -1636,14 +1774,187 @@ mod tests {
         assert_eq!(completes, 1);
     }
 
+    /// The frames of a reply: a reasoning, the visible text in `pieces`,
+    /// then a tool call when `calls`, and the finish.
+    fn reply_frames(reasoning: &str, pieces: &[&str], calls: bool) -> String {
+        let mut sse = data_frame(json!({"choices": [{"delta": {"reasoning": reasoning}, "finish_reason": null}]}));
+        for piece in pieces {
+            sse.push_str(&data_frame(assistant_chunk_with_text(piece, None)));
+        }
+        if calls {
+            sse.push_str(&data_frame(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "file_read", "arguments": "{\"path\":\"a\"}"}}]}, "finish_reason": "tool_calls"}]})));
+        } else {
+            sse.push_str(&data_frame(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        sse
+    }
+
+    fn reasoning_deltas(events: &[StreamEvent]) -> Vec<&str> {
+        events.iter().filter_map(|e| if let StreamEvent::ReasoningDelta(text) = e { Some(text.as_str()) } else { None }).collect()
+    }
+
+    /// A model server that splits a reply by its text ends the reasoning at
+    /// the first closing tag the model writes out, and the rest of what the
+    /// model thinks arrives as visible text. In a reply that goes on to
+    /// call a tool that text is the rest of the reasoning: it is sent on as
+    /// reasoning (where reasoning is shown) and never as text, the block
+    /// the reply goes back with holds both parts, and the turn goes on.
+    /// It used to be sent to the operator and kept in the session, where
+    /// every later request carried it.
+    #[tokio::test]
+    async fn a_visible_text_that_is_the_rest_of_the_reasoning_is_reasoning_in_a_reply_that_calls_a_tool() {
+        let reasoning = "The message ends with the tag `";
+        let pieces = ["`", ", and after it", " the call begins again. I should read the file."];
+        for shown in [true, false] {
+            let events = drive_fake_with_options(&reply_frames(reasoning, &pieces, true), "test-model", shown).await;
+            assert!(text_deltas(&events).is_empty(), "none of it is the reply's text: {events:?}");
+            let turn = complete_event(&events);
+            assert_eq!(turn.outcome, TurnOutcome::ToolUse);
+            match &turn.content[..] {
+                [Block::ProviderOpaque(thought), Block::ToolCall { name, .. }] => {
+                    assert_eq!(thought["content"], format!("{reasoning}{}", pieces.concat()));
+                    assert_eq!(name, "file_read");
+                }
+                other => panic!("the reasoning and the call, and no text: {other:?}"),
+            }
+            // The cut is read once three characters are here: the first
+            // two pieces go on together, the third as it arrives.
+            let expected: Vec<&str> = if shown { vec![reasoning, "`, and after it", pieces[2]] } else { Vec::new() };
+            assert_eq!(reasoning_deltas(&events), expected);
+        }
+    }
+
+    /// In a reply that calls no tool that text is all the turn would have
+    /// for an answer, and it is none: the reply ends as a spilled one, which
+    /// the turn loop takes for a cut turn, and the text is sent once as
+    /// text, before the reply's end, so that the turn can show it. The
+    /// reply itself carries no text: none of it is saved.
+    #[tokio::test]
+    async fn a_reply_that_calls_no_tool_and_holds_only_the_rest_of_its_reasoning_ends_as_spilled() {
+        let reasoning = "The template closes the block with \"";
+        let pieces = ["\". So the sender's call went wrong.\n\n", "The answer: its last call was never finished."];
+        let events = drive_fake_with_options(&reply_frames(reasoning, &pieces, false), "test-model", true).await;
+        let whole = pieces.concat();
+        assert_eq!(text_deltas(&events), [whole.as_str()], "shown once, whole");
+        assert!(matches!(&events[events.len() - 2..], [StreamEvent::TextDelta(_), StreamEvent::Complete(_)]), "{events:?}");
+        let turn = complete_event(&events);
+        assert_eq!(turn.outcome, TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled));
+        assert!(matches!(&turn.content[..], [Block::ProviderOpaque(thought)] if thought["content"] == format!("{reasoning}{whole}")), "{:?}", turn.content);
+        assert_eq!(reasoning_deltas(&events), [reasoning, pieces[0], pieces[1]]);
+    }
+
+    /// A reply that begins a sentence after its reasoning is the reply:
+    /// held for its first three characters and sent on as it arrives from
+    /// there, whole and in order. One that is over before three characters
+    /// came is sent at its end.
+    #[tokio::test]
+    async fn a_reply_that_begins_a_sentence_is_sent_on_once_its_first_characters_are_here() {
+        let reasoning = "The file says 37. I can answer.";
+        let events = drive_fake_with_options(&reply_frames(reasoning, &["T", "he", " limit", " is 37."], false), "test-model", true).await;
+        assert_eq!(text_deltas(&events), ["The", " limit", " is 37."]);
+        let turn = complete_event(&events);
+        assert_eq!(turn.outcome, TurnOutcome::EndTurn);
+        assert!(matches!(&turn.content[..], [Block::ProviderOpaque(_), Block::Text(text)] if text == "The limit is 37."), "{:?}", turn.content);
+        assert_eq!(reasoning_deltas(&events), [reasoning]);
+
+        let short = drive_fake_with_options(&reply_frames(reasoning, &["3", "7"], false), "test-model", true).await;
+        assert_eq!(text_deltas(&short), ["37"]);
+        assert_eq!(complete_event(&short).outcome, TurnOutcome::EndTurn);
+        // White space a server leaves at the cut is the reply's own.
+        let spaced = drive_fake_with_options(&reply_frames(reasoning, &["\n\n", "The limit is 37."], false), "test-model", true).await;
+        assert_eq!(text_deltas(&spaced), ["\n\nThe limit is 37."]);
+    }
+
+    /// The weak sign alone (a reasoning that stops inside a sentence, a
+    /// text that goes on in lower case) decides at the reply's end: the
+    /// text is held until then, and is the rest of the reasoning where the
+    /// reply calls a tool or the text holds a reasoning tag, and the
+    /// reply's text otherwise. A short reply in lower case cuts no turn.
+    #[tokio::test]
+    async fn the_weak_sign_alone_decides_at_the_replys_end_by_a_tool_call_or_a_reasoning_tag() {
+        let reasoning = "the user wants a short word";
+        let last = drive_fake_with_options(&reply_frames(reasoning, &["ok", ", done"], false), "test-model", true).await;
+        assert_eq!(text_deltas(&last), ["ok, done"], "sent once, at the reply's end");
+        assert_eq!(complete_event(&last).outcome, TurnOutcome::EndTurn);
+        assert!(matches!(&complete_event(&last).content[..], [Block::ProviderOpaque(_), Block::Text(text)] if text == "ok, done"));
+        assert_eq!(reasoning_deltas(&last), [reasoning]);
+
+        // With a tag a reasoning is framed with somewhere in it, such a
+        // text is the rest of a reasoning that was cut at one.
+        let tagged = drive_fake_with_options(&reply_frames("the template ends the block with", &["and then the answer. So </think> is", " what closes it."], false), "test-model", true).await;
+        assert_eq!(complete_event(&tagged).outcome, TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled));
+        assert_eq!(text_deltas(&tagged), ["and then the answer. So </think> is what closes it."]);
+        assert!(matches!(&complete_event(&tagged).content[..], [Block::ProviderOpaque(_)]));
+
+        // A reasoning cut inside a code span, as the sketch of a chat
+        // template is: the text is held, and is the rest of the reasoning
+        // in a reply that calls a tool.
+        let sketch = "The assistant turn is:\n\n`<|user|>{prompt}<|assistant|>";
+        let sketched = drive_fake_with_options(&reply_frames(sketch, &["{reasoning}</think>", "{answer}`\n\nAnother family writes it otherwise."], true), "test-model", true).await;
+        assert!(text_deltas(&sketched).is_empty(), "{sketched:?}");
+        assert_eq!(complete_event(&sketched).outcome, TurnOutcome::ToolUse);
+        assert_eq!(reasoning_deltas(&sketched), [sketch, "{reasoning}</think>{answer}`\n\nAnother family writes it otherwise."]);
+        // After a careless last line of reasoning a reply is the reply.
+        let careless = drive_fake_with_options(&reply_frames("I will name the file `limits.rs", &["`limits.rs` sets", " the limit to 37."], false), "test-model", true).await;
+        assert_eq!(text_deltas(&careless), ["`limits.rs` sets the limit to 37."]);
+        assert_eq!(complete_event(&careless).outcome, TurnOutcome::EndTurn);
+
+        let step = drive_fake_with_options(&reply_frames(reasoning, &["and ", "the file is next"], true), "test-model", true).await;
+        assert!(text_deltas(&step).is_empty());
+        assert_eq!(complete_event(&step).outcome, TurnOutcome::ToolUse);
+        assert!(matches!(&complete_event(&step).content[..], [Block::ProviderOpaque(thought), Block::ToolCall { .. }] if thought["content"] == format!("{reasoning}and the file is next")));
+        assert_eq!(reasoning_deltas(&step), [reasoning, "and the file is next"]);
+    }
+
+    /// A reply that arrives in one piece, its reasoning and its visible
+    /// text in one delta, is read like one that arrives in many: the
+    /// reasoning is taken first.
+    #[tokio::test]
+    async fn a_reply_that_arrives_in_one_piece_is_read_like_one_that_arrives_in_many() {
+        let reasoning = "The message ends with the tag `";
+        let rest = "`. So its call went wrong.";
+        let one = |finish: &str, call: Option<JsonValue>| {
+            let mut delta = json!({"reasoning": reasoning, "content": rest});
+            if let Some(call) = call {
+                delta["tool_calls"] = json!([call]);
+            }
+            format!("{}data: [DONE]\n\n", data_frame(json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})))
+        };
+        let last = drive_fake_with_options(&one("stop", None), "test-model", true).await;
+        assert_eq!(complete_event(&last).outcome, TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled));
+        assert_eq!(text_deltas(&last), [rest]);
+        let step = drive_fake_with_options(&one("tool_calls", Some(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "file_read", "arguments": "{}"}}))), "test-model", true).await;
+        assert_eq!(complete_event(&step).outcome, TurnOutcome::ToolUse);
+        assert!(text_deltas(&step).is_empty());
+        assert_eq!(reasoning_deltas(&step), [reasoning, rest]);
+    }
+
+    /// A reply with no reasoning before its text has no cut to read: its
+    /// text is sent on at once, whatever it begins with.
+    #[tokio::test]
+    async fn a_reply_without_reasoning_is_sent_on_as_it_arrives_whatever_it_begins_with() {
+        let mut sse = String::new();
+        for piece in ["`", "` is an empty code span."] {
+            sse.push_str(&data_frame(assistant_chunk_with_text(piece, None)));
+        }
+        sse.push_str(&data_frame(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        let events = drive_fake_with_options(&sse, "test-model", true).await;
+        assert_eq!(text_deltas(&events), ["`", "` is an empty code span."]);
+        assert_eq!(complete_event(&events).outcome, TurnOutcome::EndTurn);
+    }
+
     /// The network cuts where it cuts, and that can be inside a character.
     /// Both halves are bytes of the same line and have to be decoded
     /// together: decoded chunk by chunk, each half becomes U+FFFD - in
     /// the text the operator reads, and in what a tool call writes.
     #[tokio::test]
     async fn a_character_cut_in_two_by_the_network_stays_whole() {
-        // 2, 3 and 4 bytes a character.
-        let said = "caf\u{e9} \u{2014} \u{6f22}\u{5b57} \u{1f600}";
+        // 2, 3 and 4 bytes a character. It begins with a capital: the
+        // same text is the reasoning before it, which ends no sentence,
+        // and a visible text that went on from it in lower case would be
+        // taken for the rest of the reasoning (`spill`).
+        let said = "Caf\u{e9} \u{2014} \u{6f22}\u{5b57} \u{1f600}";
         let args = json!({"path": "notes.md", "content": said}).to_string();
         let mut sse = String::new();
         sse.push_str(&data_frame(json!({

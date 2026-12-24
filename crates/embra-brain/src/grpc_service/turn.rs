@@ -1138,7 +1138,7 @@ async fn run_request(
                         let ended_by_the_model = !matches!(
                             current_turn.outcome,
                             TurnOutcome::EarlyStop(
-                                EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::OperatorStop
+                                EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled | EarlyStopReason::OperatorStop
                             )
                         );
                         if ended_by_the_model && !current_turn.has_text() && !current_turn.has_tool_call() {
@@ -2717,11 +2717,20 @@ pub(super) const CUT_NOTICE: &str =
 pub(super) const STREAM_ENDED_NOTICE: &str =
     "The turn was cut: the model server closed the stream before the reply was finished. Your message and the reply so far are saved.";
 
+/// The same for a reply whose visible text was the rest of the model's
+/// reasoning (`EarlyStopReason::ReasoningSpilled`): the text was shown,
+/// since an answer may stand somewhere in it, and none of it is saved.
+pub(super) const SPILLED_NOTICE: &str =
+    "The turn was cut: the model server ended the model's reasoning before the model did, so the text above is the rest of that reasoning, with any answer somewhere in it. Your message and the reply up to that call are saved; the text above is not.";
+
 /// How a cut turn was cut, for a sentence that goes on.
 fn how_cut(outcome: TurnOutcome) -> &'static str {
     match outcome {
         TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded) => {
             "(the model server closed the stream before it was finished)"
+        }
+        TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled) => {
+            "(the model server ended the model's reasoning before the model did, and the rest of it arrived as the reply)"
         }
         _ => "by a failed model call (the error is above)",
     }
@@ -2731,6 +2740,7 @@ fn how_cut(outcome: TurnOutcome) -> &'static str {
 pub(super) fn cut_notice(outcome: TurnOutcome) -> &'static str {
     match outcome {
         TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded) => STREAM_ENDED_NOTICE,
+        TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled) => SPILLED_NOTICE,
         _ => CUT_NOTICE,
     }
 }
@@ -2814,6 +2824,12 @@ pub(super) fn terminal_outcome_notice(
         // of one that is not kept for `/continue` (the delete flow's).
         TurnOutcome::EarlyStop(EarlyStopReason::StreamEnded) => {
             Some((SystemMessageType::Warning, STREAM_ENDED_NOTICE.to_string()))
+        }
+        // The reply's visible text was the rest of the model's reasoning.
+        // A cut turn as well, and this arm the notice of one that is not
+        // kept for `/continue`.
+        TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled) => {
+            Some((SystemMessageType::Warning, SPILLED_NOTICE.to_string()))
         }
         // Gemini blocked the prompt and answered nothing. Not a failure of
         // the call: the same request meets the same block.
@@ -3037,10 +3053,11 @@ fn goes_on(turn: &AssistantTurn) -> bool {
 }
 
 /// Whether the turn is a model call that did not finish: one that failed
-/// (the turn loop's own `CallFailed`), or one whose stream the server
-/// closed before it said why the model stopped (a parser's `StreamEnded`).
-/// Either way the reply is not known to be whole, and the call can be sent
-/// again.
+/// (the turn loop's own `CallFailed`), one whose stream the server closed
+/// before it said why the model stopped (a parser's `StreamEnded`), or one
+/// whose visible text was the rest of the model's reasoning, in a reply
+/// that called no tool (a parser's `ReasoningSpilled`). Either way the
+/// reply is not known to be whole, and the call can be sent again.
 /// How a turn ended, for the runner of a swarm turn. At the tool iteration
 /// cap the turn's last call is the summary the model was asked for
 /// (`summary`, how that call ended), while the turn the loop holds is the
@@ -3060,7 +3077,7 @@ pub(super) fn ended_as(current: TurnOutcome, summary: Option<TurnOutcome>) -> Tu
 pub(super) fn is_cut(turn: &AssistantTurn) -> bool {
     matches!(
         turn.outcome,
-        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded)
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled)
     )
 }
 
@@ -3128,9 +3145,12 @@ pub(super) fn final_assistant_text(
         TurnOutcome::EarlyStop(EarlyStopReason::Refusal | EarlyStopReason::PromptBlocked)
     );
     let stopped = matches!(outcome, TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop));
+    // A reply whose visible text was the rest of its reasoning is marked
+    // as a failed call is: the marker says nothing of why, and the model
+    // is told of a cut and of no tag.
     let cut = matches!(
         outcome,
-        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded)
+        TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled)
     );
     if !transcript_text.trim().is_empty() {
         if refused {

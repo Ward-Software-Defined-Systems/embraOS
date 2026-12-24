@@ -181,6 +181,9 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
     // An epoch that is being formed here has no members yet: its leader's
     // first frame is kept, and goes out with the invitations.
     if kind == kinds::FRAME && hub.drafting() {
+        if let Some(why) = texts::markup_refused("the frame", &args.body) {
+            return Err(refused(why));
+        }
         let first = frame::read(&args.body, None, 0).map_err(|why| refused(format!("refused: {why}")))?;
         hub.draft(first);
         return Ok("the frame is drafted. It goes to the machines that are invited with the charter, and each one's soul judges both.".to_string());
@@ -199,7 +202,16 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
     let Some(link) = hub.link() else { return Err(refused(NO_EPOCH)) };
     let re = args.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(|id| id_of(id, "in_reply_to")).transpose()?;
     let current = hub.with_view(|view| view.frame.clone()).unwrap_or_default();
-    match kinds::route(&current, kind, place.role).map_err(refused)? {
+    let route = kinds::route(&current, kind, place.role).map_err(refused)?;
+    // No message leaves with control markup of a chat format in it: the
+    // leftover of a call that went wrong reads as the message's text, and
+    // to the model that reads it such markup is structure
+    // (`chat_markup`). Refused, so that the message is sent again as it
+    // was meant.
+    if let Some(why) = texts::markup_refused(if matches!(route, Route::Work { .. }) { "the body" } else { "the text" }, &args.body) {
+        return Err(refused(why));
+    }
+    match route {
         Route::Work { max_bytes, .. } => {
             if args.body.trim().is_empty() {
                 return Err(refused("refused: a message has a body"));
@@ -207,6 +219,28 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             if args.body.len() > max_bytes {
                 return Err(refused(format!("refused: a {kind} is {max_bytes} bytes at most, and this one is {}", args.body.len())));
             }
+            // An answer names what it answers. Left out in a turn that
+            // one message started (a member's work), it answers that
+            // message: the turn's own closing words then go out as no
+            // second answer (`grpc_service::swarm::verdict`). Anywhere
+            // else nothing says what it answers, and it used to go to
+            // every member as an answer to nothing.
+            let answers = [rules::ANSWER, rules::REPORT, rules::DECLINE].contains(&kind);
+            let (re, taken) = match re {
+                None if answers => match hub.turn_work() {
+                    Some(work) => (Some(work), true),
+                    None => {
+                        return Err(refused(format!(
+                            "refused: a {kind} names the message it answers in `in_reply_to` (an id as swarm_status lists them, like 0.4). Left out, it answers the work its turn was started for, and this turn was started for no one message."
+                        )));
+                    }
+                },
+                re => (re, false),
+            };
+            let answering = match re.filter(|_| taken) {
+                Some(work) => format!(", as the answer to {work}: `in_reply_to` was left out, and this turn was started for {work}"),
+                None => String::new(),
+            };
             let (to, to_words) = hub.with_view(|view| addressed(view, kind, args.to.as_deref(), re)).ok_or_else(|| refused(NO_EPOCH))?.map_err(refused)?;
             // A message of a swarm turn that cites call ids no tool call
             // has leaves with a first line that says so, in the brain's
@@ -236,8 +270,8 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             let id = MsgId::of(&at);
             hub.note_sent(id, re, kind);
             Ok(match line {
-                Some(_) => format!("sent: {kind} {id} to {to_words}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
-                None => format!("sent: {kind} {id} to {to_words}"),
+                Some(_) => format!("sent: {kind} {id} to {to_words}{answering}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
+                None => format!("sent: {kind} {id} to {to_words}{answering}"),
             })
         }
         Route::Ratify => {
@@ -320,6 +354,12 @@ pub(crate) async fn append(hub: Option<&Hub>, from_cron: bool, args: LedgerAppen
         Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
     }
     let Some(link) = hub.link() else { return Err(refused(NO_EPOCH)) };
+    // A record stays, and is every member's: none is written with control
+    // markup of a chat format in it (`swarm_send` refuses the same).
+    let body = args.body.as_deref().unwrap_or_default();
+    if let Some(why) = texts::markup_refused("the record's title", &args.title).or_else(|| texts::markup_refused("the record's body", body)) {
+        return Err(refused(why));
+    }
     let record = wire::LedgerRecord {
         kind: args.kind.trim().to_string(),
         title: texts::intelligences_own(args.title.trim()),
@@ -808,6 +848,66 @@ mod tests {
         let refused = said(send(Some(&hub), false, message("decline", None, Some("0.4"), &long)).await);
         assert!(refused.starts_with("ERR refused: this decline cites call ids that no tool call of this session has (call_x7k2m9qd), and with the line embraOS sends in front of such a message it is "), "{refused}");
         assert_eq!(link.sent.lock().unwrap().len(), 4, "nothing was sent for it");
+    }
+
+    /// How a message ended whose call went wrong while it was written.
+    const WENT_WRONG: &str = "The trace has three steps.\n</think>\n\n<tool_call>\n<function=swarm_send>\n<parameter=in_reply_to>\n0.4";
+
+    /// No message and no record leaves with control markup of a chat
+    /// format in it: the call is refused with where the markup stands, and
+    /// nothing is sent or written. Such a message used to go out as it
+    /// was, the leftover of its own call as its text.
+    #[tokio::test]
+    async fn a_message_or_a_record_with_chat_markup_in_it_is_refused_and_nothing_leaves() {
+        let (hub, link) = hub_in_epoch(1);
+        let refused = said(send(Some(&hub), false, message("finding", None, None, WENT_WRONG)).await);
+        assert!(refused.starts_with("ERR refused: the body holds control markup of a chat format (in one place, the first of it after \"The trace has three steps.\")"), "{refused}");
+        assert!(!refused.contains("think"), "the refusal names no tag: {refused}");
+        let special = said(send(Some(&hub), false, message("finding", None, None, "it ends <|im_end|> there")).await);
+        assert!(special.starts_with("ERR refused: the body holds control markup of a chat format"), "{special}");
+        assert!(link.sent.lock().unwrap().is_empty(), "nothing was sent");
+        // An angle bracket in prose or code is no markup.
+        assert!(said(send(Some(&hub), false, message("finding", None, None, "a < b, Vec<function> and <div>")).await).starts_with("sent: finding "));
+
+        let in_title = said(append(Some(&hub), false, record_args("finding", "it ends </think> there", None, &[])).await);
+        assert!(in_title.starts_with("ERR refused: the record's title holds control markup of a chat format"), "{in_title}");
+        let in_body = said(append(Some(&hub), false, record_args("finding", "How the note ended", Some(WENT_WRONG), &[])).await);
+        assert!(in_body.starts_with("ERR refused: the record's body holds control markup of a chat format"), "{in_body}");
+    }
+
+    /// An answer, a report or a decline names the message it answers. Left
+    /// out in a turn that one message started, it answers that message and
+    /// goes to its sender, and the tool says so; in any other turn it is
+    /// refused. It used to go to every member as an answer to nothing, and
+    /// the turn's closing words were then sent as the work's answer. A
+    /// kind that answers nothing is sent as before.
+    #[tokio::test]
+    async fn an_answer_that_names_no_message_answers_the_turns_work_and_is_refused_in_any_other_turn() {
+        let (hub, link) = hub_in_epoch(1);
+        for kind in ["answer", "report", "decline"] {
+            let refused = said(send(Some(&hub), false, message(kind, None, None, "Three rooms.")).await);
+            assert_eq!(
+                refused,
+                format!("ERR refused: a {kind} names the message it answers in `in_reply_to` (an id as swarm_status lists them, like 0.4). Left out, it answers the work its turn was started for, and this turn was started for no one message.")
+            );
+        }
+        assert!(link.sent.lock().unwrap().is_empty());
+        assert!(said(send(Some(&hub), false, message("finding", None, None, "Three rooms.")).await).ends_with(" to all"), "a finding answers nothing");
+
+        hub.turn_works_on(Some(MsgId { author: 0, seq: 4 }));
+        let sent = said(send(Some(&hub), false, message("report", None, None, "Three rooms.")).await);
+        assert!(sent.starts_with("sent: report ") && sent.ends_with(" to atlas, as the answer to 0.4: `in_reply_to` was left out, and this turn was started for 0.4"), "{sent}");
+        let named = said(send(Some(&hub), false, message("answer", None, Some("0.4"), "Four.")).await);
+        assert!(named.starts_with("sent: answer ") && named.ends_with(" to atlas"), "one that names it is sent as before: {named}");
+        {
+            let requests = link.sent.lock().unwrap();
+            let answered: Vec<Option<MsgId>> = requests.iter().map(|request| request.re.as_ref().map(MsgId::of)).collect();
+            assert_eq!(answered, [None, Some(MsgId { author: 0, seq: 4 }), Some(MsgId { author: 0, seq: 4 })]);
+            assert_eq!(requests[1].to, [0], "to the sender of the work");
+        }
+        // The turn is over: the next one is started for nothing.
+        hub.turn_over(true);
+        assert!(said(send(Some(&hub), false, message("report", None, None, "Three rooms.")).await).starts_with("ERR refused: a report names the message it answers"));
     }
 
     /// What `swarm_status` and `swarm_await` return carries no mark a swarm

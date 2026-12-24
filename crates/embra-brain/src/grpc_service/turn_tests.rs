@@ -1039,6 +1039,76 @@ async fn a_model_that_reads_its_reasoning_is_sent_each_calls_own_with_that_call(
     assert_eq!(third[second.len()]["content"], json!("It is 1024."));
 }
 
+/// A model server ends the model's reasoning at a tag the model wrote
+/// out, and the rest of what it thinks arrives as the reply's visible
+/// text. In a turn's last step that text is shown once, with a notice
+/// that says what it is, and none of it is saved: the turn is a cut one,
+/// its marker the failed call's (which tells the model of a cut and of no
+/// tag), and `/continue` sends the call again as it was sent. The text
+/// used to be the turn's reply, saved and sent again with every request.
+#[tokio::test]
+async fn a_last_step_whose_text_is_the_rest_of_its_reasoning_is_shown_and_cut_and_none_of_it_is_saved() {
+    let rig = Rig::new().await;
+    let rest = "`. So its call went wrong, and the answer is in here somewhere.";
+    rig.then(reasons_and_says("The message ends with the tag `", rest)).then(says("Its last call was never finished."));
+
+    let cut = rig.say("what went wrong?").await;
+
+    assert_eq!(dones(&cut), [rest], "shown once");
+    let said = complaints(&cut);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with(SPILLED_NOTICE) && said[0].ends_with(CONTINUE_HINT), "{}", said[0]);
+    assert_eq!(rig.saved(), [row("user", "what went wrong?"), row("assistant", CUT_ALONE)]);
+    assert!(!rig.history.now().to_string().contains("somewhere"), "none of the text is on record");
+
+    let frames = rig.command("/continue", "").await;
+    assert_eq!(dones(&frames), ["Its last call was never finished."]);
+    assert_eq!(complaints(&frames), [] as [&str; 0]);
+    let asked = rig.asked().await;
+    assert_eq!(asked[1]["messages"], asked[0]["messages"], "the same call again");
+    assert!(!asked[1].to_string().contains("somewhere"), "the model is sent none of the text");
+}
+
+/// In a step that goes on to call a tool nothing is lost: the text is no
+/// part of the reply, the turn goes on, and neither the session nor a
+/// later request carries the text as the model's words. A model that is
+/// sent its reasoning back reads it there, with the step it belongs to.
+#[tokio::test]
+async fn in_a_step_that_calls_a_tool_the_rest_of_the_reasoning_is_no_part_of_the_reply() {
+    for keeps in [false, true] {
+        let rig = Rig::new().await;
+        if keeps {
+            rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!("qwen3.8-27b");
+        }
+        rig.then(reasons_and_calculates("The tag the message ends with is \"", "\". Not my question: I should compute first.", "2 ** 10"))
+            .then(reasons_and_says("The tool says 1024.", "It is 1024."))
+            .then(says("Yes."));
+
+        let frames = rig.say("two to the ten?").await;
+        rig.say("and now?").await;
+
+        assert_eq!(dones(&frames), ["", "It is 1024."], "the step's text was none of the reply");
+        assert_eq!(complaints(&frames), [] as [&str; 0]);
+        assert_eq!(rig.saved()[..2], [row("user", "two to the ten?"), row("assistant", "It is 1024.")]);
+        let reply = rig.history.now()["turns"][1].clone();
+        let whole = "The tag the message ends with is \"\". Not my question: I should compute first.";
+        let asked = rig.asked().await;
+        let step = |request: &Value| request["messages"].as_array().expect("messages").iter().find(|m| m["role"] == "assistant").cloned().expect("the step");
+        for request in &asked[1..] {
+            let step = step(request);
+            assert!(step["content"].as_str().is_none_or(str::is_empty), "the step went back without text: {step}");
+            assert_eq!(step["tool_calls"][0]["function"]["name"], json!("calculate"));
+        }
+        if keeps {
+            assert_eq!(reply["steps"][0]["model"]["reasoning"], json!(whole), "kept as the step's reasoning");
+            assert_eq!(step(&asked[2])["reasoning"], json!(whole));
+        } else {
+            assert!(!reply.to_string().contains("Not my question"), "{reply}");
+            assert!(!asked[2].to_string().contains("Not my question"), "the next turn is sent none of it");
+        }
+    }
+}
+
 /// A turn a failed call cut is saved as its text and its marker, without
 /// steps: the tool call it made is told to the next turn in the note that
 /// turn carries, as before, and no call stands in the history without the

@@ -168,6 +168,11 @@ struct Inner {
     /// counted them before a `swarm_send` of the turn ran
     /// (`cited::Calls`); none outside a swarm turn.
     cites: Option<Arc<super::cited::Calls>>,
+    /// The one message the running swarm turn was started for, where it
+    /// was started for one (a member's work): an answer the intelligence
+    /// sends itself without naming what it answers is taken to answer it
+    /// (`tools::swarm::send`). None in any other turn.
+    turn_work: Option<MsgId>,
     /// Whom a message waited for was for, read from the service where it
     /// is older than the entries the view keeps.
     asked_to: BTreeMap<MsgId, Vec<u32>>,
@@ -307,6 +312,7 @@ impl Hub {
                 asked_to: BTreeMap::new(),
                 carried: BTreeSet::new(),
                 cites: None,
+                turn_work: None,
                 arrivals_of: Vec::new(),
                 budget: HourlyBudget::new(0),
                 invites: Vec::new(),
@@ -786,6 +792,7 @@ impl Hub {
         inner.sent.clear();
         inner.carried.clear();
         inner.cites = None;
+        inner.turn_work = None;
         let read: Vec<MsgId> = std::mem::take(&mut inner.read).into_iter().collect();
         if saved {
             Self::take(&mut inner, &read, true);
@@ -802,6 +809,18 @@ impl Hub {
     /// in another turn.
     pub(crate) fn cites(&self) -> Option<Arc<super::cited::Calls>> {
         self.lock().cites.clone()
+    }
+
+    /// The message the swarm turn that starts now was started for, where
+    /// it was started for one; none once it has ended.
+    pub(crate) fn turn_works_on(&self, work: Option<MsgId>) {
+        self.lock().turn_work = work;
+    }
+
+    /// The message the running swarm turn was started for; none in a turn
+    /// that was started for no single message, and in no swarm turn.
+    pub(crate) fn turn_work(&self) -> Option<MsgId> {
+        self.lock().turn_work
     }
 
     /// What this instance's intelligence sent in the running turn.

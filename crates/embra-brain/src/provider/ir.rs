@@ -176,6 +176,14 @@ pub enum EarlyStopReason {
     /// turn loop counts it as a cut turn, like a failed call: saved with
     /// its marker, and kept for `/continue`.
     StreamEnded,
+    /// The model server ended the model's reasoning before the model did,
+    /// and the rest of it came as the reply's visible text, in a reply that
+    /// calls no tool (`openai_compat::spill`; a parser's). The text is no
+    /// answer, though one may stand somewhere in it: the turn loop counts
+    /// it as a cut turn, shows the text and saves none of it. A reply that
+    /// goes on to call a tool is no early stop: its visible text is taken
+    /// for reasoning and the turn goes on.
+    ReasoningSpilled,
     /// Gemini `promptFeedback.blockReason`: the prompt was blocked, and no
     /// candidate came back. The reason is the turn's `stop_details`
     /// category. Sending the same request again meets the same block.

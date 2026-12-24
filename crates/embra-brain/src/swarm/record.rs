@@ -56,10 +56,11 @@ pub(crate) struct Epoch<'a> {
 }
 
 /// A text of the epoch's as the record holds it: no word of it is lifted
-/// into the node's tags, and the marks a swarm turn is framed with are
-/// broken in it, since a record is read back into a turn.
+/// into the node's tags, the marks a swarm turn is framed with are broken
+/// in it and control markup of a chat format is replaced by its note,
+/// since a record is read back into a turn.
 fn held(text: &str) -> String {
-    super::texts::broken(&untag(text))
+    super::texts::broken(&super::texts::unmarked(&untag(text)))
 }
 
 fn cut(text: &str, max: usize) -> String {

@@ -26,6 +26,7 @@
 pub mod conv;
 pub(crate) mod native;
 pub mod sanitize;
+mod spill;
 pub mod streaming;
 pub mod tool_schema;
 pub mod wire;

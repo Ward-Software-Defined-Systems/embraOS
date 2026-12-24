@@ -725,6 +725,19 @@ pub(super) async fn stream_brain_to_grpc(
                     .await;
                     return LearningAnswer { text: full_response, stopped: false, failed: true };
                 }
+                // A reply whose visible text was the rest of the model's
+                // reasoning is no answer either: its `Done` showed the
+                // text, none of it is kept, and the phase stays.
+                if turn.outcome == TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled) {
+                    send_system(
+                        tx,
+                        "The answer was cut: the model server ended the model's reasoning before the model did, so the text above is the rest of that reasoning. None of it is kept, and the phase is where it was: write again to go on."
+                            .to_string(),
+                        SystemMessageType::Warning,
+                    )
+                    .await;
+                    return LearningAnswer { text: String::new(), stopped: false, failed: true };
+                }
                 // A provider's last event: the answer is whole. Reading on
                 // waited for the stream to close with the stop still armed,
                 // and a stop in that window sent a second `Done`.
