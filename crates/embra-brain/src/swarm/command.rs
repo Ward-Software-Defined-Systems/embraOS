@@ -41,7 +41,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
   /swarm enrich [on|off]     Whether a swarm turn here is handed what this instance's memory holds of its work.\n\
   /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
-  /swarm roll [<turns>|off]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them.";
+  /swarm roll [<turns>|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them; now moves it on at once.";
 
 /// How a charter is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,9 @@ pub(crate) enum Roll {
     Off,
     /// At this many turns, as `/sessions` counts them.
     At(u32),
+    /// No size: the epoch's session goes on in a new one at once, by its
+    /// operator's word. What is set stays as it is.
+    Now,
 }
 
 /// What is asked of the epoch's ledger.
@@ -226,9 +229,10 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
         "roll" => match rest {
             "" => Ok(Action::Roll(Roll::Show)),
             "off" => Ok(Action::Roll(Roll::Off)),
+            "now" => Ok(Action::Roll(Roll::Now)),
             number => match number.parse::<u32>() {
                 Ok(n) if n >= 1 && number.bytes().all(|b| b.is_ascii_digit()) => Ok(Action::Roll(Roll::At(n))),
-                _ => not("the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
+                _ => not("the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
             },
         },
         "invite" => match rest {
@@ -330,6 +334,7 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
         })),
         "roll" => Ok(Action::Roll(match (request.number, text) {
             (0, "off") => Roll::Off,
+            (0, "now") => Roll::Now,
             (0, _) => Roll::Show,
             (n, _) => Roll::At(n),
         })),
@@ -442,6 +447,10 @@ pub(crate) enum Step {
     /// The size at which an epoch's session goes on in a new one; `None`
     /// sets none any more.
     SetRoll(Option<u32>),
+    /// The epoch's session goes on in a new one at once: asked of the
+    /// runner, which does it between two turns. `Some`: the pause it
+    /// waits out first.
+    RollNow(Option<Pause>),
     Invites(Invites),
     /// The machines named for the epoch formed next, put into this order.
     Order(Vec<String>),
@@ -541,6 +550,14 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         Action::Roll(Roll::Show) => now(Step::Show(Show::Roll)),
         Action::Roll(Roll::Off) => now(Step::SetRoll(None)),
         Action::Roll(Roll::At(size)) => now(Step::SetRoll(Some(*size))),
+        // The session of an epoch whose work goes on here, or will again.
+        Action::Roll(Roll::Now) => match standing {
+            Running(_) => now(Step::RollNow(None)),
+            Paused(_, pause) => now(Step::RollNow(Some(*pause))),
+            Ended(_) => Err(not_run("roll now", "The epoch has ended: no swarm turn runs in its session any more, and /swarm dismiss puts it away.")),
+            Idle | Forming | Invited => Err(not_run("roll now", "This instance is in no epoch, so there is no epoch's session to move on. /swarm roll <turns> sets the size at which one goes on by itself.")),
+            Standing::Off(off) => Err(while_off("roll now", off)),
+        },
         Action::Invite(Invites::List) => now(Step::Show(Show::Invites)),
         Action::Invite(edit) => now(Step::Invites(edit.clone())),
         Action::Order(names) if names.is_empty() => now(Step::Show(Show::Order)),
@@ -777,6 +794,7 @@ mod tests {
             ("roll", Action::Roll(Roll::Show)),
             ("roll 40", Action::Roll(Roll::At(40))),
             ("roll off", Action::Roll(Roll::Off)),
+            ("roll now", Action::Roll(Roll::Now)),
             ("invite", Action::Invite(Invites::List)),
             ("invite clear", Action::Invite(Invites::Clear)),
             ("invite boreas  10.33.46.12:3347 cirrus", Action::Invite(Invites::Add(vec![s("boreas"), s("10.33.46.12:3347"), s("cirrus")]))),
@@ -846,9 +864,9 @@ mod tests {
             ("tools some", "/swarm tools takes read-only or all"),
             ("enrich always", "/swarm enrich takes on or off"),
             ("judge two words", "/swarm judge takes one provider's name, or none"),
-            ("roll 0", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
-            ("roll many", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
-            ("roll 40 turns", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40"),
+            ("roll 0", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
+            ("roll many", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
+            ("roll 40 turns", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
             ("form", "/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             ("form survey", "/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             ("code", "/swarm code takes confirm or reject: confirm when both machines' pages show the same six digits"),
@@ -948,6 +966,9 @@ mod tests {
                 let word = line.split(' ').next().unwrap();
                 assert_eq!(refusal(line, off), format!("Not run: /swarm {word}. {why}"), "/swarm {line} while {off:?}");
             }
+            // It sets nothing: it moves the session of an epoch whose
+            // work goes on here, and none does while the swarm is off.
+            assert_eq!(refusal("roll now", off), format!("Not run: /swarm roll now. {why}"));
         }
     }
 
@@ -965,6 +986,21 @@ mod tests {
         let paused_here = Standing::Paused(member.clone(), Pause::Here);
         let ended = Standing::Ended(member.clone());
         let ask = |control| Step::Ask(control);
+
+        // roll now: the session of an epoch whose work goes on here, or
+        // will again; with no such epoch there is no session to move on.
+        assert_eq!(step("roll now", &leads), Step::RollNow(None));
+        assert_eq!(step("roll now", &works), Step::RollNow(None));
+        assert_eq!(step("roll now", &epoch_paused_leader), Step::RollNow(Some(Pause::Epoch)));
+        assert_eq!(step("roll now", &epoch_paused_member), Step::RollNow(Some(Pause::Epoch)));
+        assert_eq!(step("roll now", &paused_here), Step::RollNow(Some(Pause::Here)));
+        for no_epoch in [&idle, &forming, &invited] {
+            assert_eq!(
+                refusal("roll now", no_epoch),
+                "Not run: /swarm roll now. This instance is in no epoch, so there is no epoch's session to move on. /swarm roll <turns> sets the size at which one goes on by itself."
+            );
+        }
+        assert_eq!(refusal("roll now", &ended), "Not run: /swarm roll now. The epoch has ended: no swarm turn runs in its session any more, and /swarm dismiss puts it away.");
 
         // open
         assert_eq!(step("open", &idle), ask(Control::Open(true)));
@@ -1150,6 +1186,7 @@ mod tests {
             (request("roll"), "roll"),
             (Request { number: 40, ..request("roll") }, "roll 40"),
             (Request { text: "off".into(), ..request("roll") }, "roll off"),
+            (Request { text: "now".into(), ..request("roll") }, "roll now"),
             (request("invite"), "invite"),
             (Request { text: "clear".into(), ..request("invite") }, "invite clear"),
             (Request { names: names(&["boreas", " 10.33.46.12:3347 ", ""]), ..request("invite") }, "invite boreas 10.33.46.12:3347"),

@@ -168,6 +168,10 @@ struct Inner {
     /// counted them before a `swarm_send` of the turn ran
     /// (`cited::Calls`); none outside a swarm turn.
     cites: Option<Arc<super::cited::Calls>>,
+    /// Its operator asked for the epoch's session to go on in a new one
+    /// now (`/swarm roll now`): the runner does it between two turns, once.
+    /// It ends with the epoch.
+    roll_asked: bool,
     /// The one message the running swarm turn was started for, where it
     /// was started for one (a member's work): an answer the intelligence
     /// sends itself without naming what it answers is taken to answer it
@@ -313,6 +317,7 @@ impl Hub {
                 carried: BTreeSet::new(),
                 cites: None,
                 turn_work: None,
+                roll_asked: false,
                 arrivals_of: Vec::new(),
                 budget: HourlyBudget::new(0),
                 invites: Vec::new(),
@@ -354,6 +359,9 @@ impl Hub {
             // end of one epoch said itself unable from the first moment of
             // the next, and its lead passed before a turn of its own ran.
             inner.failed_calls = 0;
+            // What its operator asked of the epoch's session was asked of
+            // that epoch's.
+            inner.roll_asked = false;
         }
         // What was handed over is its epoch's work. Once the service says
         // that the epoch is over, what arrived and never ran is nobody's
@@ -809,6 +817,23 @@ impl Hub {
     /// in another turn.
     pub(crate) fn cites(&self) -> Option<Arc<super::cited::Calls>> {
         self.lock().cites.clone()
+    }
+
+    /// This instance's operator asks for the epoch's session to go on in
+    /// a new one now: the runner is stirred, and does it between two turns.
+    pub(crate) fn ask_roll(&self) {
+        self.lock().roll_asked = true;
+        self.stir.notify_waiters();
+    }
+
+    /// Whether that is asked and not done yet.
+    pub(crate) fn roll_asked(&self) -> bool {
+        self.lock().roll_asked
+    }
+
+    /// It is done, or there was nothing to do: asked once, answered once.
+    pub(crate) fn roll_answered(&self) {
+        self.lock().roll_asked = false;
     }
 
     /// The message the swarm turn that starts now was started for, where
@@ -2185,6 +2210,32 @@ mod tests {
         said.seq = 41;
         hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
         assert!(hub.not_answering(), "a snapshot of the running epoch clears nothing");
+    }
+
+    /// What an operator asked of an epoch's session (`/swarm roll now`) is
+    /// asked of that epoch's: it ends with the epoch, and stands while the
+    /// epoch goes on, until the runner answers it.
+    #[test]
+    fn a_move_of_the_session_that_was_asked_for_ends_with_its_epoch() {
+        for phase in [wire::Phase::Ended, wire::Phase::Idle, wire::Phase::Forming, wire::Phase::Invited] {
+            let (hub, _link) = hub_in_epoch(1);
+            hub.ask_roll();
+            assert!(hub.roll_asked());
+            let mut said = running(1);
+            said.seq = 40;
+            said.phase = phase as i32;
+            hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
+            assert!(!hub.roll_asked(), "{phase:?}: the epoch is over, and what was asked of its session with it");
+        }
+        let (hub, _link) = hub_in_epoch(1);
+        hub.ask_roll();
+        let mut said = running(1);
+        said.seq = 41;
+        said.phase = wire::Phase::Paused as i32;
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(said)) });
+        assert!(hub.roll_asked(), "a pause of the epoch's work ends nothing: the move is made when the work goes on");
+        hub.roll_answered();
+        assert!(!hub.roll_asked());
     }
 
     /// Whom an old message asked is read inside the wait's own deadline: a

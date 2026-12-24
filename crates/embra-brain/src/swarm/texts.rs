@@ -773,6 +773,27 @@ pub(crate) fn rolled_over_at_size(epoch: &str, from: &str, to: &str, size: u32) 
     format!("The session of epoch {epoch} holds {size} turns, the size set here (/swarm roll): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
 }
 
+/// The same, when this instance's operator asked for it (`/swarm roll now`).
+pub(crate) fn rolled_over_as_asked(epoch: &str, from: &str, to: &str) -> String {
+    format!("The session of epoch {epoch} is moved on as asked here (/swarm roll now): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
+}
+
+/// What every console is told when that was asked of a session that holds
+/// no turn: there is nothing to leave behind, and no session is made.
+pub(crate) fn nothing_to_roll(epoch: &str, session: &str) -> String {
+    format!("The session of epoch {epoch}, '{session}', holds no turn yet: the epoch stays in it (/swarm roll now).")
+}
+
+/// What the operator is answered when the epoch's session is asked to go
+/// on in a new one now: when it will, by where the epoch stands here.
+pub(crate) fn roll_asked(paused: Option<super::Pause>) -> &'static str {
+    match paused {
+        None => "Asked: the epoch goes on in a new session of its own on this instance as soon as no turn runs here, and every console is told when it has. The size set with /swarm roll <turns> stays as it is.",
+        Some(super::Pause::Epoch) => "Asked: the leader paused the epoch's work, and the epoch goes on in a new session of its own on this instance when the work is resumed, before the next swarm turn here. Every console is told when it has.",
+        Some(super::Pause::Here) => "Asked: this instance's swarm turns are paused, and the epoch goes on in a new session of its own here when they are taken up again (/swarm resume), before the next one. Every console is told when it has.",
+    }
+}
+
 /// Why an epoch's session is not taken up under another provider than it
 /// began with, and the way back.
 pub(crate) fn other_provider(session: &str, session_provider: &str, active_provider: &str) -> String {

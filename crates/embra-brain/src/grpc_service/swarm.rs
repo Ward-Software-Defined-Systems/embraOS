@@ -1059,6 +1059,8 @@ enum Rolled {
     /// The session holds the turns this instance's operator set
     /// (`/swarm roll`).
     Size(u32),
+    /// Its operator asked for it now (`/swarm roll now`).
+    Asked,
 }
 
 /// A finished answer to a member's work that the swarm service did not
@@ -1417,6 +1419,12 @@ impl Runner {
             return if self.unsent.is_empty() { Next::Again } else { Next::At(tokio::time::Instant::now() + self.look_again) };
         }
         let Some(seat) = hub.seat().filter(|seat| seat.epoch == place.epoch) else { return Next::Wait };
+        // Its operator asked for the epoch's session to go on in a new one
+        // now (`/swarm roll now`): before any work, whether work waits or
+        // not.
+        if hub.roll_asked() {
+            return self.roll_as_asked(&place, &seat, &standing).await;
+        }
         // In an epoch whose work goes on, a refused close is the leader's
         // next turn, before the work that is owed.
         let work = match refused {
@@ -1558,6 +1566,47 @@ impl Runner {
             self.mover.bus.notice(SystemMessageType::Warning, format!("No swarm turn runs on this instance while its stored configuration cannot be read: {} The work stays owed, and the swarm tries again in a while.", act::sentence(why)));
         }
         until
+    }
+
+    /// The epoch's session goes on in a new one because its operator asked
+    /// for it now. Between two turns, as every move of the consoles is: a
+    /// turn that runs is finished first, and a console that was asked
+    /// something is answered first. A session that holds no turn is left:
+    /// there is nothing to leave behind in it. What was asked is answered
+    /// once, whatever became of it.
+    async fn roll_as_asked(&mut self, place: &Place, seat: &Seat, standing: &Standing) -> Next {
+        let hub = self.mover.hub.clone();
+        let later = || Next::At(tokio::time::Instant::now() + self.look_again);
+        if self.mover.asked.any().await {
+            return later();
+        }
+        let Some(pass) = self.mover.gate.try_enter_unqueued(Holder::Swarm) else { return later() };
+        // Looked at before the gate was this move's: is it still so?
+        if hub.standing() != *standing || hub.seat().as_ref() != Some(seat) {
+            return Next::Again;
+        }
+        if self.mover.sessions.read().await.active_session.as_deref() != Some(seat.session.as_str()) {
+            // The consoles are not where the seat says: the mover puts them
+            // there, and the move is made from there.
+            drop(pass);
+            hub.set_seat(None);
+            if let Err(why) = self.mover.settle(&hub.standing()).await {
+                warn!("swarm: the consoles are not in the epoch's session ({why})");
+                return later();
+            }
+            return Next::Again;
+        }
+        hub.roll_answered();
+        let store = self.mover.sessions.read().await.store();
+        let held = store.get_meta(&seat.session).await.ok().flatten().and_then(|meta| meta.turn_count).unwrap_or(0);
+        if held == 0 {
+            self.mover.bus.notice(SystemMessageType::Info, texts::nothing_to_roll(&place.epoch, &seat.session));
+        } else if let Err(why) = self.roll_over(place, seat, Rolled::Asked).await {
+            warn!("swarm: the epoch does not go on in a new session as asked ({why})");
+            self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. It stays in the session it has; /swarm roll now asks again."));
+        }
+        drop(pass);
+        Next::Again
     }
 
     /// The size this instance's operator set for an epoch's session
@@ -2113,6 +2162,7 @@ impl Runner {
         let said = match why {
             Rolled::Window => texts::rolled_over(&place.epoch, &seat.session, &next),
             Rolled::Size(size) => texts::rolled_over_at_size(&place.epoch, &seat.session, &next, size),
+            Rolled::Asked => texts::rolled_over_as_asked(&place.epoch, &seat.session, &next),
         };
         self.mover.bus.moved(Moved { why: said, session: Some(next), history: Vec::new(), status, told: None });
         Ok(())
@@ -4465,6 +4515,101 @@ mod tests {
         assert_eq!(brain.saved(&second).await, [row("user", "[Swarm task 0.5 from atlas] Map the west wing."), row("assistant", "The west wing is mapped.")]);
         assert_eq!(brain.saved(SESSION).await.len(), 2, "the turns before stay in the session before");
         assert_eq!(brain.sent().len(), 2);
+    }
+
+    /// `/swarm roll now`: the epoch's session goes on in a new one at its
+    /// operator's word, with no work waiting and whatever size is set: at
+    /// the runner's next look, between two turns. The consoles are told
+    /// why, no turn is run and no slot of the bound is spent for the move,
+    /// it is made once, and the next work runs in the new session. A size
+    /// had to be set and a swarm turn prompted through the leader for it.
+    #[tokio::test]
+    async fn an_epochs_session_goes_on_in_a_new_one_when_its_operator_asks_for_it_now() {
+        let (mut brain, model) = Brain::scripted_with(1, json!({"swarm": {"roll": 40}})).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("The east wing is mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(SESSION).await.len(), 2);
+        brain.on_the_bus();
+        let mut console = brain.console();
+
+        brain.hub.ask_roll();
+        assert_eq!(runner.step().await, Next::Again, "no work waits: the move is made all the same");
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        let told = console.through("info:").await;
+        assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
+        assert_eq!(told[3], format!("info:The session of epoch {EPOCH} is moved on as asked here (/swarm roll now): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
+        assert!(!brain.hub.roll_asked(), "asked once, made once");
+        assert_eq!(model.asked().await.len(), 1, "no turn was run for the move");
+        assert_eq!(brain.hub.turns(std::time::Instant::now()).0, 1, "the bound was not spent on it");
+        assert_eq!(runner.step().await, Next::Wait, "and nothing more is moved");
+
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says("The west wing is mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(&second).await, [row("user", "[Swarm task 0.5 from atlas] Map the west wing."), row("assistant", "The west wing is mapped.")]);
+        assert_eq!(brain.saved(SESSION).await.len(), 2, "the turns before stay in the session before");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()), "the size that is set is far off, and moved nothing");
+    }
+
+    /// A session that holds no turn is not moved on: nothing would be left
+    /// behind in it, and an empty session would be. The consoles are told,
+    /// and what was asked is answered.
+    #[tokio::test]
+    async fn a_session_that_holds_no_turn_is_not_moved_on_when_asked() {
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.on_the_bus();
+        let mut console = brain.console();
+
+        brain.hub.ask_roll();
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION));
+        let told = console.through("info:").await;
+        assert_eq!(told.last().map(String::as_str), Some(format!("info:The session of epoch {EPOCH}, '{SESSION}', holds no turn yet: the epoch stays in it (/swarm roll now).").as_str()));
+        assert!(!brain.sessions.read().await.store().session_exists(&format!("{SESSION}-2")).await.unwrap(), "no session was made");
+        assert!(!brain.hub.roll_asked());
+        assert!(model.asked().await.is_empty());
+    }
+
+    /// A move asked for while a turn runs is made after it, never beside
+    /// it; and one asked for while this instance's swarm turns are paused
+    /// is made when they are taken up again, before the next swarm turn.
+    #[tokio::test]
+    async fn a_move_asked_for_during_a_turn_or_a_pause_is_made_after_it() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("The east wing is mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        let second = format!("{SESSION}-2");
+
+        // Another turn holds the gate: the move waits for it.
+        let pass = brain.mover.gate.enter(Holder::Turn).await;
+        brain.hub.ask_roll();
+        assert!(matches!(runner.step().await, Next::At(_)), "looked at again in a moment");
+        assert!(brain.hub.roll_asked());
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION));
+        drop(pass);
+        // Its operator holds this instance's swarm turns: the consoles are
+        // where they were before the epoch, and nothing is moved.
+        brain.hub.set_paused_here(true);
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Wait);
+        assert!(brain.hub.roll_asked(), "it stands until the turns go on");
+        // They are taken up again: the move is made before any work.
+        brain.hub.set_paused_here(false);
+        brain.settle().await;
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says("The west wing is mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(model.asked().await.len(), 1, "the move came before the work");
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(&second).await.len(), 2, "which ran in the new session");
     }
 
     /// Under its size, and on an instance whose operator set none, an

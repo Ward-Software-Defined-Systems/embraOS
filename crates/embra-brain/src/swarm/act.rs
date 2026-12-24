@@ -871,6 +871,10 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                 Err(done) => done,
             }
         }
+        Step::RollNow(paused) => {
+            deps.hub.ask_roll();
+            said(super::texts::roll_asked(paused).to_string())
+        }
         Step::SetRoll(size) => match settings_of(deps.db).await {
             Ok(mut cfg) => {
                 cfg.swarm.get_or_insert_with(Default::default).roll = size;
@@ -1380,6 +1384,9 @@ mod tests {
         assert!(rig.run(&hub, "roll").await.text.starts_with("No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window."));
         assert_eq!(rig.run(&hub, "roll 40").await.text, "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn.");
         assert!(rig.run(&hub, "roll").await.text.starts_with("An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them (a message and its answer are two)"));
+        // `/swarm roll now` in no epoch asks nothing of the runner and sets nothing.
+        assert!(rig.run(&hub, "roll now").await.text.starts_with("Not run: /swarm roll now. "));
+        assert!(!hub.roll_asked());
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40}));
         assert_eq!(rig.run(&hub, "roll off").await.text, "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));

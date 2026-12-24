@@ -124,7 +124,7 @@ System:
                                  expel <member> confirm, void confirm, dismiss; ledger, ledger grant <machine> [<epoch>],
                                  ledger fetch <machine> <epoch> (the epoch's ledger; a sealed one shared with a paired machine);
                                  tools [read-only|all], enrich [on|off], judge [<provider>|none];
-                                 roll [<turns>|off] (an epoch's session goes on in a new one at this many turns)
+                                 roll [<turns>|off|now] (an epoch's session goes on in a new one at this many turns, or now)
   /update                        Check the published release; apply, status, rollback, source [<url>|reset];
                                  --tag <v…> names one release, apply --allow-downgrade takes an older one;
                                  auto [on|off] is the check the brain runs by itself once a day
