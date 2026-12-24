@@ -1907,6 +1907,45 @@ mod tests {
         assert_eq!(reasoning_deltas(&step), [reasoning, "and the file is next"]);
     }
 
+    /// A reply that begins with markup of a chat format. After a reasoning
+    /// that ended its sentence it is the reply where it ends the turn: an
+    /// operator may ask for the sketch of a chat format, and the answer
+    /// begins with a marker and names the tags. It is held to the reply's
+    /// end and sent once, and the turn is not cut; while markup alone
+    /// decided, such a reply was shown with the notice of a cut turn and
+    /// never saved. In a reply that calls a tool the same text is the rest
+    /// of the reasoning. After a reasoning that stopped inside a sentence
+    /// the markup is its next word, and the text is the rest of the
+    /// reasoning as it arrives.
+    #[tokio::test]
+    async fn a_reply_that_begins_with_markup_is_the_reply_after_a_reasoning_that_ended_its_sentence() {
+        let reasoning = "I have the sketch ready. Now let me write the reply.";
+        let pieces = ["<|thinking|>\n", "The harbor is quiet today.\n</thinking>\nYes, it is.\n\n", "ANSWER: the second marker ends the thinking."];
+        let whole = pieces.concat();
+        let last = drive_fake_with_options(&reply_frames(reasoning, &pieces, false), "test-model", true).await;
+        assert_eq!(text_deltas(&last), [whole.as_str()], "sent once, at the reply's end");
+        let turn = complete_event(&last);
+        assert_eq!(turn.outcome, TurnOutcome::EndTurn);
+        assert!(matches!(&turn.content[..], [Block::ProviderOpaque(thought), Block::Text(text)] if thought["content"] == reasoning && *text == whole), "{:?}", turn.content);
+        assert_eq!(reasoning_deltas(&last), [reasoning]);
+
+        let step = drive_fake_with_options(&reply_frames(reasoning, &pieces, true), "test-model", true).await;
+        assert!(text_deltas(&step).is_empty(), "{step:?}");
+        assert_eq!(complete_event(&step).outcome, TurnOutcome::ToolUse);
+        assert!(matches!(&complete_event(&step).content[..], [Block::ProviderOpaque(thought), Block::ToolCall { .. }] if thought["content"] == format!("{reasoning}{whole}")));
+        assert_eq!(reasoning_deltas(&step), [reasoning, whole.as_str()]);
+
+        // The first piece is shorter than a tag with its value, and is
+        // read with the second.
+        let open = "DeepSeek's template may delimit the reasoning with";
+        let rest = ["<tool_call> and </tool_call>? Wait, ", "that is the call's own pair. Let me recall."];
+        let cut = drive_fake_with_options(&reply_frames(open, &rest, false), "test-model", true).await;
+        assert_eq!(complete_event(&cut).outcome, TurnOutcome::EarlyStop(EarlyStopReason::ReasoningSpilled));
+        assert_eq!(text_deltas(&cut), [rest.concat().as_str()], "shown once, whole");
+        assert!(matches!(&complete_event(&cut).content[..], [Block::ProviderOpaque(thought)] if thought["content"] == format!("{open}{}", rest.concat())));
+        assert_eq!(reasoning_deltas(&cut), [open, rest.concat().as_str()]);
+    }
+
     /// A reply that arrives in one piece, its reasoning and its visible
     /// text in one delta, is read like one that arrives in many: the
     /// reasoning is taken first.

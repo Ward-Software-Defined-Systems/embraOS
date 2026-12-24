@@ -20,7 +20,9 @@
 //!
 //! - the visible text begins in the middle of a sentence: with closing
 //!   punctuation, a backslash, or a quotation mark that closes;
-//! - it begins with control markup of a chat format (`chat_markup`);
+//! - it begins with control markup of a chat format (`chat_markup`), and
+//!   the reasoning stopped inside a sentence (`stops_inside_a_sentence`):
+//!   the markup is the next word of the thought;
 //! - the reasoning ends on a quotation mark that opens, and the visible
 //!   text begins with the one that closes it: a quoted tag was cut out;
 //! - the end of the reasoning opens a reasoning tag that nothing closes;
@@ -28,16 +30,24 @@
 //!   lower case;
 //! - the reasoning stops inside a code span its last line opened, or
 //!   inside a code block, and the visible text closes it: a model that
-//!   sketches a chat template writes the tags inside one.
+//!   sketches a chat template writes the tags inside one;
+//! - the visible text begins with such markup after a reasoning that ended
+//!   its sentence.
 //!
-//! The last three are weak signs: a short reply in lower case after a
-//! reasoning that ended without a full stop shows one too, and so does a
-//! reply after a reasoning whose last line was written carelessly. Alone
-//! they decide only at the reply's end ([`weak`], [`rest_of_the_reasoning`]):
-//! where the visible text holds a tag a reasoning is framed with, as the
-//! rest of a reasoning that was cut at one does and a reply does not; and,
-//! for a text that goes on in lower case, where the reply goes on to call
-//! a tool, and a wrong guess costs a line of narration.
+//! The last four are weak signs: a short reply in lower case after a
+//! reasoning that ended without a full stop shows one too, so does a
+//! reply after a reasoning whose last line was written carelessly, and a
+//! reply that sketches a chat format, as an operator may ask for one,
+//! begins with markup. Alone they decide only at the reply's end
+//! ([`weak`], [`rest_of_the_reasoning`]). A text that goes on in lower
+//! case, or closes what the reasoning left open, is the rest of the
+//! reasoning where it holds a tag a reasoning is framed with, as the rest
+//! of a reasoning that was cut at one does. A text that goes on in lower
+//! case, or begins with markup, is the rest of the reasoning where the
+//! reply goes on to call a tool, and a wrong guess costs a line of
+//! narration. In a reply that ends the turn, a text that begins with
+//! markup after a reasoning that ended its sentence is the reply, though
+//! it holds such a tag: the sketch of a chat format names them.
 //!
 //! White space at the cut says nothing (a server may drop it, and another
 //! may leave a line's end before every reply), and what the reasoning
@@ -63,17 +73,22 @@ const ENOUGH_FOR_A_TAG: usize = 48;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sign {
     MidSentence,
-    Markup,
+    /// The text begins with markup and the reasoning stopped inside a
+    /// sentence.
+    MarkupMidSentence,
     QuoteCutInTwo,
     TagLeftOpen,
     GoesOnInLowerCase,
     CodeSpanLeftOpen,
     CodeBlockLeftOpen,
+    /// The text begins with markup and the reasoning had ended its
+    /// sentence.
+    BeginsWithMarkup,
 }
 
 impl Sign {
     fn is_weak(self) -> bool {
-        matches!(self, Sign::GoesOnInLowerCase | Sign::CodeSpanLeftOpen | Sign::CodeBlockLeftOpen)
+        matches!(self, Sign::GoesOnInLowerCase | Sign::CodeSpanLeftOpen | Sign::CodeBlockLeftOpen | Sign::BeginsWithMarkup)
     }
 }
 
@@ -88,19 +103,24 @@ pub(super) fn weak(signs: &[Sign]) -> bool {
 /// A text that holds a tag a reasoning is framed with is, when it goes on
 /// in lower case or closes the code span or block the reasoning left
 /// open: the rest of a reasoning that was cut at such a tag names it
-/// again, and a reply does not. Without one, only a text that goes on in
-/// lower case in a reply that calls a tool is: a careless last line of
-/// reasoning before a step's narration leaves a code span open too, and
-/// five of 3,886 kept steps did.
+/// again. Without one, only a text that goes on in lower case in a reply
+/// that calls a tool is: a careless last line of reasoning before a
+/// step's narration leaves a code span open too, and five of 3,886 kept
+/// steps did. A text that begins with markup after a reasoning that ended
+/// its sentence is the rest of the reasoning in a reply that calls a tool,
+/// and in no other: a reply that sketches a chat format begins with markup
+/// and names such a tag, and two replies of a native model that did were
+/// taken, with their turns, while markup alone decided.
 pub(super) fn rest_of_the_reasoning(signs: &[Sign], visible: &str, calls_a_tool: bool) -> bool {
     let visible = visible.trim_start();
     let goes_on = signs.contains(&Sign::GoesOnInLowerCase);
+    let markup = signs.contains(&Sign::BeginsWithMarkup);
     let closes = signs.iter().any(|sign| match sign {
         Sign::CodeSpanLeftOpen => visible.lines().next().is_some_and(|line| line.contains('`')),
         Sign::CodeBlockLeftOpen => visible.lines().any(fences),
-        Sign::GoesOnInLowerCase | Sign::MidSentence | Sign::Markup | Sign::QuoteCutInTwo | Sign::TagLeftOpen => false,
+        Sign::GoesOnInLowerCase | Sign::BeginsWithMarkup | Sign::MidSentence | Sign::MarkupMidSentence | Sign::QuoteCutInTwo | Sign::TagLeftOpen => false,
     });
-    (goes_on && calls_a_tool) || ((goes_on || closes) && chat_markup::holds_reasoning_tag(visible))
+    ((goes_on || markup) && calls_a_tool) || ((goes_on || closes) && chat_markup::holds_reasoning_tag(visible))
 }
 
 /// A line that opens or closes a code block.
@@ -155,6 +175,23 @@ fn ends_a_sentence(c: char) -> bool {
     (closes(c) && !matches!(c, ',' | '、' | '，' | '،')) || matches!(c, '!' | '！' | '"' | '\'' | '`' | '’' | '”' | '*' | '>')
 }
 
+/// Whether the reasoning, whose end `end` is, stopped inside a sentence:
+/// on a character that ends none (a word, a figure, a comma), on a colon,
+/// which announces what the visible text then begins with, or on a
+/// quotation mark that opens: one of the marks that only open, or one
+/// that does either after white space or a bracket that opens. A
+/// reasoning the model ended itself ends its sentence: of 4,742 replies
+/// that were kept, 13 came after one that stopped so, and none after a
+/// colon.
+fn stops_inside_a_sentence(end: &str) -> bool {
+    let mut back = end.chars().rev();
+    let Some(last) = back.next() else { return false };
+    if matches!(last, ':' | '：') || !ends_a_sentence(last) {
+        return true;
+    }
+    !partner(last).is_empty() && back.next().is_none_or(|before| before.is_whitespace() || matches!(before, '(' | '[' | '{'))
+}
+
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -206,8 +243,9 @@ pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Si
     if mid_sentence(visible) {
         signs.push(Sign::MidSentence);
     }
-    if chat_markup::at(visible).is_some() {
-        signs.push(Sign::Markup);
+    let markup = chat_markup::at(visible).is_some();
+    if markup && stops_inside_a_sentence(end) {
+        signs.push(Sign::MarkupMidSentence);
     }
     let last = end.chars().next_back();
     if last.is_some_and(|last| partner(last).contains(&first)) {
@@ -231,6 +269,9 @@ pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Si
         signs.push(Sign::CodeBlockLeftOpen);
     } else if all.lines().next_back().is_some_and(|line| line.replace("```", "").matches('`').count() % 2 == 1) {
         signs.push(Sign::CodeSpanLeftOpen);
+    }
+    if markup && !signs.contains(&Sign::MarkupMidSentence) {
+        signs.push(Sign::BeginsWithMarkup);
     }
     Some(signs)
 }
@@ -295,15 +336,72 @@ mod tests {
         }
     }
 
-    /// A visible text that begins with markup of a chat format is no
-    /// reply, spelt apart or not.
+    /// Texts that begin with markup of a chat format, spelt apart or not.
+    const MARKUP: [&str; 5] = ["<tool_call>\n<function=swarm_send>", "\n\n< tool_call>\n< function=swarm_send>", "</think>\n\nNow the answer", "<|im_end|>", "<｜end▁of▁sentence｜>"];
+
+    /// A visible text that begins with markup of a chat format is the rest
+    /// of the reasoning where the reasoning stopped inside a sentence: on
+    /// a word, a comma, a colon, the figure of a line it was quoting, or a
+    /// quotation mark that opens. The markup is the thought's next word.
     #[test]
-    fn a_text_that_begins_with_chat_markup_is_the_rest_of_the_reasoning() {
-        let reasoning = "I should look at how the message ends.";
-        for visible in ["<tool_call>\n<function=swarm_send>", "\n\n< tool_call>\n< function=swarm_send>", "</think>\n\nNow the answer", "<|im_end|>", "<｜end▁of▁sentence｜>"] {
-            assert_eq!(signs(reasoning, visible), [Sign::Markup], "{visible:?}");
+    fn a_text_that_begins_with_chat_markup_after_a_reasoning_that_stopped_inside_a_sentence_is_its_rest() {
+        for reasoning in [
+            "The message ends with",
+            "The template has special tokens for reasoning:",
+            "Its trace:\n  - meta b3: started 09:12:20, elapsed_ms=1",
+            "The marks it uses are these,",
+            "The last lines are maybe \"",
+            "The last lines are maybe '",
+            "The block ends with (`",
+            "It says “",
+            "It says 「",
+            "予定は：",
+        ] {
+            for visible in MARKUP {
+                let found = signs(reasoning, visible);
+                assert!(found.contains(&Sign::MarkupMidSentence) && !found.contains(&Sign::BeginsWithMarkup) && !weak(&found), "{reasoning:?} {visible:?} {found:?}");
+            }
+            assert!(!signs(reasoning, "<details>\nA normal reply.").contains(&Sign::MarkupMidSentence), "a tag of another name is no markup");
         }
-        assert_eq!(signs(reasoning, "<details>\nA normal reply."), []);
+        assert_eq!(signs("The message ends with", "<tool_call> and after it the call"), [Sign::MarkupMidSentence]);
+    }
+
+    /// After a reasoning that ended its sentence, a text that begins with
+    /// markup shows a weak sign and no other: a reply that sketches a chat
+    /// format, as an operator may ask for one, begins so, and names the
+    /// tags a reasoning is framed with. It is the rest of the reasoning in
+    /// a reply that goes on to call a tool, and the reply where it ends
+    /// the turn. Two replies of a native model that began with a marker
+    /// were taken, with their turns, while markup alone decided.
+    #[test]
+    fn a_text_that_begins_with_chat_markup_after_a_reasoning_that_ended_its_sentence_shows_a_weak_sign() {
+        let sketch = "<|thinking|>\nThe harbor is quiet today.\n</thinking>\nYes, it is.\n\nANSWER: the second marker ends the thinking.";
+        for reasoning in [
+            "Now let me write the reply.",
+            "That is the whole plan!",
+            "Is that all? Yes, and I can answer?",
+            "I will quote it (as asked)",
+            "The file says \"done\"",
+            "The file says ‘done’",
+            "**The plan is ready**",
+            "The notes end with `ok`",
+            "予定は以上です。",
+        ] {
+            for visible in MARKUP.into_iter().chain([sketch]) {
+                let found = signs(reasoning, visible);
+                assert_eq!(found, [Sign::BeginsWithMarkup], "{reasoning:?} {visible:?}");
+                assert!(weak(&found));
+                assert!(rest_of_the_reasoning(&found, visible, true), "no narration in a reply that calls a tool: {visible:?}");
+                assert!(!rest_of_the_reasoning(&found, visible, false), "the reply, where it ends the turn: {visible:?}");
+            }
+        }
+        // Beside another weak sign each decides for itself: the text that
+        // closes the code block the reasoning left open, and holds a
+        // reasoning tag, is the rest of the reasoning in any reply.
+        let block = signs("The format:\n```\nIt ends here.", "<tool_call>\n{}\n```\nSo </think> closed it.");
+        assert_eq!(block, [Sign::CodeBlockLeftOpen, Sign::BeginsWithMarkup]);
+        assert!(weak(&block) && rest_of_the_reasoning(&block, "<tool_call>\n{}\n```\nSo </think> closed it.", false));
+        assert!(!rest_of_the_reasoning(&block, "<tool_call>\n{}\nSo </think> closed it.", false), "no line closes the block");
     }
 
     /// A quoted tag that was cut out leaves its two quotation marks on
@@ -399,7 +497,8 @@ mod tests {
         assert_eq!(read(reasoning, "`. T", false), Some(vec![Sign::MidSentence, Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]));
         assert_eq!(read(reasoning, "<tool_c", false), None, "a tag is waited for");
         assert_eq!(read("I think.", "<tool_c", true), Some(vec![]), "the reply ended: what is here is read");
-        assert_eq!(read("I think.", &format!("<tool_call>{}", " ".repeat(48)), false), Some(vec![Sign::Markup]));
+        assert_eq!(read("I think.", &format!("<tool_call>{}", " ".repeat(48)), false), Some(vec![Sign::BeginsWithMarkup]));
+        assert_eq!(read("I think of", &format!("<tool_call>{}", " ".repeat(48)), false), Some(vec![Sign::MarkupMidSentence]));
         assert_eq!(read("I think.", "", true), Some(vec![]), "no visible text, no cut");
         assert_eq!(read("I think.", "The", false), Some(vec![]));
     }
