@@ -396,8 +396,8 @@ runs them in a `wasmtime` sandbox. Step 3.5 stages that toolchain.
   position-independent under the prefix.
 - **Where it runs:** on the Linux host, or in the container on a Mac.
   `vendor/rust-toolchain` rides the `-v "$PWD":/work` bind mount, so it persists to the
-  host tree. A stage of the pinned version for the image's triple is kept (`already
-  staged — skipping`); another version, or another triple, is staged again
+  host tree. A stage of the pinned version for the image's triple is kept (`in-OS Rust toolchain already staged (<version> for <triple>) —
+  skipping`); another version, or another triple, is staged again
   (`stage_rust_toolchain`, `scripts/lib/image-common.sh`).
 - **Arch parameterization (no sed):** the Buildroot tree builds either arch from one
   committed copy. `buildroot/external.mk` derives

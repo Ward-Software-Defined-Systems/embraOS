@@ -58,16 +58,20 @@ under `metadata.origin` (`identity_import` for the sealed graph,
 - **Free-form relations traverse.** `EdgeType::Other(String)` carries any
   non-empty relation string through `parse_edge`, traversal windows, the
   dump, and operator edge-type filters. `knowledge_link`'s strict
-  validation is unchanged — the intelligence still cannot mint edge
-  types; only the projection bulk-writes them.
+  validation is unchanged — the intelligence mints no edge type with
+  it. The projection and a seed pack write free-form relations, and
+  `knowledge_restore` puts an edge back under the relation its record
+  names.
 - **Identity nodes are untouchable from creation.** `knowledge_update` and
   `knowledge_unlink_node` remain restricted to `memory.semantic`/
   `memory.procedural`. Memories link INTO identity nodes via the normal
   `knowledge_link` (brain-created types only).
 - **The reconcile heals, and restores.** Every boot,
   `ensure_identity_projection` compares the projection against the sealed
-  doc and the graph-shaped `memory.user`, inserting whatever is missing —
-  never patching existing docs (access counts survive). A deleted
+  doc and the graph-shaped `memory.user`, inserting what is missing (an
+  edge whenever its origin's count is short; the nodes when a graph's
+  first node is missing or the collection holds fewer documents than the
+  graph has nodes) — never patching existing docs (access counts survive). A deleted
   identity edge comes back at the next boot: the sealed doc outranks
   runtime mutation.
 - **Deliberately absent from bulk retrieval.** Identity nodes are not in
