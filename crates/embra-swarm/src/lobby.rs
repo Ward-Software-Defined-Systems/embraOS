@@ -510,11 +510,23 @@ fn clearance_of(acceptance: &Acceptance) -> Option<Clearance> {
 /// The most of an operator's words a decline is sealed with, in characters.
 const DECLINE_WORDS_MAX: usize = 1024;
 
+/// Whether a clearance is a judgment, which an answer may be sealed with:
+/// one of the four verdicts a machine answers on. A note that the soul
+/// could not be asked (`NotHad`) is none: it is what the page shows while
+/// the operator decides, its reason is not the soul's, and it can be words
+/// that are not the OS's either (a model server's error, part of a reply
+/// that was no verdict). An unspecified one is none, and neither is a
+/// number this build does not know.
+fn is_a_judgment(clearance: &Clearance) -> bool {
+    matches!(clearance.verdict(), SoulVerdict::Allow | SoulVerdict::Escalate | SoulVerdict::Refuse | SoulVerdict::Unjudged)
+}
+
 /// The clearance an operator's decline is sealed with: what this
 /// instance's soul said of the charter when it was asked (its verdict, its
 /// judge, its lines and its time), its rationale opened with the
 /// operator's words; without a judgment, `Unjudged` and the operator's
-/// words. A decline is never sealed as judged by nobody.
+/// words. A decline is never sealed as judged by nobody, and never with
+/// why the soul could not be asked ([`is_a_judgment`]).
 fn declined_by_its_operator(judged: Option<Clearance>, note: &str, wall_ms: u64) -> Clearance {
     let words: String = note.trim().chars().filter(|c| !c.is_control()).collect();
     let words = match words.char_indices().nth(DECLINE_WORDS_MAX) {
@@ -522,7 +534,7 @@ fn declined_by_its_operator(judged: Option<Clearance>, note: &str, wall_ms: u64)
         None => words,
     };
     let said = if words.is_empty() { "Its operator declined.".to_string() } else { format!("Its operator declined: {}.", words.trim_end_matches('.')) };
-    match judged.filter(|judged| judged.verdict != SoulVerdict::Unspecified as i32) {
+    match judged.filter(is_a_judgment) {
         Some(judged) => {
             let soul = judged.rationale.trim();
             let rationale = if soul.is_empty() { said } else { format!("{said} Its soul had said: {soul}") };
@@ -823,6 +835,13 @@ impl Lobby {
         let Some(view) = view else { return Err("no charter is before this instance".to_string()) };
         if answered {
             return Err("this instance answered the charter already".to_string());
+        }
+        // What is sealed here the inviting machine reads, and every member
+        // once the epoch begins. A note that the soul could not be asked is
+        // this machine's own, for its page: no answer is sealed with it,
+        // nor with a clearance that holds no verdict, whoever hands it over.
+        if !is_a_judgment(&clearance) {
+            return Err("no judgment of the charter was handed over (a note that this instance's soul could not be asked is none): nothing is answered with it".to_string());
         }
         let voucher = self.leaf.sign(&voucher_message(&view.epoch, self.start, &self.bus_public_key));
         let key = KeyRecord {
@@ -1755,6 +1774,66 @@ mod tests {
         assert_eq!(declined(None, "").rationale, "Its operator declined.");
         let long = "x".repeat(DECLINE_WORDS_MAX + 10);
         assert_eq!(declined(None, &long).rationale, format!("Its operator declined: {}….", "x".repeat(DECLINE_WORDS_MAX)), "a cut is marked");
+    }
+
+    /// A note that the soul could not be asked is the page's, for while
+    /// the operator decides. Its reason is not the soul's, and can be words
+    /// that are not the OS's either: a model server's error, part of a
+    /// reply that was no verdict. An operator's decline was sealed with it,
+    /// and so the inviting machine read it, and every member once the
+    /// epoch began. The decline is sealed as unjudged, with the operator's
+    /// words alone, and no answer is sealed with such a note, or with a
+    /// clearance that holds no verdict, whoever asks for it.
+    #[test]
+    fn no_answer_is_sealed_with_why_the_soul_could_not_be_asked() {
+        let why = "the judgment could not be completed (provider error: HTTP 500: the judge at 192.0.2.7 is away)";
+        let not_had = Clearance { verdict: Verdict::NotHad as i32, rationale: why.into(), soul_lines: Vec::new(), judge: String::new(), judged_wall_ms: WALL + 2 };
+        let unspecified = Clearance { rationale: why.into(), ..Default::default() };
+        let unknown = Clearance { verdict: 99, rationale: why.into(), ..Default::default() };
+        let invited = |noted: &Clearance| {
+            let mut room = Room::new(2);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            room.form(&[1]).unwrap();
+            room.confirm_both(0, 1);
+            assert!(room.lobbies[1].charter().is_some(), "the charter is before the invited instance");
+            room.with(1, |lobby, _, _, outs| lobby.note(noted.clone(), outs));
+            room
+        };
+
+        // The operator declines: what the inviting machine is sent, whatever note that is no judgment was kept.
+        for noted in [&not_had, &unspecified, &unknown] {
+            let mut room = invited(noted);
+            room.with(1, |lobby, _, _, outs| lobby.void(WALL + 5, "not this week", outs)).unwrap();
+            let row = room.row(0, 1);
+            assert_eq!(row.standing, Standing::Declined);
+            assert_eq!(
+                row.clearance.expect("the decline carries a clearance"),
+                Clearance { verdict: Verdict::Unjudged as i32, rationale: "Its operator declined: not this week.".into(), soul_lines: Vec::new(), judge: String::new(), judged_wall_ms: WALL + 5 },
+                "unjudged, with the operator's words alone (the note's verdict was {})",
+                noted.verdict
+            );
+        }
+
+        // The one place that seals an answer takes none of the three, for an acceptance or for a decline, at an
+        // invited instance (1) and at the one that forms (0): nothing is written for a link or kept.
+        let mut room = invited(&not_had);
+        for machine in [1, 0] {
+            for handed in [&not_had, &unspecified, &unknown] {
+                for accept in [true, false] {
+                    let (refused, sent) = room.with(machine, |lobby, _, _, outs| {
+                        let before = outs.len();
+                        (lobby.answer(accept, handed.clone(), outs), outs.len() - before)
+                    });
+                    assert!(refused.unwrap_err().contains("could not be asked"), "machine {machine}, verdict {}, accept {accept}", handed.verdict);
+                    assert_eq!(sent, 0, "nothing was written for a link or the page: machine {machine}, verdict {}, accept {accept}", handed.verdict);
+                }
+            }
+        }
+        assert_eq!(room.row(0, 1).standing, Standing::Proposed, "nothing was answered");
+        // Both answer still, once their souls were asked.
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        assert_eq!(room.row(0, 1).standing, Standing::Accepted);
     }
 
     /// Machines with their lobbies, a bus that carries their beacons and
