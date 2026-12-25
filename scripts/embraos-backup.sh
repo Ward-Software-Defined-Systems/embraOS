@@ -827,10 +827,10 @@ do_self_test() {
     echo charter > "$t/data/swarm/1f2e/charter"; echo plan > "$t/data/workspace/project/swarm/notes"
     mkdir -p "$t/data/ledger/journal" "$t/data/workspace/project/ledger"
     echo changes > "$t/data/ledger/journal/0"; echo sums > "$t/data/workspace/project/ledger/book"
-    mkdir -p "$t/data/wardsondb" "$t/data/workspace/project/models" "$t/data/workspace/project/backups" "$t/data/workspace/project/native-model-cache" "$t/data/workspace/notes-on" "$t/data/backups/2026-01-01_manual" "$t/data/models/qwen3.5-4b" "$t/data/native-model-cache/mesa" "$t/backup/data"
+    mkdir -p "$t/data/wardsondb" "$t/data/workspace/project/models" "$t/data/workspace/project/backups" "$t/data/workspace/project/native-model-cache" "$t/data/workspace/notes-on" "$t/data/backups/2026-01-01_manual" "$t/data/models/qwen3.8-27b" "$t/data/native-model-cache/mesa" "$t/backup/data"
     echo segment > "$t/data/wardsondb/seg"; echo notes > "$t/data/workspace/notes"; echo mine > "$t/data/workspace/project/models/file"
     echo theirs > "$t/data/workspace/project/backups/dump.sql"; echo list > "$t/data/workspace/notes-on/backups"
-    echo snapshot > "$t/data/backups/2026-01-01_manual/backup.tar.gz"; echo weights > "$t/data/models/qwen3.5-4b/model.gguf"
+    echo snapshot > "$t/data/backups/2026-01-01_manual/backup.tar.gz"; echo weights > "$t/data/models/qwen3.8-27b/model.gguf"
     echo compiled > "$t/data/native-model-cache/mesa/index"; echo ours > "$t/data/workspace/project/native-model-cache/file"
     copy_data_out "$t/data" "$t/backup/data"
     check "a backup holds the database and the workspace" test -f "$t/backup/data/wardsondb/seg" -a -f "$t/backup/data/workspace/notes"
@@ -849,11 +849,11 @@ do_self_test() {
     # A backup of before the rule, which carries a model, and one made by
     # hand that carries a snapshot, onto an image with a model and snapshots
     # of its own.
-    mkdir -p "$t/olddata/models/qwen3.5-9b" "$t/olddata/backups/2025-12-31_other" "$t/olddata/native-model-cache/cuda" "$t/imgdata/models/qwen3.5-4b" "$t/imgdata/backups/2026-02-02_manual" "$t/imgdata/native-model-cache/mesa" "$t/imgdata/wardsondb" "$t/imgdata/stale/dir"
+    mkdir -p "$t/olddata/models/qwen4-35b-a3b" "$t/olddata/backups/2025-12-31_other" "$t/olddata/native-model-cache/cuda" "$t/imgdata/models/qwen3.8-27b" "$t/imgdata/backups/2026-02-02_manual" "$t/imgdata/native-model-cache/mesa" "$t/imgdata/wardsondb" "$t/imgdata/stale/dir"
     cp -a "$t/backup/data/." "$t/olddata/"
-    echo weights-of-the-backup > "$t/olddata/models/qwen3.5-9b/model.gguf"
+    echo weights-of-the-backup > "$t/olddata/models/qwen4-35b-a3b/model.gguf"
     echo snapshot-of-the-backup > "$t/olddata/backups/2025-12-31_other/backup.tar.gz"
-    echo weights-of-the-image > "$t/imgdata/models/qwen3.5-4b/model.gguf"
+    echo weights-of-the-image > "$t/imgdata/models/qwen3.8-27b/model.gguf"
     echo compiled-in-the-backup > "$t/olddata/native-model-cache/cuda/kernel"; echo compiled-here > "$t/imgdata/native-model-cache/mesa/index"
     echo snapshot-of-the-image > "$t/imgdata/backups/2026-02-02_manual/backup.tar.gz"
     echo seed > "$t/imgdata/wardsondb/seed"; echo gone > "$t/imgdata/stale/dir/file"; echo gone > "$t/imgdata/.hidden"
@@ -866,8 +866,8 @@ do_self_test() {
     check "a restore removes whatever else DATA held, hidden files too" test ! -e "$t/imgdata/stale" -a ! -e "$t/imgdata/.hidden"
     copy_data_in "$t/olddata" "$t/imgdata"
     check "a restore brings the backup's database and workspace" test -f "$t/imgdata/wardsondb/seg" -a -f "$t/imgdata/workspace/notes" -a ! -e "$t/imgdata/wardsondb/seed"
-    check "a restore keeps the image's own native model" holds "$t/imgdata/models/qwen3.5-4b/model.gguf" weights-of-the-image
-    check "a restore copies no native model from an older backup" absent "$t/imgdata/models/qwen3.5-9b"
+    check "a restore keeps the image's own native model" holds "$t/imgdata/models/qwen3.8-27b/model.gguf" weights-of-the-image
+    check "a restore copies no native model from an older backup" absent "$t/imgdata/models/qwen4-35b-a3b"
     check "a restore keeps what the image's model server compiled" holds "$t/imgdata/native-model-cache/mesa/index" compiled-here
     check "a restore copies nothing compiled from an older backup" absent "$t/imgdata/native-model-cache/cuda"
     check "a restore keeps the snapshots the OS took on the image" holds "$t/imgdata/backups/2026-02-02_manual/backup.tar.gz" snapshot-of-the-image

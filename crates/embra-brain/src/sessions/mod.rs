@@ -1374,7 +1374,7 @@ mod recorded_model_tests {
         cfg.openai_model = Some("gpt-6.3-astra".to_string());
         cfg.openai_compat.ollama_model = "qwen3.8:27b".to_string();
         cfg.openai_compat.lm_studio_model = "qwen/qwen3.8-27b".to_string();
-        cfg.openai_compat.native_model = "qwen3.5-4b".to_string();
+        cfg.openai_compat.native_model = "qwen3.8-27b".to_string();
         for kind in ProviderKind::ALL {
             let its_own = match kind {
                 ProviderKind::Anthropic => "fable-5",
@@ -1382,7 +1382,7 @@ mod recorded_model_tests {
                 ProviderKind::OpenAi => "gpt-6.3-astra",
                 ProviderKind::Ollama => "qwen3.8:27b",
                 ProviderKind::LmStudio => "qwen/qwen3.8-27b",
-                ProviderKind::Native => "qwen3.5-4b",
+                ProviderKind::Native => "qwen3.8-27b",
             };
             cfg.api_provider = kind.as_str().to_string();
             assert_eq!(recorded_of(&cfg), (kind.as_str().to_string(), its_own.to_string()), "{kind:?}");

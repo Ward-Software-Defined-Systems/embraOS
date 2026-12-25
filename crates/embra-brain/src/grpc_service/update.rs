@@ -913,9 +913,9 @@ mod backup_tests {
         // configuration, which the setup is still writing, are told so.
         assert_eq!(door.take(command("/native", "help")).await, None);
         assert_eq!(said(&mut rx), vec![super::super::native::native_usage()], "/native is answered as in a session");
-        assert_eq!(door.take(command("/native", "install qwen3.5-27b")).await, None);
-        assert_eq!(said(&mut rx), vec!["'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /native help shows the forms.".to_string()]);
-        for stored in ["use qwen3.5-4b", "off", "context 32768"] {
+        assert_eq!(door.take(command("/native", "install qwen3.8-9b")).await, None);
+        assert_eq!(said(&mut rx), vec!["'qwen3.8-9b' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /native help shows the forms.".to_string()]);
+        for stored in ["use qwen3.8-27b", "off", "context 32768"] {
             assert_eq!(door.take(command("/native", stored)).await, None);
             assert_eq!(said(&mut rx), vec![super::super::native::NATIVE_NOT_BEFORE_A_SESSION.to_string()], "{stored}");
         }

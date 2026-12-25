@@ -1143,20 +1143,20 @@ mod tests {
         let model = &native::CATALOGUE[0];
         let models = models_dir(&roots);
         let outcome = remove_command(&roots, model, &mut Vec::new());
-        assert_eq!(words(&outcome), ("nothing", "qwen3.5-4b is not installed; nothing to do"));
+        assert_eq!(words(&outcome), ("nothing", "qwen3.8-27b is not installed; nothing to do"));
 
         fs::create_dir_all(model.dir(&models)).unwrap();
         fs::write(model.partial_path(&models), vec![0u8; 3 * 1024 * 1024]).unwrap();
         native::write_settings(&settings_path(&roots), Some(&native::Wanted::new(model))).unwrap();
         let outcome = remove_command(&roots, model, &mut Vec::new());
-        assert_eq!(words(&outcome), ("refused", "refused: the settings ask for qwen3.5-4b to be kept loaded; free it first (/native off)"));
+        assert_eq!(words(&outcome), ("refused", "refused: the settings ask for qwen3.8-27b to be kept loaded; free it first (/native off)"));
         assert!(model.partial_path(&models).exists());
 
         // Another model kept loaded, or none: this one goes.
         native::write_settings(&settings_path(&roots), Some(&native::Wanted::new(&native::CATALOGUE[1]))).unwrap();
         let mut out = Vec::new();
         assert_eq!(words(&remove_command(&roots, model, &mut out)).0, "done");
-        assert_eq!(String::from_utf8(out).unwrap(), "qwen3.5-4b: removed, 3 MB freed\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "qwen3.8-27b: removed, 3 MB freed\n");
         assert!(!model.dir(&models).exists());
         fs::remove_dir_all(&roots.parent).unwrap();
     }
@@ -1188,36 +1188,37 @@ mod tests {
     fn the_listing_says_how_each_model_stands() {
         let roots = temp_roots("model-list");
         let models = models_dir(&roots);
-        let four = &native::CATALOGUE[0];
-        fs::create_dir_all(four.dir(&models)).unwrap();
-        fs::write(four.partial_path(&models), vec![0u8; 5 * 1024 * 1024]).unwrap();
-        let nine = &native::CATALOGUE[1];
-        fs::create_dir_all(nine.dir(&models)).unwrap();
-        fs::write(nine.file_path(&models), b"not the file").unwrap();
+        let first = &native::CATALOGUE[0];
+        fs::create_dir_all(first.dir(&models)).unwrap();
+        fs::write(first.partial_path(&models), vec![0u8; 5 * 1024 * 1024]).unwrap();
+        let second = &native::CATALOGUE[1];
+        fs::create_dir_all(second.dir(&models)).unwrap();
+        fs::write(second.file_path(&models), b"not the file").unwrap();
         let mut out = Vec::new();
         assert_eq!(words(&list_command(&roots, &mut out)).0, "done");
         let said = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = said.lines().collect();
-        assert_eq!(lines[0], "qwen3.5-4b  Qwen3.5 4B (Q4_K_M, 2685 MB and 641 MB for images, Apache-2.0): incomplete, 5 of 2685 MB are there");
-        assert_eq!(lines[1], "qwen3.5-9b  Qwen3.5 9B (Q4_K_M, 5561 MB and 875 MB for images, Apache-2.0): installed, not usable: the file was never checked (installing the model again checks it, and replaces a file that is not this release's)");
-        assert_eq!(lines[2], "qwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB and 884 MB for images, Apache-2.0): not installed");
-        assert_eq!(lines[3], "qwen3.8-27b-bf16  Qwen3.8 27B BF16 (BF16, 52125 MB and 888 MB for images, Apache-2.0): not installed");
+        assert_eq!(lines[0], "qwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB and 884 MB for images, Apache-2.0): incomplete, 5 of 16217 MB are there");
         assert_eq!(
-            lines[4],
+            lines[1],
+            "qwen3.8-27b-bf16  Qwen3.8 27B BF16 (BF16, 52125 MB and 888 MB for images, Apache-2.0): installed, not usable: the file was never checked (installing the model again checks it, and replaces a file that is not this release's)"
+        );
+        assert_eq!(
+            lines[2],
             "inkling-2-mini  Inkling 2 Mini (Q4_K_M, 16668 MB and 609 MB for images, Apache-2.0, with its maker's Model Acceptable Use Policy): not installed; its terms are not accepted here (/native terms inkling-2-mini)"
         );
-        assert_eq!(lines[5], "qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB and 857 MB for images, Apache-2.0): not installed");
-        assert_eq!(lines[6], "bonsai-2.5-27b  Ternary Bonsai 2.5 27B (Q2_0, 7545 MB and 600 MB for images, Apache-2.0): not installed");
+        assert_eq!(lines[3], "qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB and 857 MB for images, Apache-2.0): not installed");
+        assert_eq!(lines[4], "bonsai-2.5-27b  Ternary Bonsai 2.5 27B (Q2_0, 7545 MB and 600 MB for images, Apache-2.0): not installed");
         assert_eq!(
-            lines[7],
+            lines[5],
             "muse-glimmer-1.5-30b  Muse Glimmer 1.5 30B (Q4_K, 14959 MB and 1587 MB for images, Apache-2.0, with its maker's Muse Glimmer Usage Policy): not installed; its terms are not accepted here (/native terms muse-glimmer-1.5-30b)"
         );
         assert_eq!(
-            lines[8],
+            lines[6],
             "muse-glimmer-1.5-30b-bf16  Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB and 3674 MB for images, Apache-2.0, with its maker's Muse Glimmer Usage Policy): not installed; its terms are not accepted here (/native terms muse-glimmer-1.5-30b-bf16)"
         );
-        assert!(lines[9].starts_with("DATA has ") && lines[9].ends_with(" MB free"), "{said}");
-        assert_eq!(lines.len(), 10);
+        assert!(lines[7].starts_with("DATA has ") && lines[7].ends_with(" MB free"), "{said}");
+        assert_eq!(lines.len(), 8);
         // Accepted: the line says how the files stand and nothing of the terms.
         let inkling = native::by_id("inkling-2-mini").unwrap();
         native::accept_terms(inkling, &terms_dir(&roots), 1_764_183_000, "console").unwrap().unwrap();
@@ -1225,7 +1226,7 @@ mod tests {
         assert_eq!(words(&list_command(&roots, &mut out)).0, "done");
         let said = String::from_utf8(out).unwrap();
         assert_eq!(
-            said.lines().nth(4).unwrap(),
+            said.lines().nth(2).unwrap(),
             "inkling-2-mini  Inkling 2 Mini (Q4_K_M, 16668 MB and 609 MB for images, Apache-2.0, with its maker's Model Acceptable Use Policy): not installed"
         );
         assert_eq!(state_words(Target::of(&tiny("tiny", CONTENT), Part::Model), &models), "not installed");
@@ -1764,7 +1765,7 @@ mod tests {
         let models = models_dir(&roots);
         assert_eq!(words(&import_with(&roots, &model, Part::Model, CONTENT, &mut Vec::new(), &LIMITS)), ("done", ""));
         let dir = model.dir(&models);
-        fs::write(dir.join("mmproj-Qwen3.5-4B-BF16.gguf"), vec![0u8; 3 * 1024 * 1024]).unwrap();
+        fs::write(dir.join("mmproj-Tiny-BF16.gguf"), vec![0u8; 3 * 1024 * 1024]).unwrap();
         fs::write(dir.join("verified.tmp"), b"a record on its way").unwrap();
         fs::create_dir(dir.join("kept-directory")).unwrap();
         fs::write(model.partial_of(Part::Images, &models), &IMAGES[..10]).unwrap();
@@ -1777,7 +1778,7 @@ mod tests {
         assert_eq!(words(&install_from(&roots, &model, &both(&url), &mut out, &LIMITS)), ("done", ""));
         assert_eq!(paths(&heads), ["/images.gguf"]);
         let said = String::from_utf8(out).unwrap();
-        assert!(said.contains("tiny: removed mmproj-Qwen3.5-4B-BF16.gguf (3 MB), a file of another release of embraOS"), "{said}");
+        assert!(said.contains("tiny: removed mmproj-Tiny-BF16.gguf (3 MB), a file of another release of embraOS"), "{said}");
         assert_eq!(said.matches(": removed ").count(), 1, "{said}");
         assert_eq!(names(&model, &models), ["kept-directory", "tiny-images.gguf", "tiny.gguf", "verified", "verified-images", "verified.tmp"]);
         assert_eq!(own_names(&model, &models).len(), 6);

@@ -284,8 +284,8 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    fn four() -> &'static NativeModel {
-        by_id("qwen3.5-4b").unwrap()
+    fn qwen27() -> &'static NativeModel {
+        by_id("qwen3.8-27b").unwrap()
     }
 
     /// A stand-in for the updater: a shell script, run as `/bin/sh <script>`
@@ -326,10 +326,10 @@ mod tests {
             &root,
             &format!(
                 "echo \"$1 $2\" > '{}'\n\
-                 echo 'qwen3.5-4b: downloading Qwen3.5-4B-Q4_K_M.gguf (2685 MB) from https://models.example/'\n\
-                 echo 'qwen3.5-4b: received 131 of 2685 MB (5%)'\n\
+                 echo 'qwen3.8-27b: downloading Qwen3.8-27B-Q4_K_M.gguf (16217 MB) from https://models.example/'\n\
+                 echo 'qwen3.8-27b: received 811 of 16217 MB (5%)'\n\
                  until [ -e '{}' ]; do sleep 0.02; done\n\
-                 echo 'qwen3.5-4b: installed and verified (2685 MB, sha256 d18d77c64865e930…)'",
+                 echo 'qwen3.8-27b: installed and verified (16217 MB, sha256 4fc2219c0f0335e0…)'",
                 args.display(),
                 gate.display()
             ),
@@ -337,33 +337,33 @@ mod tests {
         let jobs = Jobs::default();
         assert!(jobs.running().is_none() && jobs.last().is_none() && jobs.follow().is_none() && jobs.stop().is_none());
 
-        let mut first = jobs.start(&env, JobKind::Install, four()).expect("no job runs");
-        assert!(matches!(next(&mut first).await, JobEvent::Line(l) if l.starts_with("qwen3.5-4b: downloading ")));
-        assert_eq!(next(&mut first).await, JobEvent::Line("qwen3.5-4b: received 131 of 2685 MB (5%)".into()));
+        let mut first = jobs.start(&env, JobKind::Install, qwen27()).expect("no job runs");
+        assert!(matches!(next(&mut first).await, JobEvent::Line(l) if l.starts_with("qwen3.8-27b: downloading ")));
+        assert_eq!(next(&mut first).await, JobEvent::Line("qwen3.8-27b: received 811 of 16217 MB (5%)".into()));
 
         // Another console asks: what runs, and how far it is.
         let seen = jobs.running().expect("the job runs");
-        assert_eq!((seen.kind, seen.model.id, seen.last_line.as_deref()), (JobKind::Install, "qwen3.5-4b", Some("qwen3.5-4b: received 131 of 2685 MB (5%)")));
+        assert_eq!((seen.kind, seen.model.id, seen.last_line.as_deref()), (JobKind::Install, "qwen3.8-27b", Some("qwen3.8-27b: received 811 of 16217 MB (5%)")));
         // It follows the job from here on.
         let mut second = jobs.follow().expect("a job to follow");
         // One job at a time: a second one is refused with the one that runs.
-        let refused = jobs.start(&env, JobKind::Remove, by_id("qwen3.5-9b").unwrap()).expect_err("a job runs");
-        assert_eq!((refused.kind, refused.model.id), (JobKind::Install, "qwen3.5-4b"));
+        let refused = jobs.start(&env, JobKind::Remove, by_id("qwen4-35b-a3b").unwrap()).expect_err("a job runs");
+        assert_eq!((refused.kind, refused.model.id), (JobKind::Install, "qwen3.8-27b"));
 
         std::fs::write(&gate, "").unwrap();
         for events in [&mut first, &mut second] {
-            assert!(matches!(next(events).await, JobEvent::Line(l) if l.starts_with("qwen3.5-4b: installed and verified ")));
+            assert!(matches!(next(events).await, JobEvent::Line(l) if l.starts_with("qwen3.8-27b: installed and verified ")));
             assert_eq!(next(events).await, JobEvent::Ended(JobEnd::Done));
         }
         assert!(jobs.running().is_none() && jobs.follow().is_none(), "the job is over for who hears of its end");
         let last = jobs.last().expect("the job that ran");
-        assert_eq!((last.kind, last.model.id, &last.end), (JobKind::Install, "qwen3.5-4b", &JobEnd::Done));
-        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), "model-install qwen3.5-4b");
+        assert_eq!((last.kind, last.model.id, &last.end), (JobKind::Install, "qwen3.8-27b", &JobEnd::Done));
+        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), "model-install qwen3.8-27b");
 
         // And the next job starts: a removal, by its own command.
-        let mut removal = jobs.start(&env, JobKind::Remove, four()).expect("the job before it ended");
+        let mut removal = jobs.start(&env, JobKind::Remove, qwen27()).expect("the job before it ended");
         assert_eq!(end_of(&mut removal).await, JobEnd::Done);
-        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), "model-remove qwen3.5-4b");
+        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), "model-remove qwen3.8-27b");
         assert_eq!(jobs.last().unwrap().kind, JobKind::Remove);
     }
 
@@ -375,10 +375,10 @@ mod tests {
         let gate = root.join("go-on");
         env.updater = stand_in(
             &root,
-            &format!("echo 'qwen3.5-4b: received 131 of 2685 MB (5%)'\nuntil [ -e '{}' ]; do sleep 0.02; done\necho 'qwen3.5-4b: installed and verified'", gate.display()),
+            &format!("echo 'qwen3.8-27b: received 811 of 16217 MB (5%)'\nuntil [ -e '{}' ]; do sleep 0.02; done\necho 'qwen3.8-27b: installed and verified'", gate.display()),
         );
         let jobs = Jobs::default();
-        let mut events = jobs.start(&env, JobKind::Install, four()).unwrap();
+        let mut events = jobs.start(&env, JobKind::Install, qwen27()).unwrap();
         assert!(matches!(next(&mut events).await, JobEvent::Line(_)));
         drop(events);
         std::fs::write(&gate, "").unwrap();
@@ -396,15 +396,15 @@ mod tests {
     async fn a_stopped_job_ends_the_updater_and_says_that_it_was_stopped() {
         let (root, mut env) = machine("job-stop");
         let pid_file = root.join("pid");
-        env.updater = stand_in(&root, &format!("echo $$ > '{}'\necho 'qwen3.5-4b: received 131 of 2685 MB (5%)'\nwhile :; do sleep 0.02; done", pid_file.display()));
+        env.updater = stand_in(&root, &format!("echo $$ > '{}'\necho 'qwen3.8-27b: received 811 of 16217 MB (5%)'\nwhile :; do sleep 0.02; done", pid_file.display()));
         let jobs = Jobs::default();
-        let mut events = jobs.start(&env, JobKind::Install, four()).unwrap();
+        let mut events = jobs.start(&env, JobKind::Install, qwen27()).unwrap();
         assert!(matches!(next(&mut events).await, JobEvent::Line(_)));
         let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(Path::new(&format!("/proc/{pid}")).exists(), "the stand-in runs");
 
         let stopped = jobs.stop().expect("a job to stop");
-        assert_eq!((stopped.kind, stopped.model.id), (JobKind::Install, "qwen3.5-4b"));
+        assert_eq!((stopped.kind, stopped.model.id), (JobKind::Install, "qwen3.8-27b"));
         assert_eq!(end_of(&mut events).await, JobEnd::Stopped);
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the updater was ended and waited for");
         assert_eq!(jobs.last().unwrap().end, JobEnd::Stopped);
@@ -416,12 +416,12 @@ mod tests {
         let (root, mut env) = machine("job-ends");
         let jobs = Jobs::default();
         for (body, expected) in [
-            ("echo 'qwen3.5-4b: removed, 2685 MB freed'", JobEnd::Done),
+            ("echo 'qwen3.8-27b: removed, 16217 MB freed'", JobEnd::Done),
             (
                 "echo 'refused: another model job is running (an install, an import, a check or a removal); it has to end first' >&2; exit 2",
                 JobEnd::Refused("another model job is running (an install, an import, a check or a removal); it has to end first".into()),
             ),
-            ("echo 'qwen3.5-4b: checking'; echo 'qwen3.5-4b: nothing to do'; exit 3", JobEnd::Nothing("qwen3.5-4b: nothing to do".into())),
+            ("echo 'qwen3.8-27b: checking'; echo 'qwen3.8-27b: nothing to do'; exit 3", JobEnd::Nothing("qwen3.8-27b: nothing to do".into())),
             ("exit 3", JobEnd::Nothing("nothing to do".into())),
             (
                 "echo 'a line before the reason' >&2; echo 'the download has the size of the file and its sha256 is another; nothing of it is kept' >&2; echo >&2; exit 1",
@@ -431,26 +431,26 @@ mod tests {
             ("kill -9 $$", JobEnd::Failed("the updater was ended by a signal (no reason given)".into())),
         ] {
             env.updater = stand_in(&root, body);
-            let mut events = jobs.start(&env, JobKind::Remove, four()).expect("the job before it ended");
+            let mut events = jobs.start(&env, JobKind::Remove, qwen27()).expect("the job before it ended");
             assert_eq!(end_of(&mut events).await, expected, "{body}");
         }
         // No updater on this machine: said, and the next job can start.
         env.updater = vec![OsString::from(root.join("no-such-updater"))];
-        let mut events = jobs.start(&env, JobKind::Install, four()).unwrap();
+        let mut events = jobs.start(&env, JobKind::Install, qwen27()).unwrap();
         let JobEnd::Failed(why) = end_of(&mut events).await else { panic!("an updater that is not there") };
         assert!(why.starts_with("the updater could not be started: "), "{why}");
         env.updater = Vec::new();
-        let mut events = jobs.start(&env, JobKind::Install, four()).unwrap();
+        let mut events = jobs.start(&env, JobKind::Install, qwen27()).unwrap();
         assert_eq!(end_of(&mut events).await, JobEnd::Failed("no updater is named".into()));
     }
 
     #[tokio::test]
     async fn the_list_is_the_updaters_own() {
         let (root, mut env) = machine("job-list");
-        env.updater = stand_in(&root, "echo \"asked: $1\"\necho 'qwen3.5-4b  Qwen3.5 4B (Q4_K_M, 2685 MB, Apache-2.0): installed'\necho 'DATA has 1840 MB free'");
+        env.updater = stand_in(&root, "echo \"asked: $1\"\necho 'qwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB, Apache-2.0): installed'\necho 'DATA has 1840 MB free'");
         assert_eq!(
             list(&env).await.as_deref(),
-            Ok("asked: model-list\nqwen3.5-4b  Qwen3.5 4B (Q4_K_M, 2685 MB, Apache-2.0): installed\nDATA has 1840 MB free")
+            Ok("asked: model-list\nqwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB, Apache-2.0): installed\nDATA has 1840 MB free")
         );
         env.updater = stand_in(&root, "echo 'DATA could not be read' >&2; exit 1");
         assert_eq!(list(&env).await, Err("DATA could not be read".to_string()));

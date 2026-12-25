@@ -69,13 +69,13 @@ mod tests {
     #[test]
     fn a_file_is_written_whole_and_the_file_beside_it_is_gone() {
         let dir = dir("whole");
-        let path = dir.join("records/qwen3.5-4b");
+        let path = dir.join("records/qwen3.8-27b");
         write(&path, b"first\n").unwrap();
         write(&path, b"second\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
         let names: Vec<String> = std::fs::read_dir(dir.join("records")).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["qwen3.5-4b"], "nothing is left beside it");
-        assert_eq!(beside(&path).file_name().unwrap().to_string_lossy(), format!(".qwen3.5-4b.{}.tmp", std::process::id()), "the whole name, and the writer's id");
+        assert_eq!(names, ["qwen3.8-27b"], "nothing is left beside it");
+        assert_eq!(beside(&path).file_name().unwrap().to_string_lossy(), format!(".qwen3.8-27b.{}.tmp", std::process::id()), "the whole name, and the writer's id");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

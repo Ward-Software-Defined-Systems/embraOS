@@ -339,10 +339,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    const FOUR: &str = "qwen3.5-4b";
+    const FIRST: &str = "qwen3.8-27b";
 
-    fn four() -> &'static NativeModel {
-        native::by_id(FOUR).unwrap()
+    fn first() -> &'static NativeModel {
+        native::by_id(FIRST).unwrap()
     }
 
     /// A models directory of this test's own, and a stand-in for the
@@ -385,7 +385,7 @@ mod tests {
         root.with_extension("terms")
     }
 
-    /// The headers of an upload that says the catalogue's size for the 4B.
+    /// The headers of an upload that says the catalogue's size for the 27B.
     fn sized(len: u64) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
@@ -410,37 +410,37 @@ mod tests {
     #[test]
     fn an_upload_is_refused_before_its_first_byte_on_its_model_its_size_and_the_room() {
         let (root, _) = scratch("refusal", "");
-        let model = four();
+        let model = first();
         let room = model.bytes + RESERVE_BYTES;
-        let taken = |bytes: u64, free: u64| upload_refusal(&root, &terms(&root), FOUR, Some(bytes), free, false).map(|(m, part)| (m.id, part));
-        assert_eq!(taken(model.bytes, room), Ok((FOUR, Part::Model)), "the file and the reserve fit exactly");
+        let taken = |bytes: u64, free: u64| upload_refusal(&root, &terms(&root), FIRST, Some(bytes), free, false).map(|(m, part)| (m.id, part));
+        assert_eq!(taken(model.bytes, room), Ok((FIRST, Part::Model)), "the file and the reserve fit exactly");
         // The size says which of the model's two files an upload is.
-        assert_eq!(taken(model.images.bytes, model.images.bytes + RESERVE_BYTES), Ok((FOUR, Part::Images)));
+        assert_eq!(taken(model.images.bytes, model.images.bytes + RESERVE_BYTES), Ok((FIRST, Part::Images)));
 
         let refused = |id: &str, bytes: Option<u64>, free: u64, job: bool| upload_refusal(&root, &terms(&root), id, bytes, free, job).unwrap_err();
-        let r = refused("qwen3.5-27b", Some(1), u64::MAX, false);
+        let r = refused("qwen3.8-9b", Some(1), u64::MAX, false);
         assert_eq!(r.status, StatusCode::NOT_FOUND);
-        assert_eq!(r.error, "\"qwen3.5-27b\" is not a native model of this release (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
+        assert_eq!(r.error, "\"qwen3.8-9b\" is not a native model of this release (experimental): qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
         for traversal in ["../etc", "a/b", "", ".hidden"] {
             assert_eq!(refused(traversal, Some(1), u64::MAX, false).status, StatusCode::NOT_FOUND, "{traversal:?}: an id is a catalogue's or nothing");
         }
-        assert_eq!(refused(FOUR, None, u64::MAX, false).status, StatusCode::LENGTH_REQUIRED);
-        let r = refused(FOUR, Some(1234), u64::MAX, false);
+        assert_eq!(refused(FIRST, None, u64::MAX, false).status, StatusCode::LENGTH_REQUIRED);
+        let r = refused(FIRST, Some(1234), u64::MAX, false);
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
         assert_eq!(
             r.error,
-            "this file is 1234 bytes, and the catalogue's files of qwen3.5-4b are Qwen3.5-4B-Q4_K_M.gguf (Q4_K_M, 2815884544 bytes) and its image file mmproj-Qwen3.5-4B-F16.gguf (672423488 bytes)"
+            "this file is 1234 bytes, and the catalogue's files of qwen3.8-27b are Qwen3.8-27B-Q4_K_M.gguf (Q4_K_M, 17005351136 bytes) and its image file mmproj-Qwen3.8-27B-F16.gguf (927607008 bytes)"
         );
         // The other model's image file is not this model's: the id and the size have to agree.
-        let nine = native::by_id("qwen3.5-9b").unwrap();
-        assert_eq!(refused(FOUR, Some(nine.images.bytes), u64::MAX, false).status, StatusCode::BAD_REQUEST);
-        let r = refused(FOUR, Some(model.images.bytes), model.images.bytes + RESERVE_BYTES - 1, false);
+        let other = native::by_id("qwen4-35b-a3b").unwrap();
+        assert_eq!(refused(FIRST, Some(other.images.bytes), u64::MAX, false).status, StatusCode::BAD_REQUEST);
+        let r = refused(FIRST, Some(model.images.bytes), model.images.bytes + RESERVE_BYTES - 1, false);
         assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert!(r.error.starts_with("DATA has 897 MB free; the file is 642 MB and leaves a reserve of 256 MB."), "{}", r.error);
-        let r = refused(FOUR, Some(model.bytes), room - 1, false);
+        assert!(r.error.starts_with("DATA has 1140 MB free; the file is 885 MB and leaves a reserve of 256 MB."), "{}", r.error);
+        let r = refused(FIRST, Some(model.bytes), room - 1, false);
         assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert!(r.error.starts_with("DATA has 2941 MB free; the file is 2686 MB and leaves a reserve of 256 MB."), "{}", r.error);
-        let r = refused(FOUR, Some(model.bytes), u64::MAX, true);
+        assert!(r.error.starts_with("DATA has 16473 MB free; the file is 16218 MB and leaves a reserve of 256 MB."), "{}", r.error);
+        let r = refused(FIRST, Some(model.bytes), u64::MAX, true);
         assert_eq!(r.status, StatusCode::CONFLICT);
         assert!(r.error.starts_with("a model job runs (an install, an upload or a removal)"), "{}", r.error);
 
@@ -448,36 +448,36 @@ mod tests {
         // and the refusal names the one that is still missing; that one is
         // taken.
         install(model, Part::Model, &root);
-        let r = refused(FOUR, Some(model.bytes), u64::MAX, false);
+        let r = refused(FIRST, Some(model.bytes), u64::MAX, false);
         assert_eq!(r.status, StatusCode::CONFLICT);
         assert_eq!(
             r.error,
-            "the model file of qwen3.5-4b is installed and checked already; its image file (mmproj-Qwen3.5-4B-F16.gguf, 672423488 bytes) is the one that is not"
+            "the model file of qwen3.8-27b is installed and checked already; its image file (mmproj-Qwen3.8-27B-F16.gguf, 927607008 bytes) is the one that is not"
         );
-        assert_eq!(taken(model.images.bytes, u64::MAX), Ok((FOUR, Part::Images)));
+        assert_eq!(taken(model.images.bytes, u64::MAX), Ok((FIRST, Part::Images)));
         // With both there the model takes no file, whatever its size.
         install(model, Part::Images, &root);
         for bytes in [Some(model.bytes), Some(model.images.bytes), Some(1234), None] {
-            let r = refused(FOUR, bytes, u64::MAX, false);
+            let r = refused(FIRST, bytes, u64::MAX, false);
             assert_eq!(r.status, StatusCode::CONFLICT, "{bytes:?}");
-            assert_eq!(r.error, "qwen3.5-4b is installed and checked already, both of its files; /native remove qwen3.5-4b first, to put them in again");
+            assert_eq!(r.error, "qwen3.8-27b is installed and checked already, both of its files; /native remove qwen3.8-27b first, to put them in again");
         }
         // The other model is not touched by it.
-        assert_eq!(upload_refusal(&root, &terms(&root), "qwen3.5-9b", Some(nine.bytes), u64::MAX, false).map(|(m, part)| (m.id, part)), Ok(("qwen3.5-9b", Part::Model)));
+        assert_eq!(upload_refusal(&root, &terms(&root), "qwen4-35b-a3b", Some(other.bytes), u64::MAX, false).map(|(m, part)| (m.id, part)), Ok(("qwen4-35b-a3b", Part::Model)));
         // The image file alone, and the model file is the one named.
         let (root, _) = scratch("refusal-images", "");
         install(model, Part::Images, &root);
-        let r = upload_refusal(&root, &terms(&root), FOUR, Some(model.images.bytes), u64::MAX, false).unwrap_err();
+        let r = upload_refusal(&root, &terms(&root), FIRST, Some(model.images.bytes), u64::MAX, false).unwrap_err();
         assert_eq!(
             r.error,
-            "the image file of qwen3.5-4b is installed and checked already; its model file (Qwen3.5-4B-Q4_K_M.gguf, 2815884544 bytes) is the one that is not"
+            "the image file of qwen3.8-27b is installed and checked already; its model file (Qwen3.8-27B-Q4_K_M.gguf, 17005351136 bytes) is the one that is not"
         );
     }
 
     #[tokio::test]
     async fn the_catalogue_is_listed_with_each_files_name_size_and_state() {
         let (root, script) = scratch("list", "");
-        install(four(), Part::Model, &root);
+        install(first(), Part::Model, &root);
         let (status, body) = answer(api_models_list(State(state(&root, &script))).await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["experimental"], true);
@@ -485,18 +485,18 @@ mod tests {
         assert_eq!(models.len(), native::CATALOGUE.len());
         assert_eq!(
             (models[0]["id"].as_str(), models[0]["file"].as_str(), models[0]["bytes"].as_u64(), models[0]["state"].as_str()),
-            (Some(FOUR), Some("Qwen3.5-4B-Q4_K_M.gguf"), Some(2_815_884_544), Some("installed"))
+            (Some(FIRST), Some("Qwen3.8-27B-Q4_K_M.gguf"), Some(17_005_351_136), Some("installed"))
         );
-        assert_eq!((models[1]["id"].as_str(), models[1]["state"].as_str()), (Some("qwen3.5-9b"), Some("not installed")));
-        assert!(models[0]["url"].as_str().unwrap().starts_with("https://huggingface.co/William-WSDS/Qwen3.5-4B-GGUF/resolve/"), "{}", models[0]["url"]);
+        assert_eq!((models[1]["id"].as_str(), models[1]["state"].as_str()), (Some("qwen3.8-27b-bf16"), Some("not installed")));
+        assert!(models[0]["url"].as_str().unwrap().starts_with("https://huggingface.co/William-WSDS/Qwen3.8-27B-GGUF/resolve/"), "{}", models[0]["url"]);
         // Its image file beside it, with a state of its own.
         let images = &models[0]["images"];
         assert_eq!(
             (images["file"].as_str(), images["bytes"].as_u64(), images["state"].as_str()),
-            (Some("mmproj-Qwen3.5-4B-F16.gguf"), Some(672_423_488), Some("not installed"))
+            (Some("mmproj-Qwen3.8-27B-F16.gguf"), Some(927_607_008), Some("not installed"))
         );
-        assert!(images["url"].as_str().unwrap().ends_with("/mmproj-Qwen3.5-4B-F16.gguf"), "{images}");
-        install(four(), Part::Images, &root);
+        assert!(images["url"].as_str().unwrap().ends_with("/mmproj-Qwen3.8-27B-F16.gguf"), "{images}");
+        install(first(), Part::Images, &root);
         let (_, body) = answer(api_models_list(State(state(&root, &script))).await).await;
         assert_eq!(body["models"][0]["images"]["state"], "installed");
         // Every file of the catalogue is told apart by its size: a page finds an upload's model by it.
@@ -510,10 +510,10 @@ mod tests {
     const TAKES_IT_IN: &str = "cat > \"ROOT/$2.taken\"\necho \"$*\" > \"ROOT/args\"\necho \"$2: installed and verified\"\n";
     /// Refuses after the first bytes, as the updater does for a file that is
     /// not the catalogue's.
-    const REFUSES: &str = "head -c 10 > /dev/null\necho 'qwen3.5-4b: reading' >&2\necho 'refused: the file has the size of Qwen3.5-4B-Q4_K_M.gguf and its sha256 is 0011223344556677…, not d18d77c64865e930…; nothing of it is kept' >&2\nexit 2\n";
-    const FAILS: &str = "cat > /dev/null\necho 'writing /embra/data/models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf.partial: No space left on device (os error 28)' >&2\nexit 1\n";
+    const REFUSES: &str = "head -c 10 > /dev/null\necho 'qwen3.8-27b: reading' >&2\necho 'refused: the file has the size of Qwen3.8-27B-Q4_K_M.gguf and its sha256 is 0011223344556677…, not 4fc2219c0f0335e0…; nothing of it is kept' >&2\nexit 2\n";
+    const FAILS: &str = "cat > /dev/null\necho 'writing /embra/data/models/qwen3.8-27b/Qwen3.8-27B-Q4_K_M.gguf.partial: No space left on device (os error 28)' >&2\nexit 1\n";
     /// Writes the model's partial file until its input ends, one process.
-    const WRITES_ON: &str = "mkdir -p \"ROOT/$2\" && exec cat > \"ROOT/$2/Qwen3.5-4B-Q4_K_M.gguf.partial\"\n";
+    const WRITES_ON: &str = "mkdir -p \"ROOT/$2\" && exec cat > \"ROOT/$2/Qwen3.8-27B-Q4_K_M.gguf.partial\"\n";
 
     /// DATA with all the room a test's upload asks for: the room is named
     /// here, never read from the host the test runs on.
@@ -527,58 +527,58 @@ mod tests {
         let (root, script) = scratch("put", TAKES_IT_IN);
         let st = state(&root, &script);
         let body = vec![7u8; 300_000];
-        let (status, said) = answer(put_model(&st, FOUR, &sized(four().bytes), Body::from(body.clone()), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&st, FIRST, &sized(first().bytes), Body::from(body.clone()), ROOMY()).await).await;
         assert_eq!(status, StatusCode::CREATED, "{said}");
         assert_eq!(
             (said["model"].as_str(), said["part"].as_str(), said["file"].as_str(), said["bytes"].as_u64()),
-            (Some(FOUR), Some("model file"), Some("Qwen3.5-4B-Q4_K_M.gguf"), Some(300_000))
+            (Some(FIRST), Some("model file"), Some("Qwen3.8-27B-Q4_K_M.gguf"), Some(300_000))
         );
-        assert_eq!(std::fs::read(root.join("qwen3.5-4b.taken")).unwrap(), body, "every byte reached the updater");
-        assert_eq!(std::fs::read_to_string(root.join("args")).unwrap().trim(), "model-import qwen3.5-4b");
+        assert_eq!(std::fs::read(root.join("qwen3.8-27b.taken")).unwrap(), body, "every byte reached the updater");
+        assert_eq!(std::fs::read_to_string(root.join("args")).unwrap().trim(), "model-import qwen3.8-27b");
 
         // An upload of the image file's size is handed over as the image file.
         let (root, script) = scratch("put-images", TAKES_IT_IN);
-        let (status, said) = answer(put_model(&state(&root, &script), FOUR, &sized(four().images.bytes), Body::from(body.clone()), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), FIRST, &sized(first().images.bytes), Body::from(body.clone()), ROOMY()).await).await;
         assert_eq!(status, StatusCode::CREATED, "{said}");
-        assert_eq!((said["part"].as_str(), said["file"].as_str()), (Some("image file"), Some("mmproj-Qwen3.5-4B-F16.gguf")));
-        assert_eq!(std::fs::read_to_string(root.join("args")).unwrap().trim(), "model-import qwen3.5-4b images");
+        assert_eq!((said["part"].as_str(), said["file"].as_str()), (Some("image file"), Some("mmproj-Qwen3.8-27B-F16.gguf")));
+        assert_eq!(std::fs::read_to_string(root.join("args")).unwrap().trim(), "model-import qwen3.8-27b images");
 
         // A file that is not the catalogue's: the updater's reason, after the whole body was read.
         let (root, script) = scratch("refused", REFUSES);
-        let (status, said) = answer(put_model(&state(&root, &script), FOUR, &sized(four().bytes), Body::from(vec![1u8; 500_000]), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), FIRST, &sized(first().bytes), Body::from(vec![1u8; 500_000]), ROOMY()).await).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             said["error"],
-            "the file has the size of Qwen3.5-4B-Q4_K_M.gguf and its sha256 is 0011223344556677…, not d18d77c64865e930…; nothing of it is kept"
+            "the file has the size of Qwen3.8-27B-Q4_K_M.gguf and its sha256 is 0011223344556677…, not 4fc2219c0f0335e0…; nothing of it is kept"
         );
 
         // The updater fails on the way.
         let (root, script) = scratch("failed", FAILS);
-        let (status, said) = answer(put_model(&state(&root, &script), FOUR, &sized(four().bytes), Body::from(vec![1u8; 1000]), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), FIRST, &sized(first().bytes), Body::from(vec![1u8; 1000]), ROOMY()).await).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(said["error"].as_str().unwrap().starts_with("the updater ended with code 1: writing /embra/data/models/"), "{said}");
 
         // No updater on this machine.
         let st = state(&root, Path::new("/nonexistent/embra-update"));
-        let (status, said) = answer(put_model(&st, FOUR, &sized(four().bytes), Body::from(vec![1u8; 10]), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&st, FIRST, &sized(first().bytes), Body::from(vec![1u8; 10]), ROOMY()).await).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(said["error"].as_str().unwrap().contains("could not be run"), "{said}");
 
         // A refusal known beforehand: no updater is run for it.
         let (root, script) = scratch("known", TAKES_IT_IN);
-        let (status, said) = answer(put_model(&state(&root, &script), "qwen3.5-27b", &sized(10), Body::from(vec![1u8; 10]), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), "qwen3.8-9b", &sized(10), Body::from(vec![1u8; 10]), ROOMY()).await).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{said}");
-        let (status, _) = answer(put_model(&state(&root, &script), FOUR, &sized(10), Body::from(vec![1u8; 10]), ROOMY()).await).await;
+        let (status, _) = answer(put_model(&state(&root, &script), FIRST, &sized(10), Body::from(vec![1u8; 10]), ROOMY()).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "another size than the catalogue's");
         // DATA without the room: said before a byte is taken.
-        let (status, said) = answer(put_model(&state(&root, &script), FOUR, &sized(four().bytes), Body::from(vec![1u8; 10]), Ok(1024)).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), FIRST, &sized(first().bytes), Body::from(vec![1u8; 10]), Ok(1024)).await).await;
         assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{said}");
-        let (status, said) = answer(put_model(&state(&root, &script), FOUR, &sized(four().bytes), Body::from(vec![1u8; 10]), Err(std::io::Error::other("no such filesystem"))).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), FIRST, &sized(first().bytes), Body::from(vec![1u8; 10]), Err(std::io::Error::other("no such filesystem"))).await).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(said["error"], "the room on DATA could not be read: no such filesystem");
         assert!(!root.join("args").exists(), "the updater was not run");
         // The route itself reads the room of the directory it was given.
-        let (status, _) = answer(api_model_put(State(state(&root, &script)), UrlPath("qwen3.5-27b".to_string()), sized(10), Body::from(vec![1u8; 10])).await).await;
+        let (status, _) = answer(api_model_put(State(state(&root, &script)), UrlPath("qwen3.8-9b".to_string()), sized(10), Body::from(vec![1u8; 10])).await).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
@@ -591,20 +591,20 @@ mod tests {
             Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![5u8; 200_000])),
             Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the browser went away")),
         ]);
-        let (status, said) = answer(put_model(&state(&root, &script), FOUR, &sized(four().bytes), Body::from_stream(frames), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&state(&root, &script), FIRST, &sized(first().bytes), Body::from_stream(frames), ROOMY()).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(said["error"], "the upload was interrupted; nothing was kept");
-        assert!(!four().partial_path(&root).exists(), "what the updater had written is gone");
+        assert!(!first().partial_path(&root).exists(), "what the updater had written is gone");
 
         // The image file's partial is the one that goes when the upload was its.
-        let (root, script) = scratch("interrupted-images", "mkdir -p \"ROOT/$2\" && exec cat > \"ROOT/$2/mmproj-Qwen3.5-4B-F16.gguf.partial\"\n");
+        let (root, script) = scratch("interrupted-images", "mkdir -p \"ROOT/$2\" && exec cat > \"ROOT/$2/mmproj-Qwen3.8-27B-F16.gguf.partial\"\n");
         let frames = futures_util::stream::iter(vec![
             Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![5u8; 200_000])),
             Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the browser went away")),
         ]);
-        let (status, _) = answer(put_model(&state(&root, &script), FOUR, &sized(four().images.bytes), Body::from_stream(frames), ROOMY()).await).await;
+        let (status, _) = answer(put_model(&state(&root, &script), FIRST, &sized(first().images.bytes), Body::from_stream(frames), ROOMY()).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(four().dir(&root).is_dir() && !four().partial_of(Part::Images, &root).exists(), "what the updater had written is gone");
+        assert!(first().dir(&root).is_dir() && !first().partial_of(Part::Images, &root).exists(), "what the updater had written is gone");
     }
 
     #[tokio::test]
@@ -612,13 +612,13 @@ mod tests {
         let (root, script) = scratch("one", TAKES_IT_IN);
         let st = state(&root, &script);
         let check = |st: AppState, id: &'static str, bytes: Option<u64>| async move { answer(check_model(&st, id, bytes, ROOMY())).await };
-        let (status, said) = check(st.clone(), FOUR, Some(four().bytes)).await;
+        let (status, said) = check(st.clone(), FIRST, Some(first().bytes)).await;
         assert_eq!(status, StatusCode::OK, "{said}");
-        assert_eq!((said["model"].as_str(), said["part"].as_str(), said["file"].as_str()), (Some(FOUR), Some("model file"), Some("Qwen3.5-4B-Q4_K_M.gguf")));
-        let (status, said) = check(st.clone(), FOUR, Some(four().images.bytes)).await;
+        assert_eq!((said["model"].as_str(), said["part"].as_str(), said["file"].as_str()), (Some(FIRST), Some("model file"), Some("Qwen3.8-27B-Q4_K_M.gguf")));
+        let (status, said) = check(st.clone(), FIRST, Some(first().images.bytes)).await;
         assert_eq!(status, StatusCode::OK, "{said}");
-        assert_eq!((said["part"].as_str(), said["file"].as_str()), (Some("image file"), Some("mmproj-Qwen3.5-4B-F16.gguf")));
-        let (status, said) = check(st.clone(), FOUR, Some(12)).await;
+        assert_eq!((said["part"].as_str(), said["file"].as_str()), (Some("image file"), Some("mmproj-Qwen3.8-27B-F16.gguf")));
+        let (status, said) = check(st.clone(), FIRST, Some(12)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
         let (status, _) = check(st.clone(), "nothing", Some(12)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -628,9 +628,9 @@ mod tests {
 
         // While one upload holds the door, a second and a check are told so.
         let held = st.model_upload.clone().try_lock_owned().unwrap();
-        let (status, said) = check(st.clone(), FOUR, Some(four().bytes)).await;
+        let (status, said) = check(st.clone(), FIRST, Some(first().bytes)).await;
         assert_eq!((status, said["error"].as_str()), (StatusCode::CONFLICT, Some(BUSY)));
-        let (status, said) = answer(put_model(&st, FOUR, &sized(four().bytes), Body::from(vec![1u8; 10]), ROOMY()).await).await;
+        let (status, said) = answer(put_model(&st, FIRST, &sized(first().bytes), Body::from(vec![1u8; 10]), ROOMY()).await).await;
         assert_eq!((status, said["error"].as_str()), (StatusCode::CONFLICT, Some(BUSY)));
         drop(held);
     }
@@ -666,8 +666,8 @@ mod tests {
         let listed = |body: &Value, at: usize| (body["models"][at]["id"].as_str().map(str::to_string), body["models"][at]["licence"].as_str().map(str::to_string), body["models"][at]["terms"].as_str().map(str::to_string));
         let row = |id: &str, licence: &str, terms: &str| (Some(id.to_string()), Some(licence.to_string()), Some(terms.to_string()));
         let (_, body) = answer(api_models_list(State(st.clone())).await).await;
-        assert_eq!(listed(&body, 0), row(FOUR, "Apache-2.0", "none"));
-        assert_eq!(listed(&body, 4), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "not accepted"));
+        assert_eq!(listed(&body, 0), row(FIRST, "Apache-2.0", "none"));
+        assert_eq!(listed(&body, 2), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "not accepted"));
 
         // Accepted: the check passes, and the upload is handed to the updater.
         native::accept_terms(inkling, &terms(&root), 1_764_183_000, "command").unwrap().expect("a record");
@@ -677,19 +677,19 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{said}");
         assert_eq!(std::fs::read_to_string(root.join("args")).unwrap().trim(), "model-import inkling-2-mini images");
         let (_, body) = answer(api_models_list(State(st)).await).await;
-        assert_eq!(listed(&body, 4), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "accepted"));
+        assert_eq!(listed(&body, 2), row("inkling-2-mini", "Apache-2.0, with its maker's Model Acceptable Use Policy", "accepted"));
         // A model with its licence alone never meets the question.
-        assert!(upload_refusal(&root, &terms(&root), FOUR, Some(four().bytes), u64::MAX, false).is_ok());
+        assert!(upload_refusal(&root, &terms(&root), FIRST, Some(first().bytes), u64::MAX, false).is_ok());
     }
 
     #[test]
     fn the_updater_is_given_model_import_and_the_id_and_never_the_token() {
-        let images = import_command(Path::new(crate::backups::UPDATER), four(), Part::Images);
-        assert_eq!(images.as_std().get_args().collect::<Vec<_>>(), ["model-import", FOUR, "images"]);
-        let cmd = import_command(Path::new(crate::backups::UPDATER), four(), Part::Model);
+        let images = import_command(Path::new(crate::backups::UPDATER), first(), Part::Images);
+        assert_eq!(images.as_std().get_args().collect::<Vec<_>>(), ["model-import", FIRST, "images"]);
+        let cmd = import_command(Path::new(crate::backups::UPDATER), first(), Part::Model);
         let std_cmd = cmd.as_std();
         assert_eq!(std_cmd.get_program(), crate::backups::UPDATER);
-        assert_eq!(std_cmd.get_args().collect::<Vec<_>>(), ["model-import", FOUR]);
+        assert_eq!(std_cmd.get_args().collect::<Vec<_>>(), ["model-import", FIRST]);
         let envs: Vec<_> = std_cmd.get_envs().collect();
         assert_eq!(envs, [(std::ffi::OsStr::new(crate::access::TOKEN_ENV), None)], "the token is taken out and nothing is added");
     }

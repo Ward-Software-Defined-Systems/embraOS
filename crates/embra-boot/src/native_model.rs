@@ -19,7 +19,7 @@
 //!
 //! ```text
 //! /embra/state/native-model/settings        the brain writes, embrad follows
-//!     model=qwen3.5-4b
+//!     model=qwen3.8-27b
 //!     context=65536
 //! /embra/state/native-model/terms/<model>   the brain writes; the updater, embrad and the
 //!     policy=Model Acceptable Use Policy    web console read. The operator accepted the
@@ -29,18 +29,18 @@
 //!                                           (Inkling 2 Mini, and Muse Glimmer 1.5 30B's two)
 //! /run/embra/native-model-status            embrad writes, the brain reads
 //!     state=ready
-//!     model=qwen3.5-4b
+//!     model=qwen3.8-27b
 //!     context=65536
 //!     pid=412
 //!     since=96
 //!     exits=0
 //!     images=yes                            the server was started with the image file
-//! /embra/data/models/qwen3.5-4b/verified    the updater writes, embrad reads
-//!     file=Qwen3.5-4B-Q4_K_M.gguf
-//!     bytes=2815884544
-//!     sha256=d18d77c6…
+//! /embra/data/models/qwen3.8-27b/verified    the updater writes, embrad reads
+//!     file=Qwen3.8-27B-Q4_K_M.gguf
+//!     bytes=17005351136
+//!     sha256=4fc2219c…
 //!     mtime=1763829000.123456789
-//! /embra/data/models/qwen3.5-4b/verified-images    the same, of the image file
+//! /embra/data/models/qwen3.8-27b/verified-images    the same, of the image file
 //! ```
 
 use std::os::unix::fs::MetadataExt;
@@ -211,16 +211,17 @@ pub struct CatalogueFile {
 /// prompts stay in the server, 101 MiB each on the 4B, and that is the
 /// growth [`NativeModel::growth_mib`] counts.
 ///
-/// The three Qwen3 models were measured with llama.cpp 1.0.0, and Inkling 2
-/// Mini with 1.1.0. With 1.1.1 as the image builds it now, under glibc, the
+/// The three Qwen3 models the catalogue had then (the 27B, and the 4B and
+/// the 9B that are out of it now) were measured with llama.cpp 1.0.0, and
+/// Inkling 2 Mini with 1.1.0. With 1.1.1 as the image builds it now, under glibc, the
 /// three Qwen3 figures came out 34 to 36 MiB higher at a window of 32,768
 /// tokens and Inkling 2 Mini's own memory 6 MiB higher, and the lines
 /// stayed as they are. With llama.cpp's build b13494, which the image
 /// builds now, the server's own memory came out 8 to 17 MiB above what it
 /// was with 1.1.1 for each of the seven models measured with both at that
-/// window, the sizes the server names when it loads a model (its attention
-/// cache, its recurrent state) were the same, and the lines stayed as they
-/// are again.
+/// window (the 4B and the 9B among them), the sizes the server names when
+/// it loads a model (its attention cache, its recurrent state) were the
+/// same, and the lines stayed as they are again.
 /// Muse Glimmer 1.5 30B's two files were measured with that build, the
 /// first that reads its image file.
 ///
@@ -322,7 +323,10 @@ pub struct UsePolicy {
 /// (`provider/openai_compat/native.rs`, from the models' own cards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
-    /// Thinking is on or off, and nothing between.
+    /// Thinking is on or off, and nothing between: Qwen3.5's. No model of
+    /// the catalogue is of it since Qwen3.5 4B and Qwen3.5 9B were taken
+    /// out; a name the catalogue does not have is still shaped as it (the
+    /// brain's `family_of`).
     Qwen35,
     /// Thinking is on or off, and when on at one of the levels of effort
     /// the model's chat template names; it refuses any other word.
@@ -409,8 +413,9 @@ pub struct NativeModel {
 
 /// The checkpoints a prompt keeps at most: positions the server can return
 /// to when a prompt comes back changed (the reasoning of the last answer is
-/// not sent again to most families, so a turn returns to the end of its own
-/// prompt; a family that keeps it goes on from where the server stood).
+/// sent again to every family the catalogue has, so the next turn goes on
+/// from where the server stood; a turn that is kept without its reasoning,
+/// one that was stopped or cut, returns to the end of its own prompt).
 /// llama.cpp's own number, named so that the cache's limit and it agree.
 pub const CHECKPOINTS_MAX: u64 = 32;
 
@@ -498,8 +503,8 @@ const META_GLIMMER_POLICY: UsePolicy = UsePolicy {
 /// each repository with a card that names the source revision, the commands
 /// and the hashes. Each is the maker's own repository at one revision,
 /// converted to GGUF and quantised to Q4_K_M with the llama.cpp the image's
-/// model server was built from when it was made: 1.0.0 for the three Qwen3
-/// models, 1.1.0 for Inkling 2 Mini, whose architecture 1.0.0 does not
+/// model server was built from when it was made: 1.0.0 for Qwen3.8 27B,
+/// 1.1.0 for Inkling 2 Mini, whose architecture 1.0.0 does not
 /// know, and 1.1.1 for Qwen4 35B-A3B, whose architecture 1.1.0 does not
 /// know; and Qwen3.8 27B once more, converted with 1.1.1 and kept at BF16
 /// (below). Each file was hashed where it was made; the hub's own record of
@@ -612,59 +617,13 @@ const META_GLIMMER_POLICY: UsePolicy = UsePolicy {
 /// 3.4, where the Q4_K_M 27B read 13.2 and wrote 3.1 on the same processor,
 /// and the BF16 file read 4.0 and wrote 1.2. The brain's tool list comes to
 /// about 25,000 tokens in this model's chat template.
-pub const CATALOGUE: [NativeModel; 9] = [
-    NativeModel {
-        id: "qwen3.5-4b",
-        label: "Qwen3.5 4B",
-        name: "Qwen3.5 4B",
-        maker: QWEN,
-        family: Family::Qwen35,
-        file: "Qwen3.5-4B-Q4_K_M.gguf",
-        quantisation: "Q4_K_M",
-        bytes: 2_815_884_544,
-        sha256: "d18d77c64865e93083daecb5a65f9cd7dd535e859fbbc71d5fdfe49954089a2b",
-        images: CatalogueFile {
-            file: "mmproj-Qwen3.5-4B-F16.gguf",
-            bytes: 672_423_488,
-            sha256: "659b59dd44b73b1cd34af6cc424669484b06dc80f4340adf8ea84ad776eef813",
-        },
-        image_tokens: IMAGE_TOKENS,
-        repository: "William-WSDS/Qwen3.5-4B-GGUF",
-        revision: "da4c4c82f253530032349f4b0d146153a8def63e",
-        licence: "Apache-2.0",
-        use_policy: None,
-        default_context: DEFAULT_CONTEXT,
-        largest_context: 262_144,
-        memory: Memory { at_32768: 3_780, per_32768: 1_025, images: 646, first_image: 315, checkpoint: 51, state_per_1024: 33 },
-        drafts: true,
-        converted: true,
-    },
-    NativeModel {
-        id: "qwen3.5-9b",
-        label: "Qwen3.5 9B",
-        name: "Qwen3.5 9B",
-        maker: QWEN,
-        family: Family::Qwen35,
-        file: "Qwen3.5-9B-Q4_K_M.gguf",
-        quantisation: "Q4_K_M",
-        bytes: 5_831_992_608,
-        sha256: "f16a85f201f87fa707f3fad681e381ed3dfb293b06064437a4246d160842bcc2",
-        images: CatalogueFile {
-            file: "mmproj-Qwen3.5-9B-F16.gguf",
-            bytes: 918_165_952,
-            sha256: "97f420245a85ce129bb764e86a5e21e27d782fe6d6056c6839b9c5fdb8f38289",
-        },
-        image_tokens: IMAGE_TOKENS,
-        repository: "William-WSDS/Qwen3.5-9B-GGUF",
-        revision: "50e35c8389019e081813e4095bf93edcb45b4df5",
-        licence: "Apache-2.0",
-        use_policy: None,
-        default_context: DEFAULT_CONTEXT,
-        largest_context: 262_144,
-        memory: Memory { at_32768: 6_039, per_32768: 1_026, images: 880, first_image: 353, checkpoint: 51, state_per_1024: 33 },
-        drafts: true,
-        converted: true,
-    },
+///
+/// Qwen3.5 4B and Qwen3.5 9B were the catalogue's first two entries and
+/// are in it no longer (William, 2026-12-25: "These no longer need to be an
+/// option for pulling into embraOS for native"; "they are not usable at
+/// all"). Their conversions stay published under `William-WSDS`. What this
+/// file says of the 4B and the 9B was measured with them.
+pub const CATALOGUE: [NativeModel; 7] = [
     NativeModel {
         id: "qwen3.8-27b",
         label: "Qwen3.8 27B",
@@ -879,7 +838,8 @@ impl NativeModel {
     /// prompt in memory and takes it back when that prompt returns, which
     /// spares reading the tool list again after another prompt went
     /// between (the `native_ask` tool, a step of Learning Mode): 3 s in
-    /// place of 266 s for the whole list with the 4B on the build server.
+    /// place of 266 s for the whole list with Qwen3.5 4B, a model the
+    /// catalogue had then, on the build server.
     /// llama.cpp's own limit for that cache is 8 GiB whatever the window,
     /// and every short prompt that went between stays in it with its
     /// checkpoints (152 MiB for one of 28 tokens on the 4B). Here the limit
@@ -1011,7 +971,7 @@ fn once<T>(slot: &mut Option<T>, value: T, shown: &str) -> Result<(), String> {
 /// renamed over it, so a reader never sees half a record.
 fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     // The file beside it carries the record's whole name, never its
-    // extension replaced: a record named after a model (`qwen3.5-4b`) has
+    // extension replaced: a record named after a model (`qwen3.8-27b`) has
     // a dot in its name, and two such models would share one file.
     crate::whole::write(path, text.as_bytes())
 }
@@ -1808,38 +1768,25 @@ mod tests {
     /// were measured, and the growth is the server's own limits.
     #[test]
     fn a_models_memory_is_the_measured_line_and_its_growth_the_servers_limits() {
-        let (four, nine, big) = (by_id("qwen3.5-4b").unwrap(), by_id("qwen3.5-9b").unwrap(), by_id("qwen3.8-27b").unwrap());
-        // Measured in use: 3,780, 4,805 and 6,857 MiB; 6,039 (from the line), 7,065 and 9,116 MiB.
-        assert_eq!([32_768, 65_536, 131_072].map(|window| four.loaded_mib(window, false)), [3_780, 4_805, 6_855]);
-        assert_eq!([32_768, 65_536, 131_072].map(|window| nine.loaded_mib(window, false)), [6_039, 7_065, 9_117]);
-        // The 27B, measured in use: 17,586, 19,636 and 23,735 MiB; its attention cache is twice the others'.
+        let big = by_id("qwen3.8-27b").unwrap();
+        // The 27B, measured in use: 17,586, 19,636 and 23,735 MiB.
         assert_eq!([32_768, 65_536, 131_072].map(|window| big.loaded_mib(window, false)), [17_586, 19_636, 23_736]);
-        // With the image file at the default window: 5,451, 7,946 and 20,525 MiB, as measured.
-        assert_eq!([four, nine, big].map(|model| model.loaded_mib(DEFAULT_CONTEXT, true)), [5_451, 7_945, 20_525]);
+        // With the image file at the default window: 20,525 MiB, as measured.
+        assert_eq!(big.loaded_mib(DEFAULT_CONTEXT, true), 20_525);
         // A smaller window takes less, down to the smallest.
-        assert_eq!((four.loaded_mib(4_096, false), four.loaded_mib(SMALLEST_CONTEXT, false)), (2_884, 2_788));
+        assert_eq!((big.loaded_mib(4_096, false), big.loaded_mib(SMALLEST_CONTEXT, false)), (15_793, 15_601));
         // The cache's limit follows the window, and a started 1,024 tokens
-        // count whole; the two small models have one limit.
-        assert_eq!([4_096, 65_536, 262_144].map(|window| four.cache_mib(window)), [1_816, 3_796, 10_132]);
-        assert_eq!(four.cache_mib(1_025), four.cache_mib(2_048));
-        for window in [4_096, 65_536, 262_144] {
-            assert_eq!(nine.cache_mib(window), four.cache_mib(window));
-        }
-        // The 27B's is its own: a recurrent state of 150 MiB a checkpoint,
-        // and 64 MiB of attention cache for every 1,024 tokens.
+        // count whole: a recurrent state of 150 MiB a checkpoint, and 64 MiB
+        // of attention cache for every 1,024 tokens.
+        assert_eq!([4_096, 65_536, 262_144].map(|window| big.cache_mib(window)), [5_211, 9_111, 21_591]);
+        assert_eq!(big.cache_mib(1_025), big.cache_mib(2_048));
         assert_eq!(big.cache_mib(65_536), 151 + 32 * 150 + 64 * 65);
-        assert_eq!(big.cache_mib(65_536), 9_111);
-        // The whole tool list, 23,402 tokens, as the server measured it on
-        // the 4B: 783 MiB and the checkpoints it had. It fits beside
-        // nothing else, as it should.
-        assert!(52 + 23 * 33 + 4 * 51 < four.cache_mib(32_768));
-        assert_eq!(four.growth_mib(DEFAULT_CONTEXT, false), 32 * 51 + 3_796);
-        assert_eq!(four.growth_mib(DEFAULT_CONTEXT, true), 32 * 51 + 3_796 + 315);
+        assert_eq!(big.growth_mib(DEFAULT_CONTEXT, false), 32 * 150 + 9_111);
         assert_eq!(big.growth_mib(DEFAULT_CONTEXT, true), 32 * 150 + 9_111 + 587);
         // Inkling 2 Mini, a mixture of experts: its own memory, measured
         // (10,473, 11,499 and 13,550 MiB), and the 7,414 MiB of its file it
         // reads in place once every expert was read. Its window's part is
-        // the small models', and its image file adds 614 MiB.
+        // half the 27B's, and its image file adds 614 MiB.
         let inkling = by_id("inkling-2-mini").unwrap();
         assert_eq!([32_768, 65_536, 131_072].map(|window| inkling.loaded_mib(window, false)), [17_887, 18_912, 20_962]);
         assert_eq!(inkling.loaded_mib(DEFAULT_CONTEXT, true), 19_526);
@@ -1992,7 +1939,7 @@ mod tests {
         let ids: Vec<&str> = CATALOGUE.iter().map(|m| m.id).collect();
         assert_eq!(
             ids,
-            ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"]
+            ["qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"]
         );
         for model in &CATALOGUE {
             assert_eq!(by_id(model.id), Some(model));
@@ -2063,18 +2010,18 @@ mod tests {
         }
         assert_eq!(
             CATALOGUE.map(|m| m.bytes),
-            [2_815_884_544, 5_831_992_608, 17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936, 7_912_178_944, 15_686_273_440, 55_725_521_152]
+            [17_005_351_136, 54_657_728_736, 17_478_094_272, 36_078_191_936, 7_912_178_944, 15_686_273_440, 55_725_521_152]
         );
         assert_eq!(
             CATALOGUE.map(|m| m.images.bytes),
-            [672_423_488, 918_165_952, 927_607_008, 931_145_952, 639_348_512, 899_283_168, 629_246_976, 1_664_293_760, 3_852_786_816]
+            [927_607_008, 931_145_952, 639_348_512, 899_283_168, 629_246_976, 1_664_293_760, 3_852_786_816]
         );
         assert_eq!(
             CATALOGUE.map(|m| m.family),
-            [Family::Qwen35, Family::Qwen35, Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4, Family::Qwen38, Family::Glimmer15, Family::Glimmer15]
+            [Family::Qwen38, Family::Qwen38, Family::Inkling2, Family::Qwen4, Family::Qwen38, Family::Glimmer15, Family::Glimmer15]
         );
         // The window each was trained for, as its own configuration gives it.
-        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 262_144, 262_144, 1_048_576, 1_048_576, 262_144, 1_048_576, 1_048_576]);
+        assert_eq!(CATALOGUE.map(|m| m.largest_context), [262_144, 262_144, 1_048_576, 1_048_576, 262_144, 1_048_576, 1_048_576]);
         // No two files of the catalogue have one size: an upload that names
         // no model is told apart by its size as well.
         let mut sizes: Vec<u64> = CATALOGUE.iter().flat_map(|m| Part::ALL.map(|part| m.part(part).bytes)).collect();
@@ -2082,7 +2029,11 @@ mod tests {
         sizes.dedup();
         assert_eq!(sizes.len(), CATALOGUE.len() * 2);
         assert_eq!((Part::Model.words(), Part::Images.words()), ("model file", "image file"));
-        assert_eq!(by_id("qwen3.5-27b"), None);
+        assert_eq!(by_id("qwen3.8-9b"), None);
+        // The two that were taken out are names this release does not know.
+        for gone in ["qwen3.5-4b", "qwen3.5-9b"] {
+            assert_eq!(by_id(gone), None, "{gone}");
+        }
         assert_eq!(by_id(""), None);
         assert_eq!(BASE_URL, format!("http://{HOST}:{PORT}"));
         assert!(SETTINGS_PATH.starts_with(SETTINGS_DIR));
@@ -2092,14 +2043,14 @@ mod tests {
     fn a_models_paths_are_under_its_own_directory() {
         let model = &CATALOGUE[0];
         let models = Path::new("/embra/data/models");
-        assert_eq!(model.dir(models), Path::new("/embra/data/models/qwen3.5-4b"));
-        assert_eq!(model.file_path(models), Path::new("/embra/data/models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf"));
-        assert_eq!(model.partial_path(models), Path::new("/embra/data/models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf.partial"));
-        assert_eq!(model.verified_path(models), Path::new("/embra/data/models/qwen3.5-4b/verified"));
+        assert_eq!(model.dir(models), Path::new("/embra/data/models/qwen3.8-27b"));
+        assert_eq!(model.file_path(models), Path::new("/embra/data/models/qwen3.8-27b/Qwen3.8-27B-Q4_K_M.gguf"));
+        assert_eq!(model.partial_path(models), Path::new("/embra/data/models/qwen3.8-27b/Qwen3.8-27B-Q4_K_M.gguf.partial"));
+        assert_eq!(model.verified_path(models), Path::new("/embra/data/models/qwen3.8-27b/verified"));
         // The image file stands beside it, with a download and a record of its own.
-        assert_eq!(model.path_of(Part::Images, models), Path::new("/embra/data/models/qwen3.5-4b/mmproj-Qwen3.5-4B-F16.gguf"));
-        assert_eq!(model.partial_of(Part::Images, models), Path::new("/embra/data/models/qwen3.5-4b/mmproj-Qwen3.5-4B-F16.gguf.partial"));
-        assert_eq!(model.verified_of(Part::Images, models), Path::new("/embra/data/models/qwen3.5-4b/verified-images"));
+        assert_eq!(model.path_of(Part::Images, models), Path::new("/embra/data/models/qwen3.8-27b/mmproj-Qwen3.8-27B-F16.gguf"));
+        assert_eq!(model.partial_of(Part::Images, models), Path::new("/embra/data/models/qwen3.8-27b/mmproj-Qwen3.8-27B-F16.gguf.partial"));
+        assert_eq!(model.verified_of(Part::Images, models), Path::new("/embra/data/models/qwen3.8-27b/verified-images"));
         assert_eq!((model.path_of(Part::Model, models), model.verified_of(Part::Model, models)), (model.file_path(models), model.verified_path(models)));
     }
 
@@ -2110,7 +2061,7 @@ mod tests {
         assert_eq!(model.context_ok(262_144), Ok(262_144));
         for bad in [0, 1, SMALLEST_CONTEXT - 1, 262_145, u32::MAX] {
             let reason = model.context_ok(bad).unwrap_err();
-            assert!(reason.contains("Qwen3.5 4B") && reason.contains("262144"), "{reason}");
+            assert!(reason.contains("Qwen3.8 27B") && reason.contains("262144"), "{reason}");
         }
     }
 
@@ -2122,26 +2073,26 @@ mod tests {
         assert_eq!(parse_settings(""), Ok(None));
         assert_eq!(parse_settings("\n# a note\n\n"), Ok(None));
         // Without a window the model gets its own.
-        assert_eq!(parse_settings("model=qwen3.5-4b\n"), Ok(Some(Wanted::new(&CATALOGUE[0]))));
+        assert_eq!(parse_settings("model=qwen3.8-27b\n"), Ok(Some(Wanted::new(&CATALOGUE[0]))));
         assert_eq!(Wanted::new(&CATALOGUE[0]).context, 65_536);
-        assert_eq!(parse_settings("  context = 4096 \n  model = qwen3.5-4b  \n"), Ok(Some(Wanted { model: &CATALOGUE[0], context: 4_096 })));
+        assert_eq!(parse_settings("  context = 4096 \n  model = qwen3.8-27b  \n"), Ok(Some(Wanted { model: &CATALOGUE[0], context: 4_096 })));
     }
 
     #[test]
     fn a_settings_record_with_a_line_that_is_not_accepted_is_refused_whole() {
         for (record, part) in [
-            ("model=qwen3.5-4b\nthreads=8\n", "not a setting this release knows"),
+            ("model=qwen3.8-27b\nthreads=8\n", "not a setting this release knows"),
             ("model=qwen9\n", "not a native model this release knows"),
-            ("model=qwen3.5-4b\nmodel=qwen3.5-9b\n", "named twice"),
-            ("model=qwen3.5-4b\ncontext=4096\ncontext=8192\n", "named twice"),
+            ("model=qwen3.8-27b\nmodel=qwen3.8-27b-bf16\n", "named twice"),
+            ("model=qwen3.8-27b\ncontext=4096\ncontext=8192\n", "named twice"),
             ("context=4096\n", "a context window without a model"),
-            ("model=qwen3.5-4b\ncontext=many\n", "not a number of tokens"),
-            ("model=qwen3.5-4b\ncontext=-1\n", "not a number of tokens"),
-            ("model=qwen3.5-4b\ncontext=0\n", "is not a context window"),
-            ("model=qwen3.5-4b\ncontext=262145\n", "is not a context window"),
-            ("model=qwen3.5-4b\nload it\n", "not a line of the record"),
+            ("model=qwen3.8-27b\ncontext=many\n", "not a number of tokens"),
+            ("model=qwen3.8-27b\ncontext=-1\n", "not a number of tokens"),
+            ("model=qwen3.8-27b\ncontext=0\n", "is not a context window"),
+            ("model=qwen3.8-27b\ncontext=262145\n", "is not a context window"),
+            ("model=qwen3.8-27b\nload it\n", "not a line of the record"),
             ("model=\n", "not a native model this release knows"),
-            ("MODEL=qwen3.5-4b\n", "not a setting this release knows"),
+            ("MODEL=qwen3.8-27b\n", "not a setting this release knows"),
         ] {
             let reason = parse_settings(record).expect_err(record);
             assert!(reason.contains(part), "{record:?}: {reason}");
@@ -2335,19 +2286,19 @@ mod tests {
             device: None,
             reason: String::new(),
         };
-        assert_eq!(ready.to_text(), "state=ready\nmodel=qwen3.5-4b\ncontext=65536\npid=412\nsince=96\nexits=0\n");
+        assert_eq!(ready.to_text(), "state=ready\nmodel=qwen3.8-27b\ncontext=65536\npid=412\nsince=96\nexits=0\n");
         assert_eq!(parse_status(&ready.to_text()), Ok(ready.clone()));
 
         // A server that was started with the model's image file says so, in
         // one more line; a record without the line is a server without it.
         let seeing = Status { images: true, ..ready };
-        assert_eq!(seeing.to_text(), "state=ready\nmodel=qwen3.5-4b\ncontext=65536\npid=412\nsince=96\nexits=0\nimages=yes\n");
+        assert_eq!(seeing.to_text(), "state=ready\nmodel=qwen3.8-27b\ncontext=65536\npid=412\nsince=96\nexits=0\nimages=yes\n");
         assert_eq!(parse_status(&seeing.to_text()), Ok(seeing.clone()));
 
         // The backend the loader takes, once embrad has asked: one more
         // line, and a record without it is a backend nobody has named yet.
         let named = Status { backend: Some("armv8.2_2".to_string()), ..seeing };
-        assert_eq!(named.to_text(), "state=ready\nmodel=qwen3.5-4b\ncontext=65536\npid=412\nsince=96\nexits=0\nimages=yes\nbackend=armv8.2_2\n");
+        assert_eq!(named.to_text(), "state=ready\nmodel=qwen3.8-27b\ncontext=65536\npid=412\nsince=96\nexits=0\nimages=yes\nbackend=armv8.2_2\n");
         assert_eq!(parse_status(&named.to_text()), Ok(named.clone()));
         // The GPU it runs on: four more lines, read back whole; a status
         // without them is a server on the processor.
@@ -2393,11 +2344,11 @@ mod tests {
     fn a_status_that_is_not_whole_is_refused() {
         for (record, part) in [
             ("", "names no state"),
-            ("model=qwen3.5-4b\n", "names no state"),
+            ("model=qwen3.8-27b\n", "names no state"),
             ("state=sleeping\n", "not a state"),
             ("state=ready\n", "without a model, a window and a process"),
-            ("state=loading\nmodel=qwen3.5-4b\ncontext=65536\n", "without a model, a window and a process"),
-            ("state=ready\nmodel=qwen3.5-4b\ncontext=65536\npid=0\n", "not a process"),
+            ("state=loading\nmodel=qwen3.8-27b\ncontext=65536\n", "without a model, a window and a process"),
+            ("state=ready\nmodel=qwen3.8-27b\ncontext=65536\npid=0\n", "not a process"),
             ("state=off\nstate=ready\n", "named twice"),
             ("state=off\nmodel=llama\n", "not a native model this release knows"),
             ("state=off\nsince=soon\n", "not a number of seconds"),
@@ -2427,8 +2378,8 @@ mod tests {
     #[test]
     fn the_verification_record_reads_back() {
         let record = Verified {
-            file: "Qwen3.5-4B-Q4_K_M.gguf".to_string(),
-            bytes: 2_815_884_544,
+            file: "Qwen3.8-27B-Q4_K_M.gguf".to_string(),
+            bytes: 17_005_351_136,
             sha256: CATALOGUE[0].sha256.to_string(),
             mtime: (1_763_829_000, 5),
         };
@@ -2569,9 +2520,9 @@ mod tests {
     #[test]
     fn hostile_bytes_never_panic_a_parser() {
         let mut samples: Vec<String> = [
-            "=", "==", "=\n=\n", "\0", "state=\0", "model=\u{202e}qwen3.5-4b", "context=99999999999999999999",
+            "=", "==", "=\n=\n", "\0", "state=\0", "model=\u{202e}qwen3.8-27b", "context=99999999999999999999",
             "since=-1", "pid=4294967296", "mtime=.", "mtime=9223372036854775808.000000000", "mtime=1.0000000000",
-            "bytes=18446744073709551616", "file=a/b", "reason==\n", "\r\n\r\n", "#", "state", "state=ready\r\nmodel=qwen3.5-4b\r\ncontext=65536\r\npid=1\r\n",
+            "bytes=18446744073709551616", "file=a/b", "reason==\n", "\r\n\r\n", "#", "state", "state=ready\r\nmodel=qwen3.8-27b\r\ncontext=65536\r\npid=1\r\n",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -2614,13 +2565,13 @@ mod tests {
         let terms = terms_dir(&settings);
         assert_eq!(terms, state.join("native-model").join("terms"));
         assert_eq!(terms_dir(Path::new(SETTINGS_PATH)), Path::new(TERMS_DIR), "beside the settings, in the OS too");
-        let (four, inkling) = (by_id("qwen3.5-4b").unwrap(), by_id("inkling-2-mini").unwrap());
+        let (plain, inkling) = (by_id("qwen3.8-27b").unwrap(), by_id("inkling-2-mini").unwrap());
         assert_eq!(terms_path(&terms, inkling), terms.join("inkling-2-mini"));
 
         // The licence alone: settled, and an acceptance writes nothing.
-        assert_eq!(terms_of(four, &terms), Terms::None);
-        assert!(terms_settled(four, &terms) && terms_open_words(four).is_none());
-        assert_eq!(accept_terms(four, &terms, 1, "console").unwrap(), None);
+        assert_eq!(terms_of(plain, &terms), Terms::None);
+        assert!(terms_settled(plain, &terms) && terms_open_words(plain).is_none());
+        assert_eq!(accept_terms(plain, &terms, 1, "console").unwrap(), None);
         assert!(!terms.exists(), "nothing was written for a model without a policy");
 
         // A policy: open until it is accepted here.
@@ -2756,7 +2707,7 @@ mod tests {
     #[test]
     fn the_models_that_draft_are_the_ones_whose_files_carry_the_block() {
         let drafting: Vec<&str> = CATALOGUE.iter().filter(|model| model.drafts).map(|model| model.id).collect();
-        assert_eq!(drafting, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
+        assert_eq!(drafting, ["qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "bonsai-2.5-27b"]);
         assert!(!by_id("inkling-2-mini").unwrap().drafts);
         assert!(!by_id("muse-glimmer-1.5-30b").unwrap().drafts && !by_id("muse-glimmer-1.5-30b-bf16").unwrap().drafts);
     }

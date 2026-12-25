@@ -1750,8 +1750,8 @@ mod native_args_tests {
         let bare = serde_json::to_value(system_status_of(&db, &machine).await).unwrap();
         assert!(bare.get("native_model").is_none() && bare.get("gpus").is_none(), "{bare}");
 
-        // The operator keeps the 4B loaded, and embrad runs it on a card.
-        let wanted = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        // The operator keeps the 27B loaded, and embrad runs it on a card.
+        let wanted = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
         contract::write_settings(&machine.native.settings, Some(&wanted)).unwrap();
         let mut said = crate::native_model::test_support::status(ServiceState::Ready, Some(wanted), "");
         said.backend = Some("haswell".to_string());
@@ -1773,7 +1773,7 @@ mod native_args_tests {
         assert_eq!(
             v["native_model"],
             serde_json::json!({
-                "model": "qwen3.5-4b",
+                "model": "qwen3.8-27b",
                 "server": format!("ready, context window {}, reads text alone (its image file is not installed), on CUDA0 (NVIDIA GeForce RTX 3080 Ti), processor backend haswell", wanted.context),
                 "gpu": {"device": "CUDA0", "name": "NVIDIA GeForce RTX 3080 Ti", "memory_mb": 12288, "shares_the_machines_memory": false},
             })

@@ -704,24 +704,24 @@ mod native_loop_tests {
         );
         assert!(provider_probe_target(&cfg, "sk-boot").is_none(), "nothing to probe before a model is chosen");
 
-        cfg.openai_compat.native_model = "qwen3.5-4b".to_string();
+        cfg.openai_compat.native_model = "qwen3.8-27b".to_string();
         cfg.provider_gateway = Some(config::ProviderGateway { url: "http://gw:4000".into(), enabled: true });
         let provider = build_provider_from_config(&cfg, "sk-not-for-it", None).unwrap();
         assert_eq!(provider.kind(), ProviderKind::Native);
         assert_eq!(provider.base_url(), base, "never through the gateway");
-        assert_eq!(provider.display_name(), "qwen3.5-4b");
-        assert_eq!(display_model_for("native", &cfg), "qwen3.5-4b");
+        assert_eq!(provider.display_name(), "qwen3.8-27b");
+        assert_eq!(display_model_for("native", &cfg), "qwen3.8-27b");
         // The probe asks the same base, with no key.
         let target = provider_probe_target(&cfg, "sk-boot").expect("a target");
         assert_eq!(
             (target.kind, target.model.as_str(), target.key.as_str(), target.endpoint.as_str()),
-            (ProviderKind::Native, "qwen3.5-4b", "", base)
+            (ProviderKind::Native, "qwen3.8-27b", "", base)
         );
         // The level is the model's own, by the preset's rule.
         assert_eq!(resolve_provider_effort(ProviderKind::Native, &cfg), None);
         set_effort_field(&mut cfg, ProviderKind::Native, Some("low".into()));
         assert_eq!(resolve_provider_effort(ProviderKind::Native, &cfg).as_deref(), Some("low"));
-        assert_eq!(cfg.openai_compat.native_effort_by_model.get("qwen3.5-4b").map(String::as_str), Some("low"));
+        assert_eq!(cfg.openai_compat.native_effort_by_model.get("qwen3.8-27b").map(String::as_str), Some("low"));
 
         cfg.openai_compat.native_model.clear();
         assert_eq!(display_model_for("native", &cfg), "native");
@@ -735,9 +735,11 @@ mod native_loop_tests {
     /// thought on while `/effort` and `/native` said it did not.
     #[test]
     fn a_native_models_own_word_reaches_the_turn_it_leads() {
-        use crate::provider::openai_compat::native::{thinking, Thinks};
+        use crate::provider::openai_compat::native::{family_of, thinking, Thinks};
         for (model, word, thinks) in [
-            ("qwen3.5-4b", "low", Thinks::Off),
+            // A name the catalogue does not have: the first family's shape,
+            // where `low` is the stored word for off.
+            ("not-of-the-catalogue", "low", Thinks::Off),
             ("qwen3.8-27b", "off", Thinks::Off),
             ("qwen3.8-27b-bf16", "off", Thinks::Off),
             ("bonsai-2.5-27b", "off", Thinks::Off),
@@ -753,7 +755,10 @@ mod native_loop_tests {
             set_effort_field(&mut cfg, ProviderKind::Native, Some(word.to_string()));
             let resolved = resolve_provider_effort(ProviderKind::Native, &cfg);
             assert_eq!(resolved.as_deref(), Some(word), "{model}: the word as it was stored");
-            let family = embra_boot::native_model::by_id(model).expect("a model of the catalogue").family;
+            // The family the turn's request is shaped by: the catalogue's
+            // for a model of its own, the first family for any other name.
+            let family = family_of(model);
+            assert_eq!(embra_boot::native_model::by_id(model).map(|known| known.family), (model != "not-of-the-catalogue").then_some(family), "{model}");
             assert_eq!(thinking(family, resolved.as_deref()), thinks, "{model} at {word}");
         }
         // Nothing stored is nothing sent: the model's own level.
@@ -3159,7 +3164,7 @@ mod key_setup_model_step_tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {
                 "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase2",
                 "created_at": "", "version": "test", "api_provider": "native",
-                "openai_compat": {"native_model": "qwen3.5-9b"},
+                "openai_compat": {"native_model": "qwen4-35b-a3b"},
             }})))
             .mount(&db_server)
             .await;
@@ -3173,19 +3178,19 @@ mod key_setup_model_step_tests {
         let Some(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt)) })) = rx.recv().await else {
             panic!("a selector")
         };
-        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"], "the model kept loaded first");
-        assert_eq!(prompt.default_value, "qwen3.5-9b");
+        assert_eq!(prompt.options, ["qwen4-35b-a3b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"], "the model kept loaded first");
+        assert_eq!(prompt.default_value, "qwen4-35b-a3b");
         assert!(pending.lock().await.as_ref().is_some_and(|state| state.model_only && state.native.is_some()));
 
         let pending = Arc::new(Mutex::new(None));
-        handle_model_command("qwen3.5-27b", &tx, &db, &session_mgr, &pending, &in_turn).await;
+        handle_model_command("qwen3.8-9b", &tx, &db, &session_mgr, &pending, &in_turn).await;
         let Some(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::System(said)) })) = rx.recv().await else {
             panic!("a refusal")
         };
         assert_eq!(said.msg_type, SystemMessageType::Error as i32);
         assert_eq!(
             said.content,
-            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /model alone picks from the list."
+            "'qwen3.8-9b' is not a native model. The catalogue (experimental): qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /model alone picks from the list."
         );
         assert!(pending.lock().await.is_none());
         let writes = db_server.received_requests().await.unwrap().iter().filter(|r| r.method != wiremock::http::Method::GET).count();
@@ -3197,8 +3202,8 @@ mod key_setup_model_step_tests {
     #[test]
     fn leaving_a_native_model_says_that_it_stays_loaded() {
         assert_eq!(
-            left_loaded_note(Some("qwen3.5-4b")),
-            " The native model qwen3.5-4b stays loaded (experimental): /native off frees its memory."
+            left_loaded_note(Some("qwen3.8-27b")),
+            " The native model qwen3.8-27b stays loaded (experimental): /native off frees its memory."
         );
         assert_eq!(left_loaded_note(None), "");
     }
@@ -3221,7 +3226,7 @@ mod key_setup_model_step_tests {
             cfg
         };
         for other in ["anthropic", "gemini", "no provider"] {
-            assert_eq!(image_note(&cfg(other, "qwen3.5-4b"), &env), "", "{other}");
+            assert_eq!(image_note(&cfg(other, "qwen3.8-27b"), &env), "", "{other}");
         }
         for preset in ["ollama", "lm_studio"] {
             assert_eq!(
@@ -3230,18 +3235,18 @@ mod key_setup_model_step_tests {
             );
         }
         // A native model that stands without its image file: the image is not sent.
-        let four = contract::by_id("qwen3.5-4b").unwrap();
-        install(four, &env);
+        let kept = contract::by_id("qwen3.8-27b").unwrap();
+        install(kept, &env);
         assert_eq!(
-            image_note(&cfg("native", "qwen3.5-4b"), &env),
-            "\nNote: the active provider is a native model (experimental) that stands without its image file and reads text alone — the image is not sent; the model is told that one was attached. /native install qwen3.5-4b brings the file."
+            image_note(&cfg("native", "qwen3.8-27b"), &env),
+            "\nNote: the active provider is a native model (experimental) that stands without its image file and reads text alone — the image is not sent; the model is told that one was attached. /native install qwen3.8-27b brings the file."
         );
         // With the file there and checked, it is read.
-        std::fs::File::create(four.path_of(Part::Images, &env.models)).unwrap().set_len(four.images.bytes).unwrap();
-        let meta = std::fs::metadata(four.path_of(Part::Images, &env.models)).unwrap();
-        contract::write_verified(&four.verified_of(Part::Images, &env.models), &contract::Verified::of_part(four, Part::Images, &meta)).unwrap();
+        std::fs::File::create(kept.path_of(Part::Images, &env.models)).unwrap().set_len(kept.images.bytes).unwrap();
+        let meta = std::fs::metadata(kept.path_of(Part::Images, &env.models)).unwrap();
+        contract::write_verified(&kept.verified_of(Part::Images, &env.models), &contract::Verified::of_part(kept, Part::Images, &meta)).unwrap();
         assert_eq!(
-            image_note(&cfg("native", "qwen3.5-4b"), &env),
+            image_note(&cfg("native", "qwen3.8-27b"), &env),
             "\nNote: the active provider is a native model (experimental), which reads the image through its image file, as about a thousand tokens."
         );
         assert_eq!(
@@ -4528,7 +4533,7 @@ mod model_wait_tests {
         cfg.openai_compat.lm_studio_model = "qwen/qwen3.8-27b".into();
         // A native model (experimental) is built by the same builder: the
         // wait bounds its silences and the load of its file alike.
-        cfg.openai_compat.native_model = "qwen3.5-4b".into();
+        cfg.openai_compat.native_model = "qwen3.8-27b".into();
         for kind in ["ollama", "lm_studio", "native"] {
             cfg.api_provider = kind.to_string();
             cfg.openai_compat.model_wait_minutes = None;

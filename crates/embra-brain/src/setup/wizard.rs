@@ -442,7 +442,7 @@ pub fn native_notice() -> String {
         })
         .collect();
     format!(
-        "A native model (experimental) runs on this machine: {}. They answer slower than a hosted model, and the smaller ones with less judgement. \
+        "A native model (experimental) runs on this machine: {}. They answer slower than a large hosted model and with less judgement. \
          Each keeps its maker's licence.{terms} \
          The model you pick leads Learning Mode, where this intelligence's identity is written with you and sealed, and the seal is permanent. \
          An identity written beforehand can be imported instead: Learning Mode offers the graphs in Imported_Intelligence before it begins. \
@@ -1332,7 +1332,7 @@ mod tests {
     fn gated_updater(root: &std::path::Path, gate: &std::path::Path) -> Vec<std::ffi::OsString> {
         stand_in(
             root,
-            &format!("echo \"$2: received 270 of 5561 MB (5%)\"\nuntil [ -e '{}' ]; do sleep 0.02; done\necho \"$2: installed and verified\"", gate.display()),
+            &format!("echo \"$2: received 1720 of 34406 MB (5%)\"\nuntil [ -e '{}' ]; do sleep 0.02; done\necho \"$2: installed and verified\"", gate.display()),
         )
     }
 
@@ -1347,68 +1347,68 @@ mod tests {
         let gate = root.join("go-on");
         env.updater = gated_updater(&root, &gate);
         let jobs = Jobs::default();
-        let nine = native::by_id("qwen3.5-9b").unwrap();
+        let larger = native::by_id("qwen4-35b-a3b").unwrap();
         let (resp_tx, mut resp_rx) = mpsc::channel(64);
         let (user_tx, mut user_rx) = mpsc::channel(8);
         let operator = async {
             assert_eq!(said(&mut resp_rx).await, native_notice());
             let asked = question(&mut resp_rx).await;
             assert_eq!(asked.field_type, SetupFieldType::Selector as i32);
-            assert_eq!(asked.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16", NATIVE_BACK], "the catalogue, then the way back");
-            assert_eq!(asked.default_value, "qwen3.5-4b");
+            assert_eq!(asked.options, ["qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16", NATIVE_BACK], "the catalogue, then the way back");
+            assert_eq!(asked.default_value, "qwen3.8-27b");
             assert!(
-                asked.prompt.starts_with("Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): not installed, downloaded first, about 5.3 GB of memory when loaded; "),
+                asked.prompt.starts_with("Select a native model (experimental). qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; "),
                 "{}",
                 asked.prompt
             );
 
             // A word that is no model: said, and asked again.
-            user_tx.send("qwen3.5-27b".to_string()).await.unwrap();
-            assert_eq!(said(&mut resp_rx).await, "'qwen3.5-27b' is not a native model.");
+            user_tx.send("qwen3.8-9b".to_string()).await.unwrap();
+            assert_eq!(said(&mut resp_rx).await, "'qwen3.8-9b' is not a native model.");
             question(&mut resp_rx).await;
 
             // The larger model: its install starts, and the question that stands takes text.
-            user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
+            user_tx.send("qwen4-35b-a3b".to_string()).await.unwrap();
             assert_eq!(
                 said(&mut resp_rx).await,
-                "Installing qwen3.5-9b: its model file (5561 MB) and its image file (875 MB) are downloaded and checked, and the lines below follow the updater."
+                "Installing qwen4-35b-a3b: its model file (34406 MB) and its image file (857 MB) are downloaded and checked, and the lines below follow the updater."
             );
             let waiting = question(&mut resp_rx).await;
             assert_eq!(waiting.field_type, SetupFieldType::Text as i32);
-            assert_eq!(waiting.prompt, "qwen3.5-9b is being installed. Press Enter for how far it is, or answer cancel to stop it and choose again:");
+            assert_eq!(waiting.prompt, "qwen4-35b-a3b is being installed. Press Enter for how far it is, or answer cancel to stop it and choose again:");
             assert_eq!(waiting.default_value, "progress", "Enter sends it: a console sends nothing for an empty line without a default");
-            assert_eq!(said(&mut resp_rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
+            assert_eq!(said(&mut resp_rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
 
             // Enter: how far it is, and the question again.
             user_tx.send("progress".to_string()).await.unwrap();
-            assert_eq!(said(&mut resp_rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
+            assert_eq!(said(&mut resp_rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
             assert_eq!(question(&mut resp_rx).await.prompt, waiting.prompt);
 
             // Stopped: the model question again, and nothing was asked of embrad.
             user_tx.send("cancel".to_string()).await.unwrap();
-            assert_eq!(said(&mut resp_rx).await, "Stopping the install of qwen3.5-9b.");
-            assert_eq!(said(&mut resp_rx).await, "The install of qwen3.5-9b was stopped. What arrived is kept, and the next install goes on from it.");
-            assert_eq!(question(&mut resp_rx).await.options.len(), 10);
+            assert_eq!(said(&mut resp_rx).await, "Stopping the install of qwen4-35b-a3b.");
+            assert_eq!(said(&mut resp_rx).await, "The install of qwen4-35b-a3b was stopped. What arrived is kept, and the next install goes on from it.");
+            assert_eq!(question(&mut resp_rx).await.options.len(), 8);
             assert_eq!(native::read_settings(&env.settings), Ok(None));
 
             // Picked again, and this time the file comes.
             std::fs::write(&gate, "").unwrap();
-            user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
-            assert!(said(&mut resp_rx).await.starts_with("Installing qwen3.5-9b: "));
+            user_tx.send("qwen4-35b-a3b".to_string()).await.unwrap();
+            assert!(said(&mut resp_rx).await.starts_with("Installing qwen4-35b-a3b: "));
             let mut heard = Vec::new();
             loop {
                 match next(&mut resp_rx).await {
-                    Sent::Said(text) if text.starts_with("qwen3.5-9b is installed.") => break heard.push(text),
+                    Sent::Said(text) if text.starts_with("qwen4-35b-a3b is installed.") => break heard.push(text),
                     Sent::Said(text) => heard.push(text),
                     Sent::Asked(p) => assert_eq!(p.prompt, waiting.prompt),
                 }
             }
-            assert!(heard.iter().any(|line| line == "qwen3.5-9b: installed and verified"), "{heard:?}");
-            assert_eq!(heard.last().map(String::as_str), Some("qwen3.5-9b is installed. embrad loads it now, while the setup goes on."));
+            assert!(heard.iter().any(|line| line == "qwen4-35b-a3b: installed and verified"), "{heard:?}");
+            assert_eq!(heard.last().map(String::as_str), Some("qwen4-35b-a3b is installed. embrad loads it now, while the setup goes on."));
         };
         let (picked, ()) = tokio::join!(run_native_subflow(&resp_tx, &mut user_rx, &env, &jobs), operator);
-        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen3.5-9b"));
-        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(nine))), "embrad loads it while the setup goes on");
+        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen4-35b-a3b"));
+        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(larger))), "embrad loads it while the setup goes on");
     }
 
     /// On a machine that is short of memory the question says what each
@@ -1420,10 +1420,10 @@ mod tests {
     #[tokio::test]
     async fn the_native_answer_tells_a_machine_that_is_short_of_memory_and_asks_once_more() {
         let (_root, env) = machine("wizard-memory");
-        let (four, nine) = (native::by_id("qwen3.5-4b").unwrap(), native::by_id("qwen3.5-9b").unwrap());
-        install(four, &env);
-        install(nine, &env);
-        crate::native_model::test_support::memory(&env, 7_700, 6_500);
+        let (first, larger) = (native::by_id("qwen3.8-27b").unwrap(), native::by_id("qwen4-35b-a3b").unwrap());
+        install(first, &env);
+        install(larger, &env);
+        crate::native_model::test_support::memory(&env, 23_900, 21_000);
         let jobs = Jobs::default();
         let (resp_tx, mut resp_rx) = mpsc::channel(64);
         let (user_tx, mut user_rx) = mpsc::channel(8);
@@ -1432,45 +1432,45 @@ mod tests {
             let asked = question(&mut resp_rx).await;
             assert_eq!(
                 asked.prompt,
-                "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): installed, about 6.9 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded. This machine has 7.5 GB of memory, 6.3 GB of it free for a model now."
+                "Select a native model (experimental). qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): installed, about 19.2 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): installed, about 21.9 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded. This machine has 23.3 GB of memory, 20.5 GB of it free for a model now."
             );
-            // The 9B takes more at its load than the machine has free: said, and asked again.
-            user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
+            // Qwen4 35B-A3B takes more at its load than the machine has free: said, and asked again.
+            user_tx.send("qwen4-35b-a3b".to_string()).await.unwrap();
             assert_eq!(
                 said(&mut resp_rx).await,
-                "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 6.9 GB when it is loaded, as measured, and this machine has 6.3 GB free for it (7.5 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>, once the setup is done). Pick qwen3.5-9b again to keep it, or pick another model."
+                "Memory: Qwen4 35B-A3B with a context window of 65536 tokens takes about 21.9 GB when it is loaded, as measured, and this machine has 20.5 GB free for it (23.3 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 25 MB for every 1,024 tokens (/native context <tokens>, once the setup is done). Pick qwen4-35b-a3b again to keep it, or pick another model."
             );
             assert_eq!(question(&mut resp_rx).await.prompt, asked.prompt);
             assert_eq!(native::read_settings(&env.settings), Ok(None), "nothing is asked of embrad yet");
-            // The 4B instead: it fits at its load and may outgrow the machine. Told, and taken.
-            user_tx.send("qwen3.5-4b".to_string()).await.unwrap();
+            // The 27B instead: it fits at its load and may outgrow the machine. Told, and taken.
+            user_tx.send("qwen3.8-27b".to_string()).await.unwrap();
             let warned = said(&mut resp_rx).await;
-            assert!(warned.starts_with("Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and its model server can grow by up to 5.3 GB"), "{warned}");
+            assert!(warned.starts_with("Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 19.2 GB when it is loaded, as measured, and its model server can grow by up to 13.6 GB"), "{warned}");
             assert!(!warned.contains("Pick ") && !warned.contains("/native off"), "{warned}");
-            assert_eq!(said(&mut resp_rx).await, "qwen3.5-4b is installed. embrad loads it now, while the setup goes on.");
+            assert_eq!(said(&mut resp_rx).await, "qwen3.8-27b is installed. embrad loads it now, while the setup goes on.");
         };
         let (picked, ()) = tokio::join!(run_native_subflow(&resp_tx, &mut user_rx, &env, &jobs), operator);
-        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen3.5-4b"));
-        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(four))));
+        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen3.8-27b"));
+        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(first))));
 
         // The same pick twice keeps the model the machine is short for.
         let (_root, env) = machine("wizard-memory-kept");
-        install(nine, &env);
-        crate::native_model::test_support::memory(&env, 7_700, 6_500);
+        install(larger, &env);
+        crate::native_model::test_support::memory(&env, 23_900, 21_000);
         let (resp_tx, mut resp_rx) = mpsc::channel(64);
         let (user_tx, mut user_rx) = mpsc::channel(8);
         let operator = async {
             said(&mut resp_rx).await;
             question(&mut resp_rx).await;
-            user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
-            assert!(said(&mut resp_rx).await.ends_with("Pick qwen3.5-9b again to keep it, or pick another model."));
+            user_tx.send("qwen4-35b-a3b".to_string()).await.unwrap();
+            assert!(said(&mut resp_rx).await.ends_with("Pick qwen4-35b-a3b again to keep it, or pick another model."));
             question(&mut resp_rx).await;
-            user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
-            assert_eq!(said(&mut resp_rx).await, "qwen3.5-9b is installed. embrad loads it now, while the setup goes on.");
+            user_tx.send("qwen4-35b-a3b".to_string()).await.unwrap();
+            assert_eq!(said(&mut resp_rx).await, "qwen4-35b-a3b is installed. embrad loads it now, while the setup goes on.");
         };
         let (picked, ()) = tokio::join!(run_native_subflow(&resp_tx, &mut user_rx, &env, &jobs), operator);
-        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen3.5-9b"));
-        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(nine))));
+        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen4-35b-a3b"));
+        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(larger))));
     }
 
     /// The way back writes nothing. A console that leaves ends the step by
@@ -1510,10 +1510,10 @@ mod tests {
         assert_eq!(out.unwrap_err(), "setup channel closed during the native model step");
 
         // It leaves while the model is installed: the step ends by its name, and the job goes on.
-        let (out, texts) = run(vec!["qwen3.5-9b"]).await;
+        let (out, texts) = run(vec!["qwen4-35b-a3b"]).await;
         assert_eq!(out.unwrap_err(), "setup channel closed during the native model's install; the install goes on");
-        assert!(texts.iter().any(|t| t.starts_with("Installing qwen3.5-9b: ")), "{texts:?}");
-        assert_eq!(jobs.running().map(|running| running.model.id), Some("qwen3.5-9b"), "the install is the brain's, not the console's");
+        assert!(texts.iter().any(|t| t.starts_with("Installing qwen4-35b-a3b: ")), "{texts:?}");
+        assert_eq!(jobs.running().map(|running| running.model.id), Some("qwen4-35b-a3b"), "the install is the brain's, not the console's");
 
         // A console comes back and picks the same model: it follows the install that runs.
         let (resp_tx, mut resp_rx) = mpsc::channel(64);
@@ -1521,35 +1521,35 @@ mod tests {
         let operator = async {
             assert_eq!(said(&mut resp_rx).await, native_notice());
             question(&mut resp_rx).await;
-            user_tx.send("qwen3.5-9b".to_string()).await.unwrap();
+            user_tx.send("qwen4-35b-a3b".to_string()).await.unwrap();
             let found = said(&mut resp_rx).await;
-            assert!(found.starts_with("The install of qwen3.5-9b runs already"), "{found}");
+            assert!(found.starts_with("The install of qwen4-35b-a3b runs already"), "{found}");
             std::fs::write(&gate, "").unwrap();
             loop {
                 if let Sent::Said(text) = next(&mut resp_rx).await
-                    && text.starts_with("qwen3.5-9b is installed.")
+                    && text.starts_with("qwen4-35b-a3b is installed.")
                 {
                     break;
                 }
             }
         };
         let (picked, ()) = tokio::join!(run_native_subflow(&resp_tx, &mut user_rx, &env, &jobs), operator);
-        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen3.5-9b"));
+        assert_eq!(picked.unwrap().map(|m| m.id), Some("qwen4-35b-a3b"));
 
         // A model whose file is on the machine: no job, the record at once; Enter is the first model.
-        let four = native::by_id("qwen3.5-4b").unwrap();
-        install(four, &env);
+        let first = native::by_id("qwen3.8-27b").unwrap();
+        install(first, &env);
         let (out, texts) = run(vec![""]).await;
-        assert_eq!(out, Ok(Some("qwen3.5-4b")));
-        assert_eq!(texts, [native_notice(), "qwen3.5-4b is installed. embrad loads it now, while the setup goes on.".to_string()]);
-        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(four))));
+        assert_eq!(out, Ok(Some("qwen3.8-27b")));
+        assert_eq!(texts, [native_notice(), "qwen3.8-27b is installed. embrad loads it now, while the setup goes on.".to_string()]);
+        assert_eq!(native::read_settings(&env.settings), Ok(Some(native::Wanted::new(first))));
     }
 
     #[test]
     fn the_native_notice_says_what_the_model_leads_and_names_the_identity_import() {
         let notice = native_notice();
         assert!(
-            notice.starts_with("A native model (experimental) runs on this machine: Qwen3.5 4B, Qwen3.5 9B, Qwen3.8 27B, Qwen3.8 27B BF16, Inkling 2 Mini, Qwen4 35B-A3B, Ternary Bonsai 2.5 27B, Muse Glimmer 1.5 30B or Muse Glimmer 1.5 30B BF16. They answer slower than a hosted model, and the smaller ones with less judgement. "),
+            notice.starts_with("A native model (experimental) runs on this machine: Qwen3.8 27B, Qwen3.8 27B BF16, Inkling 2 Mini, Qwen4 35B-A3B, Ternary Bonsai 2.5 27B, Muse Glimmer 1.5 30B or Muse Glimmer 1.5 30B BF16. They answer slower than a large hosted model and with less judgement. "),
             "{notice}"
         );
         for must in ["leads Learning Mode", "the seal is permanent", "can be imported instead", "Imported_Intelligence", "/provider --setup"] {
@@ -1606,7 +1606,7 @@ mod tests {
                     "Not accepted: inkling-2-mini was not picked, and nothing was changed. Pick another model, or go back to a provider.",
                     "{answer:?}"
                 );
-                assert_eq!(question(&mut resp_rx).await.options.len(), 10, "the model question again");
+                assert_eq!(question(&mut resp_rx).await.options.len(), 8, "the model question again");
                 assert!(!native::terms_settled(inkling, &env.terms()), "{answer:?}");
                 assert_eq!(native::read_settings(&env.settings), Ok(None), "{answer:?}: nothing was asked of embrad");
             }

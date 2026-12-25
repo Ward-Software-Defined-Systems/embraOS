@@ -1086,7 +1086,7 @@ mod tests {
     async fn a_native_model_that_is_loading_is_reachable_and_nothing_is_announced() {
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(503).set_body_string(LOADING)).mount(&server).await;
-        let t = target(ProviderKind::Native, "qwen3.5-4b", &server.uri());
+        let t = target(ProviderKind::Native, "qwen3.8-27b", &server.uri());
         let p = probe(Some(&t)).await;
         assert!(p.reachable && p.loading, "{p:?}");
         assert_eq!((p.model_present, p.key_state.as_deref(), p.error.as_deref(), &p.context_window), (None, None, None, &None));
@@ -1121,13 +1121,13 @@ mod tests {
         assert_eq!(studio.error.as_deref(), Some("HTTP 503 from /v1/models"));
         let busy = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(503).set_body_string("no slot available")).mount(&busy).await;
-        let p = probe(Some(&target(ProviderKind::Native, "qwen3.5-4b", &busy.uri()))).await;
+        let p = probe(Some(&target(ProviderKind::Native, "qwen3.8-27b", &busy.uri()))).await;
         assert!(p.reachable && !p.loading);
         assert_eq!(p.error.as_deref(), Some("HTTP 503 from /v1/models"));
         // A native model's server has no bearer to reject.
         let closed = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(401)).mount(&closed).await;
-        let p = probe(Some(&target(ProviderKind::Native, "qwen3.5-4b", &closed.uri()))).await;
+        let p = probe(Some(&target(ProviderKind::Native, "qwen3.8-27b", &closed.uri()))).await;
         assert_eq!((p.key_state.as_deref(), p.error.as_deref()), (None, Some("HTTP 401 from /v1/models")));
         assert!(transition_events(None, &p).is_empty(), "and nobody is sent to a setup it does not have");
     }
@@ -1140,12 +1140,12 @@ mod tests {
         let props = |n_ctx: serde_json::Value| {
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "default_generation_settings": {"n_ctx": n_ctx, "params": {"n_predict": -1}},
-                "total_slots": 1, "model_alias": "qwen3.5-4b", "model_path": "/embra/data/models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf",
+                "total_slots": 1, "model_alias": "qwen3.8-27b", "model_path": "/embra/data/models/qwen3.8-27b/Qwen3.8-27B-Q4_K_M.gguf",
                 "chat_template": "{{ messages }}", "is_sleeping": false
             }))
         };
-        let server = native_server(&["qwen3.5-4b"], props(serde_json::json!(65536))).await;
-        let t = target(ProviderKind::Native, "qwen3.5-4b", &server.uri());
+        let server = native_server(&["qwen3.8-27b"], props(serde_json::json!(65536))).await;
+        let t = target(ProviderKind::Native, "qwen3.8-27b", &server.uri());
         let p = probe(Some(&t)).await;
         assert!(p.reachable && !p.loading && p.model_present == Some(true), "{p:?}");
         assert_eq!(p.kind, "native");
@@ -1157,14 +1157,14 @@ mod tests {
 
         // A window under the floor of a server that trims, and under the
         // tool list itself: shown, and nothing is announced.
-        let small = native_server(&["qwen3.5-4b"], props(serde_json::json!(4096))).await;
-        let p = probe(Some(&target(ProviderKind::Native, "qwen3.5-4b", &small.uri()))).await;
+        let small = native_server(&["qwen3.8-27b"], props(serde_json::json!(4096))).await;
+        let p = probe(Some(&target(ProviderKind::Native, "qwen3.8-27b", &small.uri()))).await;
         assert!(matches!(p.context_window, Some(ContextWindow::Loaded { tokens: 4096, .. })));
         assert!(transition_events(None, &p).is_empty(), "the server refuses a longer request: no silent cut to warn of");
 
         // Another model than the one asked for: not found, and the window is not asked.
-        let other = native_server(&["qwen3.5-9b"], props(serde_json::json!(65536))).await;
-        let p = probe(Some(&target(ProviderKind::Native, "qwen3.5-4b", &other.uri()))).await;
+        let other = native_server(&["qwen4-35b-a3b"], props(serde_json::json!(65536))).await;
+        let p = probe(Some(&target(ProviderKind::Native, "qwen3.8-27b", &other.uri()))).await;
         assert_eq!((p.model_present, &p.context_window), (Some(false), &None));
         assert_eq!(props_requests(&other).await, 0);
 
@@ -1177,8 +1177,8 @@ mod tests {
             // It began to load another model between the two requests: no reading now.
             (ResponseTemplate::new(503).set_body_string(LOADING), None),
         ] {
-            let server = native_server(&["qwen3.5-4b"], answer).await;
-            let p = probe(Some(&target(ProviderKind::Native, "qwen3.5-4b", &server.uri()))).await;
+            let server = native_server(&["qwen3.8-27b"], answer).await;
+            let p = probe(Some(&target(ProviderKind::Native, "qwen3.8-27b", &server.uri()))).await;
             assert!(p.reachable && p.model_present == Some(true) && p.error.is_none(), "the read changes nothing else: {p:?}");
             match (expected, &p.context_window) {
                 (Some(reason), Some(ContextWindow::Unavailable { reason: said })) => assert_eq!(said, reason),
@@ -1204,9 +1204,9 @@ mod tests {
         use crate::native_model::test_support::{machine, status};
         use embra_boot::native_model::{self as contract, ServiceState, Wanted};
         let (_root, env) = machine("probe-no-answer");
-        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        let first = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
         // A port nothing listens on.
-        let t = target(ProviderKind::Native, "qwen3.5-4b", "http://127.0.0.1:1");
+        let t = target(ProviderKind::Native, "qwen3.8-27b", "http://127.0.0.1:1");
         let run = || probe_openai_compat(&t, OpenAiCompatPreset::Native, &env);
 
         // No record at all (no embrad on this machine): the transport's words.
@@ -1216,8 +1216,8 @@ mod tests {
 
         // The record asks for the model and embrad has not looked yet; then
         // it has started the server, which does not listen yet.
-        contract::write_settings(&env.settings, Some(&four)).unwrap();
-        for said in [status(ServiceState::Off, None, ""), status(ServiceState::Loading, Some(four), "")] {
+        contract::write_settings(&env.settings, Some(&first)).unwrap();
+        for said in [status(ServiceState::Off, None, ""), status(ServiceState::Loading, Some(first), "")] {
             contract::write_status(&env.status, &said).unwrap();
             let p = run().await;
             assert!(p.reachable && p.loading && p.error.is_none(), "{said:?}: {p:?}");
@@ -1226,7 +1226,7 @@ mod tests {
 
         // No server will come: embrad's reason, and the notice names `/native` once.
         let halted = "the model server ended 3 times before it answered (signal 9: killed, by the kernel when memory ran out or by hand); nothing more is tried until the settings change";
-        contract::write_status(&env.status, &status(ServiceState::Halted, Some(four), halted)).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Halted, Some(first), halted)).unwrap();
         let p = run().await;
         assert!(!p.reachable && !p.loading);
         assert_eq!(p.error.as_deref(), Some(format!("the native model is not loaded: {halted}").as_str()));
@@ -1239,7 +1239,7 @@ mod tests {
         assert_eq!(n[0].message.matches("/native").count(), 1);
 
         // embrad says the server answers and it does not: the transport's words.
-        contract::write_status(&env.status, &status(ServiceState::Ready, Some(four), "")).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(first), "")).unwrap();
         let p = run().await;
         assert!(!p.reachable && !p.loading);
         assert_eq!(p.error.as_deref(), Some("network: connection refused: http://127.0.0.1:1/v1/models"));
@@ -1261,32 +1261,32 @@ mod tests {
         use crate::native_model::test_support::{machine, status};
         use embra_boot::native_model::{self as contract, ServiceState, Wanted};
         let (_root, env) = machine("probe-model-before");
-        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
-        let nine = Wanted::new(contract::by_id("qwen3.5-9b").unwrap());
-        let server = native_server(&["qwen3.5-4b"], ResponseTemplate::new(404)).await;
-        let t = target(ProviderKind::Native, "qwen3.5-9b", &server.uri());
-        contract::write_settings(&env.settings, Some(&nine)).unwrap();
+        let first = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
+        let second = Wanted::new(contract::by_id("qwen4-35b-a3b").unwrap());
+        let server = native_server(&["qwen3.8-27b"], ResponseTemplate::new(404)).await;
+        let t = target(ProviderKind::Native, "qwen4-35b-a3b", &server.uri());
+        contract::write_settings(&env.settings, Some(&second)).unwrap();
 
-        // embrad still runs the 4B, and has not looked at the record yet; or
-        // it has, and has not stopped the 4B's server yet.
-        for said in [status(ServiceState::Ready, Some(four), ""), status(ServiceState::Off, None, "")] {
+        // embrad still runs the 27B, and has not looked at the record yet; or
+        // it has, and has not stopped the 27B's server yet.
+        for said in [status(ServiceState::Ready, Some(first), ""), status(ServiceState::Off, None, "")] {
             contract::write_status(&env.status, &said).unwrap();
             let p = probe_openai_compat(&t, OpenAiCompatPreset::Native, &env).await;
             assert!(p.reachable && p.loading && p.model_present.is_none() && p.error.is_none(), "{said:?}: {p:?}");
             assert!(transition_events(None, &p).is_empty(), "nothing to announce while the model is coming");
         }
 
-        // embrad says the server runs the 9B and the list lacks it: missing.
-        contract::write_status(&env.status, &status(ServiceState::Ready, Some(nine), "")).unwrap();
+        // embrad says the server runs Qwen4 35B-A3B and the list lacks it: missing.
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(second), "")).unwrap();
         let p = probe_openai_compat(&t, OpenAiCompatPreset::Native, &env).await;
         assert!(p.reachable && !p.loading && p.model_present == Some(false), "{p:?}");
         let n = transition_events(None, &p);
         assert_eq!(n.len(), 1);
-        assert!(n[0].message.starts_with("Configured model 'qwen3.5-9b' was not found on native ("), "{}", n[0].message);
+        assert!(n[0].message.starts_with("Configured model 'qwen4-35b-a3b' was not found on native ("), "{}", n[0].message);
 
         // A server preset's list without its model is the model missing, whatever the records say.
-        contract::write_status(&env.status, &status(ServiceState::Ready, Some(four), "")).unwrap();
-        let p = probe_openai_compat(&target(ProviderKind::Ollama, "qwen3.5-9b", &server.uri()), OpenAiCompatPreset::Ollama, &env).await;
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(first), "")).unwrap();
+        let p = probe_openai_compat(&target(ProviderKind::Ollama, "qwen4-35b-a3b", &server.uri()), OpenAiCompatPreset::Ollama, &env).await;
         assert!(p.reachable && !p.loading && p.model_present == Some(false), "{p:?}");
     }
 
@@ -1295,7 +1295,7 @@ mod tests {
     /// asked for another window), where Ollama's is kept while unloaded.
     #[test]
     fn a_native_models_window_is_not_kept_while_it_loads() {
-        let t = target(ProviderKind::Native, "qwen3.5-4b", "http://127.0.0.1:8091");
+        let t = target(ProviderKind::Native, "qwen3.8-27b", "http://127.0.0.1:8091");
         let mut ready = ProviderProbe::base(&t, t.endpoint.clone());
         ready.reachable = true;
         ready.model_present = Some(true);

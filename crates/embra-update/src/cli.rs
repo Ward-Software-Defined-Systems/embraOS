@@ -355,23 +355,23 @@ mod tests {
 
     #[test]
     fn a_model_command_names_one_model_of_the_catalogue() {
-        let four = native_model::by_id("qwen3.5-4b").unwrap();
+        let first = native_model::by_id("qwen3.8-27b").unwrap();
         assert_eq!(p("model-list"), Ok(Command::ModelList));
-        assert_eq!(p("model-install qwen3.5-4b"), Ok(Command::ModelInstall { model: four }));
-        assert_eq!(p("model-import qwen3.5-4b"), Ok(Command::ModelImport { model: four, part: Part::Model }));
-        assert_eq!(p("model-import qwen3.5-4b images"), Ok(Command::ModelImport { model: four, part: Part::Images }));
-        assert_eq!(p("model-import images").unwrap_err(), "not a native model: \"images\" (qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16)");
-        assert_eq!(p("model-import qwen3.5-4b weights").unwrap_err(), "model-import takes one native model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
-        assert_eq!(p("model-install qwen3.5-4b images").unwrap_err(), "model-install takes one native model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16", "an install brings both files");
-        assert_eq!(p("model-verify qwen3.5-4b"), Ok(Command::ModelVerify { model: four }));
-        assert_eq!(p("model-remove qwen3.5-9b"), Ok(Command::ModelRemove { model: native_model::by_id("qwen3.5-9b").unwrap() }));
-        assert_eq!(p("model-import").unwrap_err(), "model-import needs a native model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
-        assert_eq!(p("model-verify qwen3.5-4b qwen3.5-9b").unwrap_err(), "model-verify takes one native model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
-        for not_one in ["../etc", "qwen3.5-4b/..", "Qwen3.5-4B", "qwen3.5-27b", "Qwen3.5-4B-Q4_K_M.gguf"] {
+        assert_eq!(p("model-install qwen3.8-27b"), Ok(Command::ModelInstall { model: first }));
+        assert_eq!(p("model-import qwen3.8-27b"), Ok(Command::ModelImport { model: first, part: Part::Model }));
+        assert_eq!(p("model-import qwen3.8-27b images"), Ok(Command::ModelImport { model: first, part: Part::Images }));
+        assert_eq!(p("model-import images").unwrap_err(), "not a native model: \"images\" (qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16)");
+        assert_eq!(p("model-import qwen3.8-27b weights").unwrap_err(), "model-import takes one native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
+        assert_eq!(p("model-install qwen3.8-27b images").unwrap_err(), "model-install takes one native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16", "an install brings both files");
+        assert_eq!(p("model-verify qwen3.8-27b"), Ok(Command::ModelVerify { model: first }));
+        assert_eq!(p("model-remove qwen4-35b-a3b"), Ok(Command::ModelRemove { model: native_model::by_id("qwen4-35b-a3b").unwrap() }));
+        assert_eq!(p("model-import").unwrap_err(), "model-import needs a native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
+        assert_eq!(p("model-verify qwen3.8-27b qwen4-35b-a3b").unwrap_err(), "model-verify takes one native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
+        for not_one in ["../etc", "qwen3.8-27b/..", "Qwen3.8-27B", "qwen3.8-9b", "Qwen3.8-27B-Q4_K_M.gguf", "qwen3.5-4b", "qwen3.5-9b"] {
             assert!(p(&format!("model-remove {not_one}")).unwrap_err().starts_with("not a native model: "), "{not_one}");
         }
         assert!(p("model-list all").unwrap_err().contains("no positional"));
-        assert!(p("model-import qwen3.5-4b --console").is_ok_and(|c| !c.console()), "a model job speaks on stdio");
+        assert!(p("model-import qwen3.8-27b --console").is_ok_and(|c| !c.console()), "a model job speaks on stdio");
         // Every model command is in the usage.
         for command in ["model-list", "model-install <model>", "model-import <model> [images]", "model-verify <model>", "model-remove <model>"] {
             assert!(USAGE.contains(&format!("\n  {command} ")), "{command}");

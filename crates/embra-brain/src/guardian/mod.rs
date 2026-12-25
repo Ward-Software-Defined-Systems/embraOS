@@ -2982,7 +2982,7 @@ mod replicant_gate_tests {
         let native: SystemConfig = serde_json::from_value(serde_json::json!({
             "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
             "created_at": "", "version": "test", "api_provider": "native",
-            "openai_compat": {"native_model": "qwen3.5-4b"}
+            "openai_compat": {"native_model": "qwen3.8-27b"}
         }))
         .expect("a configuration on a native model");
         let absent = hash_file("native-absent", None);

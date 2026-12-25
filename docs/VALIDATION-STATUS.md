@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-24.
+**As of:** 2026-12-25.
 
 A cell has one of three states:
 
@@ -22,7 +22,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | Processor | Any 64-bit x86 processor. None of the OS's programs needs AVX | An ARMv8-A processor |
 | Logical processors | Up to 8192 | Up to 512 |
 | Memory | 4 GiB. A native model needs more: [Native models](#native-models) | 4 GiB |
-| Disk | 12,610 MiB or more. DATA takes what the disk has beyond that | 12,610 MiB or more |
+| Disk | 12,610 MiB or more. DATA takes what the disk has beyond that. A native model's files need more: [NATIVE-MODELS.md](OPERATIONS/NATIVE-MODELS.md) | 12,610 MiB or more |
 | Network | One wired or Wi-Fi card, with DHCP or an address of your own | The same |
 | Display and keyboard | Not needed: the web console is the interface. A display shows the same console | The same |
 
@@ -174,8 +174,6 @@ Native models are experimental. A model runs on the processor of either architec
 
 | Model | Memory |
 |---|---|
-| Qwen3.5 4B (`qwen3.5-4b`) | 5,451 MiB |
-| Qwen3.5 9B (`qwen3.5-9b`) | 7,945 MiB |
 | Qwen3.8 27B (`qwen3.8-27b`) | 20,525 MiB |
 | Qwen3.8 27B BF16 (`qwen3.8-27b-bf16`) | 54,156 MiB |
 | Inkling 2 Mini (`inkling-2-mini`) | 19,526 MiB |

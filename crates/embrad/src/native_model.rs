@@ -1446,13 +1446,13 @@ mod tests {
             args,
             [
                 "--host", "127.0.0.1", "--port", "8091",
-                "-m", "/embra/data/models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf",
-                "-a", "qwen3.5-4b",
+                "-m", "/embra/data/models/qwen3.8-27b/Qwen3.8-27B-Q4_K_M.gguf",
+                "-a", "qwen3.8-27b",
                 "-c", "65536",
                 "-np", "1",
                 "-b", "512",
                 "--ctx-checkpoints", "32",
-                "--cache-ram", "3796",
+                "--cache-ram", "9111",
                 "--no-ui",
                 "--cors-origins", "localhost",
                 "--device", "none",
@@ -1472,7 +1472,7 @@ mod tests {
         assert_eq!(seeing[..args.len()], args[..]);
         assert_eq!(
             seeing[args.len()..],
-            ["--mmproj", "/embra/data/models/qwen3.5-4b/mmproj-Qwen3.5-4B-F16.gguf", "--image-min-tokens", "1024", "--image-max-tokens", "1024"]
+            ["--mmproj", "/embra/data/models/qwen3.8-27b/mmproj-Qwen3.8-27B-F16.gguf", "--image-min-tokens", "1024", "--image-max-tokens", "1024"]
         );
         // No flag that reaches outside the machine or loads a file that is
         // not the model's own: an image reaches the server in the request
@@ -1488,7 +1488,7 @@ mod tests {
         // checkpoints are the number the limit counts with.
         let small = server_args(&Wanted { model: MODEL, context: 4_096 }, &paths, false, None);
         assert_eq!(small[small.iter().position(|a| a == "--cache-ram").unwrap() + 1], MODEL.cache_mib(4_096).to_string());
-        assert_eq!(small[small.iter().position(|a| a == "--cache-ram").unwrap() + 1], "1816");
+        assert_eq!(small[small.iter().position(|a| a == "--cache-ram").unwrap() + 1], "5211");
         assert_eq!(small[small.iter().position(|a| a == "--ctx-checkpoints").unwrap() + 1], native::CHECKPOINTS_MAX.to_string());
     }
 
@@ -1551,7 +1551,7 @@ mod tests {
         assert_eq!(rig.starts(), 0);
 
         // Settings that are no record start nothing and say why.
-        std::fs::write(&rig.paths.settings, "model=qwen3.5-4b\nthreads=8\n").unwrap();
+        std::fs::write(&rig.paths.settings, "model=qwen3.8-27b\nthreads=8\n").unwrap();
         keeper.tick().await;
         let status = rig.status();
         assert_eq!(status.state, ServiceState::Unavailable);
@@ -1663,7 +1663,7 @@ mod tests {
         assert!(!Path::new(&format!("/proc/{first}")).exists(), "the server without the file is gone");
         let args = read_args();
         assert_eq!(args, server_args(&wanted, &rig.paths, true, None));
-        assert!(args.windows(2).any(|pair| pair[0] == "--mmproj" && pair[1].ends_with("/qwen3.5-4b/mmproj-Qwen3.5-4B-F16.gguf")), "{args:?}");
+        assert!(args.windows(2).any(|pair| pair[0] == "--mmproj" && pair[1].ends_with("/qwen3.8-27b/mmproj-Qwen3.8-27B-F16.gguf")), "{args:?}");
         let status = rig.status();
         assert!(status.images && status.exits == 0, "a start for other settings is no exit: {status:?}");
         assert_eq!(native::read_status(&rig.paths.status).unwrap().unwrap().to_text().lines().filter(|line| *line == "images=yes").count(), 1);
@@ -1756,7 +1756,7 @@ mod tests {
         assert_eq!((status.state, status.model), (ServiceState::Unavailable, Some(MODEL)));
         assert_eq!(
             status.reason,
-            "qwen3.5-4b cannot be used: the file changed since it was checked; /native install qwen3.5-4b checks it again and replaces a file that is not this release's"
+            "qwen3.8-27b cannot be used: the file changed since it was checked; /native install qwen3.8-27b checks it again and replaces a file that is not this release's"
         );
 
         // Never checked.
@@ -1764,29 +1764,29 @@ mod tests {
         keeper.tick().await;
         assert_eq!(
             rig.status().reason,
-            "qwen3.5-4b cannot be used: the file was never checked; /native install qwen3.5-4b checks it again and replaces a file that is not this release's"
+            "qwen3.8-27b cannot be used: the file was never checked; /native install qwen3.8-27b checks it again and replaces a file that is not this release's"
         );
 
         // A stopped download, and nothing at all.
         std::fs::rename(MODEL.file_path(&rig.paths.models), MODEL.partial_path(&rig.paths.models)).unwrap();
         keeper.tick().await;
-        assert_eq!(rig.status().reason, "qwen3.5-4b is not installed: its download stopped");
+        assert_eq!(rig.status().reason, "qwen3.8-27b is not installed: its download stopped");
         std::fs::remove_dir_all(MODEL.dir(&rig.paths.models)).unwrap();
         keeper.tick().await;
-        assert_eq!(rig.status().reason, "qwen3.5-4b is not installed");
+        assert_eq!(rig.status().reason, "qwen3.8-27b is not installed");
         assert_eq!(rig.starts(), 0, "nothing was started");
 
         // A job at the models (an install, an import): the status says so, whatever is there so far.
         let job = native::job_lock(&rig.paths.models).unwrap().expect("the lock is free");
         keeper.tick().await;
-        assert_eq!(rig.status().reason, "qwen3.5-4b is being installed");
+        assert_eq!(rig.status().reason, "qwen3.8-27b is being installed");
         std::fs::create_dir_all(MODEL.dir(&rig.paths.models)).unwrap();
         std::fs::write(MODEL.partial_path(&rig.paths.models), b"GG").unwrap();
         keeper.tick().await;
-        assert_eq!(rig.status().reason, "qwen3.5-4b is being installed");
+        assert_eq!(rig.status().reason, "qwen3.8-27b is being installed");
         std::fs::rename(MODEL.partial_path(&rig.paths.models), MODEL.file_path(&rig.paths.models)).unwrap();
         keeper.tick().await;
-        assert_eq!(rig.status().reason, "qwen3.5-4b is being checked");
+        assert_eq!(rig.status().reason, "qwen3.8-27b is being checked");
         drop(job);
         assert_eq!(rig.starts(), 0, "nothing was started");
 
@@ -2199,11 +2199,11 @@ mod tests {
         keeper.stop().await;
 
         // A model whose file is not there: said at once, as the first look says it.
-        let nine = native::by_id("qwen3.5-9b").expect("in the catalogue");
-        rig.want(Some(&Wanted::new(nine)));
+        let other = native::by_id("qwen4-35b-a3b").expect("in the catalogue");
+        rig.want(Some(&Wanted::new(other)));
         rig.keeper().announce();
         let first = rig.status();
-        assert_eq!((first.state, first.model, first.reason.as_str()), (ServiceState::Unavailable, Some(nine), "qwen3.5-9b is not installed"));
+        assert_eq!((first.state, first.model, first.reason.as_str()), (ServiceState::Unavailable, Some(other), "qwen4-35b-a3b is not installed"));
         // Settings this release cannot take.
         std::fs::write(&rig.paths.settings, "model=not-a-model\n").unwrap();
         rig.keeper().announce();

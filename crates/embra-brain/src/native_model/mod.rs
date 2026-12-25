@@ -1008,12 +1008,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn four() -> Wanted {
-        Wanted::new(by_id("qwen3.5-4b").unwrap())
+    fn q27() -> Wanted {
+        Wanted::new(by_id("qwen3.8-27b").unwrap())
     }
 
-    fn nine() -> Wanted {
-        Wanted::new(by_id("qwen3.5-9b").unwrap())
+    fn q4() -> Wanted {
+        Wanted::new(by_id("qwen4-35b-a3b").unwrap())
     }
 
     fn config(provider: &str, native_model: &str) -> crate::config::SystemConfig {
@@ -1034,24 +1034,24 @@ mod tests {
         assert!(!env.settings.parent().unwrap().exists());
 
         // A model: the record names it with its default window.
-        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
-        assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::Written(Some(four()))));
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(four())));
-        assert_eq!(four().context, 65_536);
+        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, "qwen3.8-27b");
+        assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::Written(Some(q27()))));
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(q27())));
+        assert_eq!(q27().context, 65_536);
         let written = std::fs::metadata(&env.settings).unwrap().modified().unwrap();
         assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::AsItWas));
         assert_eq!(std::fs::metadata(&env.settings).unwrap().modified().unwrap(), written, "the file was not written again");
 
         // Its window, as the operator set it for this model.
-        cfg.openai_compat.native_context_by_model.insert("qwen3.5-4b".into(), 32_768);
-        let narrower = Wanted { context: 32_768, ..four() };
+        cfg.openai_compat.native_context_by_model.insert("qwen3.8-27b".into(), 32_768);
+        let narrower = Wanted { context: 32_768, ..q27() };
         assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::Written(Some(narrower))));
         // Another model has its own window, the default here.
-        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, "qwen3.5-9b");
-        assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::Written(Some(nine()))));
+        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, "qwen4-35b-a3b");
+        assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::Written(Some(q4()))));
         // A stored window the model cannot be given is its default.
-        cfg.openai_compat.native_context_by_model.insert("qwen3.5-9b".into(), 12);
-        assert_eq!(wanted_by(&cfg.openai_compat), Ok(Some(nine())));
+        cfg.openai_compat.native_context_by_model.insert("qwen4-35b-a3b".into(), 12);
+        assert_eq!(wanted_by(&cfg.openai_compat), Ok(Some(q4())));
 
         // None: the record names none, and embrad ends the server.
         cfg.openai_compat.native_model.clear();
@@ -1060,8 +1060,8 @@ mod tests {
         assert_eq!(follow(&env, &cfg.openai_compat), Ok(Followed::AsItWas));
 
         // A record nobody can read says nothing and is written anew.
-        std::fs::write(&env.settings, "model=qwen3.5-4b\nthreads=8\n").unwrap();
-        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
+        std::fs::write(&env.settings, "model=qwen3.8-27b\nthreads=8\n").unwrap();
+        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, "qwen3.8-27b");
         assert!(matches!(follow(&env, &cfg.openai_compat), Ok(Followed::Written(Some(_)))));
         assert!(contract::read_settings(&env.settings).is_ok());
 
@@ -1077,8 +1077,8 @@ mod tests {
     #[test]
     fn the_record_follows_the_model_kept_loaded_and_not_the_provider() {
         for provider in crate::provider::ProviderKind::ALL {
-            let loaded = config(provider.as_str(), "qwen3.5-4b");
-            assert_eq!(wanted_by(&loaded.openai_compat), Ok(Some(four())), "{provider:?}");
+            let loaded = config(provider.as_str(), "qwen3.8-27b");
+            assert_eq!(wanted_by(&loaded.openai_compat), Ok(Some(q27())), "{provider:?}");
             let none = config(provider.as_str(), "");
             assert_eq!(wanted_by(&none.openai_compat), Ok(None), "{provider:?}");
         }
@@ -1087,28 +1087,28 @@ mod tests {
     #[test]
     fn a_request_goes_waits_or_is_told_why_by_the_two_records() {
         let asked = |wanted: Wanted| Ok(Some(wanted));
-        let go = |state| gate(&asked(four()), Some(&status(state, Some(four()), "")), "qwen3.5-4b");
+        let go = |state| gate(&asked(q27()), Some(&status(state, Some(q27()), "")), "qwen3.8-27b");
         assert_eq!(go(ServiceState::Ready), Gate::Go);
         assert_eq!(go(ServiceState::Loading), Gate::Go, "the request waits for the load at the server");
         // No status at all: no embrad on this machine, nothing to ask.
-        assert_eq!(gate(&asked(four()), None, "qwen3.5-4b"), Gate::Go);
-        assert_eq!(gate(&Ok(None), None, "qwen3.5-4b"), Gate::Go);
+        assert_eq!(gate(&asked(q27()), None, "qwen3.8-27b"), Gate::Go);
+        assert_eq!(gate(&Ok(None), None, "qwen3.8-27b"), Gate::Go);
 
         // embrad has not looked since the record changed: the status is about
         // nothing, about another model, or about another window.
         for stale in [
             status(ServiceState::Off, None, ""),
-            status(ServiceState::Ready, Some(nine()), ""),
-            status(ServiceState::Loading, Some(nine()), ""),
-            status(ServiceState::Ready, Some(Wanted { context: 32_768, ..four() }), ""),
-            status(ServiceState::Halted, Some(nine()), "the model server ended 3 times before it answered"),
+            status(ServiceState::Ready, Some(q4()), ""),
+            status(ServiceState::Loading, Some(q4()), ""),
+            status(ServiceState::Ready, Some(Wanted { context: 32_768, ..q27() }), ""),
+            status(ServiceState::Halted, Some(q4()), "the model server ended 3 times before it answered"),
             status(ServiceState::Unavailable, None, "the settings were not taken (threads=8: not a setting this release knows)"),
         ] {
-            assert_eq!(gate(&asked(four()), Some(&stale), "qwen3.5-4b"), Gate::Wait, "{stale:?}");
+            assert_eq!(gate(&asked(q27()), Some(&stale), "qwen3.8-27b"), Gate::Wait, "{stale:?}");
         }
 
         // No server will come, and why.
-        let no = |wanted: &Result<Option<Wanted>, String>, status: Status| match gate(wanted, Some(&status), "qwen3.5-4b") {
+        let no = |wanted: &Result<Option<Wanted>, String>, status: Status| match gate(wanted, Some(&status), "qwen3.8-27b") {
             Gate::No(refusal) => refusal.sentence(),
             other => panic!("{other:?}"),
         };
@@ -1117,24 +1117,24 @@ mod tests {
             "No native model is chosen. /native lists the models, and /native use <model> loads one (experimental)."
         );
         assert_eq!(
-            no(&asked(four()), status(ServiceState::Unavailable, Some(four()), "qwen3.5-4b is not installed")),
-            "the native model is not loaded: qwen3.5-4b is not installed. /native shows what the model server is doing"
+            no(&asked(q27()), status(ServiceState::Unavailable, Some(q27()), "qwen3.8-27b is not installed")),
+            "the native model is not loaded: qwen3.8-27b is not installed. /native shows what the model server is doing"
         );
         assert_eq!(
-            no(&asked(four()), status(ServiceState::Halted, Some(four()), "the model server ended 3 times before it answered (signal 9: killed); nothing more is tried until the settings change")),
+            no(&asked(q27()), status(ServiceState::Halted, Some(q27()), "the model server ended 3 times before it answered (signal 9: killed); nothing more is tried until the settings change")),
             "the native model is not loaded: the model server ended 3 times before it answered (signal 9: killed); nothing more is tried until the settings change. /native shows what the model server is doing"
         );
         assert_eq!(
-            no(&asked(four()), status(ServiceState::Halted, Some(four()), "")),
+            no(&asked(q27()), status(ServiceState::Halted, Some(q27()), "")),
             "the native model is not loaded: the model server is halted. /native shows what the model server is doing"
         );
         assert_eq!(
-            no(&asked(four()), status(ServiceState::Disabled, None, "native models are switched off on the kernel line (embra.native=0)")),
+            no(&asked(q27()), status(ServiceState::Disabled, None, "native models are switched off on the kernel line (embra.native=0)")),
             "native models are switched off on the kernel line (embra.native=0)"
         );
         assert_eq!(
-            no(&asked(nine()), status(ServiceState::Ready, Some(nine()), "")),
-            "the model server is asked for qwen3.5-9b and the request is for qwen3.5-4b"
+            no(&asked(q4()), status(ServiceState::Ready, Some(q4()), "")),
+            "the model server is asked for qwen4-35b-a3b and the request is for qwen3.8-27b"
         );
         assert_eq!(
             no(&Err("model=x: not a native model this release knows".into()), status(ServiceState::Off, None, "")),
@@ -1151,9 +1151,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_waits_until_embrad_has_followed_the_record() {
         let (_root, env) = machine("until-followed");
-        contract::write_settings(&env.settings, Some(&four())).unwrap();
+        contract::write_settings(&env.settings, Some(&q27())).unwrap();
         // embrad still says what it kept before: the larger model, ready.
-        contract::write_status(&env.status, &status(ServiceState::Ready, Some(nine()), "")).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(q4()), "")).unwrap();
 
         let start = tokio::time::Instant::now();
         let embrad = {
@@ -1161,16 +1161,16 @@ mod tests {
             async move {
                 // Between two of the request's looks, which fall on whole seconds.
                 tokio::time::sleep(Duration::from_millis(3500)).await;
-                contract::write_status(&path, &status(ServiceState::Loading, Some(four()), "")).unwrap();
+                contract::write_status(&path, &status(ServiceState::Loading, Some(q27()), "")).unwrap();
             }
         };
-        let (went, ()) = within_a_day(async { tokio::join!(until_followed(&env, "qwen3.5-4b", Duration::from_secs(300)), embrad) }).await;
+        let (went, ()) = within_a_day(async { tokio::join!(until_followed(&env, "qwen3.8-27b", Duration::from_secs(300)), embrad) }).await;
         assert!(went.is_ok(), "{went:?}");
         assert_eq!(start.elapsed(), Duration::from_secs(4), "at its first look after embrad's");
 
         // Already followed: no wait at all.
         let start = tokio::time::Instant::now();
-        within_a_day(until_followed(&env, "qwen3.5-4b", Duration::from_secs(300))).await.unwrap();
+        within_a_day(until_followed(&env, "qwen3.8-27b", Duration::from_secs(300))).await.unwrap();
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
@@ -1180,20 +1180,20 @@ mod tests {
         // Nothing is asked for.
         contract::write_status(&env.status, &status(ServiceState::Off, None, "")).unwrap();
         let start = tokio::time::Instant::now();
-        let err = within_a_day(until_followed(&env, "qwen3.5-4b", Duration::from_secs(300))).await.unwrap_err();
+        let err = within_a_day(until_followed(&env, "qwen3.8-27b", Duration::from_secs(300))).await.unwrap_err();
         assert!(matches!(&err, ProviderError::Connect(text) if text.starts_with("No native model is chosen.")), "{err:?}");
         assert_eq!(start.elapsed(), Duration::ZERO, "nothing to wait for");
 
         // The file is not there.
-        contract::write_settings(&env.settings, Some(&four())).unwrap();
-        contract::write_status(&env.status, &status(ServiceState::Unavailable, Some(four()), "qwen3.5-4b is not installed")).unwrap();
-        let err = within_a_day(until_followed(&env, "qwen3.5-4b", Duration::from_secs(300))).await.unwrap_err();
-        assert_eq!(err.to_string(), "the native model is not loaded: qwen3.5-4b is not installed. /native shows what the model server is doing");
+        contract::write_settings(&env.settings, Some(&q27())).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Unavailable, Some(q27()), "qwen3.8-27b is not installed")).unwrap();
+        let err = within_a_day(until_followed(&env, "qwen3.8-27b", Duration::from_secs(300))).await.unwrap_err();
+        assert_eq!(err.to_string(), "the native model is not loaded: qwen3.8-27b is not installed. /native shows what the model server is doing");
 
         // An embrad that never looks: the model wait ends it.
         contract::write_status(&env.status, &status(ServiceState::Off, None, "")).unwrap();
         let start = tokio::time::Instant::now();
-        let err = within_a_day(until_followed(&env, "qwen3.5-4b", Duration::from_secs(300))).await.unwrap_err();
+        let err = within_a_day(until_followed(&env, "qwen3.8-27b", Duration::from_secs(300))).await.unwrap_err();
         let ProviderError::Silent(text) = &err else { panic!("{err:?}") };
         assert_eq!(
             text,
@@ -1205,8 +1205,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_halted_server_is_asked_for_again_with_nothing_asked_in_between() {
         let (_root, env) = machine("ask-again");
-        contract::write_settings(&env.settings, Some(&four())).unwrap();
-        let halted = status(ServiceState::Halted, Some(four()), "the model server ended 3 times before it answered");
+        contract::write_settings(&env.settings, Some(&q27())).unwrap();
+        let halted = status(ServiceState::Halted, Some(q27()), "the model server ended 3 times before it answered");
         contract::write_status(&env.status, &halted).unwrap();
 
         // embrad, as far as this needs it: at a look it sees the record that
@@ -1226,16 +1226,16 @@ mod tests {
         let start = tokio::time::Instant::now();
         let (asked, ()) = within_a_day(async { tokio::join!(ask_again_if_halted(&env), embrad) }).await;
         assert_eq!(asked, Ok(true));
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(four())), "the model is asked for again");
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(q27())), "the model is asked for again");
         assert_eq!(start.elapsed(), Duration::from_secs(3), "at the first look after embrad's");
 
         // Nothing is halted: nothing is written, and there is no wait.
         for fine in [
-            status(ServiceState::Ready, Some(four()), ""),
-            status(ServiceState::Loading, Some(four()), ""),
-            status(ServiceState::Unavailable, Some(four()), "qwen3.5-4b is not installed"),
+            status(ServiceState::Ready, Some(q27()), ""),
+            status(ServiceState::Loading, Some(q27()), ""),
+            status(ServiceState::Unavailable, Some(q27()), "qwen3.8-27b is not installed"),
             // Halted on what was asked before: embrad has not looked at this record yet.
-            status(ServiceState::Halted, Some(nine()), "ended"),
+            status(ServiceState::Halted, Some(q4()), "ended"),
         ] {
             contract::write_status(&env.status, &fine).unwrap();
             let written = std::fs::metadata(&env.settings).unwrap().modified().unwrap();
@@ -1256,7 +1256,7 @@ mod tests {
             Err("embrad did not let go of the model server within 20 seconds".to_string())
         );
         assert_eq!(start.elapsed(), Duration::from_secs(20));
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(four())));
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(q27())));
     }
 
     /// The machine's memory is the kernel's two figures, and what the model
@@ -1268,7 +1268,7 @@ mod tests {
         memory(&env, 7_700, 3_000);
         assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000, card: None }));
         // A model server runs: its own memory is the next one's.
-        let mut ready = status(ServiceState::Ready, Some(four()), "");
+        let mut ready = status(ServiceState::Ready, Some(q27()), "");
         ready.pid = Some(4_242);
         contract::write_status(&env.status, &ready).unwrap();
         assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 3_000, card: None }), "a process the kernel does not show adds nothing");
@@ -1279,7 +1279,7 @@ mod tests {
         memory(&env, 7_700, 7_000);
         assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 7_700, card: None }));
         // A server embrad no longer runs holds nothing, whatever pid its record still names.
-        let mut halted = status(ServiceState::Halted, Some(four()), "ended three times");
+        let mut halted = status(ServiceState::Halted, Some(q27()), "ended three times");
         halted.pid = Some(4_242);
         contract::write_status(&env.status, &halted).unwrap();
         assert_eq!(machine_memory(&env), Some(MachineMemory { total: 7_700, free: 7_000, card: None }));
@@ -1310,7 +1310,7 @@ mod tests {
             unified,
         };
         let card = 12_288 - contract::FIT_TARGET_MIB;
-        let mut ready = status(ServiceState::Ready, Some(four()), "");
+        let mut ready = status(ServiceState::Ready, Some(q27()), "");
         ready.pid = Some(4_242);
         ready.device = Some(gpu(false));
         contract::write_status(&env.status, &ready).unwrap();
@@ -1320,7 +1320,7 @@ mod tests {
         ready.device = Some(gpu(true));
         contract::write_status(&env.status, &ready).unwrap();
         assert_eq!(machine_memory(&env).map(|m| m.card), Some(None), "a GPU that shares the machine's memory");
-        let mut halted = status(ServiceState::Halted, Some(four()), "ended three times");
+        let mut halted = status(ServiceState::Halted, Some(q27()), "ended three times");
         halted.device = Some(gpu(false));
         contract::write_status(&env.status, &halted).unwrap();
         assert_eq!(machine_memory(&env).map(|m| m.card), Some(None), "no server runs");
@@ -1340,17 +1340,17 @@ mod tests {
         assert!(!note.at_the_load && note.text.contains("can grow by up to"), "{}", note.text);
         assert_eq!(memory_note(big, 65_536, true, with(64_000, loaded - card + growth - 1), IN).map(|n| n.at_the_load), Some(false));
         assert_eq!(memory_note(big, 65_536, true, with(64_000, loaded - card + growth), IN), None);
-        // A model the card holds whole: only its growth is the machine's.
-        let small = contract::by_id("qwen3.5-4b").unwrap();
-        let (held, small_growth) = (small.loaded_mib(65_536, false), small.growth_mib(65_536, false));
+        // A model the card holds whole (Ternary Bonsai 2.5 27B with a
+        // window of 32,768 tokens): only its growth is the machine's.
+        let small = contract::by_id("bonsai-2.5-27b").unwrap();
+        let (held, small_growth) = (small.loaded_mib(32_768, false), small.growth_mib(32_768, false));
         assert!(held <= card);
-        assert!(memory_note(small, 65_536, false, with(64_000, small_growth - 1), IN).is_some_and(|n| !n.at_the_load));
-        assert_eq!(memory_note(small, 65_536, false, with(64_000, small_growth), IN), None);
+        assert!(memory_note(small, 32_768, false, with(64_000, small_growth - 1), IN).is_some_and(|n| !n.at_the_load));
+        assert_eq!(memory_note(small, 32_768, false, with(64_000, small_growth), IN), None);
         // The window a note names fits the card and what is free.
-        let nine = contract::by_id("qwen3.5-9b").unwrap();
-        let fits = window_that_fits(nine, 65_536, true, 1_000 + 5_900).expect("a window fits");
-        let text = memory_note(nine, 65_536, true, Some(MachineMemory { total: 7_700, free: 1_000, card: Some(5_900) }), IN).unwrap().text;
-        assert!(text.ends_with(&format!("tokens about {} GB (/native use qwen3.5-9b {fits}).", gb(nine.loaded_mib(fits, true)))), "{text}");
+        let fits = window_that_fits(big, 65_536, true, 4_000 + 13_000).expect("a window fits");
+        let text = memory_note(big, 65_536, true, Some(MachineMemory { total: 23_900, free: 4_000, card: Some(13_000) }), IN).unwrap().text;
+        assert!(text.ends_with(&format!("tokens about {} GB (/native use qwen3.8-27b {fits}).", gb(big.loaded_mib(fits, true)))), "{text}");
         // No window fits a machine and a card that are small for the model's file.
         let text = memory_note(big, 65_536, true, with(2_000, 1_500), IN).unwrap().text;
         assert!(text.contains("No window makes it fit this machine and its GPU: with the smallest, 1024 tokens"), "{text}");
@@ -1366,61 +1366,60 @@ mod tests {
     fn a_machine_short_of_memory_for_a_model_is_told_at_its_load_or_of_its_growth() {
         const IN: Place = Place::IN_A_SESSION;
         const EARLY: Place = Place::BeforeASession;
-        let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
+        let big = contract::by_id("qwen3.8-27b").unwrap();
         let machine = |total, free| Some(MachineMemory { total, free, card: None });
-        // The 9B on 12.6 GB, as it was run: it loads, and its server may grow past what is free.
-        let note = memory_note(nine, 65_536, true, machine(12_900, 11_800), IN).expect("a note");
+        // The 27B on 31 GB: it loads, and its server may grow past what is free.
+        let note = memory_note(big, 65_536, true, machine(31_900, 30_000), IN).expect("a note");
         assert!(!note.at_the_load);
         assert_eq!(
             note.text,
-            "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 7.8 GB when it is loaded, its image file included, as measured, and its model server can grow by up to 5.6 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 11.5 GB free for it (12.6 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>)."
+            "Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 20.0 GB when it is loaded, its image file included, as measured, and its model server can grow by up to 14.2 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 29.3 GB free for it (31.2 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>)."
         );
-        // The same on 8 GB: the load itself is more than is free, and the
+        // The same on 23 GB: the load itself is more than is free, and the
         // note names a window whose load is free.
-        let note = memory_note(nine, 65_536, true, machine(7_700, 7_000), IN).expect("a note");
+        let note = memory_note(big, 65_536, true, machine(23_900, 19_000), IN).expect("a note");
         assert!(note.at_the_load);
         assert_eq!(
             note.text,
-            "Memory: Qwen3.5 9B with a context window of 65536 tokens takes about 7.8 GB when it is loaded, its image file included, as measured, and this machine has 6.8 GB free for it (7.5 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens: with 32768 tokens about 6.8 GB (/native use qwen3.5-9b 32768)."
+            "Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 20.0 GB when it is loaded, its image file included, as measured, and this machine has 18.6 GB free for it (23.3 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 64 MB for every 1,024 tokens: with 32768 tokens about 18.0 GB (/native use qwen3.8-27b 32768)."
         );
         // The window named is the largest below the one asked for, of 1,024
         // tokens doubled, whose load is free.
-        for free in [5_926, 6_000, 6_405, 6_406, 6_918, 6_919, 7_944] {
-            let text = memory_note(nine, 65_536, true, machine(7_700, free), IN).unwrap().text;
-            let fits = window_that_fits(nine, 65_536, true, free).expect("the smallest is free");
-            assert!(fits.is_power_of_two() && fits < 65_536 && nine.loaded_mib(fits, true) <= free, "{free}: {fits}");
-            assert!(fits == 32_768 || nine.loaded_mib(fits * 2, true) > free, "{free}: {fits} is the largest");
-            assert!(text.ends_with(&format!("tokens about {} GB (/native use qwen3.5-9b {fits}).", gb(nine.loaded_mib(fits, true)))), "{free}: {text}");
+        for free in [16_490, 16_600, 17_449, 17_450, 18_474, 18_475, 20_524] {
+            let text = memory_note(big, 65_536, true, machine(23_900, free), IN).unwrap().text;
+            let fits = window_that_fits(big, 65_536, true, free).expect("the smallest is free");
+            assert!(fits.is_power_of_two() && fits < 65_536 && big.loaded_mib(fits, true) <= free, "{free}: {fits}");
+            assert!(fits == 32_768 || big.loaded_mib(fits * 2, true) > free, "{free}: {fits} is the largest");
+            assert!(text.ends_with(&format!("tokens about {} GB (/native use qwen3.8-27b {fits}).", gb(big.loaded_mib(fits, true)))), "{free}: {text}");
         }
         assert_eq!(
-            [5_926, 6_405, 6_406, 6_919].map(|free| window_that_fits(nine, 65_536, true, free)),
+            [16_490, 17_449, 17_450, 18_475].map(|free| window_that_fits(big, 65_536, true, free)),
             [Some(1_024), Some(8_192), Some(16_384), Some(32_768)]
         );
-        assert_eq!(window_that_fits(nine, 65_536, true, 5_925), None, "not even the smallest is free");
-        assert_eq!(window_that_fits(nine, contract::SMALLEST_CONTEXT, true, 64_000), None, "none is below the smallest");
-        assert_eq!(window_that_fits(four, u32::MAX, false, u64::MAX), Some(four.largest_context), "none is above the model's largest");
+        assert_eq!(window_that_fits(big, 65_536, true, 16_489), None, "not even the smallest is free");
+        assert_eq!(window_that_fits(big, contract::SMALLEST_CONTEXT, true, 64_000), None, "none is below the smallest");
+        assert_eq!(window_that_fits(big, u32::MAX, false, u64::MAX), Some(big.largest_context), "none is above the model's largest");
         // The window the model is kept loaded with now is not named as
         // another one: a larger was asked for, and the rate alone is said.
-        let raised = |kept_with| memory_note(four, 131_072, false, machine(7_700, 6_000), Place::InASession { kept_with }).unwrap().text;
-        assert!(raised(None).ends_with("about 32 MB for every 1,024 tokens: with 65536 tokens about 4.7 GB (/native use qwen3.5-4b 65536)."), "{}", raised(None));
-        assert!(raised(Some(32_768)).ends_with("(/native use qwen3.5-4b 65536)."), "{}", raised(Some(32_768)));
-        assert!(raised(Some(65_536)).ends_with("or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>)."), "{}", raised(Some(65_536)));
+        let raised = |kept_with| memory_note(big, 131_072, false, machine(23_900, 21_000), Place::InASession { kept_with }).unwrap().text;
+        assert!(raised(None).ends_with("about 64 MB for every 1,024 tokens: with 65536 tokens about 19.2 GB (/native use qwen3.8-27b 65536)."), "{}", raised(None));
+        assert!(raised(Some(32_768)).ends_with("(/native use qwen3.8-27b 65536)."), "{}", raised(Some(32_768)));
+        assert!(raised(Some(65_536)).ends_with("or the kernel ends the model server. A smaller window takes less, about 64 MB for every 1,024 tokens (/native context <tokens>)."), "{}", raised(Some(65_536)));
         // Before a session the window's command is for later, no window is named, and off and use are not named.
-        let early = memory_note(nine, 65_536, true, machine(7_700, 7_000), EARLY).unwrap().text;
+        let early = memory_note(big, 65_536, true, machine(23_900, 19_000), EARLY).unwrap().text;
         assert!(
-            early.ends_with("or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>, once the setup is done)."),
+            early.ends_with("or the kernel ends the model server. A smaller window takes less, about 64 MB for every 1,024 tokens (/native context <tokens>, once the setup is done)."),
             "{early}"
         );
         assert!(!early.contains("/native use"), "{early}");
-        let early = memory_note(four, 65_536, false, machine(7_700, 7_000), EARLY).unwrap().text;
+        let early = memory_note(big, 65_536, false, machine(31_900, 30_000), EARLY).unwrap().text;
         assert!(!early.contains("/native off") && early.ends_with("A smaller window lowers both figures (/native context <tokens>, once the setup is done)."), "{early}");
         // The smallest window has no smaller one to name.
-        let smallest = memory_note(four, contract::SMALLEST_CONTEXT, false, machine(3_900, 2_500), IN).unwrap();
+        let smallest = memory_note(big, contract::SMALLEST_CONTEXT, false, machine(15_798, 13_700), IN).unwrap();
         assert!(smallest.at_the_load && smallest.text.ends_with("or the kernel ends the model server."), "{}", smallest.text);
         // A smaller window is named only where one is small enough. The 27B
         // on a machine of 16 GB, as one was asked: its file alone is more
         // than the machine's memory, so no window makes it fit the machine.
-        let big = contract::by_id("qwen3.8-27b").unwrap();
         let least = big.loaded_mib(contract::SMALLEST_CONTEXT, true);
         assert!(least > 15_798, "the 27B at its smallest window takes {least} MiB");
         let note = memory_note(big, 65_536, true, machine(15_798, 13_700), IN).unwrap();
@@ -1449,13 +1448,13 @@ mod tests {
         let early = memory_note(big, 65_536, true, machine(15_798, 13_700), EARLY).unwrap().text;
         assert!(early.contains("No window makes it fit this machine") && !early.contains("/native"), "{early}");
         // The edges: what is free is exactly the load, then exactly the load and its growth.
-        let (loaded, growth) = (four.loaded_mib(65_536, false), four.growth_mib(65_536, false));
-        assert!(memory_note(four, 65_536, false, machine(64_000, loaded - 1), IN).unwrap().at_the_load);
-        assert!(!memory_note(four, 65_536, false, machine(64_000, loaded), IN).unwrap().at_the_load);
-        assert!(memory_note(four, 65_536, false, machine(64_000, loaded + growth - 1), IN).is_some());
-        assert_eq!(memory_note(four, 65_536, false, machine(64_000, loaded + growth), IN), None);
+        let (loaded, growth) = (big.loaded_mib(65_536, false), big.growth_mib(65_536, false));
+        assert!(memory_note(big, 65_536, false, machine(64_000, loaded - 1), IN).unwrap().at_the_load);
+        assert!(!memory_note(big, 65_536, false, machine(64_000, loaded), IN).unwrap().at_the_load);
+        assert!(memory_note(big, 65_536, false, machine(64_000, loaded + growth - 1), IN).is_some());
+        assert_eq!(memory_note(big, 65_536, false, machine(64_000, loaded + growth), IN), None);
         // No figures of the machine, nothing said.
-        assert_eq!(memory_note(nine, 65_536, true, None, IN), None);
+        assert_eq!(memory_note(big, 65_536, true, None, IN), None);
     }
 
     /// A load that takes more than the machine has free is not made the
@@ -1466,42 +1465,42 @@ mod tests {
     #[test]
     fn a_load_that_takes_more_than_is_free_is_made_when_it_is_asked_for_once_more() {
         const IN: Place = Place::IN_A_SESSION;
-        let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
+        let (big, second) = (contract::by_id("qwen3.8-27b").unwrap(), contract::by_id("qwen4-35b-a3b").unwrap());
         let held = |asked: Asked| matches!(asked, Asked::Held(note) if note.ends_with(HELD));
         let told = Told::default();
-        // 4 GB: the 4B at its default window takes more than is free.
-        let short = Some(MachineMemory { total: 3_900, free: 3_400, card: None });
-        let Asked::Held(note) = ask(&told, four, 65_536, false, short, IN) else { panic!("not made the first time") };
+        // 19 GB: the 27B at its default window takes more than is free.
+        let short = Some(MachineMemory { total: 19_900, free: 17_000, card: None });
+        let Asked::Held(note) = ask(&told, big, 65_536, false, short, IN) else { panic!("not made the first time") };
         assert_eq!(
             note,
-            "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens: with 16384 tokens about 3.2 GB (/native use qwen3.5-4b 16384). Nothing was changed. Ask once more to load it all the same."
+            "Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 19.2 GB when it is loaded, as measured, and this machine has 16.6 GB free for it (19.4 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 64 MB for every 1,024 tokens: with 16384 tokens about 16.2 GB (/native use qwen3.8-27b 16384). Nothing was changed. Ask once more to load it all the same."
         );
         // The same ask once more is made, and that ends it: a third is told again.
-        assert_eq!(ask(&told, four, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
-        assert!(held(ask(&told, four, 65_536, false, short, IN)));
+        assert_eq!(ask(&told, big, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
+        assert!(held(ask(&told, big, 65_536, false, short, IN)));
         // Another window and another model are other asks: each is told once itself.
-        assert!(held(ask(&told, four, 32_768, false, short, IN)));
-        assert!(held(ask(&told, four, 65_536, false, short, IN)), "the one told last was another window");
-        assert!(held(ask(&told, nine, 65_536, false, short, IN)), "and then another model");
-        assert_eq!(ask(&told, nine, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
+        assert!(held(ask(&told, big, 32_768, false, short, IN)));
+        assert!(held(ask(&told, big, 65_536, false, short, IN)), "the one told last was another window");
+        assert!(held(ask(&told, second, 65_536, false, short, IN)), "and then another model");
+        assert_eq!(ask(&told, second, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
         // A load whose model fits is made at once, with the note on what its
         // server may grow to, which holds nothing.
-        assert!(held(ask(&told, four, 65_536, false, short, IN)));
-        let Asked::Made(Some(growth)) = ask(&told, four, 16_384, false, short, IN) else { panic!("the window that was named is made at once") };
+        assert!(held(ask(&told, big, 65_536, false, short, IN)));
+        let Asked::Made(Some(growth)) = ask(&told, big, 16_384, false, short, IN) else { panic!("the window that was named is made at once") };
         assert!(
-            growth.starts_with("Memory: Qwen3.5 4B with a context window of 16384 tokens takes about 3.2 GB when it is loaded, as measured, and its model server can grow by up to "),
+            growth.starts_with("Memory: Qwen3.8 27B with a context window of 16384 tokens takes about 16.2 GB when it is loaded, as measured, and its model server can grow by up to "),
             "{growth}"
         );
         assert!(!growth.contains(HELD), "{growth}");
         // It ends what was told of the other load, which is told again.
-        assert!(held(ask(&told, four, 65_536, false, short, IN)), "another load was made in between");
+        assert!(held(ask(&told, big, 65_536, false, short, IN)), "another load was made in between");
         // With the room, and without the kernel's figures: made, and nothing is said.
-        assert_eq!(ask(&told, four, 65_536, false, Some(MachineMemory { total: 64_000, free: 60_000, card: None }), IN), Asked::Made(None));
-        assert_eq!(ask(&told, four, 65_536, false, None, IN), Asked::Made(None));
+        assert_eq!(ask(&told, big, 65_536, false, Some(MachineMemory { total: 64_000, free: 60_000, card: None }), IN), Asked::Made(None));
+        assert_eq!(ask(&told, big, 65_536, false, None, IN), Asked::Made(None));
         // Every console asks the same one: told on one, made on another.
         let other = told.clone();
-        assert!(held(ask(&told, four, 65_536, false, short, IN)));
-        assert_eq!(ask(&other, four, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
+        assert!(held(ask(&told, big, 65_536, false, short, IN)));
+        assert_eq!(ask(&other, big, 65_536, false, short, IN), Asked::MadeWhenAskedAgain);
         // The brain's own is one.
         assert!(Arc::ptr_eq(&Told::shared().0, &Told::shared().clone().0));
     }
@@ -1512,12 +1511,12 @@ mod tests {
     #[test]
     fn an_ask_the_record_makes_already_is_no_load() {
         let (_root, env) = machine("asks-for-a-load");
-        let (four, nine) = (contract::by_id("qwen3.5-4b").unwrap(), contract::by_id("qwen3.5-9b").unwrap());
-        assert!(asks_for_a_load(&env, four, 65_536), "no record asks for it");
-        contract::write_settings(&env.settings, Some(&Wanted::new(four))).unwrap();
-        assert!(!asks_for_a_load(&env, four, 65_536), "asked already, and embrad has not said anything yet");
-        assert!(asks_for_a_load(&env, four, 32_768), "another window");
-        assert!(asks_for_a_load(&env, nine, 65_536), "another model");
+        let (first, second) = (contract::by_id("qwen3.8-27b").unwrap(), contract::by_id("qwen4-35b-a3b").unwrap());
+        assert!(asks_for_a_load(&env, first, 65_536), "no record asks for it");
+        contract::write_settings(&env.settings, Some(&Wanted::new(first))).unwrap();
+        assert!(!asks_for_a_load(&env, first, 65_536), "asked already, and embrad has not said anything yet");
+        assert!(asks_for_a_load(&env, first, 32_768), "another window");
+        assert!(asks_for_a_load(&env, second, 65_536), "another model");
         for (state, load) in [
             (ServiceState::Loading, false),
             (ServiceState::Ready, false),
@@ -1525,14 +1524,14 @@ mod tests {
             (ServiceState::Off, false),
             (ServiceState::Halted, true),
         ] {
-            contract::write_status(&env.status, &status(state, Some(Wanted::new(four)), "")).unwrap();
-            assert_eq!(asks_for_a_load(&env, four, 65_536), load, "{state:?}");
+            contract::write_status(&env.status, &status(state, Some(Wanted::new(first)), "")).unwrap();
+            assert_eq!(asks_for_a_load(&env, first, 65_536), load, "{state:?}");
         }
         // Halted on what was asked before: the record asks for another window now.
-        contract::write_settings(&env.settings, Some(&Wanted { context: 32_768, ..Wanted::new(four) })).unwrap();
-        assert!(!asks_for_a_load(&env, four, 32_768), "the halted server was another window's");
+        contract::write_settings(&env.settings, Some(&Wanted { context: 32_768, ..Wanted::new(first) })).unwrap();
+        assert!(!asks_for_a_load(&env, first, 32_768), "the halted server was another window's");
         std::fs::remove_file(&env.settings).unwrap();
-        assert!(asks_for_a_load(&env, four, 32_768), "the record was lost");
+        assert!(asks_for_a_load(&env, first, 32_768), "the record was lost");
     }
 
     /// An install brings both files, so a model that is not installed is
@@ -1540,7 +1539,7 @@ mod tests {
     #[test]
     fn a_model_is_counted_with_its_image_file_when_it_has_it_or_an_install_brings_it() {
         let (_root, env) = machine("memory-images");
-        let model = contract::by_id("qwen3.5-4b").unwrap();
+        let model = contract::by_id("qwen3.8-27b").unwrap();
         assert!(would_read_images(model, &env), "not installed: the install brings both");
         install(model, &env);
         assert!(!would_read_images(model, &env), "the model file alone");
@@ -1559,15 +1558,15 @@ mod tests {
             server_words(&env).unwrap()
         };
         assert_eq!(words(status(ServiceState::Off, None, "")), "off");
-        contract::write_settings(&env.settings, Some(&four())).unwrap();
-        assert_eq!(words(status(ServiceState::Off, None, "")), "embrad is about to start it for qwen3.5-4b");
-        assert_eq!(words(status(ServiceState::Ready, Some(nine()), "")), "embrad is about to start it for qwen3.5-4b");
-        assert_eq!(words(status(ServiceState::Loading, Some(four()), "")), "loading qwen3.5-4b, context window 65536");
+        contract::write_settings(&env.settings, Some(&q27())).unwrap();
+        assert_eq!(words(status(ServiceState::Off, None, "")), "embrad is about to start it for qwen3.8-27b");
+        assert_eq!(words(status(ServiceState::Ready, Some(q4()), "")), "embrad is about to start it for qwen3.8-27b");
+        assert_eq!(words(status(ServiceState::Loading, Some(q27()), "")), "loading qwen3.8-27b, context window 65536");
         assert_eq!(
-            words(status(ServiceState::Ready, Some(four()), "")),
+            words(status(ServiceState::Ready, Some(q27()), "")),
             "ready, context window 65536, reads text alone (its image file is not installed)"
         );
-        let mut seeing = status(ServiceState::Ready, Some(four()), "");
+        let mut seeing = status(ServiceState::Ready, Some(q27()), "");
         seeing.images = true;
         assert_eq!(words(seeing.clone()), "ready, context window 65536, reads images");
 
@@ -1581,20 +1580,20 @@ mod tests {
             (server_words(&env).unwrap(), server_words_with_backend(&env).unwrap())
         };
         assert_eq!(
-            named(ServiceState::Ready, Some(four()), true),
+            named(ServiceState::Ready, Some(q27()), true),
             ("ready, context window 65536, reads images".to_string(), "ready, context window 65536, reads images, processor backend armv8.2_2".to_string())
         );
         assert_eq!(
-            named(ServiceState::Ready, Some(four()), false).1,
+            named(ServiceState::Ready, Some(q27()), false).1,
             "ready, context window 65536, reads text alone (its image file is not installed), processor backend armv8.2_2"
         );
-        assert_eq!(named(ServiceState::Loading, Some(four()), false).1, "loading qwen3.5-4b, context window 65536, processor backend armv8.2_2");
+        assert_eq!(named(ServiceState::Loading, Some(q27()), false).1, "loading qwen3.8-27b, context window 65536, processor backend armv8.2_2");
         // A status about another model, and a state without a server: the
         // words say nothing of a backend.
-        assert_eq!(named(ServiceState::Ready, Some(nine()), true).1, "embrad is about to start it for qwen3.5-4b");
-        assert_eq!(named(ServiceState::Halted, Some(four()), false).1, "not loaded: the model server is halted");
-        assert_eq!(words(status(ServiceState::Unavailable, Some(four()), "qwen3.5-4b is not installed")), "not loaded: qwen3.5-4b is not installed");
-        assert_eq!(words(status(ServiceState::Halted, Some(four()), "")), "not loaded: the model server is halted");
+        assert_eq!(named(ServiceState::Ready, Some(q4()), true).1, "embrad is about to start it for qwen3.8-27b");
+        assert_eq!(named(ServiceState::Halted, Some(q27()), false).1, "not loaded: the model server is halted");
+        assert_eq!(words(status(ServiceState::Unavailable, Some(q27()), "qwen3.8-27b is not installed")), "not loaded: qwen3.8-27b is not installed");
+        assert_eq!(words(status(ServiceState::Halted, Some(q27()), "")), "not loaded: the model server is halted");
         assert_eq!(
             words(status(ServiceState::Disabled, None, "native models are switched off on the kernel line (embra.native=0)")),
             "native models are switched off on the kernel line (embra.native=0)"
@@ -1605,30 +1604,30 @@ mod tests {
     fn a_server_that_does_not_answer_is_starting_not_loaded_or_unknown_by_the_records() {
         let (_root, env) = machine("no-answer");
         // No status: the records say nothing.
-        assert_eq!(no_answer(&env, "qwen3.5-4b"), NoAnswer::Unknown);
-        contract::write_settings(&env.settings, Some(&four())).unwrap();
+        assert_eq!(no_answer(&env, "qwen3.8-27b"), NoAnswer::Unknown);
+        contract::write_settings(&env.settings, Some(&q27())).unwrap();
         for (said, expected) in [
             // embrad has not looked yet.
             (status(ServiceState::Off, None, ""), NoAnswer::Starting),
             // It started the server, which does not listen yet.
-            (status(ServiceState::Loading, Some(four()), ""), NoAnswer::Starting),
+            (status(ServiceState::Loading, Some(q27()), ""), NoAnswer::Starting),
             // It says the server answers, and it does not: the records do not say.
-            (status(ServiceState::Ready, Some(four()), ""), NoAnswer::Unknown),
+            (status(ServiceState::Ready, Some(q27()), ""), NoAnswer::Unknown),
             (
-                status(ServiceState::Halted, Some(four()), "the model server ended 3 times before it answered"),
+                status(ServiceState::Halted, Some(q27()), "the model server ended 3 times before it answered"),
                 NoAnswer::NotLoaded(Refusal { why: "the native model is not loaded: the model server ended 3 times before it answered".into(), see_native: true }),
             ),
         ] {
             contract::write_status(&env.status, &said).unwrap();
-            assert_eq!(no_answer(&env, "qwen3.5-4b"), expected, "{said:?}");
+            assert_eq!(no_answer(&env, "qwen3.8-27b"), expected, "{said:?}");
         }
         // The probe says the reason alone, since its notice names `/native`
         // itself; a request says the sentence that names it.
-        let NoAnswer::NotLoaded(refusal) = no_answer(&env, "qwen3.5-4b") else { panic!("halted") };
+        let NoAnswer::NotLoaded(refusal) = no_answer(&env, "qwen3.8-27b") else { panic!("halted") };
         assert_eq!(refusal.why, "the native model is not loaded: the model server ended 3 times before it answered");
         assert_eq!(refusal.sentence(), "the native model is not loaded: the model server ended 3 times before it answered. /native shows what the model server is doing");
         // A status nobody can read is no status.
         std::fs::write(&env.status, "state=asleep\n").unwrap();
-        assert_eq!(no_answer(&env, "qwen3.5-4b"), NoAnswer::Unknown);
+        assert_eq!(no_answer(&env, "qwen3.8-27b"), NoAnswer::Unknown);
     }
 }

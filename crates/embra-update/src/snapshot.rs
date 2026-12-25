@@ -912,7 +912,7 @@ mod tests {
         fake_entry(&roots, "2026-12-03_030222_manual", "manual", None, false);
         let with_a_backup = short(&roots);
         assert!(with_a_backup.ends_with("Deleting a backup (/backup delete <name>) makes room, and so does a larger disk: DATA takes the rest of its disk at the next boot"), "{with_a_backup}");
-        let model = crate::models::models_dir(&roots).join("qwen3.5-4b");
+        let model = crate::models::models_dir(&roots).join("qwen3.8-27b");
         fs::create_dir_all(&model).unwrap();
         assert!(!short(&roots).contains("/native remove"), "a model's empty directory holds nothing to remove");
         fs::write(model.join("model.gguf"), b"weights").unwrap();

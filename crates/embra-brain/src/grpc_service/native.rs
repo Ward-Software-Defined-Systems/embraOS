@@ -1049,12 +1049,12 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn four() -> &'static NativeModel {
-        by_id("qwen3.5-4b").unwrap()
+    fn q27() -> &'static NativeModel {
+        by_id("qwen3.8-27b").unwrap()
     }
 
-    fn nine() -> &'static NativeModel {
-        by_id("qwen3.5-9b").unwrap()
+    fn q4() -> &'static NativeModel {
+        by_id("qwen4-35b-a3b").unwrap()
     }
 
     /// The catalogue's model that comes with a policy on its use.
@@ -1130,26 +1130,27 @@ mod tests {
     #[tokio::test]
     async fn the_selector_offers_the_whole_catalogue_with_the_model_kept_loaded_first() {
         let (_root, env) = machine("pick-selector");
-        install(four(), &env);
+        install(q27(), &env);
         let oc = config_of("anthropic", serde_json::json!({})).openai_compat;
-        let (prompt, state) = native_model_selection(Some("qwen3.5-9b"), &oc, hands(&env));
+        let (prompt, state) = native_model_selection(Some("qwen4-35b-a3b"), &oc, hands(&env));
         assert_eq!(prompt.field_type, SetupFieldType::Selector as i32);
-        assert_eq!(prompt.options, ["qwen3.5-9b", "qwen3.5-4b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"], "the model kept loaded first");
-        assert_eq!(prompt.default_value, "qwen3.5-9b");
-        // Each model with what it takes when it is loaded: the 4B as it
-        // stands here, without its image file; the 9B as an install brings it.
+        assert_eq!(prompt.options, ["qwen4-35b-a3b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"], "the model kept loaded first");
+        assert_eq!(prompt.default_value, "qwen4-35b-a3b");
+        // Each model with what it takes when it is loaded: the 27B as it
+        // stands here, without its image file; the others as an install
+        // brings them.
         assert_eq!(
             prompt.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 4.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded."
+            "Select a native model (experimental). qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): installed, about 19.2 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded."
         );
         // The machine's memory beside them, when the kernel says it; and a
         // window stored for a model is the one its figure is for.
         native_model::test_support::memory(&env, 12_900, 11_800);
-        let narrowed = config_of("anthropic", serde_json::json!({"native_context_by_model": {"qwen3.5-4b": 32768}})).openai_compat;
+        let narrowed = config_of("anthropic", serde_json::json!({"native_context_by_model": {"qwen3.8-27b": 32768}})).openai_compat;
         let (with_machine, _) = native_model_selection(None, &narrowed, hands(&env));
         assert_eq!(
             with_machine.prompt,
-            "Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed, about 3.7 GB of memory when loaded; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first, about 7.8 GB of memory when loaded; qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): not installed, downloaded first, about 20.0 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
+            "Select a native model (experimental). qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): installed, about 17.2 GB of memory when loaded; qwen3.8-27b-bf16 is Qwen3.8 27B BF16 (BF16, 52125 MB): not installed, downloaded first, about 52.9 GB of memory when loaded; inkling-2-mini is Inkling 2 Mini (Q4_K_M, 16668 MB, with its maker's Model Acceptable Use Policy): not installed, downloaded first, about 19.1 GB of memory when loaded; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first, about 22.7 GB of memory when loaded; bonsai-2.5-27b is Ternary Bonsai 2.5 27B (Q2_0, 7545 MB): not installed, downloaded first, about 11.7 GB of memory when loaded; muse-glimmer-1.5-30b is Muse Glimmer 1.5 30B (Q4_K, 14959 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 16.6 GB of memory when loaded; muse-glimmer-1.5-30b-bf16 is Muse Glimmer 1.5 30B BF16 (BF16, 53143 MB, with its maker's Muse Glimmer Usage Policy): not installed, downloaded first, about 54.1 GB of memory when loaded. This machine has 12.6 GB of memory, 11.5 GB of it free for a model now."
         );
         std::fs::remove_dir_all(&env.proc).unwrap();
         assert!(matches!(state.preset, OpenAiCompatPreset::Native) && state.model_only && state.native.is_some());
@@ -1157,7 +1158,7 @@ mod tests {
 
         // None kept loaded: the catalogue's own order.
         let (prompt, _) = native_model_selection(None, &oc, hands(&env));
-        assert_eq!(prompt.options, ["qwen3.5-4b", "qwen3.5-9b", "qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"]);
+        assert_eq!(prompt.options, ["qwen3.8-27b", "qwen3.8-27b-bf16", "inkling-2-mini", "qwen4-35b-a3b", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"]);
         // Every model of the catalogue is offered, and each is a name `/model` takes.
         for model in &contract::CATALOGUE {
             assert!(prompt.options.iter().any(|id| id == model.id), "{}", model.id);
@@ -1165,16 +1166,16 @@ mod tests {
             assert_eq!(native_model_choice(&model.id.to_uppercase()).map(|m| m.id), Ok(model.id));
         }
         assert_eq!(
-            native_model_choice("qwen3.5-27b").unwrap_err(),
-            "'qwen3.5-27b' is not a native model. The catalogue (experimental): qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /model alone picks from the list."
+            native_model_choice("qwen3.8-9b").unwrap_err(),
+            "'qwen3.8-9b' is not a native model. The catalogue (experimental): qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16. /model alone picks from the list."
         );
 
         // A download that stopped, and a file nobody checked.
-        std::fs::create_dir_all(nine().dir(&env.models)).unwrap();
-        std::fs::File::create(nine().partial_path(&env.models)).unwrap().set_len(1024 * 1024 * 1024).unwrap();
-        assert_eq!(native_model::file_words(nine(), &env), "1024 of 5561 MB downloaded, the rest is downloaded first");
-        std::fs::remove_file(four().verified_path(&env.models)).unwrap();
-        assert!(native_model::file_words(four(), &env).starts_with("its file is checked first ("), "{}", native_model::file_words(four(), &env));
+        std::fs::create_dir_all(q4().dir(&env.models)).unwrap();
+        std::fs::File::create(q4().partial_path(&env.models)).unwrap().set_len(1024 * 1024 * 1024).unwrap();
+        assert_eq!(native_model::file_words(q4(), &env), "1024 of 34406 MB downloaded, the rest is downloaded first");
+        std::fs::remove_file(q27().verified_path(&env.models)).unwrap();
+        assert!(native_model::file_words(q27(), &env).starts_with("its file is checked first ("), "{}", native_model::file_words(q27(), &env));
     }
 
     /// A model whose file is installed is asked for at once: the stored
@@ -1183,33 +1184,33 @@ mod tests {
     #[tokio::test]
     async fn a_pick_of_an_installed_model_is_loaded_now() {
         let (_root, env) = machine("pick-installed");
-        install(four(), &env);
+        install(q27(), &env);
         // Another provider leads the session.
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
         let (tx, mut rx) = mpsc::channel(16);
-        pick_native_model(four(), None, &tx, &db, &hands(&env)).await;
-        assert_eq!(told(&mut rx).await, "qwen3.5-4b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"]);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
+        pick_native_model(q27(), None, &tx, &db, &hands(&env)).await;
+        assert_eq!(told(&mut rx).await, "qwen3.8-27b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"]);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q27()))));
         assert!(rx.try_recv().is_err(), "the status bar is another provider's");
 
         // A native model leads it: the next message uses the pick, and the status bar says so.
-        install(nine(), &env);
-        let db_server = config_db("native", "qwen3.5-4b").await;
+        install(q4(), &env);
+        let db_server = config_db("native", "qwen3.8-27b").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
-        pick_native_model(nine(), None, &tx, &db, &hands(&env)).await;
-        assert_eq!(told(&mut rx).await, "Native model set to qwen3.5-9b (experimental). embrad loads it within seconds, and your next message waits for it.");
-        assert_eq!(told(&mut rx).await, "[status] Operational — Name: Embra — Session: <none> — TZ: Etc/UTC — Brain: qwen3.5-9b");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-9b"]);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(nine()))));
+        pick_native_model(q4(), None, &tx, &db, &hands(&env)).await;
+        assert_eq!(told(&mut rx).await, "Native model set to qwen4-35b-a3b (experimental). embrad loads it within seconds, and your next message waits for it.");
+        assert_eq!(told(&mut rx).await, "[status] Operational — Name: Embra — Session: <none> — TZ: Etc/UTC — Brain: qwen4-35b-a3b");
+        assert_eq!(saved_models(&db_server).await, ["qwen4-35b-a3b"]);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q4()))));
 
         // The model it has already: nothing is saved, and a record that was lost is written again.
         std::fs::remove_file(&env.settings).unwrap();
-        pick_native_model(four(), None, &tx, &db, &hands(&env)).await;
-        assert_eq!(told(&mut rx).await, "qwen3.5-4b is the native model already.");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-9b"], "no second save");
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
+        pick_native_model(q27(), None, &tx, &db, &hands(&env)).await;
+        assert_eq!(told(&mut rx).await, "qwen3.8-27b is the native model already.");
+        assert_eq!(saved_models(&db_server).await, ["qwen4-35b-a3b"], "no second save");
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q27()))));
     }
 
     /// What a console was told last, and how: the kind and the words.
@@ -1228,17 +1229,17 @@ mod tests {
     #[tokio::test]
     async fn a_load_whose_server_may_outgrow_the_machine_is_made_with_a_warning() {
         let (_root, env) = machine("pick-memory");
-        install(four(), &env);
+        install(q27(), &env);
         let (tx, mut rx) = mpsc::channel(16);
-        // 8 GB: the 4B fits at its load (4.7 GB of 7.1 free) and may outgrow it.
-        native_model::test_support::memory(&env, 7_700, 7_300);
+        // 31 GB: the 27B fits at its load (19.2 GB of 29.3 free) and may outgrow it.
+        native_model::test_support::memory(&env, 31_900, 30_000);
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
-        pick_native_model(four(), None, &tx, &db, &hands(&env)).await;
+        pick_native_model(q27(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(heard(&mut rx).0, SystemMessageType::Info as i32);
-        assert_eq!(heard(&mut rx), (SystemMessageType::Warning as i32, "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and its model server can grow by up to 5.3 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 7.1 GB free for it (7.5 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>).".to_string()));
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"], "it is asked for at once");
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
+        assert_eq!(heard(&mut rx), (SystemMessageType::Warning as i32, "Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 19.2 GB when it is loaded, as measured, and its model server can grow by up to 13.6 GB as a session goes on: it keeps what it read of earlier prompts. For both this machine has 29.3 GB free for it (31.2 GB in all). When memory runs short the answers come slowly, or the kernel ends the model server and embrad starts it again. /native off and /native use free what it kept. A smaller window lowers both figures (/native context <tokens>).".to_string()));
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"], "it is asked for at once");
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q27()))));
         assert!(rx.try_recv().is_err());
 
         // A machine with the room, and one whose memory the kernel does not say: the sentence alone.
@@ -1248,7 +1249,7 @@ mod tests {
                 false => std::fs::remove_dir_all(&env.proc).unwrap(),
             }
             let db_server = config_db("anthropic", "").await;
-            pick_native_model(four(), None, &tx, &Arc::new(WardsonDbClient::from_url(&db_server.uri())), &hands(&env)).await;
+            pick_native_model(q27(), None, &tx, &Arc::new(WardsonDbClient::from_url(&db_server.uri())), &hands(&env)).await;
             assert_eq!(heard(&mut rx).0, SystemMessageType::Info as i32);
             assert!(rx.try_recv().is_err(), "nothing of memory: roomy {roomy}");
         }
@@ -1265,21 +1266,21 @@ mod tests {
         const INFO: i32 = SystemMessageType::Info as i32;
         const WARNING: i32 = SystemMessageType::Warning as i32;
         let (root, mut env) = machine("use-held");
-        install(four(), &env);
+        install(q27(), &env);
         env.updater = stand_in(&root, "echo \"$2: installed and verified\"");
-        // 4 GB: what the 4B takes at its default window is more than is free.
-        native_model::test_support::memory(&env, 3_900, 3_400);
+        // 19 GB: what the 27B takes at its default window is more than is free.
+        native_model::test_support::memory(&env, 19_900, 17_000);
         let hands = hands(&env);
         let (tx, mut rx) = mpsc::channel(16);
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
 
-        handle_native_command("use qwen3.5-4b", &tx, &db, &hands).await;
+        handle_native_command("use qwen3.8-27b", &tx, &db, &hands).await;
         assert_eq!(
             heard(&mut rx),
             (
                 WARNING,
-                "Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens: with 16384 tokens about 3.2 GB (/native use qwen3.5-4b 16384). Nothing was changed. Ask once more to load it all the same."
+                "Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 19.2 GB when it is loaded, as measured, and this machine has 16.6 GB free for it (19.4 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 64 MB for every 1,024 tokens: with 16384 tokens about 16.2 GB (/native use qwen3.8-27b 16384). Nothing was changed. Ask once more to load it all the same."
                     .to_string()
             )
         );
@@ -1290,46 +1291,46 @@ mod tests {
         handle_native_command("", &tx, &db, &hands).await;
         assert_eq!(heard(&mut rx).0, INFO);
         // The same once more: made, and nothing more is said of memory.
-        handle_native_command("use qwen3.5-4b", &tx, &db, &hands).await;
+        handle_native_command("use qwen3.8-27b", &tx, &db, &hands).await;
         assert_eq!(
             heard(&mut rx),
-            (INFO, "qwen3.5-4b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.".to_string())
+            (INFO, "qwen3.8-27b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.".to_string())
         );
         assert!(rx.try_recv().is_err(), "it was told the first time");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"]);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"]);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q27()))));
 
         // A window with the model: the one the note named fits at its load, and is made at once.
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
-        handle_native_command("use qwen3.5-4b 16384", &tx, &db, &hands).await;
+        handle_native_command("use qwen3.8-27b 16384", &tx, &db, &hands).await;
         assert_eq!(
             heard(&mut rx),
             (
                 INFO,
-                "qwen3.5-4b is asked for with a context window of 16384 tokens (experimental): embrad loads it within seconds. Switch to it with /provider native when ready."
+                "qwen3.8-27b is asked for with a context window of 16384 tokens (experimental): embrad loads it within seconds. Switch to it with /provider native when ready."
                     .to_string()
             )
         );
         let (kind, grows) = heard(&mut rx);
         assert_eq!(kind, WARNING);
         assert!(
-            grows.starts_with("Memory: Qwen3.5 4B with a context window of 16384 tokens takes about 3.2 GB when it is loaded, as measured, and its model server can grow by up to ")
+            grows.starts_with("Memory: Qwen3.8 27B with a context window of 16384 tokens takes about 16.2 GB when it is loaded, as measured, and its model server can grow by up to ")
                 && !grows.contains(native_model::HELD),
             "{grows}"
         );
         let with_window = saved(&db_server).await;
         assert_eq!(with_window.len(), 1);
-        assert_eq!((&with_window[0]["native_model"], &with_window[0]["native_context_by_model"]["qwen3.5-4b"]), (&serde_json::json!("qwen3.5-4b"), &serde_json::json!(16384)));
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 16_384, ..Wanted::new(four()) })));
+        assert_eq!((&with_window[0]["native_model"], &with_window[0]["native_context_by_model"]["qwen3.8-27b"]), (&serde_json::json!("qwen3.8-27b"), &serde_json::json!(16384)));
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 16_384, ..Wanted::new(q27()) })));
         // A window the model does not take.
-        handle_native_command("use qwen3.5-4b 12", &tx, &db, &hands).await;
-        assert_eq!(heard(&mut rx).1, "12 is not a context window for Qwen3.5 4B: 1024 to 262144 tokens. Nothing was changed.");
+        handle_native_command("use qwen3.8-27b 12", &tx, &db, &hands).await;
+        assert_eq!(heard(&mut rx).1, "12 is not a context window for Qwen3.8 27B: 1024 to 262144 tokens. Nothing was changed.");
         assert_eq!(saved(&db_server).await.len(), 1);
 
         // A larger window for the model kept loaded is a load as well. The
         // window it has now is the one that fits, and is not named as another.
-        let narrowed = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b", "native_context_by_model": {"qwen3.5-4b": 16384}}));
+        let narrowed = config_of("anthropic", serde_json::json!({"native_model": "qwen3.8-27b", "native_context_by_model": {"qwen3.8-27b": 16384}}));
         let server = db_with(&narrowed).await;
         let db = Arc::new(WardsonDbClient::from_url(&server.uri()));
         handle_native_command("context 32768", &tx, &db, &hands).await;
@@ -1337,65 +1338,65 @@ mod tests {
             heard(&mut rx),
             (
                 WARNING,
-                "Memory: Qwen3.5 4B with a context window of 32768 tokens takes about 3.7 GB when it is loaded, as measured, and this machine has 3.3 GB free for it (3.8 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 32 MB for every 1,024 tokens (/native context <tokens>). Nothing was changed. Ask once more to load it all the same."
+                "Memory: Qwen3.8 27B with a context window of 32768 tokens takes about 17.2 GB when it is loaded, as measured, and this machine has 16.6 GB free for it (19.4 GB in all). Without the room the whole machine can stall while the model loads, its answers come very slowly, or the kernel ends the model server. A smaller window takes less, about 64 MB for every 1,024 tokens (/native context <tokens>). Nothing was changed. Ask once more to load it all the same."
                     .to_string()
             )
         );
         assert!(rx.try_recv().is_err() && saved(&server).await.is_empty());
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 16_384, ..Wanted::new(four()) })), "the window is as it was");
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 16_384, ..Wanted::new(q27()) })), "the window is as it was");
         // The same window asked for with the model is the same ask: made, with the window's own sentence.
-        handle_native_command("use qwen3.5-4b 32768", &tx, &db, &hands).await;
+        handle_native_command("use qwen3.8-27b 32768", &tx, &db, &hands).await;
         assert_eq!(
             heard(&mut rx),
             (
                 INFO,
-                "qwen3.5-4b gets a context window of 32768 tokens (experimental): embrad ends the model server and loads the model again within seconds. A turn in flight on it is cut, and /continue sends its last call again."
+                "qwen3.8-27b gets a context window of 32768 tokens (experimental): embrad ends the model server and loads the model again within seconds. A turn in flight on it is cut, and /continue sends its last call again."
                     .to_string()
             )
         );
         assert!(rx.try_recv().is_err(), "it was told the first time");
-        assert_eq!(saved(&server).await[0]["native_context_by_model"]["qwen3.5-4b"], 32768);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 32_768, ..Wanted::new(four()) })));
+        assert_eq!(saved(&server).await[0]["native_context_by_model"]["qwen3.8-27b"], 32768);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 32_768, ..Wanted::new(q27()) })));
 
         // A smaller window takes less than what is kept loaded now: set at
         // once, and told that it is still more than is free, without the wait.
-        let at_default = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b"}));
+        let at_default = config_of("anthropic", serde_json::json!({"native_model": "qwen3.8-27b"}));
         let server = db_with(&at_default).await;
         let db = Arc::new(WardsonDbClient::from_url(&server.uri()));
         handle_native_command("context 32768", &tx, &db, &hands).await;
-        assert!(heard(&mut rx).1.starts_with("qwen3.5-4b gets a context window of 32768 tokens (experimental): "));
+        assert!(heard(&mut rx).1.starts_with("qwen3.8-27b gets a context window of 32768 tokens (experimental): "));
         let (kind, still_short) = heard(&mut rx);
         assert_eq!(kind, WARNING);
         assert!(
-            still_short.ends_with("A smaller window takes less, about 32 MB for every 1,024 tokens: with 16384 tokens about 3.2 GB (/native use qwen3.5-4b 16384)."),
+            still_short.ends_with("A smaller window takes less, about 64 MB for every 1,024 tokens: with 16384 tokens about 16.2 GB (/native use qwen3.8-27b 16384)."),
             "{still_short}"
         );
         assert_eq!(saved(&server).await.len(), 1, "set at once");
 
         // An ask the record makes already loads nothing and waits for nothing.
-        contract::write_settings(&env.settings, Some(&Wanted::new(four()))).unwrap();
-        handle_native_command("use qwen3.5-4b", &tx, &db, &hands).await;
-        assert_eq!(heard(&mut rx), (INFO, "qwen3.5-4b is asked for already. Switch to it with /provider native when ready.".to_string()));
+        contract::write_settings(&env.settings, Some(&Wanted::new(q27()))).unwrap();
+        handle_native_command("use qwen3.8-27b", &tx, &db, &hands).await;
+        assert_eq!(heard(&mut rx), (INFO, "qwen3.8-27b is asked for already. Switch to it with /provider native when ready.".to_string()));
         let (kind, as_always) = heard(&mut rx);
         assert_eq!(kind, WARNING);
-        assert!(as_always.starts_with("Memory: Qwen3.5 4B with a context window of 65536 tokens takes about 4.7 GB ") && !as_always.contains(native_model::HELD), "{as_always}");
+        assert!(as_always.starts_with("Memory: Qwen3.8 27B with a context window of 65536 tokens takes about 19.2 GB ") && !as_always.contains(native_model::HELD), "{as_always}");
         assert!(rx.try_recv().is_err());
 
         // A model that is installed first is asked for twice before anything is downloaded.
-        handle_native_command("use qwen3.5-9b", &tx, &db, &hands).await;
+        handle_native_command("use qwen4-35b-a3b", &tx, &db, &hands).await;
         let (kind, before_install) = heard(&mut rx);
         assert_eq!(kind, WARNING);
         assert!(
             before_install.ends_with(
-                "No window makes it fit this machine: with the smallest, 1024 tokens, it takes about 5.8 GB. Nothing was changed. Ask once more to load it all the same."
+                "No window makes it fit this machine: with the smallest, 1024 tokens, it takes about 21.2 GB. Nothing was changed. Ask once more to load it all the same."
             ),
             "{before_install}"
         );
         assert!(rx.try_recv().is_err() && hands.jobs.running().is_none(), "no install began");
-        handle_native_command("use qwen3.5-9b", &tx, &db, &hands).await;
-        assert!(told(&mut rx).await.starts_with("qwen3.5-9b is not ready on this machine: "));
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: installed and verified");
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
+        handle_native_command("use qwen4-35b-a3b", &tx, &db, &hands).await;
+        assert!(told(&mut rx).await.starts_with("qwen4-35b-a3b is not ready on this machine: "));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: installed and verified");
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b is asked for (experimental): embrad loads it within seconds. Switch to it with /provider native when ready.");
     }
 
     /// A model whose file is not on the machine is installed first: the
@@ -1408,38 +1409,38 @@ mod tests {
         env.updater = stand_in(
             &root,
             &format!(
-                "echo \"$2: downloading its file\"\necho \"$2: received 270 of 5561 MB (5%)\"\nuntil [ -e '{}' ]; do sleep 0.02; done\necho \"$2: installed and verified\"",
+                "echo \"$2: downloading its file\"\necho \"$2: received 1720 of 34406 MB (5%)\"\nuntil [ -e '{}' ]; do sleep 0.02; done\necho \"$2: installed and verified\"",
                 gate.display()
             ),
         );
-        let db_server = config_db("native", "qwen3.5-4b").await;
+        let db_server = config_db("native", "qwen3.8-27b").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
         let hands = hands(&env);
         let (tx, mut rx) = mpsc::channel(16);
-        pick_native_model(nine(), None, &tx, &db, &hands).await;
+        pick_native_model(q4(), None, &tx, &db, &hands).await;
         assert_eq!(
             told(&mut rx).await,
-            "qwen3.5-9b is not ready on this machine: its files (5561 MB, and 875 MB to read images) are installed and checked first, and the lines below follow the updater. The session stays usable; the model is loaded when the job is done."
+            "qwen4-35b-a3b is not ready on this machine: its files (34406 MB, and 857 MB to read images) are installed and checked first, and the lines below follow the updater. The session stays usable; the model is loaded when the job is done."
         );
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: downloading its file");
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: downloading its file");
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
         assert!(saved_models(&db_server).await.is_empty(), "the model in use stays until the file is there");
         assert_eq!(contract::read_settings(&env.settings), Ok(None));
 
         // A second pick while it runs: one job at a time, and how far that one is.
         let (other, mut other_rx) = mpsc::channel(4);
-        pick_native_model(nine(), None, &other, &db, &hands).await;
+        pick_native_model(q4(), None, &other, &db, &hands).await;
         assert_eq!(
             told(&mut other_rx).await,
-            "qwen3.5-9b was not installed: the download of qwen3.5-9b runs (qwen3.5-9b: received 270 of 5561 MB (5%)), and one job runs at a time. Pick again when it is done."
+            "qwen4-35b-a3b was not installed: the download of qwen4-35b-a3b runs (qwen4-35b-a3b: received 1720 of 34406 MB (5%)), and one job runs at a time. Pick again when it is done."
         );
 
         std::fs::write(&gate, "").unwrap();
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: installed and verified");
-        assert_eq!(told(&mut rx).await, "Native model set to qwen3.5-9b (experimental). embrad loads it within seconds, and your next message waits for it.");
-        assert_eq!(told(&mut rx).await, "[status] Operational — Name: Embra — Session: <none> — TZ: Etc/UTC — Brain: qwen3.5-9b");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-9b"]);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(nine()))));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: installed and verified");
+        assert_eq!(told(&mut rx).await, "Native model set to qwen4-35b-a3b (experimental). embrad loads it within seconds, and your next message waits for it.");
+        assert_eq!(told(&mut rx).await, "[status] Operational — Name: Embra — Session: <none> — TZ: Etc/UTC — Brain: qwen4-35b-a3b");
+        assert_eq!(saved_models(&db_server).await, ["qwen4-35b-a3b"]);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q4()))));
     }
 
     /// The console that picked may be gone when the download ends: the
@@ -1454,7 +1455,7 @@ mod tests {
         let hands = hands(&env);
         let (tx, rx) = mpsc::channel(16);
         drop(rx);
-        pick_native_model(four(), None, &tx, &db, &hands).await;
+        pick_native_model(q27(), None, &tx, &db, &hands).await;
         // Nobody is told; the end is found in the brain's jobs, as a console that asks would.
         let mut follow = hands.jobs.follow();
         if let Some(events) = &mut follow {
@@ -1467,30 +1468,30 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(120), saved).await.expect("the model is asked for");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"]);
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"]);
 
         // The source did not have the file: nothing is changed.
         env.updater = stand_in(&root, "echo 'the source answered 404 for the file' >&2; exit 1");
         let failing = NativeHands { env: env.clone(), ..hands.clone() };
         let (tx, mut rx) = mpsc::channel(16);
-        pick_native_model(nine(), None, &tx, &db, &failing).await;
-        assert!(told(&mut rx).await.starts_with("qwen3.5-9b is not ready on this machine:"));
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b was not installed: the source answered 404 for the file. The model in use is unchanged.");
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"], "no save for the model that did not come");
+        pick_native_model(q4(), None, &tx, &db, &failing).await;
+        assert!(told(&mut rx).await.starts_with("qwen4-35b-a3b is not ready on this machine:"));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b was not installed: the source answered 404 for the file. The model in use is unchanged.");
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"], "no save for the model that did not come");
 
         // The operator stopped it.
         let pid_file = root.join("pid");
-        env.updater = stand_in(&root, &format!("echo $$ > '{}'\necho \"$2: received 270 of 5561 MB (5%)\"\nwhile :; do sleep 0.02; done", pid_file.display()));
+        env.updater = stand_in(&root, &format!("echo $$ > '{}'\necho \"$2: received 1720 of 34406 MB (5%)\"\nwhile :; do sleep 0.02; done", pid_file.display()));
         let stopping = NativeHands { env: env.clone(), ..hands.clone() };
-        pick_native_model(nine(), None, &tx, &db, &stopping).await;
-        assert!(told(&mut rx).await.starts_with("qwen3.5-9b is not ready on this machine:"));
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
+        pick_native_model(q4(), None, &tx, &db, &stopping).await;
+        assert!(told(&mut rx).await.starts_with("qwen4-35b-a3b is not ready on this machine:"));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
         assert!(stopping.jobs.stop().is_some());
         assert_eq!(
             told(&mut rx).await,
-            "The install of qwen3.5-9b was stopped. What arrived is kept, and the next pick goes on from it. The model in use is unchanged."
+            "The install of qwen4-35b-a3b was stopped. What arrived is kept, and the next pick goes on from it. The model in use is unchanged."
         );
-        assert_eq!(saved_models(&db_server).await, ["qwen3.5-4b"]);
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"]);
     }
 
     /// A model that had to be downloaded first is asked for between turns:
@@ -1520,31 +1521,33 @@ mod tests {
         assert_eq!((changed, kind), (false, SystemMessageType::Error));
         assert_eq!(said, "No native model is chosen. /native lists the models, and /native use <model> loads one (experimental).");
 
-        oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
+        // A name the catalogue does not have is shaped as the first family
+        // was, which has a switch and no levels.
+        oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
         let thinking = |oc: &config::OpenAiCompatConfig| crate::provider::openai_compat::native::thinks(contract::Family::Qwen35, oc.effort_for_preset(OpenAiCompatPreset::Native));
         assert!(thinking(&oc), "on by default");
         let (changed, said, kind) = apply_native_effort("", &mut oc);
         assert_eq!((changed, kind), (false, SystemMessageType::Info));
         assert_eq!(
             said,
-            "Thinking is on (the default) for qwen3.5-4b. A native model has no levels (experimental): /effort off answers without thinking first, /effort on thinks first. A change takes effect on your next message."
+            "Thinking is on (the default) for not-of-the-catalogue. A native model has no levels (experimental): /effort off answers without thinking first, /effort on thinks first. A change takes effect on your next message."
         );
 
         for off in ["off", "OFF", "low", " low "] {
             oc.set_effort(OpenAiCompatPreset::Native, None);
             let (changed, said, kind) = apply_native_effort(off, &mut oc);
             assert_eq!((changed, kind), (true, SystemMessageType::Info), "{off}");
-            assert_eq!(said, "Thinking is off for qwen3.5-4b: it answers without thinking first. /effort on brings it back. Takes effect on your next message.");
+            assert_eq!(said, "Thinking is off for not-of-the-catalogue: it answers without thinking first. /effort on brings it back. Takes effect on your next message.");
             assert!(!thinking(&oc), "{off}");
-            assert_eq!(oc.native_effort_by_model.get("qwen3.5-4b").map(String::as_str), Some("low"), "stored as the level");
+            assert_eq!(oc.native_effort_by_model.get("not-of-the-catalogue").map(String::as_str), Some("low"), "stored as the level");
         }
-        assert!(apply_native_effort("", &mut oc).1.starts_with("Thinking is off for qwen3.5-4b. "));
+        assert!(apply_native_effort("", &mut oc).1.starts_with("Thinking is off for not-of-the-catalogue. "));
 
         for on in ["on", "reset"] {
             oc.set_effort(OpenAiCompatPreset::Native, Some("low".into()));
             let (changed, said, _) = apply_native_effort(on, &mut oc);
             assert!(changed && thinking(&oc), "{on}");
-            assert_eq!(said, "Thinking is on for qwen3.5-4b (the default). Takes effect on your next message.");
+            assert_eq!(said, "Thinking is on for not-of-the-catalogue (the default). Takes effect on your next message.");
             assert!(oc.native_effort_by_model.is_empty(), "nothing is stored for the default");
         }
         for level in ["medium", "high", "xhigh", "max"] {
@@ -1560,9 +1563,9 @@ mod tests {
 
         // The level is the model's own: the other model thinks, and the first keeps its.
         oc.set_effort(OpenAiCompatPreset::Native, Some("low".into()));
-        oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-9b");
+        oc.set_model(OpenAiCompatPreset::Native, "qwen3.8-27b");
         assert!(thinking(&oc));
-        oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
+        oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
         assert!(!thinking(&oc));
     }
 
@@ -1598,7 +1601,7 @@ mod tests {
         assert!(said("", &mut oc).ends_with("A change takes effect on your next message, which then reads the conversation again."));
         assert!(said("xhigh", &mut oc).ends_with(&format!("at xhigh. {READS_CONVERSATION}")));
         assert!(said("max", &mut oc).ends_with(&format!("at max. {plain}")), "its template writes max as xhigh");
-        oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
+        oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
         assert!(said("", &mut oc).ends_with("/effort on thinks first. A change takes effect on your next message."));
         assert!(said("off", &mut oc).ends_with(&format!("/effort on brings it back. {plain}")), "a switch at the prompt's end");
     }
@@ -1647,12 +1650,13 @@ mod tests {
         let (changed, said, kind) = run("sometimes", &mut oc);
         assert_eq!((changed, kind), (false, SystemMessageType::Error));
         assert!(said.starts_with("'sometimes' is not on, off or a level. "), "{said}");
-        // The command finds the family by the model the configuration names.
+        // The command finds the family by the model the configuration names;
+        // a name the catalogue does not have is the first family's, with no levels.
         let (changed, said, _) = apply_native_effort("medium", &mut oc);
         assert!(changed && said == format!("Thinking is on for qwen3.8-27b at medium. {READS_PROMPT}"), "{said}");
-        oc.set_model(OpenAiCompatPreset::Native, "qwen3.5-4b");
+        oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
         let (_, said, _) = apply_native_effort("medium", &mut oc);
-        assert!(said.starts_with("Thinking is on for qwen3.5-4b. A native model has no levels (experimental)"), "{said}");
+        assert!(said.starts_with("Thinking is on for not-of-the-catalogue. A native model has no levels (experimental)"), "{said}");
     }
 
     /// The fourth family's levels are its own three, `high` the one it takes
@@ -1805,32 +1809,32 @@ mod tests {
         }
         assert_eq!(parse_native("help"), machine(M::Help));
         assert_eq!(parse_native("import"), machine(M::Import));
-        assert_eq!(parse_native("import qwen3.5-4b"), NativeAction::Refused("/native import takes nothing after it. /native help shows the forms.".into()));
-        assert_eq!(parse_native("install qwen3.5-4b"), machine(M::Install(four())));
+        assert_eq!(parse_native("import qwen3.8-27b"), NativeAction::Refused("/native import takes nothing after it. /native help shows the forms.".into()));
+        assert_eq!(parse_native("install qwen3.8-27b"), machine(M::Install(q27())));
         assert_eq!(parse_native("terms"), machine(M::Terms(None)));
         assert_eq!(parse_native("Terms INKLING-2-MINI"), machine(M::Terms(Some(inkling()))));
         assert_eq!(parse_native("accept inkling-2-mini"), machine(M::Accept(inkling())));
-        assert_eq!(parse_native("remove QWEN3.5-9B"), machine(M::Remove(nine())));
+        assert_eq!(parse_native("remove QWEN4-35B-A3B"), machine(M::Remove(q4())));
         assert_eq!(parse_native("cancel"), machine(M::Cancel));
-        assert_eq!(parse_native("use qwen3.5-9b"), stored(S::Use(nine(), None)));
-        assert_eq!(parse_native("use qwen3.5-9b 32768"), stored(S::Use(nine(), Some(32_768))));
-        assert_eq!(parse_native("USE Qwen3.5-9B 16,384"), stored(S::Use(nine(), Some(16_384))));
+        assert_eq!(parse_native("use qwen4-35b-a3b"), stored(S::Use(q4(), None)));
+        assert_eq!(parse_native("use qwen4-35b-a3b 32768"), stored(S::Use(q4(), Some(32_768))));
+        assert_eq!(parse_native("USE Qwen4-35B-A3B 16,384"), stored(S::Use(q4(), Some(16_384))));
         assert_eq!(parse_native("off"), stored(S::Off));
         assert_eq!(parse_native("context"), stored(S::Context(ContextAction::Show)));
         assert_eq!(parse_native("context 32768"), stored(S::Context(ContextAction::Set(32_768))));
         assert_eq!(parse_native("context 65,536"), stored(S::Context(ContextAction::Set(65_536))));
         assert_eq!(parse_native("Context Reset"), stored(S::Context(ContextAction::Reset)));
         for (bad, why) in [
-            ("install", "/native install takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("use", "/native use takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("use qwen3.5-4b qwen3.5-9b", "'qwen3.5-9b' is not a number of tokens."),
-            ("use qwen3.5-27b 4096", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("use qwen3.5-4b 4096 now", "/native use takes one model and, after it, one number of tokens."),
-            ("remove qwen3.5-27b", "'qwen3.5-27b' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("accept", "/native accept takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("accept all", "'all' is not a native model; the catalogue: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
-            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.5-4b, qwen3.5-9b, qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("install", "/native install takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("use", "/native use takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("use qwen3.8-27b qwen4-35b-a3b", "'qwen4-35b-a3b' is not a number of tokens."),
+            ("use qwen3.8-9b 4096", "'qwen3.8-9b' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("use 4096", "'4096' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("use qwen3.8-27b 4096 now", "/native use takes one model and, after it, one number of tokens."),
+            ("remove qwen3.8-9b", "'qwen3.8-9b' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("accept", "/native accept takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("accept all", "'all' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("terms inkling-2-mini now", "/native terms takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("off now", "/native off takes nothing after it."),
             ("list all", "/native list takes nothing after it."),
             ("context many", "'many' is not a number of tokens."),
@@ -1884,8 +1888,8 @@ mod tests {
             root,
             &format!(
                 "case \"$1\" in\n\
-                 model-list)\n  echo 'qwen3.5-4b  Qwen3.5 4B (Q4_K_M, 2685 MB, Apache-2.0): installed'\n  echo 'qwen3.5-9b  Qwen3.5 9B (Q4_K_M, 5561 MB, Apache-2.0): not installed'\n  echo 'DATA has 1840 MB free' ;;\n\
-                 model-install)\n  echo \"$2: received 270 of 5561 MB (5%)\"\n  until [ -e '{}' ]; do sleep 0.02; done\n  echo \"$2: installed and verified\" ;;\n\
+                 model-list)\n  echo 'qwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB, Apache-2.0): installed'\n  echo 'qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB, Apache-2.0): not installed'\n  echo 'DATA has 1840 MB free' ;;\n\
+                 model-install)\n  echo \"$2: received 1720 of 34406 MB (5%)\"\n  until [ -e '{}' ]; do sleep 0.02; done\n  echo \"$2: installed and verified\" ;;\n\
                  model-remove)\n  echo \"refused: the settings ask for $2 to be kept loaded; free it first (/native off)\" >&2\n  exit 2 ;;\n\
                  esac",
                 gate.display()
@@ -1914,21 +1918,21 @@ mod tests {
         assert_eq!(
             show_native(&env, &jobs, None).await,
             "Native models (experimental): a model that runs on this machine.\n  \
-             qwen3.5-4b  Qwen3.5 4B (Q4_K_M, 2685 MB, Apache-2.0): installed\n  \
-             qwen3.5-9b  Qwen3.5 9B (Q4_K_M, 5561 MB, Apache-2.0): not installed\n  \
+             qwen3.8-27b  Qwen3.8 27B (Q4_K_M, 16217 MB, Apache-2.0): installed\n  \
+             qwen4-35b-a3b  Qwen4 35B-A3B (Q4_K_M, 34406 MB, Apache-2.0): not installed\n  \
              DATA has 1840 MB free\n  \
              Kept loaded: none. /native use <model> loads one.\n  \
              /native help shows the forms."
         );
 
         // A model kept loaded that leads the session, thinking off, its server ready.
-        let wanted = Wanted::new(four());
+        let wanted = Wanted::new(q27());
         contract::write_settings(&env.settings, Some(&wanted)).unwrap();
         contract::write_status(&env.status, &status(ServiceState::Ready, Some(wanted), "")).unwrap();
-        let cfg = config_of("native", serde_json::json!({"native_model": "qwen3.5-4b", "native_effort_by_model": {"qwen3.5-4b": "low"}}));
+        let cfg = config_of("native", serde_json::json!({"native_model": "qwen3.8-27b", "native_effort_by_model": {"qwen3.8-27b": "off"}}));
         let shown = show_native(&env, &jobs, Some(&cfg)).await;
         assert!(
-            shown.contains("\n  Kept loaded: qwen3.5-4b, context window 65536, thinking off. It leads the session.\n  The model server: ready, context window 65536, reads text alone (its image file is not installed).\n  /native help"),
+            shown.contains("\n  Kept loaded: qwen3.8-27b, context window 65536, thinking off. It leads the session.\n  The model server: ready, context window 65536, reads text alone (its image file is not installed).\n  /native help"),
             "{shown}"
         );
         // Once embrad's status names the backend the processor is given, the same line says it.
@@ -1939,45 +1943,45 @@ mod tests {
         assert!(shown.contains("\n  The model server: ready, context window 65536, reads images, processor backend haswell.\n  /native help"), "{shown}");
         contract::write_status(&env.status, &status(ServiceState::Ready, Some(wanted), "")).unwrap();
         // Another provider leads; the model thinks; before a session the thinking is not said.
-        let cfg = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b"}));
-        assert!(show_native(&env, &jobs, Some(&cfg)).await.contains("\n  Kept loaded: qwen3.5-4b, context window 65536, thinking on.\n"));
-        assert!(show_native(&env, &jobs, None).await.contains("\n  Kept loaded: qwen3.5-4b, context window 65536.\n"));
+        let cfg = config_of("anthropic", serde_json::json!({"native_model": "qwen3.8-27b"}));
+        assert!(show_native(&env, &jobs, Some(&cfg)).await.contains("\n  Kept loaded: qwen3.8-27b, context window 65536, thinking on.\n"));
+        assert!(show_native(&env, &jobs, None).await.contains("\n  Kept loaded: qwen3.8-27b, context window 65536.\n"));
 
         // A job that runs, with how far it is; then how it ended.
         let (tx, mut rx) = mpsc::channel(16);
-        machine_action(MachineAction::Install(nine()), &tx, &env, &jobs, None).await;
+        machine_action(MachineAction::Install(q4()), &tx, &env, &jobs, None).await;
         assert_eq!(
             told(&mut rx).await,
-            "Installing qwen3.5-9b: its model file (5561 MB) and its image file (875 MB) are downloaded and checked, a file that is there already is left alone, and the lines below follow the updater. The session stays usable; /native cancel stops it."
+            "Installing qwen4-35b-a3b: its model file (34406 MB) and its image file (857 MB) are downloaded and checked, a file that is there already is left alone, and the lines below follow the updater. The session stays usable; /native cancel stops it."
         );
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
         assert!(show_native(&env, &jobs, None)
             .await
-            .contains("\n  The download of qwen3.5-9b runs: qwen3.5-9b: received 270 of 5561 MB (5%). /native cancel stops it.\n"));
+            .contains("\n  The download of qwen4-35b-a3b runs: qwen4-35b-a3b: received 1720 of 34406 MB (5%). /native cancel stops it.\n"));
         // One job at a time.
-        machine_action(MachineAction::Remove(four()), &tx, &env, &jobs, None).await;
+        machine_action(MachineAction::Remove(q27()), &tx, &env, &jobs, None).await;
         assert_eq!(
             told(&mut rx).await,
-            "Not started: the download of qwen3.5-9b runs (qwen3.5-9b: received 270 of 5561 MB (5%)), and one job runs at a time. /native cancel stops it."
+            "Not started: the download of qwen4-35b-a3b runs (qwen4-35b-a3b: received 1720 of 34406 MB (5%)), and one job runs at a time. /native cancel stops it."
         );
         std::fs::write(&gate, "").unwrap();
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: installed and verified");
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b is installed. /native use qwen3.5-9b loads it.");
-        assert!(show_native(&env, &jobs, None).await.contains("\n  The last job, the download of qwen3.5-9b: done.\n"));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: installed and verified");
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b is installed. /native use qwen4-35b-a3b loads it.");
+        assert!(show_native(&env, &jobs, None).await.contains("\n  The last job, the download of qwen4-35b-a3b: done.\n"));
 
         // A removal the updater refuses is said in the updater's words.
-        machine_action(MachineAction::Remove(four()), &tx, &env, &jobs, None).await;
-        assert_eq!(told(&mut rx).await, "Removing the files of qwen3.5-4b.");
+        machine_action(MachineAction::Remove(q27()), &tx, &env, &jobs, None).await;
+        assert_eq!(told(&mut rx).await, "Removing the files of qwen3.8-27b.");
         assert_eq!(
             told(&mut rx).await,
-            "The removal of qwen3.5-4b did not finish: the settings ask for qwen3.5-4b to be kept loaded; free it first (/native off)."
+            "The removal of qwen3.8-27b did not finish: the settings ask for qwen3.8-27b to be kept loaded; free it first (/native off)."
         );
 
         // No updater on this machine: the rest is shown all the same.
         env.updater = vec![OsString::from(root.join("no-such-updater"))];
         let shown = show_native(&env, &jobs, None).await;
         assert!(shown.contains("\n  The models' files could not be listed: the updater could not be run ("), "{shown}");
-        assert!(shown.contains("\n  Kept loaded: qwen3.5-4b, context window 65536.\n"), "{shown}");
+        assert!(shown.contains("\n  Kept loaded: qwen3.8-27b, context window 65536.\n"), "{shown}");
 
         machine_action(MachineAction::Help, &tx, &env, &jobs, None).await;
         assert_eq!(told(&mut rx).await, native_usage());
@@ -1992,12 +1996,12 @@ mod tests {
         machine_action(MachineAction::Cancel, &tx, &env, &jobs, None).await;
         assert_eq!(told(&mut rx).await, "No model job runs.");
 
-        machine_action(MachineAction::Install(nine()), &tx, &env, &jobs, None).await;
-        assert!(told(&mut rx).await.starts_with("Installing qwen3.5-9b: "));
-        assert_eq!(told(&mut rx).await, "qwen3.5-9b: received 270 of 5561 MB (5%)");
+        machine_action(MachineAction::Install(q4()), &tx, &env, &jobs, None).await;
+        assert!(told(&mut rx).await.starts_with("Installing qwen4-35b-a3b: "));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
         machine_action(MachineAction::Cancel, &tx, &env, &jobs, None).await;
-        assert_eq!(told(&mut rx).await, "Stopping the download of qwen3.5-9b.");
-        assert_eq!(told(&mut rx).await, "The download of qwen3.5-9b was stopped. What arrived is kept, and the next install goes on from it.");
+        assert_eq!(told(&mut rx).await, "Stopping the download of qwen4-35b-a3b.");
+        assert_eq!(told(&mut rx).await, "The download of qwen4-35b-a3b was stopped. What arrived is kept, and the next install goes on from it.");
         assert!(jobs.running().is_none());
 
         // A job this brain did not start holds the models' lock: an upload.
@@ -2038,12 +2042,12 @@ mod tests {
     #[tokio::test]
     async fn native_off_frees_the_model_and_is_refused_while_one_leads_the_session() {
         let (_root, env) = machine("native-off");
-        let wanted = Wanted::new(four());
+        let wanted = Wanted::new(q27());
         contract::write_settings(&env.settings, Some(&wanted)).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
 
         // A native model leads the session: refused, and nothing is touched.
-        let server = db_with(&config_of("native", serde_json::json!({"native_model": "qwen3.5-4b"}))).await;
+        let server = db_with(&config_of("native", serde_json::json!({"native_model": "qwen3.8-27b"}))).await;
         native_off(&tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &env).await;
         assert_eq!(
             told(&mut rx).await,
@@ -2053,16 +2057,16 @@ mod tests {
         assert_eq!(contract::read_settings(&env.settings), Ok(Some(wanted)));
 
         // Another provider leads: the configuration keeps none, and the record names none.
-        let server = db_with(&config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b", "native_context_by_model": {"qwen3.5-4b": 32768}}))).await;
+        let server = db_with(&config_of("anthropic", serde_json::json!({"native_model": "qwen3.8-27b", "native_context_by_model": {"qwen3.8-27b": 32768}}))).await;
         native_off(&tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &env).await;
         assert_eq!(
             told(&mut rx).await,
-            "qwen3.5-4b is no longer kept loaded (experimental): embrad ends the model server within seconds, and its memory is free. /native use qwen3.5-4b loads it again."
+            "qwen3.8-27b is no longer kept loaded (experimental): embrad ends the model server within seconds, and its memory is free. /native use qwen3.8-27b loads it again."
         );
         let saved = saved(&server).await;
         assert_eq!(saved.len(), 1);
         assert!(saved[0].get("native_model").is_none(), "none is kept loaded: {}", saved[0]);
-        assert_eq!(saved[0]["native_context_by_model"]["qwen3.5-4b"], 32768, "the model's window stays its own");
+        assert_eq!(saved[0]["native_context_by_model"]["qwen3.8-27b"], 32768, "the model's window stays its own");
         assert_eq!(contract::read_settings(&env.settings), Ok(None));
 
         // None is kept loaded.
@@ -2074,7 +2078,7 @@ mod tests {
     #[tokio::test]
     async fn native_context_shows_sets_and_resets_the_loaded_models_window() {
         let (_root, env) = machine("native-context");
-        contract::write_settings(&env.settings, Some(&Wanted::new(four()))).unwrap();
+        contract::write_settings(&env.settings, Some(&Wanted::new(q27()))).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
         let hands = hands(&env);
         let run = |cfg: config::SystemConfig, action: ContextAction| {
@@ -2085,46 +2089,46 @@ mod tests {
                 saved(&server).await
             }
         };
-        let default = || config_of("native", serde_json::json!({"native_model": "qwen3.5-4b"}));
-        let narrowed = || config_of("native", serde_json::json!({"native_model": "qwen3.5-4b", "native_context_by_model": {"qwen3.5-4b": 32768}}));
+        let default = || config_of("native", serde_json::json!({"native_model": "qwen3.8-27b"}));
+        let narrowed = || config_of("native", serde_json::json!({"native_model": "qwen3.8-27b", "native_context_by_model": {"qwen3.8-27b": 32768}}));
 
         assert!(run(default(), ContextAction::Show).await.is_empty());
         assert_eq!(
             told(&mut rx).await,
-            "qwen3.5-4b is kept loaded with a context window of 65536 tokens (the default). Qwen3.5 4B takes 1024 to 262144 tokens. /native context <tokens> loads it again with another window; a larger one takes more memory. /native context reset goes back to 65536."
+            "qwen3.8-27b is kept loaded with a context window of 65536 tokens (the default). Qwen3.8 27B takes 1024 to 262144 tokens. /native context <tokens> loads it again with another window; a larger one takes more memory. /native context reset goes back to 65536."
         );
         assert!(run(narrowed(), ContextAction::Show).await.is_empty());
-        assert!(told(&mut rx).await.starts_with("qwen3.5-4b is kept loaded with a context window of 32768 tokens (set with /native context). "));
+        assert!(told(&mut rx).await.starts_with("qwen3.8-27b is kept loaded with a context window of 32768 tokens (set with /native context). "));
 
         // A window: stored for the model, and the record asks for it.
         let saved_set = run(default(), ContextAction::Set(32_768)).await;
         assert_eq!(
             told(&mut rx).await,
-            "qwen3.5-4b gets a context window of 32768 tokens (experimental): embrad ends the model server and loads the model again within seconds. A turn in flight on it is cut, and /continue sends its last call again."
+            "qwen3.8-27b gets a context window of 32768 tokens (experimental): embrad ends the model server and loads the model again within seconds. A turn in flight on it is cut, and /continue sends its last call again."
         );
         assert_eq!(saved_set.len(), 1);
-        assert_eq!(saved_set[0]["native_context_by_model"]["qwen3.5-4b"], 32768);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 32_768, ..Wanted::new(four()) })));
+        assert_eq!(saved_set[0]["native_context_by_model"]["qwen3.8-27b"], 32768);
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted { context: 32_768, ..Wanted::new(q27()) })));
 
         // The same window again: nothing to do.
         assert!(run(narrowed(), ContextAction::Set(32_768)).await.is_empty());
-        assert_eq!(told(&mut rx).await, "qwen3.5-4b is kept loaded with a context window of 32768 tokens already.");
+        assert_eq!(told(&mut rx).await, "qwen3.8-27b is kept loaded with a context window of 32768 tokens already.");
         assert!(run(default(), ContextAction::Reset).await.is_empty());
-        assert_eq!(told(&mut rx).await, "qwen3.5-4b is kept loaded with a context window of 65536 tokens already.");
+        assert_eq!(told(&mut rx).await, "qwen3.8-27b is kept loaded with a context window of 65536 tokens already.");
 
         // Back to the default.
         let saved_reset = run(narrowed(), ContextAction::Reset).await;
-        assert!(told(&mut rx).await.starts_with("qwen3.5-4b gets a context window of 65536 tokens (experimental): "));
+        assert!(told(&mut rx).await.starts_with("qwen3.8-27b gets a context window of 65536 tokens (experimental): "));
         assert!(saved_reset[0].get("native_context_by_model").is_none(), "{}", saved_reset[0]);
-        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(four()))));
+        assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(q27()))));
         // The default's own figure, set as the model's: the window stays.
         let saved_same = run(default(), ContextAction::Set(65_536)).await;
-        assert_eq!(told(&mut rx).await, "qwen3.5-4b keeps its context window of 65536 tokens.");
-        assert_eq!(saved_same[0]["native_context_by_model"]["qwen3.5-4b"], 65536);
+        assert_eq!(told(&mut rx).await, "qwen3.8-27b keeps its context window of 65536 tokens.");
+        assert_eq!(saved_same[0]["native_context_by_model"]["qwen3.8-27b"], 65536);
 
         // A window the model cannot be given, and no model kept loaded.
         assert!(run(default(), ContextAction::Set(12)).await.is_empty());
-        assert_eq!(told(&mut rx).await, "12 is not a context window for Qwen3.5 4B: 1024 to 262144 tokens. Nothing was changed.");
+        assert_eq!(told(&mut rx).await, "12 is not a context window for Qwen3.8 27B: 1024 to 262144 tokens. Nothing was changed.");
         assert!(run(config_of("anthropic", serde_json::json!({})), ContextAction::Set(32_768)).await.is_empty());
         assert_eq!(told(&mut rx).await, "No native model is chosen. /native lists the models, and /native use <model> loads one (experimental).");
     }
@@ -2133,17 +2137,17 @@ mod tests {
     /// starts: the load asks for it again, and the reply says so.
     #[test]
     fn a_load_says_when_a_halted_server_is_started_again() {
-        let leads = config_of("native", serde_json::json!({"native_model": "qwen3.5-4b"}));
+        let leads = config_of("native", serde_json::json!({"native_model": "qwen3.8-27b"}));
         assert_eq!(
-            loaded_words(&leads, four(), Loaded::Restarted, None),
-            "qwen3.5-4b is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now, and your next message waits for it."
+            loaded_words(&leads, q27(), Loaded::Restarted, None),
+            "qwen3.8-27b is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now, and your next message waits for it."
         );
-        let other = config_of("gemini", serde_json::json!({"native_model": "qwen3.5-4b"}));
+        let other = config_of("gemini", serde_json::json!({"native_model": "qwen3.8-27b"}));
         assert_eq!(
-            loaded_words(&other, four(), Loaded::Restarted, None),
-            "qwen3.5-4b is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now. Switch to it with /provider native when ready."
+            loaded_words(&other, q27(), Loaded::Restarted, None),
+            "qwen3.8-27b is asked for again: its model server had ended three times before it answered and was no longer started. embrad starts it now. Switch to it with /provider native when ready."
         );
-        assert_eq!(loaded_words(&leads, four(), Loaded::AsItWas, None), "qwen3.5-4b is the native model already.");
+        assert_eq!(loaded_words(&leads, q27(), Loaded::AsItWas, None), "qwen3.8-27b is the native model already.");
     }
 
     /// In a session every form is answered; before one, the forms that
@@ -2154,13 +2158,13 @@ mod tests {
         env.updater = updater(&root, &root.join("never"));
         let jobs = Jobs::default();
         let (tx, mut rx) = mpsc::channel(16);
-        for stored in ["use qwen3.5-4b", "off", "context", "context 32768", "context reset"] {
+        for stored in ["use qwen3.8-27b", "off", "context", "context 32768", "context reset"] {
             handle_native_before_a_session(stored, &tx, &env, &jobs).await;
             assert_eq!(told(&mut rx).await, NATIVE_NOT_BEFORE_A_SESSION, "{stored}");
         }
         assert!(!env.settings.exists(), "nothing was asked of embrad");
         handle_native_before_a_session("", &tx, &env, &jobs).await;
-        assert!(told(&mut rx).await.starts_with("Native models (experimental): a model that runs on this machine.\n  qwen3.5-4b  "));
+        assert!(told(&mut rx).await.starts_with("Native models (experimental): a model that runs on this machine.\n  qwen3.8-27b  "));
         handle_native_before_a_session("frobnicate", &tx, &env, &jobs).await;
         assert_eq!(told(&mut rx).await, "'frobnicate' is not a form of /native. /native help shows the forms.");
         handle_native_before_a_session("cancel", &tx, &env, &jobs).await;
@@ -2188,8 +2192,6 @@ mod tests {
         assert_eq!(
             told(&mut rx).await,
             "The licences and terms of the native models (experimental):\n  \
-             qwen3.5-4b  Qwen3.5 4B: Apache-2.0; nothing beside its licence.\n  \
-             qwen3.5-9b  Qwen3.5 9B: Apache-2.0; nothing beside its licence.\n  \
              qwen3.8-27b  Qwen3.8 27B: Apache-2.0; nothing beside its licence.\n  \
              qwen3.8-27b-bf16  Qwen3.8 27B BF16: Apache-2.0; nothing beside its licence.\n  \
              inkling-2-mini  Inkling 2 Mini: Apache-2.0, with its maker's Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, of July 15, 2026): \
@@ -2208,8 +2210,8 @@ mod tests {
                 "{notice}\n\nOn this machine the Model Acceptable Use Policy of July 15, 2026 is not accepted: /native accept inkling-2-mini accepts it, and until then inkling-2-mini is neither installed, imported nor loaded here."
             )
         );
-        handle_native_before_a_session("terms qwen3.5-4b", &tx, &env, &jobs).await;
-        let alone = "qwen3.5-4b (Qwen3.5 4B) comes with its licence alone, Apache-2.0: there is nothing to accept.";
+        handle_native_before_a_session("terms qwen3.8-27b", &tx, &env, &jobs).await;
+        let alone = "qwen3.8-27b (Qwen3.8 27B) comes with its licence alone, Apache-2.0: there is nothing to accept.";
         assert_eq!(told(&mut rx).await, alone);
 
         // Not installed, and no job: the notice, and the way.
@@ -2246,9 +2248,9 @@ mod tests {
         assert!(told(&mut rx).await.contains(", of July 15, 2026): accepted on this machine (20"));
 
         // The licence alone: nothing to accept, and nothing written.
-        handle_native_before_a_session("accept qwen3.5-4b", &tx, &env, &jobs).await;
+        handle_native_before_a_session("accept qwen3.8-27b", &tx, &env, &jobs).await;
         assert_eq!(told(&mut rx).await, alone);
-        assert!(!contract::terms_path(&env.terms(), four()).exists());
+        assert!(!contract::terms_path(&env.terms(), q27()).exists());
 
         // The install is started now.
         handle_native_before_a_session("install inkling-2-mini", &tx, &env, &jobs).await;
@@ -2297,8 +2299,8 @@ mod tests {
         assert_eq!(saved_models(&db_server).await, ["inkling-2-mini"]);
         assert_eq!(contract::read_settings(&env.settings), Ok(Some(Wanted::new(inkling()))));
         // A model with its licence alone never meets the question.
-        assert_eq!(native_model::terms_refusal(four(), &env, "loaded"), None);
-        assert_eq!(native_model::terms_question(four(), &env), None);
+        assert_eq!(native_model::terms_refusal(q27(), &env, "loaded"), None);
+        assert_eq!(native_model::terms_question(q27(), &env), None);
     }
 
     /// The model question (`/model`, `/provider --setup native`): a pick of
@@ -2311,7 +2313,7 @@ mod tests {
     async fn the_model_question_asks_for_a_models_terms_and_goes_on_only_when_they_are_accepted() {
         let (_root, env) = machine("terms-question");
         install(inkling(), &env);
-        install(four(), &env);
+        install(q27(), &env);
         let db_server = config_db("anthropic", "").await;
         let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
         let pending = Arc::new(Mutex::new(None));
@@ -2370,7 +2372,7 @@ mod tests {
         assert!(told(&mut rx).await.starts_with("inkling-2-mini is asked for"));
         // And a model with its licence alone never is.
         let (_, mut state) = native_model_selection(None, &oc, hands(&env));
-        assert!(matches!(handle_pending_openai_compat_step(&mut state, "qwen3.5-4b", &tx, &db, &pending).await, SetupStepOutcome::Complete));
-        assert!(told(&mut rx).await.starts_with("qwen3.5-4b is asked for"));
+        assert!(matches!(handle_pending_openai_compat_step(&mut state, "qwen3.8-27b", &tx, &db, &pending).await, SetupStepOutcome::Complete));
+        assert!(told(&mut rx).await.starts_with("qwen3.8-27b is asked for"));
     }
 }

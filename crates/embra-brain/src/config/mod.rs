@@ -2976,8 +2976,8 @@ mod wizard_channel_tests {
         use crate::setup::wizard::{GATEWAY_DIRECT, NATIVE_BACK, ROUTING_NATIVE};
         use embra_boot::native_model::{self as native, Wanted};
         let (_root, env) = machine("config-wizard-native");
-        let four = native::by_id("qwen3.5-4b").unwrap();
-        install(four, &env);
+        let first = native::by_id("qwen3.8-27b").unwrap();
+        install(first, &env);
         let jobs = crate::native_model::jobs::Jobs::default();
         let db = WardsonDbClient::from_url("http://127.0.0.1:9");
         let run = |answers: Vec<&'static str>| {
@@ -3001,7 +3001,7 @@ mod wizard_channel_tests {
 
         // The console leaves at the confirmation, which keeps the save and
         // the STATE writes out of the test.
-        let (err, frames) = run(vec!["Embra", ROUTING_NATIVE, "qwen3.5-4b", "UTC"]).await;
+        let (err, frames) = run(vec!["Embra", ROUTING_NATIVE, "qwen3.8-27b", "UTC"]).await;
         assert!(err.contains("setup channel closed during the confirmation step"), "{err}");
         let asked: Vec<&str> = setup_prompts(&frames).iter().map(|p| p.prompt.split(['.', '?', '(']).next().unwrap_or_default().trim()).collect();
         assert_eq!(
@@ -3012,16 +3012,16 @@ mod wizard_channel_tests {
         let confirm = setup_prompts(&frames).into_iter().last().expect("the confirmation");
         assert_eq!(confirm.field_type, SetupFieldType::Confirm as i32);
         assert!(
-            confirm.prompt.contains("\n  Gateway: none\n  Provider: Native (experimental): qwen3.5-4b\n  API Key: none (a native model has no key)\n  Timezone: Etc/UTC\n"),
+            confirm.prompt.contains("\n  Gateway: none\n  Provider: Native (experimental): qwen3.8-27b\n  API Key: none (a native model has no key)\n  Timezone: Etc/UTC\n"),
             "{}",
             confirm.prompt
         );
         assert!(system_texts(&frames).iter().any(|t| t == &crate::setup::wizard::native_notice()), "the notice was said");
-        assert_eq!(native::read_settings(&env.settings), Ok(Some(Wanted::new(four))), "embrad loads the model while the setup goes on");
+        assert_eq!(native::read_settings(&env.settings), Ok(Some(Wanted::new(first))), "embrad loads the model while the setup goes on");
 
         // Restarted at the confirmation, and answered directly this time:
         // the record asks for none, and the provider is asked as ever.
-        let (err, frames) = run(vec!["Embra", ROUTING_NATIVE, "qwen3.5-4b", "UTC", "No, restart setup", "Embra", GATEWAY_DIRECT]).await;
+        let (err, frames) = run(vec!["Embra", ROUTING_NATIVE, "qwen3.8-27b", "UTC", "No, restart setup", "Embra", GATEWAY_DIRECT]).await;
         assert!(err.contains("setup channel closed during the provider step"), "{err}");
         assert_eq!(setup_prompts(&frames).last().unwrap().prompt, "Which AI provider would you like to use?");
         assert_eq!(native::read_settings(&env.settings), Ok(None), "another answer takes the model back");
@@ -3213,9 +3213,9 @@ mod openai_compat_route_tests {
             unset.to_string(),
             "No native model is chosen. /native lists the models, and /native use <model> loads one (experimental)."
         );
-        let oc = OpenAiCompatConfig { native_model: "qwen3.5-4b".into(), ..Default::default() };
+        let oc = OpenAiCompatConfig { native_model: "qwen3.8-27b".into(), ..Default::default() };
         for gateway in [None, Some(gw(false)), Some(gw(true))] {
-            assert_eq!(oc.for_preset_routed(Native, gateway.as_ref()), Ok((base.to_string(), "qwen3.5-4b")), "{gateway:?}");
+            assert_eq!(oc.for_preset_routed(Native, gateway.as_ref()), Ok((base.to_string(), "qwen3.8-27b")), "{gateway:?}");
         }
         assert!(oc.gateway_only_presets().is_empty(), "a native model is never the gateway's alone");
     }
@@ -3236,25 +3236,25 @@ mod openai_compat_route_tests {
         assert_eq!(oc.fields(Native).0, embra_boot::native_model::BASE_URL, "a native model has no endpoint to store");
         oc.set_effort(Native, Some("low".into()));
         assert_eq!(oc.effort_for_preset(Native), None, "no model chosen: nothing to file a level under");
-        oc.set_model(Native, "qwen3.5-4b");
+        oc.set_model(Native, "qwen3.8-27b");
         oc.set_effort(Native, Some("low".into()));
-        oc.native_context_by_model.insert("qwen3.5-4b".into(), 32_768);
+        oc.native_context_by_model.insert("qwen3.8-27b".into(), 32_768);
         assert_eq!(oc.effort_for_preset(Native), Some("low"));
         // Another model has its own level, and the first keeps its.
-        oc.set_model(Native, "qwen3.5-9b");
+        oc.set_model(Native, "qwen4-35b-a3b");
         assert_eq!(oc.effort_for_preset(Native), None);
-        oc.set_model(Native, "qwen3.5-4b");
+        oc.set_model(Native, "qwen3.8-27b");
         assert_eq!(oc.effort_for_preset(Native), Some("low"));
         // The server presets are untouched by any of it.
         assert_eq!((oc.fields(Ollama), oc.fields(LmStudio)), (("", ""), ("", "")));
         assert_eq!((oc.effort_for_preset(Ollama), oc.effort_for_preset(LmStudio)), (None, None));
 
         let json = serde_json::to_value(&oc).unwrap();
-        assert_eq!(json["native_model"], "qwen3.5-4b");
-        assert_eq!(json["native_effort_by_model"]["qwen3.5-4b"], "low");
-        assert_eq!(json["native_context_by_model"]["qwen3.5-4b"], 32_768);
+        assert_eq!(json["native_model"], "qwen3.8-27b");
+        assert_eq!(json["native_effort_by_model"]["qwen3.8-27b"], "low");
+        assert_eq!(json["native_context_by_model"]["qwen3.8-27b"], 32_768);
         let back: OpenAiCompatConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(back.native_context_by_model.get("qwen3.5-4b"), Some(&32_768));
+        assert_eq!(back.native_context_by_model.get("qwen3.8-27b"), Some(&32_768));
         assert_eq!(back.effort_for_preset(Native), Some("low"));
     }
 

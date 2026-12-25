@@ -24,11 +24,12 @@
 //!   that carries it (their cards say nothing of it). The brain stores a turn's reasoning beside
 //!   its answer for such a family (`brain::Message::reasoning`) and puts it
 //!   back in front of the answer when the history is replayed
-//!   (`media::replay::put_back_reasoning`). Qwen3.5 is sent none: its card
-//!   asks for no thinking in the history, and its template writes reasoning
-//!   only for the messages after the operator's last one, so what is sent
-//!   of an earlier turn is dropped (the templates as llama.cpp v1.1.1
-//!   renders them).
+//!   (`media::replay::put_back_reasoning`). Qwen3.5, which the catalogue
+//!   had first and whose shape a name outside the catalogue still takes
+//!   ([`family_of`]), is sent none: its card asks for no thinking in the
+//!   history, and its template writes reasoning only for the messages after
+//!   the operator's last one, so what is sent of an earlier turn is dropped
+//!   (the templates as llama.cpp v1.1.1 renders them).
 //! - An image goes as an image when the model server was started with the
 //!   model's image file (embrad's status says so), as the presets send one.
 //!   A server without the file answers an image with an error, so there an
@@ -117,8 +118,11 @@ pub(crate) enum Rereads {
     Prompt,
 }
 
-/// Qwen3.5's model card (read 2026-11-22, the same for the 4B and the 9B;
-/// `repetition_penalty=1.0` is the server's default and is not sent). The
+/// Qwen3.5's model card (read 2026-11-22, the same for the 4B and the 9B,
+/// the two models of this family the catalogue had until 2026-12-25;
+/// `repetition_penalty=1.0` is the server's default and is not sent). No
+/// model of the catalogue is of this family now: it is the shape of a name
+/// the catalogue does not have ([`family_of`]). The
 /// word for off is the level `low`: the family has no levels, and the one
 /// set of levels stays the configuration's. The template (one file for the
 /// 4B and the 9B) writes an answer's reasoning only for the messages after
@@ -270,8 +274,9 @@ pub(crate) fn dialect(family: Family) -> &'static Dialect {
 }
 
 /// The family of the catalogue's model of this name. A name that is none
-/// of the catalogue's is shaped as the first family was: no request is
-/// lost to a name.
+/// of the catalogue's is shaped as the first family was, Qwen3.5's, which
+/// has a switch and no levels: no request is lost to a name, and no level a
+/// chat template might refuse is sent for one.
 pub(crate) fn family_of(model_id: &str) -> Family {
     contract::by_id(model_id).map(|model| model.family).unwrap_or(Family::Qwen35)
 }
@@ -728,7 +733,7 @@ mod tests {
 
     fn request() -> OpenAIChatRequest {
         OpenAIChatRequest {
-            model: "qwen3.5-4b".into(),
+            model: "qwen3.8-27b".into(),
             messages: vec![OpenAIMessage::System { content: "s".into() }],
             stream: true,
             tools: None,
@@ -774,9 +779,10 @@ mod tests {
 
     /// The reasoning of earlier turns goes back to the families whose chat
     /// templates write it into the prompt, Qwen3.8, Qwen4, Inkling 2
-    /// Mini and Muse Glimmer 1.5, by the model's name in the catalogue: not to Qwen3.5, whose
-    /// template writes reasoning only after the operator's last message; a
-    /// name the catalogue does not have is given none.
+    /// Mini and Muse Glimmer 1.5, by the model's name in the catalogue. A
+    /// name the catalogue does not have is given none, as the first family
+    /// is, Qwen3.5's, whose template writes reasoning only after the
+    /// operator's last message.
     #[test]
     fn earlier_reasoning_goes_back_to_the_families_whose_templates_write_it() {
         for model in contract::CATALOGUE.iter() {
@@ -787,9 +793,10 @@ mod tests {
         for kept in ["qwen3.8-27b", "qwen3.8-27b-bf16", "qwen4-35b-a3b", "inkling-2-mini", "bonsai-2.5-27b", "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-bf16"] {
             assert!(keeps_reasoning(kept), "{kept}");
         }
-        for other in ["qwen3.5-4b", "qwen3.5-9b", "qwen4", "qwen3.8:27b-mxfp8", "qwen4:35b-a3b-nvfp4", ""] {
+        for other in ["not-of-the-catalogue", "qwen4", "qwen3.8:27b-mxfp8", "qwen4:35b-a3b-nvfp4", ""] {
             assert!(!keeps_reasoning(other), "{other:?}");
         }
+        assert!(!dialect(Family::Qwen35).keeps_reasoning, "the shape of a name the catalogue does not have");
     }
 
     #[test]
@@ -1006,13 +1013,13 @@ mod tests {
         use crate::native_model::test_support::{machine, status};
         use embra_boot::native_model::{ServiceState, Wanted};
         let (_root, env) = machine("nobody-none-coming");
-        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
-        contract::write_settings(&env.settings, Some(&four)).unwrap();
+        let wanted = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
+        contract::write_settings(&env.settings, Some(&wanted)).unwrap();
         let said = "the model server ended 3 times before it answered (signal 6: aborted); nothing more is tried until the settings change";
-        contract::write_status(&env.status, &status(ServiceState::Halted, Some(four), said)).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Halted, Some(wanted), said)).unwrap();
         let start = tokio::time::Instant::now();
         let (again, calls) = scripted(vec![Ok("never")]);
-        let records = || crate::native_model::no_answer(&env, "qwen3.5-4b");
+        let records = || crate::native_model::no_answer(&env, "qwen3.8-27b");
         let err = within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records)).await.unwrap_err();
         assert!(matches!(err, ProviderError::Connect(_)), "{err:?}");
         assert_eq!(err.to_string(), format!("the native model is not loaded: {said}. /native shows what the model server is doing"));

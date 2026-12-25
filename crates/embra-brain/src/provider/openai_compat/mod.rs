@@ -2028,7 +2028,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": "qwen3.5-4b", "object": "model"}]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": "qwen3.8-27b", "object": "model"}]})))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -2039,11 +2039,11 @@ mod tests {
         let (root, env) = crate::native_model::test_support::machine("server-key");
         std::fs::create_dir_all(env.key.parent().unwrap()).unwrap();
         std::fs::write(&env.key, "stand-in-key\n").unwrap();
-        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.8-27b".to_string()).with_native_env(env);
         let turn = [ApiMessage::User { content: vec![Block::Text("hello".into())] }];
         let manifest = ToolManifest { wire_json: json!([]) };
         let _ = collect_events(native.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions::default()).await.unwrap()).await;
-        let target = crate::provider::health::ProbeTarget { kind: ProviderKind::Native, model: "qwen3.5-4b".into(), key: "stand-in-key".into(), endpoint: server.uri() };
+        let target = crate::provider::health::ProbeTarget { kind: ProviderKind::Native, model: "qwen3.8-27b".into(), key: "stand-in-key".into(), endpoint: server.uri() };
         let probed = crate::provider::health::probe(Some(&target)).await;
         assert!(matches!(probed.context_window, Some(crate::provider::health::ContextWindow::Loaded { tokens: 65536, .. })), "{probed:?}");
         let requests = server.received_requests().await.unwrap();
@@ -2095,15 +2095,17 @@ mod tests {
         ];
         let sent = |n: usize, requests: &[wiremock::Request]| -> JsonValue { serde_json::from_slice(&requests[n].body).unwrap() };
 
-        // Thinking is on unless the operator's level is `low`.
-        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string());
+        // A name the catalogue does not have takes the first family's
+        // shape: thinking is on unless the operator's level is `low`, and
+        // no level is sent.
+        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "not-of-the-catalogue".to_string());
         let events = collect_events(native.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions { include_reasoning: true }).await.unwrap()).await;
         assert!(events.iter().any(|e| matches!(e, StreamEvent::ReasoningDelta(r) if r == "thinking")), "its reasoning is read: {events:?}");
         assert!(events.iter().any(|e| matches!(e, StreamEvent::Complete(_))), "a chunk with timings is a chunk: {events:?}");
-        let direct = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string())
+        let direct = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "not-of-the-catalogue".to_string())
             .with_reasoning_effort(Some("low".to_string()));
         let _ = direct.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions::default()).await.unwrap();
-        let studio = OpenAICompatProvider::lm_studio(server.uri(), None, "qwen3.5-4b".to_string()).with_reasoning_effort(Some("low".to_string()));
+        let studio = OpenAICompatProvider::lm_studio(server.uri(), None, "qwen/qwen3.8-27b".to_string()).with_reasoning_effort(Some("low".to_string()));
         let _ = studio.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions::default()).await.unwrap();
 
         let requests = server.received_requests().await.unwrap();
@@ -2114,7 +2116,7 @@ mod tests {
         assert_eq!((direct["temperature"].as_f64(), direct["top_p"].as_f64(), direct["presence_penalty"].as_f64()), (Some(0.7), Some(0.8), Some(1.5)));
         for native in [&thinking, &direct] {
             assert!(native.get("reasoning_effort").is_none(), "no levels: {native}");
-            assert_eq!(native["model"], "qwen3.5-4b");
+            assert_eq!(native["model"], "not-of-the-catalogue");
             assert_eq!(native["tool_choice"], json!("auto"));
             assert_eq!(native["stream"], json!(true));
             let messages = native["messages"].as_array().unwrap();
@@ -2178,23 +2180,23 @@ mod tests {
             .mount(&server)
             .await;
         let (_root, env) = crate::native_model::test_support::machine("provider-gate");
-        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        let wanted = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
         let status = crate::native_model::test_support::status;
         let provider = || {
-            OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string()).with_native_env(env.clone())
+            OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.8-27b".to_string()).with_native_env(env.clone())
         };
         let turn = [ApiMessage::user_text("hi")];
         let (system, tools) = (system_bundle(), empty_manifest());
         let sent = || async { server.received_requests().await.unwrap().len() };
 
         // The model's file is not installed: no server will come.
-        contract::write_settings(&env.settings, Some(&four)).unwrap();
-        contract::write_status(&env.status, &status(ServiceState::Unavailable, Some(four), "qwen3.5-4b is not installed")).unwrap();
+        contract::write_settings(&env.settings, Some(&wanted)).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Unavailable, Some(wanted), "qwen3.8-27b is not installed")).unwrap();
         let Err(err) = provider().stream_turn(&turn, &system, &tools, LlmRequestOptions::default()).await else {
             panic!("a request went to a server that holds no model")
         };
         assert!(matches!(&err, ProviderError::Connect(_)), "{err:?}");
-        assert_eq!(err.to_string(), "the native model is not loaded: qwen3.5-4b is not installed. /native shows what the model server is doing");
+        assert_eq!(err.to_string(), "the native model is not loaded: qwen3.8-27b is not installed. /native shows what the model server is doing");
         // Nothing is asked for at all.
         contract::write_settings(&env.settings, None).unwrap();
         contract::write_status(&env.status, &status(ServiceState::Off, None, "")).unwrap();
@@ -2205,8 +2207,8 @@ mod tests {
         assert_eq!(sent().await, 0, "nothing was sent");
 
         // embrad keeps the server for this model: the request goes.
-        contract::write_settings(&env.settings, Some(&four)).unwrap();
-        contract::write_status(&env.status, &status(ServiceState::Ready, Some(four), "")).unwrap();
+        contract::write_settings(&env.settings, Some(&wanted)).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(wanted), "")).unwrap();
         let events = collect_events(provider().stream_turn(&turn, &system, &tools, LlmRequestOptions::default()).await.unwrap()).await;
         assert!(events.iter().any(|e| matches!(e, StreamEvent::Complete(_))), "{events:?}");
         assert_eq!(sent().await, 1);
@@ -2218,7 +2220,7 @@ mod tests {
         let seen = [ApiMessage::user_with_images(vec![image], "what is this?")];
         assert!(!provider().reads_images().await.unwrap());
         let _ = collect_events(provider().stream_turn(&seen, &system, &tools, LlmRequestOptions::default()).await.unwrap()).await;
-        let mut with_file = status(ServiceState::Ready, Some(four), "");
+        let mut with_file = status(ServiceState::Ready, Some(wanted), "");
         with_file.images = true;
         contract::write_status(&env.status, &with_file).unwrap();
         assert!(provider().reads_images().await.unwrap());
@@ -2231,16 +2233,16 @@ mod tests {
         assert_eq!(user(&as_image)["content"][0], json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}));
         assert_eq!(user(&as_image)["content"][1], json!({"type": "text", "text": "what is this?"}));
         // The image file of another model's server says nothing for this one.
-        let nine = Wanted::new(contract::by_id("qwen3.5-9b").unwrap());
-        let mut others = status(ServiceState::Ready, Some(nine), "");
+        let other = Wanted::new(contract::by_id("qwen4-35b-a3b").unwrap());
+        let mut others = status(ServiceState::Ready, Some(other), "");
         others.images = true;
         contract::write_status(&env.status, &others).unwrap();
-        assert!(!env.reads_images("qwen3.5-4b") && env.reads_images("qwen3.5-9b"));
-        contract::write_status(&env.status, &status(ServiceState::Ready, Some(four), "")).unwrap();
+        assert!(!env.reads_images("qwen3.8-27b") && env.reads_images("qwen4-35b-a3b"));
+        contract::write_status(&env.status, &status(ServiceState::Ready, Some(wanted), "")).unwrap();
         assert_eq!(sent().await, 3);
 
         // A server preset asks nothing of the records, whatever they say.
-        contract::write_status(&env.status, &status(ServiceState::Halted, Some(four), "ended")).unwrap();
+        contract::write_status(&env.status, &status(ServiceState::Halted, Some(wanted), "ended")).unwrap();
         let studio = OpenAICompatProvider::lm_studio(server.uri(), None, "m".to_string()).with_native_env(env.clone());
         let _ = studio.stream_turn(&turn, &system, &tools, LlmRequestOptions::default()).await.unwrap();
         assert_eq!(sent().await, 4);
@@ -2258,12 +2260,12 @@ mod tests {
         // A port nobody listens on.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (_root, env) = crate::native_model::test_support::machine("nobody-listens");
-        let four = Wanted::new(contract::by_id("qwen3.5-4b").unwrap());
+        let wanted = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
         let status = crate::native_model::test_support::status;
-        contract::write_settings(&env.settings, Some(&four)).unwrap();
+        contract::write_settings(&env.settings, Some(&wanted)).unwrap();
         // embrad has started the server, whose port is not open yet.
-        contract::write_status(&env.status, &status(ServiceState::Loading, Some(four), "")).unwrap();
-        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, format!("http://127.0.0.1:{port}"), None, "qwen3.5-4b".to_string())
+        contract::write_status(&env.status, &status(ServiceState::Loading, Some(wanted), "")).unwrap();
+        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, format!("http://127.0.0.1:{port}"), None, "qwen3.8-27b".to_string())
             .with_native_env(env.clone());
         let (system, tools) = (system_bundle(), empty_manifest());
         let turn = [ApiMessage::user_text("hi")];
@@ -2272,7 +2274,7 @@ mod tests {
         let embrad = async {
             // The server ends a third time before it answered, half a minute on.
             tokio::time::sleep(Duration::from_secs(30)).await;
-            contract::write_status(&env.status, &status(ServiceState::Halted, Some(four), said)).unwrap();
+            contract::write_status(&env.status, &status(ServiceState::Halted, Some(wanted), said)).unwrap();
         };
         // A day on the paused clock: a wait without a bound is at it at once.
         let (answer, ()) = tokio::time::timeout(Duration::from_secs(24 * 3600), async {

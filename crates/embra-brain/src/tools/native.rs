@@ -443,15 +443,15 @@ mod tests {
     /// test's own (none: no embrad there, so the request goes).
     fn provider(server: &MockServer, tag: &str) -> OpenAICompatProvider {
         let (_root, env) = machine(tag);
-        OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string()).with_native_env(env)
+        OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.8-27b".to_string()).with_native_env(env)
     }
 
-    fn four() -> &'static NativeModel {
-        embra_boot::native_model::by_id("qwen3.5-4b").expect("the catalogue's 4B")
+    fn q27() -> &'static NativeModel {
+        embra_boot::native_model::by_id("qwen3.8-27b").expect("the catalogue's 27B")
     }
 
     fn asked<'a>(prompt: &'a str, offered: &'a [&'static ToolDescriptor]) -> Asked<'a> {
-        Asked { model: four(), prompt, system: None, images: &[], thinking: true, level: None, max_tokens: None, offered, itself: false }
+        Asked { model: q27(), prompt, system: None, images: &[], thinking: true, level: None, max_tokens: None, offered, itself: false }
     }
 
     async fn bodies(server: &MockServer) -> Vec<JsonValue> {
@@ -486,7 +486,7 @@ mod tests {
         );
         let answer = ask(on_inkling("ask-inkling-on"), &Asked { model: inkling, ..asked("Count to 1.", &[]) }, DAY).await.unwrap();
         assert!(answer.get("thinking_note").is_none(), "{answer}");
-        let answer = ask(provider(&server, "ask-four-off"), &Asked { thinking: false, ..asked("Count to 1.", &[]) }, DAY).await.unwrap();
+        let answer = ask(provider(&server, "ask-27b-off"), &Asked { thinking: false, ..asked("Count to 1.", &[]) }, DAY).await.unwrap();
         assert!(answer.get("thinking_note").is_none() && answer.get("effort").is_none(), "{answer}");
 
         // What was asked of the server: the least level, the switch with it.
@@ -503,7 +503,7 @@ mod tests {
 
         // No tools, no system text, thinking as asked.
         let answer = ask(provider(&server, "ask-plain"), &asked("Say hi.", &[]), DAY).await.unwrap();
-        assert_eq!((answer["text"].as_str(), answer["ended"].as_str(), answer["model"].as_str()), (Some("hi"), Some("end_turn"), Some("qwen3.5-4b")));
+        assert_eq!((answer["text"].as_str(), answer["ended"].as_str(), answer["model"].as_str()), (Some("hi"), Some("end_turn"), Some("qwen3.8-27b")));
         assert!(answer.get("tools_offered").is_none() && answer.get("tool_calls").is_none() && answer.get("reasoning").is_none(), "{answer}");
 
         // Two tools by name, a system text, thinking off, a token limit.
@@ -520,7 +520,7 @@ mod tests {
         let sent = bodies(&server).await;
         assert_eq!(sent.len(), 3);
         // The plain call: what the model is always told, the question, no tools.
-        let told = default_system(four());
+        let told = default_system(q27());
         assert_eq!(sent[0]["messages"], json!([{"role": "system", "content": told}, {"role": "user", "content": "Say hi."}]));
         assert!(sent[0].get("tools").is_none() && sent[0].get("tool_choice").is_none() && sent[0].get("max_tokens").is_none(), "{}", sent[0]);
         assert_eq!(sent[0]["chat_template_kwargs"], json!({"enable_thinking": true}));
@@ -555,8 +555,8 @@ mod tests {
     #[test]
     fn the_model_is_always_told_what_it_is_and_the_callers_text_follows() {
         assert_eq!(
-            default_system(four()),
-            "You are Qwen3.5 4B, a model of Alibaba's Qwen family. You run on this machine as the native model of embraOS, an operating system for one AI intelligence. The intelligence that leads this system is another model, or yourself in another context: it asks you one question through a tool, and this request is all you see of it. You have no session and no memory."
+            default_system(q27()),
+            "You are Qwen3.8 27B, a model of Alibaba's Qwen family. You run on this machine as the native model of embraOS, an operating system for one AI intelligence. The intelligence that leads this system is another model, or yourself in another context: it asks you one question through a tool, and this request is all you see of it. You have no session and no memory."
         );
         for model in &embra_boot::native_model::CATALOGUE {
             let told = default_system(model);
@@ -663,12 +663,12 @@ mod tests {
         use embra_boot::native_model::{self as contract, ServiceState, Wanted};
         let server = model_server(sse(&[r#"{"choices":[{"index":0,"delta":{"content":"two dots"},"finish_reason":"stop"}]}"#])).await;
         let (_root, env) = machine("ask-images");
-        let wanted = Wanted::new(four());
+        let wanted = Wanted::new(q27());
         contract::write_settings(&env.settings, Some(&wanted)).unwrap();
         let mut status = crate::native_model::test_support::status(ServiceState::Ready, Some(wanted), "");
         status.images = true;
         contract::write_status(&env.status, &status).unwrap();
-        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.8-27b".to_string()).with_native_env(env);
         assert!(provider.reads_images().await.unwrap());
         let image = |name: &str| ImageData { media_type: "image/png".into(), data_b64: "AAAA".into(), width: 1, height: 1, name: name.into() };
         let images = [image("a.png"), image("b.png")];
@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(content.last().unwrap()["text"], "What do the two images show?");
         // A call without images says nothing of images.
         let (_root, env) = machine("ask-no-images");
-        let plain = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let plain = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.8-27b".to_string()).with_native_env(env);
         assert!(ask(plain, &asked("Say hi.", &[]), DAY).await.unwrap().get("images").is_none());
     }
 
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(
             answer,
             json!({
-                "model": "qwen3.5-4b",
+                "model": "qwen3.8-27b",
                 "thinking": true,
                 "text": "Let me look.",
                 "reasoning": "The user wants the time. I have a tool for it.",
@@ -788,30 +788,30 @@ mod tests {
         let said = call(config("anthropic", ""), json!({"prompt": "hi"})).await.unwrap_err();
         assert!(said.ends_with(NOT_LOADED), "{said}");
         for leading in ["native", "anthropic", "lm_studio"] {
-            let said = call(config(leading, "qwen3.5-4b"), json!({"prompt": "hi", "offer_tools": ["frobnicate"]})).await.unwrap_err();
+            let said = call(config(leading, "qwen3.8-27b"), json!({"prompt": "hi", "offer_tools": ["frobnicate"]})).await.unwrap_err();
             assert!(said.contains("not tools of the tool list: frobnicate."), "{leading}: {said}");
             assert!(!said.contains("refused while"), "{leading}: {said}");
         }
-        let said = call(config("anthropic", "qwen3.5-4b"), json!({"prompt": "hi", "offer_tools": ["frobnicate"]})).await.unwrap_err();
+        let said = call(config("anthropic", "qwen3.8-27b"), json!({"prompt": "hi", "offer_tools": ["frobnicate"]})).await.unwrap_err();
         assert!(said.contains("not tools of the tool list: frobnicate."), "{said}");
         // The prompt is the one field a call needs.
-        assert!(call(config("anthropic", "qwen3.5-4b"), json!({})).await.is_err());
+        assert!(call(config("anthropic", "qwen3.8-27b"), json!({})).await.is_err());
         // An argument the tool does not have is refused by name, and nothing
         // is asked: a call that carried `image` was once answered as if no
         // image had been named.
-        let said = call(config("anthropic", "qwen3.5-4b"), json!({"prompt": "What is in it?", "image": "shot.png"})).await.unwrap_err();
+        let said = call(config("anthropic", "qwen3.8-27b"), json!({"prompt": "What is in it?", "image": "shot.png"})).await.unwrap_err();
         assert!(said.contains("unknown field `image`") && said.contains("`images`"), "{said}");
         // Images for a model server that was not started with the model's
         // image file (this machine has no status that says it was): the call
         // is refused with the way to get the file, and nothing is read.
-        let said = call(config("anthropic", "qwen3.5-4b"), json!({"prompt": "What is in it?", "images": ["/nonexistent/shot.png"]})).await.unwrap_err();
+        let said = call(config("anthropic", "qwen3.8-27b"), json!({"prompt": "What is in it?", "images": ["/nonexistent/shot.png"]})).await.unwrap_err();
         assert!(
-            said.ends_with("the native model is loaded without its image file, so it reads text alone, and the images were not sent. /native install qwen3.5-4b fetches the file (641 MB); the model server starts again with it."),
+            said.ends_with("the native model is loaded without its image file, so it reads text alone, and the images were not sent. /native install qwen3.8-27b fetches the file (884 MB); the model server starts again with it."),
             "{said}"
         );
         // More files than one message takes.
         let many: Vec<String> = (0..11).map(|i| format!("{i}.png")).collect();
-        let said = call(config("anthropic", "qwen3.5-4b"), json!({"prompt": "Compare them.", "images": many})).await.unwrap_err();
+        let said = call(config("anthropic", "qwen3.8-27b"), json!({"prompt": "Compare them.", "images": many})).await.unwrap_err();
         assert!(said.ends_with("images takes 10 files at most, as one message does; 11 were named."), "{said}");
     }
 
@@ -848,7 +848,7 @@ mod tests {
     async fn a_call_that_is_dropped_closes_its_request() {
         let server = silent_server().await;
         let (_root, env) = machine("ask-stop");
-        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.base.clone(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.base.clone(), None, "qwen3.8-27b".to_string()).with_native_env(env);
         let call = tokio::spawn(async move { ask(provider, &asked("Think for a long time.", &[]), DAY).await });
         // The deadlines are ones no loaded machine reaches when a stop works.
         tokio::time::timeout(Duration::from_secs(120), server.asked.notified()).await.expect("the request arrives");
@@ -861,7 +861,7 @@ mod tests {
     async fn a_call_that_outlasts_its_limit_is_ended_and_says_so() {
         let server = silent_server().await;
         let (_root, env) = machine("ask-limit");
-        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.base.clone(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.base.clone(), None, "qwen3.8-27b".to_string()).with_native_env(env);
         let call = async { ask(provider, &asked("Think for a long time.", &[]), Duration::from_secs(570)).await };
         let clock = async {
             server.asked.notified().await;
@@ -914,7 +914,7 @@ mod tests {
         };
         let server = reading_server(vec![frame(4096), frame(4608), frame(15360)]).await;
         let (_root, env) = machine("ask-limit-reading");
-        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.base.clone(), None, "qwen3.5-4b".to_string()).with_native_env(env);
+        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.base.clone(), None, "qwen3.8-27b".to_string()).with_native_env(env);
         let progress = ProgressSink::default();
         let seen = progress.clone();
         let call = async { ask_into(provider, &asked("Which tools do you have?", &[]), Duration::from_secs(570), progress).await };
@@ -961,7 +961,7 @@ mod tests {
     /// run by hand where one listens, with the model's id and the server's
     /// base in the environment.
     ///
-    /// `EMBRA_NATIVE_URL=http://127.0.0.1:8091 EMBRA_NATIVE_MODEL=qwen3.5-4b cargo test -p embra-brain the_native_model_can_be_asked -- --ignored --nocapture`
+    /// `EMBRA_NATIVE_URL=http://127.0.0.1:8091 EMBRA_NATIVE_MODEL=qwen3.8-27b cargo test -p embra-brain the_native_model_can_be_asked -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "asks a model server that has to be running; run by hand"]
     async fn the_native_model_can_be_asked() {

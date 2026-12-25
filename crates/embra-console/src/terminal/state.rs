@@ -758,11 +758,11 @@ mod native_render_tests {
             SetupStep::Provider
         );
         assert_eq!(
-            AppState::infer_setup_step("Select a native model (experimental). qwen3.5-4b is Qwen3.5 4B (Q4_K_M, 2685 MB): installed; qwen3.5-9b is Qwen3.5 9B (Q4_K_M, 5561 MB): not installed, downloaded first."),
+            AppState::infer_setup_step("Select a native model (experimental). qwen3.8-27b is Qwen3.8 27B (Q4_K_M, 16217 MB): installed; qwen4-35b-a3b is Qwen4 35B-A3B (Q4_K_M, 34406 MB): not installed, downloaded first."),
             SetupStep::ModelSelect
         );
         assert_eq!(
-            AppState::infer_setup_step("qwen3.5-9b is being installed. Press Enter for how far it is, or answer cancel to stop it and choose again:"),
+            AppState::infer_setup_step("qwen4-35b-a3b is being installed. Press Enter for how far it is, or answer cancel to stop it and choose again:"),
             SetupStep::ModelInstall
         );
     }

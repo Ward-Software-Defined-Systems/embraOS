@@ -534,7 +534,7 @@ mod tests {
     fn the_timings_are_read_from_the_frame_that_carries_the_finish_reason() {
         let chunk: OpenAIChatChunk = serde_json::from_value(json!({
             "choices": [{"finish_reason": "stop", "index": 0, "delta": {}}],
-            "created": 1795000000u64, "id": "chatcmpl-x", "model": "qwen3.5-4b",
+            "created": 1795000000u64, "id": "chatcmpl-x", "model": "qwen3.8-27b",
             "system_fingerprint": "b1-0000000", "object": "chat.completion.chunk",
             "timings": {"cache_n": 0, "prompt_n": 15, "prompt_ms": 330.815, "prompt_per_token_ms": 22.054333333333332,
                         "prompt_per_second": 45.34256306394813, "predicted_n": 11, "predicted_ms": 1144.662,

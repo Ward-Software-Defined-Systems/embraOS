@@ -1290,7 +1290,7 @@ mod tests {
     async fn the_reading_progress_is_kept_for_the_caller_and_is_no_event() {
         let reading = |processed: u64| {
             json!({"choices": [{"finish_reason": null, "index": 0, "delta": {"role": "assistant", "content": null}}],
-                   "created": 1795457534u64, "id": "chatcmpl-x", "model": "qwen3.5-4b", "object": "chat.completion.chunk",
+                   "created": 1795457534u64, "id": "chatcmpl-x", "model": "qwen3.8-27b", "object": "chat.completion.chunk",
                    "prompt_progress": {"total": 2440, "cache": 0, "processed": processed, "time_ms": processed * 8}})
         };
         let frames = [
@@ -1308,7 +1308,7 @@ mod tests {
         let sink = ProgressSink::default();
         let (tx, mut rx) = mpsc::channel(64);
         let stream = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(body())]);
-        pump_into(stream, tx, "qwen3.5-4b".to_string(), true, LONG, Some(sink.clone())).await.expect("the parser");
+        pump_into(stream, tx, "qwen3.8-27b".to_string(), true, LONG, Some(sink.clone())).await.expect("the parser");
         let mut events = Vec::new();
         while let Some(e) = rx.recv().await {
             events.push(e);
@@ -1321,7 +1321,7 @@ mod tests {
         // No caller asked: the same stream, the same events.
         let (tx, mut rx) = mpsc::channel(64);
         let stream = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(body())]);
-        pump(stream, tx, "qwen3.5-4b".to_string(), true, LONG).await.expect("the parser");
+        pump(stream, tx, "qwen3.8-27b".to_string(), true, LONG).await.expect("the parser");
         let mut plain = Vec::new();
         while let Some(e) = rx.recv().await {
             plain.push(e);
@@ -1346,7 +1346,7 @@ mod tests {
             sse.push_str("data: [DONE]\n\n");
             let (tx, mut rx) = mpsc::channel(64);
             let stream = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(sse.into_bytes())]);
-            let timings = pump(stream, tx, "qwen3.5-4b".to_string(), true, LONG).await.expect("the parser");
+            let timings = pump(stream, tx, "qwen3.8-27b".to_string(), true, LONG).await.expect("the parser");
             let mut events = Vec::new();
             while let Some(e) = rx.recv().await {
                 events.push(e);
