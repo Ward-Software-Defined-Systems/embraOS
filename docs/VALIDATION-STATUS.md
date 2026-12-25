@@ -2,7 +2,7 @@
 
 Which hypervisors, processors and devices embraOS runs on, for each architecture, and which of them it has been run on. The rest of the manual describes what the OS does, and the [change log](CHANGE-LOG.md) records what changed and when.
 
-**As of:** 2026-12-22.
+**As of:** 2026-12-24.
 
 A cell has one of three states:
 
@@ -46,6 +46,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | Parallels Desktop, on an Intel Mac | x86_64 | `parallels/embraos.vmx` with its disk | Validated | Validated |
 | Parallels Desktop, on Apple Silicon | aarch64 | `parallels/embraos.vmx` with its disk | Built | Validated |
 | Oracle VirtualBox | x86_64 | `vmware/embraos.vmdk` | Built | Built |
+| Oracle VirtualBox, on Arm | aarch64 | `vmware/embraos.vmdk` | Built | Built |
 
 [QUICK-START.md](BUILD/QUICK-START.md) says how each image is started.
 
@@ -195,9 +196,13 @@ The model server grows from there as a session goes on. [NATIVE-MODELS.md](OPERA
 | Synaptics touchpads on SMBus | `rmi_smbus` | In the image | In the image | |
 | Touch screens and multitouch touchpads | `hid-multitouch` | In the image | In the image | |
 | Hyper-V's keyboard and pointer | `hyperv-keyboard`, `hid-hyperv` | Validated | In the image | Hyper-V |
+| Hyper-V's memory balloon and its integration services (the clock, a shutdown the host asks for, the heartbeat) | `hv_balloon`, `hv_utils` | In the image | In the image | |
+| virtio keyboards, pointers and tablets | `virtio_input` | In the image | In the image | |
+| Thunderbolt and USB4 controllers | `thunderbolt` | In the image | In the image | |
+| The processor's temperature sensors, Intel's and AMD's | `coretemp`, `x86_pkg_temp_thermal`, `k10temp` | In the image | — | |
 | TPM 2.0 | `tpm_tis`, `tpm_crb` | In the image | In the image | |
 
-The OS keeps nothing in a TPM. It has no sound.
+The OS keeps nothing in a TPM. It has no sound. An NVMe drive reports its temperature through `nvme` itself.
 
 ## Build hosts
 
@@ -207,5 +212,6 @@ The OS keeps nothing in a TPM. It has no sound.
 | Ubuntu 26.04 on x86_64 | Validated | Scripted |
 | An Intel Mac, in the build's Linux container | Validated | Scripted |
 | Apple Silicon, in the build's Linux container | Scripted | Validated |
+| Linux on aarch64 | Scripted | Scripted |
 
-The CUDA backend for native models is built by NVIDIA's compiler, a program of the build host: an x86_64 host builds it for either image, an aarch64 host for the aarch64 image. An x86_64 image built on Apple Silicon has no CUDA backend. The build guides: [QUICK-START.md](BUILD/QUICK-START.md), [INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md), [AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md).
+The CUDA backend for native models is built by NVIDIA's compiler, a program of the build host: an x86_64 host builds it for either image, an aarch64 host for the aarch64 image. An x86_64 image built on an aarch64 host (Apple Silicon, Linux on aarch64) has no CUDA backend. The build guides: [QUICK-START.md](BUILD/QUICK-START.md), [INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md), [AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md).

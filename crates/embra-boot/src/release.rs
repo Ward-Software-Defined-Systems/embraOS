@@ -3265,6 +3265,8 @@ mod tests {
             ("usbhid", "USB_HID"), ("hid-generic", "HID_GENERIC"), ("i8042", "SERIO_I8042"), ("atkbd", "KEYBOARD_ATKBD"), ("psmouse", "MOUSE_PS2"),
             ("i2c-hid-acpi", "I2C_HID_ACPI"), ("rmi_smbus", "RMI4_SMB"), ("hid-multitouch", "HID_MULTITOUCH"), ("hyperv-keyboard", "HYPERV_KEYBOARD"),
             ("hid-hyperv", "HID_HYPERV_MOUSE"), ("tpm_tis", "TCG_TIS"), ("tpm_crb", "TCG_CRB"),
+            ("hv_balloon", "HYPERV_BALLOON"), ("hv_utils", "HYPERV_UTILS"), ("virtio_input", "VIRTIO_INPUT"), ("thunderbolt", "USB4"),
+            ("coretemp", "SENSORS_CORETEMP"), ("x86_pkg_temp_thermal", "X86_PKG_TEMP_THERMAL"), ("k10temp", "SENSORS_K10TEMP"),
         ];
         // The driver tables: their header names the two architectures after
         // the hardware and its driver.
@@ -3311,7 +3313,7 @@ mod tests {
                 }
             }
         }
-        assert!(rows >= 66 && named >= 206, "the driver tables were read: {rows} rows, {named} drivers by architecture");
+        assert!(rows >= 72 && named >= 230, "the driver tables were read: {rows} rows, {named} drivers by architecture");
 
         // A model's memory: loaded at its default window with its image file.
         for model in &crate::native_model::CATALOGUE {
