@@ -726,8 +726,12 @@ pub(crate) fn gate(wanted: &Result<Option<Wanted>, String>, status: Option<&Stat
     let wanted = match wanted {
         // Settings for a model this release's catalogue does not have: no
         // server will come for it, and the two ways on are said. Neither is
-        // run before a session (a first boot that was not finished on a
-        // release that had the model): there the setup is done again.
+        // run before a session: a first boot that stopped in Learning Mode
+        // before its soul was sealed, on a release that had the model, gets
+        // no model's answer under this one (a limitation the manual states;
+        // the setup is not run again over a configuration that is stored,
+        // and only the import of an identity graph, offered again where it
+        // stopped in the identity phase, seals a soul without a model).
         Err(why) => {
             return Refusal::of(match stale_model(why) {
                 Some(model) => format!(
