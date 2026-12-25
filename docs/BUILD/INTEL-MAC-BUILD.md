@@ -131,7 +131,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > display:
 > ```bash
 > cp "$(brew --prefix)/share/qemu/edk2-i386-vars.fd" /tmp/embraos-vars.fd
-> qemu-system-x86_64 -machine q35 -accel hvf -m 4G -smp 4 \
+> qemu-system-x86_64 -machine q35 -accel hvf -cpu host -m 4G -smp 4 \
 >   -drive if=pflash,format=raw,readonly=on,file="$(brew --prefix)/share/qemu/edk2-x86_64-code.fd" \
 >   -drive if=pflash,format=raw,file=/tmp/embraos-vars.fd \
 >   -drive file=output/images/embraos.img,format=raw,if=virtio \
