@@ -259,8 +259,8 @@ impl std::fmt::Display for ReadRefusal {
 /// as `file_read` always resolved it (`media::store::resolve_read_path`:
 /// absolute as given, relative under the workspace), is canonicalized, and
 /// is refused when its real path is one of [`read_denied`]'s. Everything
-/// else stays readable: `/etc`, the service logs, the workspace. The path
-/// returned is the real one.
+/// else stays readable: `/etc`, the other service logs, the workspace. The
+/// path returned is the real one.
 pub(crate) async fn readable(path: &str) -> Result<PathBuf, ReadRefusal> {
     let lexical = crate::media::store::resolve_read_path(path);
     // The path as written first: a refused place is refused whether or
@@ -293,6 +293,13 @@ pub(crate) async fn readable(path: &str) -> Result<PathBuf, ReadRefusal> {
     Ok(canonical)
 }
 
+/// Whether a path is the swarm service's log or the log of its run before
+/// (`<log>.prev`, which embrad keeps beside it).
+fn is_the_swarm_services_log(path: &Path) -> bool {
+    let log = Path::new(embra_boot::swarm::LOG_PATH);
+    path == log || path == log.with_extension("log.prev")
+}
+
 /// The operator's STATE partition.
 const STATE_ROOT: &str = "/embra/state";
 /// The operator's drop-in directories under STATE, readable: the CA
@@ -307,7 +314,8 @@ const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider
 /// process tables (a service's command line and environment carry keys),
 /// STATE except the operator's drop-ins and four plain files, the
 /// database's own files, the backups on DATA (each a copy of STATE), the
-/// swarm service's files on DATA (what other instances wrote, raw), the
+/// swarm service's files on DATA and its log on the tmpfs (what other
+/// instances wrote, raw), the
 /// ledger's database's files on DATA and its keys on the tmpfs, the
 /// services' keys and their tokens for the trust service on the tmpfs, and
 /// the workspace SSH key, the Wi-Fi passphrases as the supplicant is given
@@ -338,6 +346,14 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     // instance's text is shown as such.
     if canonical.starts_with(embra_boot::swarm::DATA_DIR) {
         return Some("the swarm service's own files (swarm_status shows the epoch)");
+    }
+    // The swarm service's log on the tmpfs, this run's and the one before
+    // it: it holds words of other machines (the words an epoch was ended
+    // or voided with, a removal's reason), with their control characters
+    // taken out and nothing else. system_logs returns its lines as another
+    // instance's text is shown; a reader of the file would return them raw.
+    if is_the_swarm_services_log(canonical) {
+        return Some("the swarm service's log, which holds words of other machines as they were written (system_logs with service embra-swarmd returns it)");
     }
     // The epochs' ledgers as their database stores them: the records of
     // other instances, raw, and each stream's signing key.
@@ -733,6 +749,10 @@ mod read_tests {
             ("/embra/ephemeral/embra-kiosk.log.prev", "the display console's own files (its log and its profile carry the web console's access token)"),
             ("/embra/ephemeral/kiosk", "the display console's own files (its log and its profile carry the web console's access token)"),
             ("/embra/ephemeral/kiosk/data/wpe/storage/x", "the display console's own files (its log and its profile carry the web console's access token)"),
+            // The swarm service's log holds words of other machines: system_logs
+            // returns it with their control markup noted over.
+            (embra_boot::swarm::LOG_PATH, "the swarm service's log, which holds words of other machines as they were written (system_logs with service embra-swarmd returns it)"),
+            ("/embra/ephemeral/embra-swarmd.log.prev", "the swarm service's log, which holds words of other machines as they were written (system_logs with service embra-swarmd returns it)"),
         ] {
             assert_eq!(read_denied(Path::new(path)), Some(reason), "{path}");
         }
@@ -762,6 +782,8 @@ mod read_tests {
             "/embra/ephemeral/embra-brain.log.prev",
             "/embra/ephemeral/embra-kiosk.log.prev2",
             "/embra/ephemeral/embra-kiosk.logs",
+            "/embra/ephemeral/embra-swarmd.logs",
+            "/embra/ephemeral/wardsondb-ledger.log",
             "/embra/ephemeral/kiosk-notes",
             "/embra/ephemeral",
         ] {
