@@ -1249,15 +1249,21 @@ impl Runner {
     }
 
     /// Why no swarm turn is run on this instance whatever arrives: its
-    /// soul is not the soul that cleared the epoch's charter.
+    /// soul is not the soul that cleared the epoch's charter. The way out
+    /// it names is this instance's own: a member leaves, and a leader does
+    /// not (`swarm::command`: `/swarm leave` is not run there).
     fn another_soul(&self) -> Option<String> {
         let sealed = std::fs::read_to_string(&self.seal).ok()?.trim().to_ascii_lowercase();
-        let cleared = self.mover.hub.with_view(|view| {
+        let (cleared, role) = self.mover.hub.with_view(|view| {
             let charter = crate::swarm::charter::CharterView::read(&view.charter).ok()?;
-            charter.souls.get(view.me() as usize).cloned()
+            Some((charter.souls.get(view.me() as usize).cloned()?, view.role()))
         })??;
+        let way_out = match role {
+            Role::Member => "/swarm leave leaves the epoch",
+            Role::Leader => "The leader does not leave its epoch: at the member that is to lead, /swarm promote confirm, or /swarm void confirm ends the epoch for every member",
+        };
         (!sealed.is_empty() && !cleared.is_empty() && sealed != cleared)
-            .then(|| "this instance's soul was sealed again since it joined the epoch, and the soul that judged the epoch's charter is not the one it has now. /swarm leave leaves the epoch".to_string())
+            .then(|| format!("this instance's soul was sealed again since it joined the epoch, and the soul that judged the epoch's charter is not the one it has now. {way_out}"))
     }
 
     /// This instance's soul is asked about the charter before it, and what
@@ -4210,6 +4216,20 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again);
         assert!(brain.sent()[0].3.ends_with("a turn could not be run for it here: This instance's soul was sealed again since it joined the epoch, and the soul that judged the epoch's charter is not the one it has now. /swarm leave leaves the epoch."), "{}", brain.sent()[0].3);
         assert!(model.asked().await.is_empty(), "no turn is run under a soul that judged nothing");
+        let _ = std::fs::remove_dir_all(runner.seal.parent().unwrap());
+
+        // At the leader the way out is not /swarm leave, which is not run there.
+        let (brain, _model) = Brain::scripted(0).await;
+        let mut chartered = running(0);
+        chartered.seq = 30;
+        chartered.charter = charter.encode_to_vec();
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(chartered)) });
+        let runner = brain.runner();
+        std::fs::create_dir_all(runner.seal.parent().unwrap()).unwrap();
+        std::fs::write(&runner.seal, format!("{}\n", hex::encode([9u8; 32]))).unwrap();
+        let why = runner.another_soul().expect("another soul than the one that judged");
+        assert!(!why.contains("/swarm leave"), "{why}");
+        assert!(why.ends_with("The leader does not leave its epoch: at the member that is to lead, /swarm promote confirm, or /swarm void confirm ends the epoch for every member"), "{why}");
         let _ = std::fs::remove_dir_all(runner.seal.parent().unwrap());
     }
 
