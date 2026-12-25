@@ -1311,6 +1311,9 @@ impl Runner {
             },
         };
         drop(in_turn_guard);
+        // A /provider switch that was queued while the soul judged: no
+        // request's way out follows a clearance, so it is applied here.
+        super::provider_setup::apply_queued_switch(&self.ctx.pending_provider, &self.ctx.db, &self.ctx.session_mgr).await;
         super::slash::send_thinking(tee.sender(), false, "").await;
         // And after the judgment, which took a model call's time: the
         // service's answer and note name no charter, and are its word on

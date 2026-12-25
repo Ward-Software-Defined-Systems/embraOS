@@ -89,8 +89,10 @@ pub(crate) enum KeySetupStep {
 
 /// `/provider` command surface: status, switch, and (as deferred via
 /// spec D2) a deny-then-instruct path when no key is recorded for the
-/// alternate provider. Idle switches apply immediately; in-turn
-/// switches queue via `pending_provider` and drain after the loop.
+/// alternate provider. Idle switches apply immediately; a switch typed
+/// while something runs is queued with the console that asked
+/// (`pending_provider`) and applied once nothing runs
+/// (`apply_queued_switch`).
 pub(super) async fn handle_provider_command(
     args: &str,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -360,17 +362,20 @@ pub(super) async fn handle_provider_command(
 
             if in_turn.load(Ordering::SeqCst) {
                 let mut guard = pending_provider.lock().await;
-                let prev = guard.replace(target);
+                let prev = guard.replace(QueuedSwitch { target, asked_at: tx.clone() });
                 let body = match prev {
-                    Some(p) if p != target => format!(
+                    Some(p) if p.target != target => format!(
                         "Switch queued — replacing previously queued switch to {}.",
-                        p.as_str()
+                        p.target.as_str()
                     ),
                     _ => "Switch queued. Will apply after current turn completes.".to_string(),
                 };
                 send_msg(body, SystemMessageType::Info).await;
                 return;
             }
+            // A switch that still waited is overtaken by this one: it is
+            // not applied after it, at the end of whatever runs next.
+            pending_provider.lock().await.take();
             perform_provider_swap(target, db, session_mgr, tx).await;
         }
         (unknown, None) => {
@@ -381,6 +386,52 @@ pub(super) async fn handle_provider_command(
             .await;
         }
     }
+}
+
+/// A provider switch that waits for what runs to end: where to, and the
+/// console that asked, which is told what became of it.
+pub(super) struct QueuedSwitch {
+    pub(super) target: ProviderKind,
+    pub(super) asked_at: mpsc::Sender<Result<ConversationResponse, Status>>,
+}
+
+/// A switch that was asked for while something ran with no session
+/// attached (`handle_provider_command` queued it) is applied once nothing
+/// runs: on every way out of a request (`turn.rs::handle_turn`: a turn
+/// that ran to its end or left early, a Guardian check) and after a
+/// charter's soul clearance (guard
+/// `every_holder_of_the_busy_mark_applies_a_queued_switch`). Never under a
+/// session: one that was attached since is of the provider it was made
+/// under, as the command itself says. The console that asked is told
+/// either way; one that has gone is told nothing, and the switch is made.
+///
+/// The look at the session and the switch are two steps, as in the
+/// command itself: a session attached between them is the case
+/// `perform_provider_swap` keeps the session's record right for.
+pub(super) async fn apply_queued_switch(
+    pending: &Mutex<Option<QueuedSwitch>>,
+    db: &Arc<WardsonDbClient>,
+    session_mgr: &Arc<RwLock<SessionManager>>,
+) {
+    let Some(QueuedSwitch { target, asked_at }) = pending.lock().await.take() else { return };
+    let tx = &asked_at;
+    let attached = session_mgr.read().await.active_session.clone();
+    if let Some(active) = attached {
+        let _ = tx
+            .send(Ok(ConversationResponse {
+                response_type: Some(conversation_response::ResponseType::System(SystemMessage {
+                    content: format!(
+                        "The queued switch to {} was not applied: session '{active}' was attached before it could be. Run /close to close it first, then /provider {}.",
+                        target.as_str(),
+                        target.as_str()
+                    ),
+                    msg_type: SystemMessageType::Warning as i32,
+                })),
+            }))
+            .await;
+        return;
+    }
+    perform_provider_swap(target, db, session_mgr, tx).await;
 }
 
 /// Apply a provider switch. Runs after `in_turn` has cleared (either

@@ -111,9 +111,9 @@ pub struct BrainGrpcService {
     /// switches block on this and queue via `pending_provider`. Wired
     /// into the loop driver in Stage 2; idle in this stage.
     in_turn: Arc<AtomicBool>,
-    /// Operator's queued provider switch. Drained between turns by the
-    /// loop driver after `in_turn` clears. Stage 8 populates it.
-    pending_provider: Arc<Mutex<Option<ProviderKind>>>,
+    /// The operator's queued provider switch, with the console that asked
+    /// for it: applied once nothing runs (`apply_queued_switch`).
+    pending_provider: Arc<Mutex<Option<provider_setup::QueuedSwitch>>>,
     /// The questions each console is asked, in its stream's own slots, on
     /// the service's one list (`questions`): a provider's setup steps, a
     /// restore's confirmation, a session's deletion that waits for its
@@ -1032,7 +1032,7 @@ struct ServiceCtx {
     db: Arc<WardsonDbClient>,
     session_mgr: Arc<RwLock<SessionManager>>,
     in_turn: Arc<AtomicBool>,
-    pending_provider: Arc<Mutex<Option<ProviderKind>>>,
+    pending_provider: Arc<Mutex<Option<provider_setup::QueuedSwitch>>>,
     pending_key_setup: Arc<Mutex<Option<KeySetupStep>>>,
     pending_openai_compat_setup: Arc<Mutex<Option<OpenAiCompatSetupState>>>,
     pending_session_delete: Arc<Mutex<Option<PendingSessionDelete>>>,

@@ -2902,6 +2902,188 @@ mod key_setup_model_step_tests {
         }
     }
 
+    /// A switch asked for while something runs with no session attached (a
+    /// Guardian check, a charter's soul clearance, a swarm turn) is queued
+    /// with the console that asked, and applied once nothing runs: that
+    /// console is told, whichever console's request ended then. A session
+    /// attached since is of the provider it was made under: the queued
+    /// switch is dropped, and said. A switch typed while nothing runs
+    /// overtakes one that still waited.
+    #[tokio::test]
+    async fn a_queued_switch_is_applied_where_what_ran_ends_and_never_under_a_session() {
+        let db_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/config.system/docs/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {
+                "name": "Embra", "api_key": "kg", "gemini_api_key": "kg", "anthropic_api_key": "ka", "timezone": "UTC",
+                "deployment_mode": "phase1", "created_at": "", "version": "test", "api_provider": "gemini",
+            }})))
+            .mount(&db_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/config.system"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {}})))
+            .mount(&db_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/config.system/docs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {"_id": "config"}})))
+            .mount(&db_server)
+            .await;
+        let ctx = ServiceCtx {
+            db: Arc::new(WardsonDbClient::from_url(&db_server.uri())),
+            session_mgr: Arc::new(RwLock::new(SessionManager::new(WardsonDbClient::from_url(&db_server.uri())))),
+            in_turn: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            pending_provider: Arc::new(Mutex::new(None)),
+            pending_key_setup: Arc::new(Mutex::new(None)),
+            pending_openai_compat_setup: Arc::new(Mutex::new(None)),
+            pending_session_delete: Arc::new(Mutex::new(None)),
+            pending_backup_restore: Arc::new(Mutex::new(None)),
+            asked: super::questions::Asked::default(),
+            license: license::Gate::without_a_text(),
+            login: Arc::new(super::login::Flow::nowhere()),
+            turns: Turns::for_a_test(),
+            mirror: Outlet::for_a_test(),
+            swarm: crate::swarm::hub::Hub::new(),
+        };
+        let said_of = |rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>| {
+            let mut said = Vec::new();
+            while let Ok(Ok(r)) = rx.try_recv() {
+                if let Some(conversation_response::ResponseType::System(m)) = r.response_type {
+                    said.push(m.content);
+                }
+            }
+            said
+        };
+        let providers_saved = || async {
+            db_server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/config.system/docs")
+                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+                .filter_map(|doc| doc["api_provider"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let queued = || async { ctx.pending_provider.lock().await.as_ref().map(|queued| queued.target) };
+        // The console that asks, and nothing of it on any other console's stream.
+        let (asker, mut asker_reads) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+
+        // Something runs, no session is attached: the switch is queued.
+        handle_provider_command("anthropic", &asker, &ctx).await;
+        assert_eq!(said_of(&mut asker_reads), ["Switch queued. Will apply after current turn completes."]);
+        assert_eq!(queued().await, Some(ProviderKind::Anthropic));
+        assert!(providers_saved().await.is_empty(), "nothing is switched while it runs");
+
+        // It has ended: the switch is applied, once, and the console that asked is told.
+        ctx.in_turn.store(false, std::sync::atomic::Ordering::SeqCst);
+        apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
+        assert!(said_of(&mut asker_reads).iter().any(|line| line.starts_with("Provider switched to anthropic.")));
+        assert_eq!(providers_saved().await, ["anthropic"]);
+        assert_eq!(queued().await, None);
+        apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
+        assert!(said_of(&mut asker_reads).is_empty(), "nothing is queued: nothing is said or done");
+
+        // A session was attached before what ran had ended: it keeps its provider.
+        *ctx.pending_provider.lock().await = Some(QueuedSwitch { target: ProviderKind::Gemini, asked_at: asker.clone() });
+        ctx.session_mgr.write().await.active_session = Some("main".to_string());
+        apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
+        assert_eq!(
+            said_of(&mut asker_reads),
+            ["The queued switch to gemini was not applied: session 'main' was attached before it could be. Run /close to close it first, then /provider gemini."]
+        );
+        assert_eq!(providers_saved().await, ["anthropic"], "no switch under a session");
+        assert_eq!(queued().await, None, "and it does not wait for a later turn");
+
+        // A switch typed while nothing runs overtakes one that still waited.
+        ctx.session_mgr.write().await.active_session = None;
+        *ctx.pending_provider.lock().await = Some(QueuedSwitch { target: ProviderKind::Gemini, asked_at: asker.clone() });
+        handle_provider_command("anthropic", &asker, &ctx).await;
+        assert!(said_of(&mut asker_reads).iter().any(|line| line.starts_with("Provider switched to anthropic.")));
+        assert_eq!(queued().await, None, "the one that waited is not applied after it");
+
+        // The console that asked has gone: the switch is made all the same.
+        let (gone, reads) = mpsc::channel::<Result<ConversationResponse, Status>>(1);
+        drop(reads);
+        *ctx.pending_provider.lock().await = Some(QueuedSwitch { target: ProviderKind::Anthropic, asked_at: gone });
+        apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
+        assert_eq!(providers_saved().await.len(), 3);
+    }
+
+    /// Whatever sets the busy mark applies a queued switch when it lets go,
+    /// or says here why not. Read in the source, in every file of the
+    /// service but its tests: no test drives a check or a clearance
+    /// through a provider switch. A turn and a command that holds the mark
+    /// itself (a Guardian check) end in `handle_turn`, the one caller of
+    /// the request, which applies the queue on every way out once nothing
+    /// runs; a charter's soul clearance is no request and applies it
+    /// itself; Learning Mode's two turns answer no `/provider`.
+    #[test]
+    fn every_holder_of_the_busy_mark_applies_a_queued_switch() {
+        use std::path::Path;
+        // Every source file of the service but its tests, each without its inline test modules.
+        fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+                let name = entry.file_name().unwrap().to_string_lossy().into_owned();
+                if entry.is_dir() {
+                    sources(&entry, out);
+                } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&entry).unwrap();
+                    let lines: Vec<&str> = text.lines().collect();
+                    let inline_tests = (1..lines.len()).find(|n| lines[n - 1].trim() == "#[cfg(test)]" && lines[*n].contains("mod ") && lines[*n].trim_end().ends_with('{'));
+                    out.push((name, lines[..inline_tests.map_or(lines.len(), |n| n - 1)].join("\n")));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/grpc_service"), &mut files);
+        assert!(files.len() > 15, "the service's files were read: {}", files.len());
+        let code = |name: &str| files.iter().find(|(file, _)| file == name).unwrap_or_else(|| panic!("{name}")).1.as_str();
+
+        // The holders: every place that sets the mark, by the three ways there are to set it.
+        let mut holders: Vec<(String, usize)> = files
+            .iter()
+            .map(|(name, code)| (name.clone(), code.matches("begin_turn(").count() - code.matches("fn begin_turn(").count() + code.matches("stop.begin(").count() + code.matches("in_turn.store(true").count()))
+            .filter(|(_, sets)| *sets > 0)
+            .collect();
+        holders.sort();
+        assert_eq!(
+            holders,
+            [
+                // Learning Mode's two turns: no `/provider` is answered there.
+                ("learning_loop.rs".to_string(), 2),
+                // A Guardian check: a command of a request, so `handle_turn` follows it.
+                ("slash.rs".to_string(), 1),
+                // A charter's soul clearance: it applies the queue itself.
+                ("swarm.rs".to_string(), 1),
+                // The turn of a request, the helper Learning Mode calls, and the mark's one store.
+                ("turn.rs".to_string(), 3),
+            ],
+            "a new holder of the busy mark applies a queued switch when it lets go, or says here why not"
+        );
+
+        // A request's way out: after the request, once nothing runs, on every path.
+        let turn = code("turn.rs");
+        let wrapper = &turn[turn.find("async fn handle_turn(").expect("handle_turn")..turn.find("async fn run_request(").expect("run_request")];
+        let ran = wrapper.find("run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx)").expect("the request");
+        let applied = wrapper.find("apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;").expect("the queue is applied in handle_turn");
+        assert!(ran < applied && wrapper[ran..applied].contains("if !ctx.in_turn.load(Ordering::SeqCst) {"), "after the request, once nothing runs");
+        assert_eq!(turn.matches("apply_queued_switch(").count(), 1);
+        // Every command is a request's: the Guardian check among them.
+        for (name, code) in &files {
+            let calls = code.matches("handle_slash_command(").count() - code.matches("fn handle_slash_command(").count();
+            assert_eq!(calls, usize::from(name == "turn.rs"), "{name}: a command is dispatched by a request alone");
+        }
+        assert!(turn[turn.find("async fn run_request(").unwrap()..].contains("handle_slash_command("));
+        // The clearance: after it lets go.
+        let swarm = code("swarm.rs");
+        let held = swarm.find("super::begin_turn(&self.ctx.in_turn, &stop, \"swarm\")").expect("the clearance takes the mark");
+        let let_go = held + swarm[held..].find("drop(in_turn_guard);").expect("the clearance lets go");
+        let applied = swarm.find("apply_queued_switch(").expect("the clearance applies the queue");
+        assert!(let_go < applied && swarm.matches("apply_queued_switch(").count() == 1, "the clearance applies the queue after it lets go");
+    }
+
     /// A native model (experimental) has no endpoint and no bearer to ask
     /// for: its setup is the model step alone, over the catalogue. It is
     /// not switched to before a model is loaded.

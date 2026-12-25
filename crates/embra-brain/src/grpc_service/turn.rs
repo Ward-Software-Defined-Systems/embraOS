@@ -126,6 +126,15 @@ async fn handle_turn(
     // as it starts. Inline, a swarm turn's test needed the whole of a test
     // thread's 2 MiB and overflowed it now and then.
     let result = Box::pin(run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx)).await;
+    // A /provider switch that was queued while something ran with no
+    // session attached is applied once nothing runs: here, on every way
+    // out of a request, whether a turn ran to its end or left early, and
+    // after a command that held the mark itself (a Guardian check). A
+    // request that ends while another console's turn still runs leaves
+    // the queue to that turn's way out.
+    if !ctx.in_turn.load(Ordering::SeqCst) {
+        apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
+    }
     // A turn that other consoles were shown went through a tee (`mirror`),
     // which ended with the turn's arm: its last frame is in this stream's
     // sink before the caller sends the next one, on every way out.
@@ -147,7 +156,8 @@ async fn run_request(
         db,
         session_mgr,
         in_turn,
-        pending_provider,
+        // The queued provider switch is `handle_turn`'s: applied on every way out.
+        pending_provider: _,
         pending_key_setup,
         pending_openai_compat_setup,
         pending_session_delete,
@@ -1800,17 +1810,6 @@ async fn run_request(
             }
 
             drop(in_turn_guard);
-
-            // Drain any /provider switch the operator queued
-            // mid-loop. Performed after in_turn clears and before
-            // we save history so the next user-message handler
-            // observes the new provider state.
-            {
-                let mut guard = pending_provider.lock().await;
-                if let Some(target) = guard.take() {
-                    perform_provider_swap(target, db, session_mgr, tx).await;
-                }
-            }
 
             // Save conversation to session history.
             //
