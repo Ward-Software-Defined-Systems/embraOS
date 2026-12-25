@@ -3206,6 +3206,11 @@ mod key_setup_model_step_tests {
             " The native model qwen3.8-27b stays loaded (experimental): /native off frees its memory."
         );
         assert_eq!(left_loaded_note(None), "");
+        // A stored model this release's catalogue does not have was never loaded.
+        assert_eq!(
+            left_loaded_note(Some("qwen3.5-4b")),
+            " The native model stored, qwen3.5-4b, is no model of this release's catalogue and was not loaded: /native off stops asking for it."
+        );
     }
 
     /// An attached image's note follows the active provider: a server

@@ -650,9 +650,14 @@ pub(super) async fn perform_provider_swap(
 }
 
 /// What a switch away from a native model adds: the model stays loaded,
-/// and how its memory is freed.
+/// and how its memory is freed. For a stored model that this release's
+/// catalogue does not have, this release loaded nothing: the configuration
+/// still names it.
 pub(super) fn left_loaded_note(model: Option<&str>) -> String {
     match model {
+        Some(model) if embra_boot::native_model::by_id(model).is_none() => {
+            format!(" The native model stored, {model}, is no model of this release's catalogue and was not loaded: /native off stops asking for it.")
+        }
         Some(model) => format!(" The native model {model} stays loaded (experimental): /native off frees its memory."),
         None => String::new(),
     }

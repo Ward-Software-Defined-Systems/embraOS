@@ -710,6 +710,13 @@ impl Refusal {
     }
 }
 
+/// The model that settings another release wrote ask for, where that is why
+/// the record is refused: its name out of the record's own refusal
+/// (`model=<name>: not a native model this release knows`).
+pub(crate) fn stale_model(why: &str) -> Option<&str> {
+    why.strip_suffix(contract::NOT_A_MODEL)?.strip_suffix(": ")?.strip_prefix("model=")
+}
+
 /// Whether the model server is the one a request for `model` is meant for.
 pub(crate) fn gate(wanted: &Result<Option<Wanted>, String>, status: Option<&Status>, model: &str) -> Gate {
     let Some(status) = status else { return Gate::Go };
@@ -717,7 +724,18 @@ pub(crate) fn gate(wanted: &Result<Option<Wanted>, String>, status: Option<&Stat
         return Refusal::of(said(status));
     }
     let wanted = match wanted {
-        Err(why) => return Refusal::of(format!("the native model's settings cannot be read ({why})")),
+        // Settings for a model this release's catalogue does not have: no
+        // server will come for it, and the two ways on are said. Neither is
+        // run before a session (a first boot that was not finished on a
+        // release that had the model): there the setup is done again.
+        Err(why) => {
+            return Refusal::of(match stale_model(why) {
+                Some(model) => format!(
+                    "{model} is no model of this release's catalogue, so no model server runs for it: /native use <model> asks for a model the catalogue has, or /provider <name>, with no session open, switches to another provider (both once setup is complete)"
+                ),
+                None => format!("the native model's settings cannot be read ({why})"),
+            });
+        }
         Ok(None) => return Refusal::of(PresetNotReady::NoModel(OpenAiCompatPreset::Native).to_string()),
         Ok(Some(wanted)) => wanted,
     };
@@ -1136,10 +1154,21 @@ mod tests {
             no(&asked(q4()), status(ServiceState::Ready, Some(q4()), "")),
             "the model server is asked for qwen4-35b-a3b and the request is for qwen3.8-27b"
         );
+        // Settings another release wrote for a model this catalogue does
+        // not have: which model, and the two ways on. Any other record that
+        // cannot be read says its own reason.
         assert_eq!(
-            no(&Err("model=x: not a native model this release knows".into()), status(ServiceState::Off, None, "")),
-            "the native model's settings cannot be read (model=x: not a native model this release knows)"
+            no(&Err("model=qwen3.5-4b: not a native model this release knows".into()), status(ServiceState::Unavailable, None, "")),
+            "qwen3.5-4b is no model of this release's catalogue, so no model server runs for it: /native use <model> asks for a model the catalogue has, or /provider <name>, with no session open, switches to another provider (both once setup is complete)"
         );
+        assert_eq!(
+            no(&Err("context=many: not a number of tokens".into()), status(ServiceState::Off, None, "")),
+            "the native model's settings cannot be read (context=many: not a number of tokens)"
+        );
+        assert_eq!(stale_model("model=qwen3.5-4b: not a native model this release knows"), Some("qwen3.5-4b"));
+        for other in ["context=many: not a number of tokens", "not a native model this release knows", "state=off: not a native model this release knows", ""] {
+            assert_eq!(stale_model(other), None, "{other:?}");
+        }
     }
 
     /// A day on the paused clock around a wait under test: a wait that has

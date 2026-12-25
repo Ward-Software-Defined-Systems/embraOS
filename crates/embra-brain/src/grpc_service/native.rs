@@ -746,7 +746,7 @@ pub(super) async fn show_native(env: &Env, jobs: &Jobs, cfg: Option<&config::Sys
         // Settings another release wrote for a model this one's catalogue
         // does not have: embrad takes none of them, and the record's own
         // refusal names the model (`model=<name>: …`).
-        Err(why) => match why.strip_suffix(contract::NOT_A_MODEL).and_then(|rest| rest.strip_suffix(": ")).and_then(|line| line.strip_prefix("model=")) {
+        Err(why) => match native_model::stale_model(&why) {
             Some(model) => format!("  Kept loaded: none. The settings ask for {model}, which is no model of this release's catalogue: /native use <model> asks for one it has."),
             None => format!("  Kept loaded: the settings cannot be read ({why})."),
         },
@@ -929,12 +929,15 @@ async fn native_off(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db:
         Err(e) => return say(tx, format!("/native off: the configuration could not be read ({e}). Nothing was changed."), SystemMessageType::Error).await,
     };
     if ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native) {
-        return say(
-            tx,
-            "Not freed: a native model leads the session, and /native off would leave it without its model. Switch to another provider first (/provider <name>, with no session open), then /native off.".to_string(),
-            SystemMessageType::Error,
-        )
-        .await;
+        // The model stored for it may be one this release's catalogue does
+        // not have: then it has none to lose, and another model is a way on.
+        let said = match non_empty(&cfg.openai_compat.native_model).filter(|stored| contract::by_id(stored).is_none()) {
+            Some(stored) => format!(
+                "Not changed: a native model leads the session, and the one stored for it, {stored}, is no model of this release's catalogue. /native use <model> asks for a model the catalogue has; or switch to another provider first (/provider <name>, with no session open), then /native off."
+            ),
+            None => "Not freed: a native model leads the session, and /native off would leave it without its model. Switch to another provider first (/provider <name>, with no session open), then /native off.".to_string(),
+        };
+        return say(tx, said, SystemMessageType::Error).await;
     }
     let Some(model) = non_empty(&cfg.openai_compat.native_model) else {
         // A record that asks for one all the same is put right.
@@ -2253,6 +2256,16 @@ mod tests {
         assert!(saved[0].get("native_model").is_none(), "none is kept loaded: {}", saved[0]);
         assert_eq!(saved[0]["native_context_by_model"]["qwen3.8-27b"], 32768, "the model's window stays its own");
         assert_eq!(contract::read_settings(&env.settings), Ok(None));
+
+        // A model an earlier release's catalogue had leads the session: it
+        // has no model to lose, and another model is a way on as well.
+        let server = db_with(&config_of("native", serde_json::json!({"native_model": "qwen3.5-4b"}))).await;
+        native_off(&tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &env).await;
+        assert_eq!(
+            told(&mut rx).await,
+            "Not changed: a native model leads the session, and the one stored for it, qwen3.5-4b, is no model of this release's catalogue. /native use <model> asks for a model the catalogue has; or switch to another provider first (/provider <name>, with no session open), then /native off."
+        );
+        assert!(self::saved(&server).await.is_empty());
 
         // A model an earlier release's catalogue had, its record still on
         // STATE: the configuration keeps none, the record is written anew,
