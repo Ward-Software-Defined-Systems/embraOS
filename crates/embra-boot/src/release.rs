@@ -1613,6 +1613,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The host's backup script keeps nothing of a backup that was refused
+    /// (an encrypted partition, a mount that failed): a backup's directory
+    /// is made once both partitions are mounted. A backup is complete once
+    /// it holds `backup.json`, the last file a backup writes, and a restore
+    /// takes no other: without a name the newest complete one, and a named
+    /// one that is not complete is refused before anything is asked or
+    /// mounted. The script's backup and restore sections are run by bash
+    /// with their checks and their mounts stubbed.
+    #[test]
+    fn the_hosts_backup_script_keeps_nothing_of_a_refused_backup_and_restores_no_unfinished_one() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let file = repo.join("scripts/embraos-backup.sh");
+        let dir = std::env::temp_dir().join(format!("embra-boot-backup-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        // An older backup that finished, and a newer directory that a backup which did not finish left.
+        for (name, complete) in [("2026-01-01_000000", true), ("2026-01-02_000000", false)] {
+            std::fs::create_dir_all(backups.join(name).join("state")).unwrap();
+            std::fs::create_dir_all(backups.join(name).join("data")).unwrap();
+            if complete {
+                std::fs::write(backups.join(name).join("backup.json"), "{}").unwrap();
+            }
+        }
+        let run = |body: &str| {
+            let script = format!(
+                "set -uo pipefail\n\
+                 eval \"$(sed -n '/^# --- Backup ---/,/^# --- List ---/p' '{file}')\"\n\
+                 BACKUP_DIR=\"$1\"; IMAGE=/nowhere/embraos.img; STATE_PART=state; DATA_PART=data; YELLOW=''; NC=''\n\
+                 check_root() {{ :; }}; check_image() {{ :; }}; check_vm_stopped() {{ :; }}; do_list() {{ :; }}\n\
+                 mktemp() {{ echo \"$BACKUP_DIR/../mount-point\"; }}\n\
+                 log_info() {{ :; }}; log_warn() {{ echo \"WARNED $*\"; }}; log_error() {{ echo \"REFUSED $*\"; }}\n\
+                 log_step() {{ echo \"STEP $*\"; case \"$*\" in 'Restoring from:'*) exit 0 ;; esac; }}\n\
+                 mount_partition() {{ echo 'REFUSED the mount'; exit 1; }}\n\
+                 {body}\n",
+                file = file.display(),
+            );
+            let out = std::process::Command::new("bash").arg("-c").arg(&script).arg("bash").arg(&backups).stdin(std::process::Stdio::null()).output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        let held = || {
+            let mut names: Vec<String> = std::fs::read_dir(&backups).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        // A backup whose mount is refused leaves no directory behind.
+        let (ok, said) = run("( do_backup refused )");
+        assert!(!ok && said.contains("REFUSED the mount"), "{said}");
+        assert_eq!(held(), ["2026-01-01_000000", "2026-01-02_000000"], "a refused backup leaves nothing: {said}");
+        // Without a name a restore takes the newest backup that finished.
+        let (ok, said) = run("( do_restore '' )");
+        assert!(ok && said.contains("STEP Restoring from: 2026-01-01_000000"), "{said}");
+        assert!(said.contains("WARNED Passed over, not complete (no backup.json): 2026-01-02_000000\n"), "the newer directory that was passed over is said: {said}");
+        // A named one that did not finish is refused before anything is asked.
+        let (ok, said) = run("( do_restore 2026-01-02_000000 )");
+        assert!(!ok && said.contains("REFUSED") && said.contains("2026-01-02_000000") && said.contains("backup.json"), "{said}");
+        assert!(!said.contains("STEP Restoring from"), "{said}");
+        // None that finished: none is taken.
+        std::fs::remove_file(backups.join("2026-01-01_000000/backup.json")).unwrap();
+        let (ok, said) = run("( do_restore '' )");
+        assert!(!ok && said.contains("REFUSED No complete backup"), "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The tree carries one patch on cryptsetup: the data an encryption in
     /// place moves is synced before the header is written where it came
     /// from (a drive's volatile cache would otherwise hold the only copy).

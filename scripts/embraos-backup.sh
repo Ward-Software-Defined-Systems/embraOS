@@ -4,7 +4,7 @@
 # Usage:
 #   ./embraos-backup.sh backup                    # Backup from current disk image
 #   ./embraos-backup.sh backup --label "pre-rebuild"  # Backup with a label
-#   ./embraos-backup.sh restore                   # Restore most recent backup into disk image
+#   ./embraos-backup.sh restore                   # Restore the most recent complete backup into disk image
 #   ./embraos-backup.sh restore 2026-03-29_143000 # Restore a specific backup (a name from list)
 #   ./embraos-backup.sh list                      # List available backups
 #   ./embraos-backup.sh verify                    # Verify current disk image has valid data
@@ -392,6 +392,24 @@ trap cleanup EXIT
 
 # --- Backup ---
 
+# A backup is complete once it holds backup.json, the last file a backup
+# writes. A directory without it is what a backup that did not finish left
+# behind, and no restore takes it.
+backup_is_complete() {
+    [ -f "$1/backup.json" ]
+}
+
+# The name of the newest complete backup under <dir>; fails when none is.
+newest_complete_backup() {
+    local dir newest=""
+    for dir in "$1"/2*; do
+        if [ -d "$dir" ] && backup_is_complete "$dir"; then
+            newest="$dir"
+        fi
+    done
+    [ -n "$newest" ] && basename "$newest"
+}
+
 do_backup() {
     local label="${1:-}"
     local timestamp=$(date +%Y-%m-%d_%H%M%S)
@@ -406,15 +424,17 @@ do_backup() {
     check_vm_stopped
 
     log_step "Creating backup: ${backup_name}"
-    mkdir -p "${backup_path}/state"
-    mkdir -p "${backup_path}/data"
 
-    # Mount partitions
+    # Mount partitions first: one that is refused (an encrypted one) or
+    # does not mount leaves no directory of a backup behind.
     MOUNT_STATE=$(mktemp -d /tmp/embra-state.XXXXXX)
     MOUNT_DATA=$(mktemp -d /tmp/embra-data.XXXXXX)
 
     mount_partition "$STATE_PART" "$MOUNT_STATE"
     mount_partition "$DATA_PART" "$MOUNT_DATA"
+
+    mkdir -p "${backup_path}/state"
+    mkdir -p "${backup_path}/data"
 
     # --- Backup STATE ---
     log_step "Backing up STATE partition..."
@@ -506,13 +526,22 @@ do_restore() {
 
     # Find backup to restore
     if [ -z "$target" ]; then
-        # Use most recent backup
-        target=$(ls -1d "${BACKUP_DIR}"/2* 2>/dev/null | sort -r | head -1)
-        if [ -z "$target" ]; then
-            log_error "No backups found in ${BACKUP_DIR}"
+        # The most recent backup that finished
+        target=$(newest_complete_backup "$BACKUP_DIR") || {
+            log_error "No complete backup found in ${BACKUP_DIR}"
             exit 1
+        }
+        # A newer directory that was passed over is said: the operator
+        # may have meant the backup that did not finish.
+        local dir passed=""
+        for dir in "$BACKUP_DIR"/2*; do
+            if [ -d "$dir" ] && ! backup_is_complete "$dir" && [[ "$(basename "$dir")" > "$target" ]]; then
+                passed="${passed:+$passed, }$(basename "$dir")"
+            fi
+        done
+        if [ -n "$passed" ]; then
+            log_warn "Passed over, not complete (no backup.json): ${passed}"
         fi
-        target=$(basename "$target")
     fi
 
     local backup_path="${BACKUP_DIR}/${target}"
@@ -520,6 +549,13 @@ do_restore() {
         log_error "Backup not found: ${backup_path}"
         echo "  Available backups:"
         do_list
+        exit 1
+    fi
+    # A restore clears STATE and DATA before it copies: from a backup that
+    # did not finish it would leave an image with part of an instance, or
+    # with none of it.
+    if ! backup_is_complete "$backup_path"; then
+        log_error "Backup '${target}' is not complete: it has no backup.json, which a backup writes last (its backup was refused or did not finish). Nothing was changed."
         exit 1
     fi
 
@@ -621,7 +657,11 @@ do_list() {
     printf "%-28s  %-10s  %-10s  %s\n" "NAME" "STATE" "DATA" "LABEL"
     echo "─────────────────────────────────────────────────────────"
 
-    for dir in $(ls -1d "${BACKUP_DIR}"/2* 2>/dev/null | sort -r); do
+    # The newest first, by the glob and not by words: a label may hold a space.
+    local dirs=("${BACKUP_DIR}"/2*) i dir
+    for ((i = ${#dirs[@]} - 1; i >= 0; i--)); do
+        dir="${dirs[i]}"
+        [ -d "$dir" ] || continue
         local name=$(basename "$dir")
         local state_size="—"
         local data_size="—"
@@ -635,6 +675,8 @@ do_list() {
         fi
         if [ -f "${dir}/backup.json" ]; then
             label=$(python3 -c "import json; print(json.load(open('${dir}/backup.json')).get('label',''))" 2>/dev/null || echo "")
+        else
+            label="(not complete: no restore takes it)"
         fi
 
         printf "%-28s  %-10s  %-10s  %s\n" "$name" "$state_size" "$data_size" "$label"
@@ -846,6 +888,15 @@ do_self_test() {
     check "a restore onto a new image copies no ledger either" absent "$t/newdata/ledger"
     check "a restore onto a new image brings the rest of DATA" test -f "$t/newdata/wardsondb/seg" -a -f "$t/newdata/workspace/project/models/file"
 
+    # A backup that finished holds backup.json; a restore takes no other.
+    not() { ! "$@"; }
+    mkdir -p "$t/backups/2026-01-01_000000/state" "$t/backups/2026-01-02_000000/state" "$t/none/2026-01-03_000000/state"
+    echo '{}' > "$t/backups/2026-01-01_000000/backup.json"
+    check "a backup that holds its backup.json is complete" backup_is_complete "$t/backups/2026-01-01_000000"
+    check "a directory that a backup which did not finish left is not" not backup_is_complete "$t/backups/2026-01-02_000000"
+    check "a restore without a name takes the newest complete backup" test "$(newest_complete_backup "$t/backups")" = 2026-01-01_000000
+    check "where none is complete none is taken" not newest_complete_backup "$t/none"
+
     rm -rf "$t"
     if [ "$fails" -eq 0 ]; then
         echo "self-test: PASS"
@@ -887,7 +938,7 @@ case "$COMMAND" in
         echo ""
         echo "Usage:"
         echo "  sudo $0 [--image PATH] backup [--label NAME]     Backup STATE + DATA from disk image"
-        echo "  sudo $0 [--image PATH] restore [BACKUP_NAME]     Restore into disk image (latest if no name)"
+        echo "  sudo $0 [--image PATH] restore [BACKUP_NAME]     Restore into disk image (the latest complete backup if no name)"
         echo "  sudo $0 list                                     List available backups"
         echo "  sudo $0 [--image PATH] verify                    Check disk image has valid data"
         echo "  $0 self-test                                     Check what a backup leaves out of STATE and DATA and a restore keeps (no root, no image)"

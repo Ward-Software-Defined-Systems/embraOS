@@ -7,7 +7,7 @@
 # Usage (same interface as embraos-backup.sh):
 #   ./scripts/embraos-backup-mac.sh backup                    # Backup STATE + DATA
 #   ./scripts/embraos-backup-mac.sh backup --label pre-rebuild
-#   ./scripts/embraos-backup-mac.sh restore                   # Restore most recent
+#   ./scripts/embraos-backup-mac.sh restore                   # Restore the most recent complete backup
 #   ./scripts/embraos-backup-mac.sh restore 2026-04-15_143000 # Restore a specific backup (a name from list)
 #   ./scripts/embraos-backup-mac.sh list                      # List backups
 #   ./scripts/embraos-backup-mac.sh verify                    # Verify disk image
@@ -60,7 +60,7 @@ if [ "$COMMAND" = "help" ] || [ "$COMMAND" = "--help" ] || [ "$COMMAND" = "-h" ]
     echo ""
     echo "Usage:"
     echo "  $0 [--image PATH] backup [--label NAME]     Backup STATE + DATA from disk image"
-    echo "  $0 [--image PATH] restore [BACKUP_NAME]     Restore into disk image (latest if no name)"
+    echo "  $0 [--image PATH] restore [BACKUP_NAME]     Restore into disk image (the latest complete backup if no name)"
     echo "  $0 list                                     List available backups"
     echo "  $0 [--image PATH] verify                    Check disk image has valid data"
     echo ""
