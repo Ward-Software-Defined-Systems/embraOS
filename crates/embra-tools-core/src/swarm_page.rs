@@ -623,6 +623,15 @@ pub fn verdict_word(word: VerdictWord) -> &'static str {
     }
 }
 
+/// What a member's card says of the charter. A card is drawn for every
+/// machine the charter names: one that is in the epoch joined, and how is
+/// said ([`verdict_word`]); one that is out of it declined, left or was
+/// removed, and of a machine that declined nothing says "joined": its card
+/// says what its soul made of the charter ([`judgment_word`]).
+pub fn card_verdict_word(link: Link, word: VerdictWord) -> &'static str {
+    if link == Link::Out { judgment_word(word) } else { verdict_word(word) }
+}
+
 /// A soul's judgment of a charter that is not answered yet, on the page
 /// of the instance whose soul it is. [`verdict_word`] says how a member
 /// joined; this says what the soul made of the charter.
@@ -1266,6 +1275,13 @@ mod tests {
         distinct([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(judgment_word));
         // A judgment that is not answered yet says nothing of joining.
         assert!([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].into_iter().all(|word| !judgment_word(word).contains("joined")));
+        // Nor does the card of a machine that is out of the epoch: it may have declined. A member's says how it joined.
+        for word in [VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged, VerdictWord::NotHad] {
+            assert!(!card_verdict_word(Link::Out, word).contains("joined"), "{word:?}");
+            for link in [Link::Own, Link::Up, Link::Lost] {
+                assert_eq!(card_verdict_word(link, word), verdict_word(word), "{link:?} {word:?}");
+            }
+        }
         distinct([TaskState::Open, TaskState::Reported, TaskState::Declined, TaskState::Answered].map(task_word));
         distinct([End::None, End::Satisfied, End::Broken, End::Voided].map(end_word));
         assert!([PeerStanding::Found, PeerStanding::Open, PeerStanding::Known].into_iter().all(invitable) && !invitable(PeerStanding::Busy));

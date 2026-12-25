@@ -4,8 +4,8 @@
 
 use embra_tools_core::swarm::{BUILT_IN_KINDS, Epoch as EpochFacts, FrameView, Link, Member, Phase, Role, Task, This, WireRow, kind_classes, kind_number};
 use embra_tools_core::swarm_page::{
-    Control, DATES_REFUSED, Layout, clock_word, controls, doing_word, end_word, expel_ask, frame_newest_first, ledger_word, link_word, may_expel, name_of, newest_first, phase_word, role_word,
-    span, taken_back_word, task_word, to_whom, verdict_word,
+    Control, DATES_REFUSED, Layout, card_verdict_word, clock_word, controls, doing_word, end_word, expel_ask, frame_newest_first, ledger_word, link_word, may_expel, name_of, newest_first, phase_word,
+    role_word, span, taken_back_word, task_word, to_whom,
 };
 use leptos::prelude::*;
 
@@ -72,7 +72,7 @@ fn member_card(member: Member, this: &This, bound: u32, can: &[String], page: Pa
                 <dd>{link_word(member.link)}{seen}</dd>
                 <dt>"Intelligence"</dt><dd>{doing_word(member.doing)}</dd>
                 <dt>"Swarm turns"</dt><dd>{format!("{} of {bound} this hour", member.turns_hour)}</dd>
-                {member.verdict.as_ref().map(|verdict| view! { <dt>"Charter"</dt><dd>{verdict_word(verdict.word)}</dd> })}
+                {member.verdict.as_ref().map(|verdict| view! { <dt>"Charter"</dt><dd>{card_verdict_word(member.link, verdict.word)}</dd> })}
             </dl>
             {(member.link == Link::Up).then(|| clock_word(member.clock_min)).flatten().map(|said| view! { <p class="sw-note">{said}</p> })}
             {member.paused.then(|| view! { <p class="sw-note">"Its operator holds its swarm turns."</p> })}
