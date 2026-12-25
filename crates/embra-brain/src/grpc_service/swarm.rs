@@ -1961,7 +1961,8 @@ impl Runner {
     /// intelligence gets one closing turn, to keep what is worth keeping:
     /// outside any bound, shown on every console, stopped like any turn,
     /// and its answer sent to nobody. A member its operator had paused is
-    /// elsewhere already and gets none. Then the brain writes the epoch's
+    /// elsewhere already and gets none, and neither does an instance whose
+    /// soul was sealed again since it joined. Then the brain writes the epoch's
     /// record itself and links it to what that turn saved, every session
     /// of the epoch is closed and says how the epoch ended, and the
     /// consoles go back to the session they came from.
@@ -2019,7 +2020,22 @@ impl Runner {
         // Whether the closing turn's row, which keeps the goal and the
         // end's words whole, was saved: the record points at it.
         let mut closing_row = false;
-        if in_its_session {
+        // No swarm turn is run under a soul that judged no charter, the
+        // closing turn among them (`run_one` asks the same of a turn for
+        // work). The end is seen to all the same, and the consoles are
+        // told why no turn of theirs closes it.
+        let other_soul = in_its_session && self.another_soul().is_some();
+        if other_soul {
+            warn!("swarm: the closing turn of epoch {} is not run: this instance's soul was sealed again since it joined", place.epoch);
+            self.mover.bus.notice(
+                SystemMessageType::Warning,
+                format!(
+                    "The closing turn of epoch {} is not run on this instance: its soul was sealed again since it joined, and the soul that judged the epoch's charter is not the one it has now. The epoch's record is written without it.",
+                    place.epoch
+                ),
+            );
+        }
+        if in_its_session && !other_soul {
             let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only: read_only(&cfg), closing: true }, false).keyed(goal.clone());
             let failed = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), &cfg).await;
             // The turn's report is taken once: a second read finds none, and
@@ -5567,6 +5583,42 @@ mod tests {
         let record = nodes_now.iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).unwrap_or_else(|| panic!("{nodes_now:?}"));
         assert!(record.1.contains("[cut: the whole is in the row of this epoch's closing turn, session 'epoch-3f9a1c2e77b0']"), "{}", record.1);
         assert!(!record.1.contains(words.trim()), "{}", record.1);
+    }
+
+    /// An instance whose soul was sealed again after it joined runs no
+    /// swarm turn of the epoch, its closing turn among them: the soul it
+    /// has now judged no charter. Its consoles are told why; the record is
+    /// written all the same, the epoch's session is closed, and the
+    /// consoles are back where they came from.
+    #[tokio::test]
+    async fn an_epoch_ends_without_a_closing_turn_under_a_soul_that_was_sealed_again() {
+        use prost::Message as _;
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let member = |name: &str, soul: u8| wire::Member { instance: name.into(), soul_sha256: vec![soul; 32], ..Default::default() };
+        let charter = wire::Charter { epoch_id: vec![0x3f; 16], name: "survey".into(), goal: "g".into(), members: vec![member("atlas", 1), member("boreas", 2), member("cirrus", 3)], order: vec![0, 1, 2], turn_bound: 20, ..Default::default() };
+        std::fs::create_dir_all(runner.seal.parent().unwrap()).unwrap();
+        std::fs::write(&runner.seal, format!("{}\n", hex::encode([9u8; 32]))).unwrap();
+        let mut ended = over(1, wire::Outcome::Satisfied, "the map is whole");
+        if let Some(wire::brain_down::Down::Snapshot(snapshot)) = ended.down.as_mut() {
+            snapshot.charter = charter.encode_to_vec();
+        }
+        brain.on_the_bus();
+        brain.hub.told(ended);
+        brain.settle().await;
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(model.asked().await.is_empty(), "no closing turn under a soul that judged no charter");
+        let said = brain.on_the_bus();
+        assert!(
+            said.iter().any(|event| event == "notice:The closing turn of epoch 3f9a1c2e77b0 is not run on this instance: its soul was sealed again since it joined, and the soul that judged the epoch's charter is not the one it has now. The epoch's record is written without it."),
+            "{said:?}"
+        );
+        // The record, the session and the consoles, as after any end.
+        assert!(nodes(&brain).iter().any(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")), "the record is the brain's");
+        assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+        assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("satisfied"));
+        assert_eq!(brain.active().await.as_deref(), Some("main"));
+        let _ = std::fs::remove_dir_all(runner.seal.parent().unwrap());
     }
 
     /// A member its operator had paused is in another session when the
