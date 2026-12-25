@@ -58,10 +58,10 @@ under `metadata.origin` (`identity_import` for the sealed graph,
 - **Free-form relations traverse.** `EdgeType::Other(String)` carries any
   non-empty relation string through `parse_edge`, traversal windows, the
   dump, and operator edge-type filters. `knowledge_link`'s strict
-  validation is unchanged — the intelligence mints no edge type with
-  it. The projection and a seed pack write free-form relations, and
-  `knowledge_restore` puts an edge back under the relation its record
-  names.
+  validation is unchanged — the intelligence still cannot mint edge
+  types; only the projection and a seed pack write them, and
+  `knowledge_restore` writes no free-form relation (both write theirs
+  back at boot).
 - **Identity nodes are untouchable from creation.** `knowledge_update` and
   `knowledge_unlink_node` remain restricted to `memory.semantic`/
   `memory.procedural`. Memories link INTO identity nodes via the normal

@@ -7,11 +7,27 @@
 //! restore is additive: a record whose id is present is skipped, nodes go
 //! before edges, an edge is inserted only when both of its ends exist,
 //! `identity.graph` records and the projection's edges are refused (the
-//! projection is rebuilt from the sealed soul at boot), a slim node record
-//! (no `data`) cannot be restored, and a restored node that carries a
-//! stored embedding is placed in the vector index without inference.
+//! projection is rebuilt from the sealed soul at boot), and a slim node
+//! record (no `data`) cannot be restored.
+//!
+//! The file is any file of the workspace, where the file tools write, so
+//! a record is held to what the graph's own writers write, whoever wrote
+//! it. An edge has a built-in relation, spelt as the graph spells it (a
+//! free-form one is a seed pack's or the projection's alone, and both
+//! write theirs back at boot: an edge of a pack this instance loads is
+//! left out, any other free-form one is refused), a weight above 0 and at
+//! most 1, and two different ends, each a node of the collection the
+//! record names for it; one of `knowledge_link`'s six relations passes
+//! that tool's checks, no second edge of the same source, target and
+//! relation and, for a declared supersession, two knowledge nodes and no
+//! reverse declaration (`unwritable`, `Pass::edge`, `Pass::link`). A
+//! node's vector is computed again from its text by this instance's
+//! model, once the edges are placed, and one the file carries is not
+//! taken: the index is filled from what is stored, and a vector says
+//! where a node ranks. A node record's other fields are written as the
+//! file gives them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use tokio::io::AsyncBufReadExt;
@@ -19,10 +35,12 @@ use tokio::io::AsyncBufReadExt;
 use crate::config::SystemConfig;
 use crate::db::client::{segment_ok, Segment};
 use crate::db::WardsonDbClient;
-use crate::embedding::write::{adopt_stored_vector, StoredVector};
+use crate::embedding::write::embed_node;
 use crate::tools::jail;
 
-use super::tools::{node_ids, resolve_dump_collections, resolve_dump_set, DUMP_COLLECTIONS};
+use super::seed::ORIGIN_SEED;
+use super::tools::{node_homes, resolve_dump_collections, resolve_dump_set, DUMP_COLLECTIONS, SUPERSESSION_COLLECTIONS};
+use super::types::{EdgeType, SUPERSESSION_KEY};
 
 /// The fields the server sets on an insert, stripped from a record before
 /// it is written: the intent is explicit, and `_created_at` is not
@@ -35,6 +53,9 @@ const PROJECTION_ORIGINS: [&str; 2] = ["identity_import", "user_profile"];
 
 const IDENTITY_COLLECTION: &str = crate::identity_graph::IDENTITY_COLLECTION;
 
+/// What `embed_node` patches onto a node: never taken from a record.
+const VECTOR_FIELDS: [&str; 3] = ["embedding", "embedding_model", "embedding_updated_at"];
+
 /// What became of one record.
 #[derive(Debug, Clone, PartialEq)]
 enum Outcome {
@@ -43,6 +64,11 @@ enum Outcome {
     Slim,
     EndMissing,
     IdentityRefused,
+    /// An edge of a seed pack this instance loads: the pack writes it
+    /// back at boot.
+    SeedLeftOut,
+    /// No writer of the graph writes this record, and why.
+    Refused(String),
     NotSelected,
     Malformed(String),
     Failed(String),
@@ -63,13 +89,18 @@ struct Report {
     /// Per collection, in dump order (`DUMP_COLLECTIONS`).
     tallies: Vec<(&'static str, Tally)>,
     identity_refused: usize,
+    seed_left_out: usize,
+    refused: usize,
+    refused_first: Option<String>,
     not_selected: usize,
     malformed: usize,
     malformed_first: Option<String>,
     failed: usize,
     failed_first: Option<String>,
-    /// Placed, without a stored embedding, of another model or unreadable.
-    vectors: (usize, usize, usize),
+    /// Restored nodes whose vector was computed again, and those that
+    /// were left without one (no model on the instance, or a failure).
+    embedded: usize,
+    unembedded: usize,
     records: usize,
 }
 
@@ -90,6 +121,11 @@ impl Report {
             Outcome::Slim => self.tally(collection.unwrap_or("?")).slim += 1,
             Outcome::EndMissing => self.tally("memory.edges").end_missing += 1,
             Outcome::IdentityRefused => self.identity_refused += 1,
+            Outcome::SeedLeftOut => self.seed_left_out += 1,
+            Outcome::Refused(why) => {
+                self.refused += 1;
+                self.refused_first.get_or_insert(format!("{line}: {why}"));
+            }
             Outcome::NotSelected => self.not_selected += 1,
             Outcome::Malformed(why) => {
                 self.malformed += 1;
@@ -120,6 +156,84 @@ fn stripped(data: &Value, id: &str) -> Value {
         obj.insert("_id".into(), Value::String(id.to_string()));
     }
     doc
+}
+
+/// An edge record's relation, when it is one of the built-in ones as the
+/// graph's writers spell it (`knowledge_link`'s six, the three automatic
+/// ones, `derived_from`). `EdgeType::from_str` reads a name in any case and
+/// with white space around it, and the record is written as the file
+/// spells it: a relation spelt otherwise would be stored as one no reader
+/// filters on (`"Supersedes"` with the mark declares, and no reverse check
+/// finds it).
+fn relation(record: &Value) -> Option<EdgeType> {
+    let name = record.get("edge_type").and_then(|v| v.as_str())?;
+    EdgeType::from_str(name).filter(|relation| relation.as_str() == name)
+}
+
+/// Why no writer of the graph writes this edge record, when none does.
+/// The relation is a built-in one: a free-form relation is a seed pack's
+/// or the identity projection's, both name their origin and both write
+/// their edges back at boot. The weight is above 0 and at most 1, as
+/// `knowledge_link` takes one and `derive_edges` computes one, and the two
+/// ends differ. The record's own words are not repeated in the refusal:
+/// they are a file's, and the reply is read by a model.
+fn unwritable(record: &Value, source: &str, target: &str) -> Option<&'static str> {
+    if record.get("edge_type").and_then(|v| v.as_str()).is_none() {
+        return Some("it names no relation");
+    }
+    if relation(record).is_none() {
+        return Some("its relation is not a built-in one as the graph spells it: a seed pack and the identity projection alone write another, and both write their edges back at boot");
+    }
+    if !record.get("weight").and_then(|v| v.as_f64()).is_some_and(|weight| weight > 0.0 && weight <= 1.0) {
+        return Some("its weight is not a number above 0 and at most 1");
+    }
+    if source == target {
+        return Some("it runs from a node to itself");
+    }
+    None
+}
+
+/// Whether an edge record declares a supersession: a `supersedes` edge
+/// that carries the mark (`supersession.rs::superseders_from` reads no
+/// other as one).
+fn declares(record: &Value) -> bool {
+    let marked = record.get("metadata").and_then(|m| m.get(SUPERSESSION_KEY)).and_then(|v| v.as_bool()).unwrap_or(false);
+    marked && relation(record) == Some(EdgeType::Supersedes)
+}
+
+/// What a restore asks of the instance beside its database: its embedding
+/// model, which gives a restored node its vector by the node's own text,
+/// and the seed packs it loads, which write their edges back at boot. A
+/// test stands in for both.
+trait Instance {
+    /// Whether the instance has an embedding model.
+    async fn embeds(&self) -> bool;
+    /// Embeds one node that was just written; whether its vector is stored.
+    async fn embed(&self, collection: &str, id: &str, doc: &Value) -> bool;
+    /// The names of the seed packs the instance loads.
+    fn seed_packs(&self) -> HashSet<String>;
+}
+
+/// The instance itself: its model (`embedding::write::embed_node`) and the
+/// packs of the image and of the operator's drop-ins
+/// (`seed::scan_seed_dirs`, as the boot reads them).
+struct This<'a> {
+    db: &'a WardsonDbClient,
+    config: &'a SystemConfig,
+}
+
+impl Instance for This<'_> {
+    async fn embeds(&self) -> bool {
+        crate::embedding::provider(self.config).await.is_some()
+    }
+
+    async fn embed(&self, collection: &str, id: &str, doc: &Value) -> bool {
+        embed_node(self.db, self.config, collection, id, doc, true).await
+    }
+
+    fn seed_packs(&self) -> HashSet<String> {
+        super::seed::scan_seed_dirs().0.into_iter().map(|file| file.pack.name).collect()
+    }
 }
 
 /// Insert, or in a dry run look, by id: present ids are skipped.
@@ -154,15 +268,34 @@ fn source_line(meta: &Value) -> String {
     }
 }
 
-struct Pass<'a> {
+/// Where the nodes of the graph and of the file are: an id, and each
+/// collection that holds it.
+type Homes = HashMap<String, Vec<&'static str>>;
+
+struct Pass<'a, I: Instance> {
     db: &'a WardsonDbClient,
-    config: &'a SystemConfig,
+    instance: &'a I,
     dry_run: bool,
     selected: HashSet<&'static str>,
+    /// The seed packs this instance loads, by name, read when the first
+    /// edge of a pack is met.
+    packs: std::sync::OnceLock<HashSet<String>>,
 }
 
-impl Pass<'_> {
-    async fn node(&self, record: &Value, known: &mut HashSet<String>, report: &mut Report, line: &str) {
+/// What pass two keeps of its run: the declared supersessions and the
+/// links it placed, for the checks a dry run cannot read back.
+#[derive(Default)]
+struct Placed {
+    supersessions: HashSet<(String, String)>,
+    links: HashSet<(String, String, String)>,
+}
+
+impl<I: Instance> Pass<'_, I> {
+    /// `known`: the nodes of the file that are in the graph after this
+    /// pass (inserted, or present), each with its collection. `to_embed`:
+    /// the nodes it inserted that take a vector, each with the document
+    /// it was written as.
+    async fn node(&self, record: &Value, known: &mut HashMap<String, &'static str>, to_embed: &mut Vec<(&'static str, String, Value)>, report: &mut Report, line: &str) {
         let collection = record.get("collection").and_then(|v| v.as_str());
         let id = record.get("_id").and_then(|v| v.as_str());
         let (Some(collection), Some(id)) = (collection, id) else {
@@ -189,28 +322,69 @@ impl Pass<'_> {
             report.count(Some(collection), line, Outcome::Slim);
             return;
         };
-        let doc = stripped(data, id);
+        // A vector is computed from the text it stands for, by this
+        // instance's model: the record is written without the one it
+        // carries, and embedded once the edges are placed.
+        let mut doc = stripped(data, id);
+        if let Some(obj) = doc.as_object_mut() {
+            for field in VECTOR_FIELDS {
+                obj.remove(field);
+            }
+        }
         let outcome = place(self.db, self.dry_run, collection, id, &doc).await;
         if matches!(outcome, Outcome::Inserted | Outcome::Present) {
-            known.insert(id.to_string());
+            known.insert(id.to_string(), collection);
         }
-        if !self.dry_run
-            && outcome == Outcome::Inserted
-            && crate::embedding::cache::EMBEDDED_COLLECTIONS.contains(&collection)
-        {
-            match adopt_stored_vector(self.config, collection, id, &doc).await {
-                StoredVector::Placed => report.vectors.0 += 1,
-                StoredVector::NoEmbedding => report.vectors.1 += 1,
-                StoredVector::OtherModel | StoredVector::Malformed => report.vectors.2 += 1,
-                // No provider on this instance: the index is not in use, and
-                // the backfill places the vector when one is.
-                StoredVector::NoProvider => {}
-            }
+        if !self.dry_run && outcome == Outcome::Inserted && crate::embedding::cache::EMBEDDED_COLLECTIONS.contains(&collection) {
+            to_embed.push((collection, id.to_string(), doc));
         }
         report.count(Some(collection), line, outcome);
     }
 
-    async fn edge(&self, record: &Value, ends: &HashSet<String>, report: &mut Report, line: &str) {
+    /// Whether `pack` is a seed pack this instance loads: one that writes
+    /// its edges back at boot.
+    fn loads(&self, pack: Option<&str>) -> bool {
+        let packs = self.packs.get_or_init(|| self.instance.seed_packs());
+        pack.is_some_and(|name| packs.contains(name))
+    }
+
+    /// `knowledge_link`'s checks beyond the ends (`tools.rs::write_link`),
+    /// for a record of one of its six relations: no edge of the same
+    /// source, target and relation is there yet, under whatever id, and a
+    /// declared supersession joins two knowledge nodes of which the target
+    /// does not supersede the source already. Both are asked of the graph
+    /// and of what this run placed (`placed`).
+    async fn link(&self, record: &Value, relation: &EdgeType, (source, target): (&str, &str), placed: &Placed) -> Result<(), Outcome> {
+        let triple = |from: &str, to: &str| serde_json::json!({ "filter": { "source_id": from, "target_id": to, "edge_type": relation.as_str() }, "limit": 1 });
+        let there = |found: Result<Vec<Value>, _>, what: &str| match found {
+            Ok(found) => Ok(!found.is_empty()),
+            Err(e) => Err(Outcome::Failed(format!("{what} could not be checked: {e}"))),
+        };
+        // The same link under another id: it is there.
+        if placed.links.contains(&(source.to_string(), target.to_string(), relation.as_str().to_string()))
+            || there(self.db.query("memory.edges", &triple(source, target)).await, "an edge of the same source, target and relation")?
+        {
+            return Err(Outcome::Present);
+        }
+        if !declares(record) {
+            return Ok(());
+        }
+        let home = |key: &str| record.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        let (source_home, target_home) = (home("source_collection"), home("target_collection"));
+        if !(SUPERSESSION_COLLECTIONS.contains(&source_home) && SUPERSESSION_COLLECTIONS.contains(&target_home)) {
+            return Err(Outcome::Refused(format!(
+                "a declared supersession joins two knowledge nodes ({}), and the record names another collection for an end",
+                SUPERSESSION_COLLECTIONS.join(" or ")
+            )));
+        }
+        if placed.supersessions.contains(&(target.to_string(), source.to_string())) || there(self.db.query("memory.edges", &triple(target, source)).await, "the reverse supersedes edge")? {
+            return Err(Outcome::Refused(format!("{target_home}:{target} already supersedes {source_home}:{source}: a node cannot supersede what supersedes it")));
+        }
+        Ok(())
+    }
+
+    /// `ends`: where the nodes of the graph and of the file are.
+    async fn edge(&self, record: &Value, ends: &Homes, placed: &mut Placed, report: &mut Report, line: &str) {
         if !self.selected.contains("memory.edges") {
             report.count(None, line, Outcome::NotSelected);
             return;
@@ -224,17 +398,51 @@ impl Pass<'_> {
             report.count(None, line, Outcome::Malformed(format!("id refused: {e}")));
             return;
         }
-        let origin = record.get("metadata").and_then(|m| m.get("origin")).and_then(|v| v.as_str());
+        let metadata = |key: &str| record.get("metadata").and_then(|m| m.get(key)).and_then(|v| v.as_str());
+        let origin = metadata("origin");
         if origin.is_some_and(|o| PROJECTION_ORIGINS.contains(&o)) {
             report.count(None, line, Outcome::IdentityRefused);
             return;
         }
-        if !ends.contains(source) || !ends.contains(target) {
-            report.count(None, line, Outcome::EndMissing);
+        // A pack this instance loads writes its edges back at boot. An
+        // edge of a pack that is not loaded any more (a drop-in taken
+        // away, a pack the image no longer carries) has no such writer:
+        // it is held to the rules below like any other record.
+        if origin == Some(ORIGIN_SEED) && self.loads(metadata("pack")) {
+            report.count(None, line, Outcome::SeedLeftOut);
+            return;
+        }
+        if let Some(why) = unwritable(record, source, target) {
+            report.count(None, line, Outcome::Refused(why.to_string()));
+            return;
+        }
+        // Each end is a node of the collection the record names for it:
+        // a hop reads an edge by its end's id and collection together.
+        let holds = |id: &str, home: Option<&str>| ends.get(id).map(|homes| home.is_some_and(|home| homes.contains(&home)));
+        match (holds(source, field("source_collection")), holds(target, field("target_collection"))) {
+            (None, _) | (_, None) => {
+                report.count(None, line, Outcome::EndMissing);
+                return;
+            }
+            (Some(true), Some(true)) => {}
+            _ => {
+                report.count(None, line, Outcome::Refused("it names a collection for an end that does not hold that node".to_string()));
+                return;
+            }
+        }
+        let relation = relation(record).expect("unwritable let it through");
+        if relation.is_brain_created() && let Err(outcome) = self.link(record, &relation, (source, target), placed).await {
+            report.count(Some("memory.edges"), line, outcome);
             return;
         }
         let doc = stripped(record, id);
         let outcome = place(self.db, self.dry_run, "memory.edges", id, &doc).await;
+        if relation.is_brain_created() && outcome == Outcome::Inserted {
+            placed.links.insert((source.to_string(), target.to_string(), relation.as_str().to_string()));
+            if declares(record) {
+                placed.supersessions.insert((source.to_string(), target.to_string()));
+            }
+        }
         report.count(Some("memory.edges"), line, outcome);
     }
 }
@@ -269,6 +477,18 @@ pub(crate) async fn run_knowledge_restore(
     dry_run: bool,
     root: &str,
 ) -> Result<String, String> {
+    restore_with(db, &This { db, config }, file, collections, dry_run, root).await
+}
+
+/// [`run_knowledge_restore`], with what stands for the instance.
+async fn restore_with(
+    db: &WardsonDbClient,
+    instance: &impl Instance,
+    file: &str,
+    collections: Option<Vec<String>>,
+    dry_run: bool,
+    root: &str,
+) -> Result<String, String> {
     let started = std::time::Instant::now();
     if collections.as_deref().is_some_and(|c| c.iter().any(|name| name == "identity")) {
         return Err("identity is not restorable: the projection is rebuilt from the sealed soul at boot".into());
@@ -279,17 +499,18 @@ pub(crate) async fn run_knowledge_restore(
         .collect();
     let set = resolve_dump_set(root, file).await?;
     let lines = records(&set.paths).await?;
-    // The graph's node ids first, when edges are to be placed: an end check
-    // that cannot be made places no edge, and that is known before a node
-    // is written.
-    let mut ends: HashSet<String> = if selected.contains("memory.edges") {
-        node_ids(db).await.map_err(|e| format!("the graph's node ids could not be listed ({e}); nothing was restored"))?
+    // Where the graph's nodes are first, when edges are to be placed: an
+    // end check that cannot be made places no edge, and that is known
+    // before a node is written.
+    let mut ends: Homes = if selected.contains("memory.edges") {
+        node_homes(db).await.map_err(|e| format!("the graph's node ids could not be listed ({e}); nothing was restored"))?
     } else {
-        HashSet::new()
+        Homes::new()
     };
-    let pass = Pass { db, config, dry_run, selected };
+    let pass = Pass { db, instance, dry_run, selected, packs: std::sync::OnceLock::new() };
     let mut report = Report::default();
-    let mut known: HashSet<String> = HashSet::new();
+    let mut known: HashMap<String, &'static str> = HashMap::new();
+    let mut to_embed: Vec<(&'static str, String, Value)> = Vec::new();
     // Pass one: the meta line and every node, in file order.
     for (line, record) in &lines {
         let record = match record {
@@ -306,19 +527,42 @@ pub(crate) async fn run_knowledge_restore(
                     report.source = Some(source_line(record));
                 }
             }
-            Some("node") => pass.node(record, &mut known, &mut report, line).await,
+            Some("node") => pass.node(record, &mut known, &mut to_embed, &mut report, line).await,
             Some("edge") => {}
             Some(other) => report.count(None, line, Outcome::Malformed(format!("unknown record type '{other}'"))),
             None => report.count(None, line, Outcome::Malformed("a record without a type".into())),
         }
     }
-    ends.extend(known);
+    for (id, home) in known {
+        let homes = ends.entry(id).or_default();
+        if !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
     // Pass two: the edges, each end a node of the graph or of pass one.
+    let mut placed = Placed::default();
     for (line, record) in &lines {
         if let Ok(record) = record
             && record.get("type").and_then(|v| v.as_str()) == Some("edge")
         {
-            pass.edge(record, &ends, &mut report, line).await;
+            pass.edge(record, &ends, &mut placed, &mut report, line).await;
+        }
+    }
+    // Last, the vectors of the nodes that were inserted: inference takes
+    // its time (about 55 ms a node), and a call that is cut during it has
+    // placed every record already. A node left without a vector is said,
+    // and the backfill computes it.
+    if !to_embed.is_empty() {
+        if instance.embeds().await {
+            for (collection, id, doc) in &to_embed {
+                if instance.embed(collection, id, doc).await {
+                    report.embedded += 1;
+                } else {
+                    report.unembedded += 1;
+                }
+            }
+        } else {
+            report.unembedded = to_embed.len();
         }
     }
     let inserted: usize = report.tallies.iter().map(|(_, t)| t.inserted).sum();
@@ -328,7 +572,10 @@ pub(crate) async fn run_knowledge_restore(
         inserted,
         present = report.tallies.iter().map(|(_, t)| t.present).sum::<usize>(),
         end_missing = report.tallies.iter().map(|(_, t)| t.end_missing).sum::<usize>(),
-        refused = report.identity_refused,
+        refused = report.identity_refused + report.refused,
+        seed_left_out = report.seed_left_out,
+        embedded = report.embedded,
+        unembedded = report.unembedded,
         malformed = report.malformed,
         failed = report.failed,
         dry_run,
@@ -359,6 +606,12 @@ fn render(report: &Report, label: &str, dry_run: bool, seconds: f64) -> String {
             report.identity_refused
         ));
     }
+    if report.seed_left_out > 0 {
+        out.push_str(&format!("  seed packs: {} left out (a loaded pack writes its edges back at the next boot)\n", report.seed_left_out));
+    }
+    if report.refused > 0 {
+        out.push_str(&format!("  refused: {} (first: {})\n", report.refused, report.refused_first.as_deref().unwrap_or("?")));
+    }
     if report.not_selected > 0 {
         out.push_str(&format!("  not selected: {}\n", report.not_selected));
     }
@@ -369,10 +622,10 @@ fn render(report: &Report, label: &str, dry_run: bool, seconds: f64) -> String {
             report.malformed_first.as_deref().unwrap_or("?")
         ));
     }
-    let (placed, without, other) = report.vectors;
-    if placed + without + other > 0 {
+    if report.embedded + report.unembedded > 0 {
         out.push_str(&format!(
-            "  vectors: {placed} placed, {without} without a stored embedding, {other} of another model or unreadable\n"
+            "  vectors: {} computed again from the restored text, {} left without one (a vector the file carries is not taken; /embeddings backfill computes what is left)\n",
+            report.embedded, report.unembedded
         ));
     }
     if report.failed > 0 {
@@ -409,7 +662,7 @@ use crate::tools::registry::DispatchContext;
 #[embra_tool(
     name = "knowledge_restore",
     is_side_effectful = true,
-    description = "Put the records of a knowledge_dump set or a removal record (the files under /embra/workspace/KG_DUMPS that forget, knowledge_unlink_node and knowledge_sweep_orphans write before they delete) back into the knowledge graph by id. file is one file, or a stem whose -partNNNN.jsonl parts are read in order. Additive: a record whose id is present is skipped, nodes go before edges, an edge is inserted only when both of its ends exist, identity.graph records and the identity projection's edges are refused (the projection is rebuilt from the sealed soul at boot), and a slim node record (no payload) cannot be restored. A restored node that carries a stored embedding is placed in the vector index without re-embedding. dry_run=true counts what would be inserted and writes nothing."
+    description = "Put the records of a knowledge_dump set or a removal record (the files under /embra/workspace/KG_DUMPS that forget, knowledge_unlink_node and knowledge_sweep_orphans write before they delete) back into the knowledge graph by id. file is one file, or a stem whose -partNNNN.jsonl parts are read in order. Additive: a record whose id is present is skipped, nodes go before edges, an edge is inserted only when both of its ends exist, identity.graph records and the identity projection's edges are refused (the projection is rebuilt from the sealed soul at boot), and a slim node record (no payload) cannot be restored. An edge record is held to rules, whoever wrote the file: a built-in relation spelt as the graph spells it, a weight above 0 and at most 1, two different ends that are nodes of the collections the record names; an edge of one of knowledge_link's relations is skipped when one of the same source, target and relation is there, and a declared supersedes edge joins two knowledge nodes of which the target does not supersede the source; an edge of a seed pack this instance loads is left out (the pack writes its edges back at boot). A restored node's vector is computed again from its text once the edges are placed; one the file carries is not taken, and the reply says how many nodes were left without one. dry_run=true counts what would be inserted and writes nothing."
 )]
 pub struct KnowledgeRestoreArgs {
     /// A file name or a stem under /embra/workspace/KG_DUMPS, or a path
@@ -457,8 +710,9 @@ mod tests {
     }
 
     /// The graph's node collections: `memory.semantic` holds `ids`, the
-    /// other three nothing.
+    /// other three nothing; and no edge is in it yet.
     async fn graph_holds(server: &MockServer, ids: &[&str]) {
+        Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(data(json!([]))).mount(server).await;
         for collection in super::super::tools::ENDPOINT_COLLECTIONS {
             let held: Vec<&str> = if collection == "memory.semantic" { ids.to_vec() } else { vec![] };
             Mock::given(method("POST"))
@@ -546,7 +800,7 @@ mod tests {
         let db = WardsonDbClient::from_url(&server.uri());
 
         let out = run_knowledge_restore(&db, &test_config(), "r.jsonl", None, false, root.path()).await.expect("restored");
-        assert!(out.starts_with(&format!("knowledge_restore ← {}/KG_DUMPS/r.jsonl\n  source: removed by forget of memory.entries:e1 (generated 2026-10-30T12:00:00Z)\n  memory.entries: 1 inserted, 0 present, 0 slim\n  memory.semantic: 1 inserted, 1 present, 0 slim\n  memory.edges: 1 inserted, 0 present, 0 end missing\n  total: 3 inserted of 4 records, ", root.path())), "{out}");
+        assert!(out.starts_with(&format!("knowledge_restore ← {}/KG_DUMPS/r.jsonl\n  source: removed by forget of memory.entries:e1 (generated 2026-10-30T12:00:00Z)\n  memory.entries: 1 inserted, 0 present, 0 slim\n  memory.semantic: 1 inserted, 1 present, 0 slim\n  memory.edges: 1 inserted, 0 present, 0 end missing\n  vectors: 0 computed again from the restored text, 1 left without one (a vector the file carries is not taken; /embeddings backfill computes what is left)\n  total: 3 inserted of 4 records, ", root.path())), "{out}");
         assert!(out.ends_with("\n  note: a restored node whose entry's pointer is missing is healed or adopted by knowledge_sweep_orphans"), "{out}");
         let writes = writes_seen(&server).await;
         let order: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
@@ -643,6 +897,219 @@ mod tests {
         assert!(server.received_requests().await.unwrap_or_default().is_empty(), "a refused file reads nothing");
     }
 
+    /// What stands for the instance in these tests: an embedding model that
+    /// stores a vector for every node but the ones it is told to fail on,
+    /// and the seed packs it loads. Each embedding notes how many records
+    /// the database had been sent by then.
+    struct Stand<'a> {
+        server: &'a MockServer,
+        has_model: bool,
+        fails_on: &'a [&'a str],
+        packs: &'a [&'a str],
+        embedded: std::sync::Mutex<Vec<(String, usize)>>,
+    }
+
+    impl<'a> Stand<'a> {
+        fn new(server: &'a MockServer) -> Self {
+            Stand { server, has_model: true, fails_on: &[], packs: &[], embedded: std::sync::Mutex::new(Vec::new()) }
+        }
+    }
+
+    impl Instance for Stand<'_> {
+        async fn embeds(&self) -> bool {
+            self.has_model
+        }
+
+        async fn embed(&self, collection: &str, id: &str, _doc: &Value) -> bool {
+            let written = writes_seen(self.server).await.len();
+            self.embedded.lock().unwrap().push((format!("{collection}:{id}"), written));
+            !self.fails_on.contains(&id)
+        }
+
+        fn seed_packs(&self) -> HashSet<String> {
+            self.packs.iter().map(|name| name.to_string()).collect()
+        }
+    }
+
+    /// An edge record is held to what the graph's own writers write,
+    /// whoever wrote the file (it is any file of the workspace, where the
+    /// file tools write). Its relation is a built-in one, spelt as the
+    /// graph spells it: a free-form one is a seed pack's or the identity
+    /// projection's alone, and both write theirs back at boot. Its weight
+    /// is above 0 and at most 1, it does not run from a node to itself,
+    /// and each end is a node of the collection the record names for it.
+    /// One of `knowledge_link`'s relations passes that tool's checks: no
+    /// second edge of the same source, target and relation, and a declared
+    /// supersession joins two knowledge nodes of which the target does not
+    /// supersede the source, in the graph or earlier in the file.
+    #[tokio::test]
+    async fn an_edge_record_is_held_to_what_the_graphs_writers_write() {
+        let marked = |mut e: Value| {
+            e["metadata"] = json!({"supersession": true});
+            e
+        };
+        let with = |mut e: Value, key: &str, value: Value| {
+            e[key] = value;
+            e
+        };
+        let without = |mut e: Value, key: &str| {
+            e.as_object_mut().unwrap().remove(key);
+            e
+        };
+        let root = workspace_with(
+            "r.jsonl",
+            &[
+                // Refused: no built-in relation, or one the graph spells otherwise.
+                edge_record("f1", "has_trait", "n1", "n2"),
+                marked(edge_record("f2", "Supersedes", "n1", "n3")),
+                edge_record("f3", " related_to", "n1", "n2"),
+                without(edge_record("u1", "related_to", "n1", "n2"), "edge_type"),
+                // Refused: no weight a writer gives, a node to itself, an end in another collection than the one named.
+                with(edge_record("w1", "related_to", "n1", "n2"), "weight", json!(9.0)),
+                without(edge_record("w2", "related_to", "n1", "n2"), "weight"),
+                edge_record("l1", "related_to", "n1", "n1"),
+                with(edge_record("h1", "enables", "n1", "n2"), "target_collection", json!("memory.procedural")),
+                // Refused: a supersession that names an entry, and one whose target supersedes its source already.
+                with(marked(edge_record("d3", "supersedes", "n1", "n2")), "source_collection", json!("memory.entries")),
+                marked(edge_record("d2", "supersedes", "n2", "n3")),
+                // Placed: a supersession knowledge_link would take. Then its reverse: refused.
+                marked(edge_record("d1", "supersedes", "n1", "n2")),
+                marked(edge_record("d4", "supersedes", "n2", "n1")),
+                // Placed: a link as knowledge_link writes one. Then the same link under another id: it is there.
+                edge_record("c1", "refines", "n1", "n2"),
+                edge_record("c2", "refines", "n1", "n2"),
+                // Present: the graph holds this link under another id.
+                edge_record("c3", "depends_on", "n2", "n3"),
+                // Placed: an automatic edge.
+                edge_record("a1", "same_session", "n1", "n2"),
+            ],
+        );
+        let server = server_accepting_writes(&["n1", "n2", "n3"]).await;
+        // In the graph n3 supersedes n2 already, and n2 depends on n3.
+        for (from, to) in [("n3", "n2"), ("n2", "n3")] {
+            let kind = if from == "n3" { "supersedes" } else { "depends_on" };
+            Mock::given(method("POST"))
+                .and(path("/memory.edges/query"))
+                .and(move |req: &Request| body(req)["filter"]["source_id"] == from && body(req)["filter"]["target_id"] == to && body(req)["filter"]["edge_type"] == kind)
+                .respond_with(data(json!([{"_id": "x1"}])))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        let db = WardsonDbClient::from_url(&server.uri());
+
+        let out = run_knowledge_restore(&db, &test_config(), "r.jsonl", None, false, root.path()).await.expect("ran");
+        let written: Vec<String> = writes_seen(&server).await.iter().map(|w| w.1["_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(written, ["d1", "c1", "a1"], "{out}");
+        assert!(out.contains("\n  memory.edges: 3 inserted, 2 present, 0 end missing\n"), "{out}");
+        assert!(out.contains("\n  refused: 11 (first: r.jsonl:1: its relation is not a built-in one as the graph spells it: a seed pack and the identity projection alone write another, and both write their edges back at boot)\n"), "{out}");
+        assert!(out.contains("\n  total: 3 inserted of 16 records, "), "{out}");
+
+        // Each rule by itself, in a dry run: what is refused is said for the first record.
+        for (record, why) in [
+            (marked(edge_record("f2", "Supersedes", "n1", "n3")), "its relation is not a built-in one as the graph spells it: a seed pack and the identity projection alone write another, and both write their edges back at boot"),
+            (with(edge_record("w1", "related_to", "n1", "n2"), "weight", json!(0.0)), "its weight is not a number above 0 and at most 1"),
+            (edge_record("l1", "related_to", "n1", "n1"), "it runs from a node to itself"),
+            (with(edge_record("h1", "enables", "n1", "n2"), "target_collection", json!("memory.procedural")), "it names a collection for an end that does not hold that node"),
+            (without(edge_record("h2", "enables", "n1", "n2"), "source_collection"), "it names a collection for an end that does not hold that node"),
+            (marked(edge_record("d2", "supersedes", "n2", "n3")), "memory.semantic:n3 already supersedes memory.semantic:n2: a node cannot supersede what supersedes it"),
+        ] {
+            let root = workspace_with("one.jsonl", &[record]);
+            let out = run_knowledge_restore(&db, &test_config(), "one.jsonl", None, true, root.path()).await.expect("ran");
+            assert!(out.contains(&format!("\n  refused: 1 (first: one.jsonl:1: {why})\n")), "{out}");
+        }
+        // A declared supersession between a knowledge node and one of another collection: the graph's nodes say where each is.
+        let server = server_accepting_writes(&["n1"]).await;
+        Mock::given(method("POST")).and(path("/memory.entries/aggregate")).respond_with(data(json!([{"_id": "e1", "count": 1}]))).with_priority(1).mount(&server).await;
+        Mock::given(method("POST")).and(path("/memory.entries/query")).respond_with(data(json!({"count": 1}))).with_priority(1).mount(&server).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let root = workspace_with("one.jsonl", &[with(marked(edge_record("d3", "supersedes", "n1", "e1")), "target_collection", json!("memory.entries"))]);
+        let out = run_knowledge_restore(&db, &test_config(), "one.jsonl", None, true, root.path()).await.expect("ran");
+        assert!(out.contains("\n  refused: 1 (first: one.jsonl:1: a declared supersession joins two knowledge nodes (memory.semantic or memory.procedural), and the record names another collection for an end)\n"), "{out}");
+        // The same two in a dry run: the reverse of a supersession the run would place is refused all the same.
+        let root = workspace_with("two.jsonl", &[marked(edge_record("d1", "supersedes", "n1", "n2")), marked(edge_record("d4", "supersedes", "n2", "n1")), edge_record("c1", "refines", "n1", "n2"), edge_record("c2", "refines", "n1", "n2")]);
+        let server = server_accepting_writes(&["n1", "n2"]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let out = run_knowledge_restore(&db, &test_config(), "two.jsonl", None, true, root.path()).await.expect("ran");
+        assert!(out.contains("\n  memory.edges: 2 inserted, 1 present, 0 end missing\n") && out.contains("\n  refused: 1 (first: two.jsonl:2: memory.semantic:n1 already supersedes memory.semantic:n2"), "{out}");
+        assert!(writes_seen(&server).await.is_empty());
+    }
+
+    /// An edge of a seed pack this instance loads is left out: the pack
+    /// writes its edges back at boot. An edge of a pack that is not loaded
+    /// any more has no such writer, and is held to the rules like any
+    /// other: one of a built-in relation is restored, a free-form one is
+    /// refused.
+    #[tokio::test]
+    async fn a_seed_packs_edge_is_left_to_the_pack_only_where_the_pack_is_loaded() {
+        let of_pack = |id: &str, relation: &str, pack: &str| {
+            let mut e = edge_record(id, relation, "n1", "n2");
+            e["metadata"] = json!({"origin": "knowledge_seed", "pack": pack});
+            e
+        };
+        let root = workspace_with(
+            "r.jsonl",
+            &[of_pack("s1", "related_to", "a-pack"), of_pack("s2", "explains", "a-pack"), of_pack("s3", "related_to", "a-pack-that-left"), of_pack("s4", "explains", "a-pack-that-left")],
+        );
+        let server = server_accepting_writes(&["n1", "n2"]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let instance = Stand { packs: &["a-pack"], ..Stand::new(&server) };
+        let out = restore_with(&db, &instance, "r.jsonl", None, false, root.path()).await.expect("ran");
+        let written: Vec<String> = writes_seen(&server).await.iter().map(|w| w.1["_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(written, ["s3"], "{out}");
+        assert!(out.contains("\n  memory.edges: 1 inserted, 0 present, 0 end missing\n  seed packs: 2 left out (a loaded pack writes its edges back at the next boot)\n  refused: 1 (first: r.jsonl:4: its relation is not a built-in one as the graph spells it"), "{out}");
+    }
+
+    /// A node's vector is computed from the text it stands for, by this
+    /// instance's embedding model: one a file carries is not taken, so the
+    /// record is written without it (the index is filled from what is
+    /// stored). The inserted nodes are embedded once every record is
+    /// placed, a present one is not, and the reply says how many have a
+    /// vector and how many were left without one: all of them where the
+    /// instance has no embedding model.
+    #[tokio::test]
+    async fn a_restored_nodes_vector_is_computed_again_after_the_edges_and_never_taken_from_the_file() {
+        let carries_one = |id: &str, collection: &str| {
+            let mut record = node(collection, id, "one");
+            record["data"]["embedding"] = json!("AAAAPwAAAD8=");
+            record["data"]["embedding_model"] = json!("some-model");
+            record["data"]["embedding_updated_at"] = json!("2026-05-01T00:00:00Z");
+            record
+        };
+        let lines = [carries_one("n1", "memory.semantic"), carries_one("n2", "memory.semantic"), carries_one("p1", "memory.procedural"), carries_one("e1", "memory.entries"), carries_one("n9", "memory.semantic"), edge_record("c1", "refines", "n1", "n2")];
+        let root = workspace_with("r.jsonl", &lines);
+        let server = server_accepting_writes(&[]).await;
+        // n9 is in the graph already.
+        Mock::given(method("POST"))
+            .and(path("/memory.semantic/docs"))
+            .and(|req: &Request| body(req)["_id"] == "n9")
+            .respond_with(ResponseTemplate::new(409).set_body_string("DOCUMENT_CONFLICT"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let instance = Stand { fails_on: &["n2"], ..Stand::new(&server) };
+        let out = restore_with(&db, &instance, "r.jsonl", None, false, root.path()).await.expect("restored");
+        let writes = writes_seen(&server).await;
+        assert_eq!(writes[0].1, json!({"_id": "n1", "content": "one", "created_at": "2026-05-01T00:00:00Z"}), "the record is written without the file's vector");
+        assert!(writes.iter().all(|w| w.1.get("embedding").is_none() && w.1.get("embedding_model").is_none()), "{writes:?}");
+        // The three inserted nodes that take a vector, each after all six records were sent: no entry, no present node.
+        assert_eq!(*instance.embedded.lock().unwrap(), [("memory.semantic:n1".to_string(), 6), ("memory.semantic:n2".to_string(), 6), ("memory.procedural:p1".to_string(), 6)]);
+        assert!(out.contains("\n  vectors: 2 computed again from the restored text, 1 left without one (a vector the file carries is not taken; /embeddings backfill computes what is left)\n"), "{out}");
+
+        // No embedding model on the instance: every inserted node is left without one, and said.
+        let server = server_accepting_writes(&[]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let instance = Stand { has_model: false, ..Stand::new(&server) };
+        let out = restore_with(&db, &instance, "r.jsonl", None, false, root.path()).await.expect("restored");
+        assert!(instance.embedded.lock().unwrap().is_empty());
+        assert!(out.contains("\n  vectors: 0 computed again from the restored text, 4 left without one "), "{out}");
+        // A dry run writes nothing and embeds nothing.
+        let instance = Stand::new(&server);
+        let out = restore_with(&db, &instance, "r.jsonl", None, true, root.path()).await.expect("ran");
+        assert!(instance.embedded.lock().unwrap().is_empty() && !out.contains("vectors:"), "{out}");
+    }
+
     /// A removal record of the sweep restores what the sweep removed: the
     /// POST bodies are the edge documents, the server's fields and the
     /// dump's discriminator aside.
@@ -685,18 +1152,6 @@ mod tests {
         let writes = writes_seen(&server).await;
         let order: Vec<&str> = writes.iter().map(|w| w.1["_id"].as_str().unwrap()).collect();
         assert_eq!(order, ["n1", "n2", "c1"]);
-    }
-
-    #[test]
-    fn a_stored_vector_decodes_only_for_the_providers_model() {
-        use crate::embedding::write::stored_vector;
-        let vector = vec![0.5f32, -0.25, 0.125];
-        let doc = json!({"embedding": crate::embedding::encode_vector(&vector), "embedding_model": "m"});
-        assert_eq!(stored_vector(&doc, 3, "m").unwrap(), vector);
-        assert_eq!(stored_vector(&doc, 3, "other").unwrap_err(), StoredVector::OtherModel);
-        assert_eq!(stored_vector(&doc, 4, "m").unwrap_err(), StoredVector::Malformed, "the wrong width is no vector");
-        assert_eq!(stored_vector(&json!({"content": "x"}), 3, "m").unwrap_err(), StoredVector::NoEmbedding);
-        assert_eq!(stored_vector(&json!({"embedding": "", "embedding_model": "m"}), 3, "m").unwrap_err(), StoredVector::NoEmbedding);
     }
 
     #[test]

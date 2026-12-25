@@ -388,7 +388,7 @@ const BRAIN_CREATED_TYPES: &str = "enables, contradicts, refines, depends_on, re
 
 /// The collections a declared supersession may join: the knowledge nodes.
 /// An identity node is sealed and an entry is not a node.
-const SUPERSESSION_COLLECTIONS: [&str; 2] = ["memory.semantic", "memory.procedural"];
+pub(crate) const SUPERSESSION_COLLECTIONS: [&str; 2] = ["memory.semantic", "memory.procedural"];
 
 /// Write one edge `source --edge_type--> target` after the checks
 /// `knowledge_link` makes once its arguments are parsed: both ends exist and
@@ -1808,7 +1808,7 @@ fn edited_nodes_text(edited: usize, read: usize, total: u64, saturated: bool) ->
 /// brain-authored count is exact arithmetic, not an estimate: free-form
 /// (non-built-in) type names come from a writer that labels its origin,
 /// the projection or a seed pack (`knowledge_link`'s strict gate never
-/// mints them; `knowledge_restore` writes what its record names), so
+/// mints them, and `knowledge_restore` writes none), so
 ///   projected-in-builtin-buckets = origin-labeled − free-form-bucket sum
 ///   authored = brain-created-bucket sum − projected-in-builtin-buckets.
 /// The origin line renders only when a projection exists (labeled > 0); a
@@ -2458,7 +2458,13 @@ async fn edge_endpoints(
 /// than the collection counted just before it. A collection the server does
 /// not have holds nothing.
 pub(crate) async fn node_ids(db: &WardsonDbClient) -> Result<std::collections::HashSet<String>, String> {
-    let mut ids: std::collections::HashSet<String> = Default::default();
+    Ok(node_homes(db).await?.into_keys().collect())
+}
+
+/// [`node_ids`], each id with the collections that hold it (one, where ids
+/// are what the writers make them): an edge names its end by both.
+pub(crate) async fn node_homes(db: &WardsonDbClient) -> Result<std::collections::HashMap<String, Vec<&'static str>>, String> {
+    let mut homes: std::collections::HashMap<String, Vec<&'static str>> = Default::default();
     for collection in ENDPOINT_COLLECTIONS {
         let counted = match db.count(collection).await {
             Ok(n) => n,
@@ -2476,9 +2482,11 @@ pub(crate) async fn node_ids(db: &WardsonDbClient) -> Result<std::collections::H
                 listed.len()
             ));
         }
-        ids.extend(listed.into_keys());
+        for id in listed.into_keys() {
+            homes.entry(id).or_default().push(collection);
+        }
     }
-    Ok(ids)
+    Ok(homes)
 }
 
 /// The edges that name one of `dangling`, at most `cap` of them, and
