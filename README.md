@@ -46,168 +46,37 @@
 
 Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and bare metal (the A/B slots with rollback, the signed update, the hypervisor and bare-metal drivers with their firmware, the display console, the installer ISO, the console login and disk encryption, and TLS between the OS's services, landed in Phase 2's waves; keys and a TPM for the disk follow) and sovereign intelligence through native LLMs, models that run on the machine itself, and through embraOS-Epoch-Swarm, several instances working toward one goal for the life of an epoch (both experimental); a governed module system with an `embractl` management CLI; a custom kernel; and the custom embraOS-QNM-Core model option with Kubernetes deployment. The roadmap and per-phase delivery status live in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
-> **embraOS-Epoch-Swarm — experimental.** Two to sixteen embraOS instances on one network,
-> all on one build of embraOS, work toward one goal for the life of an epoch. One leads, and its operator works there;
-> the others are members. Each keeps its own sealed soul, provider, tools, memory and
-> workspace: nothing of one reaches another except what its intelligence writes, in a
-> message or in the epoch's ledger, and what its soul's judgment of the charter says: its reason and
-> at most twelve lines of the soul. The swarm is off until `/swarm on`. The instances find each other on a multicast
-> group of their segment, over IPv4 or IPv6 link-local addresses, and every two members
-> speak over TLS 1.3 with a certificate at both ends: a member is known by its machine's own
-> certificate authority. At the instance that leads, the operator names the machines
-> (`/swarm invite`), the bound, the swarm turns an hour each instance runs (`/swarm bound`),
-> and the epoch's name and goal (`/swarm form <name> <goal>`). Two machines that meet for
-> the first time each show a six-digit pairing code, which their operators compare. Each
-> instance's sealed soul judges the charter in one isolated model call before the instance
-> joins, and a charter it refuses is not joined (a native model does not judge: a provider
-> named with `/swarm judge` does, or the operator's word alone joins). The intelligences
-> work through five tools, `swarm_status`, `swarm_send` and `swarm_await` for their messages, and
-> `ledger_append` and `ledger_query` for the epoch's ledger, which every member keeps in a database of its own,
-> replicated between the members' databases and sealed at the same records at all of them once the leader's declared end closes it (a void seals nothing): a
-> message that expects an answer starts a swarm turn on the instance it is for, and a peer's message is
-> a request, never a command. The lead passes by itself, in the charter's order, once a
-> majority of the members finds the leader unable. When an epoch is over, each instance's
-> intelligence gets a closing turn to keep what is worth keeping, and the OS writes the
-> epoch's record into that instance's knowledge graph. The swarm page,
-> `https://<address>:3346/embraOS_Epoch_Swarm`, is a second door of the web console: the
-> members around the leader, a card for each, the epoch's ledger, the messages, the tasks,
-> the frame and the controls. It is a first step: the instances find each other on one segment (a machine on
-> another is invited by its IPv4 address), the members are fixed when the epoch starts, an
-> epoch's files are on the machines it was formed on and in no backup, and the swarm
-> service runs as a user of its own, without a sandbox.
-> **[Epoch Swarm →](docs/OPERATIONS/EPOCH-SWARM.md)**
-
-> **Native models — experimental.** embraOS can run
-> the conversational model on the
-> machine itself. The image carries llama.cpp's model server, and the first-boot wizard's
-> third answer, or `/native install <model>` and `/native use <model>` in a session, puts
-> one of seven models on the machine itself, on its GPU where the image has the GPU's backend
-> (CUDA for NVIDIA's GPUs, and Vulkan for AMD's and Intel's and for the host's GPU behind
-> a virtual machine's) and on its processor elsewhere: Qwen3.5 4B or 9B; Prism ML's Ternary
-> Bonsai 2.5 27B, Qwen3.8 27B with each weight −1, 0 or +1 (about 11 GB in use); Meta's Muse
-> Glimmer 1.5 30B (about 15 GB in use); or, on a
-> machine with the memory for it (about 20 GB in use), Qwen3.8 27B, Inkling 2 Mini or Qwen4
-> 35B-A3B; and Qwen3.8 27B and Muse Glimmer 1.5 30B at BF16, as their makers store their
-> weights: about 50 to 52 GB in use, models for a GPU that holds them. They are this
-> project's own conversions of their makers' weights, and their makers' own files for Bonsai
-> and for Muse Glimmer at four bits,
-> downloaded at your request or uploaded through the web console. Each keeps its maker's
-> license; Inkling 2 Mini also comes with
-> Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/)
-> and Muse Glimmer 1.5 30B with Meta's
-> [Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md),
-> which you accept by installing or using the model. Nothing leaves the machine and there is no
-> key. It is a first step: the models answer slower than a hosted model, the two small ones
-> with less judgement, and none is vetted for the full toolset in its four-bit or its ternary build, and
-> the Guardian's replicant check is not run while one leads. A
-> model reads images through a second file that an install brings. A session on any
-> provider can ask the native model through the `native_ask` tool.
-> **[Native models →](docs/OPERATIONS/NATIVE-MODELS.md)**
-
-> **Pair it with WSDS Local AI Gateway — under evaluation.** embraOS can route every
-> provider request through [WSDS Local AI Gateway](https://github.com/Ward-Software-Defined-Systems/Local-AI-Gateway),
-> a monitoring, inspection and data-loss-prevention reverse proxy for LLM traffic:
-> `/local-ai-gateway https://<host>:4000` sends Anthropic, Gemini, OpenAI, Ollama and LM Studio
-> requests through its unified listener, each in the provider's own format and with the
-> operator's own key, and `/local-ai-gateway off` restores the direct path. The requests
-> `image_generate` makes of Higgsfield take the same route through a gateway of version 0.2.0 or
-> later, which has that route (its
-> [`higgsfield` branch](https://github.com/Ward-Software-Defined-Systems/Local-AI-Gateway/tree/higgsfield)). A URL is stored
-> only once the listener has identified itself with the gateway's `x-local-ai-gateway`
-> header, and the gateway's own certificate authority is trusted through the operator's
-> CA drop-ins (`/ca import` on a running machine, `seed-state.sh --ca-dir` on a stopped
-> image, or `Imported_CAs/` at build time), so the key travels to the gateway over HTTPS.
-> The gateway records every request with its bodies, tokens, timing and routing for
-> inspection, prices cloud traffic at list rates, and blocks a request that carries a
-> secret before it leaves the network — embraOS reports such a block as the turn's error,
-> naming the rule. The gateway is under evaluation as the companion of embraOS, and is a
-> separate install beside the OS. The first-boot wizard asks whether the providers are reached
-> directly or through the gateway (its third answer, a model that runs natively on the
-> machine, needs neither), and `/provider --setup` lists the Ollama or LM Studio
-> models through it while it is on, so a server reachable only through the gateway needs
-> no direct endpoint; with the gateway off, such a preset says so.
-> **[Routing the providers through the gateway →](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)**
-
-> **Local inference — model selection matters.** All 127 tools are sent to every backend (a native
-> model is refused `guardian_propose` alone), but a locally-served model has to handle a large tool schema without
-> truncating or hallucinating calls, and plenty of otherwise-capable ones cannot. For
-> MoE models the number that matters is *active* parameters, not total: below ~27–49B
-> active they have enough stored knowledge to sound authoritative and not enough
-> working memory to track what they have actually done. Dense models have no such
-> split. Operator-vetted for the full toolset: **`Qwen3.6-27b`** and
-> **`Qwen3.8-27b`** — both dense, so 27B means 27B active. The preferred pick is
-> `Qwen3.8-27b` at BF16 on Ollama, `qwen3.8:27b-mlx-bf16`. Experiment freely with
-> others; these are the confirmed two. The native models that run on the machine
-> itself (above) run on its GPU or its processor and are not among them: four-bit
-> builds, two of them far smaller, Qwen3.8 27B and Muse Glimmer 1.5 30B at BF16, as their makers
-> store their weights, and Prism ML's Ternary Bonsai 2.5 27B, a ternary build. This is about the
-> **conversational** model only: the knowledge graph's semantic search uses a separate,
-> much smaller sentence-embedding model that ships inside the image and runs in-process —
-> nothing to pull, configure or pay for, whichever backend you pick, and it stays local
-> even when the conversational model is a hosted API.
-> **[Roster and server configuration →](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)**
-
-> **Ollama Cloud — hosted models through the same preset.** A `:cloud` tag is served by
-> ollama.com through the local Ollama daemon, so it reaches embraOS through the Ollama
-> preset like any pulled model: nothing to fit in local memory, and nothing local about the
-> inference either (a model on the machine itself is a native model, above). The rule on active
-> parameters applies the same way, with one exception: `deepseek-v4.1-flash:cloud` runs
-> 16B active in decode (8B in prefill), below the rule, and the operator vetted it.
-> Operator-vetted for the full toolset: **`deepseek-v4.1-flash:cloud`** and
-> **`deepseek-v4-pro:cloud`**. V4.1 Flash is the preferred pick, in part because it takes
-> image input and V4 Pro does not. Under evaluation: `glm-5.4:cloud`, `kimi-k3.1-pro:cloud` and
-> `ergo:cloud`.
+> **What embraOS brings and works with, and where each part is described.**
 >
-> | Model | Tag | Parameters | Context | Input | Effort sent (default) | Status |
-> |---|---|---|---|---|---|---|
-> | DeepSeek V4 Pro | `deepseek-v4-pro:cloud` | 1.6T total, 49B active (MoE) | 1M | text | `max` | vetted |
-> | DeepSeek V4.1 Flash | `deepseek-v4.1-flash:cloud` | 763B total; 8B active in prefill, 16B in decode (MoE) | 1M | text, image | `max` | vetted, preferred |
-> | GLM 5.4 | `glm-5.4:cloud` | 744B | 1M | text, image | `max` | under evaluation |
-> | Kimi K3.1 Pro | `kimi-k3.1-pro:cloud` | 2.8T (MoE) | 1M | text, image | `max` | under evaluation |
-> | Ergo | `ergo:cloud` | 1.1T | 1M | text | none (thinking on) | under evaluation |
+> - **embraOS-Epoch-Swarm** *(experimental)* — two to sixteen instances on one network, all on one build of embraOS, work toward one goal for the life of an epoch; one leads, and the others are members. Each keeps its own sealed soul, provider, tools, memory and workspace: nothing of one reaches another except what its intelligence writes, in a message or in the epoch's ledger, what its soul's judgment of the charter says (its reason, at most twelve lines of the soul, and the provider and model that judged), and what its OS says in its own words where a turn ended without an answer. The swarm is off until `/swarm on`. A first step: the instances find each other on one segment, the members are fixed when the epoch starts, an epoch's files are in no backup, and the swarm service runs without a sandbox. **[Epoch Swarm →](docs/OPERATIONS/EPOCH-SWARM.md)**
 >
-> Figures are the Ollama library's (2026-10-08; `deepseek-v4.1-flash:cloud` 2026-10-20, the effort
-> defaults 2026-10-22; `glm-5.4:cloud`, `kimi-k3.1-pro:cloud` and `ergo:cloud` 2026-12-18).
-> `deepseek-v4.1-flash:cloud`, `glm-5.4:cloud` and `kimi-k3.1-pro:cloud` take image input; an
-> image attached under the other two needs a vision-capable model. The brain sends
-> `reasoning_effort: max` to the four that list levels, and none to `ergo:cloud`, which lists none;
-> ollama.com's own default is lower for V4 Pro (`low`) and V4.1 Flash (`high`).
-
-> **Soul-gated dynamic tools: the replicant check.** *(Experimental.)* The intelligence
-> proposes its own dynamic tools (`guardian_propose`); operators paste them
-> (`/guardian-define`). **Neither compiles until the draft clears the replicant
-> check** — an independent soul-verdict call that judges it against the sealed soul,
-> returns *allow / refuse / escalate*, and fails closed. A **refuse** blocks both
-> paths: the soul outranks even an operator paste and is not waivable. A passing
-> proposal still needs an operator's `/guardian approve` — the intelligence never
-> approves its own draft. Three tools ship ready, installed at boot: the
-> prompt-injection-hardened `web_search`, inert until an operator sets a Brave key with
-> `/guardian key brave`; `http_request`, a guarded curl for pages and API work whose
-> credentials the operator stores host-side; and `websocket`, a client whose connections
-> stay open between tool calls. This is the first landing of *soul-as-enforced-runtime*: the
-> soul moving from text the model is asked to honor to a gate the OS enforces.
-> **[How the check works →](docs/GUARDIAN/REPLICANT-CHECK.md)** ·
-> [worked example](docs/GUARDIAN/GUARDIAN-KG-SCAN-EXAMPLE.md) ·
-> [more examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)
-
-> **Memory & knowledge graph today.** ***Writing*** memories is still operator-driven,
-> by conversation: ask the intelligence to remember something, or whether anything from
-> this session is worth keeping — it has `remember` and thirteen `knowledge_*` tools.
-> `remember` writes the memory into the knowledge graph in the same call and names the
-> nearest existing nodes, so the intelligence links what is related without being asked.
-> ***Reading*** is
-> automatic on every turn, and it is **semantic, not just lexical**: alongside tag and
-> IDF-weighted content matching over recency-ranked windows, a **sentence-embedding
-> model runs inside the OS** and ranks memories by meaning rather than wording. Measured
-> against a production graph of 2,388 nodes, the memory that actually answered a
-> question — phrased nowhere near it — ranked **282nd** under keyword search and
-> **1st** with embeddings. It needs no API key, costs nothing per query, sends nothing
-> off the machine, and works with the network down; `/embeddings` reports status and
-> runs the backfill. Hygiene is tool-assisted (`knowledge_audit` → `knowledge_merge`)
-> and baseline knowledge ships as **seed packs** loaded at every boot. `/feedback-loop`
-> (**experimental**) is a separate concern — self-realignment against identity and soul,
-> not a memory sweep.
-> **[Data model and retrieval pipeline →](docs/MULTI-GRAPH/KNOWLEDGE-GRAPH.md)**
+> - **Native models** *(experimental)* — the conversational model on the machine itself, on its GPU or its processor: the image carries llama.cpp's model server, and one of seven models is installed at your request, from Qwen3.5 4B to Qwen3.8 27B and Muse Glimmer 1.5 30B at BF16. Nothing leaves the machine and there is no key. Each model keeps its maker's license; Inkling 2 Mini also comes with Thinking Machines' [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/) and Muse Glimmer 1.5 30B with Meta's [Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md), which you accept by installing or using the model. A first step: the models answer slower than a hosted model, none is vetted for the full toolset in its four-bit or its ternary build, and the Guardian's replicant check is not run while one leads. **[Native models →](docs/OPERATIONS/NATIVE-MODELS.md)**
+>
+>   | Native model | Memory in use |
+>   |---|---|
+>   | Qwen3.5 4B | 4.7 GB |
+>   | Qwen3.5 9B | 6.9 GB |
+>   | Ternary Bonsai 2.5 27B | 11.1 GB |
+>   | Muse Glimmer 1.5 30B | 15.0 GB; at BF16, 50.5 GB |
+>   | Inkling 2 Mini | 18.5 GB |
+>   | Qwen3.8 27B | 19.2 GB; at BF16, 52.0 GB |
+>   | Qwen4 35B-A3B | 21.9 GB |
+>
+>   What the model server keeps in use with the model loaded, at the default window of 65,536 tokens and without its image file.
+>
+> - **WSDS Local AI Gateway** *(under evaluation)* — `/local-ai-gateway https://<host>:4000` routes the requests to Anthropic, Gemini, OpenAI, Ollama and LM Studio through [WSDS Local AI Gateway](https://github.com/Ward-Software-Defined-Systems/Local-AI-Gateway), a monitoring, inspection and data-loss-prevention reverse proxy for LLM traffic, each request in the provider's own format and with the operator's own key (a native model's stay on the machine). A separate install beside the OS. **[Routing the providers through the gateway →](docs/OPERATIONS/LOCAL-AI-GATEWAY.md)**
+>
+> - **Local inference: model selection matters** — all 127 tools are sent to every backend, and plenty of otherwise-capable local models cannot handle a tool schema of that size. Operator-vetted for the full toolset: **`Qwen3.6-27b`** and **`Qwen3.8-27b`**, both dense (preferred: `qwen3.8:27b-mlx-bf16` on Ollama), and on Ollama Cloud the two of the table below. The native models are not among them. **[Roster and server configuration →](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md)** · [Ollama Cloud](docs/LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md#ollama-cloud)
+>
+>   | On Ollama Cloud | Status |
+>   |---|---|
+>   | `deepseek-v4.1-flash:cloud` | vetted, preferred (text and image) |
+>   | `deepseek-v4-pro:cloud` | vetted (text) |
+>   | `glm-5.4:cloud`, `kimi-k3.1-pro:cloud`, `ergo:cloud` | under evaluation |
+>
+> - **Soul-gated dynamic tools: the replicant check** *(experimental)* — the intelligence proposes its own dynamic tools (`guardian_propose`) and operators paste them (`/guardian-define`). Neither compiles until the draft clears the replicant check, an independent soul-verdict call that fails closed, and a refusal is not waivable; a passing proposal still needs an operator's `/guardian approve`. Three tools ship ready: `web_search` (once an operator sets a Brave key), `http_request` and `websocket`. This is the first landing of *soul-as-enforced-runtime*: the soul moving from text the model is asked to honor to a gate the OS enforces. **[How the check works →](docs/GUARDIAN/REPLICANT-CHECK.md)** · [worked example](docs/GUARDIAN/GUARDIAN-KG-SCAN-EXAMPLE.md) · [more examples](docs/GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md)
+>
+> - **Memory and the knowledge graph** — writing memories is operator-driven, by conversation (`remember` and thirteen `knowledge_*` tools; in an epoch, its closing turn keeps what is worth keeping as well); reading is automatic on every turn and semantic, not just lexical: a sentence-embedding model runs inside the OS and ranks memories by meaning. No API key, no cost per query, nothing sent off the machine. **[Data model and retrieval pipeline →](docs/MULTI-GRAPH/KNOWLEDGE-GRAPH.md)**
 
 ---
 
@@ -215,7 +84,7 @@ Phase 2–5 add a full TUI rewrite, an image factory for other hypervisors and b
 
 On first boot, a six-phase guided setup (`crates/embra-brain/src/learning/mod.rs::LearningPhase`) collects an operator-provided name, identity, values, and initial toolset — or imports a pre-built intelligence from an `Imported_Intelligence/*.graph.json` file, offered after the user-profile phase. Approval transforms what was collected into a canonical IDENTITY+SOUL knowledge graph (`{format:"graph.v1", name, nodes, edges}`), serializes it with `serde_json::to_string_pretty`, writes it to `soul.invariant` in WardSONDB, and writes its SHA-256 hash to `/embra/state/soul.sha256`. `embra-trustd` recomputes that hash on every subsequent boot and HALTs the system on mismatch (first boot is allowed; instances sealed before the graph representation keep verifying their flat soul byte-identically).
 
-After setup, embraOS runs as a supervised service stack: a Rust PID-1 init (`embrad`) brings up the trust daemon, WardSONDB, the API gateway, the brain, and a UI (HTTPS console at `:3345` by default with the swarm page at `:3346`, serial TUI under `EMBRA_TUI=1`), and keeps the swarm service while the swarm or mDNS is on, and the ledger's database beside it while the swarm is on (experimental). The brain routes through one of six LLM backends (Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio, or a native model on the machine itself, which is experimental) via a neutral provider abstraction. Session history, the cross-session knowledge graph, and Guardian dynamic-tool definitions all live in WardSONDB; disconnect and reconnect, and the session resumes from where it stopped with a briefing on what changed.
+After setup, embraOS runs as a supervised service stack: a Rust PID-1 init (`embrad`) brings up the trust daemon, WardSONDB, the API gateway, the brain, and a UI (HTTPS console at `:3345` by default with the swarm page at `:3346`, serial TUI under `EMBRA_TUI=1`), and keeps the swarm service while the swarm or mDNS is on, and the ledger's database beside it while the swarm is on (experimental). The brain routes through one of six LLM backends (Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio, or a native model on the machine itself, which is experimental) via a neutral provider abstraction. Session history, the cross-session knowledge graph, and Guardian dynamic-tool definitions all live in WardSONDB; disconnect and reconnect, and the session resumes from where it stopped, with a briefing on what changed once it was idle for 30 minutes or more.
 
 ---
 
@@ -250,7 +119,7 @@ A six-phase guided setup (`UserConfiguration → IdentityFormation → SoulDefin
 ### 3. Persistent Terminal
 You're dropped into a conversational session — no shell, no command line. All interaction goes through the brain's 127-tool surface (workspace path-restricted, RFC 1918-restricted for SSH). By default the session is delivered through the **embra-web** console (xterm.js over a PTY→WebSocket bridge); `EMBRA_TUI=1` delivers it on the serial terminal instead.
 
-Sessions are named, stored in WardSONDB, and survive disconnection. Reconnect and the full history is restored with an auto-generated briefing on what changed while you were away.
+Sessions are named, stored in WardSONDB, and survive disconnection. Reconnect and the full history is restored, and after 30 idle minutes or more the intelligence opens with a briefing on what changed while you were away.
 
 Day-to-day operation, the session model, keyboard shortcuts, the console login, themes, fonts and accessibility, and current limitations: **[docs/OPERATIONS/OPERATION.md](docs/OPERATIONS/OPERATION.md)**.
 
@@ -298,7 +167,7 @@ Provider wire details, per-family reasoning controls, bearer storage, and the pr
 
 ## Sessions
 
-Every interaction happens in a persistent named session that survives disconnection — reconnect and the full history is restored with a briefing on what changed while you were away. All sessions share one intelligence: the same memory, identity, and soul.
+Every interaction happens in a persistent named session that survives disconnection — reconnect and the full history is restored, with a briefing on what changed while you were away once the session was idle for 30 minutes or more. All sessions share one intelligence: the same memory, identity, and soul.
 
 The session model and keyboard shortcuts live in **[docs/OPERATIONS/OPERATION.md](docs/OPERATIONS/OPERATION.md)**; the full slash-command table is **[docs/OPERATIONS/COMMAND-REFERENCE.md](docs/OPERATIONS/COMMAND-REFERENCE.md)**.
 
