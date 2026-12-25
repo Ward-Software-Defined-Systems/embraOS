@@ -1,7 +1,11 @@
 //! Edge derivation engine — creates typed weighted edges in `memory.edges`
 //! at write time for new documents in any memory collection.
 //!
-//! Called after any insert into memory.entries / memory.semantic / memory.procedural.
+//! Called when a memory is saved or promoted, for a merge's target, and for a
+//! seed pack's node that was freshly inserted or whose tags the pack changed
+//! (where a configuration is stored at that boot). A record
+//! `knowledge_restore` puts back and the entry the sweep writes back for an
+//! adopted node get no pass.
 //! Best-effort: logs errors and returns Ok(0) on any failure — the memory
 //! document is already saved before this runs.
 

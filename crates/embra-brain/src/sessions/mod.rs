@@ -265,7 +265,8 @@ pub struct SessionManager {
 
 /// A turn that a failed model call cut, as `/continue` needs it: the call
 /// that failed, to send again with everything the turn held (the tool
-/// results, the model's earlier steps), which no history keeps.
+/// results, the model's earlier steps), which the saved form of a cut
+/// turn does not keep.
 #[derive(Debug, Clone)]
 pub struct CutTurn {
     pub session: String,

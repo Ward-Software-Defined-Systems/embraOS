@@ -12,8 +12,11 @@
 //!   the model wrote them. They ride `Block::ProviderOpaque` and
 //!   `ToolCall.provider_opaque` ([`super::item_of`]), never inspected by
 //!   the loop.
-//! - Earlier turns are text: the session keeps a turn's text and nothing
-//!   else, so an earlier answer goes back as an assistant message.
+//! - An earlier turn comes without those items: the session keeps a turn's
+//!   text and, where it ran tools, its calls and their results
+//!   (`sessions::steps`). An earlier answer goes back as an assistant
+//!   message, an earlier call as a `function_call` built from its id, its
+//!   name and its arguments, and its result as a `function_call_output`.
 
 use serde_json::{Value as JsonValue, json};
 

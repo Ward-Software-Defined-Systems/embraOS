@@ -8,9 +8,12 @@
 //! as its reply: shown to the operator, kept in the session, sent to the
 //! other members of an epoch. It happens on a server that finds the tag by
 //! reading the text, whatever the model, and on one that matches the
-//! model's own token with a model that writes the tag as that token. The
-//! brain cannot see which it speaks to, and asks every reply of an
-//! OpenAI-compatible server the same question.
+//! model's own token with a model that writes the tag as that token. A
+//! server may end a reasoning at another of the model's tokens as well: a
+//! native model's server ends a Qwen model's at the token that opens a
+//! tool call, and the visible text then begins with the tag that opens a
+//! call. The brain cannot see which it speaks to, and asks every reply of
+//! an OpenAI-compatible server the same question.
 //!
 //! The question is asked of the cut alone: how the reasoning stops and how
 //! the visible text begins. A reply that is one begins a sentence; the

@@ -11,7 +11,9 @@
 //! carries the conversation. What the model sends within a turn (reasoning
 //! items with their `encrypted_content`, messages, function calls) goes back
 //! to it verbatim, in its place, through the turn's tool loop; between turns
-//! the session holds text alone, as for Anthropic and Gemini.
+//! the session holds the turn's text and, where it ran tools, its calls and
+//! their results without those items (`sessions::steps`), as for Anthropic
+//! and Gemini.
 //!
 //! Submodules:
 //! - [`wire`]: the request body and the token counts.

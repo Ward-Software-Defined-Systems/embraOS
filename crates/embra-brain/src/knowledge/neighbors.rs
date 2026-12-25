@@ -2,8 +2,8 @@
 //! written.
 //!
 //! `remember` and `knowledge_promote` return them with the new node, so the
-//! intelligence has ids to link to in the same turn — retrieval and
-//! enrichment show it nodes without ids. The list is an offer, not an edge:
+//! intelligence has the nearest ids to link to in the same turn, without a
+//! search of its own. The list is an offer, not an edge:
 //! which of the six relations holds, and in which direction, is a judgement
 //! `knowledge_link` leaves to the intelligence, and nothing here writes an
 //! edge.

@@ -1806,8 +1806,9 @@ fn edited_nodes_text(edited: usize, read: usize, total: u64, saturated: bool) ->
 /// `user_profile`) share type buckets with brain-authored `knowledge_link`
 /// edges, so the type distribution alone cannot tell them apart. The
 /// brain-authored count is exact arithmetic, not an estimate: free-form
-/// (non-built-in) type names can only come from the projection
-/// (`knowledge_link`'s strict gate never mints them), so
+/// (non-built-in) type names come from a writer that labels its origin,
+/// the projection or a seed pack (`knowledge_link`'s strict gate never
+/// mints them; `knowledge_restore` writes what its record names), so
 ///   projected-in-builtin-buckets = origin-labeled − free-form-bucket sum
 ///   authored = brain-created-bucket sum − projected-in-builtin-buckets.
 /// The origin line renders only when a projection exists (labeled > 0); a
@@ -1831,7 +1832,7 @@ fn provenance_summary(
         match EdgeType::from_str(name) {
             Some(t) if t.is_brain_created() => builtin_brain_sum += count,
             Some(_) => {} // auto-derived + derived_from: never authored, never mixed
-            None => other_sum += count, // free-form relation names — projection-only
+            None => other_sum += count, // free-form relation names: a labelled writer's
         }
     }
     let projected_in_builtin = labeled.saturating_sub(other_sum);
