@@ -98,9 +98,10 @@ MEMORY="${EMBRA_MEMORY:-4G}"
 CPUS="${EMBRA_CPUS:-4}"
 
 # The VM's memory, processors and processor model. A native model
-# (experimental) wants more than the defaults: its file's size and its
-# window's memory beside the OS, and the instruction sets its speed comes
-# from (QEMU's own default model is a plain processor without them).
+# (experimental) wants more memory than the default: its file's size and its
+# window's memory beside the OS. Without EMBRA_CPU the processor model is
+# this machine's own where the VM is accelerated, and every instruction set
+# QEMU emulates (max) where it is not (below).
 if ! [[ "$MEMORY" =~ ^[1-9][0-9]*[MG]$ ]]; then
     echo "ERROR: EMBRA_MEMORY must be a number and M or G (4G, 12G, 8192M), got '$MEMORY'" >&2; exit 2
 fi

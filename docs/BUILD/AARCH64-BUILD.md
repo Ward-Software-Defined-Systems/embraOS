@@ -473,7 +473,7 @@ Only these lines differ — everything else (packages, overlay, filesystem) is i
 | Firmware (UEFI path) | OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd`, the `ovmf` package) or QEMU's `edk2-x86_64-code.fd` | `edk2-aarch64-code.fd` (Homebrew's qemu) or AAVMF (`qemu-efi-aarch64`) |
 | Loader | `EFI/BOOT/BOOTX64.EFI` | `EFI/BOOT/BOOTAA64.EFI` |
 | Acceleration on macOS | `-accel hvf` (`run-qemu.sh` passes it on every Mac; an x86_64 guest runs under HVF on an Intel Mac only) | `-accel hvf` (native — near-native speed) |
-| CPU | QEMU's default, or `EMBRA_CPU`'s model | `-cpu host` under HVF and under KVM, `-cpu max` under TCG, or `EMBRA_CPU`'s |
+| CPU | `-cpu host` under KVM and under HVF, QEMU's default under TCG, or `EMBRA_CPU`'s model | `-cpu host` under HVF and under KVM, `-cpu max` under TCG, or `EMBRA_CPU`'s |
 | Kernel image | `bzImage` | `Image` |
 | Consoles | `console=tty0 console=ttyS0` | `console=tty0 console=ttyAMA0` (the serial line, last, owns `/dev/console`; embra-init's and embrad's boot messages go to it and to the display both; both consoles rendered into `grub.cfg` by `post_build.sh`, the serial one alone passed by the direct path) |
 | Default UI | embra-web console; `EMBRA_TUI=1` → serial TUI | identical |

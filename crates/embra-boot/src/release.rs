@@ -2168,6 +2168,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The VM's processor model. Where the launcher accelerates the VM (KVM,
+    /// HVF) and `EMBRA_CPU` names no other, it is this machine's own,
+    /// `-cpu host`: a guest under hardware virtualisation runs on the
+    /// processor itself, with whatever instruction sets it has. Where
+    /// nothing accelerates it, the x86_64 launcher names none (QEMU's own
+    /// default: `host` is no model TCG emulates) and the aarch64 launcher
+    /// names `max`. `EMBRA_CPU` names another model on either, on the
+    /// firmware's path and on the direct one, and the x86_64 launcher says
+    /// which model the VM has. One host runs one of the two Linux cases of
+    /// the x86_64 launcher, by whether it may use KVM; the aarch64
+    /// launcher's KVM case needs an aarch64 host and is not run here.
+    #[cfg(unix)]
+    #[test]
+    fn the_launchers_run_an_accelerated_vm_on_this_machines_own_processor_model() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("embra-launcher-cpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = |name: &str, text: &str| {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        const QEMU: &str = "#!/bin/sh\nif [ \"$1\" = -device ] && [ \"$2\" = help ]; then exit 0; fi\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$STANDIN_ARGS\"\n";
+        script("qemu-system-x86_64", QEMU);
+        script("qemu-system-aarch64", QEMU);
+        script("uname", "#!/bin/sh\nif [ \"${1:-}\" = -m ]; then echo \"$STANDIN_MACHINE\"; else echo \"$STANDIN_SYSTEM\"; fi\n");
+        for file in ["disk.img", "code.fd", "vars.fd", "bzImage", "Image", "initramfs.cpio.gz"] {
+            std::fs::write(root.join(file), b"stand-in").unwrap();
+        }
+        let args_file = root.join("qemu.args");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        // One run: the launcher, the host's system and machine, the knobs. What it said, and the models QEMU was given.
+        let run = |launcher: &str, system: &str, machine: &str, knobs: &[(&str, &str)]| -> (String, Vec<String>, bool) {
+            let _ = std::fs::remove_file(&args_file);
+            let mut command = Command::new("bash");
+            command
+                .current_dir(&root)
+                .arg(repo.join("scripts").join(launcher))
+                .arg(root.join("disk.img"))
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .env("PATH", &path)
+                .env("TMPDIR", &root)
+                .env("EMBRA_FW_CODE", root.join("code.fd"))
+                .env("EMBRA_FW_VARS", root.join("vars.fd"))
+                .env("STANDIN_ARGS", &args_file)
+                .env("STANDIN_SYSTEM", system)
+                .env("STANDIN_MACHINE", machine);
+            for (key, value) in knobs {
+                command.env(key, value);
+            }
+            let out = command.output().expect("bash runs the launcher");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let args: Vec<String> = std::fs::read_to_string(&args_file).unwrap_or_else(|_| panic!("{launcher}: QEMU was started: {said}")).lines().map(str::to_string).collect();
+            let models = args.windows(2).filter(|w| w[0] == "-cpu").map(|w| w[1].clone()).collect();
+            (said, models, args.iter().any(|a| a == "-accel"))
+        };
+        let kvm_usable = {
+            let kvm = std::ffi::CString::new("/dev/kvm").unwrap();
+            // SAFETY: a NUL-terminated path that lives across the call.
+            unsafe { libc::access(kvm.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+        };
+
+        // A Mac: HVF, and the machine's own processor on both launchers.
+        for (launcher, machine) in [("run-qemu.sh", "x86_64"), ("run-qemu-aarch64.sh", "arm64")] {
+            let (said, models, accelerated) = run(launcher, "Darwin", machine, &[]);
+            assert!(accelerated, "{launcher}: {said}");
+            assert_eq!(models, ["host"], "{launcher} on a Mac: {said}");
+        }
+        let (said, ..) = run("run-qemu.sh", "Darwin", "x86_64", &[]);
+        assert!(said.contains("\n  CPU model: host (this machine's processor; EMBRA_CPU names another)\n"), "{said}");
+
+        // Linux, x86_64: the machine's own under KVM, and no model named where this host has none.
+        let (said, models, accelerated) = run("run-qemu.sh", "Linux", "x86_64", &[]);
+        assert_eq!(accelerated, kvm_usable, "{said}");
+        if kvm_usable {
+            assert_eq!(models, ["host"], "{said}");
+        } else {
+            assert_eq!(models, Vec::<String>::new(), "{said}");
+            assert!(said.contains("\n  CPU model: QEMU's own (nothing accelerates this VM: a plain x86-64 without AVX)\n"), "{said}");
+        }
+        // The aarch64 launcher on an x86_64 host has nothing to accelerate with: every instruction set QEMU emulates.
+        let (said, models, accelerated) = run("run-qemu-aarch64.sh", "Linux", "x86_64", &[]);
+        assert!(!accelerated, "{said}");
+        assert_eq!(models, ["max"], "{said}");
+
+        // A model the operator names, accelerated or not.
+        for (launcher, system, machine) in [("run-qemu.sh", "Darwin", "x86_64"), ("run-qemu.sh", "Linux", "x86_64"), ("run-qemu-aarch64.sh", "Linux", "x86_64")] {
+            let (said, models, _) = run(launcher, system, machine, &[("EMBRA_CPU", "qemu64")]);
+            assert_eq!(models, ["qemu64"], "{launcher} on {system}: {said}");
+        }
+        let (said, ..) = run("run-qemu.sh", "Linux", "x86_64", &[("EMBRA_CPU", "Nehalem")]);
+        assert!(said.contains("\n  CPU model: Nehalem (EMBRA_CPU)\n"), "{said}");
+
+        // The direct path, without the firmware: the same model on its own command line.
+        for (launcher, machine) in [("run-qemu.sh", "x86_64"), ("run-qemu-aarch64.sh", "arm64")] {
+            let (said, models, accelerated) = run(launcher, "Darwin", machine, &[("EMBRA_BOOT", "direct")]);
+            assert!(accelerated, "{launcher}: {said}");
+            assert_eq!(models, ["host"], "{launcher}, the direct path: {said}");
+            let (said, models, _) = run(launcher, "Darwin", machine, &[("EMBRA_BOOT", "direct"), ("EMBRA_CPU", "qemu64")]);
+            assert_eq!(models, ["qemu64"], "{launcher}, the direct path: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The two launchers with stand-ins on `PATH` for QEMU and for
     /// `qemu-img` (scripts/lib/instances.sh). Without the two options a
     /// launch is what it was and three forwards more: the swarm page, the

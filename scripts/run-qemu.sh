@@ -40,10 +40,12 @@
 #       host's side is root's, and scripts/lib/vfio.sh says what is missing.
 #   EMBRA_MEMORY=<size>         the VM's memory, a number and M or G (4G)
 #   EMBRA_CPUS=<n>              the VM's processors (4)
-#   EMBRA_CPU=<model>           the VM's processor model as QEMU names it (host, max, Nehalem).
-#       Without it QEMU's own default, a plain x86-64 without AVX; host is this
-#       machine's processor and needs KVM or HVF. A native model (experimental)
-#       reads a prompt several times faster with AVX2 than without.
+#   EMBRA_CPU=<model>           the VM's processor model as QEMU names it (host, max, Nehalem, qemu64).
+#       Without it this machine's own processor (host, which needs KVM or HVF)
+#       where one of them accelerates the VM, and QEMU's own default where
+#       nothing does: qemu64, a plain x86-64 without AVX, which the knob names
+#       under KVM and HVF as well. A native model (experimental) reads a prompt
+#       several times faster with AVX2 than without.
 # The clock's knob, which reaches the kernel line:
 #   EMBRA_NTP=<host>[:<port>]|off   embra.ntp: the time server the OS asks in
 #       this boot (else /network time's, the DHCP lease's, then time.cloudflare.com); off asks none
@@ -100,9 +102,11 @@ MEMORY="${EMBRA_MEMORY:-4G}"
 CPUS="${EMBRA_CPUS:-4}"
 
 # The VM's memory, processors and processor model. A native model
-# (experimental) wants more than the defaults: its file's size and its
-# window's memory beside the OS, and the instruction sets its speed comes
-# from (QEMU's own default model is a plain processor without them).
+# (experimental) wants more memory than the default: its file's size and its
+# window's memory beside the OS. Without EMBRA_CPU the processor model is
+# this machine's own where the VM is accelerated (below), with whatever
+# instruction sets it has: a model's speed comes from AVX2 and the like, and
+# QEMU's own default model is a plain processor without them.
 if ! [[ "$MEMORY" =~ ^[1-9][0-9]*[MG]$ ]]; then
     echo "ERROR: EMBRA_MEMORY must be a number and M or G (4G, 12G, 8192M), got '$MEMORY'" >&2; exit 2
 fi
@@ -111,10 +115,6 @@ if ! [[ "$CPUS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [ -n "${EMBRA_CPU:-}" ] && ! [[ "$EMBRA_CPU" =~ ^[A-Za-z0-9_.+=,-]+$ ]]; then
     echo "ERROR: EMBRA_CPU must be a processor model as QEMU names it (host, max, Nehalem), got '$EMBRA_CPU'" >&2; exit 2
-fi
-CPU_ARGS=()
-if [ -n "${EMBRA_CPU:-}" ]; then
-    CPU_ARGS=(-cpu "$EMBRA_CPU")
 fi
 
 # Auto-detect best acceleration
@@ -126,6 +126,20 @@ if [ "$(uname)" = "Darwin" ]; then
 elif [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     ACCEL="-accel kvm"
     ACCEL_NAME="KVM (Linux)"
+fi
+
+# The processor model: EMBRA_CPU's when it is set; this machine's own under
+# KVM and HVF, where the VM runs on the processor itself; and QEMU's own
+# default where nothing accelerates, since host is no model TCG emulates.
+CPU_ARGS=()
+if [ -n "${EMBRA_CPU:-}" ]; then
+    CPU_ARGS=(-cpu "$EMBRA_CPU")
+    CPU_SAID="$EMBRA_CPU (EMBRA_CPU)"
+elif [ -n "$ACCEL" ]; then
+    CPU_ARGS=(-cpu host)
+    CPU_SAID="host (this machine's processor; EMBRA_CPU names another)"
+else
+    CPU_SAID="QEMU's own (nothing accelerates this VM: a plain x86-64 without AVX)"
 fi
 
 # Detect host terminal size and pass it to the guest (the serial TUI's size).
@@ -397,9 +411,7 @@ echo "  Image: $IMAGE"
 echo "  Boot: $EMBRA_BOOT"
 echo "  Memory: $MEMORY"
 echo "  CPUs: $CPUS"
-if [ -n "${EMBRA_CPU:-}" ]; then
-    echo "  CPU model: $EMBRA_CPU (EMBRA_CPU)"
-fi
+echo "  CPU model: $CPU_SAID"
 echo "  Acceleration: $ACCEL_NAME"
 echo "  Serial console: this terminal"
 if [ "${EMBRA_TUI:-}" = "1" ]; then
