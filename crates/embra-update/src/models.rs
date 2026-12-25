@@ -384,9 +384,11 @@ fn model_words(model: &NativeModel, models: &Path) -> String {
     words
 }
 
-/// `model-list`: a line a model of the catalogue, then DATA's free space.
-/// A model's licence stands with the policy on its use, when it comes with
-/// one, and a policy that is not accepted on this machine is said.
+/// `model-list`: a line a model of the catalogue, a line for each
+/// directory another release's models left ([`native::others`]), then
+/// DATA's free space. A model's licence stands with the policy on its use,
+/// when it comes with one, and a policy that is not accepted on this
+/// machine is said.
 pub fn list_command(roots: &Roots, out: &mut impl Write) -> Outcome {
     let models = models_dir(roots);
     let terms = terms_dir(roots);
@@ -406,6 +408,9 @@ pub fn list_command(roots: &Roots, out: &mut impl Write) -> Outcome {
             model.licence_words(),
             model_words(model, &models)
         );
+    }
+    for name in native::others(&models) {
+        let _ = writeln!(out, "{name}  not a model of this release's catalogue: its files, {} MB, are removed with /native remove {name}", mb(tree_bytes(&models.join(&name))));
     }
     if let Ok(free) = free_bytes(&roots.data()) {
         let _ = writeln!(out, "DATA has {} MB free", mb(free));
@@ -837,6 +842,32 @@ pub fn remove_command(roots: &Roots, model: &NativeModel, out: &mut impl Write) 
     Outcome::Done
 }
 
+/// `model-remove-other <name>`: a directory under the models' that is no
+/// model of this release's catalogue, with whatever is in it: what a
+/// release whose catalogue has that model left ([`native::others`]). This
+/// release's embrad takes no settings that name such a model, so none of
+/// its model servers reads the files; the other slot's release, where it
+/// has the model, finds them gone and installs them again when asked. A
+/// name that is no such directory changes nothing.
+pub fn remove_other_command(roots: &Roots, name: &str, out: &mut impl Write) -> Outcome {
+    let models = models_dir(roots);
+    let _lock = match job_lock(&models) {
+        Ok(lock) => lock,
+        Err(outcome) => return outcome,
+    };
+    if !native::others(&models).iter().any(|other| other == name) {
+        return Outcome::Nothing(format!("{name}: no directory of that name is under the models' directory; nothing to do"));
+    }
+    let dir = models.join(name);
+    let freed = tree_bytes(&dir);
+    if let Err(e) = fs::remove_dir_all(&dir) {
+        return Outcome::Failed(format!("remove {}: {e}", dir.display()));
+    }
+    let _ = sync_dir(&models);
+    let _ = writeln!(out, "{name}: removed, {} MB freed", mb(freed));
+    Outcome::Done
+}
+
 #[cfg(test)]
 pub mod test_support {
     use super::*;
@@ -1158,6 +1189,57 @@ mod tests {
         assert_eq!(words(&remove_command(&roots, model, &mut out)).0, "done");
         assert_eq!(String::from_utf8(out).unwrap(), "qwen3.8-27b: removed, 3 MB freed\n");
         assert!(!model.dir(&models).exists());
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// What a release whose catalogue had other models left under the
+    /// models' directory is listed after the catalogue, by its directory's
+    /// name and its size, and removed by that name under the job's lock. A
+    /// model of the catalogue, a link and a name that is not there are no
+    /// such directory, and nothing of theirs is touched.
+    #[test]
+    fn the_files_of_a_model_the_catalogue_does_not_have_are_listed_and_removed_by_name() {
+        let roots = temp_roots("model-others");
+        let models = models_dir(&roots);
+        let gone = models.join("qwen3.5-4b");
+        fs::create_dir_all(&gone).unwrap();
+        fs::write(gone.join("Qwen3.5-4B-Q4_K_M.gguf"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        fs::write(gone.join("verified"), b"file=Qwen3.5-4B-Q4_K_M.gguf\n").unwrap();
+        let kept = &native::CATALOGUE[0];
+        fs::create_dir_all(kept.dir(&models)).unwrap();
+        fs::write(kept.partial_path(&models), b"some of it").unwrap();
+        std::os::unix::fs::symlink(kept.dir(&models), models.join("qwen3.5-9b")).unwrap();
+
+        let mut out = Vec::new();
+        assert_eq!(words(&list_command(&roots, &mut out)).0, "done");
+        let said = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines.len(), native::CATALOGUE.len() + 2, "{said}");
+        assert_eq!(lines[native::CATALOGUE.len()], "qwen3.5-4b  not a model of this release's catalogue: its files, 2 MB, are removed with /native remove qwen3.5-4b");
+        assert!(lines[native::CATALOGUE.len() + 1].starts_with("DATA has "), "{said}");
+
+        for name in [kept.id, "qwen3.5-9b", "qwen3.8-9b"] {
+            let outcome = remove_other_command(&roots, name, &mut Vec::new());
+            let nothing = format!("{name}: no directory of that name is under the models' directory; nothing to do");
+            assert_eq!(words(&outcome), ("nothing", nothing.as_str()));
+        }
+        assert!(kept.partial_path(&models).exists() && models.join("qwen3.5-9b").symlink_metadata().is_ok());
+
+        let held = job_lock(&models).expect("the lock is free");
+        let refused = remove_other_command(&roots, "qwen3.5-4b", &mut Vec::new());
+        let (kind, reason) = words(&refused);
+        assert_eq!(kind, "refused");
+        assert!(reason.contains("another model job is running"), "{reason}");
+        assert!(gone.exists());
+        drop(held);
+
+        let mut out = Vec::new();
+        assert_eq!(words(&remove_other_command(&roots, "qwen3.5-4b", &mut out)).0, "done");
+        assert_eq!(String::from_utf8(out).unwrap(), "qwen3.5-4b: removed, 2 MB freed\n");
+        assert!(!gone.exists() && kept.partial_path(&models).exists(), "the catalogue's model is as it was");
+        let mut out = Vec::new();
+        list_command(&roots, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), native::CATALOGUE.len() + 1);
         fs::remove_dir_all(&roots.parent).unwrap();
     }
 

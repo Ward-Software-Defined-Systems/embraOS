@@ -2,7 +2,11 @@
 //! and its check) and a removal. Each is a run of the OS's updater
 //! (`embra-update model-install`, `model-remove <id>`), which does the work,
 //! holds the models' lock and says how far it is, a line every five per
-//! cent.
+//! cent. The removal of what another release's model left on DATA is no
+//! job of these: one short run of the updater ([`remove_other`]), one at a
+//! time, which is known here while it runs. It is not followed, and
+//! `/native cancel` does not stop it; a run longer than two minutes is
+//! ended.
 //!
 //! One job at a time, kept in one place for the whole brain
 //! ([`Jobs::shared`]). The console that started a job is sent its lines; any
@@ -106,6 +110,8 @@ struct Slot {
 #[derive(Default)]
 struct Inner {
     slot: Option<Slot>,
+    /// The directory [`remove_other`] is removing, while it does.
+    removing: Option<String>,
     tail: VecDeque<String>,
     last: Option<Finished>,
 }
@@ -154,6 +160,12 @@ impl Jobs {
         self.lock().slot.as_ref().map(|slot| slot.running.clone())
     }
 
+    /// The directory of another release's model that is being removed,
+    /// while the updater's one run for it lasts ([`remove_other`]).
+    pub(crate) fn removing(&self) -> Option<String> {
+        self.lock().removing.clone()
+    }
+
     /// The job that ran last, and how it ended.
     pub(crate) fn last(&self) -> Option<Finished> {
         self.lock().last.clone()
@@ -199,7 +211,8 @@ impl Jobs {
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The updater's own list: a line a model of the catalogue with how its
-/// file stands on this machine, then DATA's free space (`model-list`).
+/// file stands on this machine, a line for each directory another
+/// release's model left, then DATA's free space (`model-list`).
 pub(crate) async fn list(env: &Env) -> Result<String, String> {
     let Some((program, leading)) = env.updater.split_first() else {
         return Err("no updater is named".to_string());
@@ -215,6 +228,59 @@ pub(crate) async fn list(env: &Env) -> Result<String, String> {
     }
     let errors = String::from_utf8_lossy(&out.stderr);
     Err(errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim().to_string())
+}
+
+/// How long the updater is given to remove a directory.
+const REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The removal that runs is known while it runs, and forgotten when the
+/// run ends or its caller goes.
+struct Removing<'a>(&'a Jobs);
+
+impl Drop for Removing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().removing = None;
+    }
+}
+
+/// The files of a model this release's catalogue does not have, removed by
+/// the updater in one run (`model-remove-other`): the directory's name as
+/// `/native` lists it. The updater takes the models' lock itself, so a job
+/// that runs refuses it, and one such removal runs at a time here. What it
+/// printed last (that the directory is removed, or that there was none to
+/// remove: another console's removal came first), or why the removal did
+/// not finish; a run that is ended at its limit or fails on the way can
+/// have removed a part.
+pub(crate) async fn remove_other(env: &Env, jobs: &Jobs, name: &str) -> Result<String, String> {
+    let Some((program, leading)) = env.updater.split_first() else {
+        return Err("no updater is named".to_string());
+    };
+    {
+        let mut inner = jobs.lock();
+        if let Some(other) = &inner.removing {
+            return Err(format!("the removal of {other} runs, and one runs at a time"));
+        }
+        inner.removing = Some(name.to_string());
+    }
+    let _while_it_runs = Removing(jobs);
+    let mut cmd = crate::tools::subprocess(program);
+    cmd.args(leading).args(["model-remove-other", name]).stdin(Stdio::null());
+    let out = tokio::time::timeout(REMOVE_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("the updater did not answer within {} s", REMOVE_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("the updater could not be run ({e})"))?;
+    let last = |text: &[u8]| String::from_utf8_lossy(text).lines().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim().to_string());
+    match out.status.code() {
+        // Done, and nothing to do (the updater's 0 and 3, as a job reads them).
+        Some(0) => Ok(last(&out.stdout).unwrap_or_else(|| format!("{name}: removed"))),
+        Some(3) => Ok(last(&out.stdout).unwrap_or_else(|| format!("{name}: nothing to remove"))),
+        // The updater begins a refusal with the word: a sentence built on
+        // the reason reads without it, as a job's does.
+        _ => {
+            let why = last(&out.stderr).or_else(|| last(&out.stdout)).unwrap_or_else(|| "no reason given".to_string());
+            Err(why.strip_prefix("refused: ").unwrap_or(&why).to_string())
+        }
+    }
 }
 
 /// Run the updater for one job, to its end or to a stop.
@@ -280,6 +346,60 @@ async fn run(jobs: &Jobs, updater: &[OsString], kind: JobKind, model: &'static N
 mod tests {
     use super::super::test_support::machine;
     use super::*;
+
+    /// The one run of the updater that removes what another release's model
+    /// left: its 0 and its 3 are answers in the updater's own line, its
+    /// refusal reads without the word, any other end is said with the
+    /// updater's last reason, and the removal is known while the run lasts.
+    #[tokio::test]
+    async fn the_removal_of_another_releases_files_is_one_run_whose_end_is_said() {
+        let (root, mut env) = machine("jobs-remove-other");
+        let jobs = Jobs::default();
+        let gate = root.join("go-on");
+        env.updater = stand_in(
+            &root,
+            &format!(
+                "[ \"$1\" = model-remove-other ] || exit 9\n\
+                 case \"$2\" in\n\
+                 done) echo \"$2: removed, 12 MB freed\" ;;\n\
+                 quiet) ;;\n\
+                 nothing) echo \"$2: no directory of that name is under the models' directory; nothing to do\"; exit 3 ;;\n\
+                 refused) echo 'refused: another model job is running' >&2; exit 2 ;;\n\
+                 failed) echo 'a line before it' >&2; echo \"remove /x/$2: Permission denied\" >&2; exit 1 ;;\n\
+                 mute) exit 1 ;;\n\
+                 slow) until [ -e '{}' ]; do sleep 0.02; done; echo \"$2: removed, 1 MB freed\" ;;\n\
+                 esac",
+                gate.display()
+            ),
+        );
+        assert_eq!(remove_other(&env, &jobs, "done").await, Ok("done: removed, 12 MB freed".to_string()));
+        assert_eq!(remove_other(&env, &jobs, "quiet").await, Ok("quiet: removed".to_string()));
+        assert_eq!(
+            remove_other(&env, &jobs, "nothing").await,
+            Ok("nothing: no directory of that name is under the models' directory; nothing to do".to_string())
+        );
+        assert_eq!(remove_other(&env, &jobs, "refused").await, Err("another model job is running".to_string()));
+        assert_eq!(remove_other(&env, &jobs, "failed").await, Err("remove /x/failed: Permission denied".to_string()));
+        assert_eq!(remove_other(&env, &jobs, "mute").await, Err("no reason given".to_string()));
+        assert_eq!(jobs.removing(), None, "nothing is being removed between two runs");
+        // While the run lasts the removal is known, and forgotten at its end.
+        let (env2, jobs2) = (env.clone(), jobs.clone());
+        let run = tokio::spawn(async move { remove_other(&env2, &jobs2, "slow").await });
+        while jobs.removing().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs.removing().as_deref(), Some("slow"));
+        // One at a time: a second is not run, and the first stays the one that is known.
+        assert_eq!(remove_other(&env, &jobs, "done").await, Err("the removal of slow runs, and one runs at a time".to_string()));
+        assert_eq!(jobs.removing().as_deref(), Some("slow"));
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(run.await.unwrap(), Ok("slow: removed, 1 MB freed".to_string()));
+        assert_eq!(jobs.removing(), None);
+        // No updater on this machine.
+        env.updater = Vec::new();
+        assert_eq!(remove_other(&env, &jobs, "done").await, Err("no updater is named".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use embra_boot::native_model::by_id;
     use std::path::Path;
     use std::time::Duration;

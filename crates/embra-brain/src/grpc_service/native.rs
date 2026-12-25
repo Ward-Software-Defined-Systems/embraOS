@@ -530,6 +530,11 @@ fn catalogue_ids() -> String {
     contract::CATALOGUE.iter().map(|m| m.id).collect::<Vec<_>>().join(", ")
 }
 
+/// What a name that is no model answers.
+fn not_a_model(name: &str) -> String {
+    format!("'{name}' is not a native model; the catalogue: {}. /native help shows the forms.", catalogue_ids())
+}
+
 /// What `/native help` answers.
 pub(super) fn native_usage() -> String {
     format!(
@@ -543,7 +548,7 @@ pub(super) fn native_usage() -> String {
          A load that takes more memory than the machine has free is told so and changes nothing: asked for once more, it is made. \
          terms shows the licence each model keeps and the policy on its use a model comes with, and accept accepts such a policy on this machine: \
          a model that comes with one is installed, imported and loaded after that. \
-         remove deletes a model's files. cancel stops the job that runs.",
+         remove deletes a model's files, and the files of a model this release's catalogue does not have by the name /native lists them under. cancel stops the job that runs.",
         catalogue_ids()
     )
 }
@@ -620,6 +625,10 @@ pub(super) enum ContextAction {
 pub(super) enum NativeAction {
     Machine(MachineAction),
     Stored(StoredAction),
+    /// Remove the files of a model this release's catalogue does not have:
+    /// the name of its directory as it was typed (`/native` lists it in
+    /// lower case, as every id is).
+    RemoveOther(String),
     /// What was wrong with the command, in a sentence.
     Refused(String),
 }
@@ -643,7 +652,7 @@ pub(super) fn parse_native(args: &str) -> NativeAction {
     let model = |action: fn(&'static NativeModel) -> NativeAction| match (first, more) {
         (Some(name), false) => match contract::CATALOGUE.iter().find(|m| m.id.eq_ignore_ascii_case(name)) {
             Some(model) => action(model),
-            None => refused(format!("'{name}' is not a native model; the catalogue: {}.", catalogue_ids())),
+            None => NativeAction::Refused(not_a_model(name)),
         },
         _ => refused(format!("/native {verb} takes one model: {}.", catalogue_ids())),
     };
@@ -658,7 +667,15 @@ pub(super) fn parse_native(args: &str) -> NativeAction {
         // Every model's, or one model's in full.
         "terms" if first.is_none() => NativeAction::Machine(MachineAction::Terms(None)),
         "terms" => model(|m| NativeAction::Machine(MachineAction::Terms(Some(m)))),
-        "remove" => model(|m| NativeAction::Machine(MachineAction::Remove(m))),
+        // A model of the catalogue, or the directory of one it does not
+        // have, by the name `/native` lists it under. Whether such a
+        // directory is there is looked at when the command runs.
+        "remove" => match (first, more) {
+            (Some(name), false) if contract::CATALOGUE.iter().all(|m| !m.id.eq_ignore_ascii_case(name)) && contract::id_shaped(&name.to_ascii_lowercase()) => {
+                NativeAction::RemoveOther(name.to_string())
+            }
+            _ => model(|m| NativeAction::Machine(MachineAction::Remove(m))),
+        },
         // One model, and after it the window it is loaded with, when the
         // model gets one of its own.
         "use" => match (second, still_more) {
@@ -726,15 +743,25 @@ pub(super) async fn show_native(env: &Env, jobs: &Jobs, cfg: Option<&config::Sys
             )
         }
         Ok(None) => "  Kept loaded: none. /native use <model> loads one.".to_string(),
-        Err(why) => format!("  Kept loaded: the settings cannot be read ({why})."),
+        // Settings another release wrote for a model this one's catalogue
+        // does not have: embrad takes none of them, and the record's own
+        // refusal names the model (`model=<name>: …`).
+        Err(why) => match why.strip_suffix(contract::NOT_A_MODEL).and_then(|rest| rest.strip_suffix(": ")).and_then(|line| line.strip_prefix("model=")) {
+            Some(model) => format!("  Kept loaded: none. The settings ask for {model}, which is no model of this release's catalogue: /native use <model> asks for one it has."),
+            None => format!("  Kept loaded: the settings cannot be read ({why})."),
+        },
     });
     if let Some(words) = native_model::server_words_with_backend(env) {
         lines.push(format!("  The model server: {words}."));
     }
+    let removing = jobs.removing();
     match (jobs.running(), jobs.last()) {
         (Some(running), _) => {
             let how_far = running.last_line.map(|line| format!(": {line}")).unwrap_or_default();
             lines.push(format!("  The {} of {} runs{how_far}. /native cancel stops it.", running.kind.noun(), running.model.id));
+        }
+        (None, _) if removing.is_some() => {
+            lines.push(format!("  The removal of {} runs: the files of a model this release's catalogue does not have.", removing.unwrap_or_default()));
         }
         (None, _) if contract::job_running(&env.models) => {
             lines.push("  A model job runs that this brain did not start: an upload through the web console.".to_string());
@@ -855,15 +882,42 @@ async fn machine_action(
         MachineAction::Install(model) => start_job(JobKind::Install, model, tx, env, jobs).await,
         MachineAction::Remove(model) => start_job(JobKind::Remove, model, tx, env, jobs).await,
         MachineAction::Cancel => {
-            let said = match jobs.stop() {
-                Some(running) => format!("Stopping the {} of {}.", running.kind.noun(), running.model.id),
-                None if contract::job_running(&env.models) => {
+            let said = match (jobs.stop(), jobs.removing()) {
+                (Some(running), _) => format!("Stopping the {} of {}.", running.kind.noun(), running.model.id),
+                (None, Some(name)) => format!("The removal of {name} is one run of the updater's and is not stopped: it ends by itself."),
+                (None, None) if contract::job_running(&env.models) => {
                     "The model job that runs was not started by this brain (an upload through the web console): it ends with its upload.".to_string()
                 }
-                None => "No model job runs.".to_string(),
+                (None, None) => "No model job runs.".to_string(),
             };
             say(tx, said, SystemMessageType::Info).await;
         }
+    }
+}
+
+/// `/native remove <name>` for a name that is no model of the catalogue: the
+/// files a release whose catalogue has that model left on DATA. Only a
+/// directory that is there is removed, and any other name is answered as a
+/// name that is no model. One job at a time changes the models' directory:
+/// while this brain's own job or another such removal runs nothing is
+/// started, and the updater refuses under a job of anybody else's.
+async fn remove_other(typed: &str, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, env: &Env, jobs: &Jobs) {
+    let name = &typed.to_ascii_lowercase();
+    if !contract::others(&env.models).iter().any(|other| other == name) {
+        return say(tx, not_a_model(typed), SystemMessageType::Error).await;
+    }
+    if let Some(running) = jobs.running() {
+        let how_far = running.last_line.map(|line| format!(" ({line})")).unwrap_or_default();
+        let said = format!("Not started: the {} of {} runs{how_far}, and one job runs at a time. /native cancel stops it.", running.kind.noun(), running.model.id);
+        return say(tx, said, SystemMessageType::Error).await;
+    }
+    if let Some(other) = jobs.removing() {
+        return say(tx, format!("Not started: the removal of {other} runs, and one job runs at a time."), SystemMessageType::Error).await;
+    }
+    say(tx, format!("Removing the files of {name}, a model this release's catalogue does not have."), SystemMessageType::Info).await;
+    match native_model::jobs::remove_other(env, jobs, name).await {
+        Ok(said) => say(tx, said, SystemMessageType::Info).await,
+        Err(why) => say(tx, format!("The removal of {name} did not finish: {why}."), SystemMessageType::Error).await,
     }
 }
 
@@ -892,6 +946,16 @@ async fn native_off(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db:
         return say(tx, format!("/native off: the configuration could not be saved ({e}). Nothing was changed."), SystemMessageType::Error).await;
     }
     match native_model::follow(env, &cfg.openai_compat) {
+        // A model an earlier release's catalogue had: this release loaded
+        // nothing for it, and no command loads it again.
+        Ok(_) if contract::by_id(&model).is_none() => {
+            say(
+                tx,
+                format!("{model} is no longer asked for: it is no model of this release's catalogue, and nothing was loaded for it. /native use <model> asks for one the catalogue has."),
+                SystemMessageType::Info,
+            )
+            .await
+        }
         Ok(_) => {
             say(
                 tx,
@@ -1025,6 +1089,7 @@ pub(super) async fn handle_native_command(args: &str, tx: &mpsc::Sender<Result<C
             let cfg = config::load_config(db).await.ok();
             machine_action(action, tx, &hands.env, &hands.jobs, cfg.as_ref()).await
         }
+        NativeAction::RemoveOther(name) => remove_other(&name, tx, &hands.env, &hands.jobs).await,
     }
 }
 
@@ -1037,6 +1102,7 @@ pub(super) async fn handle_native_before_a_session(args: &str, tx: &mpsc::Sender
         NativeAction::Refused(why) => say(tx, why, SystemMessageType::Error).await,
         NativeAction::Stored(_) => say(tx, NATIVE_NOT_BEFORE_A_SESSION.to_string(), SystemMessageType::Info).await,
         NativeAction::Machine(action) => machine_action(action, tx, env, jobs, None).await,
+        NativeAction::RemoveOther(name) => remove_other(&name, tx, env, jobs).await,
     }
 }
 
@@ -1815,6 +1881,11 @@ mod tests {
         assert_eq!(parse_native("Terms INKLING-2-MINI"), machine(M::Terms(Some(inkling()))));
         assert_eq!(parse_native("accept inkling-2-mini"), machine(M::Accept(inkling())));
         assert_eq!(parse_native("remove QWEN4-35B-A3B"), machine(M::Remove(q4())));
+        // A name an id could be that is no model of the catalogue: the
+        // directory of a model an earlier release had, looked for when the
+        // command runs.
+        assert_eq!(parse_native("remove qwen3.5-4b"), NativeAction::RemoveOther("qwen3.5-4b".into()));
+        assert_eq!(parse_native("Remove QWEN3.5-9B"), NativeAction::RemoveOther("QWEN3.5-9B".into()));
         assert_eq!(parse_native("cancel"), machine(M::Cancel));
         assert_eq!(parse_native("use qwen4-35b-a3b"), stored(S::Use(q4(), None)));
         assert_eq!(parse_native("use qwen4-35b-a3b 32768"), stored(S::Use(q4(), Some(32_768))));
@@ -1831,7 +1902,9 @@ mod tests {
             ("use qwen3.8-9b 4096", "'qwen3.8-9b' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("use 4096", "'4096' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("use qwen3.8-27b 4096 now", "/native use takes one model and, after it, one number of tokens."),
-            ("remove qwen3.8-9b", "'qwen3.8-9b' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("remove Not_A_Model", "'Not_A_Model' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("remove qwen3.5-4b qwen3.5-9b", "/native remove takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
+            ("remove", "/native remove takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("accept", "/native accept takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("accept all", "'all' is not a native model; the catalogue: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
             ("terms inkling-2-mini now", "/native terms takes one model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16."),
@@ -1847,8 +1920,9 @@ mod tests {
         // Every model of the catalogue is a model each form takes, and the usage names it.
         for model in &contract::CATALOGUE {
             for verb in ["install", "use", "remove", "terms", "accept"] {
-                assert!(!matches!(parse_native(&format!("{verb} {}", model.id)), NativeAction::Refused(_)), "{verb} {}", model.id);
+                assert!(!matches!(parse_native(&format!("{verb} {}", model.id)), NativeAction::Refused(_) | NativeAction::RemoveOther(_)), "{verb} {}", model.id);
             }
+            assert_eq!(parse_native(&format!("remove {}", model.id.to_ascii_uppercase())), machine(M::Remove(model)), "{}", model.id);
             assert!(native_usage().contains(model.id), "{}", model.id);
         }
         assert!(native_usage().starts_with("Usage: /native | /native install <model> | /native import | /native use <model> [<tokens>] | /native off | /native context [<tokens>|reset] | /native terms [<model>] | /native accept <model> | /native remove <model> | /native cancel\n"));
@@ -1903,6 +1977,99 @@ mod tests {
             "created_at": "", "version": "test", "api_provider": provider, "openai_compat": openai_compat,
         }))
         .expect("a configuration")
+    }
+
+    /// `/native remove <name>` for the directory a release with other models
+    /// left on DATA: removed by the updater in one run where the directory
+    /// is there, answered as a name that is no model where it is not, not
+    /// started while this brain's own job runs, and the updater's refusal
+    /// said in its words. Before a session too; a model of the catalogue
+    /// beside it is untouched.
+    #[tokio::test]
+    async fn the_files_of_a_model_the_catalogue_does_not_have_are_removed_by_their_name() {
+        let (root, mut env) = machine("native-remove-other");
+        let (gate, lock, hold, go) = (root.join("go-on"), root.join("locked"), root.join("hold"), root.join("go"));
+        env.updater = stand_in(
+            &root,
+            &format!(
+                "case \"$1\" in\n\
+                 model-install)\n  echo \"$2: received 1720 of 34406 MB (5%)\"\n  until [ -e '{}' ]; do sleep 0.02; done\n  echo \"$2: installed and verified\" ;;\n\
+                 model-remove-other)\n  if [ -e '{}' ]; then echo 'refused: another model job is running' >&2; exit 2; fi\n  \
+                 if [ -e '{}' ]; then until [ -e '{}' ]; do sleep 0.02; done; fi\n  rm -r '{}'/\"$2\"\n  echo \"$2: removed, 3326 MB freed\" ;;\n\
+                 esac",
+                gate.display(),
+                lock.display(),
+                hold.display(),
+                go.display(),
+                env.models.display()
+            ),
+        );
+        let jobs = Jobs::default();
+        let (tx, mut rx) = mpsc::channel(16);
+        const INFO: i32 = SystemMessageType::Info as i32;
+        let no_model = format!("'qwen3.5-4b' is not a native model; the catalogue: {}. /native help shows the forms.", catalogue_ids());
+
+        // No such directory: the name is no model, as it was.
+        handle_native_before_a_session("remove qwen3.5-4b", &tx, &env, &jobs).await;
+        assert_eq!(heard(&mut rx), (SystemMessageType::Error as i32, no_model.clone()));
+
+        let left = env.models.join("qwen3.5-4b");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("Qwen3.5-4B-Q4_K_M.gguf"), b"weights").unwrap();
+        std::fs::create_dir_all(q27().dir(&env.models)).unwrap();
+
+        // A job of somebody else's holds the models' lock: the updater's refusal, and nothing removed.
+        std::fs::write(&lock, "").unwrap();
+        handle_native_before_a_session("remove QWEN3.5-4B", &tx, &env, &jobs).await;
+        assert_eq!(heard(&mut rx), (INFO, "Removing the files of qwen3.5-4b, a model this release's catalogue does not have.".to_string()));
+        assert_eq!(heard(&mut rx), (SystemMessageType::Error as i32, "The removal of qwen3.5-4b did not finish: another model job is running.".to_string()));
+        assert!(left.exists());
+        std::fs::remove_file(&lock).unwrap();
+
+        // This brain's own job runs: nothing is started.
+        handle_native_before_a_session("install qwen4-35b-a3b", &tx, &env, &jobs).await;
+        assert!(told(&mut rx).await.starts_with("Installing qwen4-35b-a3b: "));
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: received 1720 of 34406 MB (5%)");
+        handle_native_before_a_session("remove qwen3.5-4b", &tx, &env, &jobs).await;
+        assert_eq!(
+            told(&mut rx).await,
+            "Not started: the download of qwen4-35b-a3b runs (qwen4-35b-a3b: received 1720 of 34406 MB (5%)), and one job runs at a time. /native cancel stops it."
+        );
+        assert!(left.exists());
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b: installed and verified");
+        assert_eq!(told(&mut rx).await, "qwen4-35b-a3b is installed. /native use qwen4-35b-a3b loads it.");
+
+        // While the updater's one run lasts, /native names the removal and
+        // /native cancel leaves it; then it is removed, and the catalogue's
+        // model beside it is as it was.
+        std::fs::write(&hold, "").unwrap();
+        let (tx2, env2, jobs2) = (tx.clone(), env.clone(), jobs.clone());
+        let removal = tokio::spawn(async move { handle_native_before_a_session("remove qwen3.5-4b", &tx2, &env2, &jobs2).await });
+        assert_eq!(told(&mut rx).await, "Removing the files of qwen3.5-4b, a model this release's catalogue does not have.");
+        while jobs.removing().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let shown = show_native(&env, &jobs, None).await;
+        assert!(shown.contains("\n  The removal of qwen3.5-4b runs: the files of a model this release's catalogue does not have.\n"), "{shown}");
+        machine_action(MachineAction::Cancel, &tx, &env, &jobs, None).await;
+        assert_eq!(told(&mut rx).await, "The removal of qwen3.5-4b is one run of the updater's and is not stopped: it ends by itself.");
+        // A second such removal beside it is not started, and the first stays the one that is named.
+        std::fs::create_dir_all(env.models.join("qwen3.5-9b")).unwrap();
+        handle_native_before_a_session("remove qwen3.5-9b", &tx, &env, &jobs).await;
+        assert_eq!(told(&mut rx).await, "Not started: the removal of qwen3.5-4b runs, and one job runs at a time.");
+        assert_eq!(jobs.removing().as_deref(), Some("qwen3.5-4b"));
+        assert!(env.models.join("qwen3.5-9b").exists());
+        std::fs::write(&go, "").unwrap();
+        removal.await.unwrap();
+        assert_eq!(heard(&mut rx), (INFO, "qwen3.5-4b: removed, 3326 MB freed".to_string()));
+        assert!(!left.exists() && q27().dir(&env.models).exists());
+        assert_eq!(jobs.removing(), None);
+        std::fs::remove_file(&hold).unwrap();
+        // Gone: the name is no model again.
+        handle_native_before_a_session("remove qwen3.5-4b", &tx, &env, &jobs).await;
+        assert_eq!(heard(&mut rx), (SystemMessageType::Error as i32, no_model));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -1985,6 +2152,24 @@ mod tests {
 
         machine_action(MachineAction::Help, &tx, &env, &jobs, None).await;
         assert_eq!(told(&mut rx).await, native_usage());
+
+        // Settings an earlier release wrote for a model this catalogue does
+        // not have: none is kept loaded, and the stored configuration says
+        // which model it was; before a session the record's own refusal.
+        std::fs::write(&env.settings, "model=qwen3.5-4b\ncontext=65536\n").unwrap();
+        let stale = config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b"}));
+        let shown = show_native(&env, &jobs, Some(&stale)).await;
+        assert!(
+            shown.contains("\n  Kept loaded: none. The settings ask for qwen3.5-4b, which is no model of this release's catalogue: /native use <model> asks for one it has.\n"),
+            "{shown}"
+        );
+        // Before a session the record says it alone, and so it is said the same way.
+        let shown = show_native(&env, &jobs, None).await;
+        assert!(shown.contains("\n  Kept loaded: none. The settings ask for qwen3.5-4b, which is no model of this release's catalogue: /native use <model> asks for one it has.\n"), "{shown}");
+        // A record that cannot be read for another reason says that reason.
+        std::fs::write(&env.settings, "model=qwen3.8-27b\ncontext=many\n").unwrap();
+        let shown = show_native(&env, &jobs, Some(&stale)).await;
+        assert!(shown.contains("\n  Kept loaded: the settings cannot be read (context=many: not a number of tokens).\n"), "{shown}");
     }
 
     #[tokio::test]
@@ -2068,6 +2253,21 @@ mod tests {
         assert!(saved[0].get("native_model").is_none(), "none is kept loaded: {}", saved[0]);
         assert_eq!(saved[0]["native_context_by_model"]["qwen3.8-27b"], 32768, "the model's window stays its own");
         assert_eq!(contract::read_settings(&env.settings), Ok(None));
+
+        // A model an earlier release's catalogue had, its record still on
+        // STATE: the configuration keeps none, the record is written anew,
+        // and nothing is said of loading that model again.
+        std::fs::write(&env.settings, "model=qwen3.5-4b\ncontext=65536\n").unwrap();
+        assert!(contract::read_settings(&env.settings).is_err());
+        let server = db_with(&config_of("anthropic", serde_json::json!({"native_model": "qwen3.5-4b"}))).await;
+        native_off(&tx, &Arc::new(WardsonDbClient::from_url(&server.uri())), &env).await;
+        assert_eq!(
+            told(&mut rx).await,
+            "qwen3.5-4b is no longer asked for: it is no model of this release's catalogue, and nothing was loaded for it. /native use <model> asks for one the catalogue has."
+        );
+        assert_eq!(contract::read_settings(&env.settings), Ok(None));
+        let kept = self::saved(&server).await;
+        assert!(kept.len() == 1 && kept[0].get("native_model").is_none(), "the configuration keeps none: {kept:?}");
 
         // None is kept loaded.
         let server = db_with(&config_of("anthropic", serde_json::json!({}))).await;

@@ -39,7 +39,8 @@ pub const USAGE: &str = "usage: embra-update <command> [flags]
                                                                  with the word images the file it reads images through (the web console's upload). Refused before a byte is
                                                                  read for a model whose policy is not accepted on this machine
   model-verify <model>                                           hash an installed model's files again: the catalogue's file gets its record, any other is removed
-  model-remove <model>                                           remove a model's files from DATA";
+  model-remove <model>                                           remove a model's files from DATA
+  model-remove-other <name>                                      remove a directory under the models' that is no model of the catalogue: what another release's model left";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -63,6 +64,8 @@ pub enum Command {
     ModelImport { model: &'static NativeModel, part: Part },
     ModelVerify { model: &'static NativeModel },
     ModelRemove { model: &'static NativeModel },
+    /// The directory of a model this release's catalogue does not have.
+    ModelRemoveOther { name: String },
 }
 
 impl Command {
@@ -265,6 +268,21 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         "model-verify" => Ok(Command::ModelVerify { model: named_model("model-verify", &mut positionals)? }),
         "model-remove" => Ok(Command::ModelRemove { model: named_model("model-remove", &mut positionals)? }),
+        // What a release whose catalogue had other models left: one word, the
+        // directory's name, which is no model of this catalogue's.
+        "model-remove-other" => {
+            let name = positionals.pop().ok_or_else(|| "model-remove-other needs a directory's name under the models' directory".to_string())?;
+            if !positionals.is_empty() {
+                return Err("model-remove-other takes one name".to_string());
+            }
+            if native_model::by_id(&name).is_some() {
+                return Err(format!("{name} is a model of the catalogue: model-remove removes its files"));
+            }
+            if !native_model::id_shaped(&name) {
+                return Err(format!("not a name a model's directory has: {name:?}"));
+            }
+            Ok(Command::ModelRemoveOther { name })
+        }
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -365,6 +383,15 @@ mod tests {
         assert_eq!(p("model-install qwen3.8-27b images").unwrap_err(), "model-install takes one native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16", "an install brings both files");
         assert_eq!(p("model-verify qwen3.8-27b"), Ok(Command::ModelVerify { model: first }));
         assert_eq!(p("model-remove qwen4-35b-a3b"), Ok(Command::ModelRemove { model: native_model::by_id("qwen4-35b-a3b").unwrap() }));
+        // The directory of a model this catalogue does not have: a name an
+        // id could be, and no model of the catalogue.
+        assert_eq!(p("model-remove-other qwen3.5-4b"), Ok(Command::ModelRemoveOther { name: "qwen3.5-4b".into() }));
+        assert_eq!(p("model-remove-other qwen3.8-27b").unwrap_err(), "qwen3.8-27b is a model of the catalogue: model-remove removes its files");
+        assert!(p("model-remove-other").unwrap_err().contains("needs a directory's name"));
+        assert!(p("model-remove-other qwen3.5-4b qwen3.5-9b").unwrap_err().contains("takes one name"));
+        for not_a_name in ["../models", ".lock", "Qwen3.5-4B", "a/b", "a_b"] {
+            assert!(p(&format!("model-remove-other {not_a_name}")).unwrap_err().starts_with("not a name a model's directory has: "), "{not_a_name}");
+        }
         assert_eq!(p("model-import").unwrap_err(), "model-import needs a native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
         assert_eq!(p("model-verify qwen3.8-27b qwen4-35b-a3b").unwrap_err(), "model-verify takes one native model: qwen3.8-27b, qwen3.8-27b-bf16, inkling-2-mini, qwen4-35b-a3b, bonsai-2.5-27b, muse-glimmer-1.5-30b, muse-glimmer-1.5-30b-bf16");
         for not_one in ["../etc", "qwen3.8-27b/..", "Qwen3.8-27B", "qwen3.8-9b", "Qwen3.8-27B-Q4_K_M.gguf", "qwen3.5-4b", "qwen3.5-9b"] {
@@ -373,7 +400,7 @@ mod tests {
         assert!(p("model-list all").unwrap_err().contains("no positional"));
         assert!(p("model-import qwen3.8-27b --console").is_ok_and(|c| !c.console()), "a model job speaks on stdio");
         // Every model command is in the usage.
-        for command in ["model-list", "model-install <model>", "model-import <model> [images]", "model-verify <model>", "model-remove <model>"] {
+        for command in ["model-list", "model-install <model>", "model-import <model> [images]", "model-verify <model>", "model-remove <model>", "model-remove-other <name>"] {
             assert!(USAGE.contains(&format!("\n  {command} ")), "{command}");
         }
     }

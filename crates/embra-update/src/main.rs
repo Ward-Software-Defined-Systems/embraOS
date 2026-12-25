@@ -208,5 +208,6 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
         Command::ModelImport { model, part } => Ok(models::import_command(&roots, model, part, std::io::stdin().lock(), op)),
         Command::ModelVerify { model } => Ok(models::verify_command(&roots, model, op)),
         Command::ModelRemove { model } => Ok(models::remove_command(&roots, model, op)),
+        Command::ModelRemoveOther { name } => Ok(models::remove_other_command(&roots, &name, op)),
     }
 }

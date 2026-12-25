@@ -810,9 +810,44 @@ pub const CATALOGUE: [NativeModel; 7] = [
     },
 ];
 
+/// What a record that names a model the catalogue does not have is refused
+/// with, after the record's own line (`model=<name>: …`): the settings
+/// another release wrote for a model this one's catalogue does not have.
+pub const NOT_A_MODEL: &str = "not a native model this release knows";
+
 /// The model of this name.
 pub fn by_id(id: &str) -> Option<&'static NativeModel> {
     CATALOGUE.iter().find(|m| m.id == id)
+}
+
+/// Whether `name` could be a model's id: a directory's name that begins
+/// with a lower-case letter or a digit and holds those, dots and dashes
+/// alone, as every id a catalogue has had.
+pub fn id_shaped(name: &str) -> bool {
+    file_name_ok(name)
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+/// The directories under the models' directory that are no model of this
+/// release's catalogue: what a release whose catalogue has other models
+/// left on DATA, an earlier one (Qwen3.5 4B and Qwen3.5 9B, taken out of
+/// the catalogue on 2026-12-25) or, on a machine that booted its other
+/// slot, a later one. Their names, sorted. Nothing loads such a directory and no
+/// install touches it; the operator removes it by its name
+/// (`/native remove`, the updater's `model-remove-other`). A name no id
+/// could be is left out, since no release wrote it, and so is what is no
+/// directory of its own: a file (the job's lock), a link.
+pub fn others(models: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(models) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| id_shaped(name) && by_id(name).is_none())
+        .collect();
+    names.sort();
+    names
 }
 
 impl NativeModel {
@@ -1054,7 +1089,7 @@ pub fn parse_settings(text: &str) -> Result<Option<Wanted>, String> {
     for (key, value, shown) in fields(text)? {
         match key {
             "model" => {
-                let named = by_id(value).ok_or_else(|| format!("{shown}: not a native model this release knows"))?;
+                let named = by_id(value).ok_or_else(|| format!("{shown}: {NOT_A_MODEL}"))?;
                 once(&mut model, named, &shown)?;
             }
             "context" => {
@@ -1524,7 +1559,7 @@ pub fn parse_status(text: &str) -> Result<Status, String> {
                 &shown,
             )?,
             "state" => once(&mut state, ServiceState::parse(value).ok_or_else(|| format!("{shown}: not a state"))?, &shown)?,
-            "model" => once(&mut model, by_id(value).ok_or_else(|| format!("{shown}: not a native model this release knows"))?, &shown)?,
+            "model" => once(&mut model, by_id(value).ok_or_else(|| format!("{shown}: {NOT_A_MODEL}"))?, &shown)?,
             "context" => once(&mut context, value.parse::<u32>().map_err(|_| format!("{shown}: not a number of tokens"))?, &shown)?,
             "pid" => once(
                 &mut pid,
@@ -1934,6 +1969,33 @@ mod tests {
         }
     }
 
+    /// A directory under the models' that no model of the catalogue has is
+    /// what a release with other models left: it is listed by its name, and
+    /// nothing else under the directory is (a model of the catalogue, the
+    /// job's lock and any other file, a link, a name no id could be).
+    #[test]
+    fn the_directories_no_model_of_the_catalogue_has_are_listed_by_their_names() {
+        let dir = std::env::temp_dir().join(format!("embra-native-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(others(&dir), Vec::<String>::new(), "no models' directory, nothing listed");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(others(&dir), Vec::<String>::new());
+        for name in ["qwen3.5-9b", "qwen3.5-4b", CATALOGUE[0].id, "Not-An-Id", ".staging", "with space", "under_score"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("a-file"), b"x").unwrap();
+        std::fs::write(dir.join(JOB_LOCK_FILE), b"").unwrap();
+        std::os::unix::fs::symlink(dir.join("qwen3.5-4b"), dir.join("a-link")).unwrap();
+        assert_eq!(others(&dir), ["qwen3.5-4b", "qwen3.5-9b"]);
+        for (name, shaped) in [
+            ("qwen3.5-4b", true), ("a", true), ("7b", true), ("", false), (".", false), ("..", false), (".lock", false), ("-x", false),
+            ("a/b", false), ("A", false), ("a b", false), ("a_b", false), ("a\n", false),
+        ] {
+            assert_eq!(id_shaped(name), shaped, "{name:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_catalogue_pins_two_files_of_one_revision_per_model() {
         let ids: Vec<&str> = CATALOGUE.iter().map(|m| m.id).collect();
@@ -1944,7 +2006,7 @@ mod tests {
         for model in &CATALOGUE {
             assert_eq!(by_id(model.id), Some(model));
             // The id is a directory's name and the name the server answers to.
-            assert!(file_name_ok(model.id) && model.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'), "{}", model.id);
+            assert!(id_shaped(model.id), "{}", model.id);
             assert!(file_name_ok(model.file) && model.file.ends_with(".gguf"), "{}", model.file);
             assert!(hex(model.sha256, 64), "{}: sha256", model.id);
             assert!(hex(model.revision, 40), "{}: a revision is a commit, never a branch", model.id);
