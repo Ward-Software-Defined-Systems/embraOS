@@ -19,7 +19,8 @@
 //! On Ollama the probe also reads the context window the model is loaded
 //! with (`/api/ps`, [`ContextWindow`]): a GGUF build trims a request that
 //! does not fit and reports no error, so a window below
-//! [`CONTEXT_FLOOR_TOKENS`] is announced once, and its fix once.
+//! [`CONTEXT_FLOOR_TOKENS`] is announced once, and its fix once. An MLX
+//! build's window is the model's own maximum, which `/api/show` names.
 //!
 //! On a native model's server (experimental) the list is read the same
 //! way. While the server reads the model's file it answers 503: the
@@ -91,8 +92,8 @@ pub struct ProviderProbe {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The model's context window. On Ollama it is read from `/api/ps`
-    /// while the model is loaded and kept while it is not
-    /// ([`carry_context_window`]); on a native model's server, from
+    /// (an MLX build's from `/api/show` as well) while the model is loaded
+    /// and kept while it is not ([`carry_context_window`]); on a native model's server, from
     /// `/props` at every probe that finds the model; on LM Studio, from its
     /// own list of models while the model is loaded; on Anthropic and
     /// Gemini, from the model's entry in the provider's models API. Absent
@@ -117,8 +118,16 @@ pub enum ContextWindow {
         seen_at: DateTime<Utc>,
     },
     /// An MLX build: the window is the model's own maximum, and Ollama
-    /// never trims it.
-    ModelMaximum { seen_at: DateTime<Utc> },
+    /// never trims a chat request to fit it. `tokens` is that maximum as
+    /// `/api/show` names it (`model_info`, `<architecture>.context_length`);
+    /// absent where the server did not say it. `ShowAnswer` says where the
+    /// figure comes from and how it stands to the length Ollama's MLX
+    /// runner refuses a prompt at.
+    ModelMaximum {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens: Option<u64>,
+        seen_at: DateTime<Utc>,
+    },
     /// The server does not report it: no `/api/ps`, or an Ollama that
     /// predates the field.
     Unavailable { reason: String },
@@ -140,13 +149,24 @@ impl ContextWindow {
 
     /// The window in tokens, where the server or the provider's API gave a
     /// figure: what a session's last request is measured against
-    /// (`provider::context`). An MLX build's is the model's maximum, which
-    /// `/api/ps` does not say, and an unreported one has none.
+    /// (`provider::context`), for an MLX build after a window its server
+    /// stated. An MLX build's is the model's maximum, which `/api/ps` does
+    /// not say and `/api/show` does, and an unreported one has none.
     pub fn tokens(&self) -> Option<u64> {
         match self {
             ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } | ContextWindow::ModelsOwn { tokens, .. } => Some(*tokens),
-            ContextWindow::ModelMaximum { .. } | ContextWindow::Unavailable { .. } => None,
+            ContextWindow::ModelMaximum { tokens, .. } => *tokens,
+            ContextWindow::Unavailable { .. } => None,
         }
+    }
+
+    /// Whether the figure is the model's own maximum as its metadata says
+    /// it, and not what a server reported of a model it loaded. A window
+    /// the server itself stated when it refused a request stands before
+    /// such a figure (`provider::context`), and a probe that reads one
+    /// does not retire it ([`record`]).
+    pub fn is_the_models_own_by_its_metadata(&self) -> bool {
+        matches!(self, ContextWindow::ModelMaximum { .. })
     }
 
     fn summary(&self) -> String {
@@ -161,7 +181,8 @@ impl ContextWindow {
             ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } | ContextWindow::ModelsOwn { tokens, .. } => {
                 format!("context window {tokens} tokens")
             }
-            ContextWindow::ModelMaximum { .. } => "context window: the model's maximum".to_string(),
+            ContextWindow::ModelMaximum { tokens: Some(tokens), .. } => format!("context window {tokens} tokens, the model's maximum"),
+            ContextWindow::ModelMaximum { tokens: None, .. } => "context window: the model's maximum".to_string(),
             ContextWindow::Unavailable { reason } => format!("context window not reported ({reason})"),
         }
     }
@@ -313,10 +334,11 @@ fn window_state(probe: &ProviderProbe) -> (&str, Option<u64>) {
 
 /// Publish a probe result for `latest()` readers. A window it read for its
 /// model is the word on that model's window from here on
-/// (`context::window_read`), and a window in another state than the probe
-/// before left it lets the next completed call ask for a probe again.
+/// (`context::window_read`), but for an MLX build's maximum
+/// ([`retires_a_stated_window`]), and a window in another state than the
+/// probe before left it lets the next completed call ask for a probe again.
 pub fn record(probe: ProviderProbe) {
-    if probe.context_window.as_ref().and_then(ContextWindow::tokens).is_some() {
+    if probe.context_window.as_ref().is_some_and(retires_a_stated_window) {
         crate::provider::context::window_read(&probe.model);
     }
     if let Ok(mut g) = LATEST.write() {
@@ -325,6 +347,15 @@ pub fn record(probe: ProviderProbe) {
         }
         *g = Some(probe);
     }
+}
+
+/// Whether a window a probe read is the word on its model's window from
+/// here on, before one the server stated when it refused a request: a
+/// figure a server reported of a model it loaded, or a provider's API of
+/// its model. Not an MLX build's maximum, which is read from the model's
+/// metadata: there the server's own refusal stands before it.
+fn retires_a_stated_window(window: &ContextWindow) -> bool {
+    window.tokens().is_some() && !window.is_the_models_own_by_its_metadata()
 }
 
 /// Ask the health loop to re-probe now (provider switch, setup completed).
@@ -694,17 +725,70 @@ async fn read_context_window(t: &ProbeTarget) -> Option<ContextWindow> {
             reason: "the answer from /api/ps is not a list of models".into(),
         });
     };
-    answer
-        .models
-        .iter()
-        .find(|m| m.name == t.model || m.model == t.model)
-        .map(|m| window_of(m, Utc::now()))
+    let read = answer.models.iter().find(|m| m.name == t.model || m.model == t.model).map(|m| window_of(m, Utc::now()));
+    // An MLX build: its window is the model's own maximum, which
+    // `/api/show` names. The figure in `/api/ps` is not it (`window_of`).
+    match read {
+        Some(ContextWindow::ModelMaximum { tokens: None, seen_at }) => Some(ContextWindow::ModelMaximum { tokens: read_models_maximum(t).await, seen_at }),
+        other => other,
+    }
+}
+
+/// `POST /api/show`: the one field read. Ollama fills `model_info` from
+/// the model's own metadata: a GGUF file's or, for an MLX build, its
+/// `config.json` (`max_position_embeddings`, the text model's;
+/// `server/show_safetensors.go`), before which a length the model's
+/// manifest records stands (`server/routes.go`). The MLX runner refuses a
+/// prompt at the model's own maximum (`mlxrunner/pipeline.go`), which it
+/// reads from `config.json` alone: the same field for a Qwen4 model, and
+/// for a Qwen3.5 model unless a YaRN rope extends it. So the figure can
+/// stand under the runner's own limit, and no refusal then corrects it,
+/// since none comes below that limit. Read in Ollama's source on
+/// 2026-12-26, for those two families and no other.
+#[derive(Deserialize)]
+struct ShowAnswer {
+    #[serde(default)]
+    model_info: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The model's own context length in what `/api/show` says of it:
+/// `<architecture>.context_length`, the architecture being
+/// `general.architecture`, as Ollama writes the two together
+/// (`buildModelInfo`). `None` without both, or without a figure above
+/// zero. A key of another name that ends the same way is another
+/// component's and is never taken.
+fn models_maximum(info: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    let architecture = info.get("general.architecture")?.as_str()?;
+    info.get(&format!("{architecture}.context_length"))?.as_u64().filter(|tokens| *tokens > 0)
+}
+
+/// The maximum of an MLX build, asked of `/api/show` as the window is
+/// asked of `/api/ps`. `None` where the server does not say it: an Ollama
+/// that does not serve the route, a gateway in front that does not pass
+/// it, an answer without the field, or one that did not come in time
+/// (`carry_context_window` then keeps the maximum read before).
+async fn read_models_maximum(t: &ProbeTarget) -> Option<u64> {
+    let url = format!("{}/api/show", t.endpoint.trim_end_matches('/'));
+    let client = crate::net::builder().timeout(PROBE_TIMEOUT).build().ok()?;
+    let mut req = client.post(&url).json(&serde_json::json!({ "model": t.model }));
+    if !t.key.is_empty() {
+        req = req.bearer_auth(&t.key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.bytes().await.ok()?;
+    models_maximum(&serde_json::from_slice::<ShowAnswer>(&body).ok()?.model_info)
 }
 
 /// One `/api/ps` entry → its reading. An MLX build's figure is only the
-/// number `ollama ps` shows: the window is the model's maximum, and Ollama
-/// never trims it. `runner` decides; on an Ollama too old to send it, the
-/// weight format does (`safetensors` is MLX).
+/// number `ollama ps` shows, the smaller of the `num_ctx` in force (the
+/// model's own setting or the server's) and the model's maximum
+/// (`mlxrunner/client.go`), and no chat request is held to it: the window
+/// is the model's maximum, and Ollama never trims a chat request to fit it.
+/// `runner` decides; on an Ollama too old to send it, the weight format
+/// does (`safetensors` is MLX).
 fn window_of(m: &PsModel, seen_at: DateTime<Utc>) -> ContextWindow {
     let format = m.details.as_ref().and_then(|d| d.format.as_deref());
     let mlx = match m.runner.as_deref() {
@@ -712,7 +796,7 @@ fn window_of(m: &PsModel, seen_at: DateTime<Utc>) -> ContextWindow {
         None => format == Some("safetensors"),
     };
     if mlx {
-        return ContextWindow::ModelMaximum { seen_at };
+        return ContextWindow::ModelMaximum { tokens: None, seen_at };
     }
     match m.context_length {
         Some(tokens) if tokens > 0 => ContextWindow::Window {
@@ -779,12 +863,27 @@ fn same_target(prev: &ProviderProbe, next: &ProviderProbe) -> bool {
 /// Ollama lists loaded models only, and it unloads an idle one after
 /// `OLLAMA_KEEP_ALIVE` (5 minutes by default); without the carry, every
 /// reload would read as a first sighting and repeat the warning. Only for
-/// the same target, and never over a fresh reading.
+/// the same target, and never over a fresh reading; an MLX build read
+/// afresh without its maximum is given the maximum read before.
 ///
 /// A native model's window is not kept: its server says it at every probe
 /// that finds the model, and while it loads, the window it had is not the
 /// one to show (the operator may have asked for another).
 pub fn carry_context_window(prev: Option<&ProviderProbe>, next: &mut ProviderProbe) {
+    // An MLX build this probe found loaded and could not ask for its
+    // maximum (`/api/show` did not answer, or named none): the maximum
+    // read before for the same target stands. It is the model's own, and
+    // the next answer that names one replaces it.
+    if matches!(next.context_window, Some(ContextWindow::ModelMaximum { tokens: None, .. })) {
+        let known = prev.filter(|p| same_target(p, next)).and_then(|p| match &p.context_window {
+            Some(ContextWindow::ModelMaximum { tokens, .. }) => *tokens,
+            _ => None,
+        });
+        if let (Some(known), Some(ContextWindow::ModelMaximum { tokens, .. })) = (known, next.context_window.as_mut()) {
+            *tokens = Some(known);
+        }
+        return;
+    }
     if next.context_window.is_some() {
         return;
     }
@@ -1246,8 +1345,8 @@ mod tests {
     /// was loaded again since): once for the state the window was left in.
     /// Never for another model than the probe's, before a provider is
     /// configured, for a window that is no figure (an MLX build's on
-    /// Ollama, one that is not reported), or for a request the window
-    /// holds.
+    /// Ollama where the server named no maximum, one that is not
+    /// reported), or for a request the window holds.
     #[test]
     fn a_completed_call_asks_for_a_probe_while_its_models_window_is_unread_or_outgrown() {
         let unread = result(true, Some(true), Some("valid"));
@@ -1267,8 +1366,8 @@ mod tests {
         assert!(wants_a_probe(Some(&read), "m", Some(20_000), false), "a request the server took that the window read does not hold: the model was loaded again");
         assert!(!wants_a_probe(Some(&read), "m", Some(20_000), true));
         assert!(!wants_a_probe(Some(&read), "m", None, false));
-        for no_figure in [ContextWindow::ModelMaximum { seen_at: Utc::now() }, ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() }] {
-            assert!(!wants_a_probe(Some(&with(no_figure)), "m", Some(1_000_000), false), "there is no figure to read again");
+        for no_figure in [ContextWindow::ModelMaximum { tokens: None, seen_at: Utc::now() }, ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() }] {
+            assert!(!wants_a_probe(Some(&with(no_figure)), "m", Some(1_000_000), false), "the server was asked and named no figure: a completed call does not ask again, the rounds do");
         }
         // The state a probe leaves the window in: its model and the figure it read.
         assert_eq!((window_state(&unread), window_state(&read)), (("m", None), ("m", Some(8192))));
@@ -1610,6 +1709,24 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), probe_requested())
             .await
             .expect("request_probe must wake the loop");
+
+        // What a recorded probe does to the window the model's server stated
+        // when it refused a request: one that reads an MLX build's maximum
+        // from the model's metadata leaves it, and one that reads a window a
+        // server reported of the model it loaded retires it
+        // (`retires_a_stated_window`).
+        use crate::provider::context::{note_refusal, stated_window};
+        note_refusal("", "m", r#"{"error":{"message":"input length (300000 tokens) exceeds the model's maximum context length (262144 tokens)"}}"#);
+        assert_eq!(stated_window("m"), Some(262_144));
+        let reading = |window: ContextWindow| {
+            let mut read = p.clone();
+            read.context_window = Some(window);
+            read
+        };
+        record(reading(ContextWindow::ModelMaximum { tokens: Some(1_048_576), seen_at: Utc::now() }));
+        assert_eq!(stated_window("m"), Some(262_144), "the server's own word stands before the metadata's figure");
+        record(reading(ContextWindow::Loaded { tokens: 131_072, seen_at: Utc::now() }));
+        assert_eq!(stated_window("m"), None, "a window a server reported is the word on it from here on");
     }
 
     /// A healthy Ollama probe of `model` holding `window`.
@@ -1685,9 +1802,10 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].headers.get("authorization").unwrap(), "Bearer sk-test");
 
-        // MLX: the figure is only what `ollama ps` shows.
+        // MLX: the figure is only what `ollama ps` shows, and this server
+        // says nothing of the model's own maximum.
         let p = probe(Some(&target(ProviderKind::Ollama, "gemma4:12b-mlx", &uri))).await;
-        assert!(matches!(p.context_window, Some(ContextWindow::ModelMaximum { .. })), "{p:?}");
+        assert!(matches!(p.context_window, Some(ContextWindow::ModelMaximum { tokens: None, .. })), "{p:?}");
         let p = probe(Some(&target(ProviderKind::Ollama, "qwen3.8:27b", &uri))).await;
         assert!(
             matches!(
@@ -1707,6 +1825,108 @@ mod tests {
         let p = probe(Some(&target(ProviderKind::LmStudio, "gemma4:12b", &uri))).await;
         assert!(p.model_present == Some(true) && p.context_window.is_none(), "{p:?}");
         assert_eq!(ps_requests(&server).await.len(), before);
+    }
+
+    /// An MLX build's window is the model's own maximum, which `/api/ps`
+    /// does not say (its figure there is the smaller of the `num_ctx` in
+    /// force and that maximum) and `/api/show` does, in `model_info`. The probe asks it for an MLX
+    /// build alone, with the model's tag and the endpoint's key.
+    #[tokio::test]
+    async fn an_mlx_builds_window_is_the_models_own_maximum_as_show_names_it() {
+        use wiremock::matchers::body_json;
+        let ps = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "models": [
+                {"name": "gemma4:12b", "model": "gemma4:12b", "context_length": 65536, "runner": "llamacpp", "details": {"format": "gguf"}},
+                {"name": "gemma4:12b-mlx", "model": "gemma4:12b-mlx", "context_length": 262144, "runner": "mlx", "details": {"format": "safetensors"}},
+                {"name": "qwen4:35b-a3b-nvfp4", "model": "qwen4:35b-a3b-nvfp4", "context_length": 262144, "runner": "mlx", "details": {"format": "safetensors"}},
+                {"name": "m:mlx-unsaid", "model": "m:mlx-unsaid", "context_length": 262144, "runner": "mlx", "details": {"format": "safetensors"}}
+            ]
+        }));
+        let server = ollama_server(&["gemma4:12b", "gemma4:12b-mlx", "qwen4:35b-a3b-nvfp4", "m:mlx-unsaid"], ps).await;
+        // The answer's other fields are a licence, a template and the like: none is read.
+        let show = |architecture: &str, tokens: u64| {
+            let mut info = serde_json::Map::new();
+            info.insert("general.architecture".into(), serde_json::json!(architecture));
+            info.insert("general.parameter_count".into(), serde_json::json!(1_000_000_000u64));
+            info.insert(format!("{architecture}.block_count"), serde_json::json!(40));
+            info.insert(format!("{architecture}.context_length"), serde_json::json!(tokens));
+            info.insert(format!("{architecture}.embedding_length"), serde_json::json!(2560));
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"license": "a licence's text", "details": {"format": "safetensors", "runner": "mlx"}, "model_info": info}))
+        };
+        Mock::given(method("POST")).and(path("/api/show")).and(body_json(serde_json::json!({"model": "gemma4:12b-mlx"}))).respond_with(show("gemma4", 262_144)).mount(&server).await;
+        Mock::given(method("POST")).and(path("/api/show")).and(body_json(serde_json::json!({"model": "qwen4:35b-a3b-nvfp4"}))).respond_with(show("qwen4_moe", 1_048_576)).mount(&server).await;
+        let uri = server.uri();
+        let shown = || async { server.received_requests().await.unwrap().into_iter().filter(|r| r.url.path() == "/api/show").collect::<Vec<_>>() };
+
+        // `/api/ps` shows 262144 for either, the `num_ctx` in force: the window is the model's.
+        let p = probe(Some(&target(ProviderKind::Ollama, "qwen4:35b-a3b-nvfp4", &uri))).await;
+        assert!(matches!(p.context_window, Some(ContextWindow::ModelMaximum { tokens: Some(1_048_576), .. })), "{p:?}");
+        assert_eq!(p.context_window.as_ref().and_then(ContextWindow::tokens), Some(1_048_576));
+        assert_eq!(p.context_window.as_ref().map(ContextWindow::summary).as_deref(), Some("context window 1048576 tokens, the model's maximum"));
+        let p = probe(Some(&target(ProviderKind::Ollama, "gemma4:12b-mlx", &uri))).await;
+        assert!(matches!(p.context_window, Some(ContextWindow::ModelMaximum { tokens: Some(262_144), .. })), "{p:?}");
+        let asked = shown().await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].headers.get("authorization").unwrap(), "Bearer sk-test");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&asked[0].body).unwrap(), serde_json::json!({"model": "qwen4:35b-a3b-nvfp4"}));
+
+        // A server that says nothing of the model (no such route here): the case without its figure, as before.
+        let p = probe(Some(&target(ProviderKind::Ollama, "m:mlx-unsaid", &uri))).await;
+        assert!(matches!(p.context_window, Some(ContextWindow::ModelMaximum { tokens: None, .. })), "{p:?}");
+        assert_eq!(p.context_window.as_ref().map(ContextWindow::summary).as_deref(), Some("context window: the model's maximum"));
+        assert!(p.healthy() && p.error.is_none(), "{p:?}");
+
+        // A GGUF build is read from `/api/ps` alone.
+        let before = shown().await.len();
+        let p = probe(Some(&target(ProviderKind::Ollama, "gemma4:12b", &uri))).await;
+        assert!(matches!(p.context_window, Some(ContextWindow::Window { tokens: 65536, .. })), "{p:?}");
+        assert_eq!(shown().await.len(), before);
+    }
+
+    /// What `/api/show` says of a model, read for its own context length.
+    #[test]
+    fn the_models_maximum_is_the_context_length_of_its_architecture() {
+        let info = |pairs: serde_json::Value| pairs.as_object().unwrap().clone();
+        // As an MLX build answers, and as a GGUF build does.
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "qwen4_moe", "general.parameter_count": 1, "qwen4_moe.block_count": 40, "qwen4_moe.context_length": 1_048_576, "qwen4_moe.embedding_length": 2560}))), Some(1_048_576));
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "qwen35", "qwen35.context_length": 262_144, "qwen35.embedding_length": 2560, "tokenizer.ggml.tokens": []}))), Some(262_144));
+        // The architecture's own, where another key ends the same way.
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a", "a.context_length": 8192, "vision.context_length": 577}))), Some(8192));
+        // No architecture named, or another than the key's: another component's figure is not the model's.
+        assert_eq!(models_maximum(&info(serde_json::json!({"b.context_length": 4096}))), None);
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a", "b.context_length": 4096}))), None);
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": 7, "7.context_length": 4096}))), None);
+        // No such key, zero, or no number: no figure.
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a"}))), None);
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a", "a.context_length": 0}))), None);
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a", "a.context_length": "long"}))), None);
+        assert_eq!(models_maximum(&serde_json::Map::new()), None);
+        // An answer without the field reads as an empty one.
+        assert!(serde_json::from_str::<ShowAnswer>(r#"{"details": {"format": "gguf"}}"#).unwrap().model_info.is_empty());
+    }
+
+    /// A probe that reads a window a server reported of a model it loaded,
+    /// or a provider's API of its model, is the word on that model's window
+    /// from there on. One that reads an MLX build's maximum from the
+    /// model's metadata is not: what the server stated when it refused a
+    /// request stands before it.
+    #[test]
+    fn a_window_read_from_a_models_metadata_retires_no_window_its_server_stated() {
+        let now = Utc::now();
+        for reported in [
+            ContextWindow::Window { tokens: 65536, below_floor: false, seen_at: now },
+            ContextWindow::Loaded { tokens: 8192, seen_at: now },
+            ContextWindow::ModelsOwn { tokens: 1_000_000, seen_at: now },
+        ] {
+            assert!(retires_a_stated_window(&reported), "{reported:?}");
+        }
+        for not in [
+            ContextWindow::ModelMaximum { tokens: Some(1_048_576), seen_at: now },
+            ContextWindow::ModelMaximum { tokens: None, seen_at: now },
+            ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() },
+        ] {
+            assert!(!retires_a_stated_window(&not), "{not:?}");
+        }
     }
 
     #[tokio::test]
@@ -1773,6 +1993,27 @@ mod tests {
             Some(ContextWindow::Window { tokens: 65536, .. })
         ));
 
+        // An MLX build's maximum is kept while it is unloaded, and where a probe that finds it
+        // loaded could not ask for it; an answer that names one replaces it, and another model's
+        // is not taken.
+        let mlx = |model: &str, tokens: Option<u64>| ollama(model, Some(ContextWindow::ModelMaximum { tokens, seen_at: Utc::now() }));
+        let known = mlx("gemma4:12b-mlx", Some(262_144));
+        let mut unloaded = ollama("gemma4:12b-mlx", None);
+        carry_context_window(Some(&known), &mut unloaded);
+        assert!(matches!(unloaded.context_window, Some(ContextWindow::ModelMaximum { tokens: Some(262_144), .. })), "{unloaded:?}");
+        let mut unasked = mlx("gemma4:12b-mlx", None);
+        carry_context_window(Some(&known), &mut unasked);
+        assert!(matches!(unasked.context_window, Some(ContextWindow::ModelMaximum { tokens: Some(262_144), .. })), "{unasked:?}");
+        assert!(transition_events(Some(&known), &unasked).is_empty());
+        let mut named_again = mlx("gemma4:12b-mlx", Some(131_072));
+        carry_context_window(Some(&known), &mut named_again);
+        assert!(matches!(named_again.context_window, Some(ContextWindow::ModelMaximum { tokens: Some(131_072), .. })), "{named_again:?}");
+        for before in [Some(mlx("qwen4:35b-a3b-nvfp4", Some(1_048_576))), Some(mlx("gemma4:12b-mlx", None)), Some(ollama("gemma4:12b-mlx", window(65536))), Some(ollama("gemma4:12b-mlx", None)), None] {
+            let mut unasked = mlx("gemma4:12b-mlx", None);
+            carry_context_window(before.as_ref(), &mut unasked);
+            assert!(matches!(unasked.context_window, Some(ContextWindow::ModelMaximum { tokens: None, .. })), "{before:?}: {unasked:?}");
+        }
+
         // Another model, or no configured provider before, carries nothing.
         let mut other = ollama("qwen3.8:27b", None);
         carry_context_window(Some(&seen), &mut other);
@@ -1817,7 +2058,7 @@ mod tests {
         );
 
         // A window at the floor, an MLX build and an unreported window are silent.
-        let mlx = Some(ContextWindow::ModelMaximum { seen_at: Utc::now() });
+        let mlx = Some(ContextWindow::ModelMaximum { tokens: None, seen_at: Utc::now() });
         let unreported = Some(ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() });
         for w in [window(65536), mlx.clone(), unreported.clone()] {
             assert!(transition_events(None, &ollama(m, w.clone())).is_empty(), "{w:?}");
@@ -1855,7 +2096,11 @@ mod tests {
         assert_eq!(v["context_window"]["state"], "window");
         assert_eq!(v["context_window"]["tokens"], 4096);
         assert_eq!(v["context_window"]["below_floor"], true);
-        assert_eq!(status(ollama(m, mlx))["context_window"]["state"], "model_maximum");
+        let v = status(ollama(m, mlx));
+        assert_eq!(v["context_window"]["state"], "model_maximum");
+        assert!(v["context_window"].get("tokens").is_none(), "no figure where the server named none: {v}");
+        let v = status(ollama(m, Some(ContextWindow::ModelMaximum { tokens: Some(1_048_576), seen_at: Utc::now() })));
+        assert_eq!((v["context_window"]["state"].as_str(), v["context_window"]["tokens"].as_u64()), (Some("model_maximum"), Some(1_048_576)));
         assert!(status(ollama(m, None)).get("context_window").is_none());
     }
 

@@ -133,9 +133,12 @@ pub fn note_refusal(session: &str, model: &str, said: &str) -> Option<Refused> {
 }
 
 /// A probe read `model`'s window: what its server stated in a refusal is
-/// no longer the word on it. A stated window stands in only where no probe
+/// no longer the word on it. A stated window stands in where no probe
 /// reads one, and a model loaded with another window since would be
-/// measured against the one it was refused at.
+/// measured against the one it was refused at. Not called for an MLX
+/// build's maximum, which is the model's metadata as its server gives it
+/// and not a window a server loaded the model with: there the stated
+/// window stays and stands first ([`fullness`]).
 pub fn window_read(model: &str) {
     kept().stated.remove(model);
 }
@@ -289,14 +292,21 @@ impl Fullness {
 /// The fullness of `session` under the model that leads now, as the
 /// provider's last probe names it: the reading that model made of the
 /// session, and that model's window, the one the probe read for it or
-/// else the one its server stated in a refusal. A reading another model
+/// else the one its server stated in a refusal; for an MLX build on Ollama
+/// the stated one first, and else the model's own maximum, which the
+/// probe read from its metadata. A reading another model
 /// made is no measure of this one's window, and none is given until this
 /// model has read a request of the session. Before the first probe the
 /// model that read the session last is taken to lead.
 pub fn fullness(session: &str, probe: Option<&ProviderProbe>) -> Option<Fullness> {
     let probe = probe.filter(|probe| probe.configured);
     let reading = kept().of(session, probe.map(|probe| probe.model.as_str()))?;
-    let window = probe.and_then(|probe| probe.context_window.as_ref()).and_then(|window| window.tokens()).or_else(|| stated_window(&reading.model));
+    let window = match probe.and_then(|probe| probe.context_window.as_ref()) {
+        // An MLX build's maximum is read from the model's metadata: what its
+        // server stated when it refused a request stands before it.
+        Some(own) if own.is_the_models_own_by_its_metadata() => stated_window(&reading.model).or(own.tokens()),
+        read => read.and_then(|window| window.tokens()).or_else(|| stated_window(&reading.model)),
+    };
     Some(Fullness { tokens: reading.tokens, window, model: reading.model, refused: reading.refused, first: Some(reading.first).filter(|first| *first > 0) })
 }
 
@@ -370,7 +380,7 @@ mod tests {
             Some(ProviderProbe::unconfigured()),
             Some(probe(model, None)),
             Some(probe(model, Some(ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() }))),
-            Some(probe(model, Some(ContextWindow::ModelMaximum { seen_at: Utc::now() }))),
+            Some(probe(model, Some(ContextWindow::ModelMaximum { tokens: None, seen_at: Utc::now() }))),
         ] {
             let full = fullness(session, unknown.as_ref()).expect("a reading");
             assert_eq!((full.window, full.percent()), (None, None));
@@ -502,8 +512,8 @@ mod tests {
         assert_eq!(note_refusal(session, model, said), Some(Refused { tokens: Some(268_939), window: Some(262_144) }));
         assert_eq!(of(session).map(|reading| (reading.tokens, reading.refused, reading.first)), Some((268_939, true, 0)), "a refusal is no first request");
         assert_eq!(stated_window(model), Some(262_144));
-        // An MLX build on Ollama: the probe reads no figure, and the stated one stands in.
-        let mlx = probe(model, Some(ContextWindow::ModelMaximum { seen_at: Utc::now() }));
+        // An MLX build on Ollama whose server names no maximum: the stated one stands in.
+        let mlx = probe(model, Some(ContextWindow::ModelMaximum { tokens: None, seen_at: Utc::now() }));
         let full = fullness(session, Some(&mlx)).expect("a reading");
         assert_eq!((full.window, full.percent(), full.refused), (Some(262_144), Some(102), true));
         assert_eq!(full.line(), "268939 of 262144 tokens (102%), the last request, refused for its size");
@@ -511,9 +521,18 @@ mod tests {
             full.status_rows(session)[2].1,
 "The last request, which the model server refused for its size, of session 'context-test-refusal' was 268939 of the 262144 tokens context-test-model-mlx reads at once (102%)."
         );
-        // A window the probe reads stands before a stated one.
+        // A window the probe reads of a loaded model stands before a stated one.
         let loaded = probe(model, Some(ContextWindow::Loaded { tokens: 131_072, seen_at: Utc::now() }));
         assert_eq!(fullness(session, Some(&loaded)).map(|full| full.window), Some(Some(131_072)));
+        // An MLX build's maximum as its metadata says it does not: the server's own word at a
+        // refusal stands before it, and the maximum is the window where the server stated none.
+        let by_metadata = |of: &str| probe(of, Some(ContextWindow::ModelMaximum { tokens: Some(1_048_576), seen_at: Utc::now() }));
+        assert_eq!(fullness(session, Some(&by_metadata(model))).map(|full| full.window), Some(Some(262_144)));
+        let unrefused = "context-test-model-mlx-never-refused";
+        note("context-test-mlx-first", unrefused, 104_858);
+        let full = fullness("context-test-mlx-first", Some(&by_metadata(unrefused))).expect("a reading");
+        assert_eq!((full.window, full.percent()), (Some(1_048_576), Some(10)));
+        assert_eq!(full.line(), "104858 of 1048576 tokens (10%), the last request");
         // The session goes on in another, and its first request is read: the stated window measures it.
         note("context-test-refusal-2", model, 30_000);
         let next = fullness("context-test-refusal-2", Some(&mlx)).expect("a reading");

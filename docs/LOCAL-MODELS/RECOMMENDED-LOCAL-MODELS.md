@@ -132,12 +132,12 @@ Then check `ollama ps`: the `CONTEXT` column is the window the model is loaded w
 
 The server logs its default at startup as `vram-based default context`; on the x86_64 server, `total_vram="11.6 GiB" default_num_ctx=4096`. The tool list the brain sends is about 107 KB of JSON, about 27,000 tokens, so the 4,096 default cannot hold even the tools, and Ollama trims every request to fit, or refuses it as Ollama 0.40.25 does ([below](#when-a-session-outgrows-the-context-length)).
 
-**The brain checks the window.** Every 5 minutes the provider probe reads Ollama's `/api/ps`, the list of loaded models behind `ollama ps`.
+**The brain checks the window.** Every 5 minutes the provider probe reads Ollama's `/api/ps`, the list of loaded models behind `ollama ps`, and for an MLX build `/api/show`, the model's own metadata.
 
 - **The warning.** When a GGUF model is loaded with a window below 64000 tokens, the probe says so once. The notice is critical when the window cannot hold even the tool list, and normal otherwise. It says so once more when the window is fixed.
 - **Where it shows.** `/status` shows the reading as `provider.context_window`, and the provider pill's tooltip says it.
 - **What never warns.** An MLX build and a cloud model.
-- **When the window is not read.** The probe reads the window while the model is loaded: at its rounds, five minutes apart, and once more right after the first call that completes while none is read. It reads nothing behind a proxy that blocks `/api/ps`, or from an Ollama too old to report the window.
+- **When the window is not read.** The probe reads the window while the model is loaded: at its rounds, five minutes apart, and once more right after the first call that completes while none is read. It reads nothing behind a proxy that blocks `/api/ps`, or from an Ollama too old to report the window. Of an MLX build it reads no figure behind a proxy that blocks `/api/show`, or where the answer names no context length.
 - **When the remedy does not help.** A Modelfile's `PARAMETER num_ctx` overrides `OLLAMA_CONTEXT_LENGTH`. Ollama also caps the window at the length the model was trained for.
 
 ### When a session outgrows the context length
@@ -153,7 +153,7 @@ Every turn replays the whole session: the system prompt, the history with each e
 
 **A refused turn stays refused.** The brain logs the refusal at ERROR with the sizes of the tool results that went out with the request. The history only grows, so continue in a new session (`/new <name>`; the knowledge graph and the memories are shared). In an epoch (embraOS-Epoch-Swarm, experimental) `/swarm roll auto` does that for the epoch's session: at a share of the context length, and when a request is refused for its size ([Epoch Swarm](../OPERATIONS/EPOCH-SWARM.md)).
 
-**The web console shows how full a session is.** The strip's `CTX` meter is the size of the open session's last request as the server counted it, as a share of the context length the model is loaded with ([Operation](../OPERATIONS/OPERATION.md)). Ollama and LM Studio are asked for the count with every request (`stream_options.include_usage`), and the server of a native model says it unasked. An MLX build's context length is not reported by Ollama, so its meter shows tokens alone until the server has refused a request and named it. On a GGUF build under Ollama the count is of what Ollama kept: a session it trims reads under the whole window, however long the session is.
+**The web console shows how full a session is.** The strip's `CTX` meter is the size of the open session's last request as the server counted it, as a share of the context length the model is loaded with ([Operation](../OPERATIONS/OPERATION.md)). Ollama and LM Studio are asked for the count with every request (`stream_options.include_usage`), and the server of a native model says it unasked. An MLX build's context length is the model's own maximum, and the figure `ollama ps` shows for one is not that: the probe reads it from Ollama's `/api/show` (`model_info`, `<architecture>.context_length`) once the model is loaded, and what the server names when it refuses a request stands before that figure. On a GGUF build under Ollama the count is of what Ollama kept: a session it trims reads under the whole window, however long the session is.
 
 **A trimmed session loses its earlier turns, its identity or its tools with no error anywhere.** The brain sees the window Ollama loaded and warns about a short one ([above](#ollama-mac-mini-mac-studio-x86_64-server)), but it does not see each trim. At the 4,096-token default no request fits, because the tool list alone does not: Ollama 0.40.25 refuses each one (the row above), and an earlier Ollama cut each one. On the x86_64 server, under that earlier Ollama, each of the 29 requests of a test on `gemma4:12b` was 20,037 to 20,126 tokens, and Ollama kept 2,051 of them, the first 5 and the last 2,046 (`truncating input prompt limit=2051 prompt=20044 keep=5 new=2051`). The model misses its identity, most of its tools and, in a tool loop, the operator's own message. The operator first found this on a 16 GB NVIDIA GPU.
 
@@ -259,4 +259,4 @@ See [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md).
 
 ---
 
-*Last updated: 2026-12-25.*
+*Last updated: 2026-12-26.*
