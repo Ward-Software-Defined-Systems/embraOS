@@ -743,6 +743,7 @@ mod tests {
             chat_template_kwargs: None,
             return_progress: None,
             sampling: None,
+            stream_options: None,
         }
     }
 

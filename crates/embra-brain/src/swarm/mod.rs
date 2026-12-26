@@ -96,7 +96,20 @@ pub struct SwarmSettings {
     /// longer fits its context window rolls it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<u32>,
+    /// The share of the model's context window, in hundredths, at which an
+    /// epoch's session here goes on in a new one (`/swarm roll auto`): the
+    /// session's last request as the model server counted it
+    /// (`provider::context`). While it is set, a request the model server
+    /// refuses for its size moves the session on as well, and its turn is
+    /// run once more. The command sets this or a size, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_auto: Option<u32>,
 }
+
+/// The share `/swarm roll auto` sets when its operator names none
+/// (William's word, 2026-12-25), and the shares it takes.
+pub(crate) const ROLL_AUTO_DEFAULT: u32 = 80;
+pub(crate) const ROLL_AUTO_SHARES: std::ops::RangeInclusive<u32> = 1..=100;
 
 impl SwarmSettings {
     pub(crate) fn tool_policy(&self) -> ToolPolicy {
@@ -503,13 +516,18 @@ mod tests {
     fn the_settings_are_absent_until_the_operator_sets_one() {
         let none: SwarmSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(none, SwarmSettings::default());
-        assert_eq!((none.tool_policy(), none.judge.as_deref(), none.bound, none.roll, none.enriches()), (ToolPolicy::All, None, None, None, true), "a swarm turn is enriched until it is set otherwise");
+        assert_eq!((none.tool_policy(), none.judge.as_deref(), none.bound, none.roll, none.roll_auto, none.enriches()), (ToolPolicy::All, None, None, None, None, true), "a swarm turn is enriched until it is set otherwise");
         assert_eq!(serde_json::to_string(&none).unwrap(), "{}", "an unset field is not written");
-        let set = SwarmSettings { tools: Some(ToolPolicy::ReadOnly), judge: Some("anthropic".into()), bound: Some(20), enrich: Some(false), roll: Some(40) };
+        let set = SwarmSettings { tools: Some(ToolPolicy::ReadOnly), judge: Some("anthropic".into()), bound: Some(20), enrich: Some(false), roll: Some(40), roll_auto: None };
         assert!(!set.enriches());
         let text = serde_json::to_string(&set).unwrap();
         assert_eq!(text, r#"{"tools":"read-only","judge":"anthropic","bound":20,"enrich":false,"roll":40}"#);
         assert_eq!(serde_json::from_str::<SwarmSettings>(&text).unwrap(), set);
+        // The share of `/swarm roll auto` is a field of its own, written when it is set.
+        let auto = SwarmSettings { roll_auto: Some(ROLL_AUTO_DEFAULT), ..Default::default() };
+        assert_eq!(serde_json::to_string(&auto).unwrap(), r#"{"roll_auto":80}"#);
+        assert_eq!(serde_json::from_str::<SwarmSettings>(r#"{"roll_auto":80}"#).unwrap(), auto);
+        assert!(ROLL_AUTO_SHARES.contains(&ROLL_AUTO_DEFAULT) && !ROLL_AUTO_SHARES.contains(&0) && !ROLL_AUTO_SHARES.contains(&101));
         // What the operator types is what is stored.
         for policy in [ToolPolicy::ReadOnly, ToolPolicy::All] {
             let stored = serde_json::to_value(policy).unwrap();

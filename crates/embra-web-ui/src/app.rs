@@ -513,6 +513,24 @@ fn meter_pill(label: impl Into<String>, pct: f64, tooltip: String) -> impl IntoV
     }
 }
 
+/// The open session's context as a pill: the meter of how much of the
+/// model's context window its last request took, or, where the model's
+/// server reports no window, its name and the tokens in the meter's own
+/// classes.
+fn context_pill(context: &crate::status::ContextMeter) -> AnyView {
+    let tooltip = context.detail.clone();
+    match context.pct() {
+        Some(pct) => meter_pill("CTX", pct, tooltip).into_any(),
+        None => view! {
+            <span class="pill meter" title=tooltip>
+                <span class="meter-name">"CTX"</span>
+                <span class="meter-num">{context.short()}</span>
+            </span>
+        }
+        .into_any(),
+    }
+}
+
 /// Compact human-readable byte formatter — picks GB or MB so STATE
 /// (typically tens of MB) doesn't render as "0.0 GB".
 fn fmt_compact_bytes(b: u64) -> String {
@@ -1015,6 +1033,9 @@ pub fn App() -> impl IntoView {
                             </span>
                         }
                     }).collect_view()}
+                    // The open session's context, first of the meters: it
+                    // is there whether or not the machine's own are.
+                    {move || status.with(|status| status.context.as_ref().map(context_pill))}
                     {move || {
                         let sys = status.get().system?;
                         let cpu = sys.cpu_pct.map(|pct| meter_pill(
@@ -1369,6 +1390,38 @@ mod tests {
         assert_eq!(gpu_tooltip(&intel), "i915 at 0000:00:02.0", "no memory figures: none said");
         let asleep = crate::status::GpuMetric { id: "0000:03:00.0".into(), driver: "amdgpu".into(), asleep: true, ..Default::default() };
         assert!(gpu_tooltip(&asleep).contains("asleep"));
+    }
+
+    /// The `CTX` meter's figures, read from the shape `/api/status` sends:
+    /// the share of the model's context window the session's last request
+    /// took, and where no window is reported the tokens in a few
+    /// characters. A status that names no context has no meter.
+    #[test]
+    fn the_context_meter_is_a_share_of_the_window_or_the_tokens_alone() {
+        use crate::status::{ContextMeter, StatusData};
+        let sent = r#"{"tokens":209716,"window":262144,"detail":"The last request of session 'main' was 209716 of the 262144 tokens qwen3.8-27b reads at once (80%)."}"#;
+        let meter: ContextMeter = serde_json::from_str(sent).unwrap();
+        assert_eq!(meter.pct(), Some(80.0));
+        // One token under 80 hundredths is 79, as the tooltip says it and as the roll reads it.
+        assert_eq!(ContextMeter { tokens: 209_715, window: Some(262_144), detail: String::new() }.pct(), Some(79.0));
+        assert!(meter.detail.starts_with("The last request of session 'main'"));
+        // A request the server refused for its size is more than the whole window.
+        let over = ContextMeter { tokens: 268_939, window: Some(262_144), detail: String::new() };
+        assert_eq!(over.pct(), Some(102.0));
+        assert_eq!(severity_pct(over.pct().unwrap()), "danger");
+        assert_eq!((severity_pct(69.9), severity_pct(80.0)), ("good", "warn"));
+
+        let bare: ContextMeter = serde_json::from_str(r#"{"tokens":41000,"window":null,"detail":"x"}"#).unwrap();
+        assert_eq!((bare.pct(), bare.short()), (None, "41k".to_string()));
+        assert_eq!(ContextMeter { tokens: 812, ..Default::default() }.short(), "812");
+        assert_eq!(ContextMeter { tokens: 1_240_000, ..Default::default() }.short(), "1.2M");
+        assert_eq!(ContextMeter { tokens: 5, window: Some(0), ..Default::default() }.pct(), None, "a window of nothing is none");
+
+        let with: StatusData = serde_json::from_str(&format!(r#"{{"services":[],"context":{sent}}}"#)).unwrap();
+        assert_eq!(with.context, Some(meter));
+        for without in [r#"{"services":[]}"#, r#"{"services":[],"context":null}"#] {
+            assert_eq!(serde_json::from_str::<StatusData>(without).unwrap().context, None, "{without}");
+        }
     }
 
     /// A name the machine takes (embra-web's `valid_backup_name`, and never

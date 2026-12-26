@@ -195,19 +195,26 @@ impl LlmProvider for OpenAiProvider {
             match streaming::process_sse_stream(response, tx.clone(), include_reasoning).await {
                 // One line per model call: what the input cost, how much of
                 // it the cache served or took, the reasoning and the output.
-                // `system_logs` reads it.
-                Ok(Some(usage)) => info!(
-                    target: "openai::usage",
-                    model = %model,
-                    session = %session,
-                    input_tokens = usage.input,
-                    cached_tokens = usage.cached,
-                    cache_write_tokens = usage.cache_write,
-                    output_tokens = usage.output,
-                    reasoning_tokens = usage.reasoning,
-                    total_tokens = usage.total,
-                    "openai call usage"
-                ),
+                // `system_logs` reads it. The input's count is the session's
+                // reading (`provider::context`): `input_tokens` is the whole
+                // input, the cached part included.
+                Ok(Some(usage)) => {
+                    info!(
+                        target: "openai::usage",
+                        model = %model,
+                        session = %session,
+                        input_tokens = usage.input,
+                        cached_tokens = usage.cached,
+                        cache_write_tokens = usage.cache_write,
+                        output_tokens = usage.output,
+                        reasoning_tokens = usage.reasoning,
+                        total_tokens = usage.total,
+                        "openai call usage"
+                    );
+                    if let Some(input_tokens) = usage.input {
+                        crate::provider::context::note(&session, &model, input_tokens);
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => {
                     let said = crate::provider::sse::stream_failure_text(&e);

@@ -49,6 +49,18 @@ pub(super) fn says(text: &str) -> ResponseTemplate {
     ))
 }
 
+/// The model answers `text` and ends its turn, and the server says how
+/// large the request was, as Ollama and LM Studio do when asked: one more
+/// chunk after the finish reason, with no choice and a `usage`.
+pub(super) fn says_counted(text: &str, prompt_tokens: u64) -> ResponseTemplate {
+    stream(format!(
+        "{}{}data: {}\n\ndata: [DONE]\n\n",
+        chunk(json!({"content": text}), None),
+        chunk(json!({}), Some("stop")),
+        json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 9, "total_tokens": prompt_tokens + 9}})
+    ))
+}
+
 /// The model says `text` and calls `calculate`, a tool that reads and
 /// writes nothing, on `expression`.
 pub(super) fn calculates(text: &str, expression: &str) -> ResponseTemplate {
@@ -1930,6 +1942,81 @@ fn openai_says(text: &str, finished: bool) -> ResponseTemplate {
 
 fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs.iter().map(|(role, text)| (role.to_string(), text.to_string())).collect()
+}
+
+/// A turn leaves its session's reading on every wire: how large the
+/// request was as the provider counted it, the part its cache served
+/// included, for the session the turn ran in and the model that read it
+/// (`provider::context`). Anthropic names the three parts apart, and they
+/// are added; Gemini's `promptTokenCount` and OpenAI's `input_tokens` are
+/// the whole input; a local server is asked for its `usage` and says it
+/// after the reply's end.
+#[tokio::test]
+async fn a_turn_leaves_its_sessions_reading_on_every_wire() {
+    let framed = |events: Vec<Value>, named: bool| -> ResponseTemplate {
+        stream(events.iter().map(|e| if named { format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()) } else { format!("data: {e}\n\n") }).collect::<String>())
+    };
+    let anthropic = framed(
+        vec![
+            json!({"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": [], "model": "scripted",
+                "usage": {"input_tokens": 12, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 41_000, "output_tokens": 0}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Four."}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ],
+        false,
+    );
+    let gemini = framed(
+        vec![json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Four."}]}, "index": 0, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 52_000, "cachedContentTokenCount": 50_000, "candidatesTokenCount": 3, "totalTokenCount": 52_003},
+        })],
+        false,
+    );
+    let item = json!({"type": "message", "id": "msg_t1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Four.", "annotations": []}]});
+    let openai = framed(
+        vec![
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Four."}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": [item],
+                "usage": {"input_tokens": 61_000, "input_tokens_details": {"cached_tokens": 60_000}, "output_tokens": 2, "total_tokens": 61_002}}}),
+        ],
+        true,
+    );
+    // The model is named for this test: a reading is kept for the process, by its session and its model.
+    let cases: [(&str, &str, ResponseTemplate, u64); 4] = [
+        ("anthropic", "scripted-reading-anthropic", anthropic, 41_312),
+        ("gemini", "scripted-reading-gemini", gemini, 52_000),
+        ("openai", "scripted-reading-openai", openai, 61_000),
+        ("lm_studio", "scripted-reading-lm-studio", says_counted("Four.", 934), 934),
+    ];
+    for (provider, model, reply, tokens) in cases {
+        let rig = if provider == "lm_studio" { Rig::new().await } else { Rig::on(provider).await };
+        {
+            let mut config = rig.config.0.lock().unwrap();
+            match provider {
+                "lm_studio" => config["openai_compat"]["lm_studio_model"] = json!(model),
+                hosted => config[format!("{hosted}_model")] = json!(model),
+            }
+        }
+        assert_eq!(crate::provider::context::read_by(SESSION, model), None, "{provider}");
+        rig.then(reply);
+        let frames = rig.say("two plus two?").await;
+        assert_eq!(dones(&frames).last().copied(), Some("Four."), "{provider}: {frames:?}");
+        // The size is noted by the wire's own task, which a turn does not wait for once it has its reply.
+        let mut reading = None;
+        for _ in 0..400 {
+            reading = crate::provider::context::read_by(SESSION, model);
+            if reading.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let reading = reading.unwrap_or_else(|| panic!("{provider}: the turn left no reading"));
+        assert_eq!((reading.tokens, reading.refused, reading.model.as_str()), (tokens, false, model), "{provider}");
+    }
 }
 
 /// William asked whether the cut turn and `/continue` hold on Anthropic and

@@ -330,12 +330,20 @@ impl LlmProvider for AnthropicProvider {
 
         let (tx, rx) = mpsc::channel::<wire::AnthropicStreamEvent>(128);
         let tx_clone = tx.clone();
+        // One line per model call, and the session's reading: how large the
+        // request was, the cached part included. `system_logs` reads the
+        // line; the strip's meter and `/swarm roll auto` the reading.
+        let (session, model) = (system.session_name.clone(), self.model.clone());
+        let noted: streaming::InputNoted = Box::new(move |input_tokens| {
+            tracing::info!(target: "anthropic::usage", model = %model, session = %session, input_tokens, "anthropic call input");
+            crate::provider::context::note(&session, &model, input_tokens);
+        });
         tokio::spawn(async move {
             let exchange = async {
                 match send_with_retry(&http, &url, &api_key, &body, RETRY_DELAYS_SECS).await {
                     Ok(response) => {
                         if let Err(e) =
-                            streaming::process_sse_stream(response, tx_clone.clone()).await
+                            streaming::process_sse_stream(response, tx_clone.clone(), noted).await
                         {
                             let said = crate::provider::sse::stream_failure_text(&e);
                             error!("SSE stream error: {}", said);

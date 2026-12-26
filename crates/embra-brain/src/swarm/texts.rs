@@ -773,6 +773,49 @@ pub(crate) fn rolled_over_at_size(epoch: &str, from: &str, to: &str, size: u32) 
     format!("The session of epoch {epoch} holds {size} turns, the size set here (/swarm roll): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
 }
 
+/// The same, when the session's last request took the share of the model's
+/// context window this instance's operator set (`/swarm roll auto`).
+pub(crate) fn rolled_over_at_share(epoch: &str, from: &str, to: &str, percent: u64, share: u32) -> String {
+    format!("The last request of the session of epoch {epoch} was {percent}% of the model's context window, at or over the {share}% set here (/swarm roll auto): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
+}
+
+/// The same, when the model server refused a request of the session for
+/// its size while that share is set.
+pub(crate) fn rolled_over_refused(epoch: &str, from: &str, to: &str, refused: crate::provider::context::Refused) -> String {
+    let size = match (refused.tokens, refused.window) {
+        (Some(tokens), Some(window)) => format!(" ({tokens} tokens, and the model reads {window} at once)"),
+        _ => String::new(),
+    };
+    format!("The model server refused a request of the session of epoch {epoch} for its size{size}: the epoch goes on in session '{to}', where the turn is run once more (/swarm roll auto). Its turns so far are in '{from}'.")
+}
+
+/// The same, when the session's last request was one the model server
+/// refused for its size and the turn it was of is not run again: the
+/// session is left before the next swarm turn.
+pub(crate) fn rolled_over_refused_last(epoch: &str, from: &str, to: &str) -> String {
+    format!("The model server refused the last request of the session of epoch {epoch} for its size: the epoch goes on in session '{to}' before the next swarm turn (/swarm roll auto). Its turns so far are in '{from}'.")
+}
+
+/// What every console is told when works in a row were refused for their
+/// size in the sessions the epoch had just gone on in for them: a refusal
+/// is a failed call again, and moves no session.
+pub(crate) fn refusals_move_nothing(epoch: &str) -> String {
+    format!("Two works of epoch {epoch} in a row were refused by the model server for their size, each in a session the epoch had just gone on in for it. From here a refusal is a failed call again and no session is made for it, until a swarm turn's call completes (/swarm roll auto); where the server named its size, the session that holds the last refused turn is left once more before the next swarm turn. A model whose context window holds no request of this epoch needs a larger one.")
+}
+
+/// What every console is told, once a session, when a session the epoch
+/// went on in began at the share: a new one would begin as full, and the
+/// share does not move this one on while that is so.
+pub(crate) fn held_at_share(epoch: &str, session: &str, began: u64, share: u32) -> String {
+    format!("Session '{session}' of epoch {epoch} began at {began}% of the model's context window, at or over the {share}% set here (/swarm roll auto): a new session would begin as full, so the share does not move this one on while that is so. A larger context window or a larger share gives it room, and /swarm roll now moves it on at the operator's word.")
+}
+
+/// What `/swarm roll` and `/swarm roll auto` answer for a share that is
+/// set: the two things it does.
+pub(crate) fn rolls_at_share(share: u32) -> String {
+    format!("An epoch's session here goes on in a new one by how full the model's context window is: before a swarm turn, once the session's last request was {share}% of it or more, where the model's context window is reported; and when a local model server (a native model's, LM Studio, Ollama) refuses a swarm turn's request for its size at a work's first run, where the turn is run once more in the new session.")
+}
+
 /// The same, when this instance's operator asked for it (`/swarm roll now`).
 pub(crate) fn rolled_over_as_asked(epoch: &str, from: &str, to: &str) -> String {
     format!("The session of epoch {epoch} is moved on as asked here (/swarm roll now): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
@@ -788,7 +831,7 @@ pub(crate) fn nothing_to_roll(epoch: &str, session: &str) -> String {
 /// on in a new one now: when it will, by where the epoch stands here.
 pub(crate) fn roll_asked(paused: Option<super::Pause>) -> &'static str {
     match paused {
-        None => "Asked: the epoch goes on in a new session of its own on this instance as soon as no turn runs here, and every console is told when it has. The size set with /swarm roll <turns> stays as it is.",
+        None => "Asked: the epoch goes on in a new session of its own on this instance as soon as no turn runs here, and every console is told when it has. What is set with /swarm roll stays as it is.",
         Some(super::Pause::Epoch) => "Asked: the leader paused the epoch's work, and the epoch goes on in a new session of its own on this instance when the work is resumed, before the next swarm turn here. Every console is told when it has.",
         Some(super::Pause::Here) => "Asked: this instance's swarm turns are paused, and the epoch goes on in a new session of its own here when they are taken up again (/swarm resume), before the next one. Every console is told when it has.",
     }

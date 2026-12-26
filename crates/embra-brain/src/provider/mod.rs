@@ -13,6 +13,7 @@
 //! - `openai` — OpenAI's Responses API (`gpt-6.3-astra`).
 
 pub mod anthropic;
+pub mod context;
 pub mod gateway;
 pub mod gemini;
 pub mod health;

@@ -921,13 +921,21 @@ impl BrainService for BrainGrpcService {
     async fn get_system_status(&self, _req: Request<GetSystemStatusRequest>) -> Result<Response<GetSystemStatusResponse>, Status> {
         // The service rows apid's REST /status proxies and the web console
         // renders as pills (no proto change): the active LLM provider's
-        // last endpoint probe as two entries, and the provider gateway as
-        // configured (`on` or `off` with its URL, nothing while none is
-        // stored). A configuration that cannot be read adds no row.
+        // last endpoint probe as two entries, the open session's context
+        // as three (`context.tokens`, `context.window`, `context.detail`),
+        // and the provider gateway as configured (`on` or `off` with its
+        // URL, nothing while none is stored). A configuration that cannot
+        // be read adds no row.
         let mut services = std::collections::HashMap::new();
         if let Some(p) = crate::provider::health::latest() {
             services.insert("llm-provider".to_string(), p.state().to_string());
             services.insert("llm-provider.detail".to_string(), p.summary_line());
+            // How full the open session's context window is: its last
+            // request, as the model server counted it, beside the window
+            // the probe read for the same model (`provider::context`). No
+            // row before that model has read a request of the session.
+            let open = self.session_manager.read().await.active_session.clone();
+            services.extend(crate::provider::context::status_rows(open.as_deref(), &p));
         }
         if let Ok(cfg) = config::load_config(&self.db).await {
             services.extend(crate::provider::gateway::status_rows(&cfg));

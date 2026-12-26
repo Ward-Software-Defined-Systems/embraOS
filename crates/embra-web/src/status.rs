@@ -101,6 +101,18 @@ fn provider_pill(services: &HashMap<String, String>) -> Option<Value> {
     Some(svc("provider", state == "up", detail))
 }
 
+/// How full the open session's context window is, as the brain's status
+/// reports it (`context.tokens`, `context.window`, `context.detail`): the
+/// strip's `CTX` meter. `None` while the brain names no reading; `window`
+/// is null where the model's server reports none, and the page then shows
+/// the tokens alone.
+fn context_meter(services: &HashMap<String, String>) -> Option<Value> {
+    let tokens: u64 = services.get("context.tokens")?.parse().ok()?;
+    let window: Option<u64> = services.get("context.window").and_then(|window| window.parse().ok()).filter(|window| *window > 0);
+    let detail = services.get("context.detail").cloned().unwrap_or_default();
+    Some(json!({ "tokens": tokens, "window": window, "detail": detail }))
+}
+
 /// The provider gateway as the brain's status reports it from the
 /// configuration: a `local-ai-gateway` pill, `up` while every provider
 /// request goes through it and `off` while it is stored and off; `None`
@@ -274,6 +286,9 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "version": version,
         "ts": ts,
         "system": system,
+        // The open session's context: the strip's `CTX` meter. Null until
+        // the model has read a request of the session.
+        "context": brain_services.as_ref().and_then(context_meter),
         // The machine's theme: an open page follows it at its next poll.
         "theme": embra_tools_core::theme::read(&state.theme_file).name,
         // The machine's font and size, followed the same way.
@@ -526,6 +541,31 @@ mod tests {
 
     fn services(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+    }
+
+    /// The strip's `CTX` meter is the brain's three rows: the tokens of the
+    /// open session's last request, the window where one is reported, and
+    /// the sentence for its tooltip. No rows, or no count, is no meter.
+    #[test]
+    fn the_context_meter_is_the_brains_rows_and_absent_without_a_reading() {
+        let full = services(&[
+            ("llm-provider", "up"),
+            ("context.tokens", "209716"),
+            ("context.window", "262144"),
+            ("context.detail", "The last request of session 'main' was 209716 of the 262144 tokens qwen3.8-27b reads at once (80%)."),
+        ]);
+        assert_eq!(
+            context_meter(&full),
+            Some(json!({"tokens": 209716u64, "window": 262144u64, "detail": "The last request of session 'main' was 209716 of the 262144 tokens qwen3.8-27b reads at once (80%)."}))
+        );
+        // No window reported: the tokens alone.
+        let bare = services(&[("context.tokens", "41000"), ("context.window", ""), ("context.detail", "The last request of session 'main' was 41000 tokens. How many m reads at once is not reported.")]);
+        let meter = context_meter(&bare).expect("a meter");
+        assert_eq!((meter["tokens"].as_u64(), meter["window"].is_null()), (Some(41000), true));
+        assert_eq!(context_meter(&services(&[("context.tokens", "41000"), ("context.window", "0")])).unwrap()["window"], Value::Null);
+        // No reading, or one that is no number: no meter.
+        assert_eq!(context_meter(&services(&[("llm-provider", "up")])), None);
+        assert_eq!(context_meter(&services(&[("context.tokens", "many"), ("context.window", "262144")])), None);
     }
 
     #[test]

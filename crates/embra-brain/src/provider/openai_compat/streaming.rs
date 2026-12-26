@@ -62,6 +62,10 @@
 //! - A chunk's `timings` (llama.cpp's server, which runs the native models,
 //!   sends one with the finish reason) ends nothing. The latest block read
 //!   is what `pump` returns, for the call's one line in the log.
+//! - A chunk's `usage` ends nothing either. Ollama and LM Studio send it,
+//!   when asked, in one more chunk after the one with the finish reason:
+//!   the reply is whole and sent on by then, and the parser reads on for
+//!   that chunk alone, to `[DONE]`, the body's end or [`TAIL_WAIT`].
 
 use std::collections::BTreeMap;
 
@@ -74,7 +78,7 @@ use crate::provider::ir::{AssistantTurn, Block, EarlyStopReason, TurnOutcome};
 use crate::provider::openai_compat::conv::reasoning_block;
 use crate::provider::openai_compat::sanitize::sanitize_harmony_tokens;
 use crate::provider::openai_compat::spill;
-use crate::provider::openai_compat::wire::{OpenAIChatChunk, ProgressSink, ReadProgress, Timings};
+use crate::provider::openai_compat::wire::{OpenAIChatChunk, ProgressSink, ReadProgress, Timings, prompt_tokens_of};
 use crate::provider::sse::{LineBuffer, Next, in_stream_error, next_chunk};
 use crate::provider::StreamEvent;
 
@@ -85,9 +89,9 @@ use crate::provider::StreamEvent;
 /// `delta.reasoning` / `delta.reasoning_content` shards. The reasoning
 /// buffer is always assembled regardless (so the terminal
 /// `Block::ProviderOpaque` round-trip stays intact); only the live
-/// delta emission is gated. Returns the server's `timings` of the call,
-/// when the stream carried any. `progress`, when a caller gave one, holds
-/// the latest `prompt_progress` the stream carried.
+/// delta emission is gated. Returns what the server said the call cost
+/// ([`Cost`]), when the stream carried any of it. `progress`, when a caller
+/// gave one, holds the latest `prompt_progress` the stream carried.
 pub async fn process_sse_stream(
     response: reqwest::Response,
     tx: mpsc::Sender<StreamEvent>,
@@ -95,9 +99,34 @@ pub async fn process_sse_stream(
     include_reasoning: bool,
     wait: std::time::Duration,
     progress: Option<ProgressSink>,
-) -> Result<Option<Timings>> {
+) -> Result<Cost> {
     pump_into(response.bytes_stream(), tx, model_id, include_reasoning, wait, progress).await
 }
+
+/// What a call's stream said beside the reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Cost {
+    /// llama.cpp's `timings`, the latest block read.
+    pub timings: Option<Timings>,
+    /// The size of the request as a `usage` block said it
+    /// (`wire::prompt_tokens_of`), the latest read.
+    pub usage_prompt_tokens: Option<u64>,
+}
+
+impl Cost {
+    /// How large the request was, in tokens: the server's `usage` where it
+    /// sent one, and what its timings say it took from its cache and read
+    /// where it sent those alone (a native model's server).
+    pub fn request_tokens(&self) -> Option<u64> {
+        self.usage_prompt_tokens.or_else(|| self.timings.as_ref().and_then(Timings::request_tokens))
+    }
+}
+
+/// How long the parser reads on once the reply is whole, for the chunk
+/// that says what the call cost. A server sends it with the end of its
+/// reply or not at all, and the turn does not wait for it: the reply was
+/// sent on before.
+pub(super) const TAIL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The parser, over any stream of byte chunks: the response body in
 /// production, a list of byte vectors in the tests. The tests run this
@@ -121,7 +150,7 @@ where
     B: AsRef<[u8]>,
     E: Into<anyhow::Error>,
 {
-    pump_into(stream, tx, model_id, include_reasoning, wait, None).await
+    pump_into(stream, tx, model_id, include_reasoning, wait, None).await.map(|cost| cost.timings)
 }
 
 /// [`pump`] with the place the stream's reading progress is kept for the
@@ -133,7 +162,7 @@ async fn pump_into<S, B, E>(
     include_reasoning: bool,
     wait: std::time::Duration,
     progress: Option<ProgressSink>,
-) -> Result<Option<Timings>>
+) -> Result<Cost>
 where
     S: Stream<Item = std::result::Result<B, E>> + Unpin,
     B: AsRef<[u8]>,
@@ -155,13 +184,21 @@ where
                 // operator's stop). Returning drops the response, which
                 // closes the connection and stops the server's reply.
                 tracing::debug!(target: "provider::openai_compat::streaming", "receiver dropped; the parser ends");
-                return Ok(state.timings.take());
+                return Ok(state.cost());
             }
         };
         lines.push(chunk.as_ref());
         consume_sse_lines(&mut lines, &mut state, &tx).await?;
         if state.completed {
-            return Ok(state.timings.take());
+            // The reply is whole and was sent on. A finish reason ended it,
+            // and the server may say what the call cost in one more chunk:
+            // read on for that alone. After `[DONE]` nothing follows, and a
+            // listener that left before the reply's end (the operator's
+            // stop) is not read for.
+            if !state.saw_done && !state.receiver_gone {
+                read_the_tail(&mut stream, &mut lines, &mut state).await;
+            }
+            return Ok(state.cost());
         }
         if state.receiver_gone {
             // Nobody is listening (consumer dropped the stream — e.g. an
@@ -173,14 +210,54 @@ where
                 target: "provider::openai_compat::streaming",
                 "receiver dropped mid-stream; aborting SSE pump"
             );
-            return Ok(state.timings.take());
+            return Ok(state.cost());
         }
     }
 
     if !state.completed {
         state.emit_complete(&tx).await;
     }
-    Ok(state.timings.take())
+    Ok(state.cost())
+}
+
+/// The payload of one line of the stream: what follows `data:`. `None` for
+/// an empty line, a comment and any other field.
+fn data_of(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with(':') {
+        return None;
+    }
+    line.strip_prefix("data: ").or_else(|| line.strip_prefix("data:")).map(str::trim_start)
+}
+
+/// The rest of the body after the chunk with the finish reason, read for
+/// what the server says the call cost and for nothing else: the lines the
+/// buffer holds already, then the body, until `[DONE]`, the body's end, a
+/// read that fails or [`TAIL_WAIT`], whichever comes first. Nothing is
+/// sent from here, so the listener, who has the whole reply and may have
+/// left, is not asked: the server has ended its reply, and a connection
+/// held for this long stops nothing it still writes.
+async fn read_the_tail<S, B, E>(stream: &mut S, lines: &mut LineBuffer, state: &mut ParserState)
+where
+    S: Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    use futures::StreamExt as _;
+    let until = tokio::time::Instant::now() + TAIL_WAIT;
+    loop {
+        while let Some(line) = lines.next_line() {
+            let Some(data) = data_of(&line) else { continue };
+            if data == "[DONE]" {
+                return;
+            }
+            if let Ok(chunk) = serde_json::from_str::<JsonValue>(data) {
+                state.read_cost(chunk.get("usage"), chunk.get("timings"));
+            }
+        }
+        match tokio::time::timeout_at(until, stream.next()).await {
+            Ok(Some(Ok(chunk))) => lines.push(chunk.as_ref()),
+            Ok(Some(Err(_)) | None) | Err(_) => return,
+        }
+    }
 }
 
 /// Drain the complete lines into the parser. A line without its `\n`
@@ -193,13 +270,9 @@ async fn consume_sse_lines(
     tx: &mpsc::Sender<StreamEvent>,
 ) -> Result<()> {
     while let Some(line) = lines.next_line() {
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        let Some(data) = line.strip_prefix("data: ").or_else(|| line.strip_prefix("data:")) else {
+        let Some(data) = data_of(&line) else {
             continue;
         };
-        let data = data.trim_start();
         if data == "[DONE]" {
             state.saw_done = true;
             state.emit_complete(tx).await;
@@ -269,6 +342,8 @@ pub(super) struct ParserState {
     pub(super) saw_done: bool,
     /// The latest `timings` read; returned by `pump`.
     pub(super) timings: Option<Timings>,
+    /// The size of the request as the latest `usage` read said it.
+    pub(super) usage_prompt_tokens: Option<u64>,
     /// Where the latest `prompt_progress` goes, when the caller wants it.
     pub(super) progress: Option<ProgressSink>,
     /// What the reply's visible text is taken for (`spill`).
@@ -317,6 +392,7 @@ impl ParserState {
             receiver_gone: false,
             saw_done: false,
             timings: None,
+            usage_prompt_tokens: None,
             progress: None,
             visible: Visible::None,
         }
@@ -329,6 +405,24 @@ impl ParserState {
         if tx.send(event).await.is_err() {
             self.receiver_gone = true;
         }
+    }
+
+    /// What a chunk says the call cost: its `usage` and its `timings`,
+    /// each read leniently, the latest of each kept. A block of another
+    /// shape, and a `usage` that is `null` (a server that names the field
+    /// in every chunk), change nothing.
+    fn read_cost(&mut self, usage: Option<&JsonValue>, timings: Option<&JsonValue>) {
+        if let Some(tokens) = usage.and_then(prompt_tokens_of) {
+            self.usage_prompt_tokens = Some(tokens);
+        }
+        if let Some(timings) = timings.and_then(Timings::from_json) {
+            self.timings = Some(timings);
+        }
+    }
+
+    /// What the stream said the call cost, so far.
+    fn cost(&self) -> Cost {
+        Cost { timings: self.timings, usage_prompt_tokens: self.usage_prompt_tokens }
     }
 
     pub(super) async fn process_chunk(
@@ -345,9 +439,7 @@ impl ParserState {
                 *latest = Some(read);
             }
         }
-        if let Some(timings) = chunk.timings.as_ref().and_then(Timings::from_json) {
-            self.timings = Some(timings);
-        }
+        self.read_cost(chunk.usage.as_ref(), chunk.timings.as_ref());
         for choice in chunk.choices {
             // Reasoning content — accumulate for round-trip and (when
             // operator opted in) emit as ReasoningDelta for the live
@@ -2066,5 +2158,179 @@ mod tests {
         // it. The caller turns the error into the Error event.
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(t)) if t == "one"));
         assert!(rx.recv().await.is_none());
+    }
+    /// What a call cost, as Ollama and LM Studio say it when they are asked
+    /// (`stream_options.include_usage`): one more chunk after the one with
+    /// the finish reason, with no choice and a `usage`, then `[DONE]`, as
+    /// both servers sent it on 2026-12-25. The reply is whole at the finish
+    /// reason and is sent on there; the parser reads on for the size of the
+    /// request alone, and nothing it reads there changes the reply.
+    #[tokio::test]
+    async fn the_size_of_a_request_is_read_from_the_chunk_after_the_finish_reason() {
+        async fn run(chunks: Vec<String>) -> (Vec<StreamEvent>, Cost) {
+            let (tx, mut rx) = mpsc::channel(64);
+            let stream = futures::stream::iter(chunks.into_iter().map(|chunk| Ok::<_, std::convert::Infallible>(chunk.into_bytes())));
+            let cost = pump_into(stream, tx, "qwen3.5:4b".to_string(), false, LONG, None).await.expect("the parser");
+            let mut events = Vec::new();
+            while let Some(e) = rx.recv().await {
+                events.push(e);
+            }
+            (events, cost)
+        }
+        fn whole(events: &[StreamEvent]) {
+            assert_eq!(text_deltas(events), vec!["Hi."]);
+            assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::Complete(_))).count(), 1, "{events:?}");
+            assert!(matches!(complete_event(events).outcome, TurnOutcome::EndTurn));
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Error(_))), "{events:?}");
+        }
+        let text = data_frame(json!({"choices": [{"index": 0, "delta": {"content": "Hi."}}]}));
+        let end = data_frame(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}));
+        let usage = data_frame(json!({"choices": [], "usage": {"prompt_tokens": 934, "prompt_tokens_details": {"cached_tokens": 910}, "completion_tokens": 24, "total_tokens": 958}}));
+        let done = "data: [DONE]\n\n".to_string();
+
+        // The whole body in one read, as a short reply arrives.
+        let (events, cost) = run(vec![format!("{text}{end}{usage}{done}")]).await;
+        whole(&events);
+        assert_eq!((cost.usage_prompt_tokens, cost.timings, cost.request_tokens()), (Some(934), None, Some(934)));
+
+        // Each frame in a read of its own, and the usage's cut in two.
+        let (head, rest) = usage.split_at(usage.len() / 2);
+        let (events, cost) = run(vec![text.clone(), end.clone(), head.to_string(), rest.to_string(), done.clone()]).await;
+        whole(&events);
+        assert_eq!(cost.request_tokens(), Some(934));
+
+        // A server that names the field in every chunk and fills it in the last.
+        let named = |chunk: JsonValue| {
+            let mut chunk = chunk;
+            chunk["usage"] = JsonValue::Null;
+            data_frame(chunk)
+        };
+        let (events, cost) = run(vec![
+            named(json!({"choices": [{"index": 0, "delta": {"content": "Hi."}}]})),
+            named(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})),
+            usage.clone(),
+            done.clone(),
+        ])
+        .await;
+        whole(&events);
+        assert_eq!(cost.request_tokens(), Some(934));
+
+        // A server that says it in the chunk with the finish reason.
+        let with_end = data_frame(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 41}}));
+        let (events, cost) = run(vec![text.clone(), with_end, done.clone()]).await;
+        whole(&events);
+        assert_eq!(cost.request_tokens(), Some(41));
+
+        // A server that was asked and says nothing, and one whose block has another shape.
+        let (events, cost) = run(vec![text.clone(), end.clone(), done.clone()]).await;
+        whole(&events);
+        assert_eq!(cost, Cost::default());
+        assert_eq!(cost.request_tokens(), None);
+        let (events, cost) = run(vec![text.clone(), end.clone(), data_frame(json!({"choices": [], "usage": {"prompt_tokens": "many"}})), done.clone()]).await;
+        whole(&events);
+        assert_eq!(cost.request_tokens(), None);
+
+        // A native model's server says it in its timings: what its cache held and what it read.
+        let timed = data_frame(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "timings": {"cache_n": 23398, "prompt_n": 4, "predicted_n": 13}}));
+        let (events, cost) = run(vec![text.clone(), timed.clone(), done.clone()]).await;
+        whole(&events);
+        assert_eq!((cost.usage_prompt_tokens, cost.request_tokens()), (None, Some(23402)));
+        // Ollama's own runner sends both, and its `prompt_n` is the whole prompt: the usage is the figure.
+        let both = data_frame(json!({"choices": [], "usage": {"prompt_tokens": 934}, "timings": {"prompt_n": 934, "predicted_n": 24}}));
+        let (events, cost) = run(vec![text.clone(), end.clone(), both, done.clone()]).await;
+        whole(&events);
+        assert_eq!((cost.request_tokens(), cost.timings.and_then(|timings| timings.prompt_tokens)), (Some(934), Some(934)));
+
+        // After the reply's end nothing is the reply's: an error frame and junk there are not sent on,
+        // and what follows `[DONE]` is not read.
+        let (events, cost) = run(vec![
+            text.clone(),
+            end.clone(),
+            "data: {\"error\":{\"message\":\"too late to matter\"}}\n\n".to_string(),
+            "data: not json\n\n: a comment\n\n".to_string(),
+            usage.clone(),
+            done.clone(),
+            data_frame(json!({"choices": [], "usage": {"prompt_tokens": 7}})),
+        ])
+        .await;
+        whole(&events);
+        assert_eq!(cost.request_tokens(), Some(934));
+
+        // A body that ends without `[DONE]` after the usage.
+        let (events, cost) = run(vec![text.clone(), end.clone(), usage.clone()]).await;
+        whole(&events);
+        assert_eq!(cost.request_tokens(), Some(934));
+    }
+
+    /// The turn does not wait for what the call cost: the reply is sent on
+    /// at the finish reason, while the body is still open; the listener may
+    /// leave then, as a turn does, and the size is read all the same. A
+    /// server that says nothing more is read for `TAIL_WAIT` and no longer.
+    #[tokio::test(start_paused = true)]
+    async fn the_reply_is_sent_on_before_the_tail_is_read_and_a_silent_server_is_not_waited_for() {
+        use tokio_stream::wrappers::ReceiverStream;
+        let text = data_frame(json!({"choices": [{"index": 0, "delta": {"content": "Hi."}}]}));
+        let end = data_frame(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}));
+        let usage = data_frame(json!({"choices": [], "usage": {"prompt_tokens": 934}}));
+        async fn until_complete(rx: &mut mpsc::Receiver<StreamEvent>) {
+            loop {
+                match rx.recv().await {
+                    Some(StreamEvent::Complete(_)) => return,
+                    Some(_) => {}
+                    None => panic!("the stream ended without a reply"),
+                }
+            }
+        }
+
+        // The usage comes after the listener left.
+        let (body, read) = mpsc::channel::<std::result::Result<Vec<u8>, std::convert::Infallible>>(8);
+        let (tx, mut rx) = mpsc::channel(64);
+        let parser = tokio::spawn(pump_into(ReceiverStream::new(read), tx, "m".to_string(), false, LONG, None));
+        body.send(Ok(format!("{text}{end}").into_bytes())).await.unwrap();
+        until_complete(&mut rx).await;
+        assert!(!parser.is_finished(), "the body is open: the parser reads on");
+        drop(rx);
+        body.send(Ok(usage.clone().into_bytes())).await.unwrap();
+        body.send(Ok(b"data: [DONE]\n\n".to_vec())).await.unwrap();
+        let cost = parser.await.expect("the parser's task").expect("the parser");
+        assert_eq!(cost.request_tokens(), Some(934));
+
+        // A server that keeps the body open and says nothing more.
+        let (body, read) = mpsc::channel::<std::result::Result<Vec<u8>, std::convert::Infallible>>(8);
+        let (tx, mut rx) = mpsc::channel(64);
+        let parser = tokio::spawn(pump_into(ReceiverStream::new(read), tx, "m".to_string(), false, LONG, None));
+        body.send(Ok(format!("{text}{end}").into_bytes())).await.unwrap();
+        until_complete(&mut rx).await;
+        let asked = tokio::time::Instant::now();
+        let cost = parser.await.expect("the parser's task").expect("the parser");
+        assert_eq!(cost, Cost::default());
+        let waited = asked.elapsed();
+        assert!(waited >= TAIL_WAIT && waited < TAIL_WAIT + std::time::Duration::from_millis(50), "{waited:?}");
+        drop(body);
+
+        // An operator's stop before the reply's end: the parser ends where it stands and reads for nothing.
+        let (body, read) = mpsc::channel::<std::result::Result<Vec<u8>, std::convert::Infallible>>(8);
+        let (tx, rx) = mpsc::channel(64);
+        drop(rx);
+        body.send(Ok(format!("{text}{end}{usage}").into_bytes())).await.unwrap();
+        let asked = tokio::time::Instant::now();
+        let cost = pump_into(ReceiverStream::new(read), tx, "m".to_string(), false, LONG, None).await.expect("the parser");
+        assert_eq!((cost, asked.elapsed()), (Cost::default(), std::time::Duration::ZERO));
+
+        // The listener leaves while the chunk with the finish reason is read: the stop came at the reply's
+        // end, the reply's last send finds nobody, and what the server says after it is read for nobody.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let (tx, rx) = mpsc::channel(64);
+        let listener = std::sync::Mutex::new(Some(rx));
+        let chunks = vec![text.clone(), end.clone(), format!("{usage}data: [DONE]\n\n")];
+        let stream = futures::stream::iter(chunks.into_iter().map(|chunk| Ok::<_, std::convert::Infallible>(chunk.into_bytes()))).inspect(move |_| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 1 {
+                drop(listener.lock().unwrap().take());
+            }
+        });
+        let cost = pump_into(stream, tx, "m".to_string(), false, LONG, None).await.expect("a listener that left is no error");
+        assert_eq!((cost, reads.load(Ordering::SeqCst)), (Cost::default(), 2), "nothing was read after the chunk with the finish reason");
     }
 }

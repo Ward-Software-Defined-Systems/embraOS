@@ -41,7 +41,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
   /swarm enrich [on|off]     Whether a swarm turn here is handed what this instance's memory holds of its work.\n\
   /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
-  /swarm roll [<turns>|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them; now moves it on at once.";
+  /swarm roll [<turns>|auto [<share>]|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them, or with auto by how full the model's context window is (at 80% of it, or the share named); now moves it on at once.";
 
 /// How a charter is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,10 @@ pub(crate) enum Roll {
     /// No size: the epoch's session goes on in a new one at once, by its
     /// operator's word. What is set stays as it is.
     Now,
+    /// By how full the model's context window is: at this share of it, in
+    /// hundredths, and when the model server refuses a request for its
+    /// size. In place of a size.
+    Auto(u32),
 }
 
 /// What is asked of the epoch's ledger.
@@ -230,9 +234,19 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
             "" => Ok(Action::Roll(Roll::Show)),
             "off" => Ok(Action::Roll(Roll::Off)),
             "now" => Ok(Action::Roll(Roll::Now)),
+            "auto" => Ok(Action::Roll(Roll::Auto(super::ROLL_AUTO_DEFAULT))),
+            auto if auto.split_whitespace().next() == Some("auto") => {
+                // The share, with or without its sign: `auto 70`, `auto 70%`.
+                let share = auto["auto".len()..].trim();
+                let share = share.strip_suffix('%').unwrap_or(share).trim_end();
+                match share.parse::<u32>() {
+                    Ok(n) if super::ROLL_AUTO_SHARES.contains(&n) && share.bytes().all(|b| b.is_ascii_digit()) => Ok(Action::Roll(Roll::Auto(n))),
+                    _ => not("the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+                }
+            }
             number => match number.parse::<u32>() {
                 Ok(n) if n >= 1 && number.bytes().all(|b| b.is_ascii_digit()) => Ok(Action::Roll(Roll::At(n))),
-                _ => not("the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
+                _ => not("the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once, and /swarm roll auto moves it on by how full the model's context window is"),
             },
         },
         "invite" => match rest {
@@ -335,6 +349,9 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
         "roll" => Ok(Action::Roll(match (request.number, text) {
             (0, "off") => Roll::Off,
             (0, "now") => Roll::Now,
+            (0, "auto") => Roll::Auto(super::ROLL_AUTO_DEFAULT),
+            (n, "auto") if super::ROLL_AUTO_SHARES.contains(&n) => Roll::Auto(n),
+            (_, "auto") => return Err(NotAForm("/swarm roll auto takes a share of 1 to 100".to_string())),
             (0, _) => Roll::Show,
             (n, _) => Roll::At(n),
         })),
@@ -445,8 +462,11 @@ pub(crate) enum Step {
     /// `None` names none any more.
     SetJudge(Option<String>),
     /// The size at which an epoch's session goes on in a new one; `None`
-    /// sets none any more.
+    /// sets none any more, and no share either.
     SetRoll(Option<u32>),
+    /// The share of the model's context window at which it does, in
+    /// hundredths, in place of a size.
+    SetRollAuto(u32),
     /// The epoch's session goes on in a new one at once: asked of the
     /// runner, which does it between two turns. `Some`: the pause it
     /// waits out first.
@@ -550,6 +570,7 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         Action::Roll(Roll::Show) => now(Step::Show(Show::Roll)),
         Action::Roll(Roll::Off) => now(Step::SetRoll(None)),
         Action::Roll(Roll::At(size)) => now(Step::SetRoll(Some(*size))),
+        Action::Roll(Roll::Auto(share)) => now(Step::SetRollAuto(*share)),
         // The session of an epoch whose work goes on here, or will again.
         Action::Roll(Roll::Now) => match standing {
             Running(_) => now(Step::RollNow(None)),
@@ -795,6 +816,11 @@ mod tests {
             ("roll 40", Action::Roll(Roll::At(40))),
             ("roll off", Action::Roll(Roll::Off)),
             ("roll now", Action::Roll(Roll::Now)),
+            ("roll auto", Action::Roll(Roll::Auto(80))),
+            ("roll auto 70", Action::Roll(Roll::Auto(70))),
+            ("roll auto 95%", Action::Roll(Roll::Auto(95))),
+            ("roll auto  100 %", Action::Roll(Roll::Auto(100))),
+            ("roll auto 1", Action::Roll(Roll::Auto(1))),
             ("invite", Action::Invite(Invites::List)),
             ("invite clear", Action::Invite(Invites::Clear)),
             ("invite boreas  10.33.46.12:3347 cirrus", Action::Invite(Invites::Add(vec![s("boreas"), s("10.33.46.12:3347"), s("cirrus")]))),
@@ -864,9 +890,9 @@ mod tests {
             ("tools some", "/swarm tools takes read-only or all"),
             ("enrich always", "/swarm enrich takes on or off"),
             ("judge two words", "/swarm judge takes one provider's name, or none"),
-            ("roll 0", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
-            ("roll many", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
-            ("roll 40 turns", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once"),
+            ("roll 0", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once, and /swarm roll auto moves it on by how full the model's context window is"),
+            ("roll many", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once, and /swarm roll auto moves it on by how full the model's context window is"),
+            ("roll 40 turns", "the size is a number of turns as /sessions counts them, 1 or more, or off: /swarm roll 40. /swarm roll now moves the epoch's session on at once, and /swarm roll auto moves it on by how full the model's context window is"),
             ("form", "/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             ("form survey", "/swarm form takes the epoch's name, one word, and then its goal: /swarm form survey Map the three archives"),
             ("code", "/swarm code takes confirm or reject: confirm when both machines' pages show the same six digits"),
@@ -875,6 +901,14 @@ mod tests {
             ("accept anyway", "/swarm accept takes confirm or unjudged after it, or nothing"),
             ("promote boreas", "/swarm promote takes confirm after it, or nothing: it is typed at the member that takes the lead"),
             ("expel", "/swarm expel takes the member's name: /swarm expel boreas confirm"),
+            ("roll auto 0", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto 101", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto half", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto 70 80", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto -5", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto 7.5", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto %", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
+            ("roll auto 70%%", "the share is a whole number of hundredths of the model's context window, 1 to 100: /swarm roll auto 70. /swarm roll auto alone sets 80"),
             ("ledger seal", "/swarm ledger takes grant or fetch after it, or nothing"),
             ("ledger grant", "/swarm ledger grant <machine> [<epoch>] [at <address>]: it names the machine"),
             ("ledger grant boreas 3f9a now", "/swarm ledger grant <machine> [<epoch>] [at <address>]: after the epoch comes at <address>, or nothing"),
@@ -952,6 +986,8 @@ mod tests {
                 ("roll", Step::Show(Show::Roll)),
                 ("roll 40", Step::SetRoll(Some(40))),
                 ("roll off", Step::SetRoll(None)),
+                ("roll auto", Step::SetRollAuto(80)),
+                ("roll auto 65", Step::SetRollAuto(65)),
                 ("invite", Step::Show(Show::Invites)),
                 ("invite boreas cirrus", Step::Invites(Invites::Add(vec!["boreas".into(), "cirrus".into()]))),
                 ("invite clear", Step::Invites(Invites::Clear)),
@@ -1284,8 +1320,13 @@ mod tests {
             };
             assert!(parse(&probe).is_ok(), "/swarm {probe}");
         }
+        // The words a form takes after it that the usage spells out: a code's two answers, and the
+        // roll by the share of the context window.
         for name in &named {
-            assert!(forms.contains(&name.as_str()) || ["confirm", "reject"].contains(&name.as_str()), "the usage names \"{name}\", which is no form");
+            assert!(forms.contains(&name.as_str()) || ["confirm", "reject", "auto"].contains(&name.as_str()), "the usage names \"{name}\", which is no form");
+        }
+        for spelled in ["code confirm", "code reject", "roll auto", "roll auto 70", "roll off", "roll now"] {
+            assert!(parse(spelled).is_ok(), "/swarm {spelled}");
         }
         assert!(USAGE.starts_with("/swarm  ") && !USAGE.ends_with('\n'));
     }

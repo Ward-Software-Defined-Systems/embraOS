@@ -754,6 +754,12 @@ impl OpenAICompatProvider {
             chat_template_kwargs: None,
             return_progress: None,
             sampling: None,
+            // What the call cost, asked of the two servers that say it
+            // only when asked. A native model's server says it unasked.
+            stream_options: match self.preset {
+                OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => Some(json!({"include_usage": true})),
+                OpenAiCompatPreset::Native => None,
+            },
         };
         if native {
             // Thinking switched on every request, the model card's sampling
@@ -763,7 +769,16 @@ impl OpenAICompatProvider {
             native::shape(&mut body, native::family_of(&self.model_id), self.reasoning_effort_override.as_deref());
         }
 
-        let response = self.post_with_retry(&url, &body).await?;
+        let response = match self.post_with_retry(&url, &body).await {
+            Ok(response) => response,
+            Err(refused) => {
+                // A request the server refused for its size is the
+                // session's reading too, at the size the server named
+                // (`provider::context`). Any other failure is none.
+                crate::provider::context::note_refusal(&system.session_name, &self.model_id, &refused.to_string());
+                return Err(refused);
+            }
+        };
 
         // Spawn the SSE consumer; events flow through an mpsc channel
         // which is wrapped as a BoxStream<StreamEvent>.
@@ -775,6 +790,7 @@ impl OpenAICompatProvider {
         // The timings to whoever opened the call; a turn drops its end.
         let (timings_tx, timings_rx) = tokio::sync::oneshot::channel();
         let read_progress = self.read_progress.clone();
+        let session = system.session_name.clone();
         tokio::spawn(async move {
             let ended = streaming::process_sse_stream(
                 response,
@@ -785,29 +801,54 @@ impl OpenAICompatProvider {
                 read_progress,
             )
             .await;
-            let _ = timings_tx.send(ended.as_ref().ok().copied().flatten());
+            let _ = timings_tx.send(ended.as_ref().ok().and_then(|cost| cost.timings));
             match ended {
-                // One line per model call, when the server says what the call
-                // cost (llama.cpp's does, which runs the native models): how
-                // much of the prompt its cache served, what it read and what
-                // it wrote, and how fast. `system_logs` reads it.
-                Ok(Some(timings)) => info!(
-                    target: "openai_compat::timings",
-                    provider,
-                    model = %model_id,
-                    cached_tokens = timings.cached_tokens,
-                    prompt_tokens = timings.prompt_tokens,
-                    prompt_ms = timings.prompt_ms,
-                    prompt_tokens_per_second = timings.prompt_tokens_per_second,
-                    output_tokens = timings.output_tokens,
-                    output_ms = timings.output_ms,
-                    output_tokens_per_second = timings.output_tokens_per_second,
-                    "the model server's timings of the call"
-                ),
-                Ok(None) => {}
+                Ok(cost) => {
+                    // One line per model call, when the server says what the
+                    // call cost (llama.cpp's does, which runs the native
+                    // models): how much of the prompt its cache served, what
+                    // it read and what it wrote, and how fast. `system_logs`
+                    // reads it.
+                    if let Some(timings) = cost.timings {
+                        info!(
+                            target: "openai_compat::timings",
+                            provider,
+                            model = %model_id,
+                            cached_tokens = timings.cached_tokens,
+                            prompt_tokens = timings.prompt_tokens,
+                            prompt_ms = timings.prompt_ms,
+                            prompt_tokens_per_second = timings.prompt_tokens_per_second,
+                            output_tokens = timings.output_tokens,
+                            output_ms = timings.output_ms,
+                            output_tokens_per_second = timings.output_tokens_per_second,
+                            "the model server's timings of the call"
+                        );
+                    }
+                    // How large the request was, and the session's reading
+                    // of it (`provider::context`): the strip's meter and
+                    // `/swarm roll auto` go by it.
+                    if let Some(request_tokens) = cost.request_tokens() {
+                        info!(
+                            target: "openai_compat::usage",
+                            provider,
+                            model = %model_id,
+                            session = %session,
+                            request_tokens,
+                            "the size of the request, as the model server counted it"
+                        );
+                        crate::provider::context::note(&session, &model_id, request_tokens);
+                    }
+                    // The model is loaded now: where no probe read its
+                    // window yet, or read one this request outgrew, one is
+                    // asked for.
+                    crate::provider::health::window_wanted(&model_id, cost.request_tokens());
+                }
                 Err(e) => {
                     let said = crate::provider::sse::stream_failure_text(&e);
                     error!(target: "provider::openai_compat", "SSE stream error: {said}");
+                    // LM Studio refuses a request for its size inside the
+                    // stream: the session's reading, like a 400's.
+                    crate::provider::context::note_refusal(&session, &model_id, &said);
                     let _ = tx_clone.send(StreamEvent::Error(said)).await;
                 }
             }
@@ -2057,12 +2098,81 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Ollama and LM Studio are asked what the call cost, and the size of
+    /// the request they then say after the reply's end is the reading of
+    /// the session the call was for; a native model's server is asked
+    /// nothing and says it in its timings. A call that names no session
+    /// (a judge's, `native_ask`'s) leaves no reading. A request the server
+    /// refuses for its size is the session's reading at the size the
+    /// server named, before the stream or inside it, and any other failure
+    /// is none.
+    #[tokio::test]
+    async fn a_local_server_is_asked_what_a_call_cost_and_its_answer_is_the_sessions_reading() {
+        use crate::provider::context;
+        let bundle = |session: &str| SystemPromptBundle { text: "you are a test".to_string(), session_name: session.to_string() };
+        let sent = |n: usize, requests: &[wiremock::Request]| -> JsonValue { serde_json::from_slice(&requests[n].body).unwrap() };
+        let counted = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":934,\"prompt_tokens_details\":{\"cached_tokens\":910},\"completion_tokens\":24,\"total_tokens\":958}}\n\ndata: [DONE]\n\n";
+        for (preset, model, session) in [
+            (OpenAiCompatPreset::Ollama, "reading-test-ollama", "reading-test-session-ollama"),
+            (OpenAiCompatPreset::LmStudio, "reading-test-lm-studio", "reading-test-session-lm-studio"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(200).set_body_string(counted).insert_header("content-type", "text/event-stream")).mount(&server).await;
+            let provider = OpenAICompatProvider::new(preset, server.uri(), None, model.to_string());
+            let events = collect_events(provider.stream_turn(&[ApiMessage::user_text("hello")], &bundle(session), &empty_manifest(), LlmRequestOptions::default()).await.unwrap()).await;
+            assert!(events.iter().any(|e| matches!(e, StreamEvent::Complete(_))), "{model}: {events:?}");
+            assert_eq!(sent(0, &server.received_requests().await.unwrap())["stream_options"], json!({"include_usage": true}), "{model}");
+            let reading = context::read_by(session, model).expect("the server's count is the session's reading");
+            assert_eq!((reading.tokens, reading.refused), (934, false), "{model}: the whole prompt, the cached part in it");
+            // A call that names no session: the judge's.
+            collect_events(provider.stream_turn(&[ApiMessage::user_text("hello")], &bundle(""), &empty_manifest(), LlmRequestOptions::default()).await.unwrap()).await;
+            assert_eq!(context::read_by("", model), None, "{model}");
+        }
+
+        // A native model's server: asked nothing more, and its timings say what its cache held and what it read.
+        let server = MockServer::start().await;
+        let timed = sse_body(&[r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"timings":{"cache_n":23398,"prompt_n":4,"predicted_n":13}}"#]);
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(200).set_body_string(timed).insert_header("content-type", "text/event-stream")).mount(&server).await;
+        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "reading-test-not-of-the-catalogue".to_string());
+        collect_events(native.stream_turn(&[ApiMessage::user_text("hello")], &bundle("reading-test-session-native"), &empty_manifest(), LlmRequestOptions::default()).await.unwrap()).await;
+        assert!(sent(0, &server.received_requests().await.unwrap()).get("stream_options").is_none(), "a native request is the one it was");
+        assert_eq!(context::read_by("reading-test-session-native", "reading-test-not-of-the-catalogue").map(|reading| reading.tokens), Some(23_402));
+
+        // Refused for its size before any stream (Ollama, an MLX build), and inside the stream (LM Studio).
+        let (model, session) = ("reading-test-refused", "reading-test-session-refused");
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":{"message":"input length (268939 tokens) exceeds the model's maximum context length (262144 tokens)","type":"invalid_request_error","param":null,"code":null}}"#)).mount(&server).await;
+        let ollama = OpenAICompatProvider::new(OpenAiCompatPreset::Ollama, server.uri(), None, model.to_string());
+        assert!(matches!(ollama.stream_turn(&[ApiMessage::user_text("hello")], &bundle(session), &empty_manifest(), LlmRequestOptions::default()).await, Err(ProviderError::Http { status: 400, .. })));
+        assert_eq!(context::read_by(session, model).map(|reading| (reading.tokens, reading.refused)), Some((268_939, true)));
+        assert_eq!(context::stated_window(model), Some(262_144));
+
+        let (model, session) = ("reading-test-refused-inside", "reading-test-session-refused-inside");
+        let server = MockServer::start().await;
+        let inside = "event: error\ndata: {\"error\":{\"message\":\"Engine protocol predict request returned 400: {\\\"error\\\":{\\\"code\\\":400,\\\"message\\\":\\\"request (12714 tokens) exceeds the available context size (8192 tokens), try increasing it\\\",\\\"type\\\":\\\"exceed_context_size_error\\\",\\\"n_prompt_tokens\\\":12714,\\\"n_ctx\\\":8192}}\"}}\n\n";
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(200).set_body_string(inside).insert_header("content-type", "text/event-stream")).mount(&server).await;
+        let lm_studio = OpenAICompatProvider::new(OpenAiCompatPreset::LmStudio, server.uri(), None, model.to_string());
+        let events = collect_events(lm_studio.stream_turn(&[ApiMessage::user_text("hello")], &bundle(session), &empty_manifest(), LlmRequestOptions::default()).await.unwrap()).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Error(said)) if said.contains("exceeds the available context size")), "{events:?}");
+        assert_eq!(context::read_by(session, model).map(|reading| (reading.tokens, reading.refused)), Some((12_714, true)));
+        assert_eq!(context::stated_window(model), Some(8192));
+
+        // Any other refusal is no reading, and states no window.
+        let (model, session) = ("reading-test-refused-otherwise", "reading-test-session-refused-otherwise");
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":{"message":"model 'm' not found"}}"#)).mount(&server).await;
+        let other = OpenAICompatProvider::new(OpenAiCompatPreset::Ollama, server.uri(), None, model.to_string());
+        assert!(other.stream_turn(&[ApiMessage::user_text("hello")], &bundle(session), &empty_manifest(), LlmRequestOptions::default()).await.is_err());
+        assert_eq!((context::read_by(session, model), context::stated_window(model)), (None, None));
+    }
+
     /// A native model's request as its server gets it: thinking switched,
     /// the model card's sampling, no `reasoning_effort`, an earlier step's
-    /// reasoning as `reasoning_content`, an image as a line of text. The
-    /// same turn to LM Studio is the request it always was.
+    /// reasoning as `reasoning_content`, an image as a line of text, and
+    /// no ask for a `usage`, which its server's timings stand in for. The
+    /// same turn to LM Studio is the request it always was, with that ask.
     #[tokio::test]
-    async fn a_native_models_request_is_the_presets_with_its_own_five_differences() {
+    async fn a_native_models_request_is_the_presets_with_its_own_six_differences() {
         let server = MockServer::start().await;
         let body = sse_body(&[
             r#"{"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}"#,
@@ -2119,6 +2229,7 @@ mod tests {
             assert_eq!(native["model"], "not-of-the-catalogue");
             assert_eq!(native["tool_choice"], json!("auto"));
             assert_eq!(native["stream"], json!(true));
+            assert!(native.get("stream_options").is_none(), "its timings say the request's size: {native}");
             let messages = native["messages"].as_array().unwrap();
             assert_eq!(messages[1]["content"], format!("{}\nwhat time is it?", native::IMAGE_LINE), "the image is a line of text");
             assert_eq!(messages[2]["reasoning_content"], "I need the time tool.");
@@ -2155,6 +2266,7 @@ mod tests {
         // reasoning under the name it always had, the image as an image,
         // and none of a native model's fields.
         assert_eq!(studio["reasoning_effort"], "low");
+        assert_eq!(studio["stream_options"], json!({"include_usage": true}), "a server that says the request's size only when asked");
         let messages = studio["messages"].as_array().unwrap();
         assert_eq!(messages[2]["reasoning"], "I need the time tool.");
         assert!(messages[2].get("reasoning_content").is_none());
@@ -2775,6 +2887,7 @@ mod tests {
             chat_template_kwargs: None,
             return_progress: None,
             sampling: None,
+            stream_options: None,
         }
     }
 

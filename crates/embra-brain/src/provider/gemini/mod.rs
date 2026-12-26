@@ -343,20 +343,28 @@ impl LlmProvider for GeminiProvider {
             match streaming::process_sse_stream(response, tx.clone(), include_reasoning).await {
                 // One line per model call: what the prompt cost, how much
                 // of it a cache served (explicit or implicit), and the
-                // thinking and the output. `system_logs` reads it.
-                Ok(Some(usage)) => info!(
-                    target: "gemini::usage",
-                    model = %model,
-                    session = %session,
-                    explicit_cache,
-                    prompt_tokens = usage.prompt,
-                    cached_tokens = usage.cached,
-                    thoughts_tokens = usage.thoughts,
-                    output_tokens = usage.candidates,
-                    tool_prompt_tokens = usage.tool_use_prompt,
-                    total_tokens = usage.total,
-                    "gemini call usage"
-                ),
+                // thinking and the output. `system_logs` reads it. The
+                // prompt's count is the session's reading
+                // (`provider::context`): `promptTokenCount` is the whole
+                // prompt, the cached part included.
+                Ok(Some(usage)) => {
+                    info!(
+                        target: "gemini::usage",
+                        model = %model,
+                        session = %session,
+                        explicit_cache,
+                        prompt_tokens = usage.prompt,
+                        cached_tokens = usage.cached,
+                        thoughts_tokens = usage.thoughts,
+                        output_tokens = usage.candidates,
+                        tool_prompt_tokens = usage.tool_use_prompt,
+                        total_tokens = usage.total,
+                        "gemini call usage"
+                    );
+                    if let Some(prompt_tokens) = usage.prompt {
+                        crate::provider::context::note(&session, &model, prompt_tokens);
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => {
                     let said = crate::provider::sse::stream_failure_text(&e);

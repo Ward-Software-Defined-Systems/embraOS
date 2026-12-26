@@ -767,13 +767,29 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
             Err(done) => done,
         },
         Step::Show(Show::Roll) => match settings_of(deps.db).await {
-            Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.roll) {
-                Some(size) => format!(
-                    "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them (a message and its answer are two): before the next swarm turn, the epoch goes on in a new session of its own. /swarm roll off ends that.",
-                    if size == 1 { "turn" } else { "turns" }
-                ),
-                None => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window. /swarm roll <turns> sets a size, as /sessions counts turns (a message and its answer are two).".to_string(),
-            }),
+            Ok(cfg) => {
+                let swarm = cfg.swarm.unwrap_or_default();
+                said(match (swarm.roll, swarm.roll_auto) {
+                    (Some(size), _) => format!(
+                        "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them (a message and its answer are two): before the next swarm turn, the epoch goes on in a new session of its own. /swarm roll off ends that.",
+                        if size == 1 { "turn" } else { "turns" }
+                    ),
+                    (None, Some(share)) => {
+                        // Where the epoch's session stands, when this
+                        // instance is seated in one and its model has
+                        // read a request of it.
+                        let now = hub.seat().and_then(|seat| {
+                            let full = crate::provider::context::fullness(&seat.session, crate::provider::health::latest().as_ref())?;
+                            Some(match full.window {
+                                Some(_) => format!(" Session '{}' now: {}.", seat.session, full.line()),
+                                None => format!(" Session '{}' now: {}; without a window, only a request a local model server refuses moves the session on.", seat.session, full.line()),
+                            })
+                        });
+                        format!("{} /swarm roll off ends that.{}", super::texts::rolls_at_share(share), now.unwrap_or_default())
+                    }
+                    (None, None) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window. /swarm roll <turns> sets a size, as /sessions counts turns (a message and its answer are two); /swarm roll auto moves it on by how full the model's context window is.".to_string(),
+                })
+            }
             Err(done) => done,
         },
         Step::Show(Show::Invites) | Step::Invites(Invites::List) => {
@@ -877,19 +893,39 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         }
         Step::SetRoll(size) => match settings_of(deps.db).await {
             Ok(mut cfg) => {
-                cfg.swarm.get_or_insert_with(Default::default).roll = size;
+                // A size is set in place of a share, and `off` ends both.
+                let swarm = cfg.swarm.get_or_insert_with(Default::default);
+                swarm.roll = size;
+                let share_ended = swarm.roll_auto.take().is_some();
                 store(
                     deps.db,
                     &cfg,
-                    match size {
-                        Some(size) => format!(
-                            "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them, before the next swarm turn.",
-                            if size == 1 { "turn" } else { "turns" }
+                    match (size, share_ended) {
+                        (Some(size), share_ended) => format!(
+                            "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them, before the next swarm turn.{}",
+                            if size == 1 { "turn" } else { "turns" },
+                            if share_ended { " The share of the model's context window (/swarm roll auto) is no longer set." } else { "" }
                         ),
-                        None => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                        (None, false) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                        (None, true) => "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
                     },
                 )
                 .await
+            }
+            Err(done) => done,
+        },
+        Step::SetRollAuto(share) => match settings_of(deps.db).await {
+            Ok(mut cfg) => {
+                // A share is set in place of a size.
+                let swarm = cfg.swarm.get_or_insert_with(Default::default);
+                let size_ended = swarm.roll.take();
+                swarm.roll_auto = Some(share);
+                let ended = match size_ended {
+                    Some(1) => " The size of 1 turn is no longer set.".to_string(),
+                    Some(size) => format!(" The size of {size} turns is no longer set."),
+                    None => String::new(),
+                };
+                store(deps.db, &cfg, format!("{}{ended}", super::texts::rolls_at_share(share))).await
             }
             Err(done) => done,
         },
@@ -1389,6 +1425,29 @@ mod tests {
         assert!(!hub.roll_asked());
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40}));
         assert_eq!(rig.run(&hub, "roll off").await.text, "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.");
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
+
+        // `/swarm roll auto`: a share of the model's context window in place
+        // of a size, 80 where none is named; a size in place of the share;
+        // `off` ends whichever is set.
+        const AT_80: &str = "An epoch's session here goes on in a new one by how full the model's context window is: before a swarm turn, once the session's last request was 80% of it or more, where the model's context window is reported; and when a local model server (a native model's, LM Studio, Ollama) refuses a swarm turn's request for its size at a work's first run, where the turn is run once more in the new session.";
+        assert!(rig.run(&hub, "roll").await.text.ends_with("/swarm roll auto moves it on by how full the model's context window is."));
+        assert_eq!(rig.run(&hub, "roll auto").await.text, AT_80);
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll_auto": 80}));
+        assert_eq!(rig.run(&hub, "roll").await.text, format!("{AT_80} /swarm roll off ends that."), "in no epoch there is no session to say anything of");
+        assert_eq!(rig.run(&hub, "roll auto 65%").await.text, AT_80.replace("80%", "65%"));
+        assert_eq!(stored.lock().unwrap()["swarm"]["roll_auto"], 65);
+        assert_eq!(
+            rig.run(&hub, "roll 40").await.text,
+            "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn. The share of the model's context window (/swarm roll auto) is no longer set."
+        );
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40}));
+        assert_eq!(rig.run(&hub, "roll auto").await.text, format!("{AT_80} The size of 40 turns is no longer set."));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll_auto": 80}));
+        assert_eq!(
+            rig.run(&hub, "roll off").await.text,
+            "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window."
+        );
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
     }
 

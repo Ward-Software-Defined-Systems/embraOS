@@ -174,6 +174,14 @@ pub struct OpenAIChatRequest {
     /// alone; its fields are the request's own.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<Sampling>,
+    /// Ollama and LM Studio are asked to say what the call cost
+    /// (`{"include_usage": true}`): each then sends one more chunk after
+    /// the one with the finish reason, with no choice and a `usage` block
+    /// (seen on both servers, 2026-12-25; neither sends a usage unasked).
+    /// A native request sends none: its server says how large the request
+    /// was in the `timings` it sends anyway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<JsonValue>,
 }
 
 /// The sampling a request names (`native::Dialect`: a family's model card).
@@ -216,6 +224,19 @@ pub struct OpenAIChatChunk {
     /// JSON like the timings, read by `ReadProgress::from_json`.
     #[serde(default)]
     pub prompt_progress: Option<JsonValue>,
+    /// What the call cost in OpenAI's own words, where a server was asked
+    /// for it (`OpenAIChatRequest::stream_options`). Raw JSON like the
+    /// timings, read by [`prompt_tokens_of`].
+    #[serde(default)]
+    pub usage: Option<JsonValue>,
+}
+
+/// The size of a request out of a server's `usage`: `prompt_tokens`, the
+/// whole prompt, the part a cache served included (Ollama names that part
+/// in `prompt_tokens_details.cached_tokens`, a part of the figure and not
+/// beside it; LM Studio names none). `None` for a block of another shape.
+pub fn prompt_tokens_of(usage: &JsonValue) -> Option<u64> {
+    usage.get("prompt_tokens").and_then(JsonValue::as_u64)
 }
 
 /// llama.cpp's `timings`: the tokens its server took from its cache
@@ -233,6 +254,15 @@ pub struct Timings {
 }
 
 impl Timings {
+    /// How large the request was: what the server took from its cache and
+    /// what it read, together. `None` when it named neither.
+    pub fn request_tokens(&self) -> Option<u64> {
+        match (self.cached_tokens, self.prompt_tokens) {
+            (None, None) => None,
+            (cached, read) => Some(cached.unwrap_or(0) + read.unwrap_or(0)),
+        }
+    }
+
     /// Read the block; `None` when it is not an object. A figure that is
     /// missing, or of another type, is `None` and costs nothing else.
     pub fn from_json(value: &JsonValue) -> Option<Self> {

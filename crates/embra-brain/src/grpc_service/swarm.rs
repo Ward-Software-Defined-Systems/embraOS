@@ -934,9 +934,35 @@ fn verdict(id: MsgId, report: Option<&Report>, said: Option<&str>, attempt: u32,
         // a failed call, which name no tag to whoever reads the decline.
         TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled) | TurnOutcome::ToolUse | TurnOutcome::Pause if first => Verdict::Again,
         TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded | EarlyStopReason::ReasoningSpilled) | TurnOutcome::ToolUse | TurnOutcome::Pause => {
-            Verdict::Decline { why: "the model call of its turn failed, twice.".to_string(), stalls: false }
+            Verdict::Decline { why: FAILED_TWICE.to_string(), stalls: false }
         }
         TurnOutcome::EarlyStop(reason) => Verdict::Decline { why: format!("the provider of this instance's model stopped the reply early ({reason:?})."), stalls: false },
+    }
+}
+
+/// What a work is declined with when its turn was cut at both its runs.
+const FAILED_TWICE: &str = "the model call of its turn failed, twice.";
+
+/// A turn's verdict under `/swarm roll auto`, for a request the model
+/// server refused for its size (`refused`) and for the work the epoch went
+/// on in a new session for after such a refusal (`moved_for_it`). Where a
+/// refused request would be sent again as it was, the epoch goes on in a
+/// new session and the turn is run there once more. A request refused in
+/// that session too is declined in words that say so, and so is a run
+/// there that was cut any other way: neither is "failed, twice". An answer
+/// the intelligence sent itself stands before all of it.
+fn size_verdict(verdict: Verdict, refused: bool, moved_for_it: bool) -> Verdict {
+    match verdict {
+        Verdict::Again if refused => Verdict::RollOver,
+        Verdict::Decline { stalls: false, .. } if refused && moved_for_it => Verdict::Decline {
+            why: "a request of its turn is larger than the context window of this instance's model, in a new session of the epoch's too.".to_string(),
+            stalls: false,
+        },
+        Verdict::Decline { stalls: false, why } if moved_for_it && why == FAILED_TWICE => Verdict::Decline {
+            why: "the model server refused a request of its turn for its size, and its run in a new session of the epoch's did not come to an answer either.".to_string(),
+            stalls: false,
+        },
+        other => other,
     }
 }
 
@@ -1061,7 +1087,34 @@ enum Rolled {
     Size(u32),
     /// Its operator asked for it now (`/swarm roll now`).
     Asked,
+    /// The session's last request took `percent` hundredths of the model's
+    /// context window, at or over the `share` its operator set
+    /// (`/swarm roll auto`).
+    Share { percent: u64, share: u32 },
+    /// The model server refused a request of the session for its size,
+    /// while that share is set: the turn is run once more.
+    Refused(crate::provider::context::Refused),
+    /// The session's last request was one the model server refused for its
+    /// size, and the turn it was of is not run again: the session is left
+    /// before the next swarm turn.
+    RefusedLast,
 }
+
+/// What `Runner::share_reached` found of the session before a swarm turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// Its last request is at or over the share: the share it was, and the
+    /// share set.
+    Share { percent: u64, share: u32 },
+    /// Its last request was refused for its size.
+    RefusedLast,
+}
+
+/// The works in a row that may be refused for their size in the session
+/// the epoch had just gone on in for them, with no call completed between,
+/// before a refusal is answered by no move any more: the model's window
+/// then holds no request of this epoch, whatever the session.
+const REFUSED_IN_A_ROW: u32 = 2;
 
 /// A finished answer to a member's work that the swarm service did not
 /// take: the leader paused the epoch while the turn ran, the service had
@@ -1158,11 +1211,32 @@ pub(super) struct Runner {
     /// The refused close the consoles were told of last, by its number
     /// (`Hub::close_refused`).
     close_said: Option<u64>,
+    /// The session `roll_over` made last in this run of the brain, and the
+    /// model that led then: the first request that model read of it is the
+    /// size it began at (`provider::context::Reading::first`). A model
+    /// that took the session over since has no word on that.
+    made: Option<(String, Option<String>)>,
+    /// The session the consoles were told the share does not move on
+    /// while it begins at the share: said once a session.
+    hold_said: Option<String>,
+    /// The work whose request was refused for its size, for which the
+    /// epoch went on in a new session where it is run once more.
+    rolled_for: Option<MsgId>,
+    /// The works in a row that were refused for their size in the session
+    /// the epoch had just gone on in for them (`REFUSED_IN_A_ROW`); none
+    /// once a swarm turn's call completed.
+    refused_in_a_row: u32,
+    /// At that count the session of the last refused turn was left, once:
+    /// what follows runs in a session that holds none of them.
+    left_at_the_count: bool,
+    /// The provider's last probe, which names the model that leads and
+    /// its context window (`provider::health::latest`).
+    pub(super) probe: fn() -> Option<crate::provider::health::ProviderProbe>,
 }
 
 impl Runner {
     pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf, paths: Paths) -> Self {
-        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false, close_said: None }
+        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false, close_said: None, made: None, hold_said: None, rolled_for: None, refused_in_a_row: 0, left_at_the_count: false, probe: crate::provider::health::latest }
     }
 
     pub(super) async fn run(mut self) {
@@ -1473,7 +1547,9 @@ impl Runner {
         // turn, which then runs there. Under the gate, and before a slot of
         // the bound is spent. A session that cannot be made is said, and
         // the turn runs in the session it has.
-        if let Some(size) = self.size_reached(&seat).await {
+        // Read once for both: the size in turns and the share of the window.
+        let (size, share) = crate::config::load_config(&self.mover.db).await.ok().and_then(|cfg| cfg.swarm).map_or((None, None), |swarm| (swarm.roll, swarm.roll_auto));
+        if let Some(size) = self.size_reached(&seat, size).await {
             match self.roll_over(&place, &seat, Rolled::Size(size)).await {
                 Ok(()) => {
                     drop(pass);
@@ -1481,6 +1557,26 @@ impl Runner {
                 }
                 Err(why) => {
                     warn!("swarm: the epoch does not go on in a new session at its size ({why})");
+                    self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The next swarm turn runs in the session it has."));
+                }
+            }
+        }
+        // The share of the model's context window its operator set
+        // (`/swarm roll auto`): once the session's last request took that
+        // much of it, the epoch goes on in a new session before this turn,
+        // the same way.
+        if let Some(reached) = self.share_reached(&place, &seat, share) {
+            let why = match reached {
+                Reached::Share { percent, share } => Rolled::Share { percent, share },
+                Reached::RefusedLast => Rolled::RefusedLast,
+            };
+            match self.roll_over(&place, &seat, why).await {
+                Ok(()) => {
+                    drop(pass);
+                    return Next::Again;
+                }
+                Err(why) => {
+                    warn!("swarm: the epoch does not go on in a new session at its share of the context window ({why})");
                     self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The next swarm turn runs in the session it has."));
                 }
             }
@@ -1622,11 +1718,48 @@ impl Runner {
     /// (`/swarm roll`), when the session the brain is seated in holds that
     /// many turns or more: its rows, as `/sessions` counts them, the
     /// operator's own among them on the leader.
-    async fn size_reached(&self, seat: &Seat) -> Option<u32> {
-        let size = crate::config::load_config(&self.mover.db).await.ok()?.swarm?.roll?;
+    async fn size_reached(&self, seat: &Seat, size: Option<u32>) -> Option<u32> {
+        let size = size?;
         let store = self.mover.sessions.read().await.store();
         let held = store.get_meta(&seat.session).await.ok().flatten()?.turn_count.unwrap_or(0);
         (held >= size).then_some(size)
+    }
+
+    /// What `/swarm roll auto` finds of the session the brain is seated in
+    /// before a swarm turn, when it moves the epoch on: its last request at
+    /// or over the share of the model's context window its operator set,
+    /// or one the model server refused for its size. Never without a
+    /// window to measure against (`provider::context::fullness`).
+    ///
+    /// A session the epoch went on in during this run that began at the
+    /// share is not moved on by it: a new one would begin as full. That is
+    /// looked at each time, against the share and the window as they are
+    /// then, and the consoles are told once a session. A session whose
+    /// last request was refused is left whatever it began at, since a new
+    /// one holds less and the refused turn's row is in this one; once the
+    /// works refused in a row are `REFUSED_IN_A_ROW`, it is left one last
+    /// time and no more.
+    fn share_reached(&mut self, place: &Place, seat: &Seat, share: Option<u32>) -> Option<Reached> {
+        let share = share?;
+        let full = crate::provider::context::fullness(&seat.session, (self.probe)().as_ref())?;
+        let percent = full.percent().filter(|percent| *percent >= u64::from(share))?;
+        if full.refused {
+            if self.refused_in_a_row < REFUSED_IN_A_ROW {
+                return Some(Reached::RefusedLast);
+            }
+            return (!std::mem::replace(&mut self.left_at_the_count, true)).then_some(Reached::RefusedLast);
+        }
+        if self.made.as_ref().is_some_and(|(session, model)| *session == seat.session && model.as_deref() == Some(full.model.as_str()))
+            && let Some(began) = full.first_percent().filter(|began| *began >= u64::from(share))
+        {
+            if self.hold_said.as_deref() != Some(seat.session.as_str()) {
+                self.hold_said = Some(seat.session.clone());
+                warn!("swarm: session '{}' began at {began}% of the model's context window; the share of {share}% does not move it on", seat.session);
+                self.mover.bus.notice(SystemMessageType::Warning, texts::held_at_share(&place.epoch, &seat.session, began, share));
+            }
+            return None;
+        }
+        Some(Reached::Share { percent, share })
     }
 
     /// The block and the row of a turn for `work`, read off what the
@@ -1752,25 +1885,73 @@ impl Runner {
             None => self.stall(said.as_deref().unwrap_or("no reason was given")),
             Some(_) => self.stall_said = false,
         }
+        // A request the model server refused for its size, on an instance
+        // whose operator set `/swarm roll auto`: the server's words are the
+        // last error the turn sent its sink. It is answered by a move of
+        // the session, here or before the next swarm turn, unless the last
+        // works were refused in new sessions themselves.
+        let refused = match &report {
+            Some(report)
+                if report.outcome == TurnOutcome::EarlyStop(EarlyStopReason::CallFailed)
+                    && cfg.swarm.as_ref().is_some_and(|swarm| swarm.roll_auto.is_some())
+                    && self.refused_in_a_row < REFUSED_IN_A_ROW =>
+            {
+                said.as_deref().and_then(crate::provider::context::refused_for_its_size)
+            }
+            _ => None,
+        };
+        // The work the epoch went on in a new session for, run there now.
+        let moved_for_it = self.rolled_for == Some(work.key());
+        if moved_for_it {
+            self.rolled_for = None;
+        }
         // Whether this brain answers: a turn whose model call failed counts,
         // one whose call completed clears it, and an operator's stop says
-        // neither (`Hub::call_ended`).
+        // neither (`Hub::call_ended`). Nor does a request refused for its
+        // size that a move of the session answers: the server is there,
+        // and no call of the model completed.
         if let Some(report) = &report {
             match report.outcome {
+                TurnOutcome::EarlyStop(EarlyStopReason::CallFailed) if refused.is_some() => {}
                 TurnOutcome::EarlyStop(EarlyStopReason::CallFailed | EarlyStopReason::StreamEnded) => hub.call_ended(true),
                 TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) => {}
                 // A reply whose visible text was the rest of its reasoning
                 // among them: the model server answered, and the turn is
                 // run once more.
-                _ => hub.call_ended(false),
+                _ => {
+                    hub.call_ended(false);
+                    self.refused_in_a_row = 0;
+                    self.left_at_the_count = false;
+                }
             }
         }
-        let verdict = verdict(work.key(), report.as_ref(), said.as_deref(), attempt, provider);
-        info!(target: "swarm", epoch = %place.epoch, attempt, outcome = ?report.as_ref().map(|report| report.outcome), "a swarm turn ended");
+        let verdict = size_verdict(verdict(work.key(), report.as_ref(), said.as_deref(), attempt, provider), refused.is_some(), moved_for_it);
+        info!(target: "swarm", epoch = %place.epoch, attempt, outcome = ?report.as_ref().map(|report| report.outcome), refused_for_its_size = refused.is_some(), "a swarm turn ended");
+        if refused.is_some() && moved_for_it && matches!(verdict, Verdict::Decline { .. }) {
+            // Refused in the session the epoch had just gone on in for it:
+            // the move answered neither refusal, and both are the failed
+            // calls they were. A brain whose model takes no request says
+            // so as soon as it would without the share.
+            hub.call_ended(true);
+            hub.call_ended(true);
+            self.refused_in_a_row += 1;
+            if self.refused_in_a_row == REFUSED_IN_A_ROW {
+                warn!("swarm: {REFUSED_IN_A_ROW} works in a row were refused for their size in new sessions; a refusal is a failed call again");
+                self.mover.bus.notice(SystemMessageType::Warning, texts::refusals_move_nothing(&place.epoch));
+            }
+        }
         if verdict == Verdict::RollOver {
-            if let Err(why) = self.roll_over(place, seat, Rolled::Window).await {
-                warn!("swarm: the epoch does not go on in a new session ({why})");
-                self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The work is run again in the session it has."));
+            match self.roll_over(place, seat, refused.map_or(Rolled::Window, Rolled::Refused)).await {
+                Ok(()) if refused.is_some() => self.rolled_for = Some(work.key()),
+                Ok(()) => {}
+                Err(why) => {
+                    // No move answers the refusal: it is the failed call it was.
+                    if refused.is_some() {
+                        hub.call_ended(true);
+                    }
+                    warn!("swarm: the epoch does not go on in a new session ({why})");
+                    self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch could not go on in a new session: {why}. The work is run again in the session it has."));
+                }
             }
             return;
         }
@@ -2093,6 +2274,14 @@ impl Runner {
         if self.kept_for.as_deref() != epoch {
             self.tries.clear();
             self.unsent.clear();
+            // What the runner knows of an epoch's sessions and of the work
+            // it moved one on for ends with the epoch too: a message's id
+            // begins again with the next.
+            self.made = None;
+            self.hold_said = None;
+            self.rolled_for = None;
+            self.refused_in_a_row = 0;
+            self.left_at_the_count = false;
             self.kept_for = epoch.map(str::to_string);
         }
     }
@@ -2182,12 +2371,16 @@ impl Runner {
         self.mover.sessions.write().await.active_session = Some(next.clone());
         crate::activity::emit(crate::activity::Event::SessionAttached { name: next.clone() });
         self.mover.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: next.clone() }));
+        self.made = Some((next.clone(), (self.probe)().filter(|probe| probe.configured).map(|probe| probe.model)));
         info!(target: "sessions", session = %next, epoch = %place.epoch, "the epoch goes on in a new session");
         let status = self.mover.status_line(Some(&next)).await;
         let said = match why {
             Rolled::Window => texts::rolled_over(&place.epoch, &seat.session, &next),
             Rolled::Size(size) => texts::rolled_over_at_size(&place.epoch, &seat.session, &next, size),
             Rolled::Asked => texts::rolled_over_as_asked(&place.epoch, &seat.session, &next),
+            Rolled::Share { percent, share } => texts::rolled_over_at_share(&place.epoch, &seat.session, &next, percent, share),
+            Rolled::Refused(refused) => texts::rolled_over_refused(&place.epoch, &seat.session, &next, refused),
+            Rolled::RefusedLast => texts::rolled_over_refused_last(&place.epoch, &seat.session, &next),
         };
         self.mover.bus.moved(Moved { why: said, session: Some(next), history: Vec::new(), status, told: None });
         Ok(())
@@ -2992,7 +3185,7 @@ mod tests {
 
     // ----- swarm turns
 
-    use super::super::turn_tests::{chunk, refuses, says, stream, Script, CHAT};
+    use super::super::turn_tests::{breaks_after, chunk, refuses, says, says_counted, stream, Script, CHAT};
     use crate::swarm::hub::test_support::delivery;
     use serde_json::json;
 
@@ -3035,12 +3228,20 @@ mod tests {
         /// In the epoch as member `me`, on a model server that answers
         /// from a script; `more` is added to its stored configuration.
         async fn scripted_with(me: u32, more: serde_json::Value) -> (Brain, Model) {
+            Brain::scripted_as(me, "scripted", more).await
+        }
+
+        /// The same, on a model of the name `model`: what is kept for a
+        /// model beside its sessions' readings (`provider::context`) is
+        /// kept for the process, and a test that goes by it names a model
+        /// of its own.
+        async fn scripted_as(me: u32, model: &str, more: serde_json::Value) -> (Brain, Model) {
             let server = wiremock::MockServer::start().await;
             let script = Script::default();
             wiremock::Mock::given(method("POST")).and(path(CHAT)).respond_with(script.clone()).mount(&server).await;
             let mut config = json!({
                 "_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "",
-                "api_provider": "lm_studio", "openai_compat": {"lm_studio_endpoint": server.uri(), "lm_studio_model": "scripted"},
+                "api_provider": "lm_studio", "openai_compat": {"lm_studio_endpoint": server.uri(), "lm_studio_model": model},
             });
             for (key, value) in more.as_object().cloned().unwrap_or_default() {
                 config[key] = value;
@@ -4554,6 +4755,405 @@ mod tests {
         assert_eq!(brain.saved(&second).await, [row("user", "[Swarm task 0.5 from atlas] Map the west wing."), row("assistant", "The west wing is mapped.")]);
         assert_eq!(brain.saved(SESSION).await.len(), 2, "the turns before stay in the session before");
         assert_eq!(brain.sent().len(), 2);
+    }
+
+    /// A probe of `model` whose server loaded it with a window of `tokens`.
+    fn loaded_with(model: &str, tokens: u64) -> Option<crate::provider::health::ProviderProbe> {
+        let mut probe = crate::provider::health::ProviderProbe::unconfigured();
+        probe.configured = true;
+        probe.model = model.to_string();
+        probe.context_window = Some(crate::provider::health::ContextWindow::Loaded { tokens, seen_at: chrono::Utc::now() });
+        Some(probe)
+    }
+
+    /// Where a runner of these tests reads the provider's probe.
+    type Probe = fn() -> Option<crate::provider::health::ProviderProbe>;
+
+    /// A probe of `model` whose server reports no window. The tests name
+    /// the model they are about: a session's reading is kept for the
+    /// process, by its session and its model, and every test here runs in
+    /// the one epoch's session.
+    fn named(model: &str) -> Option<crate::provider::health::ProviderProbe> {
+        let mut probe = crate::provider::health::ProviderProbe::unconfigured();
+        probe.configured = true;
+        probe.model = model.to_string();
+        Some(probe)
+    }
+
+    /// `/swarm roll auto`: once the last request of the epoch's session
+    /// took the share of the model's context window its operator set, the
+    /// epoch goes on in a new session before the next swarm turn, and the
+    /// turn runs there. The size is the model server's own count of the
+    /// request, read off the wire; under the share nothing moves. The
+    /// consoles are told why, no turn is run and no slot of the bound is
+    /// spent for the move, and the turns before stay in the session before.
+    #[tokio::test]
+    async fn an_epochs_session_goes_on_in_a_new_one_at_the_share_of_the_window_its_operator_set() {
+        const MODEL: &str = "scripted-at-a-share";
+        fn probe() -> Option<crate::provider::health::ProviderProbe> {
+            loaded_with(MODEL, 1000)
+        }
+        let (mut brain, model) = Brain::scripted_as(1, MODEL, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = probe;
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says_counted("The east wing is mapped.", 500));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(crate::provider::context::fullness(SESSION, probe().as_ref()).and_then(|full| full.percent()), Some(50), "the server's count of the request is the session's reading");
+
+        // Half the window: the next turn runs where the first did.
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says_counted("The west wing is mapped.", 820));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION));
+        assert_eq!(brain.saved(SESSION).await.len(), 4, "under the share the session stays");
+        brain.on_the_bus();
+        let mut console = brain.console();
+
+        // 82 hundredths of it: the epoch goes on in a new session first.
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+        model.script.then(says_counted("The cellar is mapped.", 300));
+        assert_eq!(runner.step().await, Next::Again, "the last request took 82% of the window: the epoch goes on in a new session first");
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        let told = console.through("info:").await;
+        assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
+        assert_eq!(
+            told[3],
+            format!("info:The last request of the session of epoch {EPOCH} was 82% of the model's context window, at or over the 80% set here (/swarm roll auto): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'.")
+        );
+        assert_eq!(model.asked().await.len(), 2, "no turn was run for the move");
+        assert_eq!(brain.hub.turns(std::time::Instant::now()).0, 2, "the bound was not spent on the move");
+
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 3);
+        assert_eq!(brain.saved(&second).await, [row("user", "[Swarm task 0.6 from atlas] Map the cellar."), row("assistant", "The cellar is mapped.")]);
+        assert_eq!(brain.saved(SESSION).await.len(), 4, "the turns before stay in the session before");
+        assert_eq!(crate::provider::context::fullness(&second, probe().as_ref()).and_then(|full| full.percent()), Some(30), "the new session is measured by its own requests");
+        // The asked-for requests name what makes a server say the size.
+        assert!(model.asked().await.iter().all(|call| call["stream_options"] == json!({"include_usage": true})));
+    }
+
+    /// A session the epoch went on in that begins at the share is not moved
+    /// on by it: a new session would begin as full, and every turn would
+    /// run in a session of its own. The consoles are told once, and the
+    /// turns go on where they are. It is looked at each time: a larger
+    /// share lifts it, and a request the model server refuses for its size
+    /// moves such a session on all the same, since a new one holds less.
+    /// Without a window to measure against nothing is moved on.
+    #[tokio::test]
+    async fn a_session_that_begins_at_the_share_is_not_moved_on_by_it_while_that_is_so() {
+        const MODEL: &str = "scripted-full-from-the-start";
+        fn probe() -> Option<crate::provider::health::ProviderProbe> {
+            loaded_with(MODEL, 1000)
+        }
+        let (mut brain, model) = Brain::scripted_as(1, MODEL, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = probe;
+        let (second, third, fourth) = (format!("{SESSION}-2"), format!("{SESSION}-3"), format!("{SESSION}-4"));
+        // The epoch's first session, at 90 hundredths after its first turn: the runner did not see it begin,
+        // and it is moved on.
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says_counted("The east wing is mapped.", 900));
+        assert_eq!(runner.step().await, Next::Again);
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says_counted("The west wing is mapped.", 900));
+        assert_eq!(runner.step().await, Next::Again, "the move");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(runner.step().await, Next::Again, "the turn, in the new session");
+        brain.on_the_bus();
+        let mut console = brain.console();
+
+        // The new session began at 90 hundredths as well: it is held, and the consoles are told.
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+        model.script.then(says_counted("The cellar is mapped.", 950));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = console.through("end:").await;
+        let held = format!("warning:Session '{second}' of epoch {EPOCH} began at 90% of the model's context window, at or over the 80% set here (/swarm roll auto): a new session would begin as full, so the share does not move this one on while that is so. A larger context window or a larger share gives it room, and /swarm roll now moves it on at the operator's word.");
+        assert_eq!(told.iter().filter(|frame| **frame == held).count(), 1, "{told:?}");
+        assert_eq!((brain.active().await.as_deref(), brain.saved(&second).await.len()), (Some(second.as_str()), 4), "the turn ran where the session is");
+
+        // Told once: the next turn runs there too and says nothing of it.
+        brain.hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Map the attic."));
+        model.script.then(says_counted("The attic is mapped.", 960));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = console.through("end:").await;
+        assert!(!told.iter().any(|frame| frame.contains("began at")), "{told:?}");
+        assert_eq!((brain.active().await.as_deref(), brain.saved(&second).await.len()), (Some(second.as_str()), 6));
+
+        // A larger share than the session began at: it is moved on by that share like any other.
+        assert!(brain.swarm("roll auto 96").await.text.starts_with("An epoch's session here goes on in a new one by how full the model's context window is"));
+        brain.hub.told(delivery(0, 8, "atlas", "task", &[1], None, "Map the yard."));
+        model.script.then(says_counted("The yard is mapped.", 500));
+        assert_eq!(runner.step().await, Next::Again, "the last request was 96 hundredths, and the session began at 90");
+        assert_eq!(brain.active().await.as_deref(), Some(third.as_str()));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(&third).await.last(), Some(&row("assistant", "The yard is mapped.")));
+
+        // A session that began at the share again (50 hundredths of the window, the share set to 40), and
+        // a request its server refuses for its size: that moves it on all the same.
+        assert!(brain.swarm("roll auto 40").await.text.contains("40% of it or more"));
+        brain.hub.told(delivery(0, 9, "atlas", "task", &[1], None, "Map the roof."));
+        model.script.then(refuses(400, r#"{"error":{"message":"input length (1004 tokens) exceeds the model's maximum context length (1000 tokens)"}}"#)).then(says_counted("The roof is mapped.", 300));
+        assert_eq!(runner.step().await, Next::Again, "held: the turn runs in the third session, and its request is refused");
+        assert_eq!(brain.active().await.as_deref(), Some(fourth.as_str()), "a refusal moves a session on that the share does not");
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(&fourth).await.last(), Some(&row("assistant", "The roof is mapped.")));
+
+        // A model whose server reports no window is measured against none.
+        const UNMEASURED: &str = "scripted-without-a-window";
+        let (brain, model) = Brain::scripted_as(1, UNMEASURED, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = || named(UNMEASURED);
+        for (seq, tokens) in [(4, 400_000), (5, 800_000), (6, 990_000)] {
+            brain.hub.told(delivery(0, seq, "atlas", "task", &[1], None, TASK));
+            model.script.then(says_counted("Mapped.", tokens));
+            assert_eq!(runner.step().await, Next::Again);
+        }
+        assert_eq!((brain.active().await.as_deref(), brain.saved(SESSION).await.len()), (Some(SESSION), 6), "no window, no share of one");
+    }
+
+    /// A model that takes a session over has no word on where the session
+    /// began: what it found the session at is not the size the session
+    /// began at, and the share moves such a session on as it stands.
+    #[tokio::test]
+    async fn a_session_another_model_took_over_is_not_held_by_where_that_model_found_it() {
+        const BEGAN: &str = "scripted-began-the-session";
+        const TOOK_OVER: &str = "scripted-took-the-session-over";
+        fn began() -> Option<crate::provider::health::ProviderProbe> {
+            loaded_with(BEGAN, 1000)
+        }
+        fn took_over() -> Option<crate::provider::health::ProviderProbe> {
+            loaded_with(TOOK_OVER, 1000)
+        }
+        let (brain, model) = Brain::scripted_as(1, BEGAN, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = began;
+        let (second, third) = (format!("{SESSION}-2"), format!("{SESSION}-3"));
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says_counted("The east wing is mapped.", 900));
+        assert_eq!(runner.step().await, Next::Again);
+        // The epoch goes on in a second session, which begins at 30 hundredths under the model that leads.
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says_counted("The west wing is mapped.", 300));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        // Another model leads from here, and the first request it reads of that session is 90 hundredths
+        // of its window: the session as that model found it, which is not where the session began.
+        crate::provider::context::note(&second, TOOK_OVER, 900);
+        runner.probe = took_over;
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await.as_deref(), Some(third.as_str()), "the share moves it on: it did not begin there");
+    }
+
+    /// `/swarm roll auto` and a request the model server refuses for its
+    /// size: the same request is not sent again. The epoch goes on in a new
+    /// session, the consoles are told with the server's two figures, and
+    /// the turn is run there once more. The refusal is the server's answer
+    /// and counts as no failed call of the model; the window it names is
+    /// what the new session is measured against where no probe reads one.
+    /// Ollama's words for an MLX build (HTTP 400) and LM Studio's (inside
+    /// its stream) both.
+    #[tokio::test]
+    async fn a_request_refused_for_its_size_moves_the_epoch_on_and_its_turn_is_run_there_once_more() {
+        let ollama = refuses(400, r#"{"error":{"message":"input length (268939 tokens) exceeds the model's maximum context length (262144 tokens)","type":"invalid_request_error","param":null,"code":null}}"#);
+        let lm_studio = breaks_after(
+            "",
+            r#"Engine protocol predict request returned 400: {"error":{"code":400,"message":"request (268939 tokens) exceeds the available context size (262144 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":268939,"n_ctx":262144}}"#,
+        );
+        const BEFORE: &str = "scripted-refused-before-the-stream";
+        const INSIDE: &str = "scripted-refused-inside-the-stream";
+        let cases: [(&str, wiremock::ResponseTemplate, Probe); 2] = [(BEFORE, ollama, || named(BEFORE)), (INSIDE, lm_studio, || named(INSIDE))];
+        for (model_name, refusal, probe) in cases {
+            let (mut brain, model) = Brain::scripted_as(1, model_name, json!({"swarm": {"roll_auto": 80}})).await;
+            let mut runner = brain.runner();
+            runner.probe = probe;
+            // One failed call before: one more would say that this brain does not answer.
+            brain.hub.call_ended(true);
+            assert!(!brain.hub.not_answering());
+            brain.on_the_bus();
+            let mut console = brain.console();
+
+            brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+            model.script.then(refusal).then(says_counted("The east wing is mapped.", 30_000));
+            assert_eq!(runner.step().await, Next::Again);
+            assert!(!brain.hub.not_answering(), "{model_name}: the server's word on the request's size is no failed call of the model");
+            let second = format!("{SESSION}-2");
+            assert_eq!(brain.active().await.as_deref(), Some(second.as_str()), "{model_name}");
+            let told = console.through("info:The model server refused").await;
+            assert_eq!(
+                told.last().unwrap(),
+                &format!("info:The model server refused a request of the session of epoch {EPOCH} for its size (268939 tokens, and the model reads 262144 at once): the epoch goes on in session '{second}', where the turn is run once more (/swarm roll auto). Its turns so far are in '{SESSION}'."),
+                "{model_name}"
+            );
+            assert!(brain.sent().is_empty(), "{model_name}: nothing is answered for the work yet");
+            // The refused request is the first session's reading, and the window the server named is the model's.
+            let before = crate::provider::context::fullness(SESSION, probe().as_ref()).expect("the refusal is a reading");
+            assert_eq!((before.tokens, before.window, before.percent(), before.refused), (268_939, Some(262_144), Some(102), true), "{model_name}");
+
+            assert_eq!(runner.step().await, Next::Again);
+            assert_eq!(brain.saved(&second).await.last(), Some(&row("assistant", "The east wing is mapped.")), "{model_name}: the turn ran in the new session");
+            assert_eq!(brain.sent().len(), 1, "{model_name}: and its answer left");
+            assert_eq!(model.asked().await.len(), 2, "{model_name}: the request that was refused, and the turn's in the new session");
+            let after = crate::provider::context::fullness(&second, probe().as_ref()).expect("the new session's reading");
+            assert_eq!((after.tokens, after.percent(), after.refused), (30_000, Some(11), false), "{model_name}");
+        }
+    }
+
+    /// A request refused for its size in the session the epoch went on in
+    /// for that very work is larger than the model's window there too: the
+    /// work is declined in words that say so, and the two refusals are the
+    /// failed calls they were, so a brain whose model takes no request says
+    /// so as soon as it would without the share. The session that holds
+    /// the refused turn is left before the next swarm turn, and the
+    /// consoles are told why in words of that case. After two works in a
+    /// row that end so, with no call completed between, the consoles are
+    /// told, the last refused turn's session is left once more, and from
+    /// there a refusal makes no session and is a failed call, until a call
+    /// completes.
+    #[tokio::test]
+    async fn requests_refused_in_new_sessions_too_are_declined_and_after_two_works_no_session_is_made_for_them() {
+        const REFUSAL: &str = r#"{"error":{"message":"input length (300000 tokens) exceeds the model's maximum context length (262144 tokens)"}}"#;
+        const MODEL: &str = "scripted-larger-than-any-session";
+        const LARGER: &str = "[Written by boreas's embraOS, not by its intelligence] The work was not done: a request of its turn is larger than the context window of this instance's model, in a new session of the epoch's too.";
+        let (mut brain, model) = Brain::scripted_as(1, MODEL, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = || named(MODEL);
+        let session = |n: u32| format!("{SESSION}-{n}");
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(refuses(400, REFUSAL)).then(refuses(400, REFUSAL));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(session(2)));
+        assert!(!brain.hub.not_answering(), "the move answers the refusal");
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent(), [("decline".to_string(), vec![0], Some("0.4".to_string()), LARGER.to_string())]);
+        assert_eq!(brain.active().await, Some(session(2)), "the work is not run a third time");
+        assert!(brain.hub.not_answering(), "refused in the new session too: the move answered neither refusal, and both count");
+
+        // The next work: the session that holds the refused turn is left first, and the work is refused
+        // in a clean one and in the one the epoch goes on in for it.
+        brain.on_the_bus();
+        let mut console = brain.console();
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(refuses(400, REFUSAL)).then(refuses(400, REFUSAL));
+        assert_eq!(runner.step().await, Next::Again, "the move away from the refused turn's session");
+        assert_eq!(brain.active().await, Some(session(3)));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(session(4)));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent().last().map(|sent| sent.3.clone()), Some(LARGER.to_string()));
+        let told = console.through("warning:Two works").await;
+        let left = format!("info:The model server refused the last request of the session of epoch {EPOCH} for its size: the epoch goes on in session '{}' before the next swarm turn (/swarm roll auto). Its turns so far are in '{}'.", session(3), session(2));
+        assert_eq!(told.iter().filter(|frame| **frame == left).count(), 1, "{told:?}");
+        assert_eq!(
+            told.last().unwrap(),
+            &format!("warning:Two works of epoch {EPOCH} in a row were refused by the model server for their size, each in a session the epoch had just gone on in for it. From here a refusal is a failed call again and no session is made for it, until a swarm turn's call completes (/swarm roll auto); where the server named its size, the session that holds the last refused turn is left once more before the next swarm turn. A model whose context window holds no request of this epoch needs a larger one.")
+        );
+
+        // From here a refusal makes no session: the last refused turn's session is left once, and the
+        // work after it is sent again where it stands and declined as two failed calls.
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+        model.script.then(refuses(400, REFUSAL)).then(refuses(400, REFUSAL));
+        assert_eq!(runner.step().await, Next::Again, "the last refused turn's session is left, once");
+        assert_eq!(brain.active().await, Some(session(5)));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(session(5)), "no session is made for a third such work");
+        assert_eq!(brain.sent().last().map(|sent| sent.3.as_str()), Some("[Written by boreas's embraOS, not by its intelligence] The work was not done: the model call of its turn failed, twice."));
+        assert!(brain.hub.not_answering());
+        brain.hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Map the shed."));
+        model.script.then(refuses(400, REFUSAL)).then(refuses(400, REFUSAL));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(session(5)), "nor is the session left a second time");
+
+        // A call that completes: the brain answers again, and the next refusal is answered by a move again.
+        brain.hub.told(delivery(0, 8, "atlas", "task", &[1], None, "Map the attic."));
+        model.script.then(says_counted("The attic is mapped.", 30_000));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(session(5)));
+        assert!(!brain.hub.not_answering());
+        brain.hub.told(delivery(0, 9, "atlas", "task", &[1], None, "Map the yard."));
+        model.script.then(refuses(400, REFUSAL)).then(says_counted("The yard is mapped.", 30_000));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(session(6)));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(&session(6)).await.last(), Some(&row("assistant", "The yard is mapped.")));
+    }
+
+    /// Two cases beside the refusal that a move answers. A run that is cut
+    /// in the session the epoch went on in after a refusal, by a failed
+    /// call or any other way: the work is declined in words that name
+    /// both, and not as two failed calls. And a
+    /// refusal at a work's second run, after a call that failed for another
+    /// reason: the work is declined as it would be without the share, the
+    /// refusal is not counted as a failed call, and the session is moved
+    /// on before the next swarm turn.
+    #[tokio::test]
+    async fn a_failed_call_after_the_move_and_a_refusal_at_a_second_run_are_each_said_as_they_are() {
+        const REFUSAL: &str = r#"{"error":{"message":"input length (268939 tokens) exceeds the model's maximum context length (262144 tokens)"}}"#;
+        const AFTER: &str = "scripted-failed-after-the-move";
+        let (brain, model) = Brain::scripted_as(1, AFTER, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = || named(AFTER);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(refuses(400, REFUSAL)).then(refuses(400, "no credits"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(
+            brain.sent().last().map(|sent| sent.3.as_str()),
+            Some("[Written by boreas's embraOS, not by its intelligence] The work was not done: the model server refused a request of its turn for its size, and its run in a new session of the epoch's did not come to an answer either.")
+        );
+        assert!(!brain.hub.not_answering(), "one failed call: the refusal was none");
+
+        const SECOND: &str = "scripted-refused-at-a-second-run";
+        let (brain, model) = Brain::scripted_as(1, SECOND, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = || named(SECOND);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(refuses(400, "no credits")).then(refuses(400, REFUSAL));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await.as_deref(), Some(SESSION), "a work is not run a third time for it");
+        assert_eq!(brain.sent().last().map(|sent| sent.3.as_str()), Some("[Written by boreas's embraOS, not by its intelligence] The work was not done: the model call of its turn failed, twice."));
+        assert!(!brain.hub.not_answering(), "one failed call, and a refusal the session's move answers");
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says_counted("The west wing is mapped.", 30_000));
+        assert_eq!(runner.step().await, Next::Again, "the session whose last request was refused is left before the next swarm turn");
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.saved(&second).await.last(), Some(&row("assistant", "The west wing is mapped.")));
+    }
+
+    /// Without `/swarm roll auto` a request refused for its size is a
+    /// failed call, as it was: sent once more in the same session, counted,
+    /// and declined in a failed call's words. With a size in turns set
+    /// instead, the same.
+    #[tokio::test]
+    async fn without_the_share_a_request_refused_for_its_size_is_a_failed_call_as_it_was() {
+        const REFUSAL: &str = r#"{"error":{"message":"input length (268939 tokens) exceeds the model's maximum context length (262144 tokens)"}}"#;
+        const BARE: &str = "scripted-refused-without-the-share";
+        const SIZED: &str = "scripted-refused-with-a-size";
+        let cases: [(&str, serde_json::Value, Probe); 2] = [(BARE, json!({}), || named(BARE)), (SIZED, json!({"swarm": {"roll": 40}}), || named(SIZED))];
+        for (model_name, settings, probe) in cases {
+            let (brain, model) = Brain::scripted_as(1, model_name, settings).await;
+            let mut runner = brain.runner();
+            runner.probe = probe;
+            brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+            model.script.then(refuses(400, REFUSAL)).then(refuses(400, REFUSAL));
+            assert_eq!(runner.step().await, Next::Again);
+            assert_eq!(brain.active().await.as_deref(), Some(SESSION), "{model_name}: the session stays");
+            assert_eq!(runner.step().await, Next::Again);
+            assert!(brain.hub.not_answering(), "{model_name}: two failed calls in a row");
+            assert_eq!(brain.active().await.as_deref(), Some(SESSION), "{model_name}");
+            assert_eq!(brain.sent().last().map(|sent| sent.3.as_str()), Some("[Written by boreas's embraOS, not by its intelligence] The work was not done: the model call of its turn failed, twice."), "{model_name}");
+            // The pill still has the reading: the refused request and the window the server named.
+            assert_eq!(crate::provider::context::fullness(SESSION, probe().as_ref()).map(|full| (full.percent(), full.refused)), Some((Some(102), true)), "{model_name}");
+        }
     }
 
     /// `/swarm roll now`: the epoch's session goes on in a new one at its

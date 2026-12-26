@@ -90,11 +90,13 @@ pub struct ProviderProbe {
     pub checked_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The window the model is loaded with. On Ollama it is read from
-    /// `/api/ps` while the model is loaded and kept while it is not
+    /// The model's context window. On Ollama it is read from `/api/ps`
+    /// while the model is loaded and kept while it is not
     /// ([`carry_context_window`]); on a native model's server, from
-    /// `/props` at every probe that finds the model. Absent until first
-    /// seen, and on every other provider.
+    /// `/props` at every probe that finds the model; on LM Studio, from its
+    /// own list of models while the model is loaded; on Anthropic and
+    /// Gemini, from the model's entry in the provider's models API. Absent
+    /// until first seen, and on OpenAI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<ContextWindow>,
     /// A native model's server is reading the model's file: it is
@@ -120,16 +122,31 @@ pub enum ContextWindow {
     /// The server does not report it: no `/api/ps`, or an Ollama that
     /// predates the field.
     Unavailable { reason: String },
-    /// A native model's server (experimental): the window the model was
-    /// loaded with. A longer request is refused with its size, never
-    /// trimmed, so the figure is never compared with a floor.
+    /// A native model's server (experimental), and LM Studio: the window
+    /// the model was loaded with. A longer request is refused with its
+    /// size, never trimmed, so the figure is never compared with a floor.
     Loaded { tokens: u64, seen_at: DateTime<Utc> },
+    /// A hosted model's own window, as its provider's models API says it:
+    /// Anthropic's `max_input_tokens`, Gemini's `inputTokenLimit`. A longer
+    /// request is the provider's to refuse.
+    ModelsOwn { tokens: u64, seen_at: DateTime<Utc> },
 }
 
 impl ContextWindow {
     /// A window below [`CONTEXT_FLOOR_TOKENS`] that Ollama trims to.
     fn is_short(&self) -> bool {
         matches!(self, ContextWindow::Window { below_floor: true, .. })
+    }
+
+    /// The window in tokens, where the server or the provider's API gave a
+    /// figure: what a session's last request is measured against
+    /// (`provider::context`). An MLX build's is the model's maximum, which
+    /// `/api/ps` does not say, and an unreported one has none.
+    pub fn tokens(&self) -> Option<u64> {
+        match self {
+            ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } | ContextWindow::ModelsOwn { tokens, .. } => Some(*tokens),
+            ContextWindow::ModelMaximum { .. } | ContextWindow::Unavailable { .. } => None,
+        }
     }
 
     fn summary(&self) -> String {
@@ -141,7 +158,7 @@ impl ContextWindow {
             } => format!(
                 "context window {tokens} tokens, under {CONTEXT_FLOOR_TOKENS}: Ollama trims without an error"
             ),
-            ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } => {
+            ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } | ContextWindow::ModelsOwn { tokens, .. } => {
                 format!("context window {tokens} tokens")
             }
             ContextWindow::ModelMaximum { .. } => "context window: the model's maximum".to_string(),
@@ -151,7 +168,7 @@ impl ContextWindow {
 }
 
 impl ProviderProbe {
-    fn unconfigured() -> Self {
+    pub(crate) fn unconfigured() -> Self {
         Self {
             kind: String::new(),
             model: String::new(),
@@ -255,9 +272,57 @@ pub fn latest() -> Option<ProviderProbe> {
     LATEST.read().ok().and_then(|g| g.clone())
 }
 
-/// Publish a probe result for `latest()` readers.
+/// Whether a call of `model` that just completed, whose request was
+/// `tokens`, is a reason to probe now and not at the next round, five
+/// minutes away at most: the last probe is of that model, and it read no
+/// window for it (Ollama lists a model once it is loaded and LM Studio
+/// names the window a model is loaded with, so before a model's first call
+/// neither has one), or it read one the request was larger than (the model
+/// was loaded again with another since). Once (`asked`) for each state a
+/// probe left the window in: [`record`] takes the latch off when a probe
+/// reads another.
+fn wants_a_probe(latest: Option<&ProviderProbe>, model: &str, tokens: Option<u64>, asked: bool) -> bool {
+    let Some(probe) = latest.filter(|probe| probe.configured && probe.model == model) else { return false };
+    let outgrown = match (probe.context_window.as_ref().map(ContextWindow::tokens), tokens) {
+        (None, _) => true,
+        (Some(Some(window)), Some(tokens)) => tokens > window,
+        (Some(_), _) => false,
+    };
+    outgrown && !asked
+}
+
+/// Set once a completed call asked for a probe; off again when a probe
+/// reads the window in another state than the one before.
+static WINDOW_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A call of `model` on a local server completed, its request `tokens`
+/// where the server said so: probe now where that is a reason to
+/// ([`wants_a_probe`]).
+pub fn window_wanted(model: &str, tokens: Option<u64>) {
+    use std::sync::atomic::Ordering;
+    if wants_a_probe(latest().as_ref(), model, tokens, WINDOW_ASKED.load(Ordering::Relaxed)) {
+        WINDOW_ASKED.store(true, Ordering::Relaxed);
+        request_probe();
+    }
+}
+
+/// The model a probe is of and the window it read for it, in tokens.
+fn window_state(probe: &ProviderProbe) -> (&str, Option<u64>) {
+    (probe.model.as_str(), probe.context_window.as_ref().and_then(ContextWindow::tokens))
+}
+
+/// Publish a probe result for `latest()` readers. A window it read for its
+/// model is the word on that model's window from here on
+/// (`context::window_read`), and a window in another state than the probe
+/// before left it lets the next completed call ask for a probe again.
 pub fn record(probe: ProviderProbe) {
+    if probe.context_window.as_ref().and_then(ContextWindow::tokens).is_some() {
+        crate::provider::context::window_read(&probe.model);
+    }
     if let Ok(mut g) = LATEST.write() {
+        if g.as_ref().map(window_state) != Some(window_state(&probe)) {
+            WINDOW_ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         *g = Some(probe);
     }
 }
@@ -323,11 +388,37 @@ async fn probe_model_url(t: &ProbeTarget, url: &str, endpoint_label: &str) -> Pr
         Ok(resp) => {
             out.reachable = true;
             out.latency_ms = Some(started.elapsed().as_millis() as u64);
-            classify_model_status(&mut out, resp.status().as_u16());
+            let status = resp.status();
+            classify_model_status(&mut out, status.as_u16());
+            // The model's entry says its window on two of the three
+            // providers; an entry that could not be read says nothing.
+            if status.is_success()
+                && let Ok(body) = resp.bytes().await
+            {
+                out.context_window = models_own_window(t.kind, &body, Utc::now());
+            }
         }
         Err(e) => out.error = Some(network_error_text(&e)),
     }
     out
+}
+
+/// A hosted model's window out of its entry in the provider's models API:
+/// Anthropic's `max_input_tokens` ("Maximum input context window size in
+/// tokens for this model", `GET /v1/models/{model_id}`) and Gemini's
+/// `inputTokenLimit` ("Maximum number of input tokens allowed for this
+/// model", `GET /v1beta/models/{model}`), both read in the providers' own
+/// references on 2026-12-25. OpenAI's model object has no such field (`id`,
+/// `created`, `object`, `owned_by`, `shutdown_date`), and a local preset's
+/// window is its server's to say.
+fn models_own_window(kind: ProviderKind, body: &[u8], seen_at: DateTime<Utc>) -> Option<ContextWindow> {
+    let field = match kind {
+        ProviderKind::Anthropic => "max_input_tokens",
+        ProviderKind::Gemini => "inputTokenLimit",
+        ProviderKind::OpenAi | ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::Native => return None,
+    };
+    let tokens = serde_json::from_slice::<serde_json::Value>(body).ok()?.get(field)?.as_u64().filter(|tokens| *tokens > 0)?;
+    Some(ContextWindow::ModelsOwn { tokens, seen_at })
 }
 
 /// HTTP status of a per-model GET → model presence + key state. A 404
@@ -409,7 +500,8 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
             } else {
                 out.context_window = match preset {
                     OpenAiCompatPreset::Ollama if !is_cloud_model(&t.model) => read_context_window(t).await,
-                    OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => None,
+                    OpenAiCompatPreset::Ollama => None,
+                    OpenAiCompatPreset::LmStudio => read_lm_studio_window(t).await,
                     OpenAiCompatPreset::Native => read_native_window(t).await,
                 };
             }
@@ -459,6 +551,43 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
         Err(e) => out.error = Some(e.to_string()),
     }
     out
+}
+
+/// The window LM Studio loaded the model with: `GET {base}/api/v0/models`
+/// (its REST API), the entry of the model's id, `loaded_context_length`
+/// while its `state` is `loaded` (seen on LM Studio's own server on
+/// 2026-12-25: `not-loaded` with `loaded_context_length: null` before the
+/// first request, `loaded` with 8192 after it; `max_context_length` is the
+/// model's own, which a load need not use). Built like
+/// `read_context_window`: a fresh client under `PROBE_TIMEOUT`.
+///
+/// `None` while the model is not loaded (LM Studio loads it at the first
+/// request, with the window its own settings give it), when the server
+/// does not serve that list or names no such model, and when it could not
+/// answer now.
+async fn read_lm_studio_window(t: &ProbeTarget) -> Option<ContextWindow> {
+    let url = format!("{}/api/v0/models", t.endpoint.trim_end_matches('/'));
+    let client = crate::net::builder().timeout(PROBE_TIMEOUT).build().ok()?;
+    let mut req = client.get(&url);
+    if !t.key.is_empty() {
+        req = req.bearer_auth(&t.key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    lm_studio_window_of(&resp.bytes().await.ok()?, &t.model, Utc::now())
+}
+
+/// LM Studio's list of models → the window `model` is loaded with.
+fn lm_studio_window_of(body: &[u8], model: &str, seen_at: DateTime<Utc>) -> Option<ContextWindow> {
+    let list = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let entry = list.get("data")?.as_array()?.iter().find(|entry| entry.get("id").and_then(|id| id.as_str()) == Some(model))?;
+    if entry.get("state").and_then(|state| state.as_str()) != Some("loaded") {
+        return None;
+    }
+    let tokens = entry.get("loaded_context_length")?.as_u64().filter(|tokens| *tokens > 0)?;
+    Some(ContextWindow::Loaded { tokens, seen_at })
 }
 
 /// The window a native model's server loaded the model with: `GET /props`,
@@ -667,6 +796,7 @@ pub fn carry_context_window(prev: Option<&ProviderProbe>, next: &mut ProviderPro
             Some(
                 kept @ (ContextWindow::Window { .. }
                 | ContextWindow::ModelMaximum { .. }
+                | ContextWindow::ModelsOwn { .. }
                 | ContextWindow::Unavailable { .. }),
             ) => Some(kept.clone()),
         };
@@ -1055,6 +1185,132 @@ mod tests {
         let p = probe(Some(&target(ProviderKind::Ollama, "x", "http://127.0.0.1:1"))).await;
         assert!(!p.reachable);
         assert!(probe(None).await.state() == "unknown");
+    }
+
+    /// A hosted model's context window is read from its entry in the
+    /// provider's models API, the request the probe makes already:
+    /// Anthropic's `max_input_tokens` and Gemini's `inputTokenLimit`.
+    /// OpenAI's entry names none. An entry without the field, with a null
+    /// or with another shape leaves the probe as it was: present, and no
+    /// window. The reading is kept while a later probe cannot read it.
+    #[tokio::test]
+    async fn a_hosted_models_window_is_read_from_its_entry_in_the_providers_models_api() {
+        let server = MockServer::start().await;
+        let entry = |route: &str, body: serde_json::Value| Mock::given(method("GET")).and(path(route.to_string())).respond_with(ResponseTemplate::new(200).set_body_json(body));
+        entry("/v1/models/claude-opus-5-6", serde_json::json!({"id": "claude-opus-5-6", "type": "model", "display_name": "Claude Opus 5.6", "max_input_tokens": 1_000_000, "max_tokens": 128_000})).mount(&server).await;
+        entry("/v1/models/claude-without", serde_json::json!({"id": "claude-without", "type": "model"})).mount(&server).await;
+        entry("/v1/models/claude-null", serde_json::json!({"id": "claude-null", "max_input_tokens": null})).mount(&server).await;
+        entry("/v1/models/claude-words", serde_json::json!({"id": "claude-words", "max_input_tokens": "a million"})).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/models/claude-text")).respond_with(ResponseTemplate::new(200).set_body_string("not json")).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/models/claude-nope")).respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({"max_input_tokens": 1_000_000}))).mount(&server).await;
+        entry("/v1beta/models/gemini-4-argon", serde_json::json!({"name": "models/gemini-4-argon", "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536})).mount(&server).await;
+        entry("/v1/models/gpt-with-a-foreign-field", serde_json::json!({"id": "gpt-with-a-foreign-field", "object": "model", "max_input_tokens": 400_000, "inputTokenLimit": 400_000})).mount(&server).await;
+        let asked = |kind: ProviderKind, route: &'static str, model: &'static str| {
+            let url = format!("{}{route}/{model}", server.uri());
+            async move { probe_model_url(&target(kind, model, ""), &url, "mock").await }
+        };
+        let window = |p: &ProviderProbe| p.context_window.as_ref().and_then(ContextWindow::tokens);
+
+        let opus = asked(ProviderKind::Anthropic, "/v1/models", "claude-opus-5-6").await;
+        assert!(matches!(opus.context_window, Some(ContextWindow::ModelsOwn { tokens: 1_000_000, .. })), "{:?}", opus.context_window);
+        assert_eq!((opus.model_present, opus.state()), (Some(true), "up"));
+        assert!(opus.summary_line().contains("context window 1000000 tokens"), "{}", opus.summary_line());
+        assert_eq!(serde_json::to_value(&opus).unwrap()["context_window"]["state"], "models_own");
+        for model in ["claude-without", "claude-null", "claude-words", "claude-text"] {
+            let p = asked(ProviderKind::Anthropic, "/v1/models", model).await;
+            assert_eq!((window(&p), p.model_present, p.state()), (None, Some(true), "up"), "{model}");
+        }
+        let nope = asked(ProviderKind::Anthropic, "/v1/models", "claude-nope").await;
+        assert_eq!((window(&nope), nope.model_present), (None, Some(false)), "a model that is not there has no window");
+
+        let argon = asked(ProviderKind::Gemini, "/v1beta/models", "gemini-4-argon").await;
+        assert!(matches!(argon.context_window, Some(ContextWindow::ModelsOwn { tokens: 1_048_576, .. })), "{:?}", argon.context_window);
+        // Each provider's own field and no other's: OpenAI's entry names no window.
+        let astra = asked(ProviderKind::OpenAi, "/v1/models", "gpt-with-a-foreign-field").await;
+        assert_eq!((window(&astra), astra.model_present), (None, Some(true)));
+        assert_eq!(window(&asked(ProviderKind::Gemini, "/v1/models", "claude-opus-5-6").await), None, "Gemini's field is not Anthropic's");
+
+        // The reading is kept while the provider cannot be asked, for the same model alone.
+        let mut unreachable = ProviderProbe::base(&target(ProviderKind::Anthropic, "claude-opus-5-6", ""), "mock".into());
+        carry_context_window(Some(&opus), &mut unreachable);
+        assert_eq!(window(&unreachable), Some(1_000_000));
+        let mut other = ProviderProbe::base(&target(ProviderKind::Anthropic, "claude-without", ""), "mock".into());
+        carry_context_window(Some(&opus), &mut other);
+        assert_eq!(window(&other), None);
+        // It is no window Ollama trims to: nothing is announced for it.
+        assert!(transition_events(None, &opus).is_empty() && transition_events(Some(&opus), &opus).is_empty());
+    }
+
+    /// A completed call asks for a probe where the last one read no window
+    /// for its model, or one the call's request was larger than (the model
+    /// was loaded again since): once for the state the window was left in.
+    /// Never for another model than the probe's, before a provider is
+    /// configured, for a window that is no figure (an MLX build's on
+    /// Ollama, one that is not reported), or for a request the window
+    /// holds.
+    #[test]
+    fn a_completed_call_asks_for_a_probe_while_its_models_window_is_unread_or_outgrown() {
+        let unread = result(true, Some(true), Some("valid"));
+        let with = |window: ContextWindow| {
+            let mut probe = unread.clone();
+            probe.context_window = Some(window);
+            probe
+        };
+        let read = with(ContextWindow::Loaded { tokens: 8192, seen_at: Utc::now() });
+        assert!(!wants_a_probe(None, "m", Some(100), false), "no probe yet: its own first round comes");
+        assert!(!wants_a_probe(Some(&ProviderProbe::unconfigured()), "m", Some(100), false));
+        assert!(!wants_a_probe(Some(&unread), "another", Some(100), false), "the probe is of another model");
+        assert!(wants_a_probe(Some(&unread), "m", Some(100), false), "the first call of a model whose window is unread");
+        assert!(wants_a_probe(Some(&unread), "m", None, false), "whether or not the server said the request's size");
+        assert!(!wants_a_probe(Some(&unread), "m", Some(100), true), "asked once");
+        assert!(!wants_a_probe(Some(&read), "m", Some(8192), false), "a request the window holds");
+        assert!(wants_a_probe(Some(&read), "m", Some(20_000), false), "a request the server took that the window read does not hold: the model was loaded again");
+        assert!(!wants_a_probe(Some(&read), "m", Some(20_000), true));
+        assert!(!wants_a_probe(Some(&read), "m", None, false));
+        for no_figure in [ContextWindow::ModelMaximum { seen_at: Utc::now() }, ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() }] {
+            assert!(!wants_a_probe(Some(&with(no_figure)), "m", Some(1_000_000), false), "there is no figure to read again");
+        }
+        // The state a probe leaves the window in: its model and the figure it read.
+        assert_eq!((window_state(&unread), window_state(&read)), (("m", None), ("m", Some(8192))));
+    }
+
+    /// On LM Studio the window is the one the model is loaded with, from
+    /// the server's own list of models (`/api/v0/models`), as its server
+    /// answered on 2026-12-25: none while the model is not loaded, and the
+    /// model's own maximum is not taken for it.
+    #[tokio::test]
+    async fn lm_studios_window_is_the_one_the_model_is_loaded_with() {
+        let listed = |state: &str, loaded: serde_json::Value| {
+            serde_json::json!({"object": "list", "data": [
+                {"id": "text-embedding-nomic-embed-text-v1.5", "object": "model", "type": "embeddings", "state": "not-loaded", "max_context_length": 2048},
+                {"id": "qwen3.5-4b", "object": "model", "type": "llm", "state": state, "max_context_length": 262_144, "loaded_context_length": loaded},
+            ]})
+        };
+        let now = Utc::now();
+        let of = |body: serde_json::Value, model: &str| lm_studio_window_of(body.to_string().as_bytes(), model, now).and_then(|window| window.tokens());
+        assert_eq!(of(listed("loaded", serde_json::json!(8192)), "qwen3.5-4b"), Some(8192));
+        assert!(matches!(lm_studio_window_of(listed("loaded", serde_json::json!(8192)).to_string().as_bytes(), "qwen3.5-4b", now), Some(ContextWindow::Loaded { .. })));
+        assert_eq!(of(listed("not-loaded", serde_json::Value::Null), "qwen3.5-4b"), None, "not loaded: the maximum is not the window");
+        assert_eq!(of(listed("not-loaded", serde_json::json!(8192)), "qwen3.5-4b"), None);
+        assert_eq!(of(listed("loaded", serde_json::Value::Null), "qwen3.5-4b"), None);
+        assert_eq!(of(listed("loaded", serde_json::json!(0)), "qwen3.5-4b"), None);
+        assert_eq!(of(listed("loaded", serde_json::json!(8192)), "qwen3.5"), None, "another model's entry is not this one's");
+        assert_eq!(of(serde_json::json!({"data": "none"}), "qwen3.5-4b"), None);
+        assert_eq!(lm_studio_window_of(b"not json", "qwen3.5-4b", now), None);
+
+        // The probe asks for it once the model is listed, and a server without that list is none the worse.
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"object": "list", "data": [{"id": "qwen3.5-4b"}]}))).mount(&server).await;
+        let bare = probe(Some(&target(ProviderKind::LmStudio, "qwen3.5-4b", &server.uri()))).await;
+        assert_eq!((bare.model_present, bare.context_window.clone(), bare.state()), (Some(true), None, "up"), "no list of loaded models: no window, and nothing else moves");
+        Mock::given(method("GET")).and(path("/api/v0/models")).respond_with(ResponseTemplate::new(200).set_body_json(listed("loaded", serde_json::json!(8192)))).mount(&server).await;
+        let loaded = probe(Some(&target(ProviderKind::LmStudio, "qwen3.5-4b", &server.uri()))).await;
+        assert!(matches!(loaded.context_window, Some(ContextWindow::Loaded { tokens: 8192, .. })), "{:?}", loaded.context_window);
+        assert!(loaded.summary_line().contains("context window 8192 tokens"), "{}", loaded.summary_line());
+        // Unloaded since: the window it had is not kept for it.
+        let mut idle = ProviderProbe::base(&target(ProviderKind::LmStudio, "qwen3.5-4b", &server.uri()), server.uri());
+        carry_context_window(Some(&loaded), &mut idle);
+        assert_eq!(idle.context_window, None);
     }
 
     /// What llama.cpp 1.0.0's server answers on every route while it reads
