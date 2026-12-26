@@ -2,7 +2,8 @@
 //!
 //! Round-trip invariants:
 //! - A wire `Thinking` immediately followed by a `ToolUse` folds into a
-//!   single `Block::ToolCall { provider_opaque: Some(<thinking JSON>) }`.
+//!   single `Block::ToolCall { provider_opaque: Some(<thinking JSON>) }`;
+//!   a `RedactedThinking` is kept as a `Thinking` is.
 //! - A `Thinking` not followed by a `ToolUse` (e.g. ends a turn or
 //!   precedes plain text) becomes a standalone `Block::ProviderOpaque`.
 //! - Block order is preserved in both directions; loop-driver mutations
@@ -103,7 +104,7 @@ pub fn wire_blocks_to_ir(blocks: Vec<MessageBlock>) -> Vec<Block> {
     while let Some(block) = iter.next() {
         match block {
             MessageBlock::Text { text } => out.push(Block::Text(text)),
-            MessageBlock::Thinking { .. } => {
+            MessageBlock::Thinking { .. } | MessageBlock::RedactedThinking { .. } => {
                 let opaque = serde_json::to_value(&block).unwrap_or(serde_json::Value::Null);
                 if matches!(iter.peek(), Some(MessageBlock::ToolUse { .. })) {
                     let Some(MessageBlock::ToolUse { id, name, input }) = iter.next() else {

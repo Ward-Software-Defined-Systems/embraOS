@@ -22,6 +22,7 @@ use crate::provider::sse::{LineBuffer, Next, next_chunk};
 enum BlockKind {
     Text,
     Thinking,
+    RedactedThinking,
     ToolUse,
     /// Any `content_block` type we don't explicitly handle. Finalized
     /// as Text with whatever body arrived so we never drop silently.
@@ -34,6 +35,8 @@ struct BlockAccumulator {
     text: String,
     thinking: String,
     signature: Option<String>,
+    /// A redacted thinking block's content, whole in its start event.
+    data: String,
     id: Option<String>,
     name: Option<String>,
     /// Partial JSON for tool_use input. Assembled across
@@ -48,6 +51,7 @@ impl BlockAccumulator {
             text: String::new(),
             thinking: String::new(),
             signature: None,
+            data: String::new(),
             id: None,
             name: None,
             input_json: String::new(),
@@ -66,6 +70,7 @@ impl BlockAccumulator {
                 // error.
                 signature: self.signature.unwrap_or_default(),
             },
+            BlockKind::RedactedThinking => MessageBlock::RedactedThinking { data: self.data },
             BlockKind::ToolUse => {
                 let input = if self.input_json.trim().is_empty() {
                     serde_json::json!({})
@@ -95,6 +100,10 @@ impl BlockAccumulator {
                 acc.kind = BlockKind::Thinking;
                 acc.thinking = thinking;
                 acc.signature = Some(signature);
+            }
+            MessageBlock::RedactedThinking { data } => {
+                acc.kind = BlockKind::RedactedThinking;
+                acc.data = data;
             }
             MessageBlock::ToolUse { id, name, input } => {
                 acc.kind = BlockKind::ToolUse;
@@ -205,6 +214,7 @@ where
                         let kind = match btype {
                             "text" => BlockKind::Text,
                             "thinking" => BlockKind::Thinking,
+                            "redacted_thinking" => BlockKind::RedactedThinking,
                             "tool_use" => BlockKind::ToolUse,
                             _ => BlockKind::Unknown,
                         };
@@ -222,6 +232,9 @@ where
                         // capture both paths.
                         if let Some(sig) = cb.get("signature").and_then(|v| v.as_str()) {
                             acc.signature = Some(sig.to_string());
+                        }
+                        if let Some(data) = cb.get("data").and_then(|v| v.as_str()) {
+                            acc.data = data.to_string();
                         }
                         // Initial tool_use input may arrive inline as
                         // `{}`; only seed when non-empty so the delta
@@ -597,6 +610,52 @@ mod tests {
                 AnthropicStreamEvent::ThinkingDelta(s) if s.contains("sig")
             )),
             "signatures must not be emitted as ThinkingDelta wire events"
+        );
+    }
+
+    /// Every thinking block of a step goes back as it came and in its
+    /// place, one whose text the provider withheld (`redacted_thinking`,
+    /// whole in its `content_block_start`) and one whose text is empty
+    /// among them. On Opus 5.6 and Fable 5.2 a block left out between two
+    /// others is a 400 for the request that carries the tool's result, and
+    /// an empty text block in its place is one on every model.
+    #[tokio::test]
+    async fn every_thinking_block_goes_back_in_its_place_a_redacted_one_too() {
+        use crate::provider::anthropic::conv::{ir_blocks_to_wire, wire_blocks_to_ir};
+        let block = |index: u32, block: serde_json::Value| serde_json::json!({"type": "content_block_start", "index": index, "content_block": block}).to_string();
+        let delta = |index: u32, delta: serde_json::Value| serde_json::json!({"type": "content_block_delta", "index": index, "delta": delta}).to_string();
+        let stop = |index: u32| serde_json::json!({"type": "content_block_stop", "index": index}).to_string();
+        let events = [
+            block(0, serde_json::json!({"type": "thinking", "thinking": "", "signature": ""})),
+            // What the API sends while Opus 5.6 thinks: events with no text, then the summary.
+            delta(0, serde_json::json!({"type": "thinking_delta", "thinking": ""})),
+            delta(0, serde_json::json!({"type": "thinking_delta", "thinking": ""})),
+            delta(0, serde_json::json!({"type": "thinking_delta", "thinking": "The clock is wanted."})),
+            delta(0, serde_json::json!({"type": "signature_delta", "signature": "sig-one"})),
+            stop(0),
+            block(1, serde_json::json!({"type": "redacted_thinking", "data": "withheld-by-the-provider"})),
+            stop(1),
+            block(2, serde_json::json!({"type": "thinking", "thinking": "", "signature": ""})),
+            delta(2, serde_json::json!({"type": "signature_delta", "signature": "sig-two"})),
+            stop(2),
+            block(3, serde_json::json!({"type": "tool_use", "id": "toolu_1", "name": "time", "input": {}})),
+            stop(3),
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}).to_string(),
+            serde_json::json!({"type": "message_stop"}).to_string(),
+        ];
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let out = run_stream(&events).await;
+        let response = complete(&out).expect("the step");
+        // Into the turn and out again, as the request with the tool's result carries it.
+        let sent = serde_json::to_value(ir_blocks_to_wire(&wire_blocks_to_ir(response.content.clone()))).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!([
+                {"type": "thinking", "thinking": "The clock is wanted.", "signature": "sig-one"},
+                {"type": "redacted_thinking", "data": "withheld-by-the-provider"},
+                {"type": "thinking", "thinking": "", "signature": "sig-two"},
+                {"type": "tool_use", "id": "toolu_1", "name": "time", "input": {}},
+            ])
         );
     }
 

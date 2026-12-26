@@ -27,6 +27,10 @@ pub enum MessageBlock {
         thinking: String,
         signature: String,
     },
+    /// A thinking block whose text the provider withheld: `data` is its
+    /// content, encrypted. It goes back verbatim and in its place like any
+    /// other thinking block.
+    RedactedThinking { data: String },
     /// Assistant-emitted tool invocation. `input` is structured JSON
     /// matching the tool's input_schema.
     ToolUse {
