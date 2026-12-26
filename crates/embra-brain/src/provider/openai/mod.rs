@@ -702,8 +702,16 @@ mod tests {
             system: &SystemPromptBundle,
             tools: &ToolManifest,
         ) -> (Vec<StreamEvent>, Option<wire::OpenAiUsage>, Duration, Duration) {
-            let input = conv::input_of(&system.text, messages);
-            let body = request_body(&provider.model_id, &input, tools, LlmRequestOptions { include_reasoning: true }, &provider.effort);
+            timed_input(provider, &conv::input_of(&system.text, messages), tools).await
+        }
+
+        /// The same for an input already built.
+        async fn timed_input(
+            provider: &OpenAiProvider,
+            input: &[JsonValue],
+            tools: &ToolManifest,
+        ) -> (Vec<StreamEvent>, Option<wire::OpenAiUsage>, Duration, Duration) {
+            let body = request_body(&provider.model_id, input, tools, LlmRequestOptions { include_reasoning: true }, &provider.effort);
             let started = Instant::now();
             let response = send_with_retry(&crate::net::shared(), &provider.responses_url(), &provider.api_key, &body, &[])
                 .await
@@ -911,6 +919,59 @@ mod tests {
             eprintln!("first: {first_usage:?}\nsecond: {second_usage:?}");
             let second = second_usage.expect("the second call's usage");
             assert!(second.cached.unwrap_or(0) > 0, "nothing of the second call was read from the cache");
+        }
+
+        /// The turn after one of many tool steps, read back as its steps
+        /// (calls without the reasoning that came with them), reads the
+        /// conversation from the cache up to that turn's first message. The
+        /// steps are made up: the turn's first request and the next turn's
+        /// are the two that are sent. The same without the breakpoint is
+        /// printed beside it, after 30 steps and after 90 (on 2026-12-26
+        /// each read the tools and the system prompt alone). OpenAI's guide
+        /// says that it looks back by itself over 20 message ends; its API
+        /// reference speaks of the latest 80 breakpoints. Each conversation
+        /// starts with words of its own, so none reads another's entries.
+        #[tokio::test]
+        #[ignore = "calls OpenAI with a real key; run by hand"]
+        async fn openai_live_after_a_long_turn_the_conversation_is_read_from_the_cache() {
+            use crate::provider::Block;
+            let provider = OpenAiProvider::new(key()).with_effort(Some("low".into()));
+            let tools = a_tool();
+            let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let mut marked = None;
+            for (breakpoint, steps) in [(true, 90), (false, 30), (false, 90)] {
+                let own = format!("{started}-{breakpoint}-{steps}");
+                let rules: String = (1..=50).map(|n| format!("Rule {n} of reading room {own}: a made-up house rule, number {n}, kept for this test.\n")).collect();
+                let system = format!("You keep the reading room's clock table.\n{rules}");
+                let table: String = (1..=60).map(|n| format!("Shelf {n} of the reading room holds {} made-up books about clocks.\n", n * 3)).collect();
+                let mut messages = vec![ApiMessage::user_text(format!("The shelves:\n{table}Now ask the tool for the local time in each of the cities, one after the other."))];
+                let (_, first, _, _) = timed_input(&provider, &conv::input_of(&system, &messages), &tools).await;
+                for n in 0..steps {
+                    let id = format!("call_made_up_{n}");
+                    messages.push(ApiMessage::assistant_blocks(vec![Block::ToolCall { id: id.clone(), name: "local_time".into(), args: json!({"city": format!("City {n}")}), provider_opaque: None }]));
+                    messages.push(ApiMessage::user_tool_results(vec![Block::ToolResult { call_id: id, content: format!("{:02}:{:02}", n % 24, n % 60), is_error: false, images: Vec::new() }]));
+                }
+                messages.push(ApiMessage::assistant_blocks(vec![Block::Text("That was every city.".into())]));
+                messages.push(ApiMessage::user_text("Thank you. Say only: done."));
+                let mut input = conv::input_of(&system, &messages);
+                if !breakpoint {
+                    for part in input.iter_mut().filter_map(|item| item.get_mut("content")?.as_array_mut()).flatten() {
+                        part.as_object_mut().unwrap().remove("prompt_cache_breakpoint");
+                    }
+                }
+                assert_eq!(serde_json::to_string(&input).unwrap().contains("prompt_cache_breakpoint"), breakpoint);
+                let (events, second, _, _) = timed_input(&provider, &input, &tools).await;
+                assert_eq!(turn_of(&events).outcome, crate::provider::TurnOutcome::EndTurn);
+                let (first, second) = (first.expect("the first call's usage"), second.expect("the second call's usage"));
+                eprintln!("breakpoint {breakpoint}, {steps} steps\n  the turn's first request: {first:?}\n  the next turn's:          {second:?}");
+                if breakpoint {
+                    marked = Some((first, second));
+                }
+            }
+            let (first, second) = marked.expect("the run with the breakpoint");
+            // All of the turn's first request but the few tokens that end it.
+            let (sent, read) = (first.input.unwrap(), second.cached.unwrap_or(0));
+            assert!(read + 200 >= sent, "the next turn read {read} tokens from the cache of the {sent} its predecessor's first request wrote");
         }
     }
 
