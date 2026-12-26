@@ -1473,7 +1473,7 @@ pub fn ChatApp() -> impl IntoView {
                         <div class="sheet-body">
                             <pre class="reasoning-text">{move || {
                                 let r = reasoning.get();
-                                if r.is_empty() { "(reasoning ended)".to_string() } else { r }
+                                if r.is_empty() { "(no reasoning to show)".to_string() } else { r }
                             }}</pre>
                         </div>
                     </div>

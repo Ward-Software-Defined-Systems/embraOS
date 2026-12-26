@@ -20,12 +20,14 @@
 //!   below the other models' `high`. `output_config.effort` is always sent
 //!   explicitly, so that default never applies.
 //! - Opus 5.6, Opus 5.5, Fable 5.2, Fable 5.1: a replayed thinking block is
-//!   bound to the model that produced it and to an unedited conversation
-//!   prefix, the thinking blocks before it included; on Opus 5.6 and Fable
-//!   5.2 a broken prefix is a 400 on every account. The tool loop only
-//!   appends, sends every block back in its place, an empty and a redacted
-//!   one too, and thinking blocks never cross user turns, so it is never
-//!   met. `cache_control` marks and the effort are no part of that check.
+//!   bound to an unedited conversation prefix, the thinking blocks before
+//!   it included; on Opus 5.6 and Fable 5.2 a broken prefix is a 400 by
+//!   default. The tool loop only appends and sends every block back in its
+//!   place, an empty and a redacted one too, and thinking blocks never cross
+//!   user turns, so the loop does not meet it. `/continue` can: it sends a
+//!   cut turn's messages as they were, under the system prompt as it is by
+//!   then, which a turn that ran `set_name` changed. `cache_control` marks
+//!   and the effort are no part of that check.
 //!
 //! Opus 5.6 sends each block's summary once the reasoning in it has ended.
 //! Until then its stream carries thinking events without text, about one a

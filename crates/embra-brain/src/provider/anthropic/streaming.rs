@@ -616,9 +616,8 @@ mod tests {
     /// Every thinking block of a step goes back as it came and in its
     /// place, one whose text the provider withheld (`redacted_thinking`,
     /// whole in its `content_block_start`) and one whose text is empty
-    /// among them. On Opus 5.6 and Fable 5.2 a block left out between two
-    /// others is a 400 for the request that carries the tool's result, and
-    /// an empty text block in its place is one on every model.
+    /// among them: Anthropic wants all of a turn's back while its tools
+    /// run, and refuses a run with one left out.
     #[tokio::test]
     async fn every_thinking_block_goes_back_in_its_place_a_redacted_one_too() {
         use crate::provider::anthropic::conv::{ir_blocks_to_wire, wire_blocks_to_ir};

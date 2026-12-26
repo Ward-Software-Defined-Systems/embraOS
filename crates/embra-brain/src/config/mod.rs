@@ -2124,6 +2124,7 @@ mod provider_label_tests {
     fn all_anthropic_labels_map_to_anthropic() {
         for label in [
             PROVIDER_ANTHROPIC_OPUS5_LABEL,
+            PROVIDER_ANTHROPIC_OPUS56_LABEL,
             PROVIDER_ANTHROPIC_OPUS55_LABEL,
             PROVIDER_ANTHROPIC_OPUS48_LABEL,
             PROVIDER_ANTHROPIC_FABLE52_LABEL,

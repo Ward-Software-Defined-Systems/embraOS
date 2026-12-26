@@ -41,8 +41,8 @@ pub fn ir_messages_to_wire(messages: &[ApiMessage]) -> Vec<AnthropicWireMessage>
 /// Convert a neutral IR block list into the wire block list.
 ///
 /// `Block::ToolCall.provider_opaque`, when present, expands to a
-/// `MessageBlock::Thinking` emitted *before* the matching `ToolUse`,
-/// preserving the Anthropic wire shape that the loop driver preserved
+/// `MessageBlock::Thinking` (or `RedactedThinking`) emitted *before* the
+/// matching `ToolUse`, preserving the Anthropic wire shape that the loop driver preserved
 /// pre-refactor.
 pub fn ir_blocks_to_wire(blocks: &[Block]) -> Vec<MessageBlock> {
     let mut out = Vec::with_capacity(blocks.len());
@@ -95,7 +95,7 @@ pub fn ir_blocks_to_wire(blocks: &[Block]) -> Vec<MessageBlock> {
 
 /// Convert wire blocks (an assistant turn's `content`) into neutral IR.
 ///
-/// A wire `Thinking` followed by a `ToolUse` folds into one
+/// A wire `Thinking` or `RedactedThinking` followed by a `ToolUse` folds into one
 /// `Block::ToolCall` with the thinking JSON in `provider_opaque`.
 /// Standalone thinking becomes `Block::ProviderOpaque`.
 pub fn wire_blocks_to_ir(blocks: Vec<MessageBlock>) -> Vec<Block> {

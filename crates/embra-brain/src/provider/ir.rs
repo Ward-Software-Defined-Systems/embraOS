@@ -61,7 +61,8 @@ pub enum Block {
     ///
     /// `provider_opaque` carries any reasoning state the provider has
     /// associated with this call. Anthropic stores the preceding
-    /// `{type: "thinking", thinking, signature}` JSON; Gemini stores the
+    /// `{type: "thinking", thinking, signature}` JSON, or the
+    /// `{type: "redacted_thinking", data}` one; Gemini stores the
     /// `thoughtSignature` string. The loop driver never inspects it.
     ToolCall {
         id: String,
