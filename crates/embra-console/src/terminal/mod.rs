@@ -737,11 +737,14 @@ async fn handle_key_event(
             if let Some(ref mut sel) = app.selector {
                 sel.up();
             }
+            // The view goes back to the options, where the selection moved.
+            app.scroll_offset = 0;
         }
         (KeyCode::Down, _) if app.selector.is_some() => {
             if let Some(ref mut sel) = app.selector {
                 sel.down();
             }
+            app.scroll_offset = 0;
         }
 
         // Enter — send input or selector choice (multi-line aware)

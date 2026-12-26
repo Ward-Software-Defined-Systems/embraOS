@@ -73,8 +73,9 @@ pub fn draw(f: &mut Frame, app: &mut AppState) {
     if show_media {
         draw_media_pane(f, chunks[2], app);
     }
-    draw_conversation(f, chunks[3], app);
-    draw_input(f, chunks[4], app);
+    let options_below = rows_below_the_options(app, chunks[3].width.saturating_sub(2) as usize, chunks[3].height as usize);
+    draw_conversation(f, chunks[3], app, options_below.unwrap_or(0));
+    draw_input(f, chunks[4], app, options_below.is_some());
     draw_status_bar(f, chunks[5], app);
 }
 
@@ -586,9 +587,35 @@ fn frame_rows(
     (rows, visited)
 }
 
-fn draw_conversation(f: &mut Frame, area: Rect, app: &AppState) {
+/// Where the pane stands while the options of a question do not all fit in
+/// it: how many rows lie below what it shows. It begins with the last rows
+/// of the question and moves down once the selected option would pass its
+/// end, so that option is always in it: the pane's own bottom showed the
+/// last options, and on 24 rows the first ones of the first boot's list,
+/// the selected one among them, stood above it. `None` where everything
+/// fits and the pane stands at the bottom.
+fn rows_below_the_options(app: &AppState, content_width: usize, visible_rows: usize) -> Option<usize> {
+    let selector = app.selector.as_ref()?;
+    if content_width == 0 || visible_rows == 0 {
+        return None;
+    }
+    let rows = |lines: &[StyledLine]| lines.iter().map(|line| wrap_rows(line, content_width).len()).sum::<usize>();
+    let tail = tail_lines(app);
+    let all = rows(&tail);
+    if all <= visible_rows {
+        return None;
+    }
+    let question = app.messages.last().map_or(0, |msg| rows(&message_lines(app, msg))).min(visible_rows / 3);
+    // The options are the tail's first lines, one a line.
+    let through_the_selected = question + rows(&tail[..=selector.selected]);
+    let above = through_the_selected.saturating_sub(visible_rows);
+    Some((question + all).saturating_sub(above + visible_rows))
+}
+
+fn draw_conversation(f: &mut Frame, area: Rect, app: &AppState, options_below: usize) {
     // Wrapped by character and rendered from the bottom up: the newest rows
-    // sit at the bottom of the pane, `scroll_offset` rows scrolled past.
+    // sit at the bottom of the pane, `scroll_offset` rows scrolled past, and
+    // `options_below` of a list that does not fit (`rows_below_the_options`).
     let content_width = area.width.saturating_sub(2) as usize;
     let visible_rows = area.height as usize;
 
@@ -596,7 +623,7 @@ fn draw_conversation(f: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let (rows, _) = frame_rows(app, content_width, visible_rows, app.scroll_offset as usize);
+    let (rows, _) = frame_rows(app, content_width, visible_rows, options_below + app.scroll_offset as usize);
     let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
 
     let paragraph = Paragraph::new(Text::from(lines))
@@ -665,14 +692,17 @@ fn shown_input(app: &AppState) -> (String, usize) {
     }
 }
 
-fn draw_input(f: &mut Frame, area: Rect, app: &AppState) {
-    if app.selector.is_some() {
+/// `cut`: a question's options do not all fit in the pane above, and the
+/// box's title says which of them is selected.
+fn draw_input(f: &mut Frame, area: Rect, app: &AppState, cut: bool) {
+    if let Some(ref selector) = app.selector {
+        let title = if cut { format!(" Select: {} of {} ", selector.selected + 1, selector.options.len()) } else { " Select ".to_string() };
         let hint = Paragraph::new("  Use ↑↓ arrows to select, Enter to confirm")
             .style(Style::default().fg(Color::DarkGray))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Select ")
+                    .title(title)
                     .title_style(Style::default().fg(Color::Cyan)),
             );
         f.render_widget(hint, area);
@@ -946,6 +976,98 @@ mod frame_rows_tests {
         assert!(visited < 60, "visited {visited} of 2000 messages for a 40-row frame");
         let (_, visited_all) = frame_rows(&app, 80, 40, 1_000_000);
         assert_eq!(visited_all, 2000, "a scroll past the top styles every message, once");
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    //! A question whose options do not all fit on the screen.
+    use super::super::state::{AppState, DisplayMessage, Selector};
+    use super::draw;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const QUESTION: &str = "Which AI provider would you like to use?";
+
+    fn asked(options: usize, rows: u16) -> AppState {
+        let mut app = AppState::new();
+        app.viewport_cols = 80;
+        app.viewport_rows = rows;
+        app.messages.push(DisplayMessage::new_with_tz("system", "An earlier line.", "UTC"));
+        app.messages.push(DisplayMessage::new_with_tz("system", QUESTION, "UTC"));
+        app.selector = Some(Selector::new((1..=options).map(|n| format!("option-{n:02}")).collect()));
+        app
+    }
+
+    /// The screen, a line a row.
+    fn screen(app: &mut AppState, rows: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(80, rows)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        terminal.backend().buffer().content().chunks(80).map(|row| row.iter().map(|cell| cell.symbol()).collect()).collect()
+    }
+
+    fn holds(screen: &[String], text: &str) -> bool {
+        screen.iter().any(|row| row.contains(text))
+    }
+
+    /// On 24 rows, the smallest usual screen, the first boot's twelve
+    /// options do not fit. The question and the first of them are shown,
+    /// the selected one is in view wherever it stands on the way down and
+    /// up again, and the box below says which it is.
+    #[test]
+    fn a_list_longer_than_the_screen_follows_the_selected_option() {
+        let mut app = asked(12, 24);
+        let first = screen(&mut app, 24);
+        assert!(holds(&first, QUESTION) && holds(&first, "› option-01") && !holds(&first, "option-12"), "{first:#?}");
+        assert!(holds(&first, " Select: 1 of 12 "), "{first:#?}");
+        let walk: Vec<usize> = (2..=12).chain((1..=11).rev()).collect();
+        for at in walk {
+            let selector = app.selector.as_mut().unwrap();
+            if at > selector.selected { selector.down() } else { selector.up() }
+            let shown = screen(&mut app, 24);
+            assert!(holds(&shown, &format!("› option-{at:02}")), "{at}: {shown:#?}");
+            assert!(holds(&shown, &format!(" Select: {at} of 12 ")), "{at}");
+        }
+        let again = screen(&mut app, 24);
+        assert!(holds(&again, QUESTION) && holds(&again, "› option-01"), "back at the first, as it began: {again:#?}");
+    }
+
+    /// Where the options fit the pane stands at the bottom and the box says
+    /// nothing new, as before.
+    #[test]
+    fn a_list_that_fits_is_shown_as_it_was() {
+        for (options, rows) in [(2, 24), (10, 24), (12, 26), (12, 40)] {
+            let mut app = asked(options, rows);
+            let shown = screen(&mut app, rows);
+            for n in 1..=options {
+                assert!(holds(&shown, &format!("option-{n:02}")), "{options} on {rows}: {n}");
+            }
+            assert!(holds(&shown, " Select ") && !holds(&shown, " of "), "{options} on {rows}: {shown:#?}");
+            assert_eq!(super::rows_below_the_options(&app, 78, rows as usize - 13), None, "{options} on {rows}");
+        }
+    }
+
+    /// A screen of any size shows the selected option, options that wrap
+    /// among them, and never fails on a pane of a row or none.
+    #[test]
+    fn the_selected_option_is_in_view_on_every_screen() {
+        for rows in 14..=40u16 {
+            for wide in [false, true] {
+                let mut app = asked(12, rows);
+                if wide {
+                    for option in &mut app.selector.as_mut().unwrap().options {
+                        option.push_str(&" and a word more".repeat(6));
+                    }
+                }
+                for at in 1..=12 {
+                    let shown = screen(&mut app, rows);
+                    assert!(holds(&shown, &format!("› option-{at:02}")), "{rows} rows, {at}, wide {wide}: {shown:#?}");
+                    app.selector.as_mut().unwrap().down();
+                }
+            }
+        }
+        for (width, visible) in [(0, 5), (78, 0), (1, 1)] {
+            super::rows_below_the_options(&asked(12, 24), width, visible);
+        }
     }
 }
 
