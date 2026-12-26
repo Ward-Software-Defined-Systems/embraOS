@@ -2275,6 +2275,13 @@ mod anthropic_model_tests {
                 "input: {s}"
             );
         }
+        for s in ["opus-5.6", "opus5.6", "5.6", "claude-opus-5-6", "OPUS-5.6"] {
+            assert_eq!(
+                parse_anthropic_model_choice(s),
+                Some(("claude-opus-5-6", "opus-5.6")),
+                "input: {s}"
+            );
+        }
         for s in ["opus-5.5", "opus5.5", "5.5", "claude-opus-5-5", "OPUS-5.5"] {
             assert_eq!(
                 parse_anthropic_model_choice(s),
@@ -2299,7 +2306,7 @@ mod anthropic_model_tests {
     }
 
     /// `5.1` alone is not an alias: numeric-only aliases name Opus
-    /// versions (`5`, `5.5`, `4.8`), and a bare `5.1` would read as one.
+    /// versions (`5`, `5.6`, `5.5`, `4.8`), and a bare `5.1` would read as one.
     #[test]
     fn bare_5_1_is_not_an_alias() {
         assert_eq!(parse_anthropic_model_choice("5.1"), None);
@@ -2316,6 +2323,13 @@ mod anthropic_model_tests {
         let (id, disp) = resolve_anthropic_model_inner(None, Some("opus-4.8"));
         assert_eq!(id, "claude-opus-4-8");
         assert_eq!(disp, "opus-4.8");
+    }
+
+    #[test]
+    fn config_field_selects_opus_5_6() {
+        let (id, disp) = resolve_anthropic_model_inner(None, Some("opus-5.6"));
+        assert_eq!(id, "claude-opus-5-6");
+        assert_eq!(disp, "opus-5.6");
     }
 
     #[test]
@@ -2661,7 +2675,7 @@ mod key_setup_model_step_tests {
     fn the_model_step_puts_the_current_model_first() {
         let p = cloud_model_selection(ProviderKind::Anthropic, &cfg("anthropic", Some("opus-5.5"), None));
         assert_eq!(p.field_type, SetupFieldType::Selector as i32);
-        assert_eq!(p.options.len(), 6);
+        assert_eq!(p.options.len(), 7);
         assert_eq!(p.options[0], "Anthropic Claude Opus 5.5");
         assert_eq!(p.default_value, "Anthropic Claude Opus 5.5");
 

@@ -80,7 +80,7 @@ pub struct SystemConfig {
     /// takes precedence over this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_model: Option<String>,
-    /// Active Anthropic model alias (`"opus-5.5"`, `"opus-5"`, `"opus-4.8"`,
+    /// Active Anthropic model alias (`"opus-5.6"`, `"opus-5.5"`, `"opus-5"`, `"opus-4.8"`,
     /// `"fable-5.2"`, `"fable-5.1"`, `"fable-5"`; the legacy persisted `"opus-4.7"` keeps
     /// resolving). `None`
     /// (additive default) means the provider's
@@ -701,6 +701,7 @@ fn default_kg_traversal_node_budget() -> u32 { 1000 }
 fn default_api_provider() -> String { "anthropic".to_string() }
 
 const PROVIDER_ANTHROPIC_OPUS5_LABEL: &str = "Anthropic Claude Opus 5";
+const PROVIDER_ANTHROPIC_OPUS56_LABEL: &str = "Anthropic Claude Opus 5.6";
 const PROVIDER_ANTHROPIC_OPUS55_LABEL: &str = "Anthropic Claude Opus 5.5";
 const PROVIDER_ANTHROPIC_OPUS48_LABEL: &str = "Anthropic Claude Opus 4.8";
 const PROVIDER_ANTHROPIC_FABLE52_LABEL: &str = "Anthropic Claude Fable 5.2";
@@ -717,8 +718,9 @@ const PROVIDER_LM_STUDIO_LABEL: &str = "LM Studio (OpenAI-compat)";
 /// option pre-selected and does not read `default_value`
 /// (`embra-console` `Selector::new`), so the label of the default model
 /// must stay first.
-pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 11] = [
+pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 12] = [
     PROVIDER_ANTHROPIC_OPUS5_LABEL,
+    PROVIDER_ANTHROPIC_OPUS56_LABEL,
     PROVIDER_ANTHROPIC_OPUS55_LABEL,
     PROVIDER_ANTHROPIC_OPUS48_LABEL,
     PROVIDER_ANTHROPIC_FABLE52_LABEL,
@@ -735,8 +737,9 @@ pub(crate) const PROVIDER_WIZARD_LABELS: [&str; 11] = [
 /// options of the model step that ends
 /// `/provider --setup <anthropic|gemini|openai>`. A test keeps them equal
 /// to the wizard's own.
-pub(crate) const ANTHROPIC_WIZARD_LABELS: [&str; 6] = [
+pub(crate) const ANTHROPIC_WIZARD_LABELS: [&str; 7] = [
     PROVIDER_ANTHROPIC_OPUS5_LABEL,
+    PROVIDER_ANTHROPIC_OPUS56_LABEL,
     PROVIDER_ANTHROPIC_OPUS55_LABEL,
     PROVIDER_ANTHROPIC_OPUS48_LABEL,
     PROVIDER_ANTHROPIC_FABLE52_LABEL,
@@ -768,6 +771,7 @@ fn provider_from_label(label: &str) -> ProviderKind {
 pub(crate) fn anthropic_model_from_label(label: &str) -> Option<String> {
     match label {
         PROVIDER_ANTHROPIC_OPUS5_LABEL => Some("opus-5".to_string()),
+        PROVIDER_ANTHROPIC_OPUS56_LABEL => Some("opus-5.6".to_string()),
         PROVIDER_ANTHROPIC_OPUS55_LABEL => Some("opus-5.5".to_string()),
         PROVIDER_ANTHROPIC_OPUS48_LABEL => Some("opus-4.8".to_string()),
         PROVIDER_ANTHROPIC_FABLE52_LABEL => Some("fable-5.2".to_string()),
@@ -2019,7 +2023,7 @@ mod provider_label_tests {
         anthropic_model_from_label, gemini_model_from_label, provider_from_label,
         ANTHROPIC_WIZARD_LABELS, GEMINI_WIZARD_LABELS,
         PROVIDER_ANTHROPIC_FABLE51_LABEL, PROVIDER_ANTHROPIC_FABLE52_LABEL, PROVIDER_ANTHROPIC_FABLE_LABEL,
-        PROVIDER_ANTHROPIC_OPUS48_LABEL, PROVIDER_ANTHROPIC_OPUS55_LABEL,
+        PROVIDER_ANTHROPIC_OPUS48_LABEL, PROVIDER_ANTHROPIC_OPUS55_LABEL, PROVIDER_ANTHROPIC_OPUS56_LABEL,
         PROVIDER_ANTHROPIC_OPUS5_LABEL, PROVIDER_GEMINI_CARBON_LABEL, PROVIDER_GEMINI_LABEL,
         PROVIDER_WIZARD_LABELS,
     };
@@ -2143,6 +2147,10 @@ mod provider_label_tests {
         assert_eq!(
             anthropic_model_from_label(PROVIDER_ANTHROPIC_FABLE_LABEL),
             Some("fable-5".to_string())
+        );
+        assert_eq!(
+            anthropic_model_from_label(PROVIDER_ANTHROPIC_OPUS56_LABEL),
+            Some("opus-5.6".to_string())
         );
         assert_eq!(
             anthropic_model_from_label(PROVIDER_ANTHROPIC_OPUS55_LABEL),

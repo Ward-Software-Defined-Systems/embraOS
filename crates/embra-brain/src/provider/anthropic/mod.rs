@@ -1,6 +1,6 @@
-//! Anthropic provider: `claude-opus-5` (default), `claude-opus-5-5`,
-//! `claude-opus-4-8`, `claude-fable-5-2`, `claude-fable-5-1`, or
-//! `claude-fable-5` via
+//! Anthropic provider: `claude-opus-5` (default), `claude-opus-5-6`,
+//! `claude-opus-5-5`, `claude-opus-4-8`, `claude-fable-5-2`,
+//! `claude-fable-5-1`, or `claude-fable-5` via
 //! `/v1/messages` (legacy persisted `claude-opus-4-7` instances keep
 //! resolving — see the grpc_service resolver). The model id is per-instance
 //! (`with_model`); the request shape — adaptive thinking, `effort` (default
@@ -11,19 +11,25 @@
 //! against the API reference):
 //! - Every model: `budget_tokens` and the sampling parameters — never
 //!   sent.
-//! - Opus 5: `thinking:disabled` above effort `high`. Opus 5.5, Fable 5.2,
-//!   Fable 5.1, Fable 5: `thinking:disabled` at any effort. Thinking is always
-//!   `adaptive` here.
-//! - Opus 5.5, Fable 5.2, Fable 5.1: forced `tool_choice` (`any` / named tool) — the
-//!   body only ever sends `auto`.
-//! - Opus 5.5: its API default effort is `medium`, one level below the
-//!   other models' `high`. `output_config.effort` is always sent
+//! - Opus 5: `thinking:disabled` above effort `high`. Opus 5.6, Opus 5.5,
+//!   Fable 5.2, Fable 5.1, Fable 5: `thinking:disabled` at any effort.
+//!   Thinking is always `adaptive` here.
+//! - Opus 5.6, Opus 5.5, Fable 5.2, Fable 5.1: forced `tool_choice` (`any` /
+//!   named tool) — the body only ever sends `auto`.
+//! - Opus 5.6, Opus 5.5: their API default effort is `medium`, one level
+//!   below the other models' `high`. `output_config.effort` is always sent
 //!   explicitly, so that default never applies.
-//! - Opus 5.5, Fable 5.2, Fable 5.1: a replayed thinking block is bound to
-//!   the model that produced it and to an unedited conversation prefix; on
-//!   Fable 5.2 a broken prefix is a 400 on every account, and no earlier
-//!   model reads its blocks. The tool loop only appends, and thinking
-//!   blocks never cross user turns, so neither is ever met.
+//! - Opus 5.6, Opus 5.5, Fable 5.2, Fable 5.1: a replayed thinking block is
+//!   bound to the model that produced it and to an unedited conversation
+//!   prefix, the thinking blocks before it included; on Opus 5.6 and Fable
+//!   5.2 a broken prefix is a 400 on every account. The tool loop only
+//!   appends, sends every block back in its place, an empty and a redacted
+//!   one too, and thinking blocks never cross user turns, so it is never
+//!   met. `cache_control` marks and the effort are no part of that check.
+//!
+//! Opus 5.6 sends each block's summary once the reasoning in it has ended.
+//! Until then its stream carries thinking events without text, about one a
+//! second, which keep the connection's read timeout from running out.
 //!
 //! Implements `LlmProvider` over the `/v1/messages` streaming endpoint.
 //! Internal structure:
@@ -63,8 +69,8 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5";
 const MAX_TOKENS: u32 = 128_000;
 /// Default `output_config.effort`. Runtime-tunable via `/effort`
 /// (`with_effort`); the full `low..max` range is valid on every
-/// supported model (Opus 5.5, Opus 5, Opus 4.8, Fable 5.2, Fable 5.1, Fable 5 — and
-/// the legacy 4.7).
+/// supported model (Opus 5.6, Opus 5.5, Opus 5, Opus 4.8, Fable 5.2, Fable 5.1,
+/// Fable 5 — and the legacy 4.7).
 const DEFAULT_EFFORT: &str = "max";
 /// The provider's own host. Every URL is built on the base the provider was
 /// given: this one direct, the provider gateway's `{url}/anthropic` through
@@ -199,7 +205,7 @@ impl AnthropicProvider {
     /// ("Input should be 'summarized', 'omitted'") — do NOT change
     /// these strings without re-checking against the live API. (A third
     /// value, `"updates"`, exists only behind a beta header this provider
-    /// does not send.) On Opus 5.5 and the Fable models the notes the
+    /// does not send.) On Opus 5.6, Opus 5.5 and the Fable models the notes the
     /// model writes between tool calls arrive as thinking blocks too, so
     /// under `"summarized"` they reach the reasoning panel and under
     /// `"omitted"` they are empty; either way they are never persisted.
@@ -209,7 +215,7 @@ impl AnthropicProvider {
     ///
     /// Every supported model rejects `budget_tokens` and
     /// `temperature`/`top_p`/`top_k` with 400; the Fable models and
-    /// Opus 5.5 also reject `thinking:{type:"disabled"}`. This body sends
+    /// Opus 5.6 and 5.5 also reject `thinking:{type:"disabled"}`. This body sends
     /// none of them, and `{type:"adaptive", display:…}` +
     /// `output_config.effort` are valid on each unchanged
     /// (`every_selectable_model_gets_the_same_request_shape`).
@@ -765,10 +771,11 @@ mod tests {
 
     /// The guard for the whole line-up, driven by the list `/model`
     /// accepts, so a model added there is covered here without an edit.
-    /// Every body must carry what Opus 5.5, Fable 5.2 and Fable 5.1 enforce —
-    /// adaptive thinking, an EXPLICIT effort (Opus 5.5's API default is
-    /// `medium`; omitting the field would run it a level lower than every
-    /// other model), `auto` tool choice — and nothing any model rejects.
+    /// Every body must carry what Opus 5.6, Opus 5.5, Fable 5.2 and Fable 5.1
+    /// enforce — adaptive thinking, an EXPLICIT effort (the API default of
+    /// the two Opus models is `medium`; omitting the field would run them a
+    /// level lower than every other model), `auto` tool choice — and nothing
+    /// any model rejects.
     #[test]
     fn every_selectable_model_gets_the_same_request_shape() {
         use crate::grpc_service::{parse_anthropic_model_choice, ANTHROPIC_MODEL_CHOICES};
