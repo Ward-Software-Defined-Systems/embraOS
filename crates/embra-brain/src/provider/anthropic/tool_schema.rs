@@ -34,7 +34,7 @@ pub fn build_tools_snapshot(descriptors: &[&'static ToolDescriptor]) -> serde_js
     if let Some(last) = tools.last_mut()
         && let Some(obj) = last.as_object_mut()
     {
-        obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        obj.insert("cache_control".into(), super::cache_mark());
     }
     serde_json::Value::Array(tools)
 }
@@ -76,7 +76,7 @@ mod tests {
 
         // Last entry has cache_control.
         let last = snapshot.last().unwrap();
-        assert_eq!(last["cache_control"]["type"], "ephemeral");
+        assert_eq!(last["cache_control"], serde_json::json!({"type": "ephemeral", "ttl": "1h"}), "the last tool's mark, an entry that lives an hour");
         if snapshot.len() > 1 {
             let earlier = &snapshot[snapshot.len() - 2];
             assert!(
@@ -152,7 +152,7 @@ mod tests {
             .collect();
         assert_eq!(
             sha256_hex(&canonical),
-            "e4aa9024c7d0344f4f5eb6e52fee55aedc0b683a869046e0813ad16bcdab691d",
+            "6639dad518de84d88277bf1b13e066984e9567c3d12b13739c36e5c5d65f0b30",
             "TOOL MANIFEST BYTES MOVED. Do not update the pinned hash unless \
              the tool surface was changed on purpose.\n---\n{}",
             per_tool.join("\n")

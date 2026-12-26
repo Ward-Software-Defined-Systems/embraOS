@@ -242,7 +242,7 @@ impl AnthropicProvider {
             "system": [{
                 "type": "text",
                 "text": system_text,
-                "cache_control": {"type": "ephemeral"}
+                "cache_control": cache_mark()
             }],
             "messages": wire_messages_json,
             "stream": true,
@@ -479,8 +479,27 @@ fn stamp(message: &mut serde_json::Value, at: usize) {
     };
     let is_empty_text = obj.get("type").and_then(|t| t.as_str()) == Some("text") && obj.get("text").and_then(|t| t.as_str()).is_some_and(str::is_empty);
     if !is_empty_text {
-        obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        obj.insert("cache_control".into(), cache_mark());
     }
+}
+
+/// How long an entry the cache breakpoints write lives. Anthropic's own
+/// default is five minutes; one hour is `"ttl": "1h"` on the mark, with no
+/// beta header of its own. The lifetime is counted from the start of the
+/// last request that wrote or read the entry, the time its reply took
+/// included, so the default lapses in a pause of five minutes and under a
+/// reply that thinks for longer; the next request then writes the
+/// conversation whole again. An entry that lives an hour is written at
+/// twice the input price where the default is written at 1.25 times, and
+/// both are read at a fraction of it (William's decision, 2026-12-26;
+/// Anthropic's "Prompt caching" page as read that day).
+pub(crate) const CACHE_LIFETIME: &str = "1h";
+
+/// The mark of a cache breakpoint. Every mark of a request carries the
+/// same lifetime: Anthropic takes a longer-lived entry only before the
+/// shorter-lived ones, in the order tools, system, messages.
+pub(crate) fn cache_mark() -> serde_json::Value {
+    json!({"type": "ephemeral", "ttl": CACHE_LIFETIME})
 }
 
 /// Terminal failure from [`send_with_retry`]. Private — it exists only
@@ -1047,6 +1066,50 @@ mod tests {
             },
         );
         assert_eq!(body["output_config"]["effort"], "high");
+    }
+
+    /// Every cache breakpoint of a request carries the same mark, an entry
+    /// that lives one hour: the last tool's, the system prompt's and the
+    /// two among the messages. Anthropic takes a longer-lived entry only
+    /// before the shorter-lived ones: a mark without the lifetime earlier
+    /// in the request than one that has it breaks that order, and one
+    /// later is written at the five-minute price and lost in a pause.
+    #[test]
+    fn every_cache_breakpoint_of_a_request_lives_one_hour() {
+        fn marks(value: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (key, inner) in fields {
+                        if key == "cache_control" {
+                            found.push(inner.clone());
+                        } else {
+                            marks(inner, found);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|item| marks(item, found)),
+                _ => {}
+            }
+        }
+        let descriptors: Vec<&'static crate::tools::registry::ToolDescriptor> = crate::tools::registry::all_descriptors().collect();
+        let p = AnthropicProvider::new(String::new());
+        let tools = p.build_tool_manifest(&descriptors);
+        let said = vec![ApiMessage::user_text("an earlier question"), ApiMessage::assistant_blocks(vec![Block::Text("an earlier answer".into())]), ApiMessage::user_text("the newest question")];
+        let messages = build_cached_messages(&conv::ir_messages_to_wire(&said));
+        let body = p.request_body("the system prompt", messages, &tools, &LlmRequestOptions { include_reasoning: true });
+
+        let mut found = Vec::new();
+        marks(&body, &mut found);
+        assert_eq!(found.len(), 4, "the last tool, the system prompt, the operator's message before the newest, the newest: {found:?}");
+        for mark in &found {
+            assert_eq!(mark, &json!({"type": "ephemeral", "ttl": "1h"}), "{found:?}");
+        }
+        assert_eq!((cache_mark(), CACHE_LIFETIME), (json!({"type": "ephemeral", "ttl": "1h"}), "1h"));
+        // Where each stands.
+        assert_eq!(body["tools"].as_array().unwrap().last().unwrap()["cache_control"]["ttl"], "1h");
+        assert_eq!(body["system"][0]["cache_control"]["ttl"], "1h");
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"]["ttl"], "1h");
+        assert_eq!(body["messages"][2]["content"][0]["cache_control"]["ttl"], "1h");
     }
 
     /// The request's newest message carries a breakpoint on its last text

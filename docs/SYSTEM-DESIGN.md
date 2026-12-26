@@ -115,14 +115,14 @@ The loop driver consumes a neutral intermediate representation (`Block::{Text, I
 
 **Prompt Caching:** embraOS uses each provider's native caching mechanism to minimize token costs.
 
-*Anthropic — ephemeral prompt caching* (four cache breakpoints, the most a request takes, each a `cache_control: {"type": "ephemeral"}`):
+*Anthropic — ephemeral prompt caching* (four cache breakpoints, the most a request takes, each a `cache_control: {"type": "ephemeral", "ttl": "1h"}`):
 
-1. **System prompt** — the soul, identity, operator profile and instructions, rendered from the sealed document (`crates/embra-brain/src/provider/anthropic/mod.rs`). It carries no tool inventory and does not change between turns, so it is cached on the first call and hit on every later one within the session.
+1. **System prompt** — the soul, identity, operator profile and instructions, rendered from the sealed document (`crates/embra-brain/src/provider/anthropic/mod.rs`). It carries no tool inventory and does not change between turns, so it is cached on the first call and hit on every later one while the entry lives.
 2. **Tool manifest** — the registry's schemas, sorted by name, with the breakpoint on the last entry (`tool_schema.rs::build_tools_snapshot`); the same bytes on every turn.
 3. **Conversation history** — a rolling breakpoint on the newest message, on its last text block (its last block where it has no text: a tool step's results). A turn is kept as it was sent, so the next request repeats that message word for word and reads the conversation from the cache up to it.
 4. **The operator's message before the newest** — a second breakpoint among the messages, on its last text block. A turn that ran tools is read back as its steps, without the thinking blocks its own requests carried, which are that turn's alone: the cache entry the next turn reads from is the one at the turn's first message, the operator's. After a turn of seven tool rounds or more that entry stands further back than the 20 positions Anthropic looks back from a breakpoint; named as a breakpoint, it is found wherever it stands, and the turn's steps are written to the cache once more.
 
-Cache TTL is 5 minutes (ephemeral), refreshed on every hit. Active conversations keep the cache warm indefinitely — longer sessions get progressively cheaper per message.
+A cache entry lives one hour from the start of the last request that wrote or read it, the time its reply took included: a session stays in the cache while its next request starts within that hour, and a later one writes the conversation to the cache again. Anthropic's own default is five minutes, which a pause or one reply that thinks for longer outlasts. Anthropic writes an entry that lives an hour at twice the input price, where the five-minute entry is written at 1.25 times, and reads either at a fraction of the input price (its prices as read on 2026-12-26).
 
 *Gemini — explicit context caching on Gemini 3 and 2.5, implicit on Gemini 4* (one cache handle per session):
 

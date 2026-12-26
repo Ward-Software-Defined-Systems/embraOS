@@ -483,6 +483,12 @@ mod tests {
         assert_eq!(tokens(&out), ["Hi."]);
         assert!(complete(&out).is_some());
 
+        // A write to the cache that lives an hour is named a second time, by its lifetime, in an
+        // object of its own (Anthropic's `cache_creation`): the sum is of the three counts alone.
+        let by_lifetime = r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_creation_input_tokens":300,"cache_read_input_tokens":41000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":300},"output_tokens":1}}}"#;
+        let events: Vec<&str> = [by_lifetime].into_iter().chain(text).chain(end).collect();
+        assert_eq!(told_by(&events).await.0, [41_312]);
+
         // No cache: the input alone.
         let plain = r#"{"type":"message_start","message":{"usage":{"input_tokens":2095,"output_tokens":1}}}"#;
         let events: Vec<&str> = [plain].into_iter().chain(text).chain(end).collect();
