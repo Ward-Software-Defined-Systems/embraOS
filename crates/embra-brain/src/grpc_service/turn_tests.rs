@@ -1629,6 +1629,49 @@ async fn continue_sends_the_cut_calls_messages_again() {
     );
 }
 
+/// The call goes back under the system prompt it had. A turn may change
+/// what that prompt is built from (`set_name` stores another name): the
+/// continued call is still the one that failed, whole, on every provider,
+/// and once more when it is cut again. The new name is the next turn's.
+#[tokio::test]
+async fn a_continued_call_goes_back_under_the_system_prompt_it_had() {
+    type Says = fn(&str, bool) -> ResponseTemplate;
+    let cases: [(&str, &str, Says); 4] = [
+        ("anthropic", "/anthropic/", anthropic_says),
+        ("gemini", "/gemini/", gemini_says),
+        ("openai", "/openai/", openai_says),
+        ("lm_studio", "", |text, _| says(text)),
+    ];
+    for (provider, prefix, says) in cases {
+        let rig = if prefix.is_empty() { Rig::new().await } else { Rig::on(provider).await };
+        // A sealed instance: its prompt is built from the stored name.
+        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&rig.server).await;
+        Mock::given(method("GET"))
+            .and(path("/soul.invariant/docs/soul"))
+            .respond_with(data(json!({"_id": "soul", "soul": {"purpose": "To count what is asked."}})))
+            .mount(&rig.server)
+            .await;
+        let asked = async || if prefix.is_empty() { rig.asked().await } else { rig.asked_at(prefix).await };
+        rig.then(refuses(400, r#"{"error": {"message": "busy"}}"#))
+            .then(refuses(400, r#"{"error": {"message": "busy"}}"#))
+            .then(says("Four.", true))
+            .then(says("Juno.", true));
+        rig.say("two plus two?").await;
+        // What `set_name` leaves behind.
+        rig.config.0.lock().unwrap()["name"] = json!("Juno");
+        rig.command("/continue", "").await;
+        rig.command("/continue", "").await;
+        rig.say("and your name?").await;
+
+        let asked = asked().await;
+        assert_eq!(asked.len(), 4, "{provider}");
+        assert!(asked[0].to_string().contains("Embra"), "{provider}: the prompt names the intelligence");
+        assert_eq!(asked[1], asked[0], "{provider}: the call that failed, the whole of it");
+        assert_eq!(asked[2], asked[0], "{provider}: and again");
+        assert!(!asked[2].to_string().contains("Juno") && asked[3].to_string().contains("Juno"), "{provider}: the next turn has the new name");
+    }
+}
+
 /// A turn that is cut again is kept again, as it then stands.
 #[tokio::test]
 async fn a_continued_turn_that_is_cut_can_be_continued_again() {

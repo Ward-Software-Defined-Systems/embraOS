@@ -272,6 +272,12 @@ pub struct CutTurn {
     pub session: String,
     /// The messages of the call that failed, as they were sent.
     pub messages: Vec<crate::provider::ir::ApiMessage>,
+    /// The system prompt they were sent under. A turn's is built when it
+    /// starts, from what is stored then, and the turn itself may change
+    /// that (`set_name`). Sent under another, the call is not the one that
+    /// failed: a model that ties its thinking blocks to what stands before
+    /// them refuses it, and no cache of the conversation matches it.
+    pub system: String,
     /// The provider the turn ran on (`api_provider`) and its model as the
     /// operator reads it. The call is the same call only on the same
     /// model: a provider's opaque blocks (thinking signatures) are its own.

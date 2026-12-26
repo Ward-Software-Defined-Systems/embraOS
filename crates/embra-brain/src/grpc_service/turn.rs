@@ -187,9 +187,9 @@ async fn run_request(
             // answer to anything a console was asked, and takes no marker
             // that waits for the operator's next message.
             let own = continuing || job.is_some();
-            let (resumed_messages, resumed_iter, resumed_started) = match resumed {
-                Some(cut) => (Some(cut.messages), cut.tool_iter, Some(cut.turn_started)),
-                None => (None, 0, None),
+            let (resumed_messages, resumed_system, resumed_iter, resumed_started) = match resumed {
+                Some(cut) => (Some(cut.messages), Some(cut.system), cut.tool_iter, Some(cut.turn_started)),
+                None => (None, None, 0, None),
             };
             // D2: intercept the user message as a candidate API key
             // when /provider --setup queued a target. Validates,
@@ -533,7 +533,10 @@ async fn run_request(
                 tools::registry::all_descriptors().collect();
             let tool_manifest: ToolManifest = provider.build_tool_manifest(&descriptors);
             let system_bundle = SystemPromptBundle {
-                text: system_prompt,
+                // `/continue`: the call that failed goes back under the
+                // system prompt it had, not the one built above. The soul
+                // was read for that one all the same, or the turn refused.
+                text: resumed_system.unwrap_or(system_prompt),
                 session_name: session_name.clone(),
             };
 
@@ -1735,6 +1738,7 @@ async fn run_request(
                 session_mgr.write().await.keep_cut_turn(crate::sessions::CutTurn {
                     session: session_name.clone(),
                     messages: std::mem::take(&mut api_messages),
+                    system: system_bundle.text.clone(),
                     provider: loaded_config.api_provider.clone(),
                     model: display_model_for(&loaded_config.api_provider, &loaded_config),
                     tool_iter,

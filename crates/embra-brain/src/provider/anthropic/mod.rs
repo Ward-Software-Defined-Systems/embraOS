@@ -23,11 +23,11 @@
 //!   bound to an unedited conversation prefix, the thinking blocks before
 //!   it included; on Opus 5.6 and Fable 5.2 a broken prefix is a 400 by
 //!   default. The tool loop only appends and sends every block back in its
-//!   place, an empty and a redacted one too, and thinking blocks never cross
-//!   user turns, so the loop does not meet it. `/continue` can: it sends a
-//!   cut turn's messages as they were, under the system prompt as it is by
-//!   then, which a turn that ran `set_name` changed. `cache_control` marks
-//!   and the effort are no part of that check.
+//!   place, an empty and a redacted one too; `/continue` sends a cut turn's
+//!   call again as it was, under the system prompt it had
+//!   (`sessions::CutTurn`); and thinking blocks never cross user turns. So
+//!   it is not met. `cache_control` marks and the effort are no part of
+//!   that check.
 //!
 //! Opus 5.6 sends each block's summary once the reasoning in it has ended.
 //! Until then its stream carries thinking events without text, about one a
