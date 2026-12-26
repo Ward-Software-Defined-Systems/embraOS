@@ -52,6 +52,9 @@ const PAUSE_FIRST: Duration = Duration::from_millis(250);
 const PAUSE_MAX: Duration = Duration::from_secs(30);
 /// How often a collection that is not read now is looked at again.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// How long a connection's task is waited for once a request was lost
+/// with the connection: it has ended by then, or ends now.
+const ENDED_WITHIN: Duration = Duration::from_secs(2);
 /// The largest answer that is read: a page's changes and one document
 /// more than a page's bytes.
 const ANSWER_MAX: usize = 64 * 1024 * 1024;
@@ -135,7 +138,53 @@ fn connector(identity: &Identity, peer: &Peer) -> Result<TlsConnector, String> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-type Sender = SendRequest<Empty<Bytes>>;
+/// A connection to a peer's port: where its requests go, and the task
+/// that drives it.
+struct Sender {
+    requests: SendRequest<Empty<Bytes>>,
+    /// The connection's own task. It ends with the connection, and with
+    /// the connection's error where no request took it: a request that is
+    /// on the connection when it fails is told the error, one that waits
+    /// for the connection is told it as its cause, and one that comes
+    /// after is told only that the connection is gone.
+    ended: Option<tokio::task::JoinHandle<Option<String>>>,
+}
+
+impl Sender {
+    /// The requests of a connection over `io`, and its task.
+    async fn over<I>(io: I) -> Result<Self, String>
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let (requests, connection) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| with_causes(&e))?;
+        // It ends with the sender.
+        let ended = tokio::spawn(async move { connection.await.err().map(|e| with_causes(&e)) });
+        Ok(Self {
+            requests,
+            ended: Some(ended),
+        })
+    }
+
+    /// Why a request got no answer. One that came after its connection
+    /// had ended is told only that the connection is gone ("channel
+    /// closed", "operation was canceled: connection closed"): why it
+    /// ended is its task's to say, a peer's alert among them, and the
+    /// task has ended by then or ends now. A peer that does not take the
+    /// certificate a puller shows says so once the puller's side of the
+    /// handshake is done, so its alert meets a request on the connection
+    /// only when the request was quick.
+    async fn why(&mut self, error: hyper::Error) -> String {
+        if (error.is_closed() || error.is_canceled())
+            && let Some(ended) = self.ended.take()
+            && let Ok(Ok(Some(why))) = tokio::time::timeout(ENDED_WITHIN, ended).await
+        {
+            return why;
+        }
+        with_causes(&error)
+    }
+}
 
 /// An error with what caused it: a connection's error names its cause
 /// only there.
@@ -167,14 +216,7 @@ async fn dial(connector: &TlsConnector, socket: std::net::SocketAddr) -> Result<
         .await
         .map_err(within("handshake"))?
         .map_err(|e| with_causes(&e))?;
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-        .await
-        .map_err(|e| with_causes(&e))?;
-    // It ends with the sender.
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    Ok(sender)
+    Sender::over(TokioIo::new(tls)).await
 }
 
 /// A connection to the peer's replication port, at the first of its
@@ -227,12 +269,19 @@ async fn ask(
         .header(axum::http::header::HOST, "replication")
         .body(Empty::<Bytes>::new())
         .map_err(|e| e.to_string())?;
-    sender.ready().await.map_err(|e| with_causes(&e))?;
+    // Asked whether it takes a request, then sent it: a request lost at
+    // either step says why through its connection.
     let within = Duration::from_secs(WAIT_SECS) + ANSWER_SLACK;
-    let response = tokio::time::timeout(within, sender.send_request(request))
-        .await
-        .map_err(|_| "no answer in time".to_string())?
-        .map_err(|e| with_causes(&e))?;
+    let sent = match sender.requests.ready().await {
+        Ok(()) => tokio::time::timeout(within, sender.requests.send_request(request))
+            .await
+            .map_err(|_| "no answer in time".to_string())?,
+        Err(lost) => Err(lost),
+    };
+    let response = match sent {
+        Ok(response) => response,
+        Err(lost) => return Err(sender.why(lost).await),
+    };
     let status = response.status();
     let body = tokio::time::timeout(
         ANSWER_SLACK,
@@ -452,4 +501,107 @@ pub fn spawn(state: Arc<AppState>, identity: Arc<Identity>) -> tokio::task::Join
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::*;
+
+    /// A connection its peer ends: every write is taken, and a read ends
+    /// with the words given, as a TLS alert reads, or with the end of the
+    /// stream where none are given.
+    struct Ended(Option<&'static str>);
+
+    impl AsyncRead for Ended {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(match self.0 {
+                Some(alert) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, alert)),
+                None => Ok(()),
+            })
+        }
+    }
+
+    impl AsyncWrite for Ended {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const ALERT: &str = "received fatal alert: AccessDenied";
+
+    /// A connection over `Ended`, once its task has ended: no request was
+    /// on it.
+    async fn ended(read: Option<&'static str>) -> Sender {
+        let sender = Sender::over(TokioIo::new(Ended(read))).await.unwrap();
+        while !sender.ended.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        sender
+    }
+
+    /// A peer that does not take a puller's certificate says so once the
+    /// puller's side of the handshake is done. A request that comes after
+    /// the connection ended with that is told only that the connection is
+    /// gone; what the link says is why it ended.
+    #[tokio::test]
+    async fn a_request_lost_with_its_connection_says_why_the_connection_ended() {
+        // Asked whether the connection takes a request, as `ask` does.
+        let mut sender = ended(Some(ALERT)).await;
+        let lost = sender.requests.ready().await.unwrap_err();
+        assert!(lost.is_closed(), "{lost}");
+        assert!(!with_causes(&lost).contains(ALERT), "{lost}");
+        let why = sender.why(lost).await;
+        assert!(why.contains(ALERT), "{why}");
+
+        // What a link is told: a page asked for over such a connection.
+        let mut sender = ended(Some(ALERT)).await;
+        let why = ask(&mut sender, "c", 0, JournalId::NONE)
+            .await
+            .err()
+            .unwrap();
+        assert!(why.contains(ALERT), "{why}");
+
+        // And a request that is sent without asking.
+        let mut sender = ended(Some(ALERT)).await;
+        let request = Request::get("/").body(Empty::<Bytes>::new()).unwrap();
+        let lost = sender.requests.send_request(request).await.unwrap_err();
+        assert!(lost.is_closed() || lost.is_canceled(), "{lost}");
+        assert!(!with_causes(&lost).contains(ALERT), "{lost}");
+        let why = sender.why(lost).await;
+        assert!(why.contains(ALERT), "{why}");
+    }
+
+    /// A connection its peer closed without a word, before any request:
+    /// the link says what the connection ended with, which is that it was
+    /// closed, and not what the request was told.
+    #[tokio::test]
+    async fn a_connection_its_peer_closed_without_a_word_says_that_it_was_closed() {
+        let mut sender = ended(None).await;
+        let lost = sender.requests.ready().await.unwrap_err();
+        let told = with_causes(&lost);
+        let why = sender.why(lost).await;
+        assert!(why.contains("closed") && !why.contains(ALERT), "{why}");
+        assert_ne!(why, told, "the connection's own word, not the request's");
+    }
 }

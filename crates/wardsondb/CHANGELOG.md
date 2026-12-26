@@ -152,7 +152,10 @@ Behavior changes an existing client could observe, most significant first.
     certificate: it shows that one, or one issued under it. No name is
     looked at, a caller that is no peer does not get past the handshake,
     and a peer is not told of a collection it was not given. Nothing is
-    written through the port.
+    written through the port. A try that lost its connection says why the
+    connection ended, where the connection said so (a peer's alert, where
+    the peer does not take the puller's certificate), not only that the
+    connection is gone.
   - **Append-only collections** (`"append_only": true` when a collection is
     enabled): every change is a new document of its own stream, whose id
     begins with the stream's name; a replace, a partial update and a delete

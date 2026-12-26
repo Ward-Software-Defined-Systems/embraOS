@@ -255,16 +255,44 @@ where
     }
 }
 
-/// The error of a link's last try, unless it reads as a closed channel. A
-/// handshake the server refused reads as its alert, or, where the server
-/// closed the connection before the client read the alert (a loaded
-/// machine), as a closed channel: a try that ends so is looked past, and
-/// the refusal is read at a try that reads it.
-fn past_a_closed_channel(error: &Value) -> Option<String> {
-    error
-        .as_str()
-        .filter(|why| !why.contains("channel closed"))
-        .map(str::to_string)
+/// A link's error, try after try, until one reads as the refusal `wanted`
+/// names: only the deadline ends the wait, and it shows the last error.
+///
+/// A handshake the port refuses reads as its alert, whether the puller's
+/// request was on the connection when the alert came or not. A try can
+/// still end another way on a loaded machine: a request whose write
+/// failed first, a connection or a handshake that took too long. So no
+/// error is looked past by its wording: every error that is not the
+/// refusal is looked past, and the refusal is read at a try that reads
+/// it.
+///
+/// `since` is the `error_at` the link had before what the test did: an
+/// error of that time is the old one, and is looked past too.
+async fn until_refused(
+    what: &str,
+    replica: &Replica,
+    peer: &str,
+    collection: &str,
+    wanted: &str,
+    since: Option<&Value>,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let link = replica.link(peer, collection).await["link"].clone();
+        let new = since.is_none_or(|before| link["error_at"] != *before);
+        if let Some(why) = link["error"]
+            .as_str()
+            .filter(|why| new && why.contains(wanted))
+        {
+            return why.to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not within its time: {what}; the link's last error: {}",
+            link["error"]
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 }
 
 async fn until_equal(what: &str, one: &Replica, other: &Replica, collection: &str) {
@@ -455,11 +483,7 @@ async fn a_peer_is_served_what_it_was_given_and_a_stranger_nothing() {
         json!({ C: { "pull": true } }),
     )
     .await;
-    let why = until("c is not let in", || async {
-        past_a_closed_channel(&c.link("a", C).await["link"]["error"])
-    })
-    .await;
-    assert!(why.contains("AccessDenied"), "{why}");
+    until_refused("c is not let in", &c, "a", C, "AccessDenied", None).await;
     assert!(c.docs(C).is_empty());
     assert!(c.link("a", C).await["link"].get("reached_at").is_none());
     // A peer that knows a by another certificate does not take a for it.
@@ -499,38 +523,21 @@ async fn a_peer_is_served_what_it_was_given_and_a_stranger_nothing() {
     until_equal("b holds the second collection", &a, &b, "other").await;
 
     // Removed, it is served no more: not what is written next, over the
-    // connection it has.
+    // connection it has, and at a later try it is not let in. What its
+    // tries read on the way there is looked past: the document written
+    // since the removal is what must not arrive.
     let before = b.link("a", C).await["link"]["error_at"].clone();
     a.forgets("b").await;
     a.insert(C, json!({"_id": "after"})).await;
-    let refused = |before: Value| {
-        let b = &b;
-        async move {
-            until("b is refused", || async {
-                let link = b.link("a", C).await["link"].clone();
-                (link["error_at"] != before).then_some(link)
-            })
-            .await
-        }
-    };
-    let mut last = refused(before).await;
-    let why = last["error"].as_str().unwrap().to_string();
-    assert!(
-        why.contains("does not serve") || why.contains("AccessDenied"),
-        "{why}"
-    );
-    // And at its next try it is not let in. A refused handshake reads as
-    // the alert, or, where the connection was closed before the client read
-    // the alert (a loaded machine), as a closed channel: a try that ends so
-    // is looked past, and the refusal is read at a try that reads it.
-    let why = loop {
-        let why = last["error"].as_str().unwrap().to_string();
-        if !why.contains("does not serve") && !why.contains("channel closed") {
-            break why;
-        }
-        last = refused(last["error_at"].clone()).await;
-    };
-    assert!(why.contains("AccessDenied"), "{why}");
+    until_refused(
+        "b is not let in once it is removed",
+        &b,
+        "a",
+        C,
+        "AccessDenied",
+        Some(&before),
+    )
+    .await;
     assert_eq!(b.docs(C).len(), 1);
     assert_eq!(
         Client::new()
@@ -597,11 +604,7 @@ async fn a_certificate_issued_under_the_anchor_is_the_peer() {
         .with_collection(C, json!({}))
         .await;
     c.knows("a", &issuer_a.pem(), &a, both()).await;
-    let why = until("a does not let c in", || async {
-        past_a_closed_channel(&c.link("a", C).await["link"]["error"])
-    })
-    .await;
-    assert!(why.contains("AccessDenied"), "{why}");
+    until_refused("a does not let c in", &c, "a", C, "AccessDenied", None).await;
     assert!(c.docs(C).is_empty());
 
     // A certificate that is for a port alone is not taken from a reader.
@@ -613,12 +616,15 @@ async fn a_certificate_issued_under_the_anchor_is_the_peer() {
     .with_collection(C, json!({}))
     .await;
     port_only.knows("a", &issuer_a.pem(), &a, both()).await;
-    let why = until(
+    until_refused(
         "a does not take a port's certificate from a reader",
-        || async { past_a_closed_channel(&port_only.link("a", C).await["link"]["error"]) },
+        &port_only,
+        "a",
+        C,
+        "AccessDenied",
+        None,
     )
     .await;
-    assert!(why.contains("AccessDenied"), "{why}");
     assert!(port_only.docs(C).is_empty());
     // And one that is for a reader alone is not taken from a port.
     let reader_only = replica(
