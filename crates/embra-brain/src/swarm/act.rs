@@ -770,24 +770,30 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
             Ok(cfg) => {
                 let swarm = cfg.swarm.unwrap_or_default();
                 said(match (swarm.roll, swarm.roll_auto) {
-                    (Some(size), _) => format!(
+                    (Some(size), None) => format!(
                         "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them (a message and its answer are two): before the next swarm turn, the epoch goes on in a new session of its own. /swarm roll off ends that.",
                         if size == 1 { "turn" } else { "turns" }
                     ),
-                    (None, Some(share)) => {
+                    (size, Some(share)) => {
                         // Where the epoch's session stands, when this
                         // instance is seated in one and its model has
                         // read a request of it.
                         let now = hub.seat().and_then(|seat| {
                             let full = crate::provider::context::fullness(&seat.session, crate::provider::health::latest().as_ref())?;
-                            Some(match full.window {
-                                Some(_) => format!(" Session '{}' now: {}.", seat.session, full.line()),
-                                None => format!(" Session '{}' now: {}; without a window, only a request a local model server refuses moves the session on.", seat.session, full.line()),
-                            })
+                            Some(super::texts::session_now(&seat.session, &full, size.is_some()))
                         });
-                        format!("{} /swarm roll off ends that.{}", super::texts::rolls_at_share(share), now.unwrap_or_default())
+                        match size {
+                            None => format!("{} /swarm roll off ends that.{}", super::texts::rolls_at_share(share), now.unwrap_or_default()),
+                            // Both are set: the session goes on at whichever comes first.
+                            Some(size) => format!(
+                                "{} {} Whichever comes first moves the session on. /swarm roll off ends both; to end one of the two, end both and set the other again.{}",
+                                super::texts::rolls_at_size(size),
+                                super::texts::rolls_at_share(share),
+                                now.unwrap_or_default()
+                            ),
+                        }
                     }
-                    (None, None) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window. /swarm roll <turns> sets a size, as /sessions counts turns (a message and its answer are two); /swarm roll auto moves it on by how full the model's context window is.".to_string(),
+                    (None, None) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window. /swarm roll <turns> sets a size, as /sessions counts turns (a message and its answer are two); /swarm roll auto moves it on by how full the model's context window is. Both may be set: the session then goes on at whichever comes first.".to_string(),
                 })
             }
             Err(done) => done,
@@ -893,21 +899,21 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         }
         Step::SetRoll(size) => match settings_of(deps.db).await {
             Ok(mut cfg) => {
-                // A size is set in place of a share, and `off` ends both.
+                // A size stands beside a share that is set, and `off` ends both.
                 let swarm = cfg.swarm.get_or_insert_with(Default::default);
                 swarm.roll = size;
-                let share_ended = swarm.roll_auto.take().is_some();
+                let share = if size.is_some() { swarm.roll_auto } else { swarm.roll_auto.take() };
                 store(
                     deps.db,
                     &cfg,
-                    match (size, share_ended) {
-                        (Some(size), share_ended) => format!(
-                            "An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them, before the next swarm turn.{}",
-                            if size == 1 { "turn" } else { "turns" },
-                            if share_ended { " The share of the model's context window (/swarm roll auto) is no longer set." } else { "" }
+                    match (size, share) {
+                        (Some(size), None) => super::texts::rolls_at_size(size),
+                        (Some(size), Some(share)) => format!(
+                            "{} The share of the model's context window ({share}%, /swarm roll auto) stays set: the session goes on at whichever comes first.",
+                            super::texts::rolls_at_size(size)
                         ),
-                        (None, false) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
-                        (None, true) => "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                        (None, None) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                        (None, Some(_)) => "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
                     },
                 )
                 .await
@@ -916,16 +922,15 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         },
         Step::SetRollAuto(share) => match settings_of(deps.db).await {
             Ok(mut cfg) => {
-                // A share is set in place of a size.
+                // A share stands beside a size that is set.
                 let swarm = cfg.swarm.get_or_insert_with(Default::default);
-                let size_ended = swarm.roll.take();
                 swarm.roll_auto = Some(share);
-                let ended = match size_ended {
-                    Some(1) => " The size of 1 turn is no longer set.".to_string(),
-                    Some(size) => format!(" The size of {size} turns is no longer set."),
+                let beside = match swarm.roll {
+                    Some(1) => " The size of 1 turn stays set: the session goes on at whichever comes first.".to_string(),
+                    Some(size) => format!(" The size of {size} turns stays set: the session goes on at whichever comes first."),
                     None => String::new(),
                 };
-                store(deps.db, &cfg, format!("{}{ended}", super::texts::rolls_at_share(share))).await
+                store(deps.db, &cfg, format!("{}{beside}", super::texts::rolls_at_share(share))).await
             }
             Err(done) => done,
         },
@@ -1427,28 +1432,61 @@ mod tests {
         assert_eq!(rig.run(&hub, "roll off").await.text, "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
 
-        // `/swarm roll auto`: a share of the model's context window in place
-        // of a size, 80 where none is named; a size in place of the share;
-        // `off` ends whichever is set.
+        // `/swarm roll auto`: a share of the model's context window, 80 where
+        // none is named; a size beside the share, and a share beside the
+        // size; `off` ends both.
         const AT_80: &str = "An epoch's session here goes on in a new one by how full the model's context window is: before a swarm turn, once the session's last request was 80% of it or more, where the model's context window is reported; and when a local model server (a native model's, LM Studio, Ollama) refuses a swarm turn's request for its size at a work's first run, where the turn is run once more in the new session.";
-        assert!(rig.run(&hub, "roll").await.text.ends_with("/swarm roll auto moves it on by how full the model's context window is."));
+        assert!(rig.run(&hub, "roll").await.text.ends_with("/swarm roll auto moves it on by how full the model's context window is. Both may be set: the session then goes on at whichever comes first."));
         assert_eq!(rig.run(&hub, "roll auto").await.text, AT_80);
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll_auto": 80}));
         assert_eq!(rig.run(&hub, "roll").await.text, format!("{AT_80} /swarm roll off ends that."), "in no epoch there is no session to say anything of");
         assert_eq!(rig.run(&hub, "roll auto 65%").await.text, AT_80.replace("80%", "65%"));
         assert_eq!(stored.lock().unwrap()["swarm"]["roll_auto"], 65);
+        const AT_40: &str = "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn.";
         assert_eq!(
             rig.run(&hub, "roll 40").await.text,
-            "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn. The share of the model's context window (/swarm roll auto) is no longer set."
+            format!("{AT_40} The share of the model's context window (65%, /swarm roll auto) stays set: the session goes on at whichever comes first.")
         );
-        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40}));
-        assert_eq!(rig.run(&hub, "roll auto").await.text, format!("{AT_80} The size of 40 turns is no longer set."));
-        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll_auto": 80}));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40, "roll_auto": 65}));
+        assert_eq!(rig.run(&hub, "roll auto").await.text, format!("{AT_80} The size of 40 turns stays set: the session goes on at whichever comes first."));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 40, "roll_auto": 80}));
+        assert_eq!(
+            rig.run(&hub, "roll").await.text,
+            format!("{AT_40} {AT_80} Whichever comes first moves the session on. /swarm roll off ends both; to end one of the two, end both and set the other again."),
+            "both are shown, and in no epoch there is no session to say anything of"
+        );
+        assert_eq!(rig.run(&hub, "roll 1").await.text, format!("{} The share of the model's context window (80%, /swarm roll auto) stays set: the session goes on at whichever comes first.", AT_40.replace("40 turns", "1 turn")));
+        assert_eq!(rig.run(&hub, "roll auto 70").await.text, format!("{} The size of 1 turn stays set: the session goes on at whichever comes first.", AT_80.replace("80%", "70%")));
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1, "roll": 1, "roll_auto": 70}));
         assert_eq!(
             rig.run(&hub, "roll off").await.text,
             "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window."
         );
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
+        // A share alone is ended by `off` with the same words, a size alone as before, and
+        // `off` with neither set says that none is.
+        rig.run(&hub, "roll auto").await;
+        assert_eq!(
+            rig.run(&hub, "roll off").await.text,
+            "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window."
+        );
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
+        assert_eq!(rig.run(&hub, "roll off").await.text, "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.");
+        assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
+
+        // Where the epoch's session stands, as `/swarm roll` says it where a share is set:
+        // with the model's window, and without one, where the share moves nothing on.
+        let full = |window| crate::provider::context::Fullness { tokens: 30_000, window, model: "a-model".to_string(), refused: false, first: Some(30_000) };
+        assert_eq!(super::super::texts::session_now("epoch-1", &full(Some(120_000)), true), " Session 'epoch-1' now: 30000 of 120000 tokens (25%), the last request.");
+        assert_eq!(super::super::texts::session_now("epoch-1", &full(Some(120_000)), false), " Session 'epoch-1' now: 30000 of 120000 tokens (25%), the last request.");
+        assert_eq!(
+            super::super::texts::session_now("epoch-1", &full(None), false),
+            " Session 'epoch-1' now: 30000 tokens, the last request (the model's context window is not reported); without a window the share moves nothing on: a request a local model server refuses does."
+        );
+        assert_eq!(
+            super::super::texts::session_now("epoch-1", &full(None), true),
+            " Session 'epoch-1' now: 30000 tokens, the last request (the model's context window is not reported); without a window the share moves nothing on: the size and a request a local model server refuses do."
+        );
     }
 
     /// The charter and the frame as the operator reads them.

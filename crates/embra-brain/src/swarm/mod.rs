@@ -92,8 +92,7 @@ pub struct SwarmSettings {
     pub enrich: Option<bool>,
     /// The size at which an epoch's session here goes on in a new one
     /// (`/swarm roll`): its turns as `/sessions` counts them, a message and
-    /// its answer two. Unset, only the model's word that the session no
-    /// longer fits its context window rolls it over.
+    /// its answer two. Unset, no count of turns moves the session on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<u32>,
     /// The share of the model's context window, in hundredths, at which an
@@ -101,7 +100,8 @@ pub struct SwarmSettings {
     /// session's last request as the model server counted it
     /// (`provider::context`). While it is set, a request the model server
     /// refuses for its size moves the session on as well, and its turn is
-    /// run once more. The command sets this or a size, never both.
+    /// run once more. It stands beside a size or alone: where both are
+    /// set the session goes on at whichever comes first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_auto: Option<u32>,
 }

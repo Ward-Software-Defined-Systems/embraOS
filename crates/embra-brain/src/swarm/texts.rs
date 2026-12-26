@@ -768,9 +768,13 @@ pub(crate) fn rolled_over(epoch: &str, from: &str, to: &str) -> String {
 }
 
 /// The same, when the session reached the size this instance's operator
-/// set (`/swarm roll`).
+/// set (`/swarm roll`). It may hold more than that size: one set after the
+/// session grew, or a move that could not be made before.
 pub(crate) fn rolled_over_at_size(epoch: &str, from: &str, to: &str, size: u32) -> String {
-    format!("The session of epoch {epoch} holds {size} turns, the size set here (/swarm roll): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
+    format!(
+        "The session of epoch {epoch} reached the size set here, {size} {} (/swarm roll): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.",
+        if size == 1 { "turn" } else { "turns" }
+    )
 }
 
 /// The same, when the session's last request took the share of the model's
@@ -808,6 +812,24 @@ pub(crate) fn refusals_move_nothing(epoch: &str) -> String {
 /// share does not move this one on while that is so.
 pub(crate) fn held_at_share(epoch: &str, session: &str, began: u64, share: u32) -> String {
     format!("Session '{session}' of epoch {epoch} began at {began}% of the model's context window, at or over the {share}% set here (/swarm roll auto): a new session would begin as full, so the share does not move this one on while that is so. A larger context window or a larger share gives it room, and /swarm roll now moves it on at the operator's word.")
+}
+
+/// Where an epoch's session stands, for `/swarm roll` where a share is
+/// set: its last request, and, where the model's context window is not
+/// reported, that the share moves nothing on and which of the two
+/// settings' ways still do.
+pub(crate) fn session_now(session: &str, full: &crate::provider::context::Fullness, size_set: bool) -> String {
+    match (full.window, size_set) {
+        (Some(_), _) => format!(" Session '{session}' now: {}.", full.line()),
+        (None, false) => format!(" Session '{session}' now: {}; without a window the share moves nothing on: a request a local model server refuses does.", full.line()),
+        (None, true) => format!(" Session '{session}' now: {}; without a window the share moves nothing on: the size and a request a local model server refuses do.", full.line()),
+    }
+}
+
+/// What `/swarm roll <turns>` answers for the size it set, and `/swarm roll`
+/// where a share is set beside it.
+pub(crate) fn rolls_at_size(size: u32) -> String {
+    format!("An epoch's session here goes on in a new one once it holds {size} {}, as /sessions counts them, before the next swarm turn.", if size == 1 { "turn" } else { "turns" })
 }
 
 /// What `/swarm roll` and `/swarm roll auto` answer for a share that is

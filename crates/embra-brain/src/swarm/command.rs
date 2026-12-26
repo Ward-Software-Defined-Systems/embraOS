@@ -41,7 +41,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
   /swarm enrich [on|off]     Whether a swarm turn here is handed what this instance's memory holds of its work.\n\
   /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
-  /swarm roll [<turns>|auto [<share>]|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them, or with auto by how full the model's context window is (at 80% of it, or the share named); now moves it on at once.";
+  /swarm roll [<turns>|auto [<share>]|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them, and with auto by how full the model's context window is (at 80% of it, or the share named, and when a local model server refuses a request for its size): at whichever comes first where both are set. off ends both; now moves it on at once.";
 
 /// How a charter is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +84,7 @@ pub(crate) enum Roll {
     Now,
     /// By how full the model's context window is: at this share of it, in
     /// hundredths, and when the model server refuses a request for its
-    /// size. In place of a size.
+    /// size. Beside a size where one is set.
     Auto(u32),
 }
 
@@ -461,11 +461,12 @@ pub(crate) enum Step {
     /// The provider that judges a charter when the active one cannot;
     /// `None` names none any more.
     SetJudge(Option<String>),
-    /// The size at which an epoch's session goes on in a new one; `None`
-    /// sets none any more, and no share either.
+    /// The size at which an epoch's session goes on in a new one, beside
+    /// a share where one is set; `None` sets none any more, and no share
+    /// either.
     SetRoll(Option<u32>),
     /// The share of the model's context window at which it does, in
-    /// hundredths, in place of a size.
+    /// hundredths, beside a size where one is set.
     SetRollAuto(u32),
     /// The epoch's session goes on in a new one at once: asked of the
     /// runner, which does it between two turns. `Some`: the pause it

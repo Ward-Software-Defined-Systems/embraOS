@@ -125,7 +125,8 @@ System:
                                  ledger fetch <machine> <epoch> (the epoch's ledger; a sealed one shared with a paired machine);
                                  tools [read-only|all], enrich [on|off], judge [<provider>|none];
                                  roll [<turns>|auto [<share>]|off|now] (an epoch's session goes on in a new one at this many
-                                 turns, with auto by how full the model's context window is, or now)
+                                 turns, with auto by how full the model's context window is, at whichever comes first where
+                                 both are set, or now)
   /update                        Check the published release; apply, status, rollback, source [<url>|reset];
                                  --tag <v…> names one release, apply --allow-downgrade takes an older one;
                                  auto [on|off] is the check the brain runs by itself once a day
