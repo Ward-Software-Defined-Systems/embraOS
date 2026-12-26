@@ -370,7 +370,16 @@ pub(crate) fn shared_through(
     cell: &SharedClient,
     finish: impl FnOnce(reqwest::ClientBuilder) -> reqwest::Client,
 ) -> reqwest::Client {
-    cell.get(&roots(), |certs| finish(builder_with(certs)))
+    cell.get(&roots(), |certs| {
+        let builder = builder_with(certs);
+        // Every test has a runtime of its own and the mock servers reuse
+        // their ports, so a connection kept from one test would be handed to
+        // another after the runtime that drives it has ended ("runtime
+        // dropped the dispatch task"). The brain has one runtime.
+        #[cfg(test)]
+        let builder = builder.pool_max_idle_per_host(0);
+        finish(builder)
+    })
 }
 
 /// The brain's long-lived `client()` (#36). The key is a per-request header
