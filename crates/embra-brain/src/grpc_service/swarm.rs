@@ -1226,9 +1226,11 @@ pub(super) struct Runner {
     /// the epoch had just gone on in for them (`REFUSED_IN_A_ROW`); none
     /// once a swarm turn's call completed.
     refused_in_a_row: u32,
-    /// At that count the session of the last refused turn was left, once:
-    /// what follows runs in a session that holds none of them.
-    left_at_the_count: bool,
+    /// The session in which that count was reached, which holds the last
+    /// refused turn: from there it is the one session the epoch is still
+    /// moved out of for a refusal. Whatever moves the epoch on, what
+    /// follows runs in another, which holds none of those turns.
+    count_reached_in: Option<String>,
     /// The provider's last probe, which names the model that leads and
     /// its context window (`provider::health::latest`).
     pub(super) probe: fn() -> Option<crate::provider::health::ProviderProbe>,
@@ -1236,7 +1238,7 @@ pub(super) struct Runner {
 
 impl Runner {
     pub(super) fn new(mover: Mover, ctx: ServiceCtx, api_key: String, seal: std::path::PathBuf, paths: Paths) -> Self {
-        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false, close_said: None, made: None, hold_said: None, rolled_for: None, refused_in_a_row: 0, left_at_the_count: false, probe: crate::provider::health::latest }
+        Runner { mover, ctx, api_key, seal, paths, look_again: LOOK_AGAIN, stall_retry: STALL_RETRY, tries: Default::default(), unsent: Vec::new(), kept_for: None, led: None, closed: Default::default(), stalled: None, stall_said: false, close_said: None, made: None, hold_said: None, rolled_for: None, refused_in_a_row: 0, count_reached_in: None, probe: crate::provider::health::latest }
     }
 
     pub(super) async fn run(mut self) {
@@ -1731,17 +1733,14 @@ impl Runner {
     /// then, and the consoles are told once a session. A session whose
     /// last request was refused is left whatever it began at, since a new
     /// one holds less and the refused turn's row is in this one; once the
-    /// works refused in a row are `REFUSED_IN_A_ROW`, it is left one last
-    /// time and no more.
+    /// works refused in a row are `REFUSED_IN_A_ROW`, only the session
+    /// that holds the last of them (`count_reached_in`).
     fn share_reached(&mut self, place: &Place, seat: &Seat, share: Option<u32>) -> Option<Reached> {
         let share = share?;
         let full = crate::provider::context::fullness(&seat.session, (self.probe)().as_ref())?;
         let percent = full.percent().filter(|percent| *percent >= u64::from(share))?;
         if full.refused {
-            if self.refused_in_a_row < REFUSED_IN_A_ROW {
-                return Some(Reached::RefusedLast);
-            }
-            return (!std::mem::replace(&mut self.left_at_the_count, true)).then_some(Reached::RefusedLast);
+            return (self.refused_in_a_row < REFUSED_IN_A_ROW || self.count_reached_in.as_ref() == Some(&seat.session)).then_some(Reached::RefusedLast);
         }
         if self.made.as_ref().is_some_and(|(session, model)| *session == seat.session && model.as_deref() == Some(full.model.as_str()))
             && let Some(began) = full.first_percent().filter(|began| *began >= u64::from(share))
@@ -1915,7 +1914,7 @@ impl Runner {
                 _ => {
                     hub.call_ended(false);
                     self.refused_in_a_row = 0;
-                    self.left_at_the_count = false;
+                    self.count_reached_in = None;
                 }
             }
         }
@@ -1930,6 +1929,7 @@ impl Runner {
             hub.call_ended(true);
             self.refused_in_a_row += 1;
             if self.refused_in_a_row == REFUSED_IN_A_ROW {
+                self.count_reached_in = Some(seat.session.clone());
                 warn!("swarm: {REFUSED_IN_A_ROW} works in a row were refused for their size in new sessions; a refusal is a failed call again");
                 self.mover.bus.notice(SystemMessageType::Warning, texts::refusals_move_nothing(&place.epoch));
             }
@@ -2275,7 +2275,7 @@ impl Runner {
             self.hold_said = None;
             self.rolled_for = None;
             self.refused_in_a_row = 0;
-            self.left_at_the_count = false;
+            self.count_reached_in = None;
             self.kept_for = epoch.map(str::to_string);
         }
     }
@@ -2346,8 +2346,9 @@ impl Runner {
     }
 
     /// The epoch goes on in a new session of its own: the one it has no
-    /// longer fits the model's context window, or holds the turns its
-    /// operator set. Under the gate, which the caller holds.
+    /// longer fits the model's context window, took the share of it or
+    /// holds the turns its operator set, or is moved on at the operator's
+    /// word. Under the gate, which the caller holds.
     async fn roll_over(&mut self, place: &Place, seat: &Seat, why: Rolled) -> Result<(), String> {
         let store = self.mover.sessions.read().await.store();
         let tag = store.get_meta(&seat.session).await.map_err(|why| format!("session '{}' could not be read ({why})", seat.session))?.and_then(|meta| meta.epoch);
@@ -5201,6 +5202,150 @@ mod tests {
         assert_eq!(brain.active().await, Some(session(6)));
         assert_eq!(runner.step().await, Next::Again);
         assert_eq!(brain.saved(&session(6)).await.last(), Some(&row("assistant", "The yard is mapped.")));
+    }
+
+    /// A request over a scripted model's window, in the words of Ollama's
+    /// refusal of an MLX build's.
+    const OVER_THE_WINDOW: &str = r#"{"error":{"message":"input length (300000 tokens) exceeds the model's maximum context length (262144 tokens)"}}"#;
+
+    /// An instance at the count of works refused in a row: two works, each
+    /// refused in the epoch's session and once more in the one the epoch
+    /// went on in for it. Its session is the fourth, which holds the last
+    /// refused turn. `probe` names `model`, and `swarm` is what its
+    /// operator set.
+    async fn at_the_count(model: &str, probe: fn() -> Option<crate::provider::health::ProviderProbe>, swarm: serde_json::Value) -> (Brain, Model, Runner) {
+        let (brain, scripted) = Brain::scripted_as(1, model, json!({"swarm": swarm})).await;
+        let mut runner = brain.runner();
+        runner.probe = probe;
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        scripted.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+        for _ in 0..2 {
+            assert_eq!(runner.step().await, Next::Again);
+        }
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        scripted.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+        for _ in 0..3 {
+            assert_eq!(runner.step().await, Next::Again);
+        }
+        assert_eq!(brain.active().await, Some(format!("{SESSION}-4")), "{model}: the session that holds the last refused turn");
+        assert_eq!((runner.refused_in_a_row, runner.count_reached_in.clone()), (REFUSED_IN_A_ROW, Some(format!("{SESSION}-4"))), "{model}");
+        (brain, scripted, runner)
+    }
+
+    /// At the count of works refused in a row the session that holds the
+    /// last refused turn is the last one left for a refusal, whatever
+    /// moves the epoch out of it: the size set beside the share, the
+    /// operator's own word, or the share itself. And whether that session's
+    /// last request is still the refused one, or a turn of the operator's
+    /// own that the model took since (a reading noted here by hand). The
+    /// works refused in the session after it make none, as the consoles
+    /// were told at the count.
+    #[tokio::test]
+    async fn at_the_count_the_refused_turns_session_is_left_once_whatever_moves_the_epoch_on() {
+        #[derive(Debug, PartialEq)]
+        enum By {
+            Size,
+            Word,
+            Share,
+        }
+        type Probe = fn() -> Option<crate::provider::health::ProviderProbe>;
+        // (the model's name, a probe that names it, the last request the model took there since, what moves the epoch on)
+        let cases: [(&str, Probe, Option<u64>, By); 5] = [
+            ("at-the-count-size", || named("at-the-count-size"), None, By::Size),
+            ("at-the-count-size-after-a-turn", || named("at-the-count-size-after-a-turn"), Some(50_000), By::Size),
+            ("at-the-count-word", || named("at-the-count-word"), None, By::Word),
+            ("at-the-count-word-after-a-turn", || named("at-the-count-word-after-a-turn"), Some(50_000), By::Word),
+            ("at-the-count-share-after-a-turn", || named("at-the-count-share-after-a-turn"), Some(240_000), By::Share),
+        ];
+        for (name, probe, taken, by) in cases {
+            let swarm = if by == By::Size { json!({"roll": 12, "roll_auto": 80}) } else { json!({"roll_auto": 80}) };
+            let (brain, model, mut runner) = at_the_count(name, probe, swarm).await;
+            let fourth = format!("{SESSION}-4");
+            let fifth = Some(format!("{SESSION}-5"));
+            if by == By::Size {
+                // Rows alone, with no call of the model: the session reaches its size.
+                let store = brain.sessions.read().await.store();
+                for n in 0..5 {
+                    store.append_turn(&fourth, &[Message::user(format!("What stands open, asked a {n}th time?")), Message::assistant("Two tasks.")], None, None).await.unwrap();
+                }
+                assert_eq!(brain.saved(&fourth).await.len(), 12, "{name}");
+            }
+            if let Some(tokens) = taken {
+                crate::provider::context::note(&fourth, name, tokens);
+            }
+
+            brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+            model.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+            if by == By::Word {
+                brain.hub.ask_roll();
+            }
+            assert_eq!(runner.step().await, Next::Again);
+            assert_eq!(brain.active().await, fifth, "{name}: moved on");
+            for _ in 0..2 {
+                assert_eq!(runner.step().await, Next::Again);
+            }
+            assert_eq!(brain.active().await, fifth, "{name}: no session is made for the refusal");
+
+            brain.hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Map the shed."));
+            model.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+            for _ in 0..2 {
+                assert_eq!(runner.step().await, Next::Again);
+            }
+            assert_eq!(brain.active().await, fifth, "{name}: nor is the session of a refused turn left a second time");
+            assert_eq!(brain.saved(&format!("{SESSION}-5")).await.len(), 8, "{name}: both works ran there, twice each");
+        }
+    }
+
+    /// The same where the epoch comes into its next session by no move of
+    /// the runner's: one that a move left half made, say, which the mover
+    /// then finds as the epoch's newest when this instance is seated again
+    /// (after `/swarm pause` and `/swarm resume`).
+    #[tokio::test]
+    async fn at_the_count_a_session_the_runner_did_not_make_is_not_left_for_a_refusal() {
+        let (brain, model, mut runner) = at_the_count("at-the-count-found", || named("at-the-count-found"), json!({"roll_auto": 80})).await;
+        let fifth = format!("{SESSION}-5");
+        let store = brain.sessions.read().await.store();
+        let tag = store.get_meta(&format!("{SESSION}-4")).await.unwrap().and_then(|meta| meta.epoch).expect("an epoch's session");
+        store.create_next_for_epoch(&fifth, tag).await.unwrap();
+        brain.hub.set_seat(None);
+        brain.settle().await;
+        assert_eq!(brain.active().await, Some(fifth.clone()), "the epoch's newest");
+        for (n, body) in [(6, "Map the cellar."), (7, "Map the shed.")] {
+            brain.hub.told(delivery(0, n, "atlas", "task", &[1], None, body));
+            model.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+            for _ in 0..2 {
+                assert_eq!(runner.step().await, Next::Again);
+            }
+            assert_eq!(brain.active().await, Some(fifth.clone()), "{body}");
+        }
+    }
+
+    /// A move that cannot be made at the count leaves the epoch in the
+    /// session that holds the last refused turn, where the turn then runs;
+    /// that session is still the one to leave, and the next look tries
+    /// again.
+    #[tokio::test]
+    async fn at_the_count_a_move_that_cannot_be_made_is_tried_again() {
+        let (mut brain, model, mut runner) = at_the_count("at-the-count-no-session", || named("at-the-count-no-session"), json!({"roll_auto": 80})).await;
+        let (fourth, fifth) = (format!("{SESSION}-4"), format!("{SESSION}-5"));
+        brain.on_the_bus();
+        brain.mem.fail(&format!("sessions.{fifth}.meta"), true);
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+        model.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.on_the_bus().iter().filter(|line| line.contains("The epoch could not go on in a new session")).count(), 1);
+        assert_eq!(brain.active().await, Some(fourth), "the turn ran in the session the epoch has");
+
+        brain.mem.fail(&format!("sessions.{fifth}.meta"), false);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(fifth.clone()), "left at the next look");
+        assert_eq!(runner.step().await, Next::Again);
+        brain.hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Map the shed."));
+        model.script.then(refuses(400, OVER_THE_WINDOW)).then(refuses(400, OVER_THE_WINDOW));
+        for _ in 0..2 {
+            assert_eq!(runner.step().await, Next::Again);
+        }
+        assert_eq!(brain.active().await, Some(fifth), "once");
     }
 
     /// Two cases beside the refusal that a move answers. A run that is cut
