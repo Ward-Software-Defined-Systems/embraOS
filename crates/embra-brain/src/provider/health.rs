@@ -17,8 +17,8 @@
 //! own resolvers), so the probe checks exactly what a turn would use.
 //!
 //! On Ollama the probe also reads the context window the model is loaded
-//! with (`/api/ps`, [`ContextWindow`]): a GGUF build trims a request that
-//! does not fit and reports no error, so a window below
+//! with (`/api/ps`, [`ContextWindow`]): on a GGUF build Ollama drops a
+//! session's oldest messages to fit it and reports no error, so a window below
 //! [`CONTEXT_FLOOR_TOKENS`] is announced once, and its fix once. An MLX
 //! build's window is the model's own maximum, which `/api/show` names.
 //!
@@ -110,8 +110,9 @@ pub struct ProviderProbe {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ContextWindow {
-    /// Ollama trims a request longer than `tokens` to fit, without an
-    /// error.
+    /// Ollama drops the oldest messages of a request longer than `tokens`
+    /// without an error, and 0.40.25 refuses one that does not fit even
+    /// then, where an earlier Ollama cut it.
     Window {
         tokens: u64,
         below_floor: bool,
@@ -176,7 +177,7 @@ impl ContextWindow {
                 below_floor: true,
                 ..
             } => format!(
-                "context window {tokens} tokens, under {CONTEXT_FLOOR_TOKENS}: Ollama trims without an error"
+                "context window {tokens} tokens, under {CONTEXT_FLOOR_TOKENS}: Ollama trims without an error, or refuses"
             ),
             ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } | ContextWindow::ModelsOwn { tokens, .. } => {
                 format!("context window {tokens} tokens")
@@ -826,7 +827,7 @@ fn tool_list_tokens() -> u64 {
 }
 
 /// The announcement of a window below [`CONTEXT_FLOOR_TOKENS`]. Critical
-/// when it cannot hold even the tool list: then every request is cut.
+/// when it cannot hold even the tool list: then no session turn fits.
 fn short_window_notice(model: &str, tokens: u64) -> Notification {
     let remedy = format!(
         "Set OLLAMA_CONTEXT_LENGTH to {CONTEXT_FLOOR_TOKENS} or more on the Ollama server and restart it."
@@ -835,10 +836,10 @@ fn short_window_notice(model: &str, tokens: u64) -> Notification {
         Notification::new(
             Priority::Critical,
             format!(
-                "Ollama is running {model} with a context window of {tokens} tokens, less than \
-                 embraOS's tool list alone. Ollama cuts every request to fit and reports no \
-                 error, so the model works without its identity, most of its tools and its \
-                 earlier turns. {remedy}"
+                "Ollama is running {model} with a context window of {tokens} tokens, too few for \
+                 embraOS's tool list and system prompt, so no turn fits it. Ollama 0.40.25 refuses \
+                 each one; an earlier Ollama may cut it with no error, and the model then works \
+                 without its identity, most of its tools and its earlier turns. {remedy}"
             ),
         )
     } else {
@@ -846,8 +847,9 @@ fn short_window_notice(model: &str, tokens: u64) -> Notification {
             Priority::Normal,
             format!(
                 "Ollama is running {model} with a context window of {tokens} tokens, below the \
-                 {CONTEXT_FLOOR_TOKENS} embraOS needs. A request that does not fit is cut to fit \
-                 with no error, its earlier turns first. {remedy}"
+                 {CONTEXT_FLOOR_TOKENS} embraOS needs. When a request outgrows it, Ollama drops \
+                 the oldest messages with no error. Ollama 0.40.25 refuses what does not fit even \
+                 then; an earlier Ollama may cut it with no error. {remedy}"
             ),
         )
     }
@@ -2036,7 +2038,7 @@ mod tests {
             let n = transition_events(prev.as_ref(), &ollama(m, window(4096)));
             assert_eq!(n.len(), 1);
             assert!(matches!(n[0].priority, Priority::Critical));
-            for needle in ["gemma4:12b", "4096 tokens", "OLLAMA_CONTEXT_LENGTH", "64000"] {
+            for needle in ["gemma4:12b", "4096 tokens", "OLLAMA_CONTEXT_LENGTH", "64000", "so no turn fits it", "Ollama 0.40.25 refuses each one"] {
                 assert!(n[0].message.contains(needle), "{needle}: {}", n[0].message);
             }
         }
@@ -2044,7 +2046,9 @@ mod tests {
         let n = transition_events(None, &ollama(m, window(60_000)));
         assert_eq!(n.len(), 1);
         assert!(matches!(n[0].priority, Priority::Normal));
-        assert!(n[0].message.contains("60000 tokens"), "{}", n[0].message);
+        for needle in ["60000 tokens", "Ollama drops the oldest messages with no error", "refuses what does not fit even then"] {
+            assert!(n[0].message.contains(needle), "{needle}: {}", n[0].message);
+        }
 
         // Unchanged: silent. Fixed: one Normal.
         assert!(transition_events(Some(&ollama(m, window(4096))), &ollama(m, window(4096))).is_empty());
@@ -2075,7 +2079,7 @@ mod tests {
         assert!(
             short
                 .summary_line()
-                .contains("context window 4096 tokens, under 64000: Ollama trims without an error"),
+                .contains("context window 4096 tokens, under 64000: Ollama trims without an error, or refuses"),
             "{}",
             short.summary_line()
         );
