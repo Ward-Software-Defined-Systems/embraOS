@@ -480,9 +480,9 @@ async fn run_request(
             // active provider matches, which is the post-swap case.
             // Provider construction is shared with the guardian replicant
             // check via `build_provider_from_config`. The per-turn loop
-            // wires Gemini's context cache (Some(db)) and keeps the
-            // per-turn "gemini turn starting" diagnostic; an unconfigured
-            // OpenAI-compat preset surfaces as a SystemMessage as before.
+            // keeps the per-turn "gemini turn starting" diagnostic; an
+            // unconfigured OpenAI-compat preset surfaces as a
+            // SystemMessage as before.
             let provider_kind = ProviderKind::from_str(&loaded_config.api_provider)
                 .unwrap_or(ProviderKind::Anthropic);
             // A model whose chat template writes the reasoning of earlier
@@ -503,13 +503,12 @@ async fn run_request(
                 info!(
                     target: "gemini::diag",
                     model = %model_id,
-                    explicit_cache = crate::provider::gemini::explicit_cache_supported(&model_id),
                     session = %session_name,
                     "gemini turn starting"
                 );
             }
             let provider: Arc<dyn LlmProvider> =
-                match build_provider_from_config(&loaded_config, api_key, Some(db.clone())) {
+                match build_provider_from_config(&loaded_config, api_key) {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = tx

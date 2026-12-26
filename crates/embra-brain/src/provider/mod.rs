@@ -161,15 +161,13 @@ pub struct ToolManifest {
 }
 
 /// The system prompt, and the session it is sent for. The text is stable
-/// across turns (no per-turn state injection), which is what prompt
-/// caching — Anthropic's and Gemini's — depends on. Gemini's cache
-/// manager derives its staleness fingerprint from this text, the tool
-/// manifest and the model (`gemini::cache::compute_fingerprint`).
+/// across turns (no per-turn state injection), which is what every
+/// provider's prompt caching depends on.
 pub struct SystemPromptBundle {
     pub text: String,
-    /// Active session name. The Anthropic provider ignores this; the
-    /// Gemini provider uses it to scope its Context Cache (switching
-    /// sessions invalidates and recreates the cache).
+    /// Active session name: what the call's usage line and the session's
+    /// context reading (`provider::context`) are filed under. It is not
+    /// sent.
     pub session_name: String,
 }
 

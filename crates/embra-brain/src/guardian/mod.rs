@@ -1016,7 +1016,7 @@ async fn run_replicant_check_at(
         return Err(NO_CHECK_ON_A_NATIVE_MODEL.to_string());
     }
     let provider =
-        crate::grpc_service::build_provider_from_config(cfg, &provider_state_key(cfg), None)
+        crate::grpc_service::build_provider_from_config(cfg, &provider_state_key(cfg))
             .map_err(|e| format!("replicant check could not run — {e}"))?;
     let model = provider.display_name().to_string();
     let verdict = replicant::evaluate_against_soul(provider.as_ref(), &soul, module)
@@ -1072,7 +1072,7 @@ pub(crate) async fn run_charter_check(
     // whichever provider is the active one.
     let mut judging = cfg.clone();
     judging.api_provider = judge.as_str().to_string();
-    let provider = crate::grpc_service::build_provider_from_config(&judging, &provider_state_key(&judging), None).map_err(|e| format!("{} is not set up to judge: {e}", judge.label()))?;
+    let provider = crate::grpc_service::build_provider_from_config(&judging, &provider_state_key(&judging)).map_err(|e| format!("{} is not set up to judge: {e}", judge.label()))?;
     let by = format!("{} · {}", judge.label(), provider.display_name());
     let verdict = replicant::evaluate_charter_against_soul(provider.as_ref(), &soul, subject).await.map_err(|e| format!("the judgment could not be completed ({e})"))?;
     Ok((verdict, by))

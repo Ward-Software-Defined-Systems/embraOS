@@ -104,19 +104,13 @@ pub struct GeminiFunctionResponse {
 #[serde(rename_all = "camelCase")]
 pub struct GeminiGenerateRequest<'a> {
     pub contents: &'a [GeminiContent],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_instruction: Option<GeminiSystemInstruction>,
+    pub system_instruction: GeminiSystemInstruction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<&'a JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_config: Option<GeminiToolConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_config: Option<GeminiGenerationConfig>,
-    /// `cachedContents/<id>` reference. When set, the cache's
-    /// `systemInstruction` and `tools` are prepended server-side; do
-    /// NOT also pass them in this request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,8 +187,8 @@ pub struct GeminiStreamChunk {
 pub struct GeminiUsage {
     /// `promptTokenCount`: the prompt, cached part included.
     pub prompt: Option<u64>,
-    /// `cachedContentTokenCount`: the part of the prompt served from a
-    /// cache, explicit or implicit.
+    /// `cachedContentTokenCount`: the part of the prompt served from
+    /// Google's cache.
     pub cached: Option<u64>,
     /// `candidatesTokenCount`: the output.
     pub candidates: Option<u64>,

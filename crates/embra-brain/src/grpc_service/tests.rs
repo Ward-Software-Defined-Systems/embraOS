@@ -697,7 +697,7 @@ mod native_loop_tests {
         let base = embra_boot::native_model::BASE_URL;
         let mut cfg = empty_config();
         cfg.api_provider = "native".to_string();
-        let err = build_provider_from_config(&cfg, "", None).err().expect("no model is chosen");
+        let err = build_provider_from_config(&cfg, "").err().expect("no model is chosen");
         assert_eq!(
             err,
             "Cannot start a turn — No native model is chosen. /native lists the models, and /native use <model> loads one (experimental)."
@@ -706,7 +706,7 @@ mod native_loop_tests {
 
         cfg.openai_compat.native_model = "qwen3.8-27b".to_string();
         cfg.provider_gateway = Some(config::ProviderGateway { url: "http://gw:4000".into(), enabled: true });
-        let provider = build_provider_from_config(&cfg, "sk-not-for-it", None).unwrap();
+        let provider = build_provider_from_config(&cfg, "sk-not-for-it").unwrap();
         assert_eq!(provider.kind(), ProviderKind::Native);
         assert_eq!(provider.base_url(), base, "never through the gateway");
         assert_eq!(provider.display_name(), "qwen3.8-27b");
@@ -823,19 +823,18 @@ mod native_loop_tests {
         // Anthropic (falls back to the supplied key when config has none).
         let mut cfg = empty_config();
         cfg.api_provider = "anthropic".to_string();
-        let p = build_provider_from_config(&cfg, "sk-test", None).unwrap();
+        let p = build_provider_from_config(&cfg, "sk-test").unwrap();
         assert_eq!(p.kind(), ProviderKind::Anthropic);
 
-        // Gemini builds cacheless when gemini_cache_db is None (the
-        // one-shot path used by the replicant check).
+        // Gemini.
         cfg.api_provider = "gemini".to_string();
-        let p = build_provider_from_config(&cfg, "g-test", None).unwrap();
+        let p = build_provider_from_config(&cfg, "g-test").unwrap();
         assert_eq!(p.kind(), ProviderKind::Gemini);
 
         // Unconfigured OpenAI-compat preset → Err (loop → SystemMessage;
         // replicant check → fail closed, no proposal).
         cfg.api_provider = "ollama".to_string();
-        assert!(build_provider_from_config(&cfg, "", None).is_err());
+        assert!(build_provider_from_config(&cfg, "").is_err());
     }
 
     /// With the provider gateway stored and on, every kind is built on the
@@ -860,7 +859,7 @@ mod native_loop_tests {
             ("lm_studio", "http://gw:4000/lmstudio"),
         ] {
             cfg.api_provider = kind.to_string();
-            let p = build_provider_from_config(&cfg, "k", None).unwrap();
+            let p = build_provider_from_config(&cfg, "k").unwrap();
             assert_eq!(p.base_url(), base, "{kind}");
         }
         cfg.provider_gateway.as_mut().unwrap().enabled = false;
@@ -872,7 +871,7 @@ mod native_loop_tests {
             ("lm_studio", "http://mac:1234"),
         ] {
             cfg.api_provider = kind.to_string();
-            let p = build_provider_from_config(&cfg, "k", None).unwrap();
+            let p = build_provider_from_config(&cfg, "k").unwrap();
             assert_eq!(p.base_url(), base, "{kind} off");
         }
         // A preset set up through the gateway, no direct endpoint: built on
@@ -880,17 +879,17 @@ mod native_loop_tests {
         // the two ways out, and refused with the URL way when it is gone.
         cfg.api_provider = "ollama".to_string();
         cfg.openai_compat.ollama_endpoint = String::new();
-        let err = build_provider_from_config(&cfg, "k", None).err().expect("refused");
+        let err = build_provider_from_config(&cfg, "k").err().expect("refused");
         assert!(err.starts_with("Cannot start a turn — Ollama has no direct endpoint"), "{err}");
         assert!(err.contains("/local-ai-gateway on") && err.contains("/provider --setup ollama"), "{err}");
         cfg.provider_gateway.as_mut().unwrap().enabled = true;
-        let p = build_provider_from_config(&cfg, "k", None).unwrap();
+        let p = build_provider_from_config(&cfg, "k").unwrap();
         assert_eq!(p.base_url(), "http://gw:4000/ollama");
         cfg.provider_gateway = None;
-        let err = build_provider_from_config(&cfg, "k", None).err().expect("refused");
+        let err = build_provider_from_config(&cfg, "k").err().expect("refused");
         assert!(err.contains("no longer stored") && err.contains("/local-ai-gateway <url>"), "{err}");
         cfg.openai_compat.ollama_model = String::new();
-        let err = build_provider_from_config(&cfg, "k", None).err().expect("refused");
+        let err = build_provider_from_config(&cfg, "k").err().expect("refused");
         assert!(err.contains("Ollama is not configured. /provider --setup ollama"), "{err}");
     }
 
@@ -4556,15 +4555,15 @@ mod model_wait_tests {
         for kind in ["ollama", "lm_studio", "native"] {
             cfg.api_provider = kind.to_string();
             cfg.openai_compat.model_wait_minutes = None;
-            let built = build_provider_from_config(&cfg, "", None).unwrap();
+            let built = build_provider_from_config(&cfg, "").unwrap();
             assert_eq!(built.model_wait(), Some(Duration::from_secs(120 * 60)), "{kind}: the default");
             cfg.openai_compat.model_wait_minutes = Some(300);
-            let built = build_provider_from_config(&cfg, "", None).unwrap();
+            let built = build_provider_from_config(&cfg, "").unwrap();
             assert_eq!(built.model_wait(), Some(Duration::from_secs(300 * 60)), "{kind}: the operator's");
         }
         for kind in ["anthropic", "gemini"] {
             cfg.api_provider = kind.to_string();
-            let built = build_provider_from_config(&cfg, "k", None).unwrap();
+            let built = build_provider_from_config(&cfg, "k").unwrap();
             assert_eq!(built.model_wait(), None, "{kind} keeps its own bounds");
         }
     }

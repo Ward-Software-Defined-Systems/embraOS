@@ -364,8 +364,7 @@ impl Rig {
             config["provider_gateway"] = json!({"url": rig.server.uri(), "enabled": true});
         }
         Mock::given(method("POST"))
-            // A model call alone: Gemini's cache manager posts elsewhere
-            // under the same prefix, and is not the script's to answer.
+            // The model calls, and nothing else a provider is asked.
             .and(wiremock::matchers::path_regex(
                 r"^/anthropic/v1/messages$|^/gemini/.*:streamGenerateContent$|^/openai/v1/responses$",
             ))

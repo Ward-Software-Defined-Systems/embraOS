@@ -120,8 +120,7 @@ pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
     }
 
     if current_version < 9 {
-        // v9 (GEMINI-PROVIDER-01): create the provider.gemini_cache
-        // collection and stamp pluggable-provider defaults on
+        // v9 (GEMINI-PROVIDER-01): stamp pluggable-provider defaults on
         // existing config.system + sessions.<name>.meta docs so the
         // post-v9 code paths that read api_provider / meta.provider
         // see consistent values everywhere.
@@ -1826,24 +1825,24 @@ async fn run_v8_turn_trace_reset(db: &WardsonDbClient) -> Result<()> {
 
 /// Migration v9 (GEMINI-PROVIDER-01): pluggable provider scaffolding.
 ///
-/// Three idempotent passes:
-/// 1. Create `provider.gemini_cache` collection (singleton handle
-///    storage; 409 conflict on create is success).
-/// 2. Stamp `config.system:config` with `api_provider = "anthropic"`
+/// Two idempotent passes:
+/// 1. Stamp `config.system:config` with `api_provider = "anthropic"`
 ///    if the field is missing. Pre-v9 configs had no provider field;
 ///    every existing install becomes Anthropic-by-default.
-/// 3. Iterate every `sessions.<name>.meta` doc; if `provider` or
+/// 2. Iterate every `sessions.<name>.meta` doc; if `provider` or
 ///    `model` is missing, patch with the Anthropic defaults.
 ///
-/// All three steps tolerate already-applied state — re-running v9
-/// after a clean run is a no-op.
+/// Both tolerate already-applied state — re-running v9 after a clean
+/// run is a no-op.
+///
+/// The step made a collection `provider.gemini_cache` as well while the
+/// brain kept an explicit cache at Google (`provider::gemini`). An
+/// instance from that time still has it, with one document at most;
+/// nothing reads it.
 async fn run_v9_pluggable_provider(db: &WardsonDbClient) -> Result<()> {
     info!("Running migration v9: pluggable provider scaffolding");
 
-    // 1. Provider cache collection.
-    ensure_collection(db, "provider.gemini_cache").await?;
-
-    // 2. Stamp config.system:config with api_provider if missing.
+    // 1. Stamp config.system:config with api_provider if missing.
     if let Ok(mut cfg_doc) = db.read("config.system", "config").await {
         let needs_patch = cfg_doc.get("api_provider").and_then(|v| v.as_str()).is_none();
         if needs_patch {
@@ -1860,7 +1859,7 @@ async fn run_v9_pluggable_provider(db: &WardsonDbClient) -> Result<()> {
         }
     }
 
-    // 3. Iterate sessions.<name>.meta. WardSONDB exposes
+    // 2. Iterate sessions.<name>.meta. WardSONDB exposes
     //    list_collections to enumerate; meta collections are named
     //    `sessions.<name>.meta`.
     if let Ok(collections) = db.list_collections().await {

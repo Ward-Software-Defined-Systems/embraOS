@@ -64,16 +64,15 @@ where
         info!(
             target: "gemini::diag",
             model = %model_id,
-            explicit_cache = crate::provider::gemini::explicit_cache_supported(&model_id),
             "gemini learning turn starting"
         );
     }
     // The one builder the turn loop and the replicant check use: the key
-    // fallback, the model and effort resolvers, the context cache and the
-    // provider gateway all come with it. An unconfigured preset is the
+    // fallback, the model and effort resolvers and the provider gateway all
+    // come with it. An unconfigured preset is the
     // error it names.
     let provider: Arc<dyn LlmProvider> =
-        build_provider_from_config(&config, api_key, Some(db.clone()))
+        build_provider_from_config(&config, api_key)
             .map_err(|msg| anyhow::anyhow!(msg))?;
     let empty_manifest: ToolManifest = provider.build_tool_manifest(&[]);
 

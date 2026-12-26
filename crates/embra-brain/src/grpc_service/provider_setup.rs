@@ -764,15 +764,12 @@ pub(crate) fn provider_probe_target(
 /// (`crate::guardian::replicant`). `fallback_key` is used for
 /// Anthropic/Gemini when no per-provider key is recorded in config (the
 /// per-turn loop passes its boot key; the guardian path reads STATE).
-/// `gemini_cache_db = Some(db)` wires Gemini's context cache (the per-turn
-/// loop); `None` builds a cacheless provider for one-shot calls like the
-/// replicant check. Returns `Err(msg)` for an unconfigured OpenAI-compat
-/// preset, so the caller can surface it (loop → SystemMessage; replicant
-/// check → fail closed).
+/// Returns `Err(msg)` for an unconfigured OpenAI-compat preset, so the
+/// caller can surface it (loop → SystemMessage; replicant check → fail
+/// closed).
 pub(crate) fn build_provider_from_config(
     cfg: &config::SystemConfig,
     fallback_key: &str,
-    gemini_cache_db: Option<Arc<WardsonDbClient>>,
 ) -> Result<Arc<dyn LlmProvider>, String> {
     let kind = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
     let active_key = cfg
@@ -782,19 +779,15 @@ pub(crate) fn build_provider_from_config(
     match kind.wire() {
         Wire::Gemini => {
             let model_id = resolve_gemini_model_id(cfg);
-            // The base first: `with_cache` builds the cache manager on it.
-            let p = GeminiProvider::with_model(active_key, model_id)
-                .with_base_url(crate::provider::gateway::base_for(
-                    cfg.provider_gateway.as_ref(),
-                    ProviderKind::Gemini,
-                    crate::provider::gemini::DIRECT_BASE,
-                ))
-                .with_effort(resolve_provider_effort(ProviderKind::Gemini, cfg));
-            let p = match gemini_cache_db {
-                Some(db) => p.with_cache(db),
-                None => p,
-            };
-            Ok(Arc::new(p))
+            Ok(Arc::new(
+                GeminiProvider::with_model(active_key, model_id)
+                    .with_base_url(crate::provider::gateway::base_for(
+                        cfg.provider_gateway.as_ref(),
+                        ProviderKind::Gemini,
+                        crate::provider::gemini::DIRECT_BASE,
+                    ))
+                    .with_effort(resolve_provider_effort(ProviderKind::Gemini, cfg)),
+            ))
         }
         Wire::Anthropic => {
             let (model_id, display) = resolve_anthropic_model(cfg);

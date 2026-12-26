@@ -52,12 +52,12 @@ pub(crate) fn same_origin_redirect_policy() -> Policy {
 
 /// TCP + TLS establishment bound for every client built here.
 pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Per-read idle bound of the brain's shared client (#26): Gemini and its
-/// cache manager, the GitHub and GitLab tools. Inside a response body it
-/// starts again at every frame, so a response that keeps flowing never
-/// trips it. Before the response's headers it is one timer from the start
-/// of the request, which nothing resets (reqwest 0.12): there it bounds
-/// the wait for the answer to begin. Never a total `.timeout()`: a turn
+/// Per-read idle bound of the brain's shared client (#26): Gemini, OpenAI,
+/// the GitHub and GitLab tools. Inside a response body it starts again at
+/// every frame, so a response that keeps flowing never trips it. Before
+/// the response's headers it is one timer from the start of the request,
+/// which nothing resets (reqwest 0.12): there it bounds the wait for the
+/// answer to begin. Never a total `.timeout()`: a turn
 /// legitimately runs many minutes. The local presets are not on it: a
 /// local model is silent for longer than this while it is healthy, and
 /// they wait under the model wait on a client of their own
@@ -383,9 +383,9 @@ pub(crate) fn shared_through(
 }
 
 /// The brain's long-lived `client()` (#36). The key is a per-request header
-/// on every provider and the bounds are fixed, so one client serves Gemini
-/// and its cache manager and the GitHub and GitLab tools. The Anthropic
-/// client keeps its own pair of bounds and its own instance
+/// on every provider and the bounds are fixed, so one client serves Gemini,
+/// OpenAI and the GitHub and GitLab tools. The Anthropic client keeps its
+/// own pair of bounds and its own instance
 /// (`provider::anthropic::shared_client`); the local presets' has a connect
 /// bound alone, and their waits run under the model wait
 /// (`provider::openai_compat::shared_client`).
