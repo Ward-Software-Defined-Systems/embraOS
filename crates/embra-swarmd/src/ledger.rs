@@ -1586,6 +1586,10 @@ pub(crate) mod fake {
     pub(crate) struct State {
         /// Why it does not answer, while it does not.
         pub(crate) down: Option<String>,
+        /// It stops answering at its next call of this name, with this for
+        /// why: a database that goes away in the middle of what its
+        /// service was doing, and not between two of its looks.
+        pub(crate) stops_at: Option<(&'static str, String)>,
         pub(crate) collections: BTreeMap<String, Collection>,
         /// Its peers: what each was put as, and the machine its anchor is.
         pub(crate) peers: BTreeMap<String, (PeerWanted, [u8; 32])>,
@@ -1697,8 +1701,12 @@ pub(crate) mod fake {
         /// One call: the database's state, once it read its peers.
         fn call<R>(&self, what: &'static str, call: impl FnOnce(&mut State) -> Result<R, Fault>) -> Result<R, Fault> {
             let mut shared = self.net.0.lock().unwrap();
-            if let Some(why) = shared.dbs[&self.me].down.clone() {
-                shared.dbs.get_mut(&self.me).unwrap().asked_while_down.push(what);
+            let mine = shared.dbs.get_mut(&self.me).unwrap();
+            if mine.stops_at.as_ref().is_some_and(|(at, _)| *at == what) {
+                mine.down = mine.stops_at.take().map(|(_, why)| why);
+            }
+            if let Some(why) = mine.down.clone() {
+                mine.asked_while_down.push(what);
                 return Err(Fault::Unreached(why));
             }
             shared.pull(self.me);

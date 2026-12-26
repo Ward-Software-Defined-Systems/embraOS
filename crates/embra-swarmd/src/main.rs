@@ -516,6 +516,15 @@ mod tests {
     /// Three machines that keep the ledger, in one epoch, with the
     /// databases of the test's own.
     async fn formed_with_ledgers(tag: &str, net: &crate::ledger::fake::Net) -> (Vec<Ca>, Vec<Machine>) {
+        let (cas, mut machines) = started_with_ledgers(tag, net).await;
+        form(&mut machines).await;
+        (cas, machines)
+    }
+
+    /// The three machines whose services keep the ledger, started and in no
+    /// epoch yet: a test that sets a database up before the epoch begins
+    /// forms it itself.
+    async fn started_with_ledgers(tag: &str, net: &crate::ledger::fake::Net) -> (Vec<Ca>, Vec<Machine>) {
         let names = ["Embra", "Aspen", "Cerulean"];
         let cas: Vec<Ca> = names.iter().map(|name| Ca::new(name)).collect();
         let mut machines = Vec::new();
@@ -524,8 +533,31 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             machines.push(Machine::start_with_ledger(dir, name, ca, 0, net).await);
         }
-        form(&mut machines).await;
         (cas, machines)
+    }
+
+    /// The calls a database did not answer, held to what a service asks
+    /// of a database it cannot reach. The first may be any call: where a
+    /// look was under way when the database stopped, it is the call that
+    /// look was at, and the look could not know. Every later one asks how
+    /// the database stands (which collections it holds, where the epoch's
+    /// is), as each look does and as a status that is asked for does: no
+    /// look hands the database a record or asks it to be anything, a
+    /// pause or an end under way or not, since what it is is not known.
+    /// The tests that use this ask for no record and no query meanwhile:
+    /// either would reach the database too. How many calls there are is
+    /// the caller's to hold.
+    fn asked_only_how_it_stands(asked: &[&'static str]) -> bool {
+        asked.iter().skip(1).all(|call| ["replica", "collections"].contains(call))
+    }
+
+    /// Whether a machine's database holds a record of that machine's own
+    /// stream. The first is the stream's binding, signed with the key of
+    /// the machine's start: a machine whose stream is bound has written
+    /// that key, and before its key a machine writes nothing
+    /// (`cannot_write`), a leader's pause or end included.
+    fn own_stream_is_bound(net: &crate::ledger::fake::Net, der: &[u8], collection: &str) -> bool {
+        net.of(der, |db| db.collections.get(collection).is_some_and(|held| held.streams.get(&held.origin).is_some_and(|records| !records.is_empty())))
     }
 
     fn ledger_of(snapshot: &Snapshot) -> embra_swarm::proto::LedgerInfo {
@@ -1104,6 +1136,7 @@ mod tests {
         let status = machines[2].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
         assert!(status.kept && status.database.contains("the test stopped it"), "its own service says why: {status:?}");
 
+        eventually("the leader wrote its key: its own stream is bound", || own_stream_is_bound(&net, &ders[0], &collection)).await;
         assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
         assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap_err(), "the epoch's end is on its way: its ledger is closed first");
         let refused = machines[0].until("the close is refused", |s| !ledger_of(s).refused.is_empty()).await;
@@ -1111,9 +1144,13 @@ mod tests {
         let line = refused.epoch.unwrap();
         assert!(line.paused && line.end() == Outcome::Unspecified && refused.phase == Phase::Paused as i32);
         // A database that does not answer is asked how it stands at each
-        // look, and is asked to be nothing: what it is is not known.
+        // look, and is asked to be nothing: what it is is not known. This
+        // test stops the database at no chosen place, so the first call
+        // it did not answer may be one of a look under way (the test
+        // below makes it a record's write).
         let asked = net.of(&ders[2], |db| db.asked_while_down.clone());
-        assert!(asked.len() >= 10 && asked.iter().all(|call| *call == "replica" || *call == "collections"), "{asked:?}");
+        assert!(asked.len() >= 10, "asked at each look while the close waited, ten calls at least, and there were {}: {asked:?}", asked.len());
+        assert!(asked_only_how_it_stands(&asked), "{asked:?}");
         assert!(net.of(&ders[0], |db| db.collections[&collection].sealed.is_none()));
 
         net.of(&ders[2], |db| db.down = None);
@@ -1135,6 +1172,76 @@ mod tests {
             machine.until("the epoch ended and its ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
         }
         eventually("every database took the seal", || ders.iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+    }
+
+    /// A database that stops answering in the middle of a look. The call
+    /// that look was at is the first it does not answer, whatever it is,
+    /// and from the next look on the database is asked how it stands and
+    /// nothing else. Twice here.
+    ///
+    /// First at the first record its service writes into it, this
+    /// machine's binding. Held: the write is not tried again while the
+    /// database does not answer; the freeze that the epoch's pause asks
+    /// for meanwhile is not asked of it; once it answers it is frozen
+    /// under the pause; and after the resume every member's database
+    /// holds the record that was under way. The keeper holds no stand at
+    /// this stop (the member tells none of a database it has not seen),
+    /// and the binding comes back because the keeper asks for it again
+    /// (`Said::Unbound`): neither is held here.
+    ///
+    /// Then at the freeze a second pause asks for, a stand the keeper
+    /// keeps when its call is not answered. Held: the freeze is asked for
+    /// at no later look while the database does not answer, and the
+    /// database is frozen once it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_that_stops_in_the_middle_of_a_look_is_asked_how_it_stands_from_the_next_look_on() {
+        use crate::ledger::{collection_of, KIND_BINDING};
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = started_with_ledgers("ledger-down-mid-look", &net).await;
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        net.of(&ders[2], |db| db.stops_at = Some(("insert", "the test stopped it at a write".to_string())));
+        form(&mut machines).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = collection_of(&epoch.id);
+        eventually("the database stopped at the first record written into it", || net.of(&ders[2], |db| db.down.is_some())).await;
+        let bindings = |der: &[u8]| net.of(der, |db| db.collections.get(&collection).map_or(0, |held| held.documents().iter().filter(|document| document["kind"] == KIND_BINDING).count()));
+        assert!(!own_stream_is_bound(&net, &ders[2], &collection), "the record it stopped at is not in it");
+
+        // The leader pauses the epoch's work meanwhile: a paused member's
+        // ledger is frozen, and this one's cannot be asked.
+        eventually("the leader wrote its key: its own stream is bound", || own_stream_is_bound(&net, &ders[0], &collection)).await;
+        machines[0].control(Control::Pause(true)).await.unwrap();
+        eventually("the two databases that answer are frozen under the pause", || ders[..2].iter().all(|der| net.of(der, |db| db.collections.get(&collection).is_some_and(|held| held.frozen.is_some())))).await;
+        eventually("the database that does not answer is asked look after look", || net.of(&ders[2], |db| db.asked_while_down.len() >= 10)).await;
+        let asked = net.of(&ders[2], |db| db.asked_while_down.clone());
+        assert_eq!(asked[0], "insert", "the call the look was at when the database stopped: {asked:?}");
+        assert!(asked_only_how_it_stands(&asked), "from the next look on it is asked how it stands, and nothing else: {asked:?}");
+
+        net.of(&ders[2], |db| db.down = None);
+        eventually("the database that is back is frozen under the pause", || net.of(&ders[2], |db| db.collections[&collection].frozen.is_some())).await;
+
+        // The work goes on. Every member's database comes to hold the
+        // record that was under way, beside the two others' bindings.
+        machines[0].control(Control::Pause(false)).await.unwrap();
+        for der in &ders {
+            eventually("every stream's binding is in every database", || bindings(der) == 3).await;
+        }
+        eventually("the database is open again", || net.of(&ders[2], |db| db.collections[&collection].frozen.is_none())).await;
+
+        // The second time it stops at the call that makes it something:
+        // the freeze of a second pause.
+        net.of(&ders[2], |db| {
+            db.asked_while_down.clear();
+            db.stops_at = Some(("freeze", "the test stopped it at the freeze".to_string()));
+        });
+        machines[0].control(Control::Pause(true)).await.unwrap();
+        eventually("the database stopped at the freeze the pause asks for", || net.of(&ders[2], |db| db.down.is_some())).await;
+        eventually("the database that does not answer is asked look after look", || net.of(&ders[2], |db| db.asked_while_down.len() >= 10)).await;
+        let asked = net.of(&ders[2], |db| db.asked_while_down.clone());
+        assert_eq!(asked[0], "freeze", "the call the look was at when the database stopped: {asked:?}");
+        assert!(asked_only_how_it_stands(&asked), "the freeze is asked for at no later look: {asked:?}");
+        net.of(&ders[2], |db| db.down = None);
+        eventually("the database that is back is frozen under the second pause", || net.of(&ders[2], |db| db.collections[&collection].frozen.is_some())).await;
     }
 
     /// A service that keeps no ledger says so, and ends its epoch as
