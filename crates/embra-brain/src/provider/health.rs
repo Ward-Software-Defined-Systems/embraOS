@@ -19,8 +19,9 @@
 //! On Ollama the probe also reads the context window the model is loaded
 //! with (`/api/ps`, [`ContextWindow`]): on a GGUF build Ollama drops a
 //! session's oldest messages to fit it and reports no error, so a window below
-//! [`CONTEXT_FLOOR_TOKENS`] is announced once, and its fix once. An MLX
-//! build's window is the model's own maximum, which `/api/show` names.
+//! [`CONTEXT_FLOOR_TOKENS`] is announced once, and its fix once. The
+//! window of an MLX build, and of a cloud model, is the model's own
+//! maximum, which `/api/show` names.
 //!
 //! On a native model's server (experimental) the list is read the same
 //! way. While the server reads the model's file it answers 503: the
@@ -93,7 +94,8 @@ pub struct ProviderProbe {
     pub error: Option<String>,
     /// The model's context window. On Ollama it is read from `/api/ps`
     /// (an MLX build's from `/api/show` as well) while the model is loaded
-    /// and kept while it is not ([`carry_context_window`]); on a native model's server, from
+    /// and kept while it is not ([`carry_context_window`]), and a cloud
+    /// model's from `/api/show` alone; on a native model's server, from
     /// `/props` at every probe that finds the model; on LM Studio, from its
     /// own list of models while the model is loaded; on Anthropic and
     /// Gemini, from the model's entry in the provider's models API. Absent
@@ -123,7 +125,8 @@ pub enum ContextWindow {
     /// `/api/show` names it (`model_info`, `<architecture>.context_length`);
     /// absent where the server did not say it. `ShowAnswer` says where the
     /// figure comes from and how it stands to the length Ollama's MLX
-    /// runner refuses a prompt at.
+    /// runner refuses a prompt at. A cloud model's window is its own
+    /// maximum too ([`read_cloud_window`]), and always comes with it.
     ModelMaximum {
         #[serde(skip_serializing_if = "Option::is_none")]
         tokens: Option<u64>,
@@ -151,8 +154,9 @@ impl ContextWindow {
     /// The window in tokens, where the server or the provider's API gave a
     /// figure: what a session's last request is measured against
     /// (`provider::context`), for an MLX build after a window its server
-    /// stated. An MLX build's is the model's maximum, which `/api/ps` does
-    /// not say and `/api/show` does, and an unreported one has none.
+    /// stated. An MLX build's and a cloud model's is the model's maximum,
+    /// which `/api/ps` does not say and `/api/show` does, and an unreported
+    /// one has none.
     pub fn tokens(&self) -> Option<u64> {
         match self {
             ContextWindow::Window { tokens, .. } | ContextWindow::Loaded { tokens, .. } | ContextWindow::ModelsOwn { tokens, .. } => Some(*tokens),
@@ -348,7 +352,7 @@ fn window_state(probe: &ProviderProbe) -> (&str, Option<u64>) {
 
 /// Publish a probe result for `latest()` readers. A window it read for its
 /// model is the word on that model's window from here on
-/// (`context::window_read`), but for an MLX build's maximum
+/// (`context::window_read`), but for a maximum its metadata names
 /// ([`retires_a_stated_window`]), and a window in another state than the
 /// probe before left it lets the next completed call ask for a probe again.
 pub fn record(probe: ProviderProbe) {
@@ -366,8 +370,9 @@ pub fn record(probe: ProviderProbe) {
 /// Whether a window a probe read is the word on its model's window from
 /// here on, before one the server stated when it refused a request: a
 /// figure a server reported of a model it loaded, or a provider's API of
-/// its model. Not an MLX build's maximum, which is read from the model's
-/// metadata: there the server's own refusal stands before it.
+/// its model. Not the maximum of an MLX build or a cloud model, which is
+/// read from the model's metadata: there the server's own refusal stands
+/// before it.
 fn retires_a_stated_window(window: &ContextWindow) -> bool {
     window.tokens().is_some() && !window.is_the_models_own_by_its_metadata()
 }
@@ -544,8 +549,8 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
                 ));
             } else {
                 out.context_window = match preset {
-                    OpenAiCompatPreset::Ollama if !is_cloud_model(&t.model) => read_context_window(t).await,
-                    OpenAiCompatPreset::Ollama => None,
+                    OpenAiCompatPreset::Ollama if is_cloud_model(&t.model) => read_cloud_window(t).await,
+                    OpenAiCompatPreset::Ollama => read_context_window(t).await,
                     OpenAiCompatPreset::LmStudio => read_lm_studio_window(t).await,
                     OpenAiCompatPreset::Native => read_native_window(t).await,
                 };
@@ -675,7 +680,8 @@ async fn read_native_window(t: &ProbeTarget) -> Option<ContextWindow> {
 }
 
 /// Ollama's cloud models (`:cloud`, `:<tag>-cloud`) run on ollama.com and
-/// are never loaded locally, so `/api/ps` has nothing to say about them.
+/// are never loaded locally, so `/api/ps` has nothing to say about them:
+/// `/api/show` does ([`read_cloud_window`]).
 fn is_cloud_model(id: &str) -> bool {
     id.rsplit_once(':')
         .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
@@ -776,8 +782,18 @@ fn models_maximum(info: &serde_json::Map<String, serde_json::Value>) -> Option<u
     info.get(&format!("{architecture}.context_length"))?.as_u64().filter(|tokens| *tokens > 0)
 }
 
-/// The maximum of an MLX build, asked of `/api/show` as the window is
-/// asked of `/api/ps`. `None` where the server does not say it: an Ollama
+/// The window of a cloud model. Ollama's documentation says that cloud
+/// models are set to their maximum context length by default ("Context
+/// length", docs.ollama.com), and `/api/show` names that maximum. No
+/// reading where the server does not say it.
+async fn read_cloud_window(t: &ProbeTarget) -> Option<ContextWindow> {
+    let tokens = read_models_maximum(t).await?;
+    Some(ContextWindow::ModelMaximum { tokens: Some(tokens), seen_at: Utc::now() })
+}
+
+/// The maximum of an MLX build or a cloud model, asked of `/api/show` as a
+/// loaded window is asked of `/api/ps`. `None` where the server does not
+/// say it: an Ollama
 /// that does not serve the route, a gateway in front that does not pass
 /// it, an answer without the field, or one that did not come in time
 /// (`carry_context_window` then keeps the maximum read before).
@@ -1890,6 +1906,44 @@ mod tests {
         assert_eq!(shown().await.len(), before);
     }
 
+    /// A cloud model through Ollama runs on ollama.com with its own maximum,
+    /// which `/api/show` names and `/api/ps`, the list of what is loaded on
+    /// the machine, never does: the probe asks the one and not the other. A
+    /// server that does not say it leaves no reading, and the figure read
+    /// before stands.
+    #[tokio::test]
+    async fn a_cloud_models_window_is_its_own_maximum_as_show_names_it() {
+        use wiremock::matchers::body_json;
+        let ids = ["glm-5.4:cloud", "deepseek-v4.1-flash:1214-cloud", "m:cloud"];
+        let server = ollama_server(&ids, ResponseTemplate::new(200).set_body_json(serde_json::json!({"models": []}))).await;
+        // As Ollama 0.40.25 answers for the two: an architecture's name, and an empty one.
+        let show = |architecture: &str, tokens: u64| {
+            let mut info = serde_json::Map::new();
+            info.insert("general.architecture".into(), serde_json::json!(architecture));
+            info.insert(format!("{architecture}.context_length"), serde_json::json!(tokens));
+            info.insert(format!("{architecture}.embedding_length"), serde_json::json!(4096));
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"details": {"format": "", "family": architecture}, "model_info": info}))
+        };
+        for (model, answer) in [("glm-5.4:cloud", show("", 1_048_576)), ("deepseek-v4.1-flash:1214-cloud", show("deepseek_v41", 524_288))] {
+            Mock::given(method("POST")).and(path("/api/show")).and(body_json(serde_json::json!({"model": model}))).respond_with(answer).mount(&server).await;
+        }
+        let uri = server.uri();
+        for (model, tokens) in [("glm-5.4:cloud", 1_048_576), ("deepseek-v4.1-flash:1214-cloud", 524_288)] {
+            let p = probe(Some(&target(ProviderKind::Ollama, model, &uri))).await;
+            assert!(p.healthy() && p.error.is_none(), "{p:?}");
+            assert_eq!(p.context_window.as_ref().and_then(ContextWindow::tokens), Some(tokens), "{model}: {p:?}");
+            assert_eq!(p.context_window.as_ref().map(ContextWindow::summary), Some(format!("context window {tokens} tokens, the model's maximum")), "{model}");
+        }
+        // A server that says nothing of the model: no reading, and the one before is kept.
+        let mut unsaid = probe(Some(&target(ProviderKind::Ollama, "m:cloud", &uri))).await;
+        assert!(unsaid.healthy() && unsaid.context_window.is_none(), "{unsaid:?}");
+        let mut before = unsaid.clone();
+        before.context_window = Some(ContextWindow::ModelMaximum { tokens: Some(262_144), seen_at: Utc::now() });
+        carry_context_window(Some(&before), &mut unsaid);
+        assert_eq!(unsaid.context_window.as_ref().and_then(ContextWindow::tokens), Some(262_144));
+        assert!(ps_requests(&server).await.is_empty(), "what is loaded on the machine says nothing of a cloud model");
+    }
+
     /// What `/api/show` says of a model, read for its own context length.
     #[test]
     fn the_models_maximum_is_the_context_length_of_its_architecture() {
@@ -1900,6 +1954,8 @@ mod tests {
         // The architecture's own, where another key ends the same way.
         assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a", "a.context_length": 8192, "vision.context_length": 577}))), Some(8192));
         // No architecture named, or another than the key's: another component's figure is not the model's.
+        // A cloud model whose architecture Ollama leaves empty: the key's prefix is as empty.
+        assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "", ".context_length": 1_048_576, "vision.context_length": 577}))), Some(1_048_576));
         assert_eq!(models_maximum(&info(serde_json::json!({"b.context_length": 4096}))), None);
         assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": "a", "b.context_length": 4096}))), None);
         assert_eq!(models_maximum(&info(serde_json::json!({"general.architecture": 7, "7.context_length": 4096}))), None);

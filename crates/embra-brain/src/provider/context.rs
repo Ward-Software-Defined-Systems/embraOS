@@ -171,10 +171,10 @@ pub fn note_refusal(session: &str, model: &str, said: &str) -> Option<Refused> {
 /// A probe read `model`'s window: what its server stated in a refusal is
 /// no longer the word on it. A stated window stands in where no probe
 /// reads one, and a model loaded with another window since would be
-/// measured against the one it was refused at. Not called for an MLX
-/// build's maximum, which is the model's metadata as its server gives it
-/// and not a window a server loaded the model with: there the stated
-/// window stays and stands first ([`fullness`]).
+/// measured against the one it was refused at. Not called for the maximum
+/// of an MLX build or a cloud model, which is the model's metadata as its
+/// server gives it and not a window a server loaded the model with: there
+/// the stated window stays and stands first ([`fullness`]).
 pub fn window_read(model: &str) {
     kept().stated.remove(model);
 }
@@ -341,9 +341,9 @@ impl Fullness {
 /// The fullness of `session` under the model that leads now, as the
 /// provider's last probe names it: the reading that model made of the
 /// session, and that model's window, the one the probe read for it or
-/// else the one its server stated in a refusal; for an MLX build on Ollama
-/// the stated one first, and else the model's own maximum, which the
-/// probe read from its metadata. A reading another model
+/// else the one its server stated in a refusal; for an MLX build or a cloud
+/// model on Ollama the stated one first, and else the model's own maximum,
+/// which the probe read from its metadata. A reading another model
 /// made is no measure of this one's window, and none is given until this
 /// model has read a request of the session. Before the first probe the
 /// model that read the session last is taken to lead.
@@ -363,8 +363,9 @@ fn own(reading: Reading, probe: Option<&ProviderProbe>) -> Fullness {
 /// that is a probe of this model, or the one its server stated.
 fn window_of(model: &str, probe: Option<&ProviderProbe>) -> Option<u64> {
     match probe.filter(|probe| probe.configured && probe.model == model).and_then(|probe| probe.context_window.as_ref()) {
-        // An MLX build's maximum is read from the model's metadata: what its
-        // server stated when it refused a request stands before it.
+        // The maximum of an MLX build or a cloud model is read from the
+        // model's metadata: what its server stated when it refused a
+        // request stands before it.
         Some(own) if own.is_the_models_own_by_its_metadata() => stated_window(model).or(own.tokens()),
         read => read.and_then(|window| window.tokens()).or_else(|| stated_window(model)),
     }

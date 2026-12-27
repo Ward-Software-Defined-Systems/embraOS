@@ -42,7 +42,7 @@ A change is saved to `SystemConfig.provider_gateway` (serde-additive; an instanc
 | Anthropic | `/anthropic` | `POST /v1/messages` (every turn, the learning turns, the replicant check); `GET /v1/models/<id>` (the probe); `GET /v1/models` (the key check of `/provider --setup anthropic`) |
 | Gemini | `/gemini` | `POST /v1beta/models/<id>:streamGenerateContent?alt=sse`; `GET /v1beta/models/<id>` (the probe); `GET /v1beta/models` (the key check); `POST /v1beta/interactions` (`image_generate`) |
 | OpenAI | `/openai` | `POST /v1/responses` (every turn, the learning turns, the replicant check); `GET /v1/models/<id>` (the probe); `GET /v1/models` (the key check of `/provider --setup openai`) |
-| Ollama | `/ollama` | `POST /v1/chat/completions`; `GET /v1/models` (`/model` and the probe); `GET /api/ps` (the probe's context-window reading); `POST /api/show` (the probe's reading of an MLX build's own maximum) |
+| Ollama | `/ollama` | `POST /v1/chat/completions`; `GET /v1/models` (`/model` and the probe); `GET /api/ps` (the probe's context-window reading); `POST /api/show` (the probe's reading of the maximum of an MLX build or a cloud model) |
 | LM Studio | `/lmstudio` | `POST /v1/chat/completions`; `GET /v1/models` (`/model` and the probe); `GET /api/v0/models` (the probe's reading of the window a model is loaded with) |
 | Higgsfield (`image_generate`) | `/higgsfield` | `POST /<model id>` (the request); `GET` of the request's status and `POST` of its cancel; `POST /files/generate-upload-url` (the slot of a reference image); and before each call the gateway's own `GET /v1/models`, without a key |
 
@@ -62,4 +62,4 @@ Direct, whatever `/local-ai-gateway` says: the Guardian tools (`web_search`, `ht
 - **A native model is not routed.** A model that runs on the embraOS machine itself (experimental, [NATIVE-MODELS.md](NATIVE-MODELS.md)) is reached on the machine's loopback whether the gateway is on or off: its requests never leave the machine, so the gateway records and scans none of them.
 - **The gateway's own limits apply.** Requests are buffered in full with a 64 MiB cap (413 above it); open streams are cut five seconds into a gateway shutdown; the unified listener's `default_backend` never sees a request from embraOS, because every one carries a prefix.
 
-*Last updated: 2026-12-26.*
+*Last updated: 2026-12-27.*
