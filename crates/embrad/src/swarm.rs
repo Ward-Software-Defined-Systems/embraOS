@@ -779,7 +779,8 @@ impl Keeper {
             Err(_) => (Stdio::null(), Stdio::null()),
         };
         let mut command = swarm_program(&self.paths.ledger.program, self.paths.id);
-        command.args(ledger_args(ledger, replication_bind())).stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
+        // No colour codes in its log, which is a file.
+        command.env("NO_COLOR", "1").args(ledger_args(ledger, replication_bind())).stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
         match command.spawn() {
             Ok(child) => {
                 info!("swarm: started the ledger's database, {} (pid {})", ledger.program.display(), child.id().map_or_else(|| "unknown".to_string(), |pid| pid.to_string()));
@@ -861,6 +862,10 @@ mod tests {
         // The ledger's database is started through the same place, as the
         // same user.
         assert_eq!(code.matches("swarm_program(&self.paths.ledger.program, self.paths.id)").count(), 1);
+        // One variable is set, for the database: its log is a file, and
+        // the program writes colour codes unless it is told not to.
+        assert_eq!(code.matches(".env(").count(), 1);
+        assert!(code.contains("command.env(\"NO_COLOR\", \"1\").args(ledger_args("), "the ledger's database writes no colour codes");
         assert_eq!(code.matches("swarm_program(").count(), 3, "the place itself, the service and the ledger's database");
         // On the OS embrad is root, and the id is the service's own.
         assert!(code.contains("\n            id: service_id(),\n"), "the OS's paths take the id from service_id");

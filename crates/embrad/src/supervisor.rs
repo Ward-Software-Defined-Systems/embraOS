@@ -331,7 +331,10 @@ impl Supervisor {
             "--bind".to_string(), "127.0.0.1".to_string(),
             "--port".to_string(), "8090".to_string(),
             "--data-dir".to_string(), DATABASE_DIR.to_string(),
-            "--log-file".to_string(), "/embra/ephemeral/wardsondb.log".to_string(),
+            // Its log is its stream, as every service's: the file sink
+            // beside it is written nowhere. Both went to one file, and the
+            // stream wrote over what the sink had appended.
+            "--log-file".to_string(), "/dev/null".to_string(),
             "--tls".to_string(),
             "--tls-cert".to_string(), embra_common::tls::DATABASE_CERT.to_string(),
             "--tls-key".to_string(), embra_common::tls::DATABASE_CERT_KEY.to_string(),
@@ -349,7 +352,9 @@ impl Supervisor {
             name: "wardsondb".to_string(),
             binary: "/usr/bin/wardsondb".to_string(),
             args: wardsondb_args,
-            env: vec![],
+            // No colour codes in its log. The database alone is told so: the
+            // consoles' colours hang on the same variable.
+            env: vec![("NO_COLOR".to_string(), "1".to_string())],
             health_check: HealthCheck::Database {
                 address: embra_common::tls::DATABASE_ADDRESS,
                 timeout: Duration::from_secs(30),
@@ -2067,10 +2072,11 @@ pub(crate) fn service_log(path: &Path) -> std::io::Result<std::fs::File> {
 /// removed and never opened: neither a log that could not be kept, nor a
 /// name another program left there, a link among them, which a create
 /// that opens what it finds wrote the log through. The logs are on the
-/// ephemeral tmpfs, made by this boot's embrad alone.
+/// ephemeral tmpfs, made by this boot's embrad alone. It is written at its
+/// end, whoever else writes to it or cuts it back.
 pub(crate) fn new_log(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let make = || std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path);
+    let make = || std::fs::OpenOptions::new().append(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path);
     match make() {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             std::fs::remove_file(path)?;
@@ -3481,6 +3487,27 @@ mod launch_argument_tests {
         assert_eq!(port[1], "8090");
     }
 
+    /// The database's log has one writer, the stream embrad hands it. The
+    /// second sink the program has, a file, was given the same file: the
+    /// stream wrote over what the sink had appended. The stream carries
+    /// colour codes unless the environment says otherwise, and that is said
+    /// to the database alone: the consoles' colours hang on the same
+    /// variable.
+    #[test]
+    fn the_databases_log_has_one_writer_and_no_colour_codes() {
+        for line in ["", "embra.dbverbose=1", "embra.tui=1", "embra.web=1"] {
+            let mut supervisor = Supervisor::with_cmdline(Cmdline::parse(line));
+            supervisor.register_services_with(false, false, Path::new("/nonexistent/embrad-test/drm"));
+            let args = supervisor.service_args("wardsondb").expect("the database is registered");
+            let sink = args.windows(2).find(|w| w[0] == "--log-file").expect("--log-file is passed");
+            assert_eq!(sink[1], "/dev/null", "{line}");
+            for service in &supervisor.services {
+                let plain = service.def.env.iter().any(|(name, value)| name == "NO_COLOR" && value == "1");
+                assert_eq!(plain, service.def.name == "wardsondb", "{line}: {}", service.def.name);
+            }
+        }
+    }
+
     /// The certificate-minting service listens to the machine alone as
     /// well: every client dials loopback (the round-2 verification of
     /// 2026-10-31, GitHub #10).
@@ -4457,6 +4484,28 @@ mod display_console_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// No program of the OS writes colour codes into its log, which is a
+    /// file: `system_logs` matches the raw lines, so a filter on a field
+    /// and its value found nothing in a coloured one, a code runs into the
+    /// word behind it, and a third of what a member read of such a log was
+    /// codes. The databases are the fork's and are told by their
+    /// environment.
+    #[test]
+    fn no_program_of_the_os_writes_colour_codes_into_its_log() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut read = Vec::new();
+        for entry in std::fs::read_dir(crates).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(code) = std::fs::read_to_string(entry.path().join("src/main.rs")) else { continue };
+            let Some(at) = code.find("tracing_subscriber::fmt").filter(|_| name != "wardsondb") else { continue };
+            let made = code[at..].split(".init()").next().unwrap_or_default();
+            assert!(made.contains(".with_ansi(false)"), "{name}: {made}");
+            read.push(name);
+        }
+        read.sort();
+        assert_eq!(read, ["embra-apid", "embra-brain", "embra-console", "embra-swarmd", "embra-trustd", "embra-web", "embrad"]);
+    }
+
     /// A service that is started again keeps the log of the run before it,
     /// one run back, and starts its own from nothing.
     #[test]
@@ -4479,6 +4528,13 @@ mod display_console_tests {
         drop(service_log(&log).unwrap());
         assert_eq!(std::fs::read(&prev).unwrap(), b"the second run\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // A log is written at its end: one that was cut back under the
+        // service goes on after what is kept, with no hole before it.
+        let mut running = service_log(&log).unwrap();
+        running.write_all(b"written before the cut\n").unwrap();
+        std::fs::write(&log, "what is kept\n").unwrap();
+        running.write_all(b"written after it\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "what is kept\nwritten after it\n");
         // A directory that is not there fails as before, at the create.
         assert!(service_log(&dir.join("absent/embra-web.log")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

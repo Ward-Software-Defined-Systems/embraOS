@@ -67,9 +67,11 @@ fn init_tracing() {
     let spec = std::env::var("EMBRA_LOG").unwrap_or_default();
     let (targets, applied) = log_filter_from(&spec);
     // A layer's default leaves the subscriber's own eprintln! complaint off
-    // (the builder's turns it on); said here so it stays off.
+    // (the builder's turns it on); said here so it stays off. No colour
+    // codes: the log is a file, `system_logs` matches its raw lines, and a
+    // code runs into the word behind it.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().log_internal_errors(false).with_filter(targets))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).log_internal_errors(false).with_filter(targets))
         .init();
     // The one line that says which filter took and where it came from: the
     // operator's check after `embra.loglevel=` on the kernel line (embrad

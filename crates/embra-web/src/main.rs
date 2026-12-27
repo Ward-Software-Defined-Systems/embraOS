@@ -71,6 +71,8 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "embra_web=info".into()),
         )
+        // The log is a file: no colour codes in its lines.
+        .with_ansi(false)
         // Never the subscriber's own eprintln! complaint: a panic when the log
         // file refuses a write.
         .log_internal_errors(false)
