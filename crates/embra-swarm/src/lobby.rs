@@ -1783,8 +1783,8 @@ mod tests {
         assert_eq!(declined(None, &long).rationale, format!("Its operator declined: {}….", "x".repeat(DECLINE_WORDS_MAX)), "a cut is marked");
     }
 
-    /// A note that the soul could not be asked is the page's, for while
-    /// the operator decides. Its reason is not the soul's, and can be words
+    /// A note that the soul could not be asked, or was not, is the page's,
+    /// for while the operator decides. Its reason is not the soul's, and can be words
     /// that are not the OS's either: a model server's error, part of a
     /// reply that was no verdict. An operator's decline was sealed with it,
     /// and so the inviting machine read it, and every member once the
@@ -1795,6 +1795,7 @@ mod tests {
     fn no_answer_is_sealed_with_why_the_soul_could_not_be_asked() {
         let why = "the judgment could not be completed (provider error: HTTP 500: the judge at 192.0.2.7 is away)";
         let not_had = Clearance { verdict: Verdict::NotHad as i32, rationale: why.into(), soul_lines: Vec::new(), judge: String::new(), judged_wall_ms: WALL + 2 };
+        let not_asked = Clearance { verdict: Verdict::NotAsked as i32, ..not_had.clone() };
         let unspecified = Clearance { rationale: why.into(), ..Default::default() };
         let unknown = Clearance { verdict: 99, rationale: why.into(), ..Default::default() };
         // A native model that was asked gave no verdict: an answer on that is the operator's to give, and the note's reason is no soul's word.
@@ -1810,7 +1811,7 @@ mod tests {
         };
 
         // The operator declines: what the inviting machine is sent, whatever note that is no judgment was kept.
-        for noted in [&not_had, &unspecified, &unknown, &gave_none] {
+        for noted in [&not_had, &not_asked, &unspecified, &unknown, &gave_none] {
             let mut room = invited(noted);
             room.with(1, |lobby, _, _, outs| lobby.void(WALL + 5, "not this week", outs)).unwrap();
             let row = room.row(0, 1);
@@ -1823,11 +1824,11 @@ mod tests {
             );
         }
 
-        // The one place that seals an answer takes none of the three, for an acceptance or for a decline, at an
+        // The one place that seals an answer takes none of the four, for an acceptance or for a decline, at an
         // invited instance (1) and at the one that forms (0): nothing is written for a link or kept.
         let mut room = invited(&not_had);
         for machine in [1, 0] {
-            for handed in [&not_had, &unspecified, &unknown] {
+            for handed in [&not_had, &not_asked, &unspecified, &unknown] {
                 for accept in [true, false] {
                     let (refused, sent) = room.with(machine, |lobby, _, _, outs| {
                         let before = outs.len();

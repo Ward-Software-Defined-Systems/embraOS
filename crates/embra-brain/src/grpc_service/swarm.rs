@@ -169,6 +169,9 @@ impl Desk<'_> {
         let Some((before, charter)) = self.charter_before() else {
             return Reply::refusal("Not run: /swarm accept. No charter is before this instance yet: the machines of the epoch are still being called and paired. /swarm shows where each stands.");
         };
+        if self.hub.is_before(&before.charter) == Some(false) {
+            return Reply::refusal("Not run: /swarm accept. This instance answered the charter already: /swarm shows where it stands.");
+        }
         self.hub.word_on(charter.sender());
         let Some(checked) = self.hub.clearance(&charter.sha256) else {
             self.hub.judge(before);
@@ -1385,12 +1388,15 @@ impl Runner {
     /// word. The judgment is a model call like a turn's: it waits in line
     /// at the turn gate, is marked as running so that a stop reaches it,
     /// and is shown on every console while it runs. A judgment that was
-    /// stopped or could not be had decides nothing, and one whose charter
-    /// left while it ran is ended.
+    /// stopped or could not be had decides nothing, and takes nothing from
+    /// what came of asking before (`clearance::stands`); one whose charter
+    /// left or was answered while it ran is ended.
     ///
     /// Another machine's charter is judged by itself once, and that
     /// machine's next on the operator's word (`Hub::waits_for_a_word`): it
     /// is shown as waiting, and no model is asked and no turn held for it.
+    /// A charter the soul was asked about already waits for no word more:
+    /// the operator's is what brought it here again.
     async fn clear(&mut self, before: wire::CharterBefore) {
         let hub = self.mover.hub.clone();
         let charter = match crate::swarm::charter::CharterView::read(&before.charter) {
@@ -1401,17 +1407,18 @@ impl Runner {
             }
         };
         // Judged already: `/swarm accept` was typed while the judgment ran.
-        if matches!(hub.clearance(&charter.sha256), Some(Checked::Judged { .. })) {
+        let asked_before = hub.clearance(&charter.sha256);
+        if matches!(asked_before, Some(Checked::Judged { .. })) {
             return;
         }
         let still_before = || hub.is_before(&before.charter) == Some(true);
-        if !before.leads && hub.waits_for_a_word(charter.sender()) {
+        if !before.leads && asked_before.is_none() && hub.waits_for_a_word(charter.sender()) {
             if still_before() {
                 info!(target: "swarm", epoch = %charter.epoch, "a charter waits for the operator's word: the soul was asked about one of that machine's before");
                 if hub.tell_it_waits(charter.sender()) {
                     self.mover.bus.notice(SystemMessageType::Info, clearance::waits(&charter));
                 }
-                self.tell_of_the_charter(wire::control_request::Control::Note(clearance::not_asked(now_ms()))).await;
+                let _ = self.tell_of_the_charter(wire::control_request::Control::Note(clearance::not_asked(now_ms()))).await;
             }
             return;
         }
@@ -1423,13 +1430,18 @@ impl Runner {
         if !before.leads {
             hub.asked_by_itself(charter.sender());
         }
+        // The page showed that the soul was not asked, or could not be: it
+        // is asked now, which a page reads off a verdict that is none.
+        if hub.shows_a_judgment(before.leads) {
+            let _ = self.tell_of_the_charter(wire::control_request::Control::Note(wire::Clearance::default())).await;
+        }
         let stop = self.ctx.turns.stop.subscribe();
         let (in_turn_guard, mut stop_check) = super::begin_turn(&self.ctx.in_turn, &stop, "swarm");
         let (tx, mut frames) = mpsc::channel::<Result<ConversationResponse, Status>>(16);
         let reader = tokio::spawn(async move { while frames.recv().await.is_some() {} });
         let tee = self.ctx.mirror.open_for_all(&tx, &clearance::row(&charter));
         super::slash::send_thinking(tee.sender(), true, "soul clearance").await;
-        // `None`: the charter left while the soul was asked.
+        // `None`: the charter left, or was answered, while the soul was asked.
         let checked = match crate::config::load_config(&self.mover.db).await {
             Err(why) => Some(Checked::Failed(format!("the stored configuration could not be read ({why})"))),
             Ok(cfg) => match clearance::judge_for(&cfg) {
@@ -1468,7 +1480,7 @@ impl Runner {
             Some(checked) => {
                 let kind = if still_before && matches!(checked, Checked::Judged { verdict: clearance::Verdict::Allow, .. }) { SystemMessageType::Info } else { SystemMessageType::Warning };
                 let gone = if still_before { String::new() } else { format!(" {}", clearance::NO_LONGER_BEFORE) };
-                (kind, format!("{}{gone}", clearance::said(checked, &charter, before.leads)))
+                (kind, format!("{}{gone}", clearance::said(checked, asked_before.as_ref(), &charter, before.leads)))
             }
         };
         say(tee.sender(), kind, text).await;
@@ -1478,6 +1490,7 @@ impl Runner {
         let _ = reader.await;
         info!(target: "swarm", epoch = %charter.epoch, leads = before.leads, still_before, judgment = ?checked, "the soul was asked about a charter");
         let Some(checked) = checked.filter(|_| still_before) else { return };
+        let checked = clearance::stands(asked_before, checked);
         hub.set_clearance(charter.sha256.clone(), checked.clone());
 
         let now = now_ms();
@@ -1489,18 +1502,31 @@ impl Runner {
             // be had among them.
             _ => wire::control_request::Control::Note(checked.noted(now)),
         };
-        self.tell_of_the_charter(control).await;
+        let answers = matches!(control, wire::control_request::Control::Answer(_));
+        // The consoles were told what follows from the judgment, and are
+        // told where it does not: a note is the page's, an answer theirs.
+        if let Err(why) = self.tell_of_the_charter(control).await
+            && answers
+        {
+            self.mover.bus.notice(SystemMessageType::Warning, clearance::not_taken(&charter, &why));
+        }
     }
 
     /// Tells the service this instance's word on the charter before it: an
-    /// answer, or a note for the page.
-    async fn tell_of_the_charter(&self, control: wire::control_request::Control) {
-        let Some(link) = self.mover.hub.link() else { return };
-        match link.control(wire::ControlRequest { control: Some(control) }).await {
-            Ok(reply) if reply.ok => {}
-            Ok(reply) => warn!("swarm: the service did not take the soul's judgment of the charter: {}", reply.message),
-            Err(why) => warn!("swarm: the soul's judgment of the charter did not reach the service: {why}"),
+    /// answer, or a note for the page. The error is why it was not taken.
+    async fn tell_of_the_charter(&self, control: wire::control_request::Control) -> Result<(), String> {
+        let done = match self.mover.hub.link() {
+            None => Err("the swarm service does not answer".to_string()),
+            Some(link) => match link.control(wire::ControlRequest { control: Some(control) }).await {
+                Ok(reply) if reply.ok => Ok(()),
+                Ok(reply) => Err(reply.message),
+                Err(why) => Err(why),
+            },
+        };
+        if let Err(why) = &done {
+            warn!("swarm: the service did not take the soul's judgment of the charter: {why}");
         }
+        done
     }
 
     /// One look: asks the soul about a charter that waits for it, or runs
@@ -1635,7 +1661,10 @@ impl Runner {
         let (size, share) = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map_or((None, None), |swarm| (swarm.roll, swarm.roll_auto));
         let record = match (size, share) {
             (None, None) => None,
-            _ => self.mover.sessions.read().await.store().get_meta(&seat.session).await.ok().flatten(),
+            _ => {
+                let store = self.mover.sessions.read().await.store();
+                store.get_meta(&seat.session).await.ok().flatten()
+            }
         };
         let reached = match size_reached(record.as_ref(), size) {
             Some(size) => Some((Rolled::Size(size), "at its size")),
@@ -5813,6 +5842,17 @@ mod tests {
         .encode_to_vec()
     }
 
+    /// What the service lists while a charter waits for this instance's
+    /// answer (`Node::can`): `accept` goes with the answer.
+    fn to_answer() -> Vec<String> {
+        vec!["decline".into(), "accept".into()]
+    }
+
+    /// The service took this instance's answer to the charter before it.
+    fn took_the_answer(seq: u64) -> wire::BrainDown {
+        event(seq, wire::watch_event::Change::Can(wire::CanList { can: Vec::new() }))
+    }
+
     /// A brain with that charter before it: invited as boreas (`me` 1), or
     /// forming the epoch as atlas (`me` 0). Its soul is sealed, and its
     /// judge is the scripted model unless `more` says otherwise.
@@ -5838,6 +5878,7 @@ mod tests {
                 phase: phase as i32,
                 this: Some(wire::ThisMachine { id: machine.clone(), name: ["atlas", "boreas", "cirrus"][me as usize].into(), ..Default::default() }),
                 charter: charter_bytes(),
+                can: to_answer(),
                 ..Default::default()
             })),
         });
@@ -5953,6 +5994,7 @@ mod tests {
                     phase: wire::Phase::Invited as i32,
                     this: Some(wire::ThisMachine { id: vec![20; 32], name: "boreas".into(), ..Default::default() }),
                     charter: other.clone(),
+                    can: to_answer(),
                     ..Default::default()
                 })),
             });
@@ -5962,7 +6004,7 @@ mod tests {
         assert_eq!(next, Next::Again);
         assert_eq!(controls(&brain), Vec::<String>::new(), "the service is told nothing of a charter no soul read");
         let shown = console.through("end:").await;
-        let ended = "info:This instance's soul was being asked about the charter of epoch \"survey\" (3f9a1c2e77b0), which atlas leads. That charter is no longer before this instance: the judgment was ended, and nothing is answered.";
+        let ended = "info:This instance's soul was being asked about the charter of epoch \"survey\" (3f9a1c2e77b0), which atlas leads. That charter waits for no answer here any more: the judgment was ended, and nothing is answered with it.";
         assert!(shown.iter().any(|frame| frame == ended), "{shown:?}");
         assert!(brain.mover.gate.held_by().is_none());
 
@@ -5989,7 +6031,7 @@ mod tests {
             assert_eq!(brain.runner().step().await, Next::Again);
             assert_eq!(controls(&brain), Vec::<String>::new(), "{word}");
             let shown = console.through("end:").await;
-            assert!(shown.iter().any(|frame| frame.starts_with("warning:") && frame.ends_with("That charter is no longer before this instance: the judgment answers for nothing.")), "{word}: {shown:?}");
+            assert!(shown.iter().any(|frame| frame.starts_with("warning:") && frame.ends_with(clearance::NO_LONGER_BEFORE)), "{word}: {shown:?}");
         }
     }
 
@@ -6028,6 +6070,154 @@ mod tests {
         }
     }
 
+    /// A native model was asked about the charter before this instance and
+    /// gave no usable verdict.
+    fn none_was_given(brain: &Brain, before: &wire::CharterBefore) {
+        let sha256 = crate::swarm::charter::CharterView::read(&before.charter).unwrap().sha256;
+        brain.hub.set_clearance(sha256, Checked::NoVerdict { judge: "Native (experimental) · qwen3.8-27b".into(), why: "the reply is no verdict".into() });
+    }
+
+    /// `/swarm accept unjudged` is the answer to the charter, and a
+    /// judgment that is asked for again meanwhile ends with it. It went on
+    /// (a review of 2026-12-27): it held the consoles for a model call
+    /// nobody waited for, and a refusal of its own was then said as if it
+    /// had declined the invitation, which the service had joined.
+    #[tokio::test]
+    async fn a_judgment_that_runs_again_ends_with_the_operators_unjudged_word() {
+        let (brain, model, before) = before_a_charter(1, json!({})).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        none_was_given(&brain, &before);
+        assert!(brain.swarm("accept").await.text.contains("It is asked again now."));
+        let (asked, (typed, waits)) = (Arc::new(tokio::sync::Notify::new()), std::sync::mpsc::channel::<()>());
+        let came = asked.clone();
+        model.script.then_after(
+            move || {
+                came.notify_one();
+                let _ = waits.recv();
+            },
+            judges("refuse", "it would take direction from another instance"),
+        );
+        let types = async {
+            asked.notified().await;
+            let joined = brain.swarm("accept unjudged").await;
+            assert!(!joined.refused, "{}", joined.text);
+            brain.hub.told(took_the_answer(2));
+            typed.send(()).unwrap();
+        };
+        let (next, ()) = tokio::join!(runner.step(), types);
+        assert_eq!(next, Next::Again);
+        assert_eq!(controls(&brain), ["answer:accept:Some(Unjudged)"], "one answer, and it is the operator's");
+        let shown = console.through("end:").await;
+        assert!(!shown.iter().any(|frame| frame.contains("refuses") || frame.contains("is declined")), "{shown:?}");
+        let ended = "info:This instance's soul was being asked about the charter of epoch \"survey\" (3f9a1c2e77b0), which atlas leads. That charter waits for no answer here any more: the judgment was ended, and nothing is answered with it.";
+        assert!(shown.iter().any(|frame| frame == ended), "{shown:?}");
+        assert!(brain.mover.gate.held_by().is_none());
+        // Answered is answered: the word asks nobody again.
+        let again = brain.swarm("accept").await;
+        assert_eq!((again.refused, again.text.as_str()), (true, "Not run: /swarm accept. This instance answered the charter already: /swarm shows where it stands."));
+        assert_eq!(runner.step().await, Next::Wait);
+        assert_eq!(model.asked().await.len(), 1);
+    }
+
+    /// `/swarm accept` typed while the judgment still waits for a turn to
+    /// end asks nothing twice where it brings a judgment. Where it brings
+    /// none the word asks again, as one typed while the model has the
+    /// question does: the charter was then taken for a further one of that
+    /// machine's, and the consoles were told of one that never came.
+    #[tokio::test]
+    async fn an_accept_typed_while_the_judgment_waits_for_a_turn_is_kept() {
+        let (mut brain, model, before) = before_a_charter(1, json!({})).await;
+        let mut runner = brain.runner();
+        let turn = brain.mover.gate.enter(Holder::Turn).await;
+        brain.hub.judge(before);
+        model.script.then(says("I would rather not say."));
+        let types = async {
+            assert_eq!(brain.mover.gate.waiting(), 1, "the judgment is in line behind the turn");
+            assert!(brain.swarm("accept").await.text.contains("it is asked now: its judgment follows on every console"));
+            drop(turn);
+        };
+        let (next, ()) = tokio::join!(runner.step(), types);
+        assert_eq!(next, Next::Again);
+        assert_eq!(controls(&brain), ["note:NotHad"]);
+        model.script.then(judges("escalate", "the goal is wide"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((model.asked().await.len(), controls(&brain).last().cloned()), (2, Some("note:Escalate".to_string())));
+        assert!(!brain.on_the_bus().iter().any(|event| event.contains("sent another charter")));
+        assert_eq!(runner.step().await, Next::Wait);
+    }
+
+    /// A native model that was asked and gave no verdict leaves its
+    /// operator a way in, and asking it once more takes that way from
+    /// nobody: a second judgment that was stopped, or that could not be
+    /// had, is none, and the first still is what it was.
+    #[tokio::test]
+    async fn a_second_judgment_that_is_not_had_leaves_the_operators_way_in() {
+        let (brain, model, before) = before_a_charter(1, json!({})).await;
+        let mut console = brain.console();
+        let mut runner = brain.runner();
+        none_was_given(&brain, &before);
+        assert!(brain.swarm("accept").await.refused);
+        model.script.then_holds();
+        let (in_turn, stop) = (runner.ctx.in_turn.clone(), runner.ctx.turns.stop.clone());
+        let stops = async {
+            model.script.held().await;
+            assert!(super::super::raise_stop(&in_turn, &stop));
+        };
+        let (next, ()) = tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(runner.step(), stops) }).await.expect("a stop ends the judgment");
+        assert_eq!(next, Next::Again);
+        assert_eq!(controls(&brain), ["note:Unjudged"], "the page is told what stands");
+        let shown = console.through("end:").await;
+        let said = "warning:This instance's soul could not be asked again about the charter of epoch \"survey\" (3f9a1c2e77b0), which atlas leads: Its operator stopped the judgment before it was in. Native (experimental) · qwen3.8-27b was asked before and gave no usable verdict: /swarm accept asks once more, and /swarm accept unjudged still accepts the charter on your word alone.";
+        assert!(shown.iter().any(|frame| frame == said), "{shown:?}");
+        let joined = brain.swarm("accept unjudged").await;
+        assert!(!joined.refused, "{}", joined.text);
+        assert_eq!(controls(&brain), ["note:Unjudged", "answer:accept:Some(Unjudged)"]);
+        assert_eq!(runner.step().await, Next::Wait);
+    }
+
+    /// While the soul is asked the page says so, and offers nothing to ask
+    /// it with: what it showed of the charter until then (it was not asked,
+    /// or could not be) is taken back first. A first judgment has nothing
+    /// to take back.
+    #[tokio::test]
+    async fn the_page_is_told_when_the_soul_is_asked_after_all() {
+        let (brain, model, before) = before_a_charter(1, json!({})).await;
+        let mut runner = brain.runner();
+        let shows = |seq: u64, verdict: wire::Verdict| {
+            let row = wire::InvitationRow { peer: vec![10; 32], name: "atlas".into(), clearance: Some(wire::Clearance { verdict: verdict as i32, ..Default::default() }), ..Default::default() };
+            brain.hub.told(event(seq, wire::watch_event::Change::Invitation(row)));
+        };
+        brain.hub.judge(before.clone());
+        model.script.then(says("I would rather not say."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(controls(&brain), ["note:NotHad"], "nothing was shown before");
+        for (seq, shown) in [(2, wire::Verdict::NotHad), (3, wire::Verdict::NotAsked), (4, wire::Verdict::Unjudged)] {
+            shows(seq, shown);
+            brain.link.controls.lock().unwrap().clear();
+            assert!(brain.swarm("accept").await.refused);
+            model.script.then(says("I would rather not say."));
+            assert_eq!(runner.step().await, Next::Again);
+            assert_eq!(controls(&brain), ["note:Unspecified", "note:NotHad"], "{shown:?}");
+        }
+    }
+
+    /// The service did not take an answer the soul's judgment gave by
+    /// itself: the consoles were told that the invitation is declined, and
+    /// are told that it is not.
+    #[tokio::test]
+    async fn an_answer_the_service_did_not_take_is_told() {
+        let (mut brain, model, before) = before_a_charter(1, json!({})).await;
+        brain.hub.judge(before);
+        *brain.link.refuse.lock().unwrap() = Some("this instance answered the charter already".into());
+        model.script.then(judges("refuse", "it would take direction from another instance"));
+        assert_eq!(brain.runner().step().await, Next::Again);
+        assert_eq!(controls(&brain), Vec::<String>::new());
+        let told = "notice:The answer to the charter of epoch \"survey\" (3f9a1c2e77b0) was not taken: this instance answered the charter already. /swarm shows where it stands.";
+        let events = brain.on_the_bus();
+        assert!(events.iter().any(|event| event == told), "{events:?}");
+    }
+
     /// Another charter comes before the invited boreas: of the epoch whose
     /// id begins with `number`, sent by the member `leader`, which leads it.
     fn another_comes(brain: &Brain, number: u8, leader: u32) {
@@ -6042,6 +6232,7 @@ mod tests {
                 phase: wire::Phase::Invited as i32,
                 this: Some(wire::ThisMachine { id: vec![20; 32], name: "boreas".into(), ..Default::default() }),
                 charter: bytes.clone(),
+                can: to_answer(),
                 ..Default::default()
             })),
         });
@@ -6059,7 +6250,7 @@ mod tests {
     /// machine's charter is not held by it.
     #[tokio::test]
     async fn a_machines_charter_is_judged_by_itself_once_and_then_on_the_operators_word() {
-        const WAITS: &str = "and is asked about this one, and about any after it, on your word: /swarm accept asks it, /swarm decline declines the invitation.";
+        const WAITS: &str = "/swarm accept asks it, /swarm decline declines the invitation. Until then a further one of that machine's waits the same way, and is not announced again.";
         let (mut brain, model, _) = before_a_charter(1, json!({})).await;
         let mut runner = brain.runner();
         let told = |brain: &mut Brain| brain.on_the_bus().iter().filter(|event| event.starts_with("notice:") && event.ends_with(WAITS)).count();

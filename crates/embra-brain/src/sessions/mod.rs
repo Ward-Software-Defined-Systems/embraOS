@@ -616,9 +616,10 @@ impl SessionStore {
     /// open or as saved and never as both.
     ///
     /// `led_by` names the model that led the turn, as its provider is asked
-    /// for it: the last request it read of the session goes on the meta
-    /// with the same write (`last_request`). A turn whose model counted
-    /// none leaves what is there.
+    /// for it, and when the turn began: the last request it read of the
+    /// session in the turn goes on the meta with the same write
+    /// (`last_request`). A turn whose model counted none leaves what is
+    /// there.
     ///
     /// Returns how many messages the history holds with the turn, which
     /// the consoles are told (`send_history_length`); `None` when no
@@ -629,7 +630,7 @@ impl SessionStore {
         messages: &[Message],
         events_seen_at: Option<DateTime<Utc>>,
         closes: Option<&str>,
-        led_by: Option<&str>,
+        led_by: Option<(&str, DateTime<Utc>)>,
     ) -> Result<Option<usize>, SessionError> {
         let lock = self.write_lock(name);
         let _held = lock.lock().await;
@@ -686,7 +687,7 @@ impl SessionStore {
             if let Some(id) = closes {
                 meta.open_turns.retain(|open| open.id != id);
             }
-            if let Some(request) = led_by.and_then(|model| crate::provider::context::last_request(name, model)) {
+            if let Some(request) = led_by.and_then(|(model, began)| crate::provider::context::last_request(name, model, began)) {
                 meta.last_request = Some(request);
             }
         })
@@ -1163,19 +1164,20 @@ mod append_turn_tests {
         let turn = [Message::user("q"), Message::assistant("a")];
         let record = || mem.docs(&format!("sessions.{SESSION}.meta"))[0].get("last_request").cloned();
 
-        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        let began = Utc::now();
+        store.append_turn(SESSION, &turn, None, None, Some((MODEL, began))).await.unwrap();
         assert_eq!(record(), None, "its server counted nothing yet");
         context::note(SESSION, MODEL, 1_200);
-        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        store.append_turn(SESSION, &turn, None, None, Some((MODEL, began))).await.unwrap();
         assert_eq!(record(), Some(json!({"tokens": 1_200, "model": MODEL})));
         assert_eq!(store.get_meta(SESSION).await.unwrap().unwrap().last_request, Some(LastRequest { tokens: 1_200, model: MODEL.to_string(), window: None, refused: false }));
 
         context::note(SESSION, MODEL, 4_800);
-        for led_by in [None, Some("sessions-test-model-that-counts-nothing")] {
+        for led_by in [None, Some(("sessions-test-model-that-counts-nothing", began))] {
             store.append_turn(SESSION, &turn, None, None, led_by).await.unwrap();
             assert_eq!(record(), Some(json!({"tokens": 1_200, "model": MODEL})), "{led_by:?}");
         }
-        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        store.append_turn(SESSION, &turn, None, None, Some((MODEL, began))).await.unwrap();
         assert_eq!(record(), Some(json!({"tokens": 4_800, "model": MODEL})), "the last request, not the first");
         assert_eq!(store.get_meta(SESSION).await.unwrap().unwrap().turn_count, Some(10), "beside what a turn stamps");
 
@@ -1184,11 +1186,12 @@ mod append_turn_tests {
         // count, and does not put its own of long ago back.
         const FURTHER: &str = "sessions-test-model-that-took-it-further";
         context::note(SESSION, FURTHER, 9_600);
-        store.append_turn(SESSION, &turn, None, None, Some(FURTHER)).await.unwrap();
-        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        store.append_turn(SESSION, &turn, None, None, Some((FURTHER, began))).await.unwrap();
+        let again = Utc::now();
+        store.append_turn(SESSION, &turn, None, None, Some((MODEL, again))).await.unwrap();
         assert_eq!(record(), Some(json!({"tokens": 9_600, "model": FURTHER})));
         context::note(SESSION, MODEL, 9_100);
-        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        store.append_turn(SESSION, &turn, None, None, Some((MODEL, again))).await.unwrap();
         assert_eq!(record(), Some(json!({"tokens": 9_100, "model": MODEL})), "its next count is the last one, smaller or not");
 
         // A record from before the field reads as one without it.

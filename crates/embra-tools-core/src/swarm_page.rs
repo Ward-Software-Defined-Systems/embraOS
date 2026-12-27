@@ -335,7 +335,7 @@ pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is joined only on your word, and the record says so.",
         Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or join on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
         Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is joined without its judgment: ask it again.",
-        Some(VerdictWord::NotAsked) => "This instance's soul was not asked about this charter: it was asked about one of that machine's before, and each one after it waits for your word. Ask it, or decline the invitation.",
+        Some(VerdictWord::NotAsked) => "This instance's soul was not asked about this charter: it was asked about one of that machine's before, and a further one waits for your word. Ask it, or decline the invitation.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: the charter is not joined.",
     }
 }
@@ -1133,15 +1133,17 @@ mod tests {
         assert_eq!(offered(&may, Some(VerdictWord::Escalate)), [("Join on my word", true, Ask::with_text("accept", "confirm"))]);
         assert_eq!(offered(&may, Some(VerdictWord::Unjudged)), [("Ask the soul again", false, Ask::of("accept")), ("Join unjudged", true, Ask::with_text("accept", "unjudged"))]);
         assert_eq!(offered(&may, Some(VerdictWord::NotHad)), [("Ask the soul again", false, Ask::of("accept"))], "a judgment that could not be had is asked for again, and nothing joins without it");
+        assert_eq!(offered(&may, Some(VerdictWord::NotAsked)), [("Ask the soul", false, Ask::of("accept"))], "one that waits for the operator's word is asked for, and nothing joins without it");
         // Answered already, or no charter: no button, whatever the judgment.
         assert_eq!(offered(&can(&["decline"]), Some(VerdictWord::Allow)), []);
         // And the line beside it says each case in words.
-        let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::Refuse), Some(VerdictWord::NotHad)]
+        let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::Refuse), Some(VerdictWord::NotHad), Some(VerdictWord::NotAsked)]
             .into_iter()
             .map(|word| judgment_line(word.map(verdict).as_ref()))
             .collect();
+        assert!(lines[6].contains("was not asked about this charter") && lines[6].contains("one of that machine's before") && lines[6].contains("Ask it, or decline"), "{}", lines[6]);
         assert!(lines[0].contains("before this instance's soul") && lines[1].contains("allows") && lines[2].contains("unsure") && lines[3].contains("not judged") && lines[4].contains("not the operator's to waive") && lines[5].contains("could not be asked"));
-        assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 6);
+        assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 7);
     }
 
     /// The instance that forms an epoch answers its own charter by what
@@ -1162,17 +1164,18 @@ mod tests {
             [("Ask the soul again", None, Ask::of("accept")), ("Accept unjudged", Some("No model judged the charter. Accept it unjudged"), Ask::with_text("accept", "unjudged"))]
         );
         assert_eq!(offered(&may, Some(VerdictWord::NotHad)), [("Ask the soul again", None, Ask::of("accept"))]);
+        assert_eq!(offered(&may, Some(VerdictWord::NotAsked)), [("Ask the soul", None, Ask::of("accept"))]);
         assert_eq!(offered(&may, Some(VerdictWord::Allow)), [("Accept the charter", None, Ask::of("accept"))], "listed only where accepting by itself failed");
         // Answered: the service lists no accept, and nothing is drawn.
         assert_eq!(offered(&can(&["void"]), Some(VerdictWord::Unjudged)), []);
 
-        let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::NotHad), Some(VerdictWord::Refuse)]
+        let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::NotHad), Some(VerdictWord::Refuse), Some(VerdictWord::NotAsked)]
             .into_iter()
             .map(|word| leader_judgment_line(word.map(verdict).as_ref()))
             .collect();
         assert!(lines[3].contains("not judged") && lines[3].contains("/swarm judge") && lines[3].contains("your word"), "{}", lines[3]);
-        assert!(lines[1].contains("accepted here") && lines[4].contains("ask it again") && lines[5].contains("ended"));
-        assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 6);
+        assert!(lines[1].contains("accepted here") && lines[4].contains("ask it again") && lines[5].contains("ended") && lines[6].contains("was not asked"));
+        assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 7);
 
         // What the start waits for, by state.
         assert_eq!(start_waits_for(&can(&["void", "start"]), Some(&verdict(VerdictWord::Allow)), true, true), None);
@@ -1183,6 +1186,7 @@ mod tests {
             "The start waits for your word on the charter, above, and for a machine that was called to accept it. The epoch begins with the machines that accepted."
         );
         assert!(start_waits_for(&may, Some(&verdict(VerdictWord::NotHad)), true, true).unwrap().contains("ask it again"));
+        assert!(start_waits_for(&may, Some(&verdict(VerdictWord::NotAsked)), true, true).unwrap().contains("was not asked: ask it above"));
         assert_eq!(start_waits_for(&can(&["void"]), Some(&verdict(VerdictWord::Allow)), true, false).unwrap(), "The start waits for a machine that was called to accept it. The epoch begins with the machines that accepted.");
     }
 
@@ -1277,12 +1281,13 @@ mod tests {
         distinct(
             [InviteStanding::Calling, InviteStanding::Pairing, InviteStanding::Paired, InviteStanding::Proposed, InviteStanding::Accepted, InviteStanding::Declined, InviteStanding::Failed].map(standing_word),
         );
-        distinct([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(verdict_word));
-        distinct([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].map(judgment_word));
+        const VERDICTS: [VerdictWord; 6] = [VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged, VerdictWord::NotHad, VerdictWord::NotAsked];
+        distinct(VERDICTS.map(verdict_word));
+        distinct(VERDICTS.map(judgment_word));
         // A judgment that is not answered yet says nothing of joining.
-        assert!([VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged].into_iter().all(|word| !judgment_word(word).contains("joined")));
+        assert!(VERDICTS.into_iter().all(|word| !judgment_word(word).contains("joined")));
         // Nor does the card of a machine that is out of the epoch: it may have declined. A member's says how it joined.
-        for word in [VerdictWord::Allow, VerdictWord::Escalate, VerdictWord::Refuse, VerdictWord::Unjudged, VerdictWord::NotHad] {
+        for word in VERDICTS {
             assert!(!card_verdict_word(Link::Out, word).contains("joined"), "{word:?}");
             for link in [Link::Own, Link::Up, Link::Lost] {
                 assert_eq!(card_verdict_word(link, word), verdict_word(word), "{link:?} {word:?}");

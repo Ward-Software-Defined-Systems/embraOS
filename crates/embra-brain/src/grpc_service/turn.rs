@@ -986,15 +986,19 @@ async fn run_request(
             // the history shows them, but for a turn saved before a turn's
             // steps were kept, so the session's newest records stand in. A
             // session with none (a roll has just opened it) takes the
-            // instance's newest: without a call to learn from, no word is
-            // an id, and its first report would be held against nothing.
+            // instance's newest of the last days: without a call to learn
+            // from, no word is an id, and its first report would be held
+            // against nothing.
             let mut made_earlier: Vec<String> = Vec::new();
-            for session in [session_name.as_str(), ""] {
-                if job.is_none() || !made_earlier.is_empty() {
-                    break;
+            if job.is_some() {
+                let read = crate::swarm::cited::RECORDS_READ;
+                for body in [tool_calls::list_query_body(read, "", &session_name), tool_calls::lately_query_body(read, chrono::Utc::now())] {
+                    let newest = db.query("tools.turn_trace", &body).await.unwrap_or_default();
+                    made_earlier = newest.iter().filter_map(|doc| doc.get("tool_use_id")?.as_str().map(str::to_string)).collect();
+                    if !made_earlier.is_empty() {
+                        break;
+                    }
                 }
-                let newest = db.query("tools.turn_trace", &tool_calls::list_query_body(crate::swarm::cited::RECORDS_READ, "", session)).await.unwrap_or_default();
-                made_earlier = newest.iter().filter_map(|doc| doc.get("tool_use_id")?.as_str().map(str::to_string)).collect();
             }
 
             // The turn goes on record before its first model call: the
@@ -1880,9 +1884,10 @@ async fn run_request(
                 // The meta write that follows the history write removes the
                 // turn's record: open, or saved, never both.
                 // The same write keeps the last request the turn's model
-                // read, which the next one's window is measured by.
-                let led_by = leading_model_id(&loaded_config);
-                match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref(), led_by.as_deref()).await {
+                // read in it, which the next one's window is measured by.
+                let leads = leading_model_id(&loaded_config);
+                let led_by = leads.as_deref().map(|model| (model, turn_started));
+                match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref(), led_by).await {
                     // The consoles shown the turn hold the history with it
                     // now: a page that reconnects later is replayed only
                     // the rows past this count (`send_history_length`).

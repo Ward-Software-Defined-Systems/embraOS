@@ -1020,15 +1020,25 @@ impl Hub {
         self.lock().to_judge.take()
     }
 
-    /// Whether `charter` is before this instance, by the service's word.
-    /// `None` while the service says nothing: its stream is down.
+    /// Whether `charter` is before this instance and waits for its answer,
+    /// by the service's word: it lists `accept` among what the operator may
+    /// do until the charter is answered. `None` while the service says
+    /// nothing: its stream is down.
     pub(crate) fn is_before(&self, charter: &[u8]) -> Option<bool> {
-        self.with_view(|view| view.charter == charter && matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited))
+        self.with_view(|view| view.charter == charter && matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited) && view.can.iter().any(|can| can == "accept"))
     }
 
-    /// Resolves once the service says that `charter` is no longer before
-    /// this instance. A stream that is down says nothing of it, and does
-    /// not resolve this.
+    /// Whether the page shows something of what this instance's soul made
+    /// of the charter before it: a judgment, or why there is none.
+    /// `leads`: the charter is this instance's own.
+    pub(crate) fn shows_a_judgment(&self, leads: bool) -> bool {
+        let shown = |held: &wire::Clearance| held.verdict() != wire::Verdict::Unspecified;
+        self.with_view(|view| if leads { view.this.judgment.as_deref().is_some_and(shown) } else { view.invitations.iter().filter_map(|row| row.clearance.as_ref()).any(shown) }).unwrap_or(false)
+    }
+
+    /// Resolves once the service says that `charter` waits for no answer
+    /// here any more: it left, or was answered. A stream that is down says
+    /// nothing of it, and does not resolve this.
     pub(crate) async fn no_longer_before(&self, charter: &[u8]) {
         loop {
             let stirred = self.stirred();

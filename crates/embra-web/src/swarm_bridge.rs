@@ -687,6 +687,19 @@ pub(crate) mod tests {
         let verdict = page.members[1].verdict.as_ref().unwrap();
         assert_eq!((verdict.word, verdict.reason.text.as_str(), verdict.lines[0].text.as_str(), verdict.judge.as_str()), (VerdictWord::Allow, "Within what this soul allows.", "I keep my operator's data.", "anthropic claude"));
         assert_eq!(page.members[2].verdict.as_ref().unwrap().word, VerdictWord::Unjudged, "a member nobody judged for is shown as that");
+        // Each verdict of the wire as the page's word for it.
+        let shown = |word: i32| super::verdict(Some(wire::Clearance { verdict: word, ..Default::default() })).map(|verdict| verdict.word);
+        for (sent, word) in [
+            (wire::Verdict::Allow, VerdictWord::Allow),
+            (wire::Verdict::Escalate, VerdictWord::Escalate),
+            (wire::Verdict::Refuse, VerdictWord::Refuse),
+            (wire::Verdict::Unjudged, VerdictWord::Unjudged),
+            (wire::Verdict::NotHad, VerdictWord::NotHad),
+            (wire::Verdict::NotAsked, VerdictWord::NotAsked),
+        ] {
+            assert_eq!(shown(sent as i32), Some(word), "{sent:?}");
+        }
+        assert_eq!((shown(wire::Verdict::Unspecified as i32), shown(99)), (None, None), "no judgment, and a word of a later build");
         // A record with no judgment in it is shown as none, never as a refusal.
         let mut unsaid = running();
         unsaid.members[1].clearance = Some(wire::Clearance::default());

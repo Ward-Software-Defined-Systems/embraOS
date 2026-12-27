@@ -3754,21 +3754,25 @@ mod tests {
     }
 
     /// A charter is handed to the brain after the line that says it is
-    /// before this instance. The brain asks its soul about a charter only
-    /// while that line holds it, and ends a judgment whose charter the line
-    /// no longer holds: told the other way round, a brain that was quick
-    /// found no such charter before it and asked nobody.
+    /// before this instance and after the list that says it can be
+    /// accepted. The brain asks its soul about a charter only while the
+    /// line holds it and the list offers the answer, and ends a judgment
+    /// whose charter waits for none: told the other way round, a brain that
+    /// was quick found no such charter before it and asked nobody.
     #[test]
     fn a_charter_is_told_after_the_line_that_holds_it() {
         let town = Town::formed(3);
         for (machine, watched) in town.watched.iter().enumerate() {
             let mut held: Option<Vec<u8>> = None;
+            let mut can: Vec<String> = Vec::new();
             let mut told = 0;
             for event in watched {
                 match &event.change {
                     Some(Change::Epoch(line)) => held = Some(line.charter.clone()),
+                    Some(Change::Can(list)) => can.clone_from(&list.can),
                     Some(Change::Charter(before)) => {
                         told += 1;
+                        assert!(can.iter().any(|word| word == "accept"), "machine {machine}: the list told last offers the answer: {can:?}");
                         assert_eq!(held.as_ref(), Some(&before.charter), "machine {machine}: the line told last holds the charter");
                     }
                     _ => {}

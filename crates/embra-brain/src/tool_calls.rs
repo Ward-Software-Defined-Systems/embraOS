@@ -206,6 +206,19 @@ pub fn list_query_body(limit: u32, before: &str, session: &str) -> serde_json::V
     body
 }
 
+/// How far back [`lately_query_body`] looks, in days.
+const LATELY_DAYS: i64 = 7;
+
+/// The `tools.turn_trace` query for the instance's newest records of the
+/// last days, whatever their session. Without the bound it would have no
+/// filter, and the database answers such a query by reading the whole
+/// collection, whatever its sort and its limit.
+pub fn lately_query_body(limit: u32, now: DateTime<Utc>) -> serde_json::Value {
+    let mut body = list_query_body(limit, "", "");
+    body["filter"] = serde_json::json!({"started_at": {"$gte": (now - chrono::Duration::days(LATELY_DAYS)).to_rfc3339()}});
+    body
+}
+
 /// The `tools.turn_trace` query for one turn's calls, in the order they
 /// started: the `turn_trace` tool's, and the one the turn after a cut turn
 /// reads that turn's calls with (`sessions::interrupted`). `session` leads
@@ -383,6 +396,17 @@ mod tests {
         assert_eq!(second.seq, 4);
         drop(bus_tx);
         task.await.unwrap();
+    }
+
+    /// The instance's newest records are asked for under a bound of age:
+    /// the database reads the whole collection for a query with no filter,
+    /// whatever its sort and its limit.
+    #[test]
+    fn the_instances_newest_records_are_asked_for_under_a_bound_of_age() {
+        let now = DateTime::parse_from_rfc3339("2026-10-15T14:02:11.250+00:00").unwrap().with_timezone(&Utc);
+        let body = lately_query_body(40, now);
+        assert_eq!(body["filter"], serde_json::json!({"started_at": {"$gte": "2026-10-08T14:02:11.250+00:00"}}));
+        assert_eq!((&body["sort"], &body["limit"]), (&serde_json::json!([{"started_at": "desc"}, {"_id": "desc"}]), &serde_json::json!(40)));
     }
 
     #[test]

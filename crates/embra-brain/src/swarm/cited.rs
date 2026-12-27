@@ -236,7 +236,8 @@ impl Calls {
 }
 
 /// How many of a session's newest tool-call records a swarm turn reads at
-/// its start for their ids; of the instance's, where the session has none.
+/// its start for their ids; of the instance's of the last days, where the
+/// session has none (`tool_calls::lately_query_body`).
 pub(crate) const RECORDS_READ: u32 = 40;
 
 /// How many ids the note names; the rest it counts.

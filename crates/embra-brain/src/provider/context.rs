@@ -48,8 +48,6 @@ pub struct Reading {
     /// it is by then: whoever goes by this knows which model the session
     /// began under). 0 where a refusal was noted before any request.
     pub first: u64,
-    /// The session's record was given it ([`last_request`]).
-    pub recorded: bool,
     pub at: DateTime<Utc>,
 }
 
@@ -109,14 +107,6 @@ impl Kept {
         }
     }
 
-    /// The reading `model` made of `session`, where the session's record
-    /// was not given it before.
-    fn for_the_record(&mut self, session: &str, model: &str) -> Option<Reading> {
-        let reading = self.readings.get_mut(&(session.to_string(), model.to_string())).filter(|reading| !reading.recorded)?;
-        reading.recorded = true;
-        Some(reading.clone())
-    }
-
     fn state(&mut self, model: &str, window: u64, at: DateTime<Utc>) {
         if !self.stated.contains_key(model)
             && self.stated.len() >= KEPT
@@ -144,7 +134,7 @@ pub fn note(session: &str, model: &str, tokens: u64) {
     // The first request this model read of the session: where a refusal
     // was noted before any, none is.
     let first = kept.of(session, Some(model)).map_or(tokens, |reading| reading.first);
-    kept.note(session, Reading { tokens, model: model.to_string(), refused: false, first, recorded: false, at: Utc::now() });
+    kept.note(session, Reading { tokens, model: model.to_string(), refused: false, first, at: Utc::now() });
 }
 
 /// A request for `session` failed with `said`. Where that is a model
@@ -163,7 +153,7 @@ pub fn note_refusal(session: &str, model: &str, said: &str) -> Option<Refused> {
         && let Some(tokens) = refused.tokens.filter(|tokens| *tokens > 0)
     {
         let first = kept.of(session, Some(model)).map_or(0, |reading| reading.first);
-        kept.note(session, Reading { tokens, model: model.to_string(), refused: true, first, recorded: false, at: now });
+        kept.note(session, Reading { tokens, model: model.to_string(), refused: true, first, at: now });
     }
     Some(refused)
 }
@@ -372,13 +362,13 @@ fn window_of(model: &str, probe: Option<&ProviderProbe>) -> Option<u64> {
 }
 
 /// What a session's record is given of the turn that is being saved, which
-/// `model` led: the last request it read of the session. `None` where it
-/// has made no count since the record was given one: a model that leads
-/// again, and whose call failed, does not put its count of long ago over
-/// another model's later one. A local server says the count after the
-/// reply, so whoever saves the turn asks for it as late as it can.
-pub fn last_request(session: &str, model: &str) -> Option<LastRequest> {
-    let reading = kept().for_the_record(session, model)?;
+/// `model` led and which began at `began`: the last request it read of the
+/// session in it. `None` where it made no count in that turn: a model that
+/// leads again, and whose call failed, does not put its count of an earlier
+/// turn over another model's later one. A local server says the count after
+/// the reply, so whoever saves the turn asks for it as late as it can.
+pub fn last_request(session: &str, model: &str, began: DateTime<Utc>) -> Option<LastRequest> {
+    let reading = kept().of(session, Some(model)).filter(|reading| reading.at >= began)?;
     Some(to_keep(reading, super::health::latest().as_ref()))
 }
 
@@ -555,12 +545,13 @@ mod tests {
     #[test]
     fn a_sessions_record_keeps_the_last_request_and_a_window_only_where_it_stands() {
         let (session, model) = ("context-test-kept", "context-test-model-kept");
-        assert_eq!(last_request(session, model), None, "nothing was read");
+        let began = Utc::now();
+        let last_request = |model: &str| super::last_request(session, model, began);
+        assert_eq!(last_request(model), None, "nothing was read");
         note(session, model, 41_312);
         let bare = LastRequest { tokens: 41_312, model: model.to_string(), window: None, refused: false };
-        assert_eq!(last_request(session, model), Some(bare.clone()), "no probe is of this model");
-        assert_eq!(last_request(session, model), None, "a count is given once");
-        assert_eq!(last_request(session, "context-test-model-kept-b"), None, "another model read nothing of it");
+        assert_eq!(last_request(model), Some(bare.clone()), "no probe is of this model");
+        assert_eq!(last_request("context-test-model-kept-b"), None, "another model read nothing of it");
         assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({"tokens": 41_312, "model": model}));
         assert_eq!(serde_json::from_value::<LastRequest>(serde_json::json!({"tokens": 41_312, "model": model})).unwrap(), bare);
 
@@ -578,10 +569,31 @@ mod tests {
 
         // A refused one is kept as one, at the size its server named.
         note_refusal(session, model, "request (50000 tokens) exceeds the available context size (32768 tokens), try increasing it");
-        let refused = last_request(session, model).unwrap();
+        let refused = last_request(model).unwrap();
         assert_eq!(serde_json::to_value(&refused).unwrap(), serde_json::json!({"tokens": 50_000, "model": model, "refused": true}));
         started_again(model);
-        assert_eq!((last_request(session, model), stated_window(model)), (None, None));
+        assert_eq!((last_request(model), stated_window(model)), (None, None));
+    }
+
+    /// A session's record is given what was counted in the turn it takes
+    /// and nothing older: where a model that made a count leads again and
+    /// its call fails, the count another model made since is what the
+    /// record keeps, also when the turn of the first was never saved.
+    #[test]
+    fn a_sessions_record_is_given_no_count_of_an_earlier_turn() {
+        let session = "context-test-kept-order";
+        let (a, b) = ("context-test-kept-order-a", "context-test-kept-order-b");
+        let tokens = |model: &str, began| last_request(session, model, began).map(|kept| kept.tokens);
+        // The turn of this one is not saved.
+        note(session, a, 41_312);
+        let second = Utc::now();
+        note(session, b, 96_000);
+        assert_eq!(tokens(b, second), Some(96_000));
+        let third = Utc::now();
+        assert_eq!((tokens(a, third), tokens(b, third)), (None, None), "it leads again and its call fails");
+        note(session, a, 97_500);
+        assert_eq!(tokens(a, third), Some(97_500), "what it reads in the turn");
+        forget(session);
     }
 
     /// What a session is measured by before its next turn: the count of the
@@ -646,14 +658,14 @@ mod tests {
         let start = Utc::now();
         for n in 0..KEPT + 8 {
             let at = start + chrono::Duration::seconds(n as i64);
-            kept.note(&format!("session-{n}"), Reading { tokens: 1, model: "scripted".into(), refused: false, first: 1, recorded: false, at });
+            kept.note(&format!("session-{n}"), Reading { tokens: 1, model: "scripted".into(), refused: false, first: 1, at });
             kept.state(&format!("model-{n}"), 4096, at);
         }
         assert_eq!((kept.readings.len(), kept.stated.len()), (KEPT, KEPT));
         assert!(kept.of(&format!("session-{}", KEPT + 7), None).is_some() && kept.of("session-0", None).is_none(), "the newest is kept and the oldest went");
         assert!(kept.stated.contains_key(&format!("model-{}", KEPT + 7)) && !kept.stated.contains_key("model-7"));
         // A session that is kept is noted again in its place.
-        kept.note("session-20", Reading { tokens: 2, model: "scripted".into(), refused: false, first: 1, recorded: false, at: start });
+        kept.note("session-20", Reading { tokens: 2, model: "scripted".into(), refused: false, first: 1, at: start });
         assert_eq!(kept.readings.len(), KEPT);
     }
 

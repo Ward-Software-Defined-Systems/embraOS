@@ -22,8 +22,8 @@
 //! that machine's next on the operator's word (`Hub::waits_for_a_word`).
 //!
 //! The judge is the provider this instance's operator named with `/swarm
-//! judge`, whichever model leads, and else the active one. The soul is sent
-//! to no other.
+//! judge`, whichever model leads, and else the active one. The judgment is
+//! one call to it, and the soul goes with that call.
 
 use embra_common::proto::swarm as wire;
 
@@ -216,9 +216,10 @@ pub(crate) fn row(charter: &CharterView) -> String {
     format!("{} charter of epoch {}: this instance's soul is asked]", super::texts::ROW_PREFIX, shown(&charter.epoch, 40))
 }
 
-/// What follows a judgment on the consoles when its charter left while the
-/// soul was asked: nothing is answered with it.
-pub(crate) const NO_LONGER_BEFORE: &str = "That charter is no longer before this instance: the judgment answers for nothing.";
+/// What follows a judgment on the consoles when its charter left, or was
+/// answered, while the soul was asked, or when the service stopped saying
+/// what is before this instance: nothing is answered with it.
+pub(crate) const NO_LONGER_BEFORE: &str = "The swarm service does not say any more that this charter waits for an answer: the judgment answers for nothing.";
 
 /// The epoch of a charter, as the consoles are told it.
 fn epoch_named(charter: &CharterView) -> String {
@@ -231,17 +232,34 @@ fn charter_named(charter: &CharterView, leads: bool) -> String {
     if leads { format!("the charter of the {epoch} it forms") } else { format!("the charter of {epoch}, which {} leads", shown(charter.name_of(charter.leader()), 64)) }
 }
 
-/// What the consoles are told where the charter left while the soul was
-/// asked: the judgment was ended.
+/// What the consoles are told where the charter left, or was answered,
+/// while the soul was asked: the judgment was ended.
 pub(crate) fn ended(charter: &CharterView, leads: bool) -> String {
-    format!("This instance's soul was being asked about {}. That charter is no longer before this instance: the judgment was ended, and nothing is answered.", charter_named(charter, leads))
+    format!("This instance's soul was being asked about {}. That charter waits for no answer here any more: the judgment was ended, and nothing is answered with it.", charter_named(charter, leads))
+}
+
+/// What the consoles are told where the service did not take an answer the
+/// soul's judgment gave: what they were told follows from it did not.
+pub(crate) fn not_taken(charter: &CharterView, why: &str) -> String {
+    format!("The answer to the charter of {} was not taken: {}. /swarm shows where it stands.", epoch_named(charter), shown(why.trim().trim_end_matches('.'), 400))
+}
+
+/// What stands once the soul was asked again. A second judgment that could
+/// not be had is none: a native model that was asked before and gave no
+/// verdict still leaves its operator the way in it left then.
+pub(crate) fn stands(before: Option<Checked>, now: Checked) -> Checked {
+    match (before, &now) {
+        (Some(first @ Checked::NoVerdict { .. }), Checked::Failed(_)) => first,
+        _ => now,
+    }
 }
 
 /// What the consoles are told of a charter that waits for the operator's
-/// word to be put to the soul: once, whatever that machine sends after it.
+/// word to be put to the soul: once until the operator answers that
+/// machine, whatever it sends meanwhile.
 pub(crate) fn waits(charter: &CharterView) -> String {
     format!(
-        "{} sent another charter, of {}. This instance's soul was asked about one of that machine's before, and is asked about this one, and about any after it, on your word: /swarm accept asks it, /swarm decline declines the invitation.",
+        "{} sent another charter, of {}. This instance's soul was asked about one of that machine's before, and is asked about this one on your word: /swarm accept asks it, /swarm decline declines the invitation. Until then a further one of that machine's waits the same way, and is not announced again.",
         shown(charter.name_of(charter.leader()), 64),
         epoch_named(charter)
     )
@@ -253,8 +271,17 @@ pub(crate) fn not_asked(now_ms: u64) -> wire::Clearance {
 }
 
 /// What every console is told of the judgment, and what follows from it.
-pub(crate) fn said(checked: &Checked, charter: &CharterView, leads: bool) -> String {
+/// `before` is what came of asking the soul about this charter the time
+/// before.
+pub(crate) fn said(checked: &Checked, before: Option<&Checked>, charter: &CharterView, leads: bool) -> String {
     let of = charter_named(charter, leads);
+    if let (Checked::Failed(why), Some(Checked::NoVerdict { judge, .. })) = (checked, before) {
+        return format!(
+            "This instance's soul could not be asked again about {of}: {} {} was asked before and gave no usable verdict: /swarm accept asks once more, and /swarm accept unjudged still accepts the charter on your word alone.",
+            super::act::sentence(&shown(why, 400)),
+            shown(judge, 80)
+        );
+    }
     let named = |lines: &[String]| if lines.is_empty() { String::new() } else { format!(" The soul lines it names: {}.", lines.iter().map(|line| format!("\"{}\"", shown(line, SOUL_LINE_MAX))).collect::<Vec<_>>().join("; ")) };
     match checked {
         Checked::Judged { verdict, lines, rationale, judge, .. } => {

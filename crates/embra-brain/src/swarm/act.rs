@@ -192,11 +192,11 @@ fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool, st
         (V::Refuse, _) => format!("{whose} refuses it"),
         (V::Escalate, S::Accepted) => format!("{whose} was unsure, and {joined}"),
         (V::Escalate, S::Declined) => format!("{whose} was unsure"),
-        (V::Escalate, _) if of_this_instance => format!("{whose} was unsure, and you decide"),
+        (V::Escalate, _) if of_this_instance => format!("{whose} was unsure, and you decide: /swarm accept confirm accepts it on your word"),
         (V::Escalate, _) => format!("{whose} was unsure, and its operator decides"),
         (V::Unjudged, S::Accepted) => format!("no model judged it, and {joined}"),
         (V::Unjudged, S::Declined) => "no model judged it".to_string(),
-        (V::Unjudged, _) if of_this_instance => "no model judged it: /swarm accept asks again, and /swarm accept unjudged joins on your word".to_string(),
+        (V::Unjudged, _) if of_this_instance => "no model judged it: /swarm accept asks again, and /swarm accept unjudged accepts it on your word".to_string(),
         (V::Unjudged, _) => "no model judged it: its operator decides".to_string(),
         (V::NotHad, S::Proposed) if of_this_instance => "this instance's soul could not be asked: /swarm accept asks it again".to_string(),
         (V::NotHad, _) => format!("{whose} could not be asked"),
@@ -315,7 +315,16 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter is written once every machine is paired or out.");
                 } else if view.can.iter().any(|can| can == "accept") {
-                    text.push_str("\nIts charter is written (/swarm charter), and this instance's own soul is asked about it: /swarm accept.");
+                    // What its soul made of it, where that is in: a plain
+                    // accept asks the soul only where nothing is.
+                    text.push_str(&match verdict_words(view.this.judgment.as_deref(), true, wire::InviteStanding::Proposed) {
+                        None => "\nIts charter is written (/swarm charter), and this instance's own soul is asked about it: /swarm accept.".to_string(),
+                        Some(words) => format!(
+                            "\nIts charter is written (/swarm charter) and waits for this instance's own answer; {words}.{}",
+                            // It is accepted by itself on this judgment: it stands here only where that failed.
+                            if view.this.judgment.as_ref().is_some_and(|judgment| judgment.verdict() == wire::Verdict::Allow) { " /swarm accept accepts it." } else { "" }
+                        ),
+                    });
                 } else if view.can.iter().any(|can| can == "start") {
                     text.push_str("\n/swarm start begins the epoch with the machines that accepted.");
                 } else {
@@ -335,7 +344,7 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter comes once every machine it invited is paired. /swarm decline ends the invitation here.");
                 } else if view.can.iter().any(|can| can == "accept") {
-                    text.push_str("\nIts charter is before this instance (/swarm charter). /swarm accept asks this instance's soul and joins when it allows; /swarm decline declines.");
+                    text.push_str("\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in; /swarm decline declines.");
                 } else {
                     text.push_str("\nThis instance answered its charter (/swarm charter), and the epoch begins when its leader starts it.");
                 }
@@ -769,7 +778,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         Step::Show(Show::Judge) => match settings_of(deps.db).await {
             Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.judge) {
                 Some(judge) => format!("{judge} judges a charter against this instance's soul, whichever model leads. /swarm judge none leaves it to the active model again."),
-                None => format!("The active model judges a charter against this instance's soul. /swarm judge <provider> names another, used whichever model leads: one of {}. The soul is then sent to that provider for the judgment. A small local model judges as it works: a stronger one can be named for it here.", judges().join(", ")),
+                None => format!("The active model judges a charter against this instance's soul. /swarm judge <provider> names another, used whichever model leads: one of {}. The soul is then sent to that provider for the judgment. A small local model judges no better than it works: a stronger one can be named here.", judges().join(", ")),
             }),
             Err(done) => done,
         },
@@ -907,7 +916,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                         deps.db,
                         &cfg,
                         match judge {
-                            Some(name) => format!("{name} judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment, and for nothing else."),
+                            Some(name) => format!("{name} judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment."),
                             None => "The active model judges a charter from now on.".to_string(),
                         },
                     )
@@ -1492,9 +1501,9 @@ mod tests {
         assert_eq!(rig.run(&hub, "enrich on").await.text, "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text.");
         assert!(rig.run(&hub, "judge").await.text.starts_with("The active model judges a charter against this instance's soul. /swarm judge <provider> names another, used whichever model leads: one of anthropic, gemini, openai, ollama, lm_studio, native."));
         assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A judge is one of anthropic, gemini, openai, ollama, lm_studio, native, and claude is none of them.");
-        assert_eq!(rig.run(&hub, "judge native").await.text, "native judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment, and for nothing else.");
+        assert_eq!(rig.run(&hub, "judge native").await.text, "native judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment.");
         assert_eq!(stored.lock().unwrap()["swarm"]["judge"], "native");
-        assert_eq!(rig.run(&hub, "judge anthropic").await.text, "anthropic judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment, and for nothing else.");
+        assert_eq!(rig.run(&hub, "judge anthropic").await.text, "anthropic judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment.");
         assert_eq!(rig.run(&hub, "judge").await.text, "anthropic judges a charter against this instance's soul, whichever model leads. /swarm judge none leaves it to the active model again.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "judge": "anthropic", "bound": 1}));
         assert_eq!(rig.run(&hub, "judge none").await.text, "The active model judges a charter from now on.");
@@ -1758,7 +1767,7 @@ mod tests {
         let cases = [
             (S::Proposed, V::Unspecified, "- atlas at 192.0.2.11 sent its charter", "- atlas at 192.0.2.11 has the charter before it"),
             (S::Proposed, V::Allow, "- atlas at 192.0.2.11 sent its charter; this instance's soul allows it (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul allows it (The goal is the operator's own.)"),
-            (S::Proposed, V::Escalate, "- atlas at 192.0.2.11 sent its charter; this instance's soul was unsure, and you decide (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul was unsure, and its operator decides (The goal is the operator's own.)"),
+            (S::Proposed, V::Escalate, "- atlas at 192.0.2.11 sent its charter; this instance's soul was unsure, and you decide: /swarm accept confirm accepts it on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul was unsure, and its operator decides (The goal is the operator's own.)"),
             (S::Accepted, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance accepted it; no model judged it, and this instance joined on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 accepted; no model judged it, and it joined on its operator's word (The goal is the operator's own.)"),
             (S::Accepted, V::Escalate, "- atlas at 192.0.2.11 sent its charter, and this instance accepted it; this instance's soul was unsure, and this instance joined on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 accepted; its soul was unsure, and it joined on its operator's word (The goal is the operator's own.)"),
             (S::Declined, V::Refuse, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul refuses it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul refuses it (The goal is the operator's own.)"),
@@ -1766,8 +1775,10 @@ mod tests {
             (S::Declined, V::Allow, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul allowed it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul allowed it (The goal is the operator's own.)"),
             (S::Declined, V::Escalate, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul was unsure (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul was unsure (The goal is the operator's own.)"),
             (S::Declined, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; no model judged it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; no model judged it (The goal is the operator's own.)"),
-            (S::Proposed, V::Unjudged, "- atlas at 192.0.2.11 sent its charter; no model judged it: /swarm accept asks again, and /swarm accept unjudged joins on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; no model judged it: its operator decides (The goal is the operator's own.)"),
+            (S::Proposed, V::Unjudged, "- atlas at 192.0.2.11 sent its charter; no model judged it: /swarm accept asks again, and /swarm accept unjudged accepts it on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; no model judged it: its operator decides (The goal is the operator's own.)"),
             (S::Proposed, V::NotHad, "- atlas at 192.0.2.11 sent its charter; this instance's soul could not be asked: /swarm accept asks it again (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul could not be asked (The goal is the operator's own.)"),
+            (S::Proposed, V::NotAsked, "- atlas at 192.0.2.11 sent its charter; this instance's soul was asked about a charter of that machine before, and is asked about this one on your word: /swarm accept asks it (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul was not asked (The goal is the operator's own.)"),
+            (S::Declined, V::NotAsked, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul was not asked (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul was not asked (The goal is the operator's own.)"),
             (S::Paired, V::Unspecified, "- atlas at 192.0.2.11 is paired", "- atlas at 192.0.2.11 is paired"),
         ];
         for (standing, verdict, invited, forming) in cases {
@@ -1783,6 +1794,37 @@ mod tests {
         };
         assert!(said(wire::Phase::Invited).starts_with("Another instance invites this one to an epoch:\n- atlas at 192.0.2.11 sent its charter; this instance's soul allows it"), "{}", said(wire::Phase::Invited));
         assert!(said(wire::Phase::Forming).starts_with("This instance forms an epoch:\n- atlas at 192.0.2.11 has the charter before it; its soul allows it"), "{}", said(wire::Phase::Forming));
+    }
+
+    /// While a charter waits for this instance's answer, `/swarm` says what
+    /// its soul made of it and what the operator can do about that, at the
+    /// instance that forms the epoch as at one that was invited: a plain
+    /// accept joins what the soul allowed, asks where nothing is in, and
+    /// asks nothing again where a judgment is.
+    #[test]
+    fn swarm_says_what_this_instances_soul_made_of_the_charter_before_it() {
+        use wire::Verdict as V;
+        let standing = |phase: wire::Phase, judgment: Option<V>| {
+            let (hub, _link) = idle_hub();
+            let judgment = judgment.map(|verdict| wire::Clearance { verdict: verdict as i32, rationale: "The goal is the operator's own.".into(), ..Default::default() });
+            let this = wire::ThisMachine { name: "boreas".into(), judgment: judgment.map(Box::new), ..Default::default() };
+            hub.told(event(2, Change::Epoch(wire::EpochChange { phase: phase as i32, this: Some(this), charter: vec![1], ..Default::default() })));
+            hub.told(event(3, Change::Can(wire::CanList { can: vec!["accept".into()] })));
+            standing_text(&hub, &[])
+        };
+        let written = "This instance forms an epoch:\nIts charter is written (/swarm charter)";
+        let forming = |judgment, says: &str| assert_eq!(standing(wire::Phase::Forming, judgment), format!("{written}{says} /swarm void ends what is being formed."));
+        for none in [None, Some(V::Unspecified)] {
+            forming(none, ", and this instance's own soul is asked about it: /swarm accept.");
+        }
+        forming(Some(V::Allow), " and waits for this instance's own answer; this instance's soul allows it (The goal is the operator's own.). /swarm accept accepts it.");
+        forming(Some(V::Escalate), " and waits for this instance's own answer; this instance's soul was unsure, and you decide: /swarm accept confirm accepts it on your word (The goal is the operator's own.).");
+        forming(Some(V::Unjudged), " and waits for this instance's own answer; no model judged it: /swarm accept asks again, and /swarm accept unjudged accepts it on your word (The goal is the operator's own.).");
+        forming(Some(V::NotHad), " and waits for this instance's own answer; this instance's soul could not be asked: /swarm accept asks it again (The goal is the operator's own.).");
+        assert_eq!(
+            standing(wire::Phase::Invited, None),
+            "Another instance invites this one to an epoch:\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in; /swarm decline declines."
+        );
     }
 
     /// When the bound is reached an epoch looks idle. The standing says

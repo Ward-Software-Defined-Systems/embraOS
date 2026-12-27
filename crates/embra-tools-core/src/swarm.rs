@@ -421,7 +421,8 @@ pub enum VerdictWord {
     Refuse,
     /// No model judged: a native one was asked and gave no usable verdict.
     /// The charter is joined on the word of the operator at that instance,
-    /// and the record says so.
+    /// and the record says so. An operator's decline without a judgment is
+    /// recorded as this too, whether or not a model was asked.
     Unjudged,
     /// The soul could not be asked (its judge did not answer): shown while
     /// the operator decides, and nothing is joined on it.
