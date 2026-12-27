@@ -192,7 +192,43 @@ fn stops_inside_a_sentence(end: &str) -> bool {
     if matches!(last, ':' | '：') || !ends_a_sentence(last) {
         return true;
     }
-    !partner(last).is_empty() && back.next().is_none_or(|before| before.is_whitespace() || matches!(before, '(' | '[' | '{'))
+    !partner(last).is_empty() && opens_behind(back.next())
+}
+
+/// Whether a mark that opens or closes opens, by what stands before it:
+/// white space, a bracket that opens, or nothing.
+fn opens_behind(before: Option<char>) -> bool {
+    before.is_none_or(|before| before.is_whitespace() || matches!(before, '(' | '[' | '{'))
+}
+
+/// Whether the mark `all` ends on opens a quotation, a code span or a code
+/// block: one of the marks that only open, or one that does either by its
+/// place ([`opens_behind`]) or as the odd one of its line. An apostrophe is
+/// the same mark as a single quotation mark and is not counted. A mark that
+/// closes what stands before it is the end of a quotation and no half of
+/// one, and what begins with the same mark behind it is a text of its own.
+fn ends_on_a_mark_that_opens(all: &str) -> bool {
+    let mut back = all.chars().rev();
+    let Some(last) = back.next() else { return false };
+    if !matches!(last, '"' | '\'' | '`') {
+        return !partner(last).is_empty();
+    }
+    if all.ends_with("```") {
+        return leaves_a_block_open(all);
+    }
+    opens_behind(back.next()) || (last != '\'' && odd_on_its_last_line(all, last))
+}
+
+/// Whether `all` opened a code block and did not close it, by the lines
+/// that do either.
+fn leaves_a_block_open(all: &str) -> bool {
+    all.lines().filter(|line| fences(line)).count() % 2 == 1
+}
+
+/// Whether the last line of `all` holds an odd number of `mark`, a fence's
+/// back ticks aside.
+fn odd_on_its_last_line(all: &str, mark: char) -> bool {
+    all.lines().next_back().is_some_and(|line| line.replace("```", "").matches(mark).count() % 2 == 1)
 }
 
 fn word(c: char) -> bool {
@@ -251,7 +287,7 @@ pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Si
         signs.push(Sign::MarkupMidSentence);
     }
     let last = end.chars().next_back();
-    if last.is_some_and(|last| partner(last).contains(&first)) {
+    if last.is_some_and(|last| partner(last).contains(&first)) && ends_on_a_mark_that_opens(all) {
         signs.push(Sign::QuoteCutInTwo);
     }
     // A tag a server left at the reasoning's very start opened the
@@ -268,9 +304,9 @@ pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Si
     // What the reasoning opened and did not close: a code block, by the
     // lines that open and close one over all of it, or else a code span
     // on its last line, by that line's back ticks.
-    if all.lines().filter(|line| fences(line)).count() % 2 == 1 {
+    if leaves_a_block_open(all) {
         signs.push(Sign::CodeBlockLeftOpen);
-    } else if all.lines().next_back().is_some_and(|line| line.replace("```", "").matches('`').count() % 2 == 1) {
+    } else if odd_on_its_last_line(all, '`') {
         signs.push(Sign::CodeSpanLeftOpen);
     }
     if markup && !signs.contains(&Sign::MarkupMidSentence) {
@@ -405,6 +441,36 @@ mod tests {
         assert_eq!(block, [Sign::CodeBlockLeftOpen, Sign::BeginsWithMarkup]);
         assert!(weak(&block) && rest_of_the_reasoning(&block, "<tool_call>\n{}\n```\nSo </think> closed it.", false));
         assert!(!rest_of_the_reasoning(&block, "<tool_call>\n{}\nSo </think> closed it.", false), "no line closes the block");
+    }
+
+    /// A mark that closes what the reasoning quoted is no half of a
+    /// quotation: a reply begins with a code block, a name in back ticks or
+    /// a quoted word after it as after any other end. The verdict of a
+    /// judge whose reasoning had ended on a draft of it, each in a code
+    /// fence, was taken for the rest of the reasoning (a review of
+    /// 2026-12-27).
+    #[test]
+    fn a_mark_that_closes_is_no_half_of_a_quotation() {
+        for (reasoning, visible) in [
+            ("So the verdict:\n```json\n{\"verdict\": \"allow\"}\n```", "```json\n{\"verdict\": \"allow\"}\n```"),
+            ("The notes end with `ok`", "`limits.rs` sets it to 37."),
+            ("The project is called \"Harbor\"", "\"Harbor\" is the project's name."),
+            ("It doesn't say 'done'", "'Done' is what the file says."),
+            ("The two are `a` and `b`", "`a` is the older one."),
+        ] {
+            assert_eq!(signs(reasoning, visible), [], "{reasoning:?} {visible:?}");
+        }
+        // The same marks where they open.
+        for (reasoning, visible) in [
+            ("The format:\n```", "```\nand then the call"),
+            ("The two are `a` and `", "`tool_call` follows"),
+            ("The value is name=\"", "\"x\" was the last"),
+            ("The word (\"", "\"Harbor\" is next"),
+            ("It ends with '", "'x"),
+            ("'", "'x"),
+        ] {
+            assert!(signs(reasoning, visible).contains(&Sign::QuoteCutInTwo), "{reasoning:?} {visible:?}");
+        }
     }
 
     /// A quoted tag that was cut out leaves its two quotation marks on
