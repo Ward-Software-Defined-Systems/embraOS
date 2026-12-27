@@ -78,7 +78,7 @@ use crate::provider::ir::{AssistantTurn, Block, EarlyStopReason, TurnOutcome};
 use crate::provider::openai_compat::conv::reasoning_block;
 use crate::provider::openai_compat::sanitize::sanitize_harmony_tokens;
 use crate::provider::openai_compat::spill;
-use crate::provider::openai_compat::wire::{OpenAIChatChunk, ProgressSink, ReadProgress, Timings, prompt_tokens_of};
+use crate::provider::openai_compat::wire::{OpenAIChatChunk, ProgressSink, ReadProgress, Timings, cached_tokens_of, prompt_tokens_of};
 use crate::provider::sse::{LineBuffer, Next, in_stream_error, next_chunk};
 use crate::provider::StreamEvent;
 
@@ -111,6 +111,9 @@ pub struct Cost {
     /// The size of the request as a `usage` block said it
     /// (`wire::prompt_tokens_of`), the latest read.
     pub usage_prompt_tokens: Option<u64>,
+    /// The part of it a cache served, as the same block named it
+    /// (`wire::cached_tokens_of`).
+    pub usage_cached_tokens: Option<u64>,
 }
 
 impl Cost {
@@ -119,6 +122,15 @@ impl Cost {
     /// where it sent those alone (a native model's server).
     pub fn request_tokens(&self) -> Option<u64> {
         self.usage_prompt_tokens.or_else(|| self.timings.as_ref().and_then(Timings::request_tokens))
+    }
+
+    /// The part of [`Cost::request_tokens`] the server's cache served, as
+    /// what gave that figure says it. `None` where it names none.
+    pub fn cached_tokens(&self) -> Option<u64> {
+        match self.usage_prompt_tokens {
+            Some(_) => self.usage_cached_tokens,
+            None => self.timings.and_then(|timings| timings.cached_tokens),
+        }
     }
 }
 
@@ -342,8 +354,10 @@ pub(super) struct ParserState {
     pub(super) saw_done: bool,
     /// The latest `timings` read; returned by `pump`.
     pub(super) timings: Option<Timings>,
-    /// The size of the request as the latest `usage` read said it.
+    /// The size of the request as the latest `usage` read said it, and the
+    /// part of it a cache served, where that block named one.
     pub(super) usage_prompt_tokens: Option<u64>,
+    pub(super) usage_cached_tokens: Option<u64>,
     /// Where the latest `prompt_progress` goes, when the caller wants it.
     pub(super) progress: Option<ProgressSink>,
     /// What the reply's visible text is taken for (`spill`).
@@ -393,6 +407,7 @@ impl ParserState {
             saw_done: false,
             timings: None,
             usage_prompt_tokens: None,
+            usage_cached_tokens: None,
             progress: None,
             visible: Visible::None,
         }
@@ -412,8 +427,9 @@ impl ParserState {
     /// shape, and a `usage` that is `null` (a server that names the field
     /// in every chunk), change nothing.
     fn read_cost(&mut self, usage: Option<&JsonValue>, timings: Option<&JsonValue>) {
-        if let Some(tokens) = usage.and_then(prompt_tokens_of) {
+        if let Some((usage, tokens)) = usage.and_then(|usage| Some((usage, prompt_tokens_of(usage)?))) {
             self.usage_prompt_tokens = Some(tokens);
+            self.usage_cached_tokens = cached_tokens_of(usage);
         }
         if let Some(timings) = timings.and_then(Timings::from_json) {
             self.timings = Some(timings);
@@ -422,7 +438,7 @@ impl ParserState {
 
     /// What the stream said the call cost, so far.
     fn cost(&self) -> Cost {
-        Cost { timings: self.timings, usage_prompt_tokens: self.usage_prompt_tokens }
+        Cost { timings: self.timings, usage_prompt_tokens: self.usage_prompt_tokens, usage_cached_tokens: self.usage_cached_tokens }
     }
 
     pub(super) async fn process_chunk(
@@ -2192,6 +2208,7 @@ mod tests {
         let (events, cost) = run(vec![format!("{text}{end}{usage}{done}")]).await;
         whole(&events);
         assert_eq!((cost.usage_prompt_tokens, cost.timings, cost.request_tokens()), (Some(934), None, Some(934)));
+        assert_eq!(cost.cached_tokens(), Some(910), "the part Ollama's cache served, in the same figure");
 
         // Each frame in a read of its own, and the usage's cut in two.
         let (head, rest) = usage.split_at(usage.len() / 2);
@@ -2219,7 +2236,7 @@ mod tests {
         let with_end = data_frame(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 41}}));
         let (events, cost) = run(vec![text.clone(), with_end, done.clone()]).await;
         whole(&events);
-        assert_eq!(cost.request_tokens(), Some(41));
+        assert_eq!((cost.request_tokens(), cost.cached_tokens()), (Some(41), None), "a part that is not named is no count");
 
         // A server that was asked and says nothing, and one whose block has another shape.
         let (events, cost) = run(vec![text.clone(), end.clone(), done.clone()]).await;
@@ -2235,11 +2252,17 @@ mod tests {
         let (events, cost) = run(vec![text.clone(), timed.clone(), done.clone()]).await;
         whole(&events);
         assert_eq!((cost.usage_prompt_tokens, cost.request_tokens()), (None, Some(23402)));
+        assert_eq!(cost.cached_tokens(), Some(23398));
         // Ollama's own runner sends both, and its `prompt_n` is the whole prompt: the usage is the figure.
         let both = data_frame(json!({"choices": [], "usage": {"prompt_tokens": 934}, "timings": {"prompt_n": 934, "predicted_n": 24}}));
         let (events, cost) = run(vec![text.clone(), end.clone(), both, done.clone()]).await;
         whole(&events);
         assert_eq!((cost.request_tokens(), cost.timings.and_then(|timings| timings.prompt_tokens)), (Some(934), Some(934)));
+        // The cached part is said by the block that gave the size, or by nobody.
+        let both = data_frame(json!({"choices": [], "usage": {"prompt_tokens": 934}, "timings": {"cache_n": 0, "prompt_n": 934, "predicted_n": 24}}));
+        let (events, cost) = run(vec![text.clone(), end.clone(), both, done.clone()]).await;
+        whole(&events);
+        assert_eq!((cost.request_tokens(), cost.cached_tokens()), (Some(934), None));
 
         // After the reply's end nothing is the reply's: an error frame and junk there are not sent on,
         // and what follows `[DONE]` is not read.

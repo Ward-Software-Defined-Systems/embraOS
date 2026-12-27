@@ -226,17 +226,24 @@ pub struct OpenAIChatChunk {
     pub prompt_progress: Option<JsonValue>,
     /// What the call cost in OpenAI's own words, where a server was asked
     /// for it (`OpenAIChatRequest::stream_options`). Raw JSON like the
-    /// timings, read by [`prompt_tokens_of`].
+    /// timings, read by [`prompt_tokens_of`] and [`cached_tokens_of`].
     #[serde(default)]
     pub usage: Option<JsonValue>,
 }
 
 /// The size of a request out of a server's `usage`: `prompt_tokens`, the
-/// whole prompt, the part a cache served included (Ollama names that part
-/// in `prompt_tokens_details.cached_tokens`, a part of the figure and not
-/// beside it; LM Studio names none). `None` for a block of another shape.
+/// whole prompt, the part a cache served included ([`cached_tokens_of`]).
+/// `None` for a block of another shape.
 pub fn prompt_tokens_of(usage: &JsonValue) -> Option<u64> {
     usage.get("prompt_tokens").and_then(JsonValue::as_u64)
+}
+
+/// The part of [`prompt_tokens_of`] a cache served, where the server names
+/// it: Ollama does (`prompt_tokens_details.cached_tokens`, a part of the
+/// figure and not beside it), LM Studio does not. `None` is a part that was
+/// not named, not a count of zero.
+pub fn cached_tokens_of(usage: &JsonValue) -> Option<u64> {
+    usage.pointer("/prompt_tokens_details/cached_tokens").and_then(JsonValue::as_u64)
 }
 
 /// llama.cpp's `timings`: the tokens its server took from its cache

@@ -370,6 +370,9 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+mod test_log;
+
+#[cfg(test)]
 mod caller_tests {
     use embra_common::tls::test_support::{TestCa, Usage, caller_through, stand_in_service};
     use embra_common::tls::{self, Identity};

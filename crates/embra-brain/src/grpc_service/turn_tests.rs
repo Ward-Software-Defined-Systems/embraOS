@@ -1992,16 +1992,17 @@ fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 /// (`provider::context`). Anthropic names the three parts apart, and they
 /// are added; Gemini's `promptTokenCount` and OpenAI's `input_tokens` are
 /// the whole input; a local server is asked for its `usage` and says it
-/// after the reply's end.
+/// after the reply's end. The wire's one `usage` line in the log says the
+/// same size and the parts of it the provider named, a measured zero among
+/// them; a part nobody named is not in the line.
 #[tokio::test]
 async fn a_turn_leaves_its_sessions_reading_on_every_wire() {
     let framed = |events: Vec<Value>, named: bool| -> ResponseTemplate {
         stream(events.iter().map(|e| if named { format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()) } else { format!("data: {e}\n\n") }).collect::<String>())
     };
-    let anthropic = framed(
+    let anthropic = |usage: Value| framed(
         vec![
-            json!({"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": [], "model": "scripted",
-                "usage": {"input_tokens": 12, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 41_000, "output_tokens": 0}}}),
+            json!({"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": [], "model": "scripted", "usage": usage}}),
             json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
             json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Four."}}),
             json!({"type": "content_block_stop", "index": 0}),
@@ -2027,37 +2028,71 @@ async fn a_turn_leaves_its_sessions_reading_on_every_wire() {
         ],
         true,
     );
+    // Ollama names the part of the prompt its cache served; LM Studio names none.
+    let ollama = framed(
+        vec![
+            json!({"choices": [{"index": 0, "delta": {"content": "Four."}, "finish_reason": null}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 934, "prompt_tokens_details": {"cached_tokens": 910}, "completion_tokens": 9, "total_tokens": 943}}),
+        ],
+        false,
+    );
     // The model is named for this test: a reading is kept for the process, by its session and its model.
-    let cases: [(&str, &str, ResponseTemplate, u64); 4] = [
-        ("anthropic", "scripted-reading-anthropic", anthropic, 41_312),
-        ("gemini", "scripted-reading-gemini", gemini, 52_000),
-        ("openai", "scripted-reading-openai", openai, 61_000),
-        ("lm_studio", "scripted-reading-lm-studio", says_counted("Four.", 934), 934),
+    let cases: [(&str, &str, ResponseTemplate, u64, &str); 7] = [
+        (
+            "anthropic",
+            "scripted-reading-anthropic",
+            anthropic(json!({"input_tokens": 12, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 41_000, "output_tokens": 0})),
+            41_312,
+            "input_tokens=41312 uncached_tokens=12 cached_tokens=41000 cache_write_tokens=300",
+        ),
+        (
+            "anthropic",
+            "scripted-reading-anthropic-cold",
+            anthropic(json!({"input_tokens": 12, "cache_creation_input_tokens": 41_300, "cache_read_input_tokens": 0, "output_tokens": 0})),
+            41_312,
+            "input_tokens=41312 uncached_tokens=12 cached_tokens=0 cache_write_tokens=41300",
+        ),
+        ("anthropic", "scripted-reading-anthropic-bare", anthropic(json!({"input_tokens": 2_095, "output_tokens": 0})), 2_095, "input_tokens=2095 uncached_tokens=2095"),
+        ("gemini", "scripted-reading-gemini", gemini, 52_000, "prompt_tokens=52000 cached_tokens=50000 output_tokens=3 total_tokens=52003"),
+        ("openai", "scripted-reading-openai", openai, 61_000, "input_tokens=61000 cached_tokens=60000 output_tokens=2 total_tokens=61002"),
+        ("ollama", "scripted-reading-ollama", ollama, 934, "request_tokens=934 cached_tokens=910"),
+        ("lm_studio", "scripted-reading-lm-studio", says_counted("Four.", 934), 934, "request_tokens=934"),
     ];
-    for (provider, model, reply, tokens) in cases {
-        let rig = if provider == "lm_studio" { Rig::new().await } else { Rig::on(provider).await };
+    for (provider, model, reply, tokens, said) in cases {
+        let local = matches!(provider, "lm_studio" | "ollama");
+        let rig = if local { Rig::new().await } else { Rig::on(provider).await };
         {
             let mut config = rig.config.0.lock().unwrap();
-            match provider {
-                "lm_studio" => config["openai_compat"]["lm_studio_model"] = json!(model),
-                hosted => config[format!("{hosted}_model")] = json!(model),
+            config["api_provider"] = json!(provider);
+            if local {
+                config["openai_compat"][format!("{provider}_endpoint")] = json!(rig.server.uri());
+                config["openai_compat"][format!("{provider}_model")] = json!(model);
+            } else {
+                config[format!("{provider}_model")] = json!(model);
             }
         }
-        assert_eq!(crate::provider::context::read_by(SESSION, model), None, "{provider}");
+        assert_eq!(crate::provider::context::read_by(SESSION, model), None, "{model}");
         rig.then(reply);
-        let frames = rig.say("two plus two?").await;
-        assert_eq!(dones(&frames).last().copied(), Some("Four."), "{provider}: {frames:?}");
-        // The size is noted by the wire's own task, which a turn does not wait for once it has its reply.
-        let mut reading = None;
-        for _ in 0..400 {
-            reading = crate::provider::context::read_by(SESSION, model);
-            if reading.is_some() {
-                break;
+        let (reading, lines) = crate::test_log::logged(async {
+            let frames = rig.say("two plus two?").await;
+            assert_eq!(dones(&frames).last().copied(), Some("Four."), "{model}: {frames:?}");
+            // The size is noted by the wire's own task, which a turn does not wait for once it has its reply.
+            let mut reading = None;
+            for _ in 0..400 {
+                reading = crate::provider::context::read_by(SESSION, model);
+                if reading.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        let reading = reading.unwrap_or_else(|| panic!("{provider}: the turn left no reading"));
-        assert_eq!((reading.tokens, reading.refused, reading.model.as_str()), (tokens, false, model), "{provider}");
+            reading.unwrap_or_else(|| panic!("{model}: the turn left no reading"))
+        })
+        .await;
+        assert_eq!((reading.tokens, reading.refused, reading.model.as_str()), (tokens, false, model), "{model}");
+        let lines: Vec<&String> = lines.iter().filter(|line| line.contains(&format!("model={model} "))).collect();
+        assert_eq!(lines.len(), 1, "{model}: one line a call: {lines:?}");
+        assert!(lines[0].ends_with(&format!(" session={SESSION} {said}")), "{model}: {}", lines[0]);
     }
 }
 

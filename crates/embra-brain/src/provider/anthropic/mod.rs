@@ -338,12 +338,25 @@ impl LlmProvider for AnthropicProvider {
 
         let (tx, rx) = mpsc::channel::<wire::AnthropicStreamEvent>(128);
         let tx_clone = tx.clone();
-        // One line per model call, and the session's reading: how large the
-        // request was, the cached part included. `system_logs` reads the
-        // line; the strip's meter and `/swarm roll auto` the reading.
+        // One line per model call, and the session's reading. The line says
+        // how large the request was (`input_tokens`, the whole input) and
+        // of what: the part the cache served, the part written to it and
+        // the rest, a part Anthropic did not name left out. `system_logs`
+        // reads the line; the strip's meter and `/swarm roll auto` the
+        // reading, which is the whole input.
         let (session, model) = (system.session_name.clone(), self.model.clone());
-        let noted: streaming::InputNoted = Box::new(move |input_tokens| {
-            tracing::info!(target: "anthropic::usage", model = %model, session = %session, input_tokens, "anthropic call input");
+        let noted: streaming::InputNoted = Box::new(move |input| {
+            let input_tokens = input.total();
+            tracing::info!(
+                target: "anthropic::usage",
+                model = %model,
+                session = %session,
+                input_tokens,
+                uncached_tokens = input.uncached,
+                cached_tokens = input.cached,
+                cache_write_tokens = input.cache_write,
+                "anthropic call input"
+            );
             crate::provider::context::note(&session, &model, input_tokens);
         });
         tokio::spawn(async move {

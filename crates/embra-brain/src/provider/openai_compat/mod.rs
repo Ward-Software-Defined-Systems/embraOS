@@ -824,9 +824,10 @@ impl OpenAICompatProvider {
                             "the model server's timings of the call"
                         );
                     }
-                    // How large the request was, and the session's reading
-                    // of it (`provider::context`): the strip's meter and
-                    // `/swarm roll auto` go by it.
+                    // How large the request was, the part of it the
+                    // server's cache served where the server named one, and
+                    // the session's reading (`provider::context`): the
+                    // strip's meter and `/swarm roll auto` go by the size.
                     if let Some(request_tokens) = cost.request_tokens() {
                         info!(
                             target: "openai_compat::usage",
@@ -834,6 +835,7 @@ impl OpenAICompatProvider {
                             model = %model_id,
                             session = %session,
                             request_tokens,
+                            cached_tokens = cost.cached_tokens(),
                             "the size of the request, as the model server counted it"
                         );
                         crate::provider::context::note(&session, &model_id, request_tokens);

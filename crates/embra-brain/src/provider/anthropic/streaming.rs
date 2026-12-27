@@ -122,9 +122,42 @@ impl BlockAccumulator {
     }
 }
 
-/// Who is told how large the request was, in tokens, as soon as the stream
-/// says it (`message_start`, before the first block).
-pub type InputNoted = Box<dyn Fn(u64) + Send + Sync>;
+/// Who is told what the request's input came to, as soon as the stream says
+/// it (`message_start`, before the first block).
+pub type InputNoted = Box<dyn Fn(InputUsage) + Send + Sync>;
+
+/// The input of one model call in the three parts Anthropic's `usage` names,
+/// each apart from the others. A part it does not name is `None`, which is
+/// not a count of zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputUsage {
+    /// `input_tokens`: what was neither read from a cache nor written to one.
+    pub uncached: u64,
+    /// `cache_read_input_tokens`: the part a cache served.
+    pub cached: Option<u64>,
+    /// `cache_creation_input_tokens`: the part written to the cache.
+    pub cache_write: Option<u64>,
+}
+
+impl InputUsage {
+    /// `None` for a usage that names no `input_tokens`, as a
+    /// `message_delta`'s need not.
+    pub fn from_json(usage: &serde_json::Value) -> Option<Self> {
+        let count = |name: &str| usage.get(name).and_then(serde_json::Value::as_u64);
+        Some(Self {
+            uncached: count("input_tokens")?,
+            cached: count("cache_read_input_tokens"),
+            cache_write: count("cache_creation_input_tokens"),
+        })
+    }
+
+    /// The whole input ("total_input_tokens = cache_read_input_tokens +
+    /// cache_creation_input_tokens + input_tokens", Anthropic's
+    /// prompt-caching guide, read 2026-12-25).
+    pub fn total(&self) -> u64 {
+        self.uncached + self.cached.unwrap_or(0) + self.cache_write.unwrap_or(0)
+    }
+}
 
 pub async fn process_sse_stream(
     response: reqwest::Response,
@@ -132,17 +165,6 @@ pub async fn process_sse_stream(
     noted: InputNoted,
 ) -> Result<()> {
     pump_noting(response.bytes_stream(), tx, Some(noted)).await
-}
-
-/// The whole input of a request out of a `usage` object: the part a cache
-/// served, the part it took and the rest together ("total_input_tokens =
-/// cache_read_input_tokens + cache_creation_input_tokens + input_tokens",
-/// Anthropic's prompt-caching guide, read 2026-12-25). `None` for a usage
-/// that names no `input_tokens`, as a `message_delta`'s need not.
-pub(super) fn input_tokens_of(usage: &serde_json::Value) -> Option<u64> {
-    let count = |name: &str| usage.get(name).and_then(serde_json::Value::as_u64);
-    let input = count("input_tokens")?;
-    Some(input + count("cache_creation_input_tokens").unwrap_or(0) + count("cache_read_input_tokens").unwrap_or(0))
 }
 
 /// The parser, over any stream of byte chunks: the response body in
@@ -322,15 +344,15 @@ where
                 // block: told at once, so a turn that is stopped or cut
                 // later has been counted all the same.
                 "message_start" => {
-                    if let (Some(tokens), Some(noted)) = (event.get("message").and_then(|message| message.get("usage")).and_then(input_tokens_of), noted.as_ref()) {
-                        noted(tokens);
+                    if let (Some(input), Some(noted)) = (event.get("message").and_then(|message| message.get("usage")).and_then(InputUsage::from_json), noted.as_ref()) {
+                        noted(input);
                     }
                 }
                 "message_delta" => {
                     // Its usage is cumulative, and names the input again
                     // only where that moved.
-                    if let (Some(tokens), Some(noted)) = (event.get("usage").and_then(input_tokens_of), noted.as_ref()) {
-                        noted(tokens);
+                    if let (Some(input), Some(noted)) = (event.get("usage").and_then(InputUsage::from_json), noted.as_ref()) {
+                        noted(input);
                     }
                     if let Some(delta) = event.get("delta") {
                         if let Some(sr) = delta.get("stop_reason").and_then(|v| v.as_str()) {
@@ -461,18 +483,19 @@ mod tests {
     }
 
     /// The size of a request is told as the stream says it, at its start:
-    /// `message_start`'s usage, the part a cache served and the part it
-    /// took with the rest (Anthropic's sum of the three). A `message_delta`
-    /// that names the input again tells it again; one that names the
-    /// output alone tells nothing, and a start without a usage tells
-    /// nothing either. The reply is the same whoever is told.
+    /// `message_start`'s usage, the part a cache served, the part it took
+    /// and the rest, each by itself, with Anthropic's sum of the three. A
+    /// part the usage does not name is told as not named, never as zero. A
+    /// `message_delta` that names the input again tells it again; one that
+    /// names the output alone tells nothing, and a start without a usage
+    /// tells nothing either. The reply is the same whoever is told.
     #[tokio::test]
     async fn the_size_of_a_request_is_told_from_the_streams_usage_with_its_cached_parts() {
         use std::sync::{Arc, Mutex};
-        async fn told_by(events: &[&str]) -> (Vec<u64>, Vec<AnthropicStreamEvent>) {
+        async fn told_by(events: &[&str]) -> (Vec<InputUsage>, Vec<AnthropicStreamEvent>) {
             let told = Arc::new(Mutex::new(Vec::new()));
             let sink = told.clone();
-            let noted: InputNoted = Box::new(move |tokens| sink.lock().unwrap().push(tokens));
+            let noted: InputNoted = Box::new(move |input| sink.lock().unwrap().push(input));
             let (tx, mut rx) = mpsc::channel(128);
             let stream = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(sse_body(events))]);
             pump_noting(stream, tx, Some(noted)).await.expect("the parser");
@@ -483,6 +506,10 @@ mod tests {
             let told = told.lock().unwrap().clone();
             (told, out)
         }
+        /// The parts as told, with their sum.
+        fn parts(told: &[InputUsage]) -> Vec<(u64, Option<u64>, Option<u64>, u64)> {
+            told.iter().map(|input| (input.uncached, input.cached, input.cache_write, input.total())).collect()
+        }
         let start = r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-6","usage":{"input_tokens":12,"cache_creation_input_tokens":300,"cache_read_input_tokens":41000,"output_tokens":1}}}"#;
         let text = [
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
@@ -492,7 +519,7 @@ mod tests {
         let end = [r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#, r#"{"type":"message_stop"}"#];
         let events: Vec<&str> = [start].into_iter().chain(text).chain(end).collect();
         let (told, out) = told_by(&events).await;
-        assert_eq!(told, [41_312], "the cached parts and the rest, once");
+        assert_eq!(parts(&told), [(12, Some(41_000), Some(300), 41_312)], "the cached parts and the rest, once");
         assert_eq!(tokens(&out), ["Hi."]);
         assert!(complete(&out).is_some());
 
@@ -500,17 +527,22 @@ mod tests {
         // object of its own (Anthropic's `cache_creation`): the sum is of the three counts alone.
         let by_lifetime = r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_creation_input_tokens":300,"cache_read_input_tokens":41000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":300},"output_tokens":1}}}"#;
         let events: Vec<&str> = [by_lifetime].into_iter().chain(text).chain(end).collect();
-        assert_eq!(told_by(&events).await.0, [41_312]);
+        assert_eq!(parts(&told_by(&events).await.0), [(12, Some(41_000), Some(300), 41_312)]);
 
-        // No cache: the input alone.
+        // The cache's first write, and a request it did not serve: nothing read is a count.
+        let written = r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_creation_input_tokens":41300,"cache_read_input_tokens":0,"output_tokens":1}}}"#;
+        let events: Vec<&str> = [written].into_iter().chain(text).chain(end).collect();
+        assert_eq!(parts(&told_by(&events).await.0), [(12, Some(0), Some(41_300), 41_312)]);
+
+        // No cache named: the input alone, and the two parts are not named.
         let plain = r#"{"type":"message_start","message":{"usage":{"input_tokens":2095,"output_tokens":1}}}"#;
         let events: Vec<&str> = [plain].into_iter().chain(text).chain(end).collect();
-        assert_eq!(told_by(&events).await.0, [2095]);
+        assert_eq!(parts(&told_by(&events).await.0), [(2095, None, None, 2095)]);
 
         // A `message_delta` whose usage names the input again is the later word.
         let again = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_read_input_tokens":41500,"output_tokens":9}}"#;
         let events: Vec<&str> = [start].into_iter().chain(text).chain([again, r#"{"type":"message_stop"}"#]).collect();
-        assert_eq!(told_by(&events).await.0, [41_312, 41_520]);
+        assert_eq!(parts(&told_by(&events).await.0), [(12, Some(41_000), Some(300), 41_312), (20, Some(41_500), None, 41_520)]);
 
         // A start that names no usage, or one of another shape: nothing is told, and the reply is whole.
         for bare in [r#"{"type":"message_start","message":{"id":"msg_1"}}"#, r#"{"type":"message_start","message":{"usage":{"input_tokens":"many"}}}"#, r#"{"type":"message_start"}"#] {
