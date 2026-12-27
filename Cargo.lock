@@ -1732,6 +1732,7 @@ dependencies = [
  "bytes",
  "embra-boot",
  "embra-common",
+ "embra-swarm",
  "embra-tools-core",
  "futures-util",
  "libc",

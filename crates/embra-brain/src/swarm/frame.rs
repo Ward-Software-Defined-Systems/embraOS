@@ -12,7 +12,7 @@ use embra_common::proto::swarm::{Frame, FrameTerm, KindDecl, Sender};
 use embra_swarm::frame as rules;
 use serde::Deserialize;
 
-use super::texts::{closes_a_block, shown};
+use super::texts::{closes_a_block, shown, whole};
 
 /// The size a declared kind's message may have when its declaration names none.
 pub(crate) const KIND_BYTES_DEFAULT: u32 = 16 << 10;
@@ -189,7 +189,6 @@ pub(crate) fn changes(before: &Frame, after: &Frame) -> String {
     said.join(" ")
 }
 
-/// The frame as a turn carries it.
 /// The frame of `version`, where an earlier block of the epoch's session
 /// showed it whole: the model reads that block at every turn
 /// (`brain::Message::sent`), and a block shows the frame whole again only
@@ -198,6 +197,8 @@ pub(crate) fn as_shown(version: u32) -> String {
     format!("<swarm_frame version=\"{version}\">\nUnchanged: an earlier block of this session shows this version whole.\n</swarm_frame>")
 }
 
+/// The frame as a turn carries it and as the soul that judges a charter
+/// reads it: every term and every meaning to its last word.
 pub(crate) fn render(frame: &Frame) -> String {
     let mut text = format!("<swarm_frame version=\"{}\">\n", frame.version);
     if frame.terms.is_empty() && frame.kinds.is_empty() {
@@ -206,7 +207,7 @@ pub(crate) fn render(frame: &Frame) -> String {
     if !frame.terms.is_empty() {
         text.push_str("Terms:\n");
         for term in &frame.terms {
-            text.push_str(&format!("- {}: {}\n", shown(&term.term, rules::TERM_MAX_BYTES), shown(&term.meaning, rules::MEANING_MAX_BYTES)));
+            text.push_str(&format!("- {}: {}\n", whole(&term.term), whole(&term.meaning)));
         }
     }
     if !frame.kinds.is_empty() {
@@ -214,11 +215,11 @@ pub(crate) fn render(frame: &Frame) -> String {
         for kind in &frame.kinds {
             text.push_str(&format!(
                 "- {} (from {}; {}; at most {} bytes): {}\n",
-                shown(&kind.name, rules::KIND_NAME_MAX_BYTES),
+                whole(&kind.name),
                 if kind.may_send == Sender::Leader as i32 { "the leader" } else { "anyone" },
                 if kind.expects_answer { "answered" } else { "not answered" },
                 kind.max_bytes,
-                shown(&kind.meaning, rules::MEANING_MAX_BYTES)
+                whole(&kind.meaning)
             ));
         }
     }

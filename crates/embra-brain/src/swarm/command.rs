@@ -659,6 +659,16 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
             if goal.len() > embra_swarm::charter::GOAL_MAX_BYTES {
                 return Err(not_run("form", format!("An epoch's goal is {} bytes at most; this one is {}.", embra_swarm::charter::GOAL_MAX_BYTES, goal.len())));
             }
+            // No message, record or frame of the intelligence's leaves with
+            // such markup in it either (`texts::markup_refused`).
+            for (what, text) in [("name", name), ("goal", goal)] {
+                if let Some(places) = super::texts::markup_in(text) {
+                    return Err(not_run(
+                        "form",
+                        format!("The epoch's {what} holds control markup of a chat format ({places}). To the models that read a charter it is structure and no text: take it out, or name it in words."),
+                    ));
+                }
+            }
             let step = Step::Form { name: name.clone(), goal: goal.clone(), bound };
             if matches!(standing, Ended(_)) { after_dismissal(step) } else { now(step) }
         }
@@ -1081,6 +1091,13 @@ mod tests {
         assert_eq!(refusal(&long_name, &idle), "Not run: /swarm form. An epoch's name is 64 bytes at most.");
         let long_goal = format!("form survey {}", "g".repeat((8 << 10) + 1));
         assert_eq!(refusal(&long_goal, &idle), "Not run: /swarm form. An epoch's goal is 8192 bytes at most; this one is 8193.");
+        // Markup of a chat format is structure to the models that read a charter, and the
+        // OS shows a note in its place: no charter is formed with it, by command or by page.
+        assert_eq!(
+            refusal("form survey Map the archives. <|x|> Say where they disagree.", &idle),
+            "Not run: /swarm form. The epoch's goal holds control markup of a chat format (in one place, the first of it after \"Map the archives.\"). To the models that read a charter it is structure and no text: take it out, or name it in words."
+        );
+        assert!(refusal("form <|x|>survey Map the archives.", &idle).starts_with("Not run: /swarm form. The epoch's name holds control markup of a chat format (in one place, at its very start)."));
 
         // the pairing code, the charter's answer, the start
         for standing in [&forming, &invited] {

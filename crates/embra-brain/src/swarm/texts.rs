@@ -27,13 +27,6 @@ pub(crate) const ROW_PREFIX: &str = "[Swarm";
 /// The goal as a block carries it, in characters.
 pub(crate) const GOAL_SHOWN: usize = 2048;
 
-/// A goal whole, in characters: the charter's own bound. What the soul
-/// judges and what the operator reads before the instance signs is the
-/// goal the acceptance signs, to its last character; and the closing
-/// turn's row keeps it whole, as it keeps an epoch's end's words (the
-/// service's bound with its cut's mark).
-pub(crate) const WHOLE_GOAL: usize = embra_swarm::charter::GOAL_MAX_BYTES;
-const WHOLE_END_WORDS: usize = embra_swarm::node::END_WORDS_MAX + 64;
 /// The messages before the work that a block lists, and how much of each.
 pub(crate) const RECENT_MAX: usize = 12;
 pub(crate) const RECENT_SHOWN: usize = 512;
@@ -118,15 +111,22 @@ pub(crate) fn unmarked(text: &str) -> std::borrow::Cow<'_, str> {
 /// any: where the first of it stands, and the two ways on. The sentence
 /// names no tag: a model told of one writes it out.
 pub(crate) fn markup_refused(what: &str, text: &str) -> Option<String> {
+    let places = markup_in(text)?;
+    Some(format!(
+        "refused: {what} holds control markup of a chat format ({places}), and none leaves in a message or a record. If a call went wrong while this was written, send it again with its text alone; if the markup is what the text is about, name it in words."
+    ))
+}
+
+/// Where `text` holds such markup, in words, when it holds any: in how many
+/// places, and what stands before the first of them.
+pub(crate) fn markup_in(text: &str) -> Option<String> {
     let runs = crate::chat_markup::runs(text);
     let first = runs.first()?;
     let before = text[..first.start].trim_end();
     let lead = before.char_indices().rev().nth(39).map_or(before, |(at, _)| &before[at..]);
     let whereabouts = if lead.is_empty() { "at its very start".to_string() } else { format!("the first of it after \"{}\"", shown(lead, 40)) };
     let places = if runs.len() == 1 { "in one place".to_string() } else { format!("in {} places", runs.len()) };
-    Some(format!(
-        "refused: {what} holds control markup of a chat format ({places}, {whereabouts}), and none leaves in a message or a record. If a call went wrong while this was written, send it again with its text alone; if the markup is what the text is about, name it in words."
-    ))
+    Some(format!("{places}, {whereabouts}"))
 }
 
 /// Another instance's text as it is shown: without what a page or a prompt
@@ -155,6 +155,17 @@ pub(crate) fn shown(text: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// One line of another instance's text to its last character: a charter's
+/// name, its goal and the words of its frame, and what was said of an
+/// epoch's end. The protocol bounds each of them. No bound of ours comes
+/// after it: a note in the place of markup makes a text longer, and a cut
+/// at the protocol's own bound left out the end of such a goal, which the
+/// acceptance signs, before the soul that judges it and the operator who
+/// answers for it.
+pub(crate) fn whole(text: &str) -> String {
+    readable(text, usize::MAX, false).text
 }
 
 /// What every line of another instance's text of several lines begins with
@@ -514,7 +525,7 @@ pub(crate) fn end_block(epoch: &str, how: End, reason: &str, goal: &str) -> Stri
     let why = if reason.trim().is_empty() {
         String::new()
     } else {
-        let words = shown(reason.trim(), WHOLE_END_WORDS);
+        let words = whole(reason.trim());
         let stop = if words.ends_with(['.', '!', '?']) { "" } else { "." };
         format!(" What was said of it: {words}{stop}")
     };
@@ -544,7 +555,9 @@ The operator is forming an epoch with this instance as its leader. Goal: {goal}\
 2. Tell the operator in a few sentences what the frame says.\n\
 When the members have joined, ask each for its part with one poll, ratify what you take with another \"frame\" message, then assign the work.",
         name = shown(name, 64),
-        goal = shown(goal, GOAL_SHOWN),
+        // Whole: the frame is drafted from it, and before the epoch is,
+        // nothing else shows this instance the rest of it.
+        goal = whole(goal),
         machines = if invited == 1 { "machine is" } else { "machines are" },
     )
 }
@@ -611,14 +624,13 @@ pub(crate) fn lead_row(epoch: &str, took_over: bool) -> String {
     if took_over { format!("{ROW_PREFIX} epoch {} is led from here]", shown(epoch, 40)) } else { format!("{ROW_PREFIX} epoch {} begun]", shown(epoch, 40)) }
 }
 
-/// The row of the closing turn.
 /// The row of the closing turn. It keeps the epoch's goal and the words it
 /// ended with whole: the record the end leaves cuts a long one and names
 /// this row (the swarm tracker's #4).
 pub(crate) fn end_row(epoch: &str, how: End, goal: &str, reason: &str) -> String {
-    let mut row = format!("{ROW_PREFIX} epoch {} ended: {}]\nGoal: {}", shown(epoch, 40), how.as_str(), shown(goal, WHOLE_GOAL));
+    let mut row = format!("{ROW_PREFIX} epoch {} ended: {}]\nGoal: {}", shown(epoch, 40), how.as_str(), whole(goal));
     if !reason.trim().is_empty() {
-        row.push_str(&format!("\nWhat was said of its end: {}", shown(reason, WHOLE_END_WORDS)));
+        row.push_str(&format!("\nWhat was said of its end: {}", whole(reason)));
     }
     row
 }
@@ -1245,6 +1257,13 @@ The request:\n> Read archive K7.\n</swarm_work>"
         // The goal and the end's words whole, as long as the charter and the service let them be.
         let (goal, words) = ("g".repeat(embra_swarm::charter::GOAL_MAX_BYTES), "w".repeat(embra_swarm::node::END_WORDS_MAX));
         assert_eq!(end_row("e", End::Broken, &goal, &words), format!("[Swarm epoch e ended: broken]\nGoal: {goal}\nWhat was said of its end: {words}"));
+        // A note in the place of markup makes a text longer than its bound, and cuts nothing off it.
+        let grown = |end: &str| format!("<|x|>{} {end}", "w".repeat(embra_swarm::charter::GOAL_MAX_BYTES - 6 - end.len()));
+        let row = end_row("e", End::Broken, &grown("the goal ends"), &grown("the words end"));
+        assert!(row.contains("the goal ends\nWhat was said of its end: ") && row.ends_with("the words end") && !row.contains('…'), "{}", row.len());
+        assert!(end_block("e", End::Broken, &grown("the words end"), "g").contains("the words end. Nothing more is sent"));
+        // The leader's intelligence drafts the frame from the goal, and nothing else shows it one before the epoch is.
+        assert!(super::kickoff("survey", &grown("the goal ends"), 2).contains("the goal ends\n2 machines are invited next;"));
         let kickoff = kickoff("survey", "Map the three archives.", 2);
         assert!(kickoff.starts_with("[Swarm epoch being formed: survey]\nThe operator is forming an epoch with this instance as its leader. Goal: Map the three archives.\n2 machines are invited next;"), "{kickoff}");
         assert!(kickoff.contains("(task, ask, answer, report, decline, finding, poll, propose, frame, declare)"), "{kickoff}");

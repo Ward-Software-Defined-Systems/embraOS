@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 /// The most characters of a name, an address or an id.
 pub const NAME_MAX: usize = 64;
 pub const GOAL_MAX: usize = 2_000;
-pub const CHARTER_MAX: usize = 8_000;
+/// A charter as its operator reads it before answering for it: the largest
+/// one the protocol admits fits whole (embra-web's
+/// `the_largest_charter_reaches_the_page_whole`).
+pub const CHARTER_MAX: usize = 24_000;
 /// A note, a refusal's reason, the reason an epoch ended.
 pub const REASON_MAX: usize = 600;
 /// A build is said in this many characters at most: the protocol's own
@@ -30,14 +33,15 @@ pub const BUILD_MAX: usize = 96;
 /// The service's sentence on an epoch it holds apart (another build's), in
 /// characters.
 pub const HELD_APART_MAX: usize = 1024;
-/// A soul's judgment's reason: shown whole up to the charter's own bound,
-/// which the brain seals no longer one than (its clearance's record).
-pub const VERDICT_REASON_MAX: usize = CHARTER_MAX;
+/// A soul's judgment's reason, whole: the brain seals none longer
+/// (its clearance's record).
+pub const VERDICT_REASON_MAX: usize = 8_000;
 pub const SOUL_LINES_MAX: usize = 12;
 pub const SOUL_LINE_MAX: usize = 400;
 pub const TASK_TITLE_MAX: usize = 200;
 pub const TERM_MAX: usize = 64;
-pub const MEANING_MAX: usize = 400;
+/// The protocol's own bound of a meaning (`embra_swarm::frame`).
+pub const MEANING_MAX: usize = 512;
 /// How much of a message the wire shows.
 pub const PREVIEW_MAX: usize = 600;
 pub const PEERS_MAX: usize = 64;
@@ -1703,7 +1707,7 @@ mod tests {
         assert_eq!((state.peers.len(), state.members.len(), state.frame.kinds.len(), state.frame.terms.len(), state.can.len()), (PEERS_MAX, MEMBERS_MAX, KINDS_MAX, TERMS_MAX, CAN_MAX));
         assert!(state.peers.iter().all(|peer| peer.name.chars().count() == NAME_MAX && peer.seen_ms >= 200 - PEERS_MAX as u64), "the machines heard last stay");
         assert!(state.members.iter().all(|member| member.verdict.as_ref().unwrap().judge.len() == NAME_MAX));
-        // A judge's reason is held to the charter's bound, and one of a judge's usual length is whole.
+        // A judge's reason is held to its bound, and one of a judge's usual length is whole.
         let reason = |n: usize| state.members[n].verdict.as_ref().unwrap().reason.clone();
         assert_eq!((reason(0).text.len(), reason(0).cut, reason(0).bytes), (VERDICT_REASON_MAX, true, VERDICT_REASON_MAX as u64 + 5));
         assert_eq!((reason(1).text.len(), reason(1).cut), (1_055, false));

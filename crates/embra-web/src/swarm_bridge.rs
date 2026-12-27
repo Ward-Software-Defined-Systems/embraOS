@@ -348,14 +348,16 @@ fn epoch(info: Option<wire::EpochInfo>, charter: Option<&wire::Charter>) -> Opti
 /// A charter as an operator reads it before joining: the epoch, its goal,
 /// the bound, each member with the machine and the soul it joins as, the
 /// order the lead passes in, and the leader's first frame. The record
-/// itself is the bytes the members sign; this is a reading of them.
+/// itself is the bytes the members sign; this is a reading of them, each
+/// text to its last word: [`CHARTER_MAX`] holds the whole.
 fn charter_lines(charter: &wire::Charter) -> String {
+    let whole = |text: &str| shown(text, usize::MAX).text;
     let name_of = |member: u32| charter.members.get(member as usize).map_or_else(|| "?".to_string(), |member| shown_name(&member.instance));
     let mut text = format!(
         "Epoch \"{}\" ({})\nGoal: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nMembers:",
-        shown_name(&charter.name),
+        whole(&charter.name),
         epoch_id(&charter.epoch_id),
-        shown(&charter.goal, GOAL_MAX).text,
+        whole(&charter.goal),
         charter.turn_bound
     );
     for (number, member) in charter.members.iter().enumerate() {
@@ -369,16 +371,16 @@ fn charter_lines(charter: &wire::Charter) -> String {
         text.push_str(" no shared term and no kind of message beyond the built-in ones.");
     }
     for term in &frame.terms {
-        text.push_str(&format!("\n- term {}: {}", shown(&term.term, TERM_MAX).text, shown(&term.meaning, MEANING_MAX).text));
+        text.push_str(&format!("\n- term {}: {}", whole(&term.term), whole(&term.meaning)));
     }
     for kind in &frame.kinds {
         text.push_str(&format!(
             "\n- kind {} (from {}; {}; at most {} bytes): {}",
-            shown(&kind.name, TERM_MAX).text,
+            whole(&kind.name),
             if kind.may_send == wire::Sender::Leader as i32 { "the leader" } else { "anyone" },
             if kind.expects_answer { "answered" } else { "not answered" },
             kind.max_bytes,
-            shown(&kind.meaning, MEANING_MAX).text
+            whole(&kind.meaning)
         ));
     }
     text
@@ -965,10 +967,58 @@ pub(crate) mod tests {
         }
     }
 
-    /// A soul's reason reaches the page whole up to the charter's own
-    /// bound: a judge's paragraph of a thousand bytes is not cut.
+    /// The operator answers for a charter by what the page shows of it: the
+    /// largest one the protocol admits stands there to its last word, its
+    /// goal, every term and every meaning of its frame. A goal was cut at
+    /// the length of the epoch's head, with nothing beside it that said so.
     #[test]
-    fn a_verdicts_reason_reaches_the_page_whole_to_the_charters_bound() {
+    fn the_largest_charter_reaches_the_page_whole() {
+        use embra_swarm::charter::{GOAL_MAX_BYTES, INSTANCE_MAX_BYTES, NAME_MAX_BYTES};
+        use embra_swarm::frame::{FRAME_MAX_BYTES, FRAME_MAX_KINDS, FRAME_MAX_TERMS, KIND_NAME_MAX_BYTES, MEANING_MAX_BYTES, TERM_MAX_BYTES};
+        let filled = |end: &str, max: usize| format!("{}{end}", "w".repeat(max - end.len()));
+        // As many terms and kinds as a frame may have, since each is a line
+        // of its own, and their meanings as long as its bytes let them be.
+        let frame = |meaning: usize| wire::Frame {
+            version: 1,
+            terms: (0..FRAME_MAX_TERMS).map(|n| wire::FrameTerm { term: format!("term{n}"), meaning: filled(&format!(" meaning{n}."), meaning), by: 0 }).collect(),
+            kinds: (0..FRAME_MAX_KINDS)
+                .map(|n| wire::KindDecl { name: format!("k{n:0width$}", width = KIND_NAME_MAX_BYTES - 1), ordinal: n as u32 + 1, max_bytes: 65_536, meaning: filled(&format!(" kind{n}."), meaning), ..Default::default() })
+                .collect(),
+        };
+        let many = frame((20..MEANING_MAX_BYTES).rev().find(|meaning| frame(*meaning).encoded_len() <= FRAME_MAX_BYTES).unwrap());
+        // And one whose texts are each at their own bound.
+        let long = wire::Frame { terms: vec![wire::FrameTerm { term: filled(" term.", TERM_MAX_BYTES), meaning: filled(" meaning.", MEANING_MAX_BYTES), by: 0 }], ..frame(20) };
+        let names: Vec<String> = (0..embra_swarm::MAX_MEMBERS).map(|n| format!("n{n:0width$}", width = INSTANCE_MAX_BYTES - 1)).collect();
+        for frame in [many, long] {
+            assert_eq!(embra_swarm::frame::check(&frame), Ok(()));
+            let mut charter = charter_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            (charter.name, charter.goal) = (filled(" name.", NAME_MAX_BYTES), filled(" goal.", GOAL_MAX_BYTES));
+            charter.frame = Some(frame.clone());
+            let mut forming = running();
+            (forming.charter, forming.frame) = (charter.encode_to_vec(), Some(frame.clone()));
+            let page = snapshot_of(forming.clone());
+            let text = &page.charter;
+            assert!(!text.cut, "{} characters", text.text.chars().count());
+            assert!(text.text.contains(&format!("\nGoal: {}\nBound: ", charter.goal)) && text.text.starts_with(&format!("Epoch \"{}\"", charter.name)));
+            for (term, shown) in frame.terms.iter().zip(&page.frame.terms) {
+                assert!(text.text.contains(&format!("\n- term {}: {}", term.term, term.meaning)));
+                assert_eq!((&shown.name, &shown.meaning), (&term.term, &term.meaning), "and in the epoch's frame");
+            }
+            for (kind, shown) in frame.kinds.iter().zip(&page.frame.kinds) {
+                assert!(text.text.contains(&format!("65536 bytes): {}", kind.meaning)));
+                assert_eq!((&shown.name, &shown.meaning), (&kind.name, &kind.meaning));
+            }
+            // The page holds what it is sent to its own bounds, and cuts none of it there.
+            let mut feed = embra_tools_core::swarm::Feed::default();
+            feed.apply(SwarmMsg::Snapshot(Box::new(page.clone())));
+            assert_eq!((&feed.state.charter, &feed.state.frame), (&page.charter, &page.frame));
+        }
+    }
+
+    /// A soul's reason reaches the page whole up to the bound it is sealed
+    /// within: a judge's paragraph of a thousand bytes is not cut.
+    #[test]
+    fn a_verdicts_reason_reaches_the_page_whole() {
         let reason = "The charter asks each member for one account of its own work. ".repeat(17);
         assert!(reason.len() > REASON_MAX && reason.len() < VERDICT_REASON_MAX);
         let mut snapshot = running();

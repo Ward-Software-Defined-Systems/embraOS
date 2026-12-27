@@ -18,7 +18,7 @@ use embra_common::proto::swarm::control_request::Control;
 use super::charter::CharterView;
 use super::command::{Accept, Invites, Planned, Show, Step, USAGE};
 use super::hub::Hub;
-use super::texts::shown;
+use super::texts::{shown, whole};
 use super::{Off, Pause, Role, Standing, ToolPolicy, known};
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
@@ -481,9 +481,9 @@ fn charter_text(hub: &Hub) -> String {
             let names: Vec<String> = view.members.iter().map(|name| shown(name, 64)).collect();
             format!(
                 "Epoch \"{}\" ({})\nGoal: {}\nLeader: {}\nMembers, in the order the lead passes in: {}\nBound: {} swarm turns an hour for each instance; work past it waits\nThis instance: {}\nCharter sha256: {}\n{}\n{}",
-                shown(&view.name, 64),
+                whole(&view.name),
                 view.epoch,
-                shown(&view.goal, super::texts::WHOLE_GOAL),
+                whole(&view.goal),
                 shown(view.name_of(view.leader()), 64),
                 names.join(", "),
                 view.bound,
@@ -540,16 +540,16 @@ fn frame_lines(frame: &wire::Frame) -> String {
         return text;
     }
     for term in &frame.terms {
-        text.push_str(&format!("\n- term {}: {}", shown(&term.term, 64), shown(&term.meaning, 512)));
+        text.push_str(&format!("\n- term {}: {}", whole(&term.term), whole(&term.meaning)));
     }
     for kind in &frame.kinds {
         text.push_str(&format!(
             "\n- kind {} (from {}; {}; at most {} bytes): {}",
-            shown(&kind.name, 32),
+            whole(&kind.name),
             if kind.may_send == wire::Sender::Leader as i32 { "the leader" } else { "anyone" },
             if kind.expects_answer { "answered" } else { "not answered" },
             kind.max_bytes,
-            shown(&kind.meaning, 512)
+            whole(&kind.meaning)
         ));
     }
     text
@@ -1384,6 +1384,30 @@ mod tests {
                 wire::invite_whom::Whom::Machine(vec![7; 32]),
             ]
         );
+    }
+
+    /// The operator answers for the charter that is signed: `/swarm
+    /// charter` shows each of its texts to the last word, however long the
+    /// notes in the place of markup made it, as the judge reads them.
+    #[tokio::test]
+    async fn the_operator_reads_every_text_of_a_charter_to_its_last_word() {
+        use prost::Message as _;
+        let rig = Rig::new("charter-whole").await;
+        let (hub, _link) = hub_in_epoch(1);
+        for (at, (charter, ends)) in super::super::charter::at_the_bounds().into_iter().enumerate() {
+            let mut snapshot = running(1);
+            snapshot.seq = 60 + at as u64;
+            snapshot.charter = charter.encode_to_vec();
+            snapshot.frame = charter.frame.clone();
+            hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) });
+            let text = rig.run(&hub, "charter").await.text;
+            for end in &ends {
+                assert!(text.contains(end), "the operator does not read the text that ends in {end:?}");
+            }
+            assert!(!text.contains('…') && !crate::chat_markup::holds(&text));
+            let frame = rig.run(&hub, "frame").await.text;
+            assert!(ends[2..].iter().all(|end| frame.contains(end)), "{frame}");
+        }
     }
 
     /// Where an epoch is formed, offered or under way, the order the lead
