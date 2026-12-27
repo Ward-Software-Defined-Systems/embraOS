@@ -43,7 +43,8 @@ const MEANINGFUL_EDGE_LIMIT: u32 = 2000;
 ///   (`target_id` + `target_collection`) — merged client-side into one
 ///   ranked window.
 ///   The old single `$or` filter forced WardSONDB into a full collection
-///   scan per hop (its planner cannot index `$or`), which at ~99k edges ×
+///   scan per hop (it indexes no `$or` that stands beside another key, as
+///   the type constraint does here), which at ~99k edges ×
 ///   hundreds of hops put 5–8 minute latencies on every retrieval. The
 ///   arm-split window is EXACTLY the `$or` window (any member of the union's
 ///   top-K is in its own arm's top-K); only membership at an exact
@@ -283,8 +284,8 @@ pub(crate) fn edge_query_body(filter: serde_json::Map<String, serde_json::Value>
 /// single-field `idx_edge_source_id` (boot-ensured; post-F2 planners refuse
 /// to serve single-field lookups from compound indexes, while pre-F2 builds
 /// ride a `source_id`-leading compound's prefix instead). NEVER wrap the
-/// arms in a `$or` (or any combinator): WardSONDB plans every `$or` as a
-/// full collection scan, which is the 5–8 min production latency this split
+/// arms in a `$or`: beside another key WardSONDB plans one as a full
+/// collection scan, which is the 5–8 min production latency this split
 /// removed (2026-07-04). Optional type/weight constraints ride as siblings;
 /// the planner applies them as a post-filter over the index matches.
 pub(crate) fn source_arm_filter(
@@ -659,9 +660,10 @@ mod edge_query_body_tests {
 
     #[test]
     fn hot_path_arm_bodies_never_contain_or() {
-        // THE guard for the 2026-07-04 fix: WardSONDB plans every `$or` as a
-        // full collection scan, so the traversal hot path must never emit
-        // one. If this fails, retrieval latency regresses ~300x.
+        // THE guard for the 2026-07-04 fix: WardSONDB plans an `$or` beside
+        // another key as a full collection scan, so the traversal hot path
+        // must never emit one. If this fails, retrieval latency regresses
+        // ~300x.
         for f in [
             source_arm_filter("memory.semantic", "n", Some(&[EdgeType::Refines]), Some(0.1)),
             target_arm_filter("memory.semantic", "n", Some(&[EdgeType::Refines]), Some(0.1)),

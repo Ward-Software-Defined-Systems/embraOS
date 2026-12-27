@@ -50,6 +50,8 @@ If module source originates inside the OS (operator-authored via Guardian, or �
 
 `same_session`, `temporal` and `tag_overlap` are nearly all of a graph's edges: 430,271 of 433,325 on a production graph (99.3%). They grow about 1.7 times faster than the node layer (edges +44.5% against nodes +26% over 19 days), and 21% of sampled nodes exceed the 500-edge auto window.
 
+Most of them can be tag edges: on a graph of 470 nodes, 67,654 of 104,068 edges (65%) are `tag_overlap`. A derivation looks at the 50 newest memories of each tag in each of the three collections, so tag edges grow with the number of memories and of their tags, and not with the square of the nodes.
+
 That layer's headline justification was per-turn depth-2 expansion during retrieval: density was the substrate expansion needed to find adjacent nodes. Measurement retired that argument, and retrieval does no expansion now. Expansion reached a 1,000-node slab (42% of the graph) that was 97.7–99.6% auto-reached, cost ~96% of retrieval latency, and contributed **nothing** to the injected top-20 on any query tested.
 
 What remains is `knowledge_traverse`, which the intelligence invokes deliberately rather than on every turn — and the control case is instructive: identity nodes carry no auto edges, and a traversal from one is **100% meaningful**. The graph is useful exactly where the auto layer does not drown it.

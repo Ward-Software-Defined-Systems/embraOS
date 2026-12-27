@@ -18,6 +18,7 @@ use tracing::warn;
 use crate::config::SystemConfig;
 use crate::db::WardsonDbClient;
 
+use super::traversal::AUTO_EDGE_TYPE_NAMES;
 use super::types::EdgeType;
 
 const MEMORY_COLLECTIONS: [&str; 3] = ["memory.entries", "memory.semantic", "memory.procedural"];
@@ -226,7 +227,7 @@ async fn derive_edges_inner(
         ids.dedup();
         ids
     };
-    let stored = match existing_edges(db, new_doc_id, &others, edges_to_insert.len()).await {
+    let stored = match existing_edges(db, new_doc_id, &others).await {
         Ok(stored) => stored,
         Err(e) => {
             warn!(
@@ -310,24 +311,32 @@ fn edge_key(edge: &serde_json::Value) -> (String, String, String) {
     (field("source_id"), field("target_id"), field("edge_type"))
 }
 
-/// The stored edges between `doc_id` and `others`, in either direction,
-/// as `edge_key`s: one read per direction, `$in` over the ids on the other
-/// end, both served by the `source_id` index (#35). The window is the
-/// planned count plus one per arm: every planned edge may be stored once,
-/// and a window that fills is an error, as a read that fails is — never an
-/// absence, since the caller writes no edge on an unknown (#57).
+/// The stored automatic edges between `doc_id` and `others`, in either
+/// direction, as `edge_key`s: one read per direction (#35), each led by
+/// `doc_id`, so that the index on that end serves it and it looks at the
+/// edges of one document. The parts of an `$and` are tried in the order
+/// they are written; the keys of one object are tried by their name, and
+/// the edges that come in were read by `source_id`: every edge of every
+/// candidate, at every save. A link a person or the intelligence made is
+/// of no type that is planned here, and is not read.
+///
+/// The window is twice what is stored between them in one direction, an
+/// edge of each automatic type for each id: two saves at once can each
+/// write their pair's. One that fills is an error, as a read that fails is
+/// — never an absence, since the caller writes no edge on an unknown (#57).
 async fn existing_edges(
     db: &WardsonDbClient,
     doc_id: &str,
     others: &[&str],
-    planned: usize,
 ) -> Result<HashSet<(String, String, String)>> {
-    let limit = planned + 1;
+    let limit = 2 * others.len() * AUTO_EDGE_TYPE_NAMES.len() + 1;
     let mut stored = HashSet::new();
-    for (arm, filter) in [
-        ("out", json!({ "source_id": doc_id, "target_id": { "$in": others } })),
-        ("in", json!({ "source_id": { "$in": others }, "target_id": doc_id })),
-    ] {
+    for (arm, own, other) in [("out", "source_id", "target_id"), ("in", "target_id", "source_id")] {
+        let filter = json!({ "$and": [
+            { own: doc_id },
+            { other: { "$in": others } },
+            { "edge_type": { "$in": AUTO_EDGE_TYPE_NAMES } },
+        ] });
         let docs = db
             .query("memory.edges", &json!({ "filter": filter, "limit": limit }))
             .await?;
@@ -440,33 +449,35 @@ mod derivation_tests {
         assert!(!requests.iter().any(|r| r.url.path().starts_with("/memory.edges/docs")), "nothing was written");
     }
 
-    /// A store that answers the existence reads the way the server does:
-    /// the per-edge filter of the check this replaces, and the two `$in`
-    /// arms of the prefetch, over the same stored edges. Both forms give
-    /// the same answer on every stored set.
-    struct EdgeStore(Vec<(&'static str, &'static str, &'static str)>);
+    /// A store that answers the existence reads the way the server does,
+    /// over the stored edges it holds: a field's equality, `$in`, and the
+    /// parts of an `$and`.
+    struct EdgeStore(Vec<(String, String, String)>);
+
+    impl EdgeStore {
+        fn of(edges: &[(&str, &str, &str)]) -> Self {
+            Self(edges.iter().map(|(s, t, e)| (s.to_string(), t.to_string(), e.to_string())).collect())
+        }
+
+        fn matches(filter: &serde_json::Value, edge: &serde_json::Value) -> bool {
+            filter.as_object().expect("a filter is an object").iter().all(|(field, want)| match (field.as_str(), want) {
+                ("$and", parts) => parts.as_array().expect("the parts of an $and").iter().all(|part| Self::matches(part, edge)),
+                (field, serde_json::Value::String(want)) => edge[field] == *want,
+                (field, want) => want["$in"].as_array().unwrap_or_else(|| panic!("no such filter here: {want}")).contains(&edge[field]),
+            })
+        }
+    }
 
     impl wiremock::Respond for EdgeStore {
         fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
-            let filter = &body["filter"];
             let limit = body["limit"].as_u64().unwrap_or(u64::MAX) as usize;
-            let matches = |want: &serde_json::Value, have: &str| -> bool {
-                match want {
-                    serde_json::Value::String(s) => s == have,
-                    v => v["$in"].as_array().is_some_and(|ids| ids.iter().any(|i| i == have)),
-                }
-            };
             let rows: Vec<serde_json::Value> = self
                 .0
                 .iter()
-                .filter(|(s, t, e)| {
-                    matches(&filter["source_id"], s)
-                        && matches(&filter["target_id"], t)
-                        && (filter["edge_type"].is_null() || filter["edge_type"] == *e)
-                })
-                .take(limit)
                 .map(|(s, t, e)| serde_json::json!({"_id": format!("{s}-{t}-{e}"), "source_id": s, "target_id": t, "edge_type": e}))
+                .filter(|edge| Self::matches(&body["filter"], edge))
+                .take(limit)
                 .collect();
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": rows, "meta": {}}))
         }
@@ -518,7 +529,7 @@ mod derivation_tests {
             ("c1", "n1", "same_session"),
             ("n1", "c2", "temporal"),
         ];
-        Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(EdgeStore(stored.clone())).mount(&server).await;
+        Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(EdgeStore::of(&stored)).mount(&server).await;
         Mock::given(method("POST"))
             .and(path_regex(r"^/memory\.edges/docs"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": {"inserted": 9}, "meta": {}})))
@@ -551,6 +562,90 @@ mod derivation_tests {
             .filter(|r| r.url.path() == "/memory.edges/query")
             .count();
         assert_eq!(reads, 2, "one read per direction, not one per planned edge");
+    }
+
+    /// Both reads are led by the new document: the database serves an `$and`
+    /// from the index on the first of its parts that has one, so a read
+    /// looks at the edges of that one document. The edges that come in were
+    /// asked for by the ids on their other end, which keys sorted by their
+    /// name put first, and each save read every edge of every candidate.
+    #[tokio::test]
+    async fn the_prefetch_reads_the_edges_of_the_new_document_and_of_no_candidate() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let server = MockServer::start().await;
+        let candidate = serde_json::json!({"ok": true, "data": [{"_id": "c1", "created_at": now, "tags": ["t"], "session": "s1"}], "meta": {}});
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/memory\.(entries|semantic|procedural)/query$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(candidate))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(EdgeStore::of(&[])).mount(&server).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        derive_edges(&db, "n1", "memory.semantic", "s1", &["t".to_string()], &now, &config()).await.unwrap();
+
+        let asked: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/memory.edges/query")
+            .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["filter"].clone())
+            .collect();
+        assert_eq!(asked.len(), 2);
+        for (filter, (own, other)) in asked.iter().zip([("source_id", "target_id"), ("target_id", "source_id")]) {
+            assert_eq!(
+                *filter,
+                serde_json::json!({"$and": [
+                    {own: "n1"},
+                    {other: {"$in": ["c1"]}},
+                    {"edge_type": {"$in": ["same_session", "temporal", "tag_overlap"]}},
+                ]})
+            );
+        }
+    }
+
+    /// What is stored between a document and its candidates is more than
+    /// what is planned now: each may hold an edge of every automatic type
+    /// from earlier derivations, and links a person or the intelligence
+    /// made. None of it fills the window, which would leave the new edges
+    /// unwritten.
+    #[tokio::test]
+    async fn stored_edges_that_are_not_planned_again_do_not_fill_the_window() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let long_ago = "2020-01-01T00:00:00+00:00";
+        let server = MockServer::start().await;
+        // Three candidates by their tag alone, met before in every way, and one that was not.
+        let candidates: Vec<serde_json::Value> = ["c1", "c2", "c3", "c4"].iter().map(|id| serde_json::json!({"_id": id, "created_at": long_ago, "tags": ["t"], "source_session": "s0"})).collect();
+        struct ByTag(Vec<serde_json::Value>);
+        impl wiremock::Respond for ByTag {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+                let rows = if body["filter"]["tags"].is_null() { Vec::new() } else { self.0.clone() };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": rows, "meta": {}}))
+            }
+        }
+        Mock::given(method("POST")).and(path("/memory.semantic/query")).respond_with(ByTag(candidates)).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/memory\.(entries|procedural)/query$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": [], "meta": {}})))
+            .mount(&server)
+            .await;
+        let mut stored = Vec::new();
+        for c in ["c1", "c2", "c3"] {
+            for kind in ["same_session", "temporal", "tag_overlap", "related_to", "refines", "depends_on"] {
+                stored.extend([("n1", c, kind), (c, "n1", kind)]);
+            }
+        }
+        Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(EdgeStore::of(&stored)).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/memory\.edges/docs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": {"inserted": 2}, "meta": {}})))
+            .mount(&server)
+            .await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        derive_edges(&db, "n1", "memory.semantic", "s1", &["t".to_string()], &now, &config()).await.unwrap();
+        let edge = |s: &str, t: &str| (s.to_string(), t.to_string(), "tag_overlap".to_string());
+        assert_eq!(written(&server).await, [edge("c4", "n1"), edge("n1", "c4")]);
     }
 
     /// A window that fills is no answer: nothing is written.
@@ -594,7 +689,7 @@ mod existing_edges_tests {
     async fn ask(answer: ResponseTemplate) -> anyhow::Result<std::collections::HashSet<(String, String, String)>> {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(answer).mount(&server).await;
-        existing_edges(&WardsonDbClient::from_url(&server.uri()), "a", &["b"], 4).await
+        existing_edges(&WardsonDbClient::from_url(&server.uri()), "a", &["b"]).await
     }
 
     /// A failed existence read is an error, not "nothing stored" (#57).
@@ -608,8 +703,9 @@ mod existing_edges_tests {
         ], "meta": {}}));
         let stored = ask(one).await.unwrap();
         assert!(stored.contains(&("a".to_string(), "b".to_string(), "same_session".to_string())));
-        // The window is the planned count plus one; an answer that fills it is no answer.
-        let full: Vec<serde_json::Value> = (0..5)
+        // The window is twice an edge of each automatic type for the one id, plus one; an
+        // answer that fills it is no answer.
+        let full: Vec<serde_json::Value> = (0..7)
             .map(|i| serde_json::json!({"_id": format!("e{i}"), "source_id": "a", "target_id": "b", "edge_type": "same_session"}))
             .collect();
         let filled = ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": full, "meta": {}}));

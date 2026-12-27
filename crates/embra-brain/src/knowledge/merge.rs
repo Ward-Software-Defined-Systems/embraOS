@@ -911,7 +911,7 @@ mod tests {
                 body["sort"],
                 serde_json::json!([{"weight": "desc"}, {"created_at": "desc"}])
             );
-            // Any combinator reverts the arm to a full collection scan.
+            // An `$or` beside other keys is a full collection scan.
             assert!(!body.to_string().contains("$or"));
         }
     }

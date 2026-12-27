@@ -689,8 +689,8 @@ fn session_entries_query_body(session: &str) -> serde_json::Value {
 /// unconditionally; WardSONDB's `$ne` would drop docs missing the field).
 ///
 /// Equality keys and the one `$ne`, nothing else: this body is sent once
-/// per session entry on every turn, and a combinator (`$or`, `$and`) in it
-/// would make the server scan the collection each time. Like 2a, a full
+/// per session entry on every turn, and an `$or` among its keys would make
+/// the server scan the collection each time. Like 2a, a full
 /// window is the normal case and is not logged.
 fn session_edge_query_body(entry_id: &str) -> serde_json::Value {
     json!({
