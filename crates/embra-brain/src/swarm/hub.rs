@@ -1889,15 +1889,16 @@ mod tests {
         hub.told(invited(1, wire::Phase::Invited));
         let before = |charter: &[u8]| wire::CharterBefore { charter: charter.to_vec(), member: 1, leads: false };
         let sha = |charter: &[u8]| hex::encode(sha2::Sha256::digest(charter));
+        let none = || Checked::NoVerdict { judge: "Native · m".into(), why: "x".into() };
 
         hub.judge(before(b"one"));
         assert_eq!(hub.take_to_judge(), Some(before(b"one")));
         assert_eq!(hub.take_to_judge(), None, "taken once");
-        hub.set_clearance(sha(b"one"), Checked::Nobody);
-        assert_eq!((hub.clearance(&sha(b"one")), hub.clearance(&sha(b"two"))), (Some(Checked::Nobody), None));
+        hub.set_clearance(sha(b"one"), none());
+        assert_eq!((hub.clearance(&sha(b"one")), hub.clearance(&sha(b"two"))), (Some(none()), None));
         // The same charter asked about again keeps its judgment until the new one is in.
         hub.judge(before(b"one"));
-        assert_eq!(hub.clearance(&sha(b"one")), Some(Checked::Nobody));
+        assert_eq!(hub.clearance(&sha(b"one")), Some(none()));
         // Another charter: the judgment of the first is none of it.
         hub.judge(before(b"two"));
         assert_eq!(hub.clearance(&sha(b"one")), None);
@@ -1908,7 +1909,7 @@ mod tests {
         hub.judge(before(b"two"));
         for (seq, phase) in [(3, wire::Phase::Idle), (4, wire::Phase::Running), (5, wire::Phase::Ended)] {
             hub.judge(before(b"two"));
-            hub.set_clearance(sha(b"two"), Checked::Nobody);
+            hub.set_clearance(sha(b"two"), none());
             hub.told(invited(seq, phase));
             assert_eq!((hub.take_to_judge(), hub.clearance(&sha(b"two"))), (None, None), "{phase:?}");
         }

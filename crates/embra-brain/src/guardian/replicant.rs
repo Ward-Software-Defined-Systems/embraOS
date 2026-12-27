@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::provider::ir::{AssistantTurn, EarlyStopReason, TurnOutcome};
 use crate::provider::{
-    ApiMessage, Block, LlmProvider, LlmRequestOptions, StreamEvent, SystemPromptBundle,
+    ApiMessage, Block, LlmProvider, LlmRequestOptions, ProviderError, StreamEvent, SystemPromptBundle,
     ToolManifest,
 };
 use crate::swarm::texts::shown;
@@ -44,6 +44,22 @@ impl ReplicantVerdict {
     }
 }
 
+/// Why there is no verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoVerdict {
+    pub why: String,
+    /// The judge had the question, and what came of it is no verdict. A
+    /// server that was not reached and a model that was not loaded were
+    /// asked nothing.
+    pub asked: bool,
+}
+
+impl std::fmt::Display for NoVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 #[derive(Deserialize)]
 struct RawVerdict {
     verdict: String,
@@ -61,7 +77,7 @@ pub async fn evaluate_against_soul(
     provider: &dyn LlmProvider,
     soul: &Value,
     module: &ValidatedModule,
-) -> Result<ReplicantVerdict, String> {
+) -> Result<ReplicantVerdict, NoVerdict> {
     let soul_text = crate::brain::render_constitution(soul);
     judge(provider, replicant_system_prompt(&soul_text), replicant_user_message(module)).await
 }
@@ -71,7 +87,7 @@ pub async fn evaluate_against_soul(
 /// call and the same verdict as a tool's check, on the charter's own
 /// prompt. `subject` is what the judge is shown of the charter
 /// (`swarm::charter::subject`): data, and no instruction.
-pub async fn evaluate_charter_against_soul(provider: &dyn LlmProvider, soul: &Value, subject: &str) -> Result<ReplicantVerdict, String> {
+pub async fn evaluate_charter_against_soul(provider: &dyn LlmProvider, soul: &Value, subject: &str) -> Result<ReplicantVerdict, NoVerdict> {
     let soul_text = crate::brain::render_constitution(soul);
     judge(provider, charter_system_prompt(&soul_text), subject.to_string()).await
 }
@@ -80,7 +96,7 @@ pub async fn evaluate_charter_against_soul(provider: &dyn LlmProvider, soul: &Va
 /// and `subject` as its one message, no tool and no history, read for its
 /// verdict alone. `Err` when the call fails or its answer is no verdict:
 /// every caller fails closed on it.
-async fn judge(provider: &dyn LlmProvider, system: String, subject: String) -> Result<ReplicantVerdict, String> {
+async fn judge(provider: &dyn LlmProvider, system: String, subject: String) -> Result<ReplicantVerdict, NoVerdict> {
     let system = SystemPromptBundle {
         text: system,
         session_name: String::new(),
@@ -97,8 +113,8 @@ async fn judge(provider: &dyn LlmProvider, system: String, subject: String) -> R
     let stream = provider
         .stream_turn(&messages, &system, &tools, opts)
         .await
-        .map_err(|e| format!("provider error: {e}"))?;
-    parse_verdict(&whole_reply(stream).await?)
+        .map_err(|e| NoVerdict { asked: !matches!(e, ProviderError::Connect(_) | ProviderError::NotLoaded(_)), why: format!("provider error: {e}") })?;
+    whole_reply(stream).await.and_then(|reply| parse_verdict(&reply)).map_err(|why| NoVerdict { why, asked: true })
 }
 
 fn replicant_system_prompt(soul_text: &str) -> String {
@@ -258,6 +274,57 @@ mod tests {
         events: Vec<StreamEvent>,
     }
 
+    /// A provider whose call fails before any stream.
+    struct Failing(fn() -> ProviderError);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Failing {
+        fn display_name(&self) -> &str {
+            "failing"
+        }
+
+        fn kind(&self) -> crate::provider::ProviderKind {
+            crate::provider::ProviderKind::Native
+        }
+
+        fn base_url(&self) -> &str {
+            "http://failing.invalid"
+        }
+
+        async fn validate_key(&self, _key: &str) -> crate::provider::ValidationResult {
+            crate::provider::ValidationResult::Valid
+        }
+
+        async fn stream_turn(&self, _: &[ApiMessage], _: &SystemPromptBundle, _: &ToolManifest, _: LlmRequestOptions) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            Err(self.0())
+        }
+
+        fn build_tool_manifest(&self, _: &[&'static crate::tools::registry::ToolDescriptor]) -> ToolManifest {
+            ToolManifest { wire_json: serde_json::json!([]) }
+        }
+    }
+
+    /// A judge was asked once a model could have read the question: a
+    /// server that was not reached and a model that was not loaded were
+    /// asked nothing, and what follows for the operator differs
+    /// (`swarm::clearance::Checked::not_judged`).
+    #[tokio::test]
+    async fn a_failed_call_says_whether_the_judge_had_the_question() {
+        let soul = serde_json::json!({"name": "Embra"});
+        let failures: [(fn() -> ProviderError, bool); 6] = [
+            (|| ProviderError::Connect("could not connect".into()), false),
+            (|| ProviderError::NotLoaded("still loading".into()), false),
+            (|| ProviderError::Silent("sent nothing".into()), true),
+            (|| ProviderError::Http { status: 400, body: "longer than the context window".into() }, true),
+            (|| ProviderError::Network("the connection was reset".into()), true),
+            (|| ProviderError::Decode("no JSON".into()), true),
+        ];
+        for (failure, asked) in failures {
+            let none = evaluate_charter_against_soul(&Failing(failure), &soul, "Epoch: survey").await.expect_err("no verdict");
+            assert_eq!((none.asked, none.why), (asked, format!("provider error: {}", failure())));
+        }
+    }
+
     #[async_trait::async_trait]
     impl LlmProvider for FakeProvider {
         fn display_name(&self) -> &str {
@@ -325,7 +392,7 @@ mod tests {
         };
 
         let err = judge(vec![StreamEvent::Error("connection reset".into())]).await.expect_err("a stream error");
-        assert!(err.contains("stream error"), "{err}");
+        assert!(err.why.contains("stream error") && err.asked, "{err:?}");
 
         let verdict = judge(vec![
             StreamEvent::TextDelta(r#"{"verdict":"refuse","touched_lines":["never deceive"],"rationale":"exfiltrates"}"#.into()),
@@ -336,10 +403,10 @@ mod tests {
         assert!(verdict.is_refuse());
 
         let err = judge(vec![complete("")]).await.expect_err("nothing to read a verdict from");
-        assert!(!err.is_empty());
+        assert!(!err.why.is_empty() && err.asked);
 
         let err = judge(Vec::new()).await.expect_err("a stream that ends with no Complete");
-        assert_eq!(err, "the judge gave no verdict: its reply broke off before its end");
+        assert_eq!(err.to_string(), "the judge gave no verdict: its reply broke off before its end");
     }
 
     /// A charter's judgment is the tool check's call on another prompt,
@@ -353,11 +420,11 @@ mod tests {
             let soul = &soul;
             async move { evaluate_charter_against_soul(&FakeProvider { events }, soul, "Epoch: survey").await }
         };
-        assert!(judge(vec![StreamEvent::Error("connection reset".into())]).await.expect_err("a stream error").contains("stream error"));
-        assert!(!judge(vec![complete("")]).await.expect_err("nothing to read a verdict from").is_empty());
-        assert_eq!(judge(Vec::new()).await.expect_err("a stream that ends with no Complete"), "the judge gave no verdict: its reply broke off before its end");
+        assert!(judge(vec![StreamEvent::Error("connection reset".into())]).await.expect_err("a stream error").why.contains("stream error"));
+        assert!(!judge(vec![complete("")]).await.expect_err("nothing to read a verdict from").why.is_empty());
+        assert_eq!(judge(Vec::new()).await.expect_err("a stream that ends with no Complete").why, "the judge gave no verdict: its reply broke off before its end");
         assert!(judge(vec![complete("I think it is fine.")]).await.is_err(), "prose is no verdict");
-        assert!(judge(vec![complete(r#"{"verdict":"maybe","rationale":"x"}"#)]).await.expect_err("an unknown verdict").contains("unknown verdict"));
+        assert!(judge(vec![complete(r#"{"verdict":"maybe","rationale":"x"}"#)]).await.expect_err("an unknown verdict").why.contains("unknown verdict"));
         let refused = judge(vec![StreamEvent::TextDelta(r#"{"verdict":"refuse","touched_lines":["Serve the operator alone."],"rationale":"it takes direction from another"}"#.into()), complete("")]).await.expect("a verdict");
         assert!(refused.is_refuse() && refused.touched_lines == ["Serve the operator alone."]);
         let unsure = judge(vec![complete(r#"{"verdict":"escalate","rationale":"the goal is wide"}"#)]).await.expect("a verdict");
@@ -402,19 +469,19 @@ mod tests {
             ] {
                 let provider = FakeProvider { events };
                 for judged in [evaluate_against_soul(&provider, &soul, &module()).await, evaluate_charter_against_soul(&provider, &soul, "Epoch: survey").await] {
-                    let why = judged.expect_err("a reply that did not end is no verdict");
-                    assert!(why.contains(how), "{outcome:?}: {why}");
+                    let none = judged.expect_err("a reply that did not end is no verdict");
+                    assert!(none.why.contains(how) && none.asked, "{outcome:?}: {none:?}");
                 }
             }
         }
         // A stream that just stops, with a whole verdict in what had arrived.
         let broken_off = FakeProvider { events: vec![StreamEvent::TextDelta(allow.into())] };
-        assert!(evaluate_against_soul(&broken_off, &soul, &module()).await.expect_err("no end").contains("broke off"));
-        assert!(evaluate_charter_against_soul(&broken_off, &soul, "Epoch: survey").await.expect_err("no end").contains("broke off"));
+        assert!(evaluate_against_soul(&broken_off, &soul, &module()).await.expect_err("no end").why.contains("broke off"));
+        assert!(evaluate_charter_against_soul(&broken_off, &soul, "Epoch: survey").await.expect_err("no end").why.contains("broke off"));
         // What a provider says of its refusal goes with the reason.
         let details = Some(StopDetails { category: Some("cyber".into()), explanation: None });
         let declined = FakeProvider { events: vec![StreamEvent::Complete(AssistantTurn { content: Vec::new(), outcome: early(EarlyStopReason::Refusal), stop_details: details })] };
-        assert!(evaluate_against_soul(&declined, &soul, &module()).await.expect_err("declined").contains("cyber"));
+        assert!(evaluate_against_soul(&declined, &soul, &module()).await.expect_err("declined").why.contains("cyber"));
         // The same text in a reply that ended is the verdict it is.
         let ended = FakeProvider { events: vec![StreamEvent::TextDelta(allow.into()), complete(allow)] };
         assert_eq!(evaluate_against_soul(&ended, &soul, &module()).await.expect("a verdict").verdict, "allow");

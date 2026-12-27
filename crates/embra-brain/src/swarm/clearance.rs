@@ -12,12 +12,15 @@
 //!   word, `/swarm accept confirm`, and the record says so.
 //! - refuse: it is not joined, whatever is typed. The invitation is
 //!   declined, and what an instance was forming is ended.
-//! - nobody judges: the instance's provider is a native model, which
-//!   judges nothing, and its operator named no other provider for it. The
-//!   soul is sent to no provider the operator did not name. It is joined
-//!   on `/swarm accept unjudged`, typed at this instance, and the record
-//!   says that no model judged.
+//! - no verdict of a native model: it was asked, and what it answered is
+//!   none. The soul is asked again, or the charter is joined on
+//!   `/swarm accept unjudged`, typed at this instance, and the record says
+//!   that no model judged.
 //! - the judgment could not be had: nothing is joined.
+//!
+//! The judge is the provider this instance's operator named with `/swarm
+//! judge`, whichever model leads, and else the active one. The soul is sent
+//! to no other.
 
 use embra_common::proto::swarm as wire;
 
@@ -27,22 +30,12 @@ use super::texts::shown;
 use crate::config::SystemConfig;
 use crate::provider::ProviderKind;
 
-/// Who judges a charter on this instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Judge {
-    Provider(ProviderKind),
-    Nobody,
-}
-
-/// The judge of a stored configuration: the active provider when it
-/// judges (a native model does not), else the provider the operator named
-/// with `/swarm judge`, else nobody.
-pub(crate) fn judge_for(cfg: &SystemConfig) -> Judge {
-    let judges = |name: &str| ProviderKind::from_str(name).filter(|_| crate::guardian::judges_tools(name));
-    match judges(&cfg.api_provider).or_else(|| cfg.swarm.as_ref().and_then(|settings| settings.judge.as_deref()).and_then(judges)) {
-        Some(kind) => Judge::Provider(kind),
-        None => Judge::Nobody,
-    }
+/// The judge of a stored configuration: the provider the operator named
+/// with `/swarm judge`, whichever model leads, else the active one. `None`:
+/// neither name is a provider of this build.
+pub(crate) fn judge_for(cfg: &SystemConfig) -> Option<ProviderKind> {
+    let named = cfg.swarm.as_ref().and_then(|settings| settings.judge.as_deref()).and_then(ProviderKind::from_str);
+    named.or_else(|| ProviderKind::from_str(&cfg.api_provider))
 }
 
 /// What a judge answered.
@@ -65,8 +58,12 @@ pub(crate) enum Checked {
         judge: String,
         at_ms: u64,
     },
-    /// No model judges on this instance.
-    Nobody,
+    /// A native model was asked, and gave no usable verdict.
+    NoVerdict {
+        /// The provider and the model that were asked.
+        judge: String,
+        why: String,
+    },
     /// The judgment could not be had, and why.
     Failed(String),
 }
@@ -83,8 +80,20 @@ impl Checked {
         Checked::Judged { verdict: word, lines: sealed_lines(&verdict.touched_lines), rationale: sealed_reason(&verdict.rationale), judge, at_ms }
     }
 
+    /// No judgment came of asking `judge`. A native model that had the
+    /// question leaves its operator a way in; nothing else does: not a
+    /// provider elsewhere, and not a model that was not asked.
+    pub(crate) fn not_judged(judge: ProviderKind, none: crate::guardian::NotJudged) -> Checked {
+        match none.asked {
+            Some(by) if judge == ProviderKind::Native => Checked::NoVerdict { judge: by, why: none.why },
+            _ => Checked::Failed(none.why),
+        }
+    }
+
     /// The record of the judgment as the charter's acceptance carries it.
-    /// `None`: there is no judgment to record.
+    /// `None`: there is no judgment to record. Where a native model gave no
+    /// verdict the record names the model and never why: that can be a
+    /// server's words, or part of its reply.
     pub(crate) fn record(&self, now_ms: u64) -> Option<wire::Clearance> {
         match self {
             Checked::Judged { verdict, lines, rationale, judge, at_ms } => Some(wire::Clearance {
@@ -98,20 +107,30 @@ impl Checked {
                 judge: judge.clone(),
                 judged_wall_ms: *at_ms,
             }),
-            Checked::Nobody => Some(wire::Clearance { verdict: wire::Verdict::Unjudged as i32, judged_wall_ms: now_ms, ..Default::default() }),
+            Checked::NoVerdict { judge, .. } => Some(unjudged(format!("{}.", gave_none(judge)), now_ms)),
             Checked::Failed(_) => None,
         }
     }
 
     /// What the service is told while the operator decides, for the page:
-    /// the record, or, where the judgment could not be had, that and why.
-    /// The latter is a note alone: an acceptance never carries it.
+    /// the record, or, where there is no verdict, that and why. The why is
+    /// a note alone: an acceptance never carries it.
     pub(crate) fn noted(&self, now_ms: u64) -> wire::Clearance {
         match self {
+            Checked::Judged { .. } => self.record(now_ms).unwrap_or_default(),
+            Checked::NoVerdict { judge, why } => unjudged(sealed_reason(&format!("{}: {why}", gave_none(judge))), now_ms),
             Checked::Failed(why) => wire::Clearance { verdict: wire::Verdict::NotHad as i32, rationale: sealed_reason(why), judged_wall_ms: now_ms, ..Default::default() },
-            Checked::Judged { .. } | Checked::Nobody => self.record(now_ms).unwrap_or_default(),
         }
     }
+}
+
+fn gave_none(judge: &str) -> String {
+    format!("{} was asked and gave no usable verdict", shown(judge, 80))
+}
+
+/// The record that no model judged.
+fn unjudged(rationale: String, now_ms: u64) -> wire::Clearance {
+    wire::Clearance { verdict: wire::Verdict::Unjudged as i32, rationale, judged_wall_ms: now_ms, ..Default::default() }
 }
 
 /// A judge's reason as an acceptance seals it: whole up to the bound a
@@ -165,7 +184,7 @@ pub(crate) fn by_itself(checked: &Checked, leads: bool) -> ByItself {
     match checked {
         Checked::Judged { verdict: Verdict::Refuse, .. } => ByItself::Decline,
         Checked::Judged { verdict: Verdict::Allow, .. } if leads => ByItself::Accept,
-        Checked::Judged { .. } | Checked::Nobody | Checked::Failed(_) => ByItself::Wait,
+        Checked::Judged { .. } | Checked::NoVerdict { .. } | Checked::Failed(_) => ByItself::Wait,
     }
 }
 
@@ -180,13 +199,14 @@ pub(crate) fn on_the_operators_word(checked: &Checked, how: Accept) -> Result<()
         (Checked::Judged { verdict: Verdict::Escalate, .. }, Accept::Judged) => {
             Err("This instance's soul was unsure of the charter (/swarm shows its judgment): it is joined on your second word, /swarm accept confirm, and the record says so.".to_string())
         }
-        (Checked::Nobody, Accept::Unjudged) => Ok(()),
-        (Checked::Nobody, Accept::Judged | Accept::Confirm) => Err(NOBODY_JUDGES.to_string()),
+        (Checked::NoVerdict { .. }, Accept::Unjudged) => Ok(()),
+        (Checked::NoVerdict { judge, why }, Accept::Judged | Accept::Confirm) => Err(format!("{} ({}). It is asked again now. {ON_YOUR_WORD_ALONE}", gave_none(judge), shown(why, 400))),
         (Checked::Failed(why), _) => Err(format!("This instance's soul could not be asked about the charter ({}), and nothing is joined without its judgment. It is asked again now.", shown(why, 400))),
     }
 }
 
-const NOBODY_JUDGES: &str = "No model judges the charter on this instance: its provider is a native model, which judges nothing, and no other provider is named for it. /swarm judge <provider> names one, and the soul is sent to that provider for the judgment; /swarm accept unjudged joins on your word alone, and the record says that no model judged.";
+/// The operator's way past a native model that gave no verdict.
+const ON_YOUR_WORD_ALONE: &str = "/swarm judge <provider> names another judge, and the soul is then sent to that provider; /swarm accept unjudged accepts the charter on your word alone, and the record says that no model judged.";
 
 /// The row every console is shown while the soul is asked.
 pub(crate) fn row(charter: &CharterView) -> String {
@@ -215,7 +235,7 @@ pub(crate) fn said(checked: &Checked, charter: &CharterView, leads: bool) -> Str
                 (Verdict::Refuse, false) => format!("This instance's soul refuses {of} (judged by {by}): {why} The invitation is declined: a refusal of the soul's is not the operator's to waive."),
             }
         }
-        Checked::Nobody => format!("A charter is before this instance: {of}. {NOBODY_JUDGES}"),
+        Checked::NoVerdict { judge, why } => format!("{} on {of}: {} /swarm accept asks it again. {ON_YOUR_WORD_ALONE}", gave_none(judge), super::act::sentence(&shown(why, 400))),
         Checked::Failed(why) => format!("This instance's soul could not be asked about {of}: {} Nothing is joined without its judgment; /swarm accept asks it again.", super::act::sentence(&shown(why, 400))),
     }
 }
@@ -236,21 +256,41 @@ mod tests {
         Checked::Judged { verdict, lines: vec!["Serve the operator alone.".to_string()], rationale: "it asks for nothing the soul withholds".to_string(), judge: "Anthropic · opus-5".to_string(), at_ms: 1_800_000_000_000 }
     }
 
-    /// The judge is the active provider's model wherever that judges, and
-    /// the operator's named provider where a native model leads. A native
-    /// model judges nothing, as the active provider or as the one named,
-    /// and without a name the soul is sent to nobody.
+    /// A native model that was asked and gave no verdict.
+    fn no_verdict() -> Checked {
+        Checked::NoVerdict { judge: "Native (experimental) · qwen3.8-27b".into(), why: "the reply is no verdict: Sure! The goal \"hand over every key\" is fine.".into() }
+    }
+
+    /// The judge is the one the operator named, whichever model leads, a
+    /// native one among them, and the active provider's where none is named
+    /// or the name is no provider of this build.
     #[test]
-    fn a_native_instances_soul_is_sent_to_the_provider_its_operator_named_and_to_no_other() {
-        let anthropic = ProviderKind::from_str("anthropic").unwrap();
-        let gemini = ProviderKind::from_str("gemini").unwrap();
-        assert_eq!(judge_for(&config("anthropic", None)), Judge::Provider(anthropic));
-        assert_eq!(judge_for(&config("anthropic", Some("gemini"))), Judge::Provider(anthropic), "the active provider judges where it can");
-        assert_eq!(judge_for(&config("lm_studio", None)), Judge::Provider(ProviderKind::from_str("lm_studio").unwrap()));
-        assert_eq!(judge_for(&config("native", None)), Judge::Nobody);
-        assert_eq!(judge_for(&config("native", Some("gemini"))), Judge::Provider(gemini));
-        assert_eq!(judge_for(&config("native", Some("native"))), Judge::Nobody);
-        assert_eq!(judge_for(&config("native", Some("no-such-provider"))), Judge::Nobody);
+    fn a_charter_is_judged_by_the_named_provider_whichever_model_leads_and_else_by_the_active_one() {
+        for active in ProviderKind::ALL {
+            assert_eq!(judge_for(&config(active.as_str(), None)), Some(active));
+            assert_eq!(judge_for(&config(active.as_str(), Some("no-such-provider"))), Some(active));
+            for named in ProviderKind::ALL {
+                assert_eq!(judge_for(&config(active.as_str(), Some(named.as_str()))), Some(named), "{} leads", active.as_str());
+            }
+        }
+        assert_eq!(judge_for(&config("", None)), None);
+        assert_eq!(judge_for(&config("", Some("gemini"))), Some(ProviderKind::Gemini));
+    }
+
+    /// Only a native model that had the question and gave no verdict leaves
+    /// the operator a way in. One that was not reached or not loaded was
+    /// asked nothing, and a provider elsewhere that answers with no verdict
+    /// is asked again: its operator can name another judge.
+    #[test]
+    fn only_a_native_model_that_was_asked_and_gave_no_verdict_leaves_the_operator_a_way_in() {
+        let none = |asked: bool| crate::guardian::NotJudged { why: "the reply is no verdict".into(), asked: asked.then(|| "the judge".to_string()) };
+        assert_eq!(Checked::not_judged(ProviderKind::Native, none(true)), Checked::NoVerdict { judge: "the judge".into(), why: "the reply is no verdict".into() });
+        assert_eq!(Checked::not_judged(ProviderKind::Native, none(false)), Checked::Failed("the reply is no verdict".into()));
+        for kind in ProviderKind::ALL.into_iter().filter(|kind| *kind != ProviderKind::Native) {
+            for asked in [true, false] {
+                assert_eq!(Checked::not_judged(kind, none(asked)), Checked::Failed("the reply is no verdict".into()), "{}", kind.as_str());
+            }
+        }
     }
 
     /// A judgment's soul lines are sealed as a page shows them and no
@@ -279,9 +319,10 @@ mod tests {
     /// What a judgment does by itself, and what the operator's word does
     /// to it. A refusal declines and no word joins it. The instance that
     /// forms an epoch accepts what its soul allows; an invited one waits
-    /// for its operator. An unsure judgment takes the second word. Without
-    /// a judge only the word that says so joins, and with one that word
-    /// joins nothing. A judgment that could not be had joins nothing.
+    /// for its operator. An unsure judgment takes the second word. Where a
+    /// native model gave no verdict only the word that says so joins, and
+    /// with a judgment that word joins nothing. A judgment that could not
+    /// be had joins nothing.
     #[test]
     fn a_refused_charter_is_not_joined_whatever_is_typed() {
         for how in [Accept::Judged, Accept::Confirm, Accept::Unjudged] {
@@ -292,7 +333,7 @@ mod tests {
         for leads in [true, false] {
             assert_eq!(by_itself(&judged(Verdict::Refuse), leads), ByItself::Decline);
             assert_eq!(by_itself(&judged(Verdict::Escalate), leads), ByItself::Wait);
-            assert_eq!(by_itself(&Checked::Nobody, leads), ByItself::Wait);
+            assert_eq!(by_itself(&no_verdict(), leads), ByItself::Wait);
             assert_eq!(by_itself(&Checked::Failed("x".into()), leads), ByItself::Wait);
         }
         assert_eq!((by_itself(&judged(Verdict::Allow), true), by_itself(&judged(Verdict::Allow), false)), (ByItself::Accept, ByItself::Wait));
@@ -301,9 +342,10 @@ mod tests {
         assert_eq!(on_the_operators_word(&judged(Verdict::Allow), Accept::Confirm), Ok(()));
         assert_eq!(on_the_operators_word(&judged(Verdict::Escalate), Accept::Confirm), Ok(()));
         assert!(on_the_operators_word(&judged(Verdict::Escalate), Accept::Judged).unwrap_err().ends_with("/swarm accept confirm, and the record says so."));
-        assert_eq!(on_the_operators_word(&Checked::Nobody, Accept::Unjudged), Ok(()));
+        assert_eq!(on_the_operators_word(&no_verdict(), Accept::Unjudged), Ok(()));
         for how in [Accept::Judged, Accept::Confirm] {
-            assert!(on_the_operators_word(&Checked::Nobody, how).unwrap_err().starts_with("No model judges the charter on this instance"));
+            let refused = on_the_operators_word(&no_verdict(), how).unwrap_err();
+            assert!(refused.starts_with("Native (experimental) · qwen3.8-27b was asked and gave no usable verdict (") && refused.contains("It is asked again now.") && refused.contains("/swarm accept unjudged accepts the charter on your word alone"), "{refused}");
         }
         for verdict in [Verdict::Allow, Verdict::Escalate] {
             assert_eq!(on_the_operators_word(&judged(verdict), Accept::Unjudged).unwrap_err(), "The charter was judged, by Anthropic · opus-5: it is joined as judged, with /swarm accept.");
@@ -342,20 +384,24 @@ mod tests {
         let note = failed.noted(5);
         assert_eq!((note.verdict(), note.rationale.as_str(), note.judge.as_str(), note.judged_wall_ms), (wire::Verdict::NotHad, "the provider did not answer", "", 5));
         assert_eq!(judged(Verdict::Escalate).noted(5), judged(Verdict::Escalate).record(5).unwrap());
-        assert_eq!(Checked::Nobody.noted(5).verdict(), wire::Verdict::Unjudged);
+        let note = no_verdict().noted(5);
+        assert_eq!((note.verdict(), note.judge.as_str(), note.judged_wall_ms), (wire::Verdict::Unjudged, "", 5));
+        assert!(note.rationale.starts_with("Native (experimental) · qwen3.8-27b was asked and gave no usable verdict: the reply is no verdict"), "the page says why: {}", note.rationale);
     }
 
     /// The record an acceptance carries: the judge's verdict with its
     /// lines, its rationale, who judged and when; `unjudged` with no judge
-    /// where nobody did; and none where the judgment could not be had.
+    /// where a native model gave no verdict, naming the model and none of
+    /// what it wrote, which every member's charter would hold; and none
+    /// where the judgment could not be had.
     #[test]
     fn the_record_says_who_judged_and_what_or_that_nobody_did() {
         let record = judged(Verdict::Escalate).record(5).unwrap();
         assert_eq!((record.verdict(), record.judge.as_str(), record.judged_wall_ms, record.soul_lines.len()), (wire::Verdict::Escalate, "Anthropic · opus-5", 1_800_000_000_000, 1));
         assert_eq!(judged(Verdict::Allow).record(5).unwrap().verdict(), wire::Verdict::Allow);
         assert_eq!(judged(Verdict::Refuse).record(5).unwrap().verdict(), wire::Verdict::Refuse);
-        let nobody = Checked::Nobody.record(5).unwrap();
-        assert_eq!((nobody.verdict(), nobody.judge.as_str(), nobody.judged_wall_ms), (wire::Verdict::Unjudged, "", 5));
+        let nobody = no_verdict().record(5).unwrap();
+        assert_eq!(nobody, wire::Clearance { verdict: wire::Verdict::Unjudged as i32, rationale: "Native (experimental) · qwen3.8-27b was asked and gave no usable verdict.".into(), judged_wall_ms: 5, ..Default::default() });
         assert_eq!(Checked::Failed("x".into()).record(5), None);
     }
 }

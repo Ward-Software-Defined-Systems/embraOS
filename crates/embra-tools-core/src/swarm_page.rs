@@ -265,7 +265,7 @@ fn has(can: &[String], word: &str) -> bool {
 /// The controls of the page as a whole, in the order they are drawn, of
 /// what the service says this instance's operator may do now. Not among
 /// them, because each is drawn where it belongs: the form of an epoch
-/// (`form`), the answer to a charter ([`accept_control`]), the answer to
+/// (`form`), the answer to a charter ([`accept_controls`]), the answer to
 /// a code (an invitation's row) and the removal of a member (its card).
 pub fn controls(can: &[String], phase: Phase, role: Role) -> Vec<Control> {
     let leads = role == Role::Leader;
@@ -302,24 +302,25 @@ pub fn controls(can: &[String], phase: Phase, role: Role) -> Vec<Control> {
 /// forming instance's (`leads`) accepts the charter it forms. A soul that
 /// allows is answered with one click (the forming instance accepts that
 /// by itself, and its service then lists no `accept`). One that was
-/// unsure, and one nobody could ask, are answered on the operator's word,
-/// which is asked twice and recorded as that. One that could not be had
-/// is asked for again. A refusal is not the operator's to waive, and while
-/// the soul is being asked there is nothing to answer with.
-pub fn accept_control(can: &[String], verdict: Option<&VerdictView>, leads: bool) -> Option<Control> {
-    if !has(can, "accept") {
-        return None;
-    }
-    let control = |label: &'static str, sure: Option<&'static str>, ask: Ask| Some(Control { word: "accept", label, sure, grave: false, ask });
-    match (verdict?.word, leads) {
-        (VerdictWord::Allow, false) => control("Join the epoch", None, Ask::of("accept")),
-        (VerdictWord::Allow, true) => control("Accept the charter", None, Ask::of("accept")),
-        (VerdictWord::Escalate, false) => control("Join on my word", Some("The soul was unsure. Join on my word"), Ask::with_text("accept", "confirm")),
-        (VerdictWord::Escalate, true) => control("Accept on my word", Some("The soul was unsure. Accept the charter on my word"), Ask::with_text("accept", "confirm")),
-        (VerdictWord::Unjudged, false) => control("Join unjudged", Some("No model judged the charter. Join unjudged"), Ask::with_text("accept", "unjudged")),
-        (VerdictWord::Unjudged, true) => control("Accept unjudged", Some("No model judged the charter. Accept it unjudged"), Ask::with_text("accept", "unjudged")),
-        (VerdictWord::NotHad, _) => control("Ask the soul again", None, Ask::of("accept")),
-        (VerdictWord::Refuse, _) => None,
+/// unsure is answered on the operator's word, which is asked twice and
+/// recorded as that. Where a native model was asked and gave no verdict
+/// the soul is asked again, or the charter is answered on the operator's
+/// word, asked twice as well. A judgment that could not be had is asked
+/// for again and nothing else. A refusal is not the operator's to waive,
+/// and while the soul is being asked there is nothing to answer with.
+pub fn accept_controls(can: &[String], verdict: Option<&VerdictView>, leads: bool) -> Vec<Control> {
+    let Some(verdict) = verdict.filter(|_| has(can, "accept")) else { return Vec::new() };
+    let control = |label: &'static str, sure: Option<&'static str>, ask: Ask| Control { word: "accept", label, sure, grave: false, ask };
+    let again = control("Ask the soul again", None, Ask::of("accept"));
+    match (verdict.word, leads) {
+        (VerdictWord::Allow, false) => vec![control("Join the epoch", None, Ask::of("accept"))],
+        (VerdictWord::Allow, true) => vec![control("Accept the charter", None, Ask::of("accept"))],
+        (VerdictWord::Escalate, false) => vec![control("Join on my word", Some("The soul was unsure. Join on my word"), Ask::with_text("accept", "confirm"))],
+        (VerdictWord::Escalate, true) => vec![control("Accept on my word", Some("The soul was unsure. Accept the charter on my word"), Ask::with_text("accept", "confirm"))],
+        (VerdictWord::Unjudged, false) => vec![again, control("Join unjudged", Some("No model judged the charter. Join unjudged"), Ask::with_text("accept", "unjudged"))],
+        (VerdictWord::Unjudged, true) => vec![again, control("Accept unjudged", Some("No model judged the charter. Accept it unjudged"), Ask::with_text("accept", "unjudged"))],
+        (VerdictWord::NotHad, _) => vec![again],
+        (VerdictWord::Refuse, _) => Vec::new(),
     }
 }
 
@@ -330,7 +331,7 @@ pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         None => "The charter is before this instance's soul. Its judgment is shown here when it is in.",
         Some(VerdictWord::Allow) => "This instance's soul allows the charter. Joining is yours to decide.",
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is joined only on your word, and the record says so.",
-        Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's provider does not judge, and none is named with /swarm judge. It is joined only on your word, given here, and the record says that it was not judged.",
+        Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or join on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
         Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is joined without its judgment: ask it again.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: the charter is not joined.",
     }
@@ -343,7 +344,7 @@ pub fn leader_judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         None => "The charter is before this instance's soul. Its judgment is shown here when it is in.",
         Some(VerdictWord::Allow) => "This instance's soul allows the charter: it is accepted here.",
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is accepted only on your word, and the record says so.",
-        Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's provider does not judge (a native model judges nothing), and none is named with /swarm judge. It is accepted only on your word, given here, and the record says that it was not judged.",
+        Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or accept the charter on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
         Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is accepted without its judgment: ask it again.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: what was being formed is ended.",
     }
@@ -1079,7 +1080,7 @@ mod tests {
             of(&["void", "start"], Phase::Forming, Role::None),
             [("start", "Start the epoch", false, Ask::of("start")), ("void", "Void what is formed", true, Ask::confirmed("void"))]
         );
-        // The forming instance's own answer is drawn beside its soul's judgment (`accept_control`), not here.
+        // The forming instance's own answer is drawn beside its soul's judgment (`accept_controls`), not here.
         assert_eq!(of(&["void", "accept"], Phase::Forming, Role::None), [("void", "Void what is formed", true, Ask::confirmed("void"))]);
         assert_eq!(of(&["decline", "accept", "code"], Phase::Invited, Role::None), [("decline", "Decline the invitation", false, Ask::of("decline"))]);
         // The leader's page, and a member's: one word, and what it does for each.
@@ -1118,18 +1119,15 @@ mod tests {
     #[test]
     fn a_charter_is_answered_by_what_the_soul_made_of_it() {
         let may = can(&["decline", "accept"]);
-        assert_eq!(accept_control(&may, None, false), None, "the soul is being asked");
-        assert_eq!(accept_control(&may, Some(&verdict(VerdictWord::Refuse)), false), None, "a refusal is not waived");
-        let allow = accept_control(&may, Some(&verdict(VerdictWord::Allow)), false).unwrap();
-        assert_eq!((allow.label, allow.sure, allow.grave, allow.ask), ("Join the epoch", None, false, Ask::of("accept")));
-        let unsure = accept_control(&may, Some(&verdict(VerdictWord::Escalate)), false).unwrap();
-        assert_eq!((unsure.label, unsure.sure.is_some(), unsure.ask), ("Join on my word", true, Ask::with_text("accept", "confirm")));
-        let unjudged = accept_control(&may, Some(&verdict(VerdictWord::Unjudged)), false).unwrap();
-        assert_eq!((unjudged.label, unjudged.sure.is_some(), unjudged.ask), ("Join unjudged", true, Ask::with_text("accept", "unjudged")));
-        let again = accept_control(&may, Some(&verdict(VerdictWord::NotHad)), false).unwrap();
-        assert_eq!((again.label, again.sure, again.ask), ("Ask the soul again", None, Ask::of("accept")), "a judgment that could not be had is asked for again");
+        let offered = |can: &[String], word: Option<VerdictWord>| accept_controls(can, word.map(verdict).as_ref(), false).into_iter().map(|control| (control.label, control.sure.is_some(), control.ask)).collect::<Vec<_>>();
+        assert_eq!(offered(&may, None), [], "the soul is being asked");
+        assert_eq!(offered(&may, Some(VerdictWord::Refuse)), [], "a refusal is not waived");
+        assert_eq!(offered(&may, Some(VerdictWord::Allow)), [("Join the epoch", false, Ask::of("accept"))]);
+        assert_eq!(offered(&may, Some(VerdictWord::Escalate)), [("Join on my word", true, Ask::with_text("accept", "confirm"))]);
+        assert_eq!(offered(&may, Some(VerdictWord::Unjudged)), [("Ask the soul again", false, Ask::of("accept")), ("Join unjudged", true, Ask::with_text("accept", "unjudged"))]);
+        assert_eq!(offered(&may, Some(VerdictWord::NotHad)), [("Ask the soul again", false, Ask::of("accept"))], "a judgment that could not be had is asked for again, and nothing joins without it");
         // Answered already, or no charter: no button, whatever the judgment.
-        assert_eq!(accept_control(&can(&["decline"]), Some(&verdict(VerdictWord::Allow)), false), None);
+        assert_eq!(offered(&can(&["decline"]), Some(VerdictWord::Allow)), []);
         // And the line beside it says each case in words.
         let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::Refuse), Some(VerdictWord::NotHad)]
             .into_iter()
@@ -1148,17 +1146,18 @@ mod tests {
     #[test]
     fn the_leaders_charter_is_answered_by_what_its_soul_made_of_it() {
         let may = can(&["void", "accept"]);
-        assert_eq!(accept_control(&may, None, true), None, "the soul is being asked");
-        assert_eq!(accept_control(&may, Some(&verdict(VerdictWord::Refuse)), true), None, "a refusal is not waived");
-        let unsure = accept_control(&may, Some(&verdict(VerdictWord::Escalate)), true).unwrap();
-        assert_eq!((unsure.label, unsure.sure.is_some(), unsure.ask), ("Accept on my word", true, Ask::with_text("accept", "confirm")));
-        let unjudged = accept_control(&may, Some(&verdict(VerdictWord::Unjudged)), true).unwrap();
-        assert_eq!((unjudged.label, unjudged.sure, unjudged.ask), ("Accept unjudged", Some("No model judged the charter. Accept it unjudged"), Ask::with_text("accept", "unjudged")));
-        let again = accept_control(&may, Some(&verdict(VerdictWord::NotHad)), true).unwrap();
-        assert_eq!((again.label, again.sure, again.ask), ("Ask the soul again", None, Ask::of("accept")));
-        assert_eq!(accept_control(&may, Some(&verdict(VerdictWord::Allow)), true).map(|control| control.label), Some("Accept the charter"), "listed only where accepting by itself failed");
+        let offered = |can: &[String], word: Option<VerdictWord>| accept_controls(can, word.map(verdict).as_ref(), true).into_iter().map(|control| (control.label, control.sure, control.ask)).collect::<Vec<_>>();
+        assert_eq!(offered(&may, None), [], "the soul is being asked");
+        assert_eq!(offered(&may, Some(VerdictWord::Refuse)), [], "a refusal is not waived");
+        assert_eq!(offered(&may, Some(VerdictWord::Escalate)), [("Accept on my word", Some("The soul was unsure. Accept the charter on my word"), Ask::with_text("accept", "confirm"))]);
+        assert_eq!(
+            offered(&may, Some(VerdictWord::Unjudged)),
+            [("Ask the soul again", None, Ask::of("accept")), ("Accept unjudged", Some("No model judged the charter. Accept it unjudged"), Ask::with_text("accept", "unjudged"))]
+        );
+        assert_eq!(offered(&may, Some(VerdictWord::NotHad)), [("Ask the soul again", None, Ask::of("accept"))]);
+        assert_eq!(offered(&may, Some(VerdictWord::Allow)), [("Accept the charter", None, Ask::of("accept"))], "listed only where accepting by itself failed");
         // Answered: the service lists no accept, and nothing is drawn.
-        assert_eq!(accept_control(&can(&["void"]), Some(&verdict(VerdictWord::Unjudged)), true), None);
+        assert_eq!(offered(&can(&["void"]), Some(VerdictWord::Unjudged)), []);
 
         let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::NotHad), Some(VerdictWord::Refuse)]
             .into_iter()

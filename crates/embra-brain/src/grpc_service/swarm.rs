@@ -157,7 +157,7 @@ impl Desk<'_> {
             return Reply::refusal("Not run: /swarm accept. This instance's soul is asked about the charter first, and it is asked now: its judgment follows on every console. /swarm accept then.");
         };
         if let Err(why) = clearance::on_the_operators_word(&checked, how) {
-            if matches!(checked, Checked::Failed(_)) {
+            if matches!(checked, Checked::NoVerdict { .. } | Checked::Failed(_)) {
                 self.hub.judge(before);
             }
             return Reply::refusal(format!("Not run: /swarm accept. {why}"));
@@ -1374,13 +1374,13 @@ impl Runner {
         let checked = match crate::config::load_config(&self.mover.db).await {
             Err(why) => Checked::Failed(format!("the stored configuration could not be read ({why})")),
             Ok(cfg) => match clearance::judge_for(&cfg) {
-                clearance::Judge::Nobody => Checked::Nobody,
-                clearance::Judge::Provider(judge) => {
+                None => Checked::Failed("no provider is set up on this instance".to_string()),
+                Some(judge) => {
                     let subject = crate::swarm::charter::subject(&charter, before.member);
                     let check = crate::guardian::run_charter_check(&self.mover.db, &cfg, judge, &subject, &self.seal);
                     match crate::guardian::unless_stopped(check, stop_check.triggered()).await {
                         None => Checked::Failed("its operator stopped the judgment before it was in".to_string()),
-                        Some(Err(why)) => Checked::Failed(why),
+                        Some(Err(none)) => Checked::not_judged(judge, none),
                         Some(Ok((verdict, by))) => Checked::judged(&verdict, by, now_ms()),
                     }
                 }
@@ -5801,12 +5801,13 @@ mod tests {
     }
 
     /// The instance that forms an epoch accepts what its soul allows by
-    /// itself: its operator's word was the forming. And where a native
-    /// model leads and its operator named no provider to judge, no model
-    /// is asked and the soul is sent to nobody: the charter is joined on
-    /// the word that says so, and the record says that no model judged.
+    /// itself: its operator's word was the forming. Where a native model
+    /// was asked and gave no verdict the operator's word asks it again, or
+    /// joins on the word that says so, and the record says that no model
+    /// judged; where the model was not asked no word joins. A provider the
+    /// operator named judges, whichever model leads.
     #[tokio::test]
-    async fn the_forming_instance_accepts_what_its_soul_allows_and_a_native_one_joins_unjudged_on_its_operators_word() {
+    async fn the_forming_instance_accepts_what_its_soul_allows_and_a_native_model_without_a_verdict_leaves_its_operators_word() {
         let (brain, model, before) = before_a_charter(0, json!({})).await;
         assert!(before.leads);
         let mut console = brain.console();
@@ -5818,20 +5819,41 @@ mod tests {
         let shown = console.through("end:").await;
         assert!(shown.iter().any(|frame| frame.starts_with("info:This instance's soul allows the charter of the epoch \"survey\" (3f9a1c2e77b0) it forms") && frame.ends_with("The charter is accepted here; /swarm start begins the epoch once machines have accepted it.")), "{shown:?}");
 
+        // No native model is loaded: none was asked, and no word joins.
         let (brain, model, before) = before_a_charter(1, json!({"api_provider": "native"})).await;
         let mut console = brain.console();
         let mut runner = brain.runner();
-        brain.hub.judge(before);
+        brain.hub.judge(before.clone());
         assert_eq!(runner.step().await, Next::Again);
         assert!(model.asked().await.is_empty(), "the soul is sent to no provider the operator did not name");
-        assert_eq!(controls(&brain), ["note:Unjudged"]);
+        assert_eq!(controls(&brain), ["note:NotHad"]);
         let shown = console.through("end:").await;
-        assert!(shown.iter().any(|frame| frame.starts_with("warning:A charter is before this instance: the charter of epoch \"survey\" (3f9a1c2e77b0), which atlas leads. No model judges the charter on this instance")), "{shown:?}");
+        assert!(shown.iter().any(|frame| frame.starts_with("warning:This instance's soul could not be asked about the charter of epoch \"survey\"")), "{shown:?}");
+        assert!(brain.swarm("accept unjudged").await.text.ends_with("nothing is joined without its judgment. It is asked again now."));
+        assert_eq!(brain.hub.take_to_judge(), Some(before.clone()));
+
+        // It was asked, and what it answered is no verdict.
+        let sha256 = crate::swarm::charter::CharterView::read(&before.charter).unwrap().sha256;
+        brain.hub.set_clearance(sha256, Checked::NoVerdict { judge: "Native (experimental) · qwen3.8-27b".into(), why: "the reply is no verdict: Sure!".into() });
         for word in ["accept", "accept confirm"] {
-            assert!(brain.swarm(word).await.text.starts_with("Not run: /swarm accept. No model judges the charter on this instance"));
+            let refused = brain.swarm(word).await.text;
+            assert!(refused.starts_with("Not run: /swarm accept. Native (experimental) · qwen3.8-27b was asked and gave no usable verdict (the reply is no verdict: Sure!). It is asked again now."), "{refused}");
+            assert_eq!(brain.hub.take_to_judge(), Some(before.clone()));
         }
         assert!(!brain.swarm("accept unjudged").await.refused);
-        assert_eq!(controls(&brain), ["note:Unjudged", "answer:accept:Some(Unjudged)"]);
+        assert_eq!(controls(&brain), ["note:NotHad", "answer:accept:Some(Unjudged)"]);
+        let answer = brain.link.controls.lock().unwrap()[1].control.clone();
+        let Some(wire::control_request::Control::Answer(wire::AnswerCharter { clearance: Some(record), .. })) = answer else { panic!("{answer:?}") };
+        assert_eq!((record.rationale.as_str(), record.judge.as_str()), ("Native (experimental) · qwen3.8-27b was asked and gave no usable verdict.", ""), "nothing the model wrote is sealed");
+
+        // A provider elsewhere that answers with no verdict leaves no such way in.
+        let (brain, model, before) = before_a_charter(1, json!({})).await;
+        let mut runner = brain.runner();
+        brain.hub.judge(before);
+        model.script.then(says("It looks fine to me."));
+        assert_eq!(runner.step().await, Next::Again);
+        let refused = brain.swarm("accept unjudged").await;
+        assert!(refused.refused && refused.text.ends_with("nothing is joined without its judgment. It is asked again now."), "{}", refused.text);
 
         // Named: the soul goes to that provider, for the judgment.
         let (brain, model, before) = before_a_charter(1, json!({"api_provider": "native", "swarm": {"judge": "lm_studio"}})).await;

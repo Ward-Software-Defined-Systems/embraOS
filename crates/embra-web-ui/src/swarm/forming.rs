@@ -5,7 +5,7 @@
 
 use embra_tools_core::swarm::{Epoch, InviteStanding, Invitation, Phase, REASON_MAX, Role, Text, VerdictView, VerdictWord};
 use embra_tools_core::swarm_page::{
-    Control, accept_control, code_ask, controls, judgment_line, judgment_word, leader_judgment_line, opening, short_id, shortened, spelled, standing_word, start_waits_for, verdict_word,
+    Control, accept_controls, code_ask, controls, judgment_line, judgment_word, leader_judgment_line, opening, short_id, shortened, spelled, standing_word, start_waits_for, verdict_word,
 };
 use leptos::prelude::*;
 
@@ -170,7 +170,7 @@ pub fn Forming() -> impl IntoView {
                         <p>{move || leader_judgment_line(judgment.get().as_ref())}</p>
                         {move || judgment.get().as_ref().map(|verdict| verdict_block(verdict, false))}
                         <div class="sw-acts">
-                            {move || accept_control(&can.get(), judgment.get().as_ref(), true).map(|control| view! { <Act control=control /> })}
+                            {move || accept_controls(&can.get(), judgment.get().as_ref(), true).into_iter().map(|control| { let row = control.label; view! { <Act control=control row=row /> } }).collect_view()}
                         </div>
                     </section>
                 })}
@@ -236,7 +236,7 @@ pub fn Invited() -> impl IntoView {
                     {move || verdict.get().as_ref().map(|verdict| verdict_block(verdict, answered()))}
                     {move || answered().then(|| view! { <p class="sw-note">"This instance answered. The epoch begins when its leader starts it."</p> })}
                     <div class="sw-acts">
-                        {move || accept_control(&can.get(), verdict.get().as_ref(), false).map(|control| view! { <Act control=control /> })}
+                        {move || accept_controls(&can.get(), verdict.get().as_ref(), false).into_iter().map(|control| { let row = control.label; view! { <Act control=control row=row /> } }).collect_view()}
                         {move || controls(&can.get(), Phase::Invited, Role::None).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}
                     </div>
                     <p class="sw-hint">

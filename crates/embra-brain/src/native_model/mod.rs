@@ -779,7 +779,7 @@ pub(crate) async fn until_followed(env: &Env, model: &str, wait: Duration) -> Re
             Gate::No(refusal) => return Err(ProviderError::Connect(refusal.sentence())),
             Gate::Wait if started.elapsed() >= wait => {
                 let state = status.map_or("not there", |s| s.state.as_str());
-                return Err(ProviderError::Silent(format!(
+                return Err(ProviderError::NotLoaded(format!(
                     "embrad has not started the native model after {}: its status is {state}; the request was dropped. /native shows what the model server is doing, and /model-wait sets how long embraOS waits",
                     span_words(wait)
                 )));
@@ -1227,7 +1227,7 @@ mod tests {
         contract::write_status(&env.status, &status(ServiceState::Off, None, "")).unwrap();
         let start = tokio::time::Instant::now();
         let err = within_a_day(until_followed(&env, "qwen3.8-27b", Duration::from_secs(300))).await.unwrap_err();
-        let ProviderError::Silent(text) = &err else { panic!("{err:?}") };
+        let ProviderError::NotLoaded(text) = &err else { panic!("{err:?}") };
         assert_eq!(
             text,
             "embrad has not started the native model after 5 minutes: its status is off; the request was dropped. /native shows what the model server is doing, and /model-wait sets how long embraOS waits"

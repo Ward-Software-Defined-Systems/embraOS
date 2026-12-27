@@ -468,7 +468,7 @@ where
         };
         if coming {
             if started.elapsed() >= wait {
-                return Err(ProviderError::Silent(still_loading_sentence(wait)));
+                return Err(ProviderError::NotLoaded(still_loading_sentence(wait)));
             }
             tokio::time::sleep(LOADING_POLL).await;
         } else {
@@ -940,7 +940,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let (again, calls) = scripted(vec![loading()]);
         let err = within_a_day(until_loaded(Duration::from_secs(300), loading(), again, records_say(NoAnswer::Unknown))).await.unwrap_err();
-        let ProviderError::Silent(text) = &err else { panic!("{err:?}") };
+        let ProviderError::NotLoaded(text) = &err else { panic!("{err:?}") };
         assert!(text.starts_with("the native model was still loading after 5 minutes; the request was dropped."), "{text}");
         assert_eq!(start.elapsed(), Duration::from_secs(300), "at the wait's end, not before and not after");
         assert_eq!(calls.get(), 300);
@@ -1001,7 +1001,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let (again, calls) = scripted(vec![refused()]);
         let err = within_a_day(until_loaded(Duration::from_secs(300), refused(), again, records_say(NoAnswer::Starting))).await.unwrap_err();
-        let ProviderError::Silent(text) = &err else { panic!("{err:?}") };
+        let ProviderError::NotLoaded(text) = &err else { panic!("{err:?}") };
         assert!(text.starts_with("the native model was still loading after 5 minutes; the request was dropped."), "{text}");
         assert_eq!((calls.get(), start.elapsed()), (300, Duration::from_secs(300)));
     }

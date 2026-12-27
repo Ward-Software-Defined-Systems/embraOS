@@ -956,31 +956,6 @@ fn provider_state_key(cfg: &SystemConfig) -> String {
         .unwrap_or_default()
 }
 
-/// What every caller of the check is told while a native model is the
-/// provider (experimental). The verdict is the active provider's model's,
-/// and a model of the size that runs on the machine is not a judge to gate
-/// a tool on: the check is not run, it decides nothing, and every caller
-/// fails closed. A tool that is ready keeps running: a call asks no check.
-const NO_CHECK_ON_A_NATIVE_MODEL: &str = "the replicant check is not run on a native model (experimental): judging a tool against the soul needs a larger model. Switch to another provider with /provider";
-
-/// Whether the model of the stored provider is asked for the verdict.
-pub(crate) fn judges_tools(provider: &str) -> bool {
-    use crate::provider::ProviderKind;
-    match ProviderKind::from_str(provider) {
-        Some(ProviderKind::Native) => false,
-        // A stored name that is no provider is `build_provider_from_config`'s
-        // to refuse.
-        Some(
-            ProviderKind::Anthropic
-            | ProviderKind::Gemini
-            | ProviderKind::OpenAi
-            | ProviderKind::Ollama
-            | ProviderKind::LmStudio,
-        )
-        | None => true,
-    }
-}
-
 /// Run the replicant check against the sealed soul for a validated
 /// module — the shared Gate 2 used by BOTH the brain's `propose` and the
 /// operator's `define` (the soul gates both authoring paths). Returns:
@@ -989,8 +964,7 @@ pub(crate) fn judges_tools(provider: &str) -> bool {
 ///   (operator setup) or refuse (brain must not self-author ungated)).
 /// - `Err(msg)` — the check is configured but could not run/complete, or the
 ///   soul document is missing beside a stored hash (the state trustd halts
-///   on: tamper or data loss, never a first boot), or a native model is the
-///   provider (`NO_CHECK_ON_A_NATIVE_MODEL`); callers fail closed
+///   on: tamper or data loss, never a first boot); callers fail closed
 ///   (no compile/proposal).
 /// - `Ok(Some((verdict, model)))` — a completed judgment + the judging
 ///   model id (for the audit record).
@@ -1010,11 +984,6 @@ async fn run_replicant_check_at(
     hash_path: &Path,
 ) -> Result<Option<(replicant::ReplicantVerdict, String)>, String> {
     let Some(soul) = sealed_soul(db, hash_path).await? else { return Ok(None) };
-    // After the soul read: before the seal there is nothing to judge
-    // against on any provider, and a `define` proceeds as it always has.
-    if !judges_tools(&cfg.api_provider) {
-        return Err(NO_CHECK_ON_A_NATIVE_MODEL.to_string());
-    }
     let provider =
         crate::grpc_service::build_provider_from_config(cfg, &provider_state_key(cfg))
             .map_err(|e| format!("replicant check could not run — {e}"))?;
@@ -1052,30 +1021,46 @@ async fn sealed_soul(db: &WardsonDbClient, hash_path: &Path) -> Result<Option<se
     }
 }
 
+/// Why a charter has no judgment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotJudged {
+    pub why: String,
+    /// The provider and the model that had the question and gave no
+    /// verdict, as a record names them. `None`: no model was asked.
+    pub asked: Option<String>,
+}
+
+impl From<String> for NotJudged {
+    fn from(why: String) -> Self {
+        NotJudged { why, asked: None }
+    }
+}
+
 /// The soul's judgment of an epoch's charter (embraOS-Epoch-Swarm,
-/// experimental), by the model of `judge`: the active provider, or the one
-/// this instance's operator named for it. `subject` is what the judge is
+/// experimental), by the model of `judge`: the provider this instance's
+/// operator named for it, or the active one. `subject` is what the judge is
 /// shown of the charter. Returns the verdict with who judged, as the
-/// record names it; an error is the sentence that says why there is none,
-/// and nothing is joined on it: no sealed soul, a soul that cannot be
-/// read, a provider that is not set up, a call that failed, an answer that
-/// is no verdict.
+/// record names it; an error says why there is none and whether a model was
+/// asked: no sealed soul, a soul that cannot be read, a provider that is
+/// not set up, a call that failed, an answer that is no verdict.
 pub(crate) async fn run_charter_check(
     db: &WardsonDbClient,
     cfg: &SystemConfig,
     judge: crate::provider::ProviderKind,
     subject: &str,
     hash_path: &Path,
-) -> Result<(replicant::ReplicantVerdict, String), String> {
-    let Some(soul) = sealed_soul(db, hash_path).await? else { return Err("no soul is sealed on this instance".to_string()) };
+) -> Result<(replicant::ReplicantVerdict, String), NotJudged> {
+    let Some(soul) = sealed_soul(db, hash_path).await? else { return Err("no soul is sealed on this instance".to_string().into()) };
     // The judge's provider as the stored configuration has it set up,
     // whichever provider is the active one.
     let mut judging = cfg.clone();
     judging.api_provider = judge.as_str().to_string();
     let provider = crate::grpc_service::build_provider_from_config(&judging, &provider_state_key(&judging)).map_err(|e| format!("{} is not set up to judge: {e}", judge.label()))?;
     let by = format!("{} · {}", judge.label(), provider.display_name());
-    let verdict = replicant::evaluate_charter_against_soul(provider.as_ref(), &soul, subject).await.map_err(|e| format!("the judgment could not be completed ({e})"))?;
-    Ok((verdict, by))
+    match replicant::evaluate_charter_against_soul(provider.as_ref(), &soul, subject).await {
+        Ok(verdict) => Ok((verdict, by)),
+        Err(none) => Err(NotJudged { why: format!("the judgment could not be completed ({none})"), asked: none.asked.then_some(by) }),
+    }
 }
 
 fn replicant_record(v: &replicant::ReplicantVerdict, model: &str, now: &str) -> ReplicantRecord {
@@ -2825,28 +2810,28 @@ mod replicant_gate_tests {
     /// else: where no soul is sealed there is no judgment, and so no
     /// joining; a soul document that is missing beside a stored hash, and
     /// a database that does not answer, are each an error too. A provider
-    /// that is not set up to judge says which.
+    /// that is not set up to judge says which. None of them asked a model.
     #[tokio::test]
     async fn a_charter_is_not_judged_without_a_sealed_soul() {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
         let anthropic = crate::provider::ProviderKind::from_str("anthropic").unwrap();
         let unsealed = hash_file("charter-unsealed", None);
-        assert_eq!(run_charter_check(&db, &config(), anthropic, "Epoch: survey", &unsealed).await.unwrap_err(), "no soul is sealed on this instance");
+        assert_eq!(run_charter_check(&db, &config(), anthropic, "Epoch: survey", &unsealed).await.unwrap_err(), NotJudged { why: "no soul is sealed on this instance".into(), asked: None });
 
         let sealed = hash_file("charter-missing", Some("abc"));
         let missing = run_charter_check(&db, &config(), anthropic, "Epoch: survey", &sealed).await.unwrap_err();
-        assert!(missing.starts_with("the soul document is missing but a sealed hash is stored at "), "{missing}");
+        assert!(missing.why.starts_with("the soul document is missing but a sealed hash is stored at ") && missing.asked.is_none(), "{missing:?}");
 
         mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {"name": "Embra"}}));
         mem.fail("soul.invariant", true);
         let unread = run_charter_check(&db, &config(), anthropic, "Epoch: survey", &sealed).await.unwrap_err();
-        assert!(unread.starts_with("soul read failed"), "{unread}");
+        assert!(unread.why.starts_with("soul read failed") && unread.asked.is_none(), "{unread:?}");
 
         // A sealed soul, and a judge that is not set up: an endpoint is asked of a local server.
         mem.fail("soul.invariant", false);
         let lm_studio = crate::provider::ProviderKind::from_str("lm_studio").unwrap();
         let not_set_up = run_charter_check(&db, &config(), lm_studio, "Epoch: survey", &sealed).await.unwrap_err();
-        assert!(not_set_up.starts_with("LM Studio is not set up to judge: "), "{not_set_up}");
+        assert!(not_set_up.why.starts_with("LM Studio is not set up to judge: ") && not_set_up.asked.is_none(), "{not_set_up:?}");
         for file in [unsealed, sealed] {
             let _ = std::fs::remove_dir_all(file.parent().unwrap());
         }
@@ -2971,18 +2956,19 @@ mod replicant_gate_tests {
         assert!(matches!(run_replicant_check_at(&db, &config(), &module, &absent).await, Ok(None)));
     }
 
-    /// While a native model is the provider (experimental) the check is not
-    /// run: no model is asked, nothing is decided, and a paste is not
-    /// compiled. Before the seal there is nothing to judge against, as on
-    /// every provider.
+    /// The check is the stored provider's model's, a native one's as any
+    /// other's. A model that is not loaded, and one whose server refuses,
+    /// decide nothing, and every caller fails closed: a paste is not
+    /// compiled and a rebuild is not made. Before the seal there is nothing
+    /// to judge against.
     #[tokio::test]
-    async fn on_a_native_model_the_check_decides_nothing_and_a_caller_fails_closed() {
+    async fn a_native_model_is_asked_for_the_verdict_and_without_one_every_caller_fails_closed() {
         let module = embra_guardian::validate(embra_guardian::shipped::HTTP_REQUEST.source, &reserved_names())
             .expect("the shipped source validates");
+        // No native model is chosen, so none is asked: this machine's own port is not called.
         let native: SystemConfig = serde_json::from_value(serde_json::json!({
             "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
-            "created_at": "", "version": "test", "api_provider": "native",
-            "openai_compat": {"native_model": "qwen3.8-27b"}
+            "created_at": "", "version": "test", "api_provider": "native"
         }))
         .expect("a configuration on a native model");
         let absent = hash_file("native-absent", None);
@@ -2995,15 +2981,11 @@ mod replicant_gate_tests {
         let db = Arc::new(WardsonDbClient::from_url(&server.uri()));
 
         let err = run_replicant_check_at(&db, &native, &module, &absent).await.unwrap_err();
-        assert_eq!(err, NO_CHECK_ON_A_NATIVE_MODEL);
-        assert!(err.contains("(experimental)") && err.contains("/provider"), "{err}");
+        assert!(err.starts_with("replicant check could not run — ") && err.contains("No native model is chosen."), "{err}");
 
         // The operator's paste: said in one sentence, and nothing compiled or written.
         let said = define(&db, embra_guardian::shipped::HTTP_REQUEST.source, std::future::pending()).await;
-        assert_eq!(
-            said,
-            "guardian: the replicant check is not run on a native model (experimental): judging a tool against the soul needs a larger model. Switch to another provider with /provider. 'http_request' not compiled — try again."
-        );
+        assert_eq!(said, format!("guardian: {err}. 'http_request' not compiled — try again."));
         // A stored tool's rebuild meets the same gate.
         let stored = ToolDoc::building(
             module.name.as_str(),
@@ -3014,7 +2996,7 @@ mod replicant_gate_tests {
             "1.94.1",
             "2026-11-22T00:00:00Z",
         );
-        assert_eq!(rebuild_gates(&db, &stored).await.err().as_deref(), Some(NO_CHECK_ON_A_NATIVE_MODEL));
+        assert_eq!(rebuild_gates(&db, &stored).await.err(), Some(err));
         let requests = server.received_requests().await.expect("the server records its requests");
         assert!(
             requests.iter().all(|r| r.method.as_str() == "GET"),
@@ -3022,8 +3004,7 @@ mod replicant_gate_tests {
             requests.iter().map(|r| format!("{} {}", r.method, r.url.path())).collect::<Vec<_>>()
         );
 
-        // The same configuration on another provider: the model is asked, as
-        // it always was. Its server refuses here, and that is what fails.
+        // A model whose server refuses: it was asked, and that is what fails.
         let model_server = MockServer::start().await;
         mount(&model_server, "POST", "/v1/chat/completions", ResponseTemplate::new(400).set_body_string("no such model")).await;
         let mut other = native.clone();
@@ -3034,15 +3015,20 @@ mod replicant_gate_tests {
         assert!(err.starts_with("replicant check could not complete") && err.contains("no such model"), "{err}");
         assert_eq!(model_server.received_requests().await.expect("its requests").len(), 1, "the model was asked");
 
+        // A charter's judge says as much, and whether it was asked.
+        use crate::provider::ProviderKind;
+        let asked = run_charter_check(&db, &other, ProviderKind::LmStudio, "Epoch: survey", &absent).await.unwrap_err();
+        assert_eq!(asked.asked.as_deref(), Some("LM Studio · m"));
+        assert!(asked.why.starts_with("the judgment could not be completed (provider error: ") && asked.why.contains("no such model"), "{}", asked.why);
+        let not_asked = run_charter_check(&db, &other, ProviderKind::Native, "Epoch: survey", &absent).await.unwrap_err();
+        assert_eq!(not_asked.asked, None);
+        assert!(not_asked.why.starts_with("Native (experimental) is not set up to judge: "), "{}", not_asked.why);
+
         // Before the seal: nothing to judge against, on a native model as on any.
         let unsealed = MockServer::start().await;
         mount(&unsealed, "GET", "/soul.invariant", ResponseTemplate::new(404)).await;
         let db = WardsonDbClient::from_url(&unsealed.uri());
         assert!(matches!(run_replicant_check_at(&db, &native, &module, &absent).await, Ok(None)));
-
-        for (provider, asked) in [("anthropic", true), ("gemini", true), ("ollama", true), ("lm_studio", true), ("native", false), ("no provider", true)] {
-            assert_eq!(judges_tools(provider), asked, "{provider}");
-        }
     }
 
     #[test]

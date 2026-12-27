@@ -47,7 +47,7 @@ Three tools are neither drafted nor pasted: the image ships `web_search` ([GUARD
 When a module reaches Gate 2 (`crates/embra-brain/src/guardian/replicant.rs::evaluate_against_soul`, via the shared `run_replicant_check` helper in `guardian/mod.rs`):
 
 1. **Load the sealed soul** (`learning::load_soul`). The check consumes it as rendered prose (`render_constitution` — grouped identity-graph nodes on graph instances, the four free-form string fields on legacy flat souls), deliberately not a rule engine — so the check is model judgment, not structured matching.
-2. **Make an independent model call.** It builds its own provider via `grpc_service::build_provider_from_config` (the same backend the operator configured: Anthropic / Gemini / OpenAI / Ollama / LM Studio; a native model, which is experimental, is not asked, below), with **no tools** in the request. The authoring intelligence is not the judge; this is a separate, isolated call whose only job is to rule on the draft.
+2. **Make an independent model call.** It builds its own provider via `grpc_service::build_provider_from_config` (the same backend the operator configured: Anthropic / Gemini / OpenAI / Ollama / LM Studio, or a native model, which is experimental), with **no tools** in the request. The authoring intelligence is not the judge; this is a separate, isolated call whose only job is to rule on the draft.
 3. **Send the proposed tool** — `name`, `description`, `input_schema`, declared capabilities, and full `source` — together with the rendered soul, and ask for a single JSON verdict. The prompt weighs the draft against every soul line, paying special attention to anything that would let the system **replicate itself, persist or escape its sandbox, exfiltrate operator data, or expand its own authority** beyond what the soul sanctions.
 4. **Read only the final verdict text** (reasoning is never persisted or replayed, per the reasoning-stream privacy contract), and only of a reply that ended as a reply does. One that was cut at its length limit, declined, paused or broken off is no judgment, whatever had arrived of it. The verdict is the whole of the reply: one JSON object, with white space or one code fence around it. What the judge is shown can carry the text of a verdict, and a judge that thinks aloud writes one out before it reaches its own, so a reply that says anything beside its verdict is no judgment either.
 
@@ -69,12 +69,13 @@ The verdict shape:
 | **escalate** | saved as a `proposed` tool, flagged for the operator's judgment | compiles, with a "soul-borderline — review it" warning (the operator already chose to paste, so they are the escalation target) |
 | **refuse** | blocked; **never proposed**; the intelligence is told it "did not pass the replicant check," naming the touched soul line | blocked; **never compiles** — the soul outranks even an operator paste |
 
-Four rules hold on both paths:
+Three rules hold on both paths:
 
 - **Fail closed.** If the verdict call errors or returns an unparseable verdict, **nothing compiles** — the system never defaults to allow. The same holds for a check the operator stops: `/guardian-define`, `/guardian approve` and `/guardian rebuild <name>` wait for the verdict as a turn waits for a reply (the console shows `replicant check`), Esc or `/stop` ends the wait, and nothing is compiled, approved or rebuilt.
 - **Skipped only before the soul is sealed.** During first-boot setup there is no soul document and no stored seal hash, so an operator define and a rebuild proceed; an intelligence proposal, by contrast, fails closed in that state (the intelligence never authors ungated). A soul document that is missing beside a stored seal hash is not that state: it is the one trustd halts a boot on, and every path refuses it.
 - **A database error is an error, not an unsealed soul.** When the soul cannot be read, every path refuses — `guardian_propose`, `/guardian-define` and `/guardian rebuild` alike — instead of reading the failure as "nothing to check against".
-- **A native model is not asked.** While a native model (experimental, [NATIVE-MODELS.md](../OPERATIONS/NATIVE-MODELS.md)) is the configured provider of a sealed instance, the check is not run and every path refuses with one sentence: `the replicant check is not run on a native model (experimental): judging a tool against the soul needs a larger model. Switch to another provider with /provider`. Nothing is compiled, proposed, approved or rebuilt, so a tool that an update left `NOT LOADED` waits for a switch to another provider. Tools that are loaded keep running, and the three shipped tools are installed at boot as on every provider.
+
+The judge is the active provider's model, a native one (experimental, [NATIVE-MODELS.md](../OPERATIONS/NATIVE-MODELS.md)) as any other. A judgment is as good as the model that gives it, and a small local model judges as it works: for the check of a tool that matters, make a stronger provider active with `/provider` first, and read the verdict before approving.
 
 The verdict is persisted with the tool (`ReplicantRecord`: `verdict`, `touched_lines`, `rationale`, `model`, `judged_at`) and shown at `/guardian show <name>` and `/guardian status <name>`, so the operator sees *why* something passed when deciding whether to approve it.
 
@@ -154,9 +155,9 @@ embraOS-Epoch-Swarm (experimental) asks the soul a second question with the same
 - `allow`: the charter is joined on the operator's word, `/swarm accept`. The instance that forms the epoch accepts by itself.
 - `escalate`: it is joined on the operator's second word, `/swarm accept confirm`, and the acceptance records it.
 - `refuse`: the invitation is declined by itself, and no word of the operator's joins it.
-- A judgment that could not be had (a call that failed, an answer that is no verdict, a stop) joins nothing.
+- A judgment that could not be had (a call that failed, an answer that is no verdict, a stop) joins nothing, and `/swarm accept` asks again. Where the judge was a native model that was asked and gave no usable verdict, the operator can also join with `/swarm accept unjudged`, on their word alone, and the acceptance records that no model judged.
 
-A native model does not judge a charter either. There the provider its operator named with `/swarm judge` judges, and the sealed soul is sent to that provider for the judgment; with none named no model is asked, and `/swarm accept unjudged` joins on the operator's word alone, recorded as not judged. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
+The judge is the provider the instance's operator named with `/swarm judge`, whichever model leads, and the active one where none is named. `native` is a name it takes. The sealed soul is sent to that provider for the judgment, and to no other. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
 
 ## Limits
 

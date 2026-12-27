@@ -8,7 +8,7 @@ A native model is a language model that runs on the machine itself. The image ca
 - **A GPU where the image has its backend.** The image runs a model on an NVIDIA GPU from Turing on through CUDA, on an AMD or Intel GPU through Vulkan (Mesa's RADV and ANV), and in a virtual machine on the host's GPU where the hypervisor offers the machine's virtio-gpu Vulkan (Mesa's Venus), on x86_64 and on aarch64; a machine whose GPU has no backend in the image runs it on the processor ([What a model needs](#what-a-model-needs), below, under A GPU). `embra.nativegpu=off` on the kernel line keeps a boot on the processor.
 - **Performance is being optimised.** embrad starts the model server with one set of arguments on every machine ([The model server](#the-model-server)), and how the server uses a machine's processors and its memory is not tuned for each machine. The figures under [What to expect](#what-to-expect) are what it does with those arguments.
 - **Images through a second file.** A model reads images through its image file, which an install brings with the model's own. A model that stands without it reads text alone: an image in a message then reaches it as one line of text that says so.
-- **No replicant check.** The Guardian's check is not run on a native model ([Guardian tools](#guardian-tools), below).
+- **It judges as it works.** While a native model leads, it is the judge of the Guardian's replicant check and of an epoch's charter, and a small model judges less well than a large one ([Guardian tools](#guardian-tools), below).
 
 Which processors and GPUs a model runs on, and what each model takes of memory, is in [VALIDATION-STATUS.md](../VALIDATION-STATUS.md). The commands are in [COMMAND-REFERENCE.md](COMMAND-REFERENCE.md) (`/native`, `/provider`, `/model`, `/effort`, `/model-wait`).
 
@@ -117,7 +117,9 @@ The intelligence asks the native model through the `native_ask` tool ([TOOL-REFE
 
 ## Guardian tools
 
-The replicant check is a model's judgement of a tool against the sealed soul ([REPLICANT-CHECK.md](../GUARDIAN/REPLICANT-CHECK.md)). It is not run on a native model: while one leads an instance whose soul is sealed, `/guardian-define`, `guardian_propose`, `/guardian approve` and the `/guardian rebuild` of a tool that needs one are refused with one sentence that names `/provider`, and nothing is compiled, proposed, approved or rebuilt. Tools that were approved keep running, and the three shipped tools are installed at boot as always. A tool that needs a rebuild after an update that changed the in-OS toolchain waits for a switch to another provider.
+The replicant check is a model's judgement of a tool against the sealed soul ([REPLICANT-CHECK.md](../GUARDIAN/REPLICANT-CHECK.md)), and while a native model leads it is the judge. Its reply has to be the verdict and nothing beside it. A reply that is anything else is no verdict: nothing is compiled, proposed, approved or rebuilt, and the command can be given again. The verdict is stored with the name of the model that gave it, which `/guardian show <name>` prints. For a stronger judge, switch with `/provider` before the tool is defined or approved.
+
+The charter of an epoch (embraOS-Epoch-Swarm, experimental) is judged in the same way. There another provider can be named as the judge while the native model goes on leading (`/swarm judge <provider>`), and where the native model was asked and gave no usable verdict the operator can join on their word alone (`/swarm accept unjudged`, [EPOCH-SWARM.md](EPOCH-SWARM.md)).
 
 ## The model server
 

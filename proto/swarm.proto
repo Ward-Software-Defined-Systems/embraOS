@@ -176,7 +176,7 @@ enum Verdict {
   VERDICT_ALLOW = 1;
   VERDICT_ESCALATE = 2;         // joined on the operator's word, after the judge was unsure
   VERDICT_REFUSE = 3;
-  VERDICT_UNJUDGED = 4;         // no model judged: joined on the operator's word
+  VERDICT_UNJUDGED = 4;         // a native model was asked and gave no usable verdict: joined on the operator's word
   VERDICT_NOT_HAD = 5;          // the soul could not be asked: a note while the operator decides; nothing is joined on it
 }
 

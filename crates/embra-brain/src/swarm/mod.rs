@@ -76,9 +76,9 @@ pub struct SwarmSettings {
     /// [`DEFAULT_TOOL_POLICY`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolPolicy>,
-    /// The provider the operator named to judge a charter when the active
-    /// one cannot (`/swarm judge`): an instance a native model leads sends
-    /// its soul to no other provider unless its operator says which.
+    /// The provider the operator named to judge every charter that comes
+    /// before this instance, whichever model leads it (`/swarm judge`);
+    /// unset, the active one judges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<String>,
     /// The swarm turns an hour an instance runs in an epoch that is formed

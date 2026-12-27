@@ -308,7 +308,7 @@ pub fn Open() -> impl IntoView {
                         </div>
                     </div>
                     <div class="sw-field">
-                        <span id="sw-judge-label">"The provider that judges a charter for this instance's soul"</span>
+                        <span id="sw-judge-label">"The provider that judges a charter for this instance's soul, whichever model leads (none: the active one)"</span>
                         <div class="sw-inline">
                             <input type="text" autocomplete="off" spellcheck="false" maxlength="64" aria-labelledby="sw-judge-label"
                                 prop:value=move || judge.get() on:input=move |e| judge.set(event_target_value(&e)) />

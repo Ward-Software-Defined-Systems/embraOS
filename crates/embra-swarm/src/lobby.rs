@@ -510,15 +510,22 @@ fn clearance_of(acceptance: &Acceptance) -> Option<Clearance> {
 /// The most of an operator's words a decline is sealed with, in characters.
 const DECLINE_WORDS_MAX: usize = 1024;
 
-/// Whether a clearance is a judgment, which an answer may be sealed with:
-/// one of the four verdicts a machine answers on. A note that the soul
-/// could not be asked (`NotHad`) is none: it is what the page shows while
-/// the operator decides, its reason is not the soul's, and it can be words
-/// that are not the OS's either (a model server's error, part of a reply
-/// that was no verdict). An unspecified one is none, and neither is a
-/// number this build does not know.
+/// Whether an answer may be sealed with a clearance: one of the four
+/// verdicts a machine answers on. A note that the soul could not be asked
+/// (`NotHad`) is none: it is what the page shows while the operator
+/// decides, its reason is not the soul's, and it can be words that are not
+/// the OS's either (a model server's error, part of a reply that was no
+/// verdict). An unspecified one is none, and neither is a number this
+/// build does not know.
 fn is_a_judgment(clearance: &Clearance) -> bool {
-    matches!(clearance.verdict(), SoulVerdict::Allow | SoulVerdict::Escalate | SoulVerdict::Refuse | SoulVerdict::Unjudged)
+    is_a_souls(clearance) || clearance.verdict() == SoulVerdict::Unjudged
+}
+
+/// Whether a clearance is what a soul said: a model judged. A note that
+/// none did (`Unjudged`) says why a native model that was asked gave no
+/// verdict, which is no word of the soul's, as with `NotHad`.
+fn is_a_souls(clearance: &Clearance) -> bool {
+    matches!(clearance.verdict(), SoulVerdict::Allow | SoulVerdict::Escalate | SoulVerdict::Refuse)
 }
 
 /// The clearance an operator's decline is sealed with: what this
@@ -526,7 +533,7 @@ fn is_a_judgment(clearance: &Clearance) -> bool {
 /// judge, its lines and its time), its rationale opened with the
 /// operator's words; without a judgment, `Unjudged` and the operator's
 /// words. A decline is never sealed as judged by nobody, and never with
-/// why the soul could not be asked ([`is_a_judgment`]).
+/// why there is no verdict ([`is_a_souls`]).
 fn declined_by_its_operator(judged: Option<Clearance>, note: &str, wall_ms: u64) -> Clearance {
     let words: String = note.trim().chars().filter(|c| !c.is_control()).collect();
     let words = match words.char_indices().nth(DECLINE_WORDS_MAX) {
@@ -534,7 +541,7 @@ fn declined_by_its_operator(judged: Option<Clearance>, note: &str, wall_ms: u64)
         None => words,
     };
     let said = if words.is_empty() { "Its operator declined.".to_string() } else { format!("Its operator declined: {}.", words.trim_end_matches('.')) };
-    match judged.filter(is_a_judgment) {
+    match judged.filter(is_a_souls) {
         Some(judged) => {
             let soul = judged.rationale.trim();
             let rationale = if soul.is_empty() { said } else { format!("{said} Its soul had said: {soul}") };
@@ -1790,6 +1797,8 @@ mod tests {
         let not_had = Clearance { verdict: Verdict::NotHad as i32, rationale: why.into(), soul_lines: Vec::new(), judge: String::new(), judged_wall_ms: WALL + 2 };
         let unspecified = Clearance { rationale: why.into(), ..Default::default() };
         let unknown = Clearance { verdict: 99, rationale: why.into(), ..Default::default() };
+        // A native model that was asked gave no verdict: an answer on that is the operator's to give, and the note's reason is no soul's word.
+        let gave_none = Clearance { verdict: Verdict::Unjudged as i32, ..not_had.clone() };
         let invited = |noted: &Clearance| {
             let mut room = Room::new(2);
             room.with(1, |lobby, _, now, _| lobby.open(now));
@@ -1801,7 +1810,7 @@ mod tests {
         };
 
         // The operator declines: what the inviting machine is sent, whatever note that is no judgment was kept.
-        for noted in [&not_had, &unspecified, &unknown] {
+        for noted in [&not_had, &unspecified, &unknown, &gave_none] {
             let mut room = invited(noted);
             room.with(1, |lobby, _, _, outs| lobby.void(WALL + 5, "not this week", outs)).unwrap();
             let row = room.row(0, 1);

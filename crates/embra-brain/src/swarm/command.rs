@@ -27,7 +27,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm form <name> <goal>  Form an epoch with this instance as its leader: the intelligence drafts the frame, then the machines are called.\n\
   /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not.\n\
   /swarm charter | frame     The charter before this instance or of its epoch; the epoch's frame.\n\
-  /swarm accept | decline    Answer the charter: accept asks this instance's soul first. accept confirm joins after the soul was unsure; accept unjudged joins where no model can judge.\n\
+  /swarm accept | decline    Answer the charter: accept asks this instance's soul first. accept confirm joins after the soul was unsure; accept unjudged joins where a native model was asked and gave no usable verdict.\n\
   /swarm start               Begin the epoch with the machines that accepted.\n\
   /swarm pause | resume      The leader: the epoch's work. A member: this instance's own swarm turns, which gives its consoles back.\n\
   /swarm leave [<reason>]    A member leaves the epoch.\n\
@@ -40,7 +40,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm ledger fetch <machine> <epoch> [at <address>]     Read a sealed ledger that machine granted this one: the epoch by its id whole, as that machine's /swarm ledger shows it.\n\
   /swarm tools [read-only|all]   What a swarm turn's tools may do on this instance.\n\
   /swarm enrich [on|off]     Whether a swarm turn here is handed what this instance's memory holds of its work.\n\
-  /swarm judge [<provider>|none]   The provider that judges a charter when the active one cannot.\n\
+  /swarm judge [<provider>|none]   The provider that judges a charter, whichever model leads; with none named, the active one.\n\
   /swarm roll [<turns>|auto [<share>]|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them, and with auto by how full the model's context window is (at 80% of it, or the share named, and when a local model server refuses a request for its size): at whichever comes first where both are set. off ends both; now moves it on at once.";
 
 /// How a charter is accepted.
@@ -50,7 +50,8 @@ pub(crate) enum Accept {
     Judged,
     /// Join after the soul was unsure: the operator's word.
     Confirm,
-    /// Join where no model can judge: the operator's word, recorded as such.
+    /// Join where a native model was asked and gave no usable verdict: the
+    /// operator's word, recorded as such.
     Unjudged,
 }
 
@@ -458,8 +459,8 @@ pub(crate) enum Step {
     /// Whether a swarm turn here is handed what this instance's memory
     /// holds of its work.
     SetEnrich(bool),
-    /// The provider that judges a charter when the active one cannot;
-    /// `None` names none any more.
+    /// The provider that judges a charter, whichever model leads; `None`
+    /// names none any more, and the active one judges.
     SetJudge(Option<String>),
     /// The size at which an epoch's session goes on in a new one, beside
     /// a share where one is set; `None` sets none any more, and no share

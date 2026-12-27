@@ -229,6 +229,12 @@ pub enum ProviderError {
     /// The text is the whole sentence the operator reads.
     #[error("{0}")]
     Silent(String),
+    /// The model was not there within the whole wait the provider allows:
+    /// its server was still loading it, or was never started. No model read
+    /// anything of the request, which was dropped and is not tried again.
+    /// The text is the whole sentence the operator reads.
+    #[error("{0}")]
+    NotLoaded(String),
     #[error("network: {0}")]
     Network(String),
     #[error("decode: {0}")]

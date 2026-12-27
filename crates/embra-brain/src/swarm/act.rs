@@ -196,7 +196,7 @@ fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool, st
         (V::Escalate, _) => format!("{whose} was unsure, and its operator decides"),
         (V::Unjudged, S::Accepted) => format!("no model judged it, and {joined}"),
         (V::Unjudged, S::Declined) => "no model judged it".to_string(),
-        (V::Unjudged, _) if of_this_instance => "no model judged it: you decide".to_string(),
+        (V::Unjudged, _) if of_this_instance => "no model judged it: /swarm accept asks again, and /swarm accept unjudged joins on your word".to_string(),
         (V::Unjudged, _) => "no model judged it: its operator decides".to_string(),
         (V::NotHad, S::Proposed) if of_this_instance => "this instance's soul could not be asked: /swarm accept asks it again".to_string(),
         (V::NotHad, _) => format!("{whose} could not be asked"),
@@ -722,6 +722,11 @@ pub(crate) async fn carry_out(planned: Planned, form: &str, deps: &Deps<'_>) -> 
     (step_out(planned, form, deps).await, dismissed)
 }
 
+/// The providers a charter's judge is named from.
+fn judges() -> Vec<&'static str> {
+    crate::provider::ProviderKind::ALL.iter().map(|kind| kind.as_str()).collect()
+}
+
 /// The step itself, after what comes before it.
 async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
     let hub = deps.hub;
@@ -761,8 +766,8 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         },
         Step::Show(Show::Judge) => match settings_of(deps.db).await {
             Ok(cfg) => said(match cfg.swarm.and_then(|swarm| swarm.judge) {
-                Some(judge) => format!("When the active provider cannot judge a charter against this instance's soul, {judge} does. /swarm judge none names no provider any more."),
-                None => "No provider is named to judge a charter when the active one cannot (a native model does not judge). Without one, such an instance joins an epoch on its operator's word alone: /swarm accept unjudged. /swarm judge <provider> names one; the soul is then sent to that provider for the judgment.".to_string(),
+                Some(judge) => format!("{judge} judges a charter against this instance's soul, whichever model leads. /swarm judge none leaves it to the active model again."),
+                None => format!("The active model judges a charter against this instance's soul. /swarm judge <provider> names another, used whichever model leads: one of {}. The soul is then sent to that provider for the judgment. A small local model judges as it works: a stronger one can be named for it here.", judges().join(", ")),
             }),
             Err(done) => done,
         },
@@ -871,11 +876,10 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
             Err(done) => done,
         },
         Step::SetJudge(judge) => {
-            if let Some(name) = &judge {
-                let kinds: Vec<&str> = crate::provider::ProviderKind::ALL.iter().map(|kind| kind.as_str()).filter(|kind| crate::guardian::judges_tools(kind)).collect();
-                if !kinds.contains(&name.as_str()) {
-                    return not_run("judge", format!("a provider that judges is one of {}, and {} is none of them. A native model does not judge", kinds.join(", "), shown(name, 40)));
-                }
+            if let Some(name) = &judge
+                && !judges().contains(&name.as_str())
+            {
+                return not_run("judge", format!("a judge is one of {}, and {} is none of them", judges().join(", "), shown(name, 40)));
             }
             match settings_of(deps.db).await {
                 Ok(mut cfg) => {
@@ -884,8 +888,8 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                         deps.db,
                         &cfg,
                         match judge {
-                            Some(name) => format!("When the active provider cannot judge a charter, {name} does: this instance's soul is sent to it for that judgment, and for nothing else."),
-                            None => "No provider is named to judge a charter when the active one cannot.".to_string(),
+                            Some(name) => format!("{name} judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment, and for nothing else."),
+                            None => "The active model judges a charter from now on.".to_string(),
                         },
                     )
                     .await
@@ -1415,12 +1419,14 @@ mod tests {
         assert!(rig.run(&hub, "enrich").await.text.starts_with("A swarm turn on this instance is handed none of its memory"));
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": false, "bound": 1}));
         assert_eq!(rig.run(&hub, "enrich on").await.text, "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text.");
-        assert!(rig.run(&hub, "judge").await.text.starts_with("No provider is named to judge a charter"));
-        assert_eq!(rig.run(&hub, "judge native").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, openai, ollama, lm_studio, and native is none of them. A native model does not judge.");
-        assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A provider that judges is one of anthropic, gemini, openai, ollama, lm_studio, and claude is none of them. A native model does not judge.");
-        assert_eq!(rig.run(&hub, "judge anthropic").await.text, "When the active provider cannot judge a charter, anthropic does: this instance's soul is sent to it for that judgment, and for nothing else.");
+        assert!(rig.run(&hub, "judge").await.text.starts_with("The active model judges a charter against this instance's soul. /swarm judge <provider> names another, used whichever model leads: one of anthropic, gemini, openai, ollama, lm_studio, native."));
+        assert_eq!(rig.run(&hub, "judge claude").await.text, "Not run: /swarm judge. A judge is one of anthropic, gemini, openai, ollama, lm_studio, native, and claude is none of them.");
+        assert_eq!(rig.run(&hub, "judge native").await.text, "native judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment, and for nothing else.");
+        assert_eq!(stored.lock().unwrap()["swarm"]["judge"], "native");
+        assert_eq!(rig.run(&hub, "judge anthropic").await.text, "anthropic judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment, and for nothing else.");
+        assert_eq!(rig.run(&hub, "judge").await.text, "anthropic judges a charter against this instance's soul, whichever model leads. /swarm judge none leaves it to the active model again.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "judge": "anthropic", "bound": 1}));
-        assert_eq!(rig.run(&hub, "judge none").await.text, "No provider is named to judge a charter when the active one cannot.");
+        assert_eq!(rig.run(&hub, "judge none").await.text, "The active model judges a charter from now on.");
         assert_eq!(stored.lock().unwrap()["swarm"], serde_json::json!({"tools": "read-only", "enrich": true, "bound": 1}));
         assert!(rig.run(&hub, "roll").await.text.starts_with("No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window."));
         assert_eq!(rig.run(&hub, "roll 40").await.text, "An epoch's session here goes on in a new one once it holds 40 turns, as /sessions counts them, before the next swarm turn.");
@@ -1689,6 +1695,7 @@ mod tests {
             (S::Declined, V::Allow, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul allowed it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul allowed it (The goal is the operator's own.)"),
             (S::Declined, V::Escalate, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; this instance's soul was unsure (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; its soul was unsure (The goal is the operator's own.)"),
             (S::Declined, V::Unjudged, "- atlas at 192.0.2.11 sent its charter, and this instance declined it; no model judged it (The goal is the operator's own.)", "- atlas at 192.0.2.11 declined; no model judged it (The goal is the operator's own.)"),
+            (S::Proposed, V::Unjudged, "- atlas at 192.0.2.11 sent its charter; no model judged it: /swarm accept asks again, and /swarm accept unjudged joins on your word (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; no model judged it: its operator decides (The goal is the operator's own.)"),
             (S::Proposed, V::NotHad, "- atlas at 192.0.2.11 sent its charter; this instance's soul could not be asked: /swarm accept asks it again (The goal is the operator's own.)", "- atlas at 192.0.2.11 has the charter before it; its soul could not be asked (The goal is the operator's own.)"),
             (S::Paired, V::Unspecified, "- atlas at 192.0.2.11 is paired", "- atlas at 192.0.2.11 is paired"),
         ];
