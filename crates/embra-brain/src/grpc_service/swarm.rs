@@ -397,27 +397,28 @@ async fn open_tag(store: &SessionStore) -> Option<EpochTag> {
         .map(|(_, tag)| tag)
 }
 
-/// The session of `place`'s epoch that its turns are saved in now, and
-/// whether it is there: the first, `epoch-<id>`, until that one no longer
-/// fit the model's context window and the epoch went on in the next
-/// ([`Runner::roll_over`]).
-async fn newest_session(store: &SessionStore, place: &Place) -> Result<(String, bool), String> {
-    let there = |name: String| async move {
-        let exists = store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))?;
-        Ok::<_, String>((name, exists))
-    };
-    let (mut newest, exists) = there(place.session()).await?;
-    if !exists {
-        return Ok((newest, false));
-    }
-    for n in 2.. {
-        let (next, exists) = there(place.session_no(n)).await?;
-        if !exists {
+/// The sessions of `place`'s epoch that are here, in the order its turns
+/// were saved in them: the first, `epoch-<id>`, and each one the epoch went
+/// on in since ([`Runner::roll_over`]).
+async fn sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for n in 1.. {
+        let name = place.session_no(n);
+        if !store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))? {
             break;
         }
-        newest = next;
+        found.push(name);
     }
-    Ok((newest, true))
+    Ok(found)
+}
+
+/// The session of `place`'s epoch that its turns are saved in now, and
+/// whether it is there.
+async fn newest_session(store: &SessionStore, place: &Place) -> Result<(String, bool), String> {
+    Ok(match sessions_of(store, place).await?.pop() {
+        Some(newest) => (newest, true),
+        None => (place.session(), false),
+    })
 }
 
 /// The pause before a move that could not be made is tried again.
@@ -632,12 +633,13 @@ impl Mover {
             (mgr.store(), mgr.active_session.clone())
         };
         let place = Place { epoch: epoch.to_string(), role: Role::Member };
-        let (mut closed, mut came_from, mut role) = (Vec::new(), None, Role::Member);
+        let (mut all, mut closed, mut came_from, mut role) = (Vec::new(), Vec::new(), None, Role::Member);
         for n in 1.. {
             let name = place.session_no(n);
             if !store.session_exists(&name).await.unwrap_or(false) {
                 break;
             }
+            all.push(name.clone());
             let Some(tag) = store.get_meta(&name).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
             role = tag.role;
             came_from = tag.came_from.or(came_from);
@@ -651,7 +653,7 @@ impl Mover {
         match crate::config::load_config(&self.db).await {
             Ok(cfg) => {
                 let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
-                let text = crate::swarm::record::shut_record(epoch, how, role, &newest, &when);
+                let text = crate::swarm::record::shut_record(epoch, how, role, &all, &when);
                 let recorded = crate::tools::remember_record(&self.db, &text, crate::knowledge::types::SemanticCategory::Observation, &newest, &cfg).await;
                 info!(target: "swarm", epoch = %epoch, how = how.as_str(), recorded = ?recorded, "the record of an epoch put away");
             }
@@ -2217,7 +2219,7 @@ impl Runner {
             let mgr = self.mover.sessions.read().await;
             (mgr.store(), mgr.active_session.clone())
         };
-        let (session, exists) = match newest_session(&store, place).await {
+        let sessions = match sessions_of(&store, place).await {
             Ok(found) => found,
             Err(why) => {
                 warn!("swarm: the end of epoch {} is not seen to: {why}", place.epoch);
@@ -2226,9 +2228,9 @@ impl Runner {
                 return;
             }
         };
-        let tag = if exists { store.get_meta(&session).await.ok().flatten().and_then(|meta| meta.epoch) } else { None };
         // No turn of the epoch ran here, or its end was seen to before.
-        let Some(tag) = tag.filter(|tag| tag.ended.is_none()) else { return };
+        let Some(session) = sessions.last().cloned() else { return };
+        let Some(tag) = store.get_meta(&session).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { return };
 
         let ended = hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
@@ -2291,20 +2293,16 @@ impl Runner {
 
         // The record is the brain's, whatever became of the turn.
         let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
-        let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, session: &session, closing_row };
+        let epoch = crate::swarm::record::Epoch { id: &place.epoch, name: &name, goal: &goal, how, reason: &reason, role: place.role, with: &with, sessions: &sessions, closing_row };
         let record = crate::swarm::record::record_epoch(&self.mover.db, &epoch, since, &when, &cfg).await;
         info!(target: "swarm", epoch = %place.epoch, how = how.as_str(), links = record.links, recorded = ?record.recorded, "the epoch's record");
 
         // Every session of the epoch says how it ended, and is closed.
-        for n in 1.. {
-            let name = place.session_no(n);
-            if !store.session_exists(&name).await.unwrap_or(false) {
-                break;
-            }
-            if let Err(why) = store.retag_epoch(&name, |tag| tag.ended = Some(how.as_str().to_string())).await {
+        for name in &sessions {
+            if let Err(why) = store.retag_epoch(name, |tag| tag.ended = Some(how.as_str().to_string())).await {
                 warn!("swarm: session '{name}' does not say that its epoch is over ({why})");
             }
-            let _ = store.close(&name).await;
+            let _ = store.close(name).await;
         }
         if in_its_session {
             self.mover.back(&session, tag.came_from, texts::over(&place.epoch, how)).await;
@@ -6441,18 +6439,23 @@ mod tests {
         let brain = Brain::in_epoch(1).await;
         brain.settle().await;
         let mut runner = brain.runner();
+        runner.roll_over(&Place { epoch: EPOCH.into(), role: Role::Member }, &brain.hub.seat().unwrap(), Rolled::Window).await.unwrap();
         brain.hub.told(idle(1, true));
         brain.settle().await;
         assert!(!brain.swarm("dismiss").await.refused);
         brain.hub.told(idle(1, false));
         assert_eq!(runner.step().await, Next::Again);
         assert_eq!(brain.state(SESSION).await, SessionState::Closed);
+        assert_eq!(brain.state(&format!("{SESSION}-2")).await, SessionState::Closed);
         assert_eq!(brain.tag().await.unwrap().ended.as_deref(), Some("lost"));
         assert_eq!(brain.active().await.as_deref(), Some("main"));
         assert_eq!(brain.hub.open(), None);
         let record = nodes(&brain).into_iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).expect("the record");
         assert!(
-            record.1.starts_with("Epoch 3f9a1c2e77b0 ended for this instance on ") && record.1.contains(": its swarm directory was lost on this machine, and its operator let it go. This instance took part as a member."),
+            record.1.starts_with("Epoch 3f9a1c2e77b0 ended for this instance on ")
+                && record.1.ends_with(
+                    ": its swarm directory was lost on this machine, and its operator let it go. This instance took part as a member. Its turns here are in the sessions 'epoch-3f9a1c2e77b0' and 'epoch-3f9a1c2e77b0-2', in this order."
+                ),
             "{}",
             record.1
         );
@@ -6690,6 +6693,39 @@ mod tests {
         assert_eq!(nodes(&brain).iter().filter(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).count(), 1);
     }
 
+    /// The record of an epoch that went on in new sessions names each of
+    /// them, in the order its turns were saved in them, whatever moved it on:
+    /// the size its operator set, the operator's word, and a session no turn
+    /// was run in. It named the newest alone, and what was worked out before
+    /// the last move could not be found from it.
+    #[tokio::test]
+    async fn the_record_names_every_session_the_epoch_went_on_in() {
+        let (brain, model) = Brain::scripted_with(1, json!({"swarm": {"roll": 2}})).await;
+        let mut runner = brain.runner();
+        for (seq, wing) in [(4, "east"), (5, "west")] {
+            brain.hub.told(delivery(0, seq, "atlas", "task", &[1], None, &format!("Map the {wing} wing.")));
+            model.script.then(says(&format!("The {wing} wing is mapped.")));
+            while brain.sent().len() < seq as usize - 3 {
+                assert_eq!(runner.step().await, Next::Again);
+            }
+        }
+        let session = |n: u32| Place { epoch: EPOCH.into(), role: Role::Member }.session_no(n);
+        assert_eq!(brain.active().await, Some(session(2)), "the size moved the epoch on once");
+        assert!(!brain.swarm("roll now").await.refused);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((brain.active().await, brain.saved(&session(3)).await.len()), (Some(session(3)), 0), "the operator's word moved it on again");
+
+        brain.hub.told(over(1, wire::Outcome::Satisfied, "the map is whole"));
+        brain.settle().await;
+        model.script.then(says("Nothing more to keep."));
+        assert_eq!(runner.step().await, Next::Again);
+        let record = nodes(&brain).into_iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).expect("the record");
+        assert!(record.1.ends_with(&format!(" Its turns here are in the sessions '{}', '{}' and '{}', in this order.", session(1), session(2), session(3))), "{}", record.1);
+        for n in 1..=3 {
+            assert_eq!(brain.state(&session(n)).await, SessionState::Closed);
+        }
+    }
+
     /// A closing turn cut by a failed model call is saved, its row with the
     /// end's words whole: the record cuts them and names that row, as after
     /// a turn that ran to its end. The turn's report was read twice, and
@@ -6769,7 +6805,7 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again);
         assert!(model.asked().await.is_empty(), "no closing turn");
         let record = nodes(&brain).into_iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).expect("the record");
-        assert!(record.1.contains(": an operator voided it. This instance took part as a member") && record.1.ends_with("Its turns here are in session 'epoch-3f9a1c2e77b0-2'."), "{}", record.1);
+        assert!(record.1.contains(": an operator voided it. This instance took part as a member") && record.1.ends_with("Its turns here are in the sessions 'epoch-3f9a1c2e77b0' and 'epoch-3f9a1c2e77b0-2', in this order."), "{}", record.1);
         let store = brain.sessions.read().await.store();
         for session in [SESSION.to_string(), format!("{SESSION}-2")] {
             let meta = store.get_meta(&session).await.unwrap().unwrap();

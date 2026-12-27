@@ -4,8 +4,8 @@
 //! of it, as it writes the record of a deleted session
 //! (`sessions/delete_record.rs`): the model never does. It names the
 //! epoch, how it ended, what this instance was in it and with whom, its
-//! goal and its session, is tagged `swarm-epoch`, is attributed to the
-//! epoch's session, and is linked with `related_to` to what the closing
+//! goal and each of its sessions, is tagged `swarm-epoch`, is attributed to
+//! the newest of them, and is linked with `related_to` to what the closing
 //! turn saved. Everything in it that another instance wrote (a name, the
 //! goal, a reason) is that instance's text: a word in it that reads as a
 //! tag stays text.
@@ -47,12 +47,37 @@ pub(crate) struct Epoch<'a> {
     pub role: Role,
     /// The other members, by name.
     pub with: &'a [String],
-    /// The session its turns here are saved in.
-    pub session: &'a str,
-    /// The closing turn's row was saved in `session`: it keeps the goal and
-    /// the end's words whole, and a field cut here names that row. Without
-    /// it nothing else keeps them, and the record carries them whole.
+    /// Every session its turns here are saved in, in the order they were:
+    /// an epoch goes on in a new one where the last no longer fits the
+    /// model, reached the size or the share its operator set, or was moved
+    /// on by hand.
+    pub sessions: &'a [String],
+    /// The closing turn's row was saved in the newest of `sessions`: it
+    /// keeps the goal and the end's words whole, and a field cut here names
+    /// that row. Without it nothing else keeps them, and the record carries
+    /// them whole.
     pub closing_row: bool,
+}
+
+impl Epoch<'_> {
+    /// The newest of its sessions: the closing turn's, and the one the
+    /// record is attributed to.
+    fn session(&self) -> &str {
+        self.sessions.last().map_or("", String::as_str)
+    }
+}
+
+/// Where the turns of an epoch are, as a sentence of its record: every
+/// session of it, in order. They are numbered (`Place::session_no`), so the
+/// second and the last name many of them, and none is left out.
+fn turns_in(sessions: &[String]) -> String {
+    match sessions {
+        [] => "No turn of it is saved here.".to_string(),
+        [one] => format!("Its turns here are in session '{one}'."),
+        [first, second] => format!("Its turns here are in the sessions '{first}' and '{second}', in this order."),
+        [first, second, third] => format!("Its turns here are in the sessions '{first}', '{second}' and '{third}', in this order."),
+        [first, second, .., last] => format!("Its turns here are in {} sessions, in this order: '{first}', then '{second}' to '{last}'.", sessions.len()),
+    }
 }
 
 /// A text of the epoch's as the record holds it: no word of it is lifted
@@ -77,7 +102,7 @@ fn kept(text: &str, max: usize, epoch: &Epoch) -> String {
     if text.len() <= max || !epoch.closing_row {
         return text;
     }
-    format!("{}… [cut: the whole is in the row of this epoch's closing turn, session '{}']", truncate_str(&text, max), epoch.session)
+    format!("{}… [cut: the whole is in the row of this epoch's closing turn, session '{}']", truncate_str(&text, max), epoch.session())
 }
 
 /// A text as a sentence of the record: it ends with a full stop.
@@ -104,18 +129,18 @@ pub(crate) fn epoch_record(epoch: &Epoch, when: &str) -> String {
     };
     let with = if epoch.with.is_empty() { "no other member".to_string() } else { epoch.with.iter().map(|name| cut(name, 64)).collect::<Vec<_>>().join(", ") };
     format!(
-        "Epoch \"{}\" ({}) ended for this instance on {when}: {how}.{reason} This instance took part as {role}, with {with}. Goal: {} Its turns here are in session '{}'. #{SWARM_EPOCH_TAG}",
+        "Epoch \"{}\" ({}) ended for this instance on {when}: {how}.{reason} This instance took part as {role}, with {with}. Goal: {} {} #{SWARM_EPOCH_TAG}",
         cut(epoch.name, 64),
         cut(epoch.id, 40),
         ended(kept(epoch.goal.trim(), GOAL_MAX, epoch)),
-        epoch.session,
+        turns_in(epoch.sessions),
     )
 }
 
 /// The record of an epoch put away on the brain's side without a closing
 /// turn (`End::Lost`, `End::PutAway`): what the brain knows of it then is
-/// its id, this instance's part in it, and its session.
-pub(crate) fn shut_record(id: &str, how: End, role: Role, session: &str, when: &str) -> String {
+/// its id, this instance's part in it, and its sessions.
+pub(crate) fn shut_record(id: &str, how: End, role: Role, sessions: &[String], when: &str) -> String {
     let how = match how {
         End::Lost => "its swarm directory was lost on this machine, and its operator let it go",
         _ => "it was put away on this machine before this instance saw its end",
@@ -124,7 +149,7 @@ pub(crate) fn shut_record(id: &str, how: End, role: Role, session: &str, when: &
         Role::Leader => "its leader",
         Role::Member => "a member",
     };
-    format!("Epoch {} ended for this instance on {when}: {how}. This instance took part as {role}. Its turns here are in session '{session}'. #{SWARM_EPOCH_TAG}", cut(id, 40))
+    format!("Epoch {} ended for this instance on {when}: {how}. This instance took part as {role}. {} #{SWARM_EPOCH_TAG}", cut(id, 40), turns_in(sessions))
 }
 
 /// What `record_epoch` did.
@@ -143,7 +168,7 @@ pub(crate) struct EpochRecord {
 pub(crate) async fn record_epoch(db: &WardsonDbClient, epoch: &Epoch<'_>, since: DateTime<Utc>, when: &str, config: &SystemConfig) -> EpochRecord {
     // What the closing turn saved, read before the record exists: the
     // record carries the same session and would be among them.
-    let body = preserved_nodes_query_body(epoch.session, &since.to_rfc3339());
+    let body = preserved_nodes_query_body(epoch.session(), &since.to_rfc3339());
     let mut kept: Vec<(&'static str, String)> = Vec::new();
     for collection in ["memory.semantic", "memory.procedural"] {
         match db.query(collection, &body).await {
@@ -152,7 +177,7 @@ pub(crate) async fn record_epoch(db: &WardsonDbClient, epoch: &Epoch<'_>, since:
             Err(e) => warn!(target: "swarm", epoch = %epoch.id, collection, "epoch record: what the closing turn saved was not read: {e}"),
         }
     }
-    let recorded = remember_record(db, &epoch_record(epoch, when), SemanticCategory::Observation, epoch.session, config).await;
+    let recorded = remember_record(db, &epoch_record(epoch, when), SemanticCategory::Observation, epoch.session(), config).await;
     let mut links = 0;
     if let Recorded::Node { collection, id } = &recorded {
         for (target_collection, target_id) in kept.iter().take(LINK_MAX) {
@@ -170,7 +195,8 @@ mod tests {
     use super::*;
 
     fn epoch<'a>(with: &'a [String]) -> Epoch<'a> {
-        Epoch { id: "3f9a1c2e77b0", name: "survey", goal: "Map the three archives and say where they disagree.", how: End::Satisfied, reason: "the map is whole", role: Role::Member, with, session: "epoch-3f9a1c2e77b0", closing_row: true }
+        static ONE: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["epoch-3f9a1c2e77b0".to_string()]);
+        Epoch { id: "3f9a1c2e77b0", name: "survey", goal: "Map the three archives and say where they disagree.", how: End::Satisfied, reason: "the map is whole", role: Role::Member, with, sessions: &ONE, closing_row: true }
     }
 
     /// A record holds no mark a swarm turn is framed with: its goal and
@@ -217,6 +243,22 @@ mod tests {
         assert!(text.contains("Goal: session-deleted long long"), "{text}");
         assert!(text.contains("long… [cut: the whole is in the row of this epoch's closing turn, session 'epoch-3f9a1c2e77b0']. Its turns here"), "{text}");
         assert!(text.len() < 1200, "{}", text.len());
+        // Its turns are where they were saved: in one session, in a few that are each named, and
+        // in many, which are numbered and named by the first and the last. The cut names the
+        // newest, where the closing turn ran.
+        let sessions = |n: u32| (1..=n).map(|n| super::super::Place { epoch: "3f9a1c2e77b0".into(), role: Role::Member }.session_no(n)).collect::<Vec<_>>();
+        for (n, words) in [
+            (1, "Its turns here are in session 'epoch-3f9a1c2e77b0'."),
+            (2, "Its turns here are in the sessions 'epoch-3f9a1c2e77b0' and 'epoch-3f9a1c2e77b0-2', in this order."),
+            (3, "Its turns here are in the sessions 'epoch-3f9a1c2e77b0', 'epoch-3f9a1c2e77b0-2' and 'epoch-3f9a1c2e77b0-3', in this order."),
+            (4, "Its turns here are in 4 sessions, in this order: 'epoch-3f9a1c2e77b0', then 'epoch-3f9a1c2e77b0-2' to 'epoch-3f9a1c2e77b0-4'."),
+            (217, "Its turns here are in 217 sessions, in this order: 'epoch-3f9a1c2e77b0', then 'epoch-3f9a1c2e77b0-2' to 'epoch-3f9a1c2e77b0-217'."),
+        ] {
+            let text = epoch_record(&Epoch { sessions: &sessions(n), goal: &goal, ..epoch(&with) }, "now");
+            assert!(text.ends_with(&format!(" {words} #swarm-epoch")), "{text}");
+            assert!(text.contains(&format!("closing turn, session '{}']", sessions(n).last().unwrap())), "{text}");
+            assert_eq!(shut_record("3f9a1c2e77b0", End::Lost, Role::Leader, &sessions(n), "now"), format!("Epoch 3f9a1c2e77b0 ended for this instance on now: its swarm directory was lost on this machine, and its operator let it go. This instance took part as its leader. {words} #swarm-epoch"));
+        }
         // No closing row was saved here: nothing else keeps the goal, and the record carries it whole.
         let text = epoch_record(&Epoch { closing_row: false, ..theirs }, "now");
         assert!(text.contains(&goal[1..].trim_end().to_string()) && !text.contains("[cut:"), "{text}");

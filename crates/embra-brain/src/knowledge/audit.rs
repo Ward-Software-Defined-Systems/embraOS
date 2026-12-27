@@ -1554,9 +1554,9 @@ mod tests {
         use crate::swarm::record::{epoch_record, Epoch};
         use crate::swarm::texts::End;
         let record = |id: &str, epoch: &str, tags: &[&str]| {
-            let session = format!("epoch-{epoch}");
+            let sessions = [format!("epoch-{epoch}")];
             let with = vec!["atlas".to_string(), "cirrus".to_string()];
-            let text = epoch_record(&Epoch { id: epoch, name: "survey", goal: "Map the three archives.", how: End::Satisfied, reason: "", role: crate::swarm::Role::Member, with: &with, session: &session, closing_row: true }, "2026-06-01 09:00 UTC");
+            let text = epoch_record(&Epoch { id: epoch, name: "survey", goal: "Map the three archives.", how: End::Satisfied, reason: "", role: crate::swarm::Role::Member, with: &with, sessions: &sessions, closing_row: true }, "2026-06-01 09:00 UTC");
             // As `remember` stores it: the tag is split off the text.
             let body = text.trim_end_matches(" #swarm-epoch").to_string();
             meta("memory.semantic", id, "observation", &body, &body, tags)
