@@ -1703,17 +1703,17 @@ mod tests {
     }
 
     /// With the swarm off the service answers for mDNS alone: it takes no
-    /// link (the links' port stays free), stores nothing (no directory is
-    /// made), joins no bus and asks for no certificate (the swarm's loop,
-    /// which owns them, is not run), and a caller of the swarm's is told so
-    /// in one sentence; its health says the swarm is off.
+    /// link (the test holds the links' port, and a service that asked for it
+    /// would end at its start), stores nothing (no directory is made), joins
+    /// no bus and asks for no certificate (the swarm's loop, which owns them,
+    /// is not run), and a caller of the swarm's is told so in one sentence;
+    /// its health says the swarm is off.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_the_swarm_off_the_service_opens_no_link_and_no_bus_and_says_so_to_a_caller() {
         let dir = std::env::temp_dir().join(format!("embra-swarmd-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let link_port = free.local_addr().unwrap().port();
-        drop(free);
+        let links = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let link_port = links.local_addr().unwrap().port();
         let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let grpc_at = grpc.local_addr().unwrap();
         let loopback = embra_common::tls::test_support::TestCa::new();
@@ -1764,7 +1764,8 @@ mod tests {
         assert_eq!(embrad.watch(WatchRequest {}).await.err().map(|refused| refused.code()), Some(tonic::Code::PermissionDenied));
         let mut console = as_service(Some("embra-console"));
         assert!(console.health_check(embra_common::proto::common::HealthCheckRequest {}).await.is_err(), "not on the list: refused in the handshake");
-        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, link_port)).await.is_ok(), "no link was taken on its port");
+        assert!(!running.is_finished(), "the links' port is taken, and it never asked for it");
+        drop(links);
         assert!(!dir.exists(), "nothing was stored");
         stop.send(()).unwrap();
         tokio::time::timeout(WITHIN, running).await.expect("it ends at its stop").unwrap().unwrap();
