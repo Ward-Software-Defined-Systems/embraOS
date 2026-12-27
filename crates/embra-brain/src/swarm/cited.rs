@@ -22,6 +22,15 @@
 //! message, a tool's answer. Quoting a peer's id, or an id of an earlier
 //! turn, is no invention.
 //!
+//! An id belongs to whoever wrote it first. One the intelligence was the
+//! first to write is its own making until a call has it, whatever repeats
+//! it after that: the answer of `swarm_send` that names it as unknown, a
+//! status or a trace that quotes the message, a member that asks about it.
+//! Each of these is sent to the intelligence, and made the id known, so
+//! that a report was marked for it once and never again. What a check
+//! found unknown stays so for the epoch (`Hub::made_up`), in the session a
+//! roll opens as well, which shows the old one's words only as quotes.
+//!
 //! Two shapes are not looked for, because ordinary text is full of words
 //! like them: a number without a prefix, and letters and digits of one
 //! case without a prefix (every hash in hexadecimal is that). The native
@@ -36,6 +45,8 @@ use crate::provider::ir::{ApiMessage, Block};
 pub(crate) struct Calls {
     shapes: Vec<Shape>,
     known: HashSet<String>,
+    /// Ids the intelligence was the first to write.
+    made_up: HashSet<String>,
     /// No tool of the turn had answered when this was counted.
     ran_no_tool: bool,
 }
@@ -115,15 +126,23 @@ impl Calls {
     /// What a turn may cite. `before` is everything the turn was sent at
     /// its start, the operator's or the swarm's message with it; `own` is
     /// what came after: the turn's own model calls and its tools' answers.
-    /// `made_earlier` are ids of calls this session made that the messages
-    /// may not show (a turn saved before its steps were kept).
+    /// `made_earlier` are ids of calls this instance made that the messages
+    /// may not show (a turn saved before its steps were kept, a session
+    /// that has made none yet); `made_up` what the epoch's checks before
+    /// this one found unknown.
     ///
-    /// A call has its id whether its message is in `before` or in `own`. Of
-    /// the turn's own messages the tools' answers are something the
-    /// intelligence was sent; what it wrote itself in the turn is not, or
-    /// an id it made up in a remark would be known by the time it is cited.
-    pub(crate) fn of(before: &[ApiMessage], own: &[ApiMessage], made_earlier: &[String]) -> Self {
-        let mut calls = Self { ran_no_tool: !own.iter().flat_map(ApiMessage::content).any(|block| matches!(block, Block::ToolResult { .. })), ..Self::default() };
+    /// A call has its id whether its message is in `before` or in `own`.
+    /// Any other id goes by who wrote it first, message by message. The
+    /// text of an earlier turn whose tool steps are not shown (a turn that
+    /// was cut is saved without them) is read as something sent: what that
+    /// turn's tools had answered is not at hand, and an id in its text may
+    /// have stood there.
+    pub(crate) fn of(before: &[ApiMessage], own: &[ApiMessage], made_earlier: &[String], made_up: &[String]) -> Self {
+        let mut calls = Self {
+            ran_no_tool: !own.iter().flat_map(ApiMessage::content).any(|block| matches!(block, Block::ToolResult { .. })),
+            made_up: made_up.iter().cloned().collect(),
+            ..Self::default()
+        };
         for id in made_earlier {
             calls.made(id);
         }
@@ -134,19 +153,24 @@ impl Calls {
                 _ => {}
             }
         }
-        for message in before {
+        // Whether the turn a message is of shows its tool steps.
+        let mut steps_shown = false;
+        for (at, message) in before.iter().chain(own).enumerate() {
+            let its_own = matches!(message, ApiMessage::Assistant { .. });
+            let a_step = message.content().iter().any(|block| matches!(block, Block::ToolCall { .. } | Block::ToolResult { .. }));
+            steps_shown = at >= before.len() || a_step || (its_own && steps_shown);
             for block in message.content() {
-                match block {
-                    Block::Text(text) => calls.sent(text),
-                    Block::ToolResult { content, .. } => calls.sent(content),
-                    Block::ToolCall { args, .. } => calls.sent(&args.to_string()),
-                    Block::Image(_) | Block::ProviderOpaque(_) => {}
-                }
-            }
-        }
-        for block in own.iter().flat_map(ApiMessage::content) {
-            if let Block::ToolResult { content, .. } = block {
-                calls.sent(content);
+                let args;
+                let text = match block {
+                    Block::Text(text) => text,
+                    Block::ToolResult { content, .. } => content,
+                    Block::ToolCall { args: given, .. } => {
+                        args = given.to_string();
+                        &args
+                    }
+                    Block::Image(_) | Block::ProviderOpaque(_) => continue,
+                };
+                if its_own && steps_shown { calls.wrote(text) } else { calls.sent(text) }
             }
         }
         calls
@@ -162,10 +186,30 @@ impl Calls {
         self.known.insert(id.to_string());
     }
 
-    /// The intelligence was sent `text`: an id in it is one it may cite.
+    /// The intelligence was sent `text`: an id in it is one it may cite,
+    /// but for one it wrote first itself.
     fn sent(&mut self, text: &str) {
-        let cited: Vec<String> = self.cited(text).map(str::to_string).collect();
-        self.known.extend(cited);
+        let shown: Vec<String> = self.shown(text).filter(|id| !self.made_up.contains(*id)).map(str::to_string).collect();
+        self.known.extend(shown);
+    }
+
+    /// The intelligence wrote `text`: an id in it that nobody said before
+    /// is its own making.
+    fn wrote(&mut self, text: &str) {
+        let first: Vec<String> = self.shown(text).filter(|id| !self.known.contains(*id)).map(str::to_string).collect();
+        self.made_up.extend(first);
+    }
+
+    /// Every id by one of the shapes that ends a word of `text`. In a line
+    /// of a log and in text written out as JSON, the end of a colour code
+    /// (`0m`) or of an escape (`n`) runs into the id behind it.
+    fn shown<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        text.split(|c: char| !is_id_char(c)).flat_map(|word| {
+            self.shapes.iter().filter_map(move |shape| {
+                let id = &word[word.len().checked_sub(shape.prefix.len() + shape.rest)?..];
+                shape.fits(id).then_some(id)
+            })
+        })
     }
 
     /// Every word of `text` that is an id by one of the shapes.
@@ -192,7 +236,7 @@ impl Calls {
 }
 
 /// How many of a session's newest tool-call records a swarm turn reads at
-/// its start for their ids.
+/// its start for their ids; of the instance's, where the session has none.
 pub(crate) const RECORDS_READ: u32 = 40;
 
 /// How many ids the note names; the rest it counts.
@@ -246,7 +290,7 @@ mod tests {
     #[test]
     fn an_id_no_call_has_is_named_and_a_real_or_a_quoted_one_is_not() {
         let own = vec![ApiMessage::assistant_blocks(vec![Block::Text("Reading berth.rs.".into()), call("call_e5f6g7h8")]), ApiMessage::user_tool_results(vec![answer("call_e5f6g7h8", "pub const BERTH_LIMIT: u32 = 90;")])];
-        let calls = Calls::of(&before(), &own, &[]);
+        let calls = Calls::of(&before(), &own, &[], &[]);
         let honest = "berth.rs holds BERTH_LIMIT = 90 (call_e5f6g7h8), as tide.rs held 37 (`call_a1b2c3d4`). Meridian's call_zz99yy88 is another read.";
         assert_eq!(calls.unknown_in(honest), [] as [String; 0]);
         let invented = "berth.rs is 1,214 bytes (call_x7k2m9qd), HEAD is 4be1c07a (call_q4w8e2r6); the limit is on line 9 (call_x7k2m9qd).";
@@ -257,7 +301,7 @@ mod tests {
     /// history shows: the ids of its report are held against those.
     #[test]
     fn a_turn_that_ran_no_tool_is_held_against_the_sessions_calls() {
-        let calls = Calls::of(&before(), &[], &[]);
+        let calls = Calls::of(&before(), &[], &[], &[]);
         assert_eq!(calls.unknown_in("berth.rs read whole, 16,738 bytes (call_m3n4o5p6)."), ["call_m3n4o5p6"]);
         assert_eq!(calls.unknown_in("As round 1 found (call_a1b2c3d4), the limit is 37."), [] as [String; 0]);
     }
@@ -271,8 +315,87 @@ mod tests {
             ApiMessage::assistant_blocks(vec![Block::Text("berth.rs is in hand (call_k1l2m3n4). Capturing the trace.".into()), call("call_t1r2a3c4")]),
             ApiMessage::user_tool_results(vec![answer("call_t1r2a3c4", r#"[{"tool":"swarm_status","id":"call_p0o9i8u7"}]"#)]),
         ];
-        let calls = Calls::of(&before(), &own, &[]);
+        let calls = Calls::of(&before(), &own, &[], &[]);
         assert_eq!(calls.unknown_in("berth.rs: 90 (call_k1l2m3n4). The trace is call_t1r2a3c4 and lists call_p0o9i8u7."), ["call_k1l2m3n4"]);
+    }
+
+    /// An id is known when the end of a colour code or of an escape runs
+    /// into it, as in a line of a log and in a trace that quotes one: two
+    /// reports that cited calls their members had read of were marked for
+    /// it. An id made up beside it is still named.
+    #[test]
+    fn an_id_right_behind_a_colour_code_or_an_escape_is_known() {
+        for shown in ["\u{1b}[3mtool_use_id\u{1b}[0m\u{1b}[2m=\u{1b}[0mcall_p0o9i8u7 \u{1b}[3mtool\u{1b}[0m", r"\u001b[3mtool_use_id\u001b[0m\u001b[2m=\u001b[0mcall_p0o9i8u7 done", r"two lines\ncall_p0o9i8u7 done"] {
+            let own = [ApiMessage::assistant_blocks(vec![call("call_t1r2a3c4")]), ApiMessage::user_tool_results(vec![answer("call_t1r2a3c4", shown)])];
+            let calls = Calls::of(&before(), &own, &[], &[]);
+            assert_eq!(calls.unknown_in("The log shows call_p0o9i8u7."), [] as [String; 0], "{shown:?}");
+            assert_eq!(calls.unknown_in("The log shows call_x7k2m9qd."), ["call_x7k2m9qd"], "{shown:?}");
+        }
+    }
+
+    /// The same for the shapes the providers have: Anthropic's, OpenAI's,
+    /// and a native model's, which has no prefix.
+    #[test]
+    fn an_id_of_every_shape_behind_a_colour_code_is_known() {
+        for (made, shown) in [
+            ("u5HqT2mZ8aKc0LwX4rYbN7eJ1sVd3PfG", "B7tQ1nXc5zLm9KpR3vWd8HyJ2sFg6AeU"),
+            ("toolu_01A09q90qw90lq917835lq9", "toolu_01B18r81rx81mr028946mr0"),
+            ("call_J7sQ2mZ8aKc0LwX4rYbN7eJ1", "call_B7tQ1nXc5zLm9KpR3vWd8HyJ"),
+            ("function-call-1234567890123456789", "function-call-9876543210987654321"),
+        ] {
+            let own = [ApiMessage::user_tool_results(vec![answer(made, &format!("\u{1b}[2m=\u{1b}[0m{shown} done"))])];
+            assert_eq!(Calls::of(&[], &own, &[], &[]).unknown_in(&format!("read under {shown}")), [] as [String; 0], "{shown}");
+        }
+    }
+
+    /// An id belongs to whoever wrote it first. One the intelligence made
+    /// up stays unknown whatever repeats it after that: the tool's answer
+    /// that names it as unknown, the refusal of a message too long to say
+    /// so, a status or a trace that quotes the message, and a later turn
+    /// that reads all of it as its history. Each of them made the id known,
+    /// so only the first report that cited it was marked.
+    #[test]
+    fn an_id_the_intelligence_was_the_first_to_write_stays_unknown_whatever_repeats_it() {
+        let body = "berth.rs holds 90.\ncall_x7k2m9qd shows it.";
+        for repeated in [
+            "sent: report 1.6 to atlas, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has (call_x7k2m9qd).",
+            "refused: this report cites call ids that no tool call of this session has (call_x7k2m9qd), and with the line embraOS sends in front of such a message it is 17000 bytes",
+            r#"[{"tool":"swarm_send","input":"{\"body\":\"berth.rs holds 90.\\ncall_x7k2m9qd shows it.\"}"}]"#,
+        ] {
+            let sends = Block::ToolCall { id: "call_e5f6g7h8".into(), name: "swarm_send".into(), args: json!({"kind": "report", "body": body}), provider_opaque: None };
+            let own = vec![ApiMessage::assistant_blocks(vec![sends]), ApiMessage::user_tool_results(vec![answer("call_e5f6g7h8", repeated)])];
+            assert_eq!(Calls::of(&before(), &own, &[], &[]).unknown_in("As reported, 90 (call_x7k2m9qd)."), ["call_x7k2m9qd"], "in the same turn: {repeated}");
+            let later = [before(), own, vec![ApiMessage::assistant_blocks(vec![Block::Text("The report is sent.".into())]), ApiMessage::user_text("Round 3: 1.6 cites call_x7k2m9qd. What does it show?")]].concat();
+            assert_eq!(Calls::of(&later, &[], &[], &[]).unknown_in("90, as call_x7k2m9qd shows."), ["call_x7k2m9qd"], "in the next one: {repeated}");
+            assert_eq!(Calls::of(&later, &[], &[], &[]).unknown_in("call_a1b2c3d4 and call_zz99yy88, and call_e5f6g7h8"), [] as [String; 0], "a call's id and a member's are what they were");
+        }
+    }
+
+    /// What a check of the epoch found unknown stays so where the messages
+    /// no longer show who wrote it: in the session a roll opened, whose
+    /// first block quotes the old one's report. A call that has the id
+    /// settles it.
+    #[test]
+    fn an_id_a_check_found_unknown_stays_so_in_the_session_a_roll_opened() {
+        let quoted = [ApiMessage::user_text("Recent messages, newest first:\n1.6 report from boreas to atlas, answers 0.4: berth.rs holds 90 (call_x7k2m9qd); tide.rs holds 37 (call_a1b2c3d4)")];
+        let earlier = ["call_e5f6g7h8".to_string()];
+        let found = ["call_x7k2m9qd".to_string()];
+        let text = "Still 90 (call_x7k2m9qd) and 37 (call_a1b2c3d4).";
+        assert_eq!(Calls::of(&quoted, &[], &earlier, &[]).unknown_in(text), [] as [String; 0], "a quote alone does not say who wrote it");
+        assert_eq!(Calls::of(&quoted, &[], &earlier, &found).unknown_in(text), ["call_x7k2m9qd"]);
+        assert_eq!(Calls::of(&quoted, &[], &found, &found).unknown_in(text), [] as [String; 0], "a call has it after all");
+    }
+
+    /// A turn that was cut is saved as its text, without its tools'
+    /// answers: an id in that text may have stood in one of them, and is
+    /// not taken for the intelligence's own making. Once a check found it
+    /// unknown it is.
+    #[test]
+    fn an_id_in_the_text_of_a_turn_saved_without_its_steps_is_taken_as_sent() {
+        let cut = [before(), vec![ApiMessage::assistant_blocks(vec![Block::Text("Meridian's log shows call_p0o9i8u7. [The turn was cut.]".into())]), ApiMessage::user_text("Go on.")]].concat();
+        let own = [ApiMessage::assistant_blocks(vec![call("call_e5f6g7h8")]), ApiMessage::user_tool_results(vec![answer("call_e5f6g7h8", "id=call_p0o9i8u7")])];
+        assert_eq!(Calls::of(&cut, &own, &[], &[]).unknown_in("It is call_p0o9i8u7."), [] as [String; 0]);
+        assert_eq!(Calls::of(&cut, &own, &[], &["call_p0o9i8u7".to_string()]).unknown_in("It is call_p0o9i8u7."), ["call_p0o9i8u7"]);
     }
 
     /// What an id looks like is learned from the calls that were made, on
@@ -281,17 +404,17 @@ mod tests {
     /// their two cases, and a name that begins as an id does is no id.
     #[test]
     fn the_shape_of_an_id_is_learned_from_the_calls_that_were_made() {
-        let none = Calls::of(&[ApiMessage::user_text("Round 1.")], &[], &[]);
+        let none = Calls::of(&[ApiMessage::user_text("Round 1.")], &[], &[], &[]);
         assert_eq!(none.unknown_in("tide.rs (call_x7k2m9qd)"), [] as [String; 0], "nothing to hold an id against");
 
-        let native = Calls::of(&[], &[], &["u5HqT2mZ8aKc0LwX4rYbN7eJ1sVd3PfG".to_string()]);
+        let native = Calls::of(&[], &[], &["u5HqT2mZ8aKc0LwX4rYbN7eJ1sVd3PfG".to_string()], &[]);
         let md5 = "9e107d9d372bb6826bd81d3542a419d6";
         assert_eq!(native.unknown_in(&format!("the file's md5 is {md5}; read under B7tQ1nXc5zLm9KpR3vWd8HyJ2sFg6AeU.")), ["B7tQ1nXc5zLm9KpR3vWd8HyJ2sFg6AeU"]);
 
-        let anthropic = Calls::of(&[], &[], &["toolu_01A09q90qw90lq917835lq9".to_string()]);
+        let anthropic = Calls::of(&[], &[], &["toolu_01A09q90qw90lq917835lq9".to_string()], &[]);
         assert_eq!(anthropic.unknown_in("read under toolu_01B18r81rx81mr028946mr0, not toolu_01A09q90qw90lq917835lq9"), ["toolu_01B18r81rx81mr028946mr0"]);
 
-        let ollama = Calls::of(&[], &[], &["call_a1b2c3d4".to_string()]);
+        let ollama = Calls::of(&[], &[], &["call_a1b2c3d4".to_string()], &[]);
         for word in ["call_function", "call_once", "call_site", "call_a1b2c3d4e", "call_a1b2", "recall_a1b2c3d9x", "call_a1b2c3d4_x", "CALL_A1B2C3D9"] {
             assert_eq!(ollama.unknown_in(&format!("see {word} for it")), [] as [String; 0], "{word}");
         }
@@ -299,7 +422,7 @@ mod tests {
 
         // A number without a prefix, and letters and digits of one case
         // without one, are in every text: no shape is learned from them.
-        let numbered = Calls::of(&[], &[], &["365174485".to_string(), "0a1b2c3d4e5f60718293a4b5c6d7e8f9".to_string()]);
+        let numbered = Calls::of(&[], &[], &["365174485".to_string(), "0a1b2c3d4e5f60718293a4b5c6d7e8f9".to_string()], &[]);
         assert_eq!(numbered.unknown_in("134217728 bytes, commit 4be1c07a9d2e3f405162738495a6b7c8"), [] as [String; 0]);
     }
 

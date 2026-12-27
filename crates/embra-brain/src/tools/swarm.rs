@@ -247,6 +247,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             // own words (`cited`): it is sent, and read for what it rests
             // on. The intelligence is told, and can send a correction.
             let unknown = hub.cites().map(|calls| (calls.unknown_in(&args.body), calls.ran_no_tool())).unwrap_or_default();
+            hub.are_made_up(&unknown.0);
             let line = crate::swarm::cited::note(&unknown.0, unknown.1).map(|note| texts::brains_own(&hub.with_view(|view| view.this.name.clone()).unwrap_or_default(), &note));
             let own = texts::intelligences_own(&args.body);
             let payload = match &line {
@@ -831,7 +832,7 @@ mod tests {
         let plain = said(send(Some(&hub), false, message("finding", None, None, invented)).await);
         assert!(plain.starts_with("sent: finding ") && plain.ends_with(" to all"), "no swarm turn runs, so there is nothing to hold it against: {plain}");
 
-        hub.turn_cites(crate::swarm::cited::Calls::of(&[], &[], &["call_a1b2c3d4".to_string()]));
+        hub.turn_cites(crate::swarm::cited::Calls::of(&[], &[], &["call_a1b2c3d4".to_string()], &hub.made_up()));
         let result = said(send(Some(&hub), false, message("finding", None, None, invented)).await);
         assert!(result.starts_with("sent: finding ") && result.contains("with a line of embraOS's in front of it") && result.contains("(call_x7k2m9qd)"), "{result}");
         assert!(said(send(Some(&hub), false, message("finding", None, None, "The limit is 37 (call_a1b2c3d4).")).await).ends_with(" to all"));

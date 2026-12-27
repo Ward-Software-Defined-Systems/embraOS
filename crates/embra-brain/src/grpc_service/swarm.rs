@@ -3506,6 +3506,37 @@ mod tests {
         assert!(brain.hub.cites().is_none(), "what the turn could cite is forgotten with the turn");
     }
 
+    /// An id the intelligence made up is named each time it is cited: in
+    /// the next report of the same session, although the task that asks
+    /// about it repeats it, and in the session a roll opened, where nothing
+    /// but quotes are left of the report that had it first. That session
+    /// has no call of its own yet: what an id looks like is learned from
+    /// the instance's newest calls. The real one is left alone each time.
+    #[tokio::test]
+    async fn an_id_that_was_made_up_is_named_every_time_it_is_cited_and_after_a_roll_too() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(calls_as("call_a1b2c3d4", "calculate", json!({"expression": "6*7"}))).then(says("42 doors (call_a1b2c3d4), 1,214 square feet (call_x7k2m9qd)."));
+        assert_eq!(runner.step().await, Next::Again);
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "What do call_x7k2m9qd and call_a1b2c3d4 show?"));
+        model.script.then(says("call_x7k2m9qd shows 1,214 square feet, call_a1b2c3d4 42 doors."));
+        assert_eq!(runner.step().await, Next::Again);
+        brain.hub.ask_roll();
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.active().await, Some(format!("{SESSION}-2")));
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Once more: call_x7k2m9qd and call_a1b2c3d4?"));
+        model.script.then(says("1,214 square feet (call_x7k2m9qd) and 42 doors (call_a1b2c3d4)."));
+        assert_eq!(runner.step().await, Next::Again);
+        let sent = brain.sent();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        for (at, (_, _, _, text)) in sent.iter().enumerate() {
+            let line = text.lines().next().unwrap_or_default();
+            assert!(line.starts_with("[Written by boreas's embraOS, not by its intelligence] ") && line.contains(": call_x7k2m9qd. "), "report {at}: {text}");
+            assert!(!line.contains("call_a1b2c3d4"), "report {at}: {text}");
+        }
+    }
+
     /// A turn that ends with nothing said answers its work all the same:
     /// the member that asked is told so in the brain's own words, marked
     /// as not the intelligence's, so that the intelligence there does not

@@ -984,17 +984,18 @@ async fn run_request(
             // before it leaves for the epoch (`swarm::cited`). What a call
             // id looks like is learned from the calls the session made:
             // the history shows them, but for a turn saved before a turn's
-            // steps were kept, so the session's newest records stand in.
-            let made_earlier: Vec<String> = if job.is_some() {
-                db.query("tools.turn_trace", &tool_calls::list_query_body(crate::swarm::cited::RECORDS_READ, "", &session_name))
-                    .await
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|doc| doc.get("tool_use_id").and_then(|id| id.as_str()).map(str::to_string))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // steps were kept, so the session's newest records stand in. A
+            // session with none (a roll has just opened it) takes the
+            // instance's newest: without a call to learn from, no word is
+            // an id, and its first report would be held against nothing.
+            let mut made_earlier: Vec<String> = Vec::new();
+            for session in [session_name.as_str(), ""] {
+                if job.is_none() || !made_earlier.is_empty() {
+                    break;
+                }
+                let newest = db.query("tools.turn_trace", &tool_calls::list_query_body(crate::swarm::cited::RECORDS_READ, "", session)).await.unwrap_or_default();
+                made_earlier = newest.iter().filter_map(|doc| doc.get("tool_use_id")?.as_str().map(str::to_string)).collect();
+            }
 
             // The turn goes on record before its first model call: the
             // operator's message, on the session's meta document
@@ -1333,7 +1334,7 @@ async fn run_request(
                         // are counted here, before the round's tools run.
                         if job.is_some() && current_turn.content.iter().any(|block| matches!(block, Block::ToolCall { name, .. } if name == "swarm_send")) {
                             let (before, own) = api_messages.split_at(turn_begins.min(api_messages.len()));
-                            swarm.turn_cites(crate::swarm::cited::Calls::of(before, own, &made_earlier));
+                            swarm.turn_cites(crate::swarm::cited::Calls::of(before, own, &made_earlier, &swarm.made_up()));
                         }
 
                         let mut result_blocks: Vec<Block> = Vec::new();
@@ -1953,8 +1954,9 @@ async fn run_request(
                 // (`swarm::cited`): its first line says so where it is sent.
                 let unknown_ids = {
                     let (before, own) = api_messages.split_at(turn_begins.min(api_messages.len()));
-                    crate::swarm::cited::Calls::of(before, own, &made_earlier).unknown_in(&answer)
+                    crate::swarm::cited::Calls::of(before, own, &made_earlier, &swarm.made_up()).unknown_in(&answer)
                 };
+                swarm.are_made_up(&unknown_ids);
                 job.ended(super::swarm::Report {
                     outcome: ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)),
                     category: match summary {

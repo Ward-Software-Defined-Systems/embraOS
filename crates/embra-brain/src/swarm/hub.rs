@@ -168,6 +168,10 @@ struct Inner {
     /// counted them before a `swarm_send` of the turn ran
     /// (`cited::Calls`); none outside a swarm turn.
     cites: Option<Arc<super::cited::Calls>>,
+    /// The call ids this instance's intelligence cited in the epoch that a
+    /// check found unknown: they stay so whatever repeats them, in the
+    /// session a roll opens as well. In memory, for as long as the epoch.
+    made_up: BTreeSet<String>,
     /// Its operator asked for the epoch's session to go on in a new one
     /// now (`/swarm roll now`): the runner does it between two turns, once.
     /// It ends with the epoch.
@@ -323,6 +327,7 @@ impl Hub {
                 asked_to: BTreeMap::new(),
                 carried: BTreeSet::new(),
                 cites: None,
+                made_up: BTreeSet::new(),
                 turn_work: None,
                 roll_asked: false,
                 arrivals_of: Vec::new(),
@@ -392,6 +397,7 @@ impl Hub {
                 inner.sent.clear();
                 inner.arrivals_of.clear();
                 inner.asked_to.clear();
+                inner.made_up.clear();
             }
             Some(_) if another => {
                 inner.owed.clear();
@@ -402,6 +408,7 @@ impl Hub {
                 inner.carried.clear();
                 inner.sent.clear();
                 inner.asked_to.clear();
+                inner.made_up.clear();
             }
             Some(wire::Phase::Ended) => {
                 inner.owed.clear();
@@ -826,6 +833,17 @@ impl Hub {
     /// in another turn.
     pub(crate) fn cites(&self) -> Option<Arc<super::cited::Calls>> {
         self.lock().cites.clone()
+    }
+
+    /// `ids` stood in a text of this instance's intelligence, and no call
+    /// has them and nothing it was sent holds them.
+    pub(crate) fn are_made_up(&self, ids: &[String]) {
+        self.lock().made_up.extend(ids.iter().cloned());
+    }
+
+    /// The ids the epoch's checks found unknown so far.
+    pub(crate) fn made_up(&self) -> Vec<String> {
+        self.lock().made_up.iter().cloned().collect()
     }
 
     /// This instance's operator asks for the epoch's session to go on in
