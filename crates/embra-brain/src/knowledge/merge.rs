@@ -911,7 +911,7 @@ mod tests {
                 body["sort"],
                 serde_json::json!([{"weight": "desc"}, {"created_at": "desc"}])
             );
-            // An `$or` beside other keys is a full collection scan.
+            // One query an arm: beside a key without an index an `$or` is a full collection scan.
             assert!(!body.to_string().contains("$or"));
         }
     }

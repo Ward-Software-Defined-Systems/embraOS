@@ -75,7 +75,7 @@ Three rules hold on both paths:
 - **Skipped only before the soul is sealed.** During first-boot setup there is no soul document and no stored seal hash, so an operator define and a rebuild proceed; an intelligence proposal, by contrast, fails closed in that state (the intelligence never authors ungated). A soul document that is missing beside a stored seal hash is not that state: it is the one trustd halts a boot on, and every path refuses it.
 - **A database error is an error, not an unsealed soul.** When the soul cannot be read, every path refuses — `guardian_propose`, `/guardian-define` and `/guardian rebuild` alike — instead of reading the failure as "nothing to check against".
 
-The judge is the active provider's model, a native one (experimental, [NATIVE-MODELS.md](../OPERATIONS/NATIVE-MODELS.md)) as any other. A judgment is as good as the model that gives it, and a small local model judges as it works: for the check of a tool that matters, make a stronger provider active with `/provider` first, and read the verdict before approving.
+The judge is the active provider's model, a native one (experimental, [NATIVE-MODELS.md](../OPERATIONS/NATIVE-MODELS.md)) as any other. A judgment is as good as the model that gives it, and a small local model judges no better than it works: for the check of a tool that matters, make a stronger provider active with `/provider` first, and read the verdict before approving.
 
 The verdict is persisted with the tool (`ReplicantRecord`: `verdict`, `touched_lines`, `rationale`, `model`, `judged_at`) and shown at `/guardian show <name>` and `/guardian status <name>`, so the operator sees *why* something passed when deciding whether to approve it.
 
@@ -159,7 +159,7 @@ embraOS-Epoch-Swarm (experimental) asks the soul a second question with the same
 
 The soul is asked by itself about one charter of a machine; that machine's next waits for `/swarm accept` until the operator answers it or opens the instance ([EPOCH-SWARM.md](../OPERATIONS/EPOCH-SWARM.md), Who may join). The verdict's reason and the soul lines it names go with the answer to the machine that forms the epoch and, once it begins, to its members; a line that does not stand in the soul is left out.
 
-The judge is the provider the instance's operator named with `/swarm judge`, whichever model leads, and the active one where none is named. `native` is a name it takes. The sealed soul is sent to that provider for the judgment, and to no other. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
+The judge is the provider the instance's operator named with `/swarm judge`, whichever model leads, and the active one where none is named. `native` is a name it takes. The sealed soul is sent to that provider for the judgment. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
 
 ## Limits
 
