@@ -24,6 +24,8 @@ pub(crate) struct CharterView {
     pub goal: String,
     /// The members' names, by their number.
     pub members: Vec<String>,
+    /// Each member's machine: the SHA-256 of its CA's public key.
+    pub machines: Vec<Vec<u8>>,
     /// Each member's soul seal as it joined, in hex: what its clearance of
     /// this charter was given by.
     pub souls: Vec<String>,
@@ -43,6 +45,7 @@ impl CharterView {
     pub(crate) fn read(bytes: &[u8]) -> Result<Self, String> {
         let charter = Charter::decode(bytes).map_err(|e| format!("the charter cannot be read ({e})"))?;
         let members: Vec<String> = charter.members.iter().map(|member| member.instance.clone()).collect();
+        let machines: Vec<Vec<u8>> = charter.members.iter().map(|member| member.ca_key_sha256.clone()).collect();
         let souls: Vec<String> = charter.members.iter().map(|member| hex::encode(&member.soul_sha256)).collect();
         if members.is_empty() {
             return Err("the charter names no member".to_string());
@@ -56,6 +59,7 @@ impl CharterView {
             name: charter.name,
             goal: charter.goal,
             members,
+            machines,
             souls,
             order: charter.order,
             bound: charter.turn_bound,
@@ -67,6 +71,13 @@ impl CharterView {
     /// The member that leads the first term.
     pub(crate) fn leader(&self) -> u32 {
         self.order[0]
+    }
+
+    /// The machine the charter came from. It is the one that leads the
+    /// first term: the service takes a charter from no other
+    /// (`embra_swarm::lobby`).
+    pub(crate) fn sender(&self) -> &[u8] {
+        &self.machines[self.leader() as usize]
     }
 
     pub(crate) fn name_of(&self, member: u32) -> &str {

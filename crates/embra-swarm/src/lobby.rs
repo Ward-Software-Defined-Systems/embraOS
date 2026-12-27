@@ -515,8 +515,8 @@ const DECLINE_WORDS_MAX: usize = 1024;
 /// (`NotHad`) is none: it is what the page shows while the operator
 /// decides, its reason is not the soul's, and it can be words that are not
 /// the OS's either (a model server's error, part of a reply that was no
-/// verdict). An unspecified one is none, and neither is a number this
-/// build does not know.
+/// verdict). Neither is one that it was not asked (`NotAsked`), an
+/// unspecified one, or a number this build does not know.
 fn is_a_judgment(clearance: &Clearance) -> bool {
     is_a_souls(clearance) || clearance.verdict() == SoulVerdict::Unjudged
 }

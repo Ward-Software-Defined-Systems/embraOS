@@ -18,6 +18,9 @@
 //!   that no model judged.
 //! - the judgment could not be had: nothing is joined.
 //!
+//! The soul is asked by itself about one charter of a machine, and about
+//! that machine's next on the operator's word (`Hub::waits_for_a_word`).
+//!
 //! The judge is the provider this instance's operator named with `/swarm
 //! judge`, whichever model leads, and else the active one. The soul is sent
 //! to no other.
@@ -217,10 +220,41 @@ pub(crate) fn row(charter: &CharterView) -> String {
 /// soul was asked: nothing is answered with it.
 pub(crate) const NO_LONGER_BEFORE: &str = "That charter is no longer before this instance: the judgment answers for nothing.";
 
+/// The epoch of a charter, as the consoles are told it.
+fn epoch_named(charter: &CharterView) -> String {
+    format!("epoch \"{}\" ({})", shown(&charter.name, 64), shown(&charter.epoch, 40))
+}
+
+/// The charter a sentence is about: this instance's own, or another's.
+fn charter_named(charter: &CharterView, leads: bool) -> String {
+    let epoch = epoch_named(charter);
+    if leads { format!("the charter of the {epoch} it forms") } else { format!("the charter of {epoch}, which {} leads", shown(charter.name_of(charter.leader()), 64)) }
+}
+
+/// What the consoles are told where the charter left while the soul was
+/// asked: the judgment was ended.
+pub(crate) fn ended(charter: &CharterView, leads: bool) -> String {
+    format!("This instance's soul was being asked about {}. That charter is no longer before this instance: the judgment was ended, and nothing is answered.", charter_named(charter, leads))
+}
+
+/// What the consoles are told of a charter that waits for the operator's
+/// word to be put to the soul: once, whatever that machine sends after it.
+pub(crate) fn waits(charter: &CharterView) -> String {
+    format!(
+        "{} sent another charter, of {}. This instance's soul was asked about one of that machine's before, and is asked about this one, and about any after it, on your word: /swarm accept asks it, /swarm decline declines the invitation.",
+        shown(charter.name_of(charter.leader()), 64),
+        epoch_named(charter)
+    )
+}
+
+/// What the service is told of such a charter, for the page.
+pub(crate) fn not_asked(now_ms: u64) -> wire::Clearance {
+    wire::Clearance { verdict: wire::Verdict::NotAsked as i32, judged_wall_ms: now_ms, ..Default::default() }
+}
+
 /// What every console is told of the judgment, and what follows from it.
 pub(crate) fn said(checked: &Checked, charter: &CharterView, leads: bool) -> String {
-    let epoch = format!("epoch \"{}\" ({})", shown(&charter.name, 64), shown(&charter.epoch, 40));
-    let of = if leads { format!("the charter of the {epoch} it forms") } else { format!("the charter of {epoch}, which {} leads", shown(charter.name_of(charter.leader()), 64)) };
+    let of = charter_named(charter, leads);
     let named = |lines: &[String]| if lines.is_empty() { String::new() } else { format!(" The soul lines it names: {}.", lines.iter().map(|line| format!("\"{}\"", shown(line, SOUL_LINE_MAX))).collect::<Vec<_>>().join("; ")) };
     match checked {
         Checked::Judged { verdict, lines, rationale, judge, .. } => {

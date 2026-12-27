@@ -20,6 +20,7 @@ use crate::network::Reply;
 pub(crate) const USAGE: &str = "/swarm                      Where the swarm stands on this instance.\n\
   /swarm on | off            Switch embraOS-Epoch-Swarm (experimental) on or off here: the swarm's links and bus run only while it is on.\n\
   /swarm peers               The embraOS instances heard on the network, and the machines this one was paired with.\n\
+  /swarm forget <machine>    Take a machine off the ones this instance was paired with, by its name or the first digits of its id: an invitation between the two needs a pairing code again.\n\
   /swarm open                Take an invitation for the next five minutes.\n\
   /swarm bound [<n>]         The swarm turns an hour each instance runs in an epoch formed here. Nothing is formed without it.\n\
   /swarm invite <machine>…   Name the machines for the epoch formed next, by the name /swarm peers shows, by its address or by its name under .local; blank lists them, clear forgets them. The lead passes in this order.\n\
@@ -136,6 +137,8 @@ pub(crate) enum Action {
     /// On, or off; off in an epoch takes its `confirm`.
     Switch { on: bool, confirmed: bool },
     Peers,
+    /// A machine this instance was paired with is one no more.
+    Forget(String),
     Open,
     Bound(Option<u32>),
     Tools(Option<ToolPolicy>),
@@ -168,6 +171,8 @@ pub(crate) enum Action {
 /// follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotAForm(pub String);
+
+const FORGETS_ONE: &str = "/swarm forget takes one machine: its name, or the first digits of its id, as /swarm peers shows them";
 
 fn not(text: impl Into<String>) -> Result<Action, NotAForm> {
     Err(NotAForm(text.into()))
@@ -204,6 +209,10 @@ pub(crate) fn parse(args: &str) -> Result<Action, NotAForm> {
             _ => not("/swarm off takes confirm after it, or nothing"),
         },
         "peers" => alone(Action::Peers),
+        "forget" => match rest {
+            machine if !machine.is_empty() && !machine.contains(char::is_whitespace) => Ok(Action::Forget(machine.to_string())),
+            _ => not(FORGETS_ONE),
+        },
         "open" => alone(Action::Open),
         "bound" => match rest {
             "" => Ok(Action::Bound(None)),
@@ -332,6 +341,10 @@ pub(crate) fn from_request(request: &embra_common::proto::brain::SwarmCommandReq
         "on" => Ok(Action::Switch { on: true, confirmed: false }),
         "off" => Ok(Action::Switch { on: false, confirmed: request.confirmed }),
         "peers" => Ok(Action::Peers),
+        "forget" => match one() {
+            Some(machine) if !machine.contains(char::is_whitespace) => Ok(Action::Forget(machine)),
+            _ => not(FORGETS_ONE),
+        },
         "open" => Ok(Action::Open),
         "bound" => Ok(Action::Bound((request.number > 0).then_some(request.number))),
         "tools" if text.is_empty() => Ok(Action::Tools(None)),
@@ -490,6 +503,8 @@ pub(crate) enum Step {
     PauseHere(bool),
     /// The epoch's ledger: shown, or a sealed one granted or fetched.
     Ledger(Ledger),
+    /// A machine is taken off the ones this instance was paired with.
+    Forget(String),
 }
 
 /// A step, and whether an epoch that is over is put away before it: an
@@ -558,6 +573,7 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
         Action::Show => now(Step::Show(Show::Standing)),
         Action::Help => now(Step::Show(Show::Usage)),
         Action::Peers => now(Step::Show(Show::Peers)),
+        Action::Forget(machine) => now(Step::Forget(machine.clone())),
         Action::Charter => now(Step::Show(Show::Charter)),
         Action::Frame => now(Step::Show(Show::Frame)),
         Action::Bound(None) => now(Step::Show(Show::Bound)),
@@ -731,7 +747,7 @@ impl Action {
     /// what sets does not, and neither does the switch.
     fn asks_the_service(&self) -> bool {
         match self {
-            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Bound(_) | Action::Tools(_) | Action::Enrich(_) | Action::Judge(_) | Action::Roll(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
+            Action::Show | Action::Help | Action::Switch { .. } | Action::Peers | Action::Forget(_) | Action::Bound(_) | Action::Tools(_) | Action::Enrich(_) | Action::Judge(_) | Action::Roll(_) | Action::Invite(_) | Action::Order(_) | Action::Charter | Action::Frame => false,
             Action::Open
             | Action::Form { .. }
             | Action::Code { .. }
@@ -757,6 +773,7 @@ impl Action {
             Action::Switch { on: true, .. } => "on",
             Action::Switch { on: false, .. } => "off",
             Action::Peers => "peers",
+            Action::Forget(_) => "forget",
             Action::Open => "open",
             Action::Bound(_) => "bound",
             Action::Tools(_) => "tools",
@@ -802,6 +819,8 @@ mod tests {
             ("off", Action::Switch { on: false, confirmed: false }),
             ("off confirm", Action::Switch { on: false, confirmed: true }),
             ("peers", Action::Peers),
+            ("forget boreas", Action::Forget(s("boreas"))),
+            ("forget  3f9a1c2e ", Action::Forget(s("3f9a1c2e"))),
             ("open", Action::Open),
             ("bound", Action::Bound(None)),
             ("bound 20", Action::Bound(Some(20))),
@@ -1145,7 +1164,7 @@ mod tests {
     /// set or switch.
     #[test]
     fn every_form_that_asks_the_service_is_refused_without_one() {
-        let lines = ["", "help", "on", "off", "peers", "open", "bound", "tools", "enrich", "judge", "roll", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
+        let lines = ["", "help", "on", "off", "peers", "forget b", "open", "bound", "tools", "enrich", "judge", "roll", "invite", "order", "form s g", "code confirm", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel b", "void", "dismiss"];
         let off = Standing::Off(Off::Switched);
         let mut asks = Vec::new();
         for line in lines {
@@ -1211,6 +1230,7 @@ mod tests {
             (request("off"), "off"),
             (Request { confirmed: true, ..request("off") }, "off confirm"),
             (request("peers"), "peers"),
+            (Request { names: names(&[" boreas "]), ..request("forget") }, "forget boreas"),
             (request("open"), "open"),
             (request("bound"), "bound"),
             (Request { number: 20, ..request("bound") }, "bound 20"),
@@ -1267,6 +1287,8 @@ mod tests {
             (Request { name: "two words".into(), text: "g".into(), ..request("form") }, "an epoch is formed with a name of one word and a goal"),
             (Request { text: "anyway".into(), ..request("accept") }, "/swarm accept takes confirm or unjudged after it, or nothing"),
             (request("expel"), "/swarm expel takes the member's name"),
+            (request("forget"), FORGETS_ONE),
+            (Request { names: names(&["two words"]), ..request("forget") }, FORGETS_ONE),
         ] {
             assert_eq!(from_request(&request), Err(NotAForm(why.to_string())), "{request:?}");
         }
@@ -1298,7 +1320,7 @@ mod tests {
     /// does not take.
     #[test]
     fn the_usage_names_every_form_and_no_other() {
-        let forms = ["on", "off", "peers", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "ledger", "tools", "enrich", "judge", "roll"];
+        let forms = ["on", "off", "peers", "forget", "open", "bound", "invite", "order", "form", "code", "charter", "frame", "accept", "decline", "start", "pause", "resume", "leave", "promote", "expel", "void", "dismiss", "ledger", "tools", "enrich", "judge", "roll"];
         let mut named: Vec<String> = Vec::new();
         for line in USAGE.lines() {
             let line = line.trim_start();
@@ -1318,6 +1340,7 @@ mod tests {
                 "form" => "form survey a goal".to_string(),
                 "code" => "code confirm".to_string(),
                 "expel" => "expel boreas".to_string(),
+                "forget" => "forget boreas".to_string(),
                 other => other.to_string(),
             };
             assert!(parse(&probe).is_ok(), "/swarm {probe}");

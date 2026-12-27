@@ -192,6 +192,13 @@ struct Inner {
     forming: Option<u64>,
     /// A charter that is before this instance's soul, and not judged yet.
     to_judge: Option<wire::CharterBefore>,
+    /// The machines of which a charter was put to this instance's soul by
+    /// itself since its operator's last word on that machine, each with
+    /// whether the consoles were told that its next one waits for one.
+    asked_by_itself: BTreeMap<Vec<u8>, bool>,
+    /// How often the list of paired machines was changed by the operator:
+    /// the service is handed the list again when it was.
+    known_changed: u64,
     /// The end this instance's intelligence declared was not written: why,
     /// in the service's sentence, until a turn told the intelligence; and
     /// which refusal it is, counted, so that the same sentence a second
@@ -327,6 +334,8 @@ impl Hub {
                 kickoff: None,
                 forming: None,
                 to_judge: None,
+                asked_by_itself: BTreeMap::new(),
+                known_changed: 0,
                 close_refused: None,
                 close_refused_said: String::new(),
                 close_refusals: 0,
@@ -991,6 +1000,72 @@ impl Hub {
     /// The charter to judge, taken by whoever judges it.
     pub(crate) fn take_to_judge(&self) -> Option<wire::CharterBefore> {
         self.lock().to_judge.take()
+    }
+
+    /// Whether `charter` is before this instance, by the service's word.
+    /// `None` while the service says nothing: its stream is down.
+    pub(crate) fn is_before(&self, charter: &[u8]) -> Option<bool> {
+        self.with_view(|view| view.charter == charter && matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited))
+    }
+
+    /// Resolves once the service says that `charter` is no longer before
+    /// this instance. A stream that is down says nothing of it, and does
+    /// not resolve this.
+    pub(crate) async fn no_longer_before(&self, charter: &[u8]) {
+        loop {
+            let stirred = self.stirred();
+            tokio::pin!(stirred);
+            stirred.as_mut().enable();
+            if self.is_before(charter) == Some(false) {
+                return;
+            }
+            stirred.await;
+        }
+    }
+
+    // A judgment is a model call on this instance's own key, and holds its
+    // consoles while it runs. A machine that was paired once proposes
+    // whenever it likes, so its charter is put to the soul by itself once
+    // and then on the operator's word. Kept in memory: a brain that starts
+    // again has asked nobody yet.
+
+    /// Whether the next charter of `machine` waits for the operator's word.
+    pub(crate) fn waits_for_a_word(&self, machine: &[u8]) -> bool {
+        self.lock().asked_by_itself.contains_key(machine)
+    }
+
+    /// The soul is asked about a charter of `machine` by itself.
+    pub(crate) fn asked_by_itself(&self, machine: &[u8]) {
+        self.lock().asked_by_itself.entry(machine.to_vec()).or_insert(false);
+    }
+
+    /// Whether the consoles are to be told that a charter of `machine`
+    /// waits: once for each word of the operator's.
+    pub(crate) fn tell_it_waits(&self, machine: &[u8]) -> bool {
+        self.lock().asked_by_itself.get_mut(machine).is_some_and(|told| !std::mem::replace(told, true))
+    }
+
+    /// The operator answered `machine`, or asked the soul about its charter.
+    pub(crate) fn word_on(&self, machine: &[u8]) {
+        self.lock().asked_by_itself.remove(machine);
+    }
+
+    /// The operator opened this instance to an invitation: a word on every
+    /// machine.
+    pub(crate) fn word_on_all(&self) {
+        self.lock().asked_by_itself.clear();
+    }
+
+    /// The operator changed the list of paired machines: the link hands it
+    /// to the service again.
+    pub(crate) fn known_moved(&self) {
+        self.lock().known_changed += 1;
+        self.stir.notify_waiters();
+    }
+
+    /// How often that happened.
+    pub(crate) fn known_changed(&self) -> u64 {
+        self.lock().known_changed
     }
 
     /// What became of asking the soul about the charter of that SHA-256.

@@ -5,13 +5,15 @@
 //! is the machine. An invitation between two machines that know each other
 //! needs no code. The brain writes the list and hands it to the swarm
 //! service with its greeting; it is on STATE, so it travels with a backup.
-//! A CA certificate is no secret.
+//! The operator takes a machine off it with `/swarm forget`. A CA
+//! certificate is no secret.
 //!
 //! One machine a line: the SHA-256 of its CA's public key in hex, its name,
 //! its CA certificate (DER) in base64. A record of another shape is an
 //! error and is never half read.
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use embra_common::proto::swarm as wire;
@@ -88,6 +90,13 @@ fn write(path: &Path, list: &[Known]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Held from the read to the write of a change: the link keeps a machine
+/// that was paired while the operator may be forgetting another.
+fn one_change_at_a_time() -> MutexGuard<'static, ()> {
+    static CHANGES: Mutex<()> = Mutex::new(());
+    CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Keeps a machine that was just paired. A machine that is known already
 /// takes the name and the certificate it showed now: a CA certificate is
 /// issued again with its key when the machine is named. `Ok(true)`: the
@@ -97,6 +106,7 @@ pub(crate) fn keep(path: &Path, machine: &wire::PairedMachine) -> Result<bool, S
     if !id_ok(&known.id) || !instance_name_ok(&known.name) || known.ca_certificate.is_empty() {
         return Err("the machine that was paired has no id, name and certificate to keep".to_string());
     }
+    let _change = one_change_at_a_time();
     let mut list = read(path)?;
     match list.iter_mut().find(|held| held.id == known.id) {
         Some(held) if *held == known => return Ok(false),
@@ -105,6 +115,29 @@ pub(crate) fn keep(path: &Path, machine: &wire::PairedMachine) -> Result<bool, S
     }
     write(path, &list).map_err(|e| format!("{} could not be written: {e}", path.display()))?;
     Ok(true)
+}
+
+/// Takes the machine named `named` off the list, and says which it was: by
+/// its name, or by the first digits of its id (eight at least), as
+/// `/swarm peers` prints both and as a ledger's grant names one
+/// (`embra_swarm::node`). A name two machines have takes off neither.
+pub(crate) fn forget(path: &Path, named: &str) -> Result<Known, String> {
+    let _change = one_change_at_a_time();
+    let mut list = read(path)?;
+    let by_id = named.len() >= 8 && named.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_named = |known: &Known| known.name == named || (by_id && known.id.starts_with(&named.to_ascii_lowercase()));
+    let found: Vec<usize> = list.iter().enumerate().filter(|(_, known)| is_named(known)).map(|(at, _)| at).collect();
+    let at = match found[..] {
+        [] => return Err(format!("this instance was paired with no machine named {}", super::texts::shown(named, 64))),
+        [at] => at,
+        _ => {
+            let ids: Vec<&str> = found.iter().map(|at| &list[*at].id[..8]).collect();
+            return Err(format!("this instance was paired with {} machines named {}: name one by its id ({})", found.len(), super::texts::shown(named, 64), ids.join(", ")));
+        }
+    };
+    let gone = list.remove(at);
+    write(path, &list).map_err(|e| format!("{} could not be written: {e}", path.display()))?;
+    Ok(gone)
 }
 
 /// The list as the service is handed it.
@@ -124,6 +157,31 @@ mod tests {
 
     fn paired(id: u8, name: &str, certificate: &[u8]) -> wire::PairedMachine {
         wire::PairedMachine { id: vec![id; 32], name: name.into(), ca_certificate: certificate.to_vec() }
+    }
+
+    /// The operator takes a machine off the list by its name or by the
+    /// first eight digits of its id. A name two machines have takes off
+    /// neither, and says their ids; a machine that is not on the list is
+    /// said to be none; and the others stay as they are.
+    #[test]
+    fn a_paired_machine_is_forgotten_by_its_name_or_its_ids_first_digits() {
+        let dir = scratch("forget");
+        let path = dir.join("state/swarm/known");
+        assert_eq!(forget(&path, "boreas").unwrap_err(), "this instance was paired with no machine named boreas", "no file is no machine");
+        for (id, name) in [(7, "boreas"), (9, "Embra"), (0xab, "Embra"), (0xcd, "cirrus")] {
+            keep(&path, &paired(id, name, &[id])).unwrap();
+        }
+        let left = || read(&path).unwrap().into_iter().map(|known| known.id[..2].to_string()).collect::<Vec<_>>();
+        assert_eq!(forget(&path, "Embra").unwrap_err(), "this instance was paired with 2 machines named Embra: name one by its id (09090909, abababab)");
+        assert_eq!(forget(&path, "cdcd").unwrap_err(), "this instance was paired with no machine named cdcd", "four digits name none");
+        assert_eq!(left(), ["07", "09", "ab", "cd"]);
+        assert_eq!(forget(&path, "boreas").unwrap().name, "boreas");
+        assert_eq!(forget(&path, "ABABABAB").unwrap().id, "ab".repeat(32));
+        assert_eq!(left(), ["09", "cd"]);
+        assert_eq!(forget(&path, "Embra").unwrap().id, "09".repeat(32), "the name is one machine's now");
+        assert_eq!(forget(&path, &"cd".repeat(32)).unwrap().name, "cirrus", "a whole id names one too");
+        assert!(left().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A machine that was paired is kept on STATE and read back; one that

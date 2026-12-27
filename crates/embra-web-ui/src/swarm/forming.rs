@@ -45,7 +45,7 @@ fn code_block(row: &Invitation) -> impl IntoView + use<> {
 pub fn verdict_block(verdict: &VerdictView, joined: bool) -> impl IntoView + use<> {
     let class = match verdict.word {
         VerdictWord::Allow => "sw-verdict allow",
-        VerdictWord::Escalate | VerdictWord::Unjudged | VerdictWord::NotHad => "sw-verdict unsure",
+        VerdictWord::Escalate | VerdictWord::Unjudged | VerdictWord::NotHad | VerdictWord::NotAsked => "sw-verdict unsure",
         VerdictWord::Refuse => "sw-verdict refuse",
     };
     let judge = if verdict.judge.is_empty() { "No model judged.".to_string() } else { format!("Judged by {}.", verdict.judge) };

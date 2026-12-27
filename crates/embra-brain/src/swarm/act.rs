@@ -200,6 +200,8 @@ fn verdict_words(clearance: Option<&wire::Clearance>, of_this_instance: bool, st
         (V::Unjudged, _) => "no model judged it: its operator decides".to_string(),
         (V::NotHad, S::Proposed) if of_this_instance => "this instance's soul could not be asked: /swarm accept asks it again".to_string(),
         (V::NotHad, _) => format!("{whose} could not be asked"),
+        (V::NotAsked, S::Proposed) if of_this_instance => "this instance's soul was asked about a charter of that machine before, and is asked about this one on your word: /swarm accept asks it".to_string(),
+        (V::NotAsked, _) => format!("{whose} was not asked"),
     };
     Some(if clearance.rationale.trim().is_empty() { word } else { format!("{word} ({})", shown(&clearance.rationale, embra_tools_core::swarm::VERDICT_REASON_MAX)) })
 }
@@ -814,6 +816,17 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         Step::Show(Show::Order) => said(order_text(hub)),
         Step::Say(text) => said(text),
         Step::Ledger(asked) => Done::Said(ledger_step(hub, &deps.paths.cards(), asked).await),
+        Step::Forget(machine) => match known::forget(&deps.paths.known, &machine) {
+            Ok(gone) => {
+                hub.known_moved();
+                said(format!(
+                    "{} ({}) is no longer a machine this instance was paired with. An invitation between the two needs a pairing code again, and one of that machine's is taken only while this instance is open (/swarm open).",
+                    gone.name,
+                    &gone.id[..8]
+                ))
+            }
+            Err(why) => not_run("forget", why),
+        },
         Step::Switch(on) => {
             let switch = if on { embra_boot::swarm::Switch::On } else { embra_boot::swarm::Switch::Off };
             let was = embra_boot::swarm::read_settings(&deps.paths.settings).ok();
@@ -1129,6 +1142,34 @@ mod tests {
 
     fn peer(id: u8, name: &str, last: u8) -> wire::FoundPeer {
         wire::FoundPeer { id: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![192, 0, 2, last], scope: 0, port: 3347 }), open: true, ..Default::default() }
+    }
+
+    /// The operator takes a machine off the ones this instance was paired
+    /// with (#81): it is on the list no more, and the link is told to hand
+    /// the service the list again. A machine that is on no list is said to
+    /// be none, and nothing is handed over.
+    #[tokio::test]
+    async fn a_paired_machine_is_forgotten_and_the_service_is_handed_the_list_again() {
+        let rig = Rig::new("forget").await;
+        let (hub, link) = idle_hub();
+        for (id, name) in [(7, "boreas"), (9, "cirrus")] {
+            known::keep(&rig.paths.known, &wire::PairedMachine { id: vec![id; 32], name: name.into(), ca_certificate: vec![id] }).unwrap();
+        }
+        let none = rig.run(&hub, "forget atlas").await;
+        assert_eq!((none.refused, none.text.as_str()), (true, "Not run: /swarm forget. This instance was paired with no machine named atlas."));
+        assert_eq!(hub.known_changed(), 0);
+        let gone = rig.run(&hub, "forget boreas").await;
+        assert_eq!(
+            (gone.refused, gone.text.as_str()),
+            (false, "boreas (07070707) is no longer a machine this instance was paired with. An invitation between the two needs a pairing code again, and one of that machine's is taken only while this instance is open (/swarm open).")
+        );
+        assert_eq!(hub.known_changed(), 1);
+        let peers = rig.run(&hub, "peers").await.text;
+        assert!(peers.ends_with("Paired with this instance before, and not heard now:\n- cirrus  09090909"), "{peers}");
+        assert!(link.controls.lock().unwrap().is_empty(), "the list goes with the greeting, and the service is asked nothing");
+        // An instance whose swarm is off forgets one too: the list is the brain's.
+        let off = Hub::new();
+        assert!(!rig.run(&off, "forget cirrus").await.refused);
     }
 
     /// A name under `.local` is a machine named for an invitation: kept as

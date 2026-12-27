@@ -157,6 +157,8 @@ embraOS-Epoch-Swarm (experimental) asks the soul a second question with the same
 - `refuse`: the invitation is declined by itself, and no word of the operator's joins it.
 - A judgment that could not be had (a call that failed, an answer that is no verdict, a stop) joins nothing, and `/swarm accept` asks again. Where the judge was a native model that was asked and gave no usable verdict, the operator can also join with `/swarm accept unjudged`, on their word alone, and the acceptance records that no model judged.
 
+The soul is asked by itself about one charter of a machine; that machine's next waits for `/swarm accept` until the operator answers it or opens the instance ([EPOCH-SWARM.md](../OPERATIONS/EPOCH-SWARM.md), Who may join). The verdict's reason and the soul lines it names go with the answer to the machine that forms the epoch and, once it begins, to its members; a line that does not stand in the soul is left out.
+
 The judge is the provider the instance's operator named with `/swarm judge`, whichever model leads, and the active one where none is named. `native` is a name it takes. The sealed soul is sent to that provider for the judgment, and to no other. The commands are in [COMMAND-REFERENCE.md](../OPERATIONS/COMMAND-REFERENCE.md) (`/swarm`).
 
 ## Limits

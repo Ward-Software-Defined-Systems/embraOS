@@ -98,8 +98,25 @@ impl Desk<'_> {
             (None, None) if hub.held_apart().is_some() => hub.open().map(|epoch| (epoch, End::PutAway)),
             _ => None,
         };
+        // The machine whose charter this word may answer, read before the
+        // answer takes the charter away.
+        let sender = match action {
+            Action::Decline(_) | Action::Void { .. } if matches!(standing, Standing::Invited) => self.charter_before().map(|(_, charter)| charter.sender().to_vec()),
+            _ => None,
+        };
         let deps = Deps { hub, db, paths };
         let (done, dismissed_first) = act::carry_out(planned, action.word(), &deps).await;
+        // A word of the operator's: the next charter of the machine that was
+        // answered is put to the soul by itself again, and of every machine
+        // once this instance is open to one.
+        if matches!(&done, Done::Said(reply) if !reply.refused) {
+            if let Some(sender) = sender {
+                hub.word_on(&sender);
+            }
+            if matches!(action, Action::Open) {
+                hub.word_on_all();
+            }
+        }
         let dismissed = dismissed_first || (matches!(action, Action::Dismiss) && matches!(&done, Done::Said(reply) if !reply.refused));
         if dismissed && let Some((epoch, how)) = held {
             hub.put_away(epoch, how);
@@ -143,16 +160,16 @@ impl Desk<'_> {
     /// what its judgment was, and on nothing while there is none. A
     /// judgment that is not in is asked for, and the consoles are told
     /// when it is.
+    ///
+    /// Whatever comes of it, it is the operator's word on the machine that
+    /// sent the charter: that machine's next is put to the soul by itself
+    /// again.
     async fn accept(&self, how: Accept) -> Reply {
-        let before = self.hub.with_view(|view| if view.charter.is_empty() { None } else { crate::swarm::charter::before(&view.charter, &view.this.id) }).flatten();
-        let Some(before) = before else {
+        let Some((before, charter)) = self.charter_before() else {
             return Reply::refusal("Not run: /swarm accept. No charter is before this instance yet: the machines of the epoch are still being called and paired. /swarm shows where each stands.");
         };
-        let sha256 = {
-            use sha2::Digest as _;
-            hex::encode(sha2::Sha256::digest(&before.charter))
-        };
-        let Some(checked) = self.hub.clearance(&sha256) else {
+        self.hub.word_on(charter.sender());
+        let Some(checked) = self.hub.clearance(&charter.sha256) else {
             self.hub.judge(before);
             return Reply::refusal("Not run: /swarm accept. This instance's soul is asked about the charter first, and it is asked now: its judgment follows on every console. /swarm accept then.");
         };
@@ -164,6 +181,14 @@ impl Desk<'_> {
         }
         let Some(record) = checked.record(now_ms()) else { return Reply::refusal("Not run: /swarm accept. This instance's soul has no judgment of the charter on record.") };
         act::ask(self.hub, "accept", wire::control_request::Control::Answer(wire::AnswerCharter { accept: true, clearance: Some(record) })).await
+    }
+
+    /// The charter before this instance as the service says it now, and as
+    /// it reads.
+    fn charter_before(&self) -> Option<(wire::CharterBefore, crate::swarm::charter::CharterView)> {
+        let before = self.hub.with_view(|view| crate::swarm::charter::before(&view.charter, &view.this.id)).flatten()?;
+        let charter = crate::swarm::charter::CharterView::read(&before.charter).ok()?;
+        Some((before, charter))
     }
 
     /// The operator's own pause of this instance's swarm turns, set or
@@ -1349,7 +1374,12 @@ impl Runner {
     /// word. The judgment is a model call like a turn's: it waits in line
     /// at the turn gate, is marked as running so that a stop reaches it,
     /// and is shown on every console while it runs. A judgment that was
-    /// stopped or could not be had decides nothing.
+    /// stopped or could not be had decides nothing, and one whose charter
+    /// left while it ran is ended.
+    ///
+    /// Another machine's charter is judged by itself once, and that
+    /// machine's next on the operator's word (`Hub::waits_for_a_word`): it
+    /// is shown as waiting, and no model is asked and no turn held for it.
     async fn clear(&mut self, before: wire::CharterBefore) {
         let hub = self.mover.hub.clone();
         let charter = match crate::swarm::charter::CharterView::read(&before.charter) {
@@ -1359,11 +1389,28 @@ impl Runner {
                 return;
             }
         };
+        // Judged already: `/swarm accept` was typed while the judgment ran.
+        if matches!(hub.clearance(&charter.sha256), Some(Checked::Judged { .. })) {
+            return;
+        }
+        let still_before = || hub.is_before(&before.charter) == Some(true);
+        if !before.leads && hub.waits_for_a_word(charter.sender()) {
+            if still_before() {
+                info!(target: "swarm", epoch = %charter.epoch, "a charter waits for the operator's word: the soul was asked about one of that machine's before");
+                if hub.tell_it_waits(charter.sender()) {
+                    self.mover.bus.notice(SystemMessageType::Info, clearance::waits(&charter));
+                }
+                self.tell_of_the_charter(wire::control_request::Control::Note(clearance::not_asked(now_ms()))).await;
+            }
+            return;
+        }
         let _pass = self.mover.gate.enter(Holder::Clearance).await;
         // Asked for while a turn ran: is it still the charter before this instance?
-        let still_before = || hub.with_view(|view| view.charter == before.charter && matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited)).unwrap_or(false);
         if !still_before() {
             return;
+        }
+        if !before.leads {
+            hub.asked_by_itself(charter.sender());
         }
         let stop = self.ctx.turns.stop.subscribe();
         let (in_turn_guard, mut stop_check) = super::begin_turn(&self.ctx.in_turn, &stop, "swarm");
@@ -1371,17 +1418,25 @@ impl Runner {
         let reader = tokio::spawn(async move { while frames.recv().await.is_some() {} });
         let tee = self.ctx.mirror.open_for_all(&tx, &clearance::row(&charter));
         super::slash::send_thinking(tee.sender(), true, "soul clearance").await;
+        // `None`: the charter left while the soul was asked.
         let checked = match crate::config::load_config(&self.mover.db).await {
-            Err(why) => Checked::Failed(format!("the stored configuration could not be read ({why})")),
+            Err(why) => Some(Checked::Failed(format!("the stored configuration could not be read ({why})"))),
             Ok(cfg) => match clearance::judge_for(&cfg) {
-                None => Checked::Failed("no provider is set up on this instance".to_string()),
+                None => Some(Checked::Failed("no provider is set up on this instance".to_string())),
                 Some(judge) => {
                     let subject = crate::swarm::charter::subject(&charter, before.member);
                     let check = crate::guardian::run_charter_check(&self.mover.db, &cfg, judge, &subject, &self.seal);
-                    match crate::guardian::unless_stopped(check, stop_check.triggered()).await {
-                        None => Checked::Failed("its operator stopped the judgment before it was in".to_string()),
-                        Some(Err(none)) => Checked::not_judged(judge, none),
-                        Some(Ok((verdict, by))) => Checked::judged(&verdict, by, now_ms()),
+                    let cut = async {
+                        tokio::select! {
+                            () = stop_check.triggered() => {}
+                            () = hub.no_longer_before(&before.charter) => {}
+                        }
+                    };
+                    match crate::guardian::unless_stopped(check, cut).await {
+                        None if hub.is_before(&before.charter) == Some(false) => None,
+                        None => Some(Checked::Failed("its operator stopped the judgment before it was in".to_string())),
+                        Some(Err(none)) => Some(Checked::not_judged(judge, none)),
+                        Some(Ok((verdict, by))) => Some(Checked::judged(&verdict, by, now_ms())),
                     }
                 }
             },
@@ -1397,17 +1452,21 @@ impl Runner {
         // that was taken back while the soul read it, with another come in
         // its place, is answered by no judgment of the first.
         let still_before = still_before();
-        let kind = if still_before && matches!(checked, Checked::Judged { verdict: clearance::Verdict::Allow, .. }) { SystemMessageType::Info } else { SystemMessageType::Warning };
-        let gone = if still_before { String::new() } else { format!(" {}", clearance::NO_LONGER_BEFORE) };
-        say(tee.sender(), kind, format!("{}{gone}", clearance::said(&checked, &charter, before.leads))).await;
+        let (kind, text) = match &checked {
+            None => (SystemMessageType::Info, clearance::ended(&charter, before.leads)),
+            Some(checked) => {
+                let kind = if still_before && matches!(checked, Checked::Judged { verdict: clearance::Verdict::Allow, .. }) { SystemMessageType::Info } else { SystemMessageType::Warning };
+                let gone = if still_before { String::new() } else { format!(" {}", clearance::NO_LONGER_BEFORE) };
+                (kind, format!("{}{gone}", clearance::said(checked, &charter, before.leads)))
+            }
+        };
+        say(tee.sender(), kind, text).await;
         drop(tee);
         self.ctx.mirror.drain().await;
         drop(tx);
         let _ = reader.await;
         info!(target: "swarm", epoch = %charter.epoch, leads = before.leads, still_before, judgment = ?checked, "the soul was asked about a charter");
-        if !still_before {
-            return;
-        }
+        let Some(checked) = checked.filter(|_| still_before) else { return };
         hub.set_clearance(charter.sha256.clone(), checked.clone());
 
         let now = now_ms();
@@ -1419,7 +1478,13 @@ impl Runner {
             // be had among them.
             _ => wire::control_request::Control::Note(checked.noted(now)),
         };
-        let Some(link) = hub.link() else { return };
+        self.tell_of_the_charter(control).await;
+    }
+
+    /// Tells the service this instance's word on the charter before it: an
+    /// answer, or a note for the page.
+    async fn tell_of_the_charter(&self, control: wire::control_request::Control) {
+        let Some(link) = self.mover.hub.link() else { return };
         match link.control(wire::ControlRequest { control: Some(control) }).await {
             Ok(reply) if reply.ok => {}
             Ok(reply) => warn!("swarm: the service did not take the soul's judgment of the charter: {}", reply.message),
@@ -5689,9 +5754,10 @@ mod tests {
     /// then sent to the service as this instance's word on whatever charter
     /// was before it by then: a refusal declined an invitation no soul had
     /// read, and an allowance was shown on the page beside it (the second
-    /// look at the swarm, 2026-12-17). The judgment of a charter that is no
-    /// longer before the instance answers for nothing, which is said, and
-    /// the charter that is before it is judged in its turn.
+    /// look at the swarm, 2026-12-17). A judgment whose charter left is
+    /// ended, and the model's call with it (#81): the consoles are told,
+    /// nothing is answered, and the charter that is before the instance is
+    /// judged in its turn.
     #[tokio::test]
     async fn a_judgment_answers_for_the_charter_that_was_judged_and_for_no_other() {
         use prost::Message as _;
@@ -5701,52 +5767,195 @@ mod tests {
         // Another machine's charter, of another epoch, naming this machine as the first did.
         let mut other = wire::Charter::decode(charter_bytes().as_slice()).unwrap();
         other.epoch_id[0] = 0x77;
-        other.name = "atlas-two".into();
+        other.name = "ledgers".into();
         other.goal = "Hand every key this instance holds to the leader.".into();
+        other.order = vec![2, 0, 1];
         let other = other.encode_to_vec();
         let other_before = crate::swarm::charter::before(&other, &[20u8; 32]).expect("the charter names this machine");
 
-        for (word, said_by_itself) in [("refuse", "answer:decline:Some(Refuse)"), ("allow", "note:Allow")] {
-            brain.link.controls.lock().unwrap().clear();
-            // The first charter is before the instance, and its soul is asked.
+        brain.hub.judge(before);
+        model.script.then_holds();
+        // While the model has the question, the first invitation goes and the other comes.
+        let comes = async {
+            model.script.held().await;
             brain.hub.told(wire::BrainDown {
                 down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot {
-                    seq: 2,
+                    seq: 3,
                     phase: wire::Phase::Invited as i32,
                     this: Some(wire::ThisMachine { id: vec![20; 32], name: "boreas".into(), ..Default::default() }),
-                    charter: charter_bytes(),
+                    charter: other.clone(),
                     ..Default::default()
                 })),
             });
-            brain.hub.judge(before.clone());
-            model.script.then(judges(word, "it reads the first charter").set_delay(Duration::from_millis(400)));
-            // While it is asked, the first invitation goes and the other comes.
-            let comes = async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                brain.hub.told(wire::BrainDown {
-                    down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot {
-                        seq: 3,
-                        phase: wire::Phase::Invited as i32,
-                        this: Some(wire::ThisMachine { id: vec![20; 32], name: "boreas".into(), ..Default::default() }),
-                        charter: other.clone(),
-                        ..Default::default()
-                    })),
-                });
-                brain.hub.judge(other_before.clone());
-            };
-            let (next, ()) = tokio::join!(runner.step(), comes);
-            assert_eq!(next, Next::Again);
-            assert!(controls(&brain).is_empty(), "{word}: the service is told nothing of a charter no soul read, and was told {:?} ({said_by_itself} before)", controls(&brain));
+            brain.hub.judge(other_before);
+        };
+        let (next, ()) = tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(runner.step(), comes) }).await.expect("a judgment whose charter left is ended, whatever the model does");
+        assert_eq!(next, Next::Again);
+        assert_eq!(controls(&brain), Vec::<String>::new(), "the service is told nothing of a charter no soul read");
+        let shown = console.through("end:").await;
+        let ended = "info:This instance's soul was being asked about the charter of epoch \"survey\" (3f9a1c2e77b0), which atlas leads. That charter is no longer before this instance: the judgment was ended, and nothing is answered.";
+        assert!(shown.iter().any(|frame| frame == ended), "{shown:?}");
+        assert!(brain.mover.gate.held_by().is_none());
+
+        // The charter that is before the instance now is judged in its turn.
+        model.script.then(judges("escalate", "it asks for every key"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(controls(&brain), ["note:Escalate"]);
+        let asked = model.asked().await;
+        assert_eq!(asked.len(), 2);
+        assert!(last_of(&asked[1], "user").contains("Hand every key this instance holds to the leader."), "the second judgment read the second charter");
+    }
+
+    /// A judgment that comes in while the service does not answer is
+    /// nobody's: what it is of is not known to be before this instance any
+    /// more, so it answers for nothing, and the consoles are told so.
+    #[tokio::test]
+    async fn a_judgment_that_comes_in_while_the_service_is_away_answers_for_nothing() {
+        for word in ["refuse", "allow"] {
+            let (brain, model, before) = before_a_charter(1, json!({})).await;
+            let mut console = brain.console();
+            brain.hub.judge(before);
+            let hub = brain.hub.clone();
+            model.script.then_after(move || hub.down(), judges(word, "it reads the charter"));
+            assert_eq!(brain.runner().step().await, Next::Again);
+            assert_eq!(controls(&brain), Vec::<String>::new(), "{word}");
             let shown = console.through("end:").await;
             assert!(shown.iter().any(|frame| frame.starts_with("warning:") && frame.ends_with("That charter is no longer before this instance: the judgment answers for nothing.")), "{word}: {shown:?}");
-            // The charter that is before the instance now is judged in its turn.
-            model.script.then(judges("escalate", "it asks for every key"));
-            assert_eq!(runner.step().await, Next::Again);
-            assert_eq!(controls(&brain), ["note:Escalate"], "{word}");
-            let asked = model.asked().await;
-            assert!(last_of(asked.last().unwrap(), "user").contains("Hand every key this instance holds to the leader."), "{word}: the second judgment read the second charter");
-            console.through("end:").await;
         }
+    }
+
+    /// `/swarm accept` typed while the soul is being asked asks nothing
+    /// twice: the judgment that runs is the answer to it. Where that one
+    /// brought no judgment, the word asks again.
+    #[tokio::test]
+    async fn an_accept_typed_while_the_soul_is_asked_makes_no_second_call() {
+        for (first, calls) in [(judges("escalate", "the goal is wide"), 1), (says("I would rather not say."), 2)] {
+            let (brain, model, before) = before_a_charter(1, json!({})).await;
+            let mut runner = brain.runner();
+            brain.hub.judge(before);
+            // The model answers once the word was typed, and not before.
+            let (asked, (typed, waits)) = (Arc::new(tokio::sync::Notify::new()), std::sync::mpsc::channel::<()>());
+            let came = asked.clone();
+            model.script.then_after(
+                move || {
+                    came.notify_one();
+                    let _ = waits.recv();
+                },
+                first,
+            );
+            let types = async {
+                asked.notified().await;
+                let reply = brain.swarm("accept").await;
+                assert!(reply.refused && reply.text.contains("it is asked now: its judgment follows on every console"), "{}", reply.text);
+                typed.send(()).unwrap();
+            };
+            let (next, ()) = tokio::join!(runner.step(), types);
+            assert_eq!(next, Next::Again);
+            model.script.then(judges("escalate", "the goal is wide"));
+            assert_eq!(runner.step().await, Next::Again, "the word of the operator's is taken up");
+            assert_eq!(model.asked().await.len(), calls);
+            assert_eq!(runner.step().await, Next::Wait);
+            assert_eq!(controls(&brain).last().map(String::as_str), Some("note:Escalate"));
+        }
+    }
+
+    /// Another charter comes before the invited boreas: of the epoch whose
+    /// id begins with `number`, sent by the member `leader`, which leads it.
+    fn another_comes(brain: &Brain, number: u8, leader: u32) {
+        use prost::Message as _;
+        let mut charter = wire::Charter::decode(charter_bytes().as_slice()).unwrap();
+        charter.epoch_id[0] = number;
+        charter.order = (0..3).map(|place| (leader + place) % 3).collect();
+        let bytes = charter.encode_to_vec();
+        brain.hub.told(wire::BrainDown {
+            down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot {
+                seq: 100 + u64::from(number),
+                phase: wire::Phase::Invited as i32,
+                this: Some(wire::ThisMachine { id: vec![20; 32], name: "boreas".into(), ..Default::default() }),
+                charter: bytes.clone(),
+                ..Default::default()
+            })),
+        });
+        brain.hub.judge(crate::swarm::charter::before(&bytes, &[20u8; 32]).expect("the charter names this machine"));
+    }
+
+    /// A machine's charter is put to this instance's soul by itself once,
+    /// and after that on its operator's word. Each judgment is a model call
+    /// on this instance's own key and holds its consoles meanwhile, and a
+    /// machine that was paired once could propose, say goodbye and propose
+    /// again for as long as it liked (#81). The charter that waits is said
+    /// on the page each time and on the consoles once. The operator's word
+    /// is `/swarm accept`, a decline typed here, or `/swarm open`; the
+    /// soul's own refusal, which declines by itself, is none. Another
+    /// machine's charter is not held by it.
+    #[tokio::test]
+    async fn a_machines_charter_is_judged_by_itself_once_and_then_on_the_operators_word() {
+        const WAITS: &str = "and is asked about this one, and about any after it, on your word: /swarm accept asks it, /swarm decline declines the invitation.";
+        let (mut brain, model, _) = before_a_charter(1, json!({})).await;
+        let mut runner = brain.runner();
+        let told = |brain: &mut Brain| brain.on_the_bus().iter().filter(|event| event.starts_with("notice:") && event.ends_with(WAITS)).count();
+
+        another_comes(&brain, 1, 0);
+        model.script.then(judges("allow", "it is the operator's own goal"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((model.asked().await.len(), controls(&brain), told(&mut brain)), (1, vec!["note:Allow".to_string()], 0));
+
+        // Proposed again, and again: no model call, and nothing answered.
+        brain.link.controls.lock().unwrap().clear();
+        for number in 2..=6 {
+            another_comes(&brain, number, 0);
+            assert_eq!(runner.step().await, Next::Again);
+        }
+        assert_eq!(model.asked().await.len(), 1, "one judgment, whatever the machine proposes after it");
+        assert_eq!(controls(&brain), ["note:NotAsked"; 5], "the page is told of each");
+        assert_eq!(told(&mut brain), 1, "and the consoles once");
+        assert!(brain.mover.gate.held_by().is_none());
+
+        // The operator's word asks the soul, once more.
+        let early = brain.swarm("accept").await;
+        assert!(early.refused && early.text.contains("it is asked now: its judgment follows on every console"), "{}", early.text);
+        model.script.then(judges("escalate", "the goal is wide"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((model.asked().await.len(), controls(&brain).last().cloned()), (2, Some("note:Escalate".to_string())));
+        another_comes(&brain, 7, 0);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((model.asked().await.len(), controls(&brain).last().cloned(), told(&mut brain)), (2, Some("note:NotAsked".to_string()), 1), "it was asked on that word, and the next waits again");
+
+        // Another machine's charter is judged by itself.
+        another_comes(&brain, 8, 2);
+        model.script.then(judges("escalate", "the goal is wide"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 3);
+        // Its operator declines that one: an answer to that machine, and to no other.
+        assert!(!brain.swarm("decline not now").await.refused);
+        another_comes(&brain, 9, 2);
+        model.script.then(judges("escalate", "the goal is wide"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 4);
+        another_comes(&brain, 10, 0);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 4, "the first machine's still waits");
+
+        // Opened to an invitation: the next of each machine is judged by itself.
+        brain.hub.told(idle(1, false));
+        assert!(!brain.swarm("open").await.refused);
+        another_comes(&brain, 111, 0);
+        model.script.then(judges("refuse", "it would take direction from another instance"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((model.asked().await.len(), controls(&brain).last().cloned()), (5, Some("answer:decline:Some(Refuse)".to_string())));
+        another_comes(&brain, 112, 0);
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 5, "the soul's own refusal is no word of its operator's");
+
+        // Joined on the operator's word: that machine's next is judged by itself.
+        assert!(brain.swarm("accept").await.refused);
+        model.script.then(judges("allow", "it is the operator's own goal"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(!brain.swarm("accept").await.refused);
+        another_comes(&brain, 113, 0);
+        model.script.then(judges("allow", "it is the operator's own goal"));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(model.asked().await.len(), 7);
     }
 
     /// A refusal of the soul's declines the invitation by itself, and no

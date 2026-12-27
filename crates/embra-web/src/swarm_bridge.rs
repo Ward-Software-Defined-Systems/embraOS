@@ -174,6 +174,7 @@ fn verdict(clearance: Option<wire::Clearance>) -> Option<VerdictView> {
         Ok(wire::Verdict::Refuse) => VerdictWord::Refuse,
         Ok(wire::Verdict::Unjudged) => VerdictWord::Unjudged,
         Ok(wire::Verdict::NotHad) => VerdictWord::NotHad,
+        Ok(wire::Verdict::NotAsked) => VerdictWord::NotAsked,
         Ok(wire::Verdict::Unspecified) | Err(_) => return None,
     };
     Some(VerdictView {

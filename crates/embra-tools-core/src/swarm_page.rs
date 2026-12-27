@@ -306,8 +306,9 @@ pub fn controls(can: &[String], phase: Phase, role: Role) -> Vec<Control> {
 /// recorded as that. Where a native model was asked and gave no verdict
 /// the soul is asked again, or the charter is answered on the operator's
 /// word, asked twice as well. A judgment that could not be had is asked
-/// for again and nothing else. A refusal is not the operator's to waive,
-/// and while the soul is being asked there is nothing to answer with.
+/// for again and nothing else, and so is one that waits for the
+/// operator's word. A refusal is not the operator's to waive, and while
+/// the soul is being asked there is nothing to answer with.
 pub fn accept_controls(can: &[String], verdict: Option<&VerdictView>, leads: bool) -> Vec<Control> {
     let Some(verdict) = verdict.filter(|_| has(can, "accept")) else { return Vec::new() };
     let control = |label: &'static str, sure: Option<&'static str>, ask: Ask| Control { word: "accept", label, sure, grave: false, ask };
@@ -320,6 +321,7 @@ pub fn accept_controls(can: &[String], verdict: Option<&VerdictView>, leads: boo
         (VerdictWord::Unjudged, false) => vec![again, control("Join unjudged", Some("No model judged the charter. Join unjudged"), Ask::with_text("accept", "unjudged"))],
         (VerdictWord::Unjudged, true) => vec![again, control("Accept unjudged", Some("No model judged the charter. Accept it unjudged"), Ask::with_text("accept", "unjudged"))],
         (VerdictWord::NotHad, _) => vec![again],
+        (VerdictWord::NotAsked, _) => vec![control("Ask the soul", None, Ask::of("accept"))],
         (VerdictWord::Refuse, _) => Vec::new(),
     }
 }
@@ -333,6 +335,7 @@ pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is joined only on your word, and the record says so.",
         Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or join on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
         Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is joined without its judgment: ask it again.",
+        Some(VerdictWord::NotAsked) => "This instance's soul was not asked about this charter: it was asked about one of that machine's before, and each one after it waits for your word. Ask it, or decline the invitation.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: the charter is not joined.",
     }
 }
@@ -346,6 +349,7 @@ pub fn leader_judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is accepted only on your word, and the record says so.",
         Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or accept the charter on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
         Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is accepted without its judgment: ask it again.",
+        Some(VerdictWord::NotAsked) => "This instance's soul was not asked about the charter. Nothing is accepted without its judgment: ask it.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: what was being formed is ended.",
     }
 }
@@ -364,6 +368,7 @@ pub fn start_waits_for(can: &[String], judgment: Option<&VerdictView>, charter: 
     let own = has(can, "accept").then(|| match judgment.map(|verdict| verdict.word) {
         None => "this instance's soul, which is asked about the charter now",
         Some(VerdictWord::NotHad) => "this instance's soul, which could not be asked: ask it again above",
+        Some(VerdictWord::NotAsked) => "this instance's soul, which was not asked: ask it above",
         Some(_) => "your word on the charter, above",
     });
     let machine = "a machine that was called to accept it. The epoch begins with the machines that accepted";
@@ -621,6 +626,7 @@ pub fn verdict_word(word: VerdictWord) -> &'static str {
         VerdictWord::Refuse => "its soul refuses it",
         VerdictWord::Unjudged => "not judged; joined on its operator's word",
         VerdictWord::NotHad => "its soul could not be asked",
+        VerdictWord::NotAsked => "its soul was not asked",
     }
 }
 
@@ -643,6 +649,7 @@ pub fn judgment_word(word: VerdictWord) -> &'static str {
         VerdictWord::Refuse => "The soul refuses the charter",
         VerdictWord::Unjudged => "No model judged the charter",
         VerdictWord::NotHad => "The soul could not be asked",
+        VerdictWord::NotAsked => "The soul was not asked",
     }
 }
 

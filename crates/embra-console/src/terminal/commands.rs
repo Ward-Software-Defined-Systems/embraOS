@@ -118,9 +118,10 @@ System:
                                  join <name> --open|forget <name>|country <CC>] (blank: the card, its network and the
                                  ones in range; the passphrase is masked while typed), mdns [on|off] (experimental: the
                                  machine's name under .local); applied within a few seconds
-  /swarm                         embraOS-Epoch-Swarm (experimental): where the swarm stands here; on | off; peers; open;
-                                 bound <n>, invite <machine>…, order [<machine>…], form <name> <goal>; code confirm|reject
-                                 [<machine>]; charter, frame, accept, decline, start; pause, resume, leave; promote confirm,
+  /swarm                         embraOS-Epoch-Swarm (experimental): where the swarm stands here; on | off; peers, forget
+                                 <machine> (one this instance was paired with); open; bound <n>, invite <machine>…,
+                                 order [<machine>…], form <name> <goal>; code confirm|reject [<machine>];
+                                 charter, frame, accept, decline, start; pause, resume, leave; promote confirm,
                                  expel <member> confirm, void confirm, dismiss; ledger, ledger grant <machine> [<epoch>],
                                  ledger fetch <machine> <epoch> (the epoch's ledger; a sealed one shared with a paired machine);
                                  tools [read-only|all], enrich [on|off], judge [<provider>|none];

@@ -1133,6 +1133,9 @@ impl Node {
                 }
                 LobbyOut::Event(LobbyEvent::Charter { charter, member, leads }) => {
                     self.note.clear();
+                    // First the line that holds it: the brain asks its soul
+                    // about a charter only while that line does.
+                    self.tell(now, wall_ms, out);
                     self.watch(wall_ms, Change::Charter(CharterBefore { charter, member: member as u32, leads }), out);
                 }
                 LobbyOut::Event(LobbyEvent::Dropped(why)) => self.note = why,
@@ -1152,7 +1155,6 @@ impl Node {
                 }
             }
         }
-        let _ = now;
     }
 
     fn member_did(&mut self, outs: Vec<Out>, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
@@ -3749,6 +3751,31 @@ mod tests {
         let seqs: Vec<u64> = town.watched[1].iter().map(|event| event.seq).collect();
         assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "every change has the next number");
         assert_eq!(town.snapshot(1).seq, *seqs.last().unwrap());
+    }
+
+    /// A charter is handed to the brain after the line that says it is
+    /// before this instance. The brain asks its soul about a charter only
+    /// while that line holds it, and ends a judgment whose charter the line
+    /// no longer holds: told the other way round, a brain that was quick
+    /// found no such charter before it and asked nobody.
+    #[test]
+    fn a_charter_is_told_after_the_line_that_holds_it() {
+        let town = Town::formed(3);
+        for (machine, watched) in town.watched.iter().enumerate() {
+            let mut held: Option<Vec<u8>> = None;
+            let mut told = 0;
+            for event in watched {
+                match &event.change {
+                    Some(Change::Epoch(line)) => held = Some(line.charter.clone()),
+                    Some(Change::Charter(before)) => {
+                        told += 1;
+                        assert_eq!(held.as_ref(), Some(&before.charter), "machine {machine}: the line told last holds the charter");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(told, 1, "machine {machine} is told its charter once");
+        }
     }
 
     /// A service that is restarted takes its epoch up from its store: the

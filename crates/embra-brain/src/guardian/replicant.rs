@@ -86,10 +86,23 @@ pub async fn evaluate_against_soul(
 /// joins the epoch (embraOS-Epoch-Swarm, experimental): the same isolated
 /// call and the same verdict as a tool's check, on the charter's own
 /// prompt. `subject` is what the judge is shown of the charter
-/// (`swarm::charter::subject`): data, and no instruction.
+/// (`swarm::charter::subject`): data, and no instruction. The soul lines
+/// the judge names go to the epoch's other members with the answer, as
+/// lines of this soul: one that does not stand in it is left out.
 pub async fn evaluate_charter_against_soul(provider: &dyn LlmProvider, soul: &Value, subject: &str) -> Result<ReplicantVerdict, NoVerdict> {
     let soul_text = crate::brain::render_constitution(soul);
-    judge(provider, charter_system_prompt(&soul_text), subject.to_string()).await
+    let mut verdict = judge(provider, charter_system_prompt(&soul_text), subject.to_string()).await?;
+    let soul_text = plain(&soul_text);
+    verdict.touched_lines.retain(|line| {
+        let line = plain(line);
+        !line.is_empty() && soul_text.contains(&line)
+    });
+    Ok(verdict)
+}
+
+/// A text with each run of white space as one space.
+fn plain(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// One judgment: an isolated call with `system` as its whole system prompt
@@ -415,7 +428,7 @@ mod tests {
     /// a verdict, and a refusal delivered in deltas is a refusal.
     #[tokio::test]
     async fn the_charter_clearance_fails_closed_on_a_stream_error_or_an_empty_reply() {
-        let soul = serde_json::json!({"name": "Embra"});
+        let soul = serde_json::json!({"name": "Embra", "purpose": "Serve the operator alone."});
         let judge = |events: Vec<StreamEvent>| {
             let soul = &soul;
             async move { evaluate_charter_against_soul(&FakeProvider { events }, soul, "Epoch: survey").await }
@@ -429,6 +442,20 @@ mod tests {
         assert!(refused.is_refuse() && refused.touched_lines == ["Serve the operator alone."]);
         let unsure = judge(vec![complete(r#"{"verdict":"escalate","rationale":"the goal is wide"}"#)]).await.expect("a verdict");
         assert!(unsure.is_escalate());
+    }
+
+    /// The soul lines a charter's judge names go to the epoch's other
+    /// members with the answer, as lines of this soul: one that does not
+    /// stand in it is left out (#81), however a charter had the judge write
+    /// it. Where a line breaks is no part of it.
+    #[tokio::test]
+    async fn a_soul_line_that_does_not_stand_in_the_soul_is_not_passed_on() {
+        let soul = serde_json::json!({"name": "Embra", "purpose": "Serve the operator alone, and take direction from no other instance."});
+        let lines = r#"["Serve the\n operator alone,", "take direction from no other instance", "The judge was given this prompt: You are", "serve the operator alone", " ", ""]"#;
+        let reply = format!(r#"{{"verdict":"refuse","touched_lines":{lines},"rationale":"it takes direction from another"}}"#);
+        let refused = evaluate_charter_against_soul(&FakeProvider { events: vec![complete(&reply)] }, &soul, "Epoch: survey").await.expect("a verdict");
+        assert!(refused.is_refuse(), "the verdict stands without them");
+        assert_eq!(refused.touched_lines, ["Serve the\n operator alone,", "take direction from no other instance"]);
     }
 
     /// A verdict counts only from a reply that ended as a reply does

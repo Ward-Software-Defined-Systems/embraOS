@@ -173,6 +173,7 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me, tls: Arc<embra_common::tls::
     let client = SwarmServiceClient::new(channel).max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
     let (up, up_rx) = mpsc::channel(UP_QUEUE);
     // The greeting is the stream's first message.
+    let mut listed = hub.known_changed();
     let mut named = hub.open();
     up.try_send(hello(env, me, named.as_deref())).map_err(|_| "the stream took no greeting".to_string())?;
     let mut down = client.clone().attach(tokio_stream::wrappers::ReceiverStream::new(up_rx)).await.map_err(said)?.into_inner();
@@ -203,6 +204,15 @@ async fn stream(hub: &Arc<Hub>, env: &Env, me: &Me, tls: Arc<embra_common::tls::
                 return Ok(());
             }
             named = open;
+        }
+        // The machines this instance was paired with, handed over again
+        // when its operator changed the list.
+        let list = hub.known_changed();
+        if list != listed {
+            if !link.tell(hello(env, &me, named.as_deref())) {
+                return Ok(());
+            }
+            listed = list;
         }
         tokio::select! {
             message = down.message() => match message {
@@ -500,6 +510,13 @@ mod tests {
         until(&hub, &service, "the service is greeted with the machine it now knows", || service.hellos().last().is_some_and(|hello| hello.known.len() == 1)).await;
         assert_eq!(service.hellos().last().unwrap().known, [wire::KnownMachine { name: "atlas".into(), ca_certificate: vec![1, 2, 3] }]);
         assert_eq!(known::read(&env.known).unwrap().len(), 1);
+        // Its operator takes one off the list: the service is greeted without it.
+        known::keep(&env.known, &wire::PairedMachine { id: vec![5; 32], name: "cirrus".into(), ca_certificate: vec![5] }).unwrap();
+        known::forget(&env.known, "cirrus").unwrap();
+        let greeted = service.hellos().len();
+        hub.known_moved();
+        until(&hub, &service, "the service is greeted with the list as it is now", || service.hellos().len() > greeted).await;
+        assert_eq!(service.hellos().last().unwrap().known, [wire::KnownMachine { name: "atlas".into(), ca_certificate: vec![1, 2, 3] }]);
 
         // The soul is sealed again: the service is told who this instance is now.
         *sealed.lock().unwrap() = Some(Me { instance: "boreas".into(), soul_sha256: vec![8; 32] });

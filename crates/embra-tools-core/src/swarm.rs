@@ -422,6 +422,10 @@ pub enum VerdictWord {
     /// The soul could not be asked (its judge did not answer): shown while
     /// the operator decides, and nothing is joined on it.
     NotHad,
+    /// The soul was not asked: it was asked about a charter of that machine
+    /// before, and this one is put to it on the operator's word. Nothing is
+    /// joined on it.
+    NotAsked,
 }
 
 /// A piece of work the leader handed out, and what became of it with

@@ -178,6 +178,8 @@ enum Verdict {
   VERDICT_REFUSE = 3;
   VERDICT_UNJUDGED = 4;         // a native model was asked and gave no usable verdict: joined on the operator's word
   VERDICT_NOT_HAD = 5;          // the soul could not be asked: a note while the operator decides; nothing is joined on it
+  VERDICT_NOT_ASKED = 6;        // the soul was not asked: it was asked about a charter of that machine before, and this one waits for the
+                                // operator's word; a note, and nothing is joined on it
 }
 
 // What a member's soul made of the charter.
