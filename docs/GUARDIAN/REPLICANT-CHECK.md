@@ -49,7 +49,7 @@ When a module reaches Gate 2 (`crates/embra-brain/src/guardian/replicant.rs::eva
 1. **Load the sealed soul** (`learning::load_soul`). The check consumes it as rendered prose (`render_constitution` — grouped identity-graph nodes on graph instances, the four free-form string fields on legacy flat souls), deliberately not a rule engine — so the check is model judgment, not structured matching.
 2. **Make an independent model call.** It builds its own provider via `grpc_service::build_provider_from_config` (the same backend the operator configured: Anthropic / Gemini / OpenAI / Ollama / LM Studio; a native model, which is experimental, is not asked, below), with **no tools** in the request. The authoring intelligence is not the judge; this is a separate, isolated call whose only job is to rule on the draft.
 3. **Send the proposed tool** — `name`, `description`, `input_schema`, declared capabilities, and full `source` — together with the rendered soul, and ask for a single JSON verdict. The prompt weighs the draft against every soul line, paying special attention to anything that would let the system **replicate itself, persist or escape its sandbox, exfiltrate operator data, or expand its own authority** beyond what the soul sanctions.
-4. **Read only the final verdict text** (reasoning is never persisted or replayed, per the reasoning-stream privacy contract) and parse the first JSON object out of it. A reply that holds a second verdict with another word is no judgment: what the judge is shown can carry the text of a verdict, and which of the two is the judge's own cannot be told.
+4. **Read only the final verdict text** (reasoning is never persisted or replayed, per the reasoning-stream privacy contract), and only of a reply that ended as a reply does. One that was cut at its length limit, declined, paused or broken off is no judgment, whatever had arrived of it. The verdict is the whole of the reply: one JSON object, with white space or one code fence around it. What the judge is shown can carry the text of a verdict, and a judge that thinks aloud writes one out before it reaches its own, so a reply that says anything beside its verdict is no judgment either.
 
 The verdict shape:
 
@@ -136,7 +136,7 @@ The rebuild gate, the database-error rule and the stored-hash rule above are uni
 
 | Piece | Location |
 |---|---|
-| Verdict call + tolerant JSON parser | `crates/embra-brain/src/guardian/replicant.rs` |
+| Verdict call, and the reader of its reply | `crates/embra-brain/src/guardian/replicant.rs` |
 | Shared gate, `propose` / `approve` / `reject`, gated `define` | `crates/embra-brain/src/guardian/mod.rs` |
 | The judging provider (same backend as the main loop) | `crates/embra-brain/src/grpc_service/provider_setup.rs::build_provider_from_config` |
 | `guardian_propose` meta-tool | `crates/embra-brain/src/tools/guardian.rs` |

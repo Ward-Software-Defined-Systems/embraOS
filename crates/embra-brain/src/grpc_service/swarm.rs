@@ -5789,7 +5789,7 @@ mod tests {
         assert_eq!(controls(&brain), ["note:NotHad"], "no judgment: the service is told that, for the page, and nothing is answered");
         let noted = brain.link.controls.lock().unwrap()[0].control.clone();
         let Some(wire::control_request::Control::Note(note)) = noted else { panic!("{noted:?}") };
-        assert!(note.rationale.starts_with("the judgment could not be completed (no JSON object in replicant response"), "the reason goes with it: {}", note.rationale);
+        assert!(note.rationale.starts_with("the judgment could not be completed (the reply is no verdict, which is one JSON object and nothing else"), "the reason goes with it: {}", note.rationale);
         let shown = console.through("end:").await;
         assert!(shown.iter().any(|frame| frame.starts_with("warning:This instance's soul could not be asked about the charter of epoch \"survey\"") && frame.ends_with("Nothing is joined without its judgment; /swarm accept asks it again.")), "{shown:?}");
         let again = brain.swarm("accept").await;
