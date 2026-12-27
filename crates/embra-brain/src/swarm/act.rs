@@ -775,6 +775,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         },
         Step::Show(Show::Roll) => match settings_of(deps.db).await {
             Ok(cfg) => {
+                let configured = crate::grpc_service::leading_model_id(&cfg);
                 let swarm = cfg.swarm.unwrap_or_default();
                 said(match (swarm.roll, swarm.roll_auto) {
                     (Some(size), None) => format!(
@@ -783,12 +784,17 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                     ),
                     (size, Some(share)) => {
                         // Where the epoch's session stands, when this
-                        // instance is seated in one and its model has
-                        // read a request of it.
-                        let now = hub.seat().and_then(|seat| {
-                            let full = crate::provider::context::fullness(&seat.session, crate::provider::health::latest().as_ref())?;
-                            Some(super::texts::session_now(&seat.session, &full, size.is_some()))
-                        });
+                        // instance is seated in one and a request of it was
+                        // read: as the runner measures it before a turn.
+                        let now = match hub.seat() {
+                            Some(seat) => {
+                                let record = crate::sessions::SessionManager::new(deps.db.clone()).store().get_meta(&seat.session).await.ok().flatten();
+                                let saved = record.and_then(|meta| meta.last_request);
+                                crate::provider::context::fullness_before_a_turn(&seat.session, crate::provider::health::latest().as_ref(), configured.as_deref(), saved.as_ref())
+                                    .map(|full| super::texts::session_now(&seat.session, &full, size.is_some()))
+                            }
+                            None => None,
+                        };
                         match size {
                             None => format!("{} /swarm roll off ends that.{}", super::texts::rolls_at_share(share), now.unwrap_or_default()),
                             // Both are set: the session goes on at whichever comes first.
@@ -1547,7 +1553,7 @@ mod tests {
 
         // Where the epoch's session stands, as `/swarm roll` says it where a share is set:
         // with the model's window, and without one, where the share moves nothing on.
-        let full = |window| crate::provider::context::Fullness { tokens: 30_000, window, model: "a-model".to_string(), refused: false, first: Some(30_000) };
+        let full = |window| crate::provider::context::Fullness { tokens: 30_000, window, model: "a-model".to_string(), refused: false, first: Some(30_000), counted_by: None };
         assert_eq!(super::super::texts::session_now("epoch-1", &full(Some(120_000)), true), " Session 'epoch-1' now: 30000 of 120000 tokens (25%), the last request.");
         assert_eq!(super::super::texts::session_now("epoch-1", &full(Some(120_000)), false), " Session 'epoch-1' now: 30000 of 120000 tokens (25%), the last request.");
         assert_eq!(

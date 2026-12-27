@@ -46,9 +46,9 @@ impl Brain {
         let mut manager = SessionManager::new((*db).clone());
         let store = manager.store();
         store.create("main").await.unwrap();
-        store.append_turn("main", &[Message::user("hello"), Message::assistant("hi")], None, None).await.unwrap();
+        store.append_turn("main", &[Message::user("hello"), Message::assistant("hi")], None, None, None).await.unwrap();
         store.create("research").await.unwrap();
-        store.append_turn("research", &[Message::user("the plan?"), Message::assistant("Three steps.")], None, None).await.unwrap();
+        store.append_turn("research", &[Message::user("the plan?"), Message::assistant("Three steps.")], None, None, None).await.unwrap();
         manager.active_session = Some("main".to_string());
         Brain { _server: server, db, sessions: Arc::new(RwLock::new(manager)), bus: MirrorBus::new(), turns: Turns::for_a_test(), asked: questions::Asked::default() }
     }

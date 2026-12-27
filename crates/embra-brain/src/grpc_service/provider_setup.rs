@@ -708,6 +708,20 @@ fn labels_in_a_sentence(kinds: &[ProviderKind]) -> String {
     }
 }
 
+/// The model the stored configuration has lead, by the id its provider is
+/// asked for it under: what a probe names (`ProviderProbe::model`) and what
+/// a session's readings are kept under (`provider::context`). `None` for a
+/// local server no model is chosen for.
+pub(crate) fn leading_model_id(cfg: &config::SystemConfig) -> Option<String> {
+    let kind = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
+    match kind.wire() {
+        Wire::Anthropic => Some(resolve_anthropic_model(cfg).0),
+        Wire::Gemini => Some(resolve_gemini_model_id(cfg)),
+        Wire::OpenAi => Some(resolve_openai_model_id(cfg)),
+        Wire::OpenAiCompat(preset) => Some(cfg.openai_compat.fields(preset).1.to_string()).filter(|model| !model.is_empty()),
+    }
+}
+
 /// What the endpoint-health probe should check, resolved from persisted
 /// config with the SAME resolvers a turn uses (env model overrides, the
 /// per-provider key with the boot-key fallback, the preset's bearer, the
@@ -720,8 +734,9 @@ pub(crate) fn provider_probe_target(
 ) -> Option<crate::provider::health::ProbeTarget> {
     use crate::provider::health::ProbeTarget;
     let kind = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
+    let model = leading_model_id(cfg)?;
     // A provider reached with a key: without one there is nothing to probe.
-    let keyed = |model: fn(&config::SystemConfig) -> String, direct: &str| {
+    let keyed = |direct: &str| {
         let key = cfg
             .key_for(kind)
             .map(str::to_string)
@@ -731,27 +746,27 @@ pub(crate) fn provider_probe_target(
         }
         Some(ProbeTarget {
             kind,
-            model: model(cfg),
+            model: model.clone(),
             key,
             endpoint: crate::provider::gateway::base_for(cfg.provider_gateway.as_ref(), kind, direct),
         })
     };
     match kind.wire() {
-        Wire::Anthropic => keyed(|c| resolve_anthropic_model(c).0, crate::provider::anthropic::DIRECT_BASE),
-        Wire::Gemini => keyed(resolve_gemini_model_id, crate::provider::gemini::DIRECT_BASE),
-        Wire::OpenAi => keyed(resolve_openai_model_id, crate::provider::openai::DIRECT_BASE),
+        Wire::Anthropic => keyed(crate::provider::anthropic::DIRECT_BASE),
+        Wire::Gemini => keyed(crate::provider::gemini::DIRECT_BASE),
+        Wire::OpenAi => keyed(crate::provider::openai::DIRECT_BASE),
         Wire::OpenAiCompat(preset) => {
             // The routed base: the stored endpoint, or the gateway's prefix
             // while it is on; a preset without a direct endpoint reads as
             // unconfigured while the gateway is off.
-            let (endpoint, model) = cfg
+            let (endpoint, _) = cfg
                 .openai_compat
                 .for_preset_routed(preset, cfg.provider_gateway.as_ref())
                 .ok()?;
             let bearer = crate::provider::openai_compat::bearer_for(preset).unwrap_or_default();
             Some(ProbeTarget {
                 kind,
-                model: model.to_string(),
+                model,
                 key: bearer,
                 endpoint,
             })

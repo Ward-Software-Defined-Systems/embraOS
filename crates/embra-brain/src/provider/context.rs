@@ -14,17 +14,22 @@
 //! many tokens its model reads at once, in words [`refused_for_its_size`]
 //! knows.
 //!
-//! Kept in memory, a reading for a session and a model: a brain that starts
-//! again knows none until a session's next call. The web console's strip shows it
-//! (`GetSystemStatus`'s `context` rows), and `/swarm roll auto` moves an
-//! epoch's session on by it and says it (`/swarm roll`).
+//! Kept in memory, a reading for a session and a model. The web console's
+//! strip shows the one the model that leads made ([`fullness`],
+//! `GetSystemStatus`'s `context` rows): none after a start of the brain or a
+//! change of model until that model's next call. With each saved turn the
+//! last request is kept on the session's record as well ([`last_request`],
+//! `SessionMeta::last_request`), and `/swarm roll auto` goes by that where
+//! the model that leads has made no count ([`fullness_before_a_turn`]):
+//! what it moves an epoch's session on by, and what `/swarm roll` says.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
-use super::health::ProviderProbe;
+use super::health::{ContextWindow, ProviderProbe};
 
 /// The last request of a session, as its model server counted it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +48,30 @@ pub struct Reading {
     /// it is by then: whoever goes by this knows which model the session
     /// began under). 0 where a refusal was noted before any request.
     pub first: u64,
+    /// The session's record was given it ([`last_request`]).
+    pub recorded: bool,
     pub at: DateTime<Utc>,
+}
+
+/// The last request of a session's last saved turn, as the session's
+/// record keeps it (`SessionMeta::last_request`): what outlives the brain
+/// that read it, and says to the next model how large the session is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastRequest {
+    /// The tokens of the whole request ([`Reading::tokens`]).
+    pub tokens: u64,
+    /// The model that read it and made the count ([`Reading::model`]).
+    pub model: String,
+    /// That model's context window as it was known then, where one was that
+    /// stands while the model is not loaded
+    /// ([`ContextWindow::stands_while_unloaded`]). None for a model on LM
+    /// Studio or a native one: the next load may have another, and their
+    /// servers refuse a longer request in words the brain reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    /// Its server refused the request for its size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// The readings that are kept, and the models a stated window is kept
@@ -81,6 +109,14 @@ impl Kept {
         }
     }
 
+    /// The reading `model` made of `session`, where the session's record
+    /// was not given it before.
+    fn for_the_record(&mut self, session: &str, model: &str) -> Option<Reading> {
+        let reading = self.readings.get_mut(&(session.to_string(), model.to_string())).filter(|reading| !reading.recorded)?;
+        reading.recorded = true;
+        Some(reading.clone())
+    }
+
     fn state(&mut self, model: &str, window: u64, at: DateTime<Utc>) {
         if !self.stated.contains_key(model)
             && self.stated.len() >= KEPT
@@ -108,7 +144,7 @@ pub fn note(session: &str, model: &str, tokens: u64) {
     // The first request this model read of the session: where a refusal
     // was noted before any, none is.
     let first = kept.of(session, Some(model)).map_or(tokens, |reading| reading.first);
-    kept.note(session, Reading { tokens, model: model.to_string(), refused: false, first, at: Utc::now() });
+    kept.note(session, Reading { tokens, model: model.to_string(), refused: false, first, recorded: false, at: Utc::now() });
 }
 
 /// A request for `session` failed with `said`. Where that is a model
@@ -127,7 +163,7 @@ pub fn note_refusal(session: &str, model: &str, said: &str) -> Option<Refused> {
         && let Some(tokens) = refused.tokens.filter(|tokens| *tokens > 0)
     {
         let first = kept.of(session, Some(model)).map_or(0, |reading| reading.first);
-        kept.note(session, Reading { tokens, model: model.to_string(), refused: true, first, at: now });
+        kept.note(session, Reading { tokens, model: model.to_string(), refused: true, first, recorded: false, at: now });
     }
     Some(refused)
 }
@@ -164,6 +200,15 @@ pub fn stated_window(model: &str) -> Option<u64> {
 #[cfg(test)]
 pub fn forget(session: &str) {
     kept().readings.retain(|(of, _), _| of != session);
+}
+
+/// The brain starts again, as far as `model` goes: what it read of any
+/// session and the window its server stated are gone.
+#[cfg(test)]
+pub fn started_again(model: &str) {
+    let mut kept = kept();
+    kept.readings.retain(|(_, by), _| by != model);
+    kept.stated.remove(model);
 }
 
 /// A model server's refusal of a request for its size: how many tokens the
@@ -245,6 +290,9 @@ pub struct Fullness {
     /// The first request the model read of the session since the brain
     /// started ([`Reading::first`]); none where it is not known.
     pub first: Option<u64>,
+    /// The model that made the count, where that is another than the one
+    /// that leads ([`fullness_before_a_turn`]).
+    pub counted_by: Option<String>,
 }
 
 impl Fullness {
@@ -282,9 +330,10 @@ impl Fullness {
     /// The reading in one line, as `/swarm roll` says it.
     pub fn line(&self) -> String {
         let request = if self.refused { "the last request, refused for its size" } else { "the last request" };
+        let by = self.counted_by.as_ref().map(|model| format!(" as {model} counted it")).unwrap_or_default();
         match (self.window, self.percent()) {
-            (Some(window), Some(percent)) => format!("{} of {} tokens ({percent}%), {request}", self.tokens, window),
-            _ => format!("{} tokens, {request} (the model's context window is not reported)", self.tokens),
+            (Some(window), Some(percent)) => format!("{} of {} tokens ({percent}%), {request}{by}", self.tokens, window),
+            _ => format!("{} tokens, {request}{by} (the model's context window is not reported)", self.tokens),
         }
     }
 }
@@ -301,13 +350,83 @@ impl Fullness {
 pub fn fullness(session: &str, probe: Option<&ProviderProbe>) -> Option<Fullness> {
     let probe = probe.filter(|probe| probe.configured);
     let reading = kept().of(session, probe.map(|probe| probe.model.as_str()))?;
-    let window = match probe.and_then(|probe| probe.context_window.as_ref()) {
+    Some(own(reading, probe))
+}
+
+/// A reading beside the window of the model that made it.
+fn own(reading: Reading, probe: Option<&ProviderProbe>) -> Fullness {
+    let window = window_of(&reading.model, probe);
+    Fullness { tokens: reading.tokens, window, model: reading.model, refused: reading.refused, first: Some(reading.first).filter(|first| *first > 0), counted_by: None }
+}
+
+/// The context window of `model`, as far as one is known: `probe`'s, where
+/// that is a probe of this model, or the one its server stated.
+fn window_of(model: &str, probe: Option<&ProviderProbe>) -> Option<u64> {
+    match probe.filter(|probe| probe.configured && probe.model == model).and_then(|probe| probe.context_window.as_ref()) {
         // An MLX build's maximum is read from the model's metadata: what its
         // server stated when it refused a request stands before it.
-        Some(own) if own.is_the_models_own_by_its_metadata() => stated_window(&reading.model).or(own.tokens()),
-        read => read.and_then(|window| window.tokens()).or_else(|| stated_window(&reading.model)),
-    };
-    Some(Fullness { tokens: reading.tokens, window, model: reading.model, refused: reading.refused, first: Some(reading.first).filter(|first| *first > 0) })
+        Some(own) if own.is_the_models_own_by_its_metadata() => stated_window(model).or(own.tokens()),
+        read => read.and_then(|window| window.tokens()).or_else(|| stated_window(model)),
+    }
+}
+
+/// What a session's record is given of the turn that is being saved, which
+/// `model` led: the last request it read of the session. `None` where it
+/// has made no count since the record was given one: a model that leads
+/// again, and whose call failed, does not put its count of long ago over
+/// another model's later one. A local server says the count after the
+/// reply, so whoever saves the turn asks for it as late as it can.
+pub fn last_request(session: &str, model: &str) -> Option<LastRequest> {
+    let reading = kept().for_the_record(session, model)?;
+    Some(to_keep(reading, super::health::latest().as_ref()))
+}
+
+/// A reading as a session's record keeps it, with the window `probe` says
+/// its model has where that one stands while the model is not loaded.
+fn to_keep(reading: Reading, probe: Option<&ProviderProbe>) -> LastRequest {
+    let stands = probe.filter(|probe| probe.configured && probe.model == reading.model).and_then(|probe| probe.context_window.as_ref()).is_some_and(ContextWindow::stands_while_unloaded);
+    let window = if stands { window_of(&reading.model, probe) } else { None };
+    LastRequest { tokens: reading.tokens, model: reading.model, window, refused: reading.refused }
+}
+
+/// How full a session's window is before its next turn, for whoever moves
+/// the session on by it: [`fullness`], and where the model that leads has
+/// made no count of what the session has grown to, the request its record
+/// keeps (`saved`).
+///
+/// The model that read that request leads: its own count of this run, and
+/// after a start of the brain the saved one. The window kept with it stands
+/// in while none is known: before the first probe, and while an Ollama
+/// model is not loaded.
+///
+/// Another model leads now (`/model`): the saved count is held against the
+/// window of the one that leads, until a turn of that one is saved or it
+/// has read a request as large (a session's requests grow, so the larger of
+/// two counts is taken for the later one). A tokenizer's count is near
+/// another's and not the same, so whose it was is said
+/// ([`Fullness::counted_by`]), and a refusal by the other model's server is
+/// none of this one's.
+///
+/// `configured` is the model the stored configuration has lead, which
+/// stands in for the probe's before the first one.
+pub fn fullness_before_a_turn(session: &str, probe: Option<&ProviderProbe>, configured: Option<&str>, saved: Option<&LastRequest>) -> Option<Fullness> {
+    let probe = probe.filter(|probe| probe.configured);
+    let leads = probe.map(|probe| probe.model.as_str()).or(configured);
+    let read = kept().of(session, leads);
+    let Some(saved) = saved else { return read.map(|reading| own(reading, probe)) };
+    let leads = leads.unwrap_or(&saved.model);
+    if leads == saved.model {
+        let mut full = match read {
+            Some(reading) => own(reading, probe),
+            None => Fullness { tokens: saved.tokens, window: window_of(leads, probe), model: saved.model.clone(), refused: saved.refused, first: None, counted_by: None },
+        };
+        full.window = full.window.or(saved.window);
+        return Some(full);
+    }
+    match read.filter(|reading| reading.tokens >= saved.tokens) {
+        Some(reading) => Some(own(reading, probe)),
+        None => Some(Fullness { tokens: saved.tokens, window: window_of(leads, probe), model: leads.to_string(), refused: false, first: None, counted_by: Some(saved.model.clone()) }),
+    }
 }
 
 /// The rows `GetSystemStatus` carries for the session the consoles are in
@@ -320,7 +439,6 @@ pub fn status_rows(open: Option<&str>, probe: &ProviderProbe) -> Vec<(String, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::health::ContextWindow;
 
     fn probe(model: &str, window: Option<ContextWindow>) -> ProviderProbe {
         let mut probe = ProviderProbe::unconfigured();
@@ -429,6 +547,96 @@ mod tests {
         forget(session);
     }
 
+    /// What a session's record keeps of its last request: the count, whose
+    /// it was, and the window where it is one that stands while the model
+    /// is not loaded. What is unset is not written, and a record with the
+    /// two alone reads.
+    #[test]
+    fn a_sessions_record_keeps_the_last_request_and_a_window_only_where_it_stands() {
+        let (session, model) = ("context-test-kept", "context-test-model-kept");
+        assert_eq!(last_request(session, model), None, "nothing was read");
+        note(session, model, 41_312);
+        let bare = LastRequest { tokens: 41_312, model: model.to_string(), window: None, refused: false };
+        assert_eq!(last_request(session, model), Some(bare.clone()), "no probe is of this model");
+        assert_eq!(last_request(session, model), None, "a count is given once");
+        assert_eq!(last_request(session, "context-test-model-kept-b"), None, "another model read nothing of it");
+        assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({"tokens": 41_312, "model": model}));
+        assert_eq!(serde_json::from_value::<LastRequest>(serde_json::json!({"tokens": 41_312, "model": model})).unwrap(), bare);
+
+        let reading = of(session).unwrap();
+        let seen_at = Utc::now();
+        let under = |window: Option<ContextWindow>| to_keep(reading.clone(), Some(&probe(model, window))).window;
+        assert_eq!(under(Some(ContextWindow::ModelsOwn { tokens: 1_000_000, seen_at })), Some(1_000_000), "a hosted model's");
+        assert_eq!(under(Some(ContextWindow::Window { tokens: 131_072, below_floor: false, seen_at })), Some(131_072), "Ollama's");
+        assert_eq!(under(Some(ContextWindow::ModelMaximum { tokens: Some(262_144), seen_at })), Some(262_144), "an MLX build's maximum");
+        assert_eq!(under(Some(ContextWindow::Loaded { tokens: 32_768, seen_at })), None, "the next load may have another");
+        assert_eq!(under(Some(ContextWindow::Unavailable { reason: "HTTP 404 from /api/ps".into() })), None);
+        assert_eq!(under(None), None);
+        let other = probe("context-test-model-kept-b", Some(ContextWindow::ModelsOwn { tokens: 1_000_000, seen_at }));
+        assert_eq!(to_keep(reading, Some(&other)).window, None, "another model's window is not this one's");
+
+        // A refused one is kept as one, at the size its server named.
+        note_refusal(session, model, "request (50000 tokens) exceeds the available context size (32768 tokens), try increasing it");
+        let refused = last_request(session, model).unwrap();
+        assert_eq!(serde_json::to_value(&refused).unwrap(), serde_json::json!({"tokens": 50_000, "model": model, "refused": true}));
+        started_again(model);
+        assert_eq!((last_request(session, model), stated_window(model)), (None, None));
+    }
+
+    /// What a session is measured by before its next turn: the count of the
+    /// model that leads, and where that one has made none of what the
+    /// session has grown to, the last request its record keeps, held
+    /// against the window of the model that leads. Whose count it is is
+    /// said where it is another's.
+    #[test]
+    fn before_a_turn_the_last_request_is_measured_whichever_model_read_it() {
+        let session = "context-test-before-a-turn";
+        let (a, b) = ("context-test-before-a", "context-test-before-b");
+        let loaded = |model: &str, tokens| probe(model, Some(ContextWindow::Loaded { tokens, seen_at: Utc::now() }));
+        let kept = |tokens, window, refused| LastRequest { tokens, model: a.to_string(), window, refused };
+        // (tokens, window, percent, refused, first, counted by), under the model that leads.
+        let stands = |probe: Option<&ProviderProbe>, configured, saved: Option<&LastRequest>| {
+            fullness_before_a_turn(session, probe, configured, saved).map(|full| (full.model.clone(), full.tokens, full.window, full.percent(), full.refused, full.first, full.counted_by.clone()))
+        };
+        assert_eq!(stands(Some(&loaded(a, 1000)), Some(a), None), None, "nothing read and nothing kept");
+
+        // After a start of the brain, by the record alone.
+        let saved = kept(850, Some(1000), false);
+        assert_eq!(stands(None, Some(a), Some(&saved)), Some((a.to_string(), 850, Some(1000), Some(85), false, None, None)), "before the first probe: the window kept with it");
+        assert_eq!(stands(None, None, Some(&saved)).map(|now| (now.0, now.3)), Some((a.to_string(), Some(85))));
+        assert_eq!(stands(Some(&probe(a, None)), Some(a), Some(&saved)).map(|now| now.3), Some(Some(85)), "the model is not loaded");
+        assert_eq!(stands(Some(&loaded(a, 4000)), Some(a), Some(&saved)).map(|now| (now.2, now.3)), Some((Some(4000), Some(21))), "the window a probe reads now is the word on it");
+        assert_eq!(stands(None, Some(a), Some(&kept(850, None, false))).map(|now| now.3), Some(None), "no window, no share of one");
+        assert_eq!(stands(Some(&loaded(a, 1000)), Some(a), Some(&kept(1200, None, true))), Some((a.to_string(), 1200, Some(1000), Some(120), true, None, None)), "refused by the same model's server");
+
+        // Another model leads: the count is held against its window, and says whose it is.
+        let another = Some((b.to_string(), 850, Some(900), Some(94), false, None, Some(a.to_string())));
+        assert_eq!(stands(Some(&loaded(b, 900)), Some(b), Some(&saved)), another);
+        assert_eq!(stands(Some(&loaded(b, 900)), Some(b), Some(&kept(850, Some(1000), true))), another, "a refusal by the other model's server is none of this one's");
+        assert_eq!(stands(None, Some(b), Some(&saved)).map(|now| (now.0, now.2)), Some((b.to_string(), None)), "the kept window is the other model's");
+        let line = |saved: &LastRequest, probe: &ProviderProbe| fullness_before_a_turn(session, Some(probe), None, Some(saved)).unwrap().line();
+        assert_eq!(line(&saved, &loaded(b, 900)), format!("850 of 900 tokens (94%), the last request as {a} counted it"));
+        assert_eq!(line(&saved, &probe(b, None)), format!("850 tokens, the last request as {a} counted it (the model's context window is not reported)"));
+        // The meter goes by the leading model's own count alone.
+        assert_eq!(status_rows(Some(session), &loaded(b, 900)), []);
+
+        // The model that leads read the session long ago, before the other one took it further: the later count stands.
+        note(session, b, 300);
+        assert_eq!(stands(Some(&loaded(b, 900)), Some(b), Some(&saved)), another);
+        // It has read as much itself since: its own count, and the size it found the session at.
+        note(session, b, 860);
+        assert_eq!(stands(Some(&loaded(b, 900)), Some(b), Some(&saved)), Some((b.to_string(), 860, Some(900), Some(95), false, Some(300), None)));
+
+        // The model of the record leads and has read a request in this run: its own count.
+        note(session, a, 910);
+        assert_eq!(stands(Some(&loaded(a, 1000)), Some(a), Some(&saved)), Some((a.to_string(), 910, Some(1000), Some(91), false, Some(910), None)));
+        // Before the first probe the configured model leads, and not the one that read the session last.
+        assert_eq!(stands(None, Some(b), None).map(|now| (now.0, now.1)), Some((b.to_string(), 860)));
+        assert_eq!(stands(None, None, None).map(|now| now.1), Some(910), "no model is named: the newest count");
+        started_again(a);
+        started_again(b);
+    }
+
     /// The oldest reading goes when one more session would come, and the
     /// oldest stated window when one more model would.
     #[test]
@@ -437,14 +645,14 @@ mod tests {
         let start = Utc::now();
         for n in 0..KEPT + 8 {
             let at = start + chrono::Duration::seconds(n as i64);
-            kept.note(&format!("session-{n}"), Reading { tokens: 1, model: "scripted".into(), refused: false, first: 1, at });
+            kept.note(&format!("session-{n}"), Reading { tokens: 1, model: "scripted".into(), refused: false, first: 1, recorded: false, at });
             kept.state(&format!("model-{n}"), 4096, at);
         }
         assert_eq!((kept.readings.len(), kept.stated.len()), (KEPT, KEPT));
         assert!(kept.of(&format!("session-{}", KEPT + 7), None).is_some() && kept.of("session-0", None).is_none(), "the newest is kept and the oldest went");
         assert!(kept.stated.contains_key(&format!("model-{}", KEPT + 7)) && !kept.stated.contains_key("model-7"));
         // A session that is kept is noted again in its place.
-        kept.note("session-20", Reading { tokens: 2, model: "scripted".into(), refused: false, first: 1, at: start });
+        kept.note("session-20", Reading { tokens: 2, model: "scripted".into(), refused: false, first: 1, recorded: false, at: start });
         assert_eq!(kept.readings.len(), KEPT);
     }
 

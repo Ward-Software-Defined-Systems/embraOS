@@ -789,10 +789,18 @@ pub(crate) fn rolled_over_at_size(epoch: &str, from: &str, to: &str, size: u32) 
     )
 }
 
-/// The same, when the session's last request took the share of the model's
-/// context window this instance's operator set (`/swarm roll auto`).
-pub(crate) fn rolled_over_at_share(epoch: &str, from: &str, to: &str, percent: u64, share: u32) -> String {
-    format!("The last request of the session of epoch {epoch} was {percent}% of the model's context window, at or over the {share}% set here (/swarm roll auto): the epoch goes on in session '{to}'. Its turns so far are in '{from}'.")
+/// The same, when the session's last request (`full`) took the share of the
+/// model's context window this instance's operator set (`/swarm roll auto`).
+/// Where another model read that request, whose count it is and which model
+/// leads now.
+pub(crate) fn rolled_over_at_share(epoch: &str, from: &str, to: &str, full: &crate::provider::context::Fullness, percent: u64, share: u32) -> String {
+    match &full.counted_by {
+        None => format!("The last request of the session of epoch {epoch} was {percent}% of the model's context window, at or over the {share}% set here (/swarm roll auto): the epoch goes on in session '{to}'. Its turns so far are in '{from}'."),
+        Some(model) => format!(
+            "The last request of the session of epoch {epoch} was {} tokens as {model} counted it, {percent}% of the context window of {}, which leads now: at or over the {share}% set here (/swarm roll auto), so the epoch goes on in session '{to}'. Its turns so far are in '{from}'.",
+            full.tokens, full.model
+        ),
+    }
 }
 
 /// The same, when the model server refused a request of the session for

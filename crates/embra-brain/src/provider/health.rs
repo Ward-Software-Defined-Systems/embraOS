@@ -170,6 +170,19 @@ impl ContextWindow {
         matches!(self, ContextWindow::ModelMaximum { .. })
     }
 
+    /// Whether the figure stands while the model is not loaded: a hosted
+    /// model's, and what Ollama says of one. The window LM Studio or a
+    /// native model's server loaded the model with does not: the next load
+    /// may have another. What a probe carries over
+    /// ([`carry_context_window`]) and what a session's record keeps
+    /// (`provider::context::LastRequest`).
+    pub fn stands_while_unloaded(&self) -> bool {
+        match self {
+            ContextWindow::Loaded { .. } => false,
+            ContextWindow::Window { .. } | ContextWindow::ModelMaximum { .. } | ContextWindow::ModelsOwn { .. } | ContextWindow::Unavailable { .. } => true,
+        }
+    }
+
     fn summary(&self) -> String {
         match self {
             ContextWindow::Window {
@@ -892,15 +905,7 @@ pub fn carry_context_window(prev: Option<&ProviderProbe>, next: &mut ProviderPro
     if let Some(p) = prev
         && same_target(p, next)
     {
-        next.context_window = match &p.context_window {
-            Some(ContextWindow::Loaded { .. }) | None => None,
-            Some(
-                kept @ (ContextWindow::Window { .. }
-                | ContextWindow::ModelMaximum { .. }
-                | ContextWindow::ModelsOwn { .. }
-                | ContextWindow::Unavailable { .. }),
-            ) => Some(kept.clone()),
-        };
+        next.context_window = p.context_window.clone().filter(ContextWindow::stands_while_unloaded);
     }
 }
 

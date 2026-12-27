@@ -105,6 +105,13 @@ pub struct SessionMeta {
     /// other session, no schema bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<EpochTag>,
+    /// The last request of the last saved turn whose model's server said
+    /// how large it was: what `/swarm roll auto` goes by after a start of
+    /// the brain and after a change of model
+    /// (`provider::context::fullness_before_a_turn`). Serde-additive, absent
+    /// until a turn leaves one, no schema bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request: Option<crate::provider::context::LastRequest>,
 }
 
 /// The session of an epoch: which epoch, what this instance is in it, and
@@ -565,6 +572,7 @@ impl SessionStore {
             events_seen_at: epoch.as_ref().map(|_| now),
             open_turns: Vec::new(),
             epoch,
+            last_request: None,
         };
 
         let history = SessionHistory {
@@ -607,6 +615,11 @@ impl SessionStore {
     /// (`open_turn`): the meta write removes it, so a turn is on record as
     /// open or as saved and never as both.
     ///
+    /// `led_by` names the model that led the turn, as its provider is asked
+    /// for it: the last request it read of the session goes on the meta
+    /// with the same write (`last_request`). A turn whose model counted
+    /// none leaves what is there.
+    ///
     /// Returns how many messages the history holds with the turn, which
     /// the consoles are told (`send_history_length`); `None` when no
     /// history document was there to take it.
@@ -616,6 +629,7 @@ impl SessionStore {
         messages: &[Message],
         events_seen_at: Option<DateTime<Utc>>,
         closes: Option<&str>,
+        led_by: Option<&str>,
     ) -> Result<Option<usize>, SessionError> {
         let lock = self.write_lock(name);
         let _held = lock.lock().await;
@@ -671,6 +685,9 @@ impl SessionStore {
             }
             if let Some(id) = closes {
                 meta.open_turns.retain(|open| open.id != id);
+            }
+            if let Some(request) = led_by.and_then(|model| crate::provider::context::last_request(name, model)) {
+                meta.last_request = Some(request);
             }
         })
         .await
@@ -1111,7 +1128,7 @@ mod append_turn_tests {
         let at = DateTime::parse_from_rfc3339("2026-10-29T10:00:00Z").unwrap().with_timezone(&Utc);
 
         let held = mgr
-            .append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(at), None)
+            .append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(at), None, None)
             .await
             .expect("saved");
         assert_eq!(held, Some(3), "the history's length with the turn: the earlier message and the two");
@@ -1130,6 +1147,56 @@ mod append_turn_tests {
         assert_eq!(writes[1].1["state"], json!("Active"));
     }
 
+    /// A saved turn leaves the last request its model read on the session's
+    /// one record, in the write that stamps the turn: how large it was and
+    /// whose count that is. A model that counted nothing, and a turn that
+    /// names none, leave what is there; a session without one has no such
+    /// field.
+    #[tokio::test]
+    async fn a_saved_turn_keeps_the_last_request_its_model_read() {
+        use crate::provider::context::{self, LastRequest};
+        const SESSION: &str = "sessions-test-last-request";
+        const MODEL: &str = "sessions-test-model-that-counts";
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create(SESSION).await.unwrap();
+        let turn = [Message::user("q"), Message::assistant("a")];
+        let record = || mem.docs(&format!("sessions.{SESSION}.meta"))[0].get("last_request").cloned();
+
+        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        assert_eq!(record(), None, "its server counted nothing yet");
+        context::note(SESSION, MODEL, 1_200);
+        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        assert_eq!(record(), Some(json!({"tokens": 1_200, "model": MODEL})));
+        assert_eq!(store.get_meta(SESSION).await.unwrap().unwrap().last_request, Some(LastRequest { tokens: 1_200, model: MODEL.to_string(), window: None, refused: false }));
+
+        context::note(SESSION, MODEL, 4_800);
+        for led_by in [None, Some("sessions-test-model-that-counts-nothing")] {
+            store.append_turn(SESSION, &turn, None, None, led_by).await.unwrap();
+            assert_eq!(record(), Some(json!({"tokens": 1_200, "model": MODEL})), "{led_by:?}");
+        }
+        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        assert_eq!(record(), Some(json!({"tokens": 4_800, "model": MODEL})), "the last request, not the first");
+        assert_eq!(store.get_meta(SESSION).await.unwrap().unwrap().turn_count, Some(10), "beside what a turn stamps");
+
+        // Another model took the session further, and the first one leads
+        // again: a turn whose call it answered nothing to leaves the later
+        // count, and does not put its own of long ago back.
+        const FURTHER: &str = "sessions-test-model-that-took-it-further";
+        context::note(SESSION, FURTHER, 9_600);
+        store.append_turn(SESSION, &turn, None, None, Some(FURTHER)).await.unwrap();
+        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        assert_eq!(record(), Some(json!({"tokens": 9_600, "model": FURTHER})));
+        context::note(SESSION, MODEL, 9_100);
+        store.append_turn(SESSION, &turn, None, None, Some(MODEL)).await.unwrap();
+        assert_eq!(record(), Some(json!({"tokens": 9_100, "model": MODEL})), "its next count is the last one, smaller or not");
+
+        // A record from before the field reads as one without it.
+        let before: SessionMeta = serde_json::from_value(json!({"id": "m1", "name": "s", "state": "Active", "created_at": "2026-10-01T00:00:00Z", "last_active": "2026-10-01T00:00:00Z"})).unwrap();
+        assert_eq!(before.last_request, None);
+        assert!(serde_json::to_value(&before).unwrap().get("last_request").is_none(), "absent, not null");
+    }
+
     #[tokio::test]
     async fn a_history_that_cannot_be_written_leaves_the_meta_alone() {
         let server = session_store().await;
@@ -1142,7 +1209,7 @@ mod append_turn_tests {
         let mgr = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
 
         let err = mgr
-            .append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(Utc::now()), None)
+            .append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(Utc::now()), None, None)
             .await
             .expect_err("the history write failed");
         assert!(matches!(err, SessionError::Io(_)), "{err}");
@@ -1158,7 +1225,7 @@ mod append_turn_tests {
         let held = lock.lock().await;
 
         let writer = Arc::clone(&mgr);
-        let task = tokio::spawn(async move { writer.append_turn("s", &[Message::user("q")], None, None).await });
+        let task = tokio::spawn(async move { writer.append_turn("s", &[Message::user("q")], None, None, None).await });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
             server.received_requests().await.unwrap_or_default().is_empty(),
@@ -1278,7 +1345,7 @@ mod append_turn_tests {
         let created = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             store.session_exists("s").await.expect("checked");
             store.create("s").await.expect("created");
-            store.append_turn("s", &[Message::user("q")], None, None).await.expect("written")
+            store.append_turn("s", &[Message::user("q")], None, None, None).await.expect("written")
         })
         .await;
         assert!(created.is_ok(), "the store handle waited for the manager's lock");

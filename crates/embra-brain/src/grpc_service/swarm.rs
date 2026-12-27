@@ -24,12 +24,13 @@ use embra_common::proto::brain::{conversation_request, conversation_response, Co
 use super::mirror::{MirrorBus, Moved};
 use super::slash::SlashTurn;
 use super::turn_gate::{Holder, TurnGate};
-use super::{check_session_provider, ServiceCtx};
+use super::{check_session_provider, leading_model_id, ServiceCtx};
 use crate::brain::Message;
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
 use crate::sessions::{EpochTag, SessionManager, SessionState, SessionStore};
 use crate::swarm::act::{self, Deps, Done, Paths};
+use crate::provider::context::{fullness_before_a_turn, Fullness, LastRequest};
 use crate::provider::ir::{EarlyStopReason, TurnOutcome};
 use crate::provider::ProviderKind;
 use crate::swarm::clearance::{self, Checked};
@@ -1105,7 +1106,7 @@ impl Work {
 }
 
 /// Why an epoch goes on in a new session of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Rolled {
     /// The model said the session no longer fits its context window.
     Window,
@@ -1114,10 +1115,10 @@ enum Rolled {
     Size(u32),
     /// Its operator asked for it now (`/swarm roll now`).
     Asked,
-    /// The session's last request took `percent` hundredths of the model's
-    /// context window, at or over the `share` its operator set
+    /// The session's last request (`full`) took `percent` hundredths of the
+    /// model's context window, at or over the `share` its operator set
     /// (`/swarm roll auto`).
-    Share { percent: u64, share: u32 },
+    Share { full: Fullness, percent: u64, share: u32 },
     /// The model server refused a request of the session for its size,
     /// while that share is set: the turn is run once more.
     Refused(crate::provider::context::Refused),
@@ -1128,13 +1129,21 @@ enum Rolled {
 }
 
 /// What `Runner::share_reached` found of the session before a swarm turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Reached {
-    /// Its last request is at or over the share: the share it was, and the
-    /// share set.
-    Share { percent: u64, share: u32 },
+    /// Its last request is at or over the share: that request, the share it
+    /// was, and the share set.
+    Share { full: Fullness, percent: u64, share: u32 },
     /// Its last request was refused for its size.
     RefusedLast,
+}
+
+/// The size this instance's operator set for an epoch's session
+/// (`/swarm roll`), when the session holds that many turns or more: its
+/// rows, as `/sessions` counts them, the operator's own among them on the
+/// leader.
+fn size_reached(record: Option<&crate::sessions::SessionMeta>, size: Option<u32>) -> Option<u32> {
+    size.filter(|size| record.is_some_and(|meta| meta.turn_count.unwrap_or(0) >= *size))
 }
 
 /// The works in a row that may be refused for their size in the session
@@ -1617,20 +1626,29 @@ impl Runner {
         // window its operator set (`/swarm roll auto`): once the session's
         // last request took that much of it, the same. Under the gate, and
         // before a slot of the bound is spent.
-        // Read once for both. Either is set, or both: the size is looked at
-        // first, the share where the size is not reached, and one move is
-        // tried. A session that cannot be made is said, and the turn runs in
-        // the session it has.
-        let (size, share) = crate::config::load_config(&self.mover.db).await.ok().and_then(|cfg| cfg.swarm).map_or((None, None), |swarm| (swarm.roll, swarm.roll_auto));
-        let reached = match self.size_reached(&seat, size).await {
+        // The configuration and the session's record are read once for both.
+        // Either is set, or both: the size is looked at first, the share
+        // where the size is not reached, and one move is tried. A session
+        // that cannot be made is said, and the turn runs in the session it
+        // has.
+        let cfg = crate::config::load_config(&self.mover.db).await.ok();
+        let (size, share) = cfg.as_ref().and_then(|cfg| cfg.swarm.as_ref()).map_or((None, None), |swarm| (swarm.roll, swarm.roll_auto));
+        let record = match (size, share) {
+            (None, None) => None,
+            _ => self.mover.sessions.read().await.store().get_meta(&seat.session).await.ok().flatten(),
+        };
+        let reached = match size_reached(record.as_ref(), size) {
             Some(size) => Some((Rolled::Size(size), "at its size")),
-            None => self.share_reached(&place, &seat, share).map(|reached| {
-                let why = match reached {
-                    Reached::Share { percent, share } => Rolled::Share { percent, share },
-                    Reached::RefusedLast => Rolled::RefusedLast,
-                };
-                (why, "at its share of the context window")
-            }),
+            None => {
+                let configured = cfg.as_ref().and_then(leading_model_id);
+                self.share_reached(&place, &seat, share, configured.as_deref(), record.and_then(|meta| meta.last_request)).map(|reached| {
+                    let why = match reached {
+                        Reached::Share { full, percent, share } => Rolled::Share { full, percent, share },
+                        Reached::RefusedLast => Rolled::RefusedLast,
+                    };
+                    (why, "at its share of the context window")
+                })
+            }
         };
         if let Some((why, at)) = reached {
             match self.roll_over(&place, &seat, why).await {
@@ -1777,22 +1795,14 @@ impl Runner {
         Next::Again
     }
 
-    /// The size this instance's operator set for an epoch's session
-    /// (`/swarm roll`), when the session the brain is seated in holds that
-    /// many turns or more: its rows, as `/sessions` counts them, the
-    /// operator's own among them on the leader.
-    async fn size_reached(&self, seat: &Seat, size: Option<u32>) -> Option<u32> {
-        let size = size?;
-        let store = self.mover.sessions.read().await.store();
-        let held = store.get_meta(&seat.session).await.ok().flatten()?.turn_count.unwrap_or(0);
-        (held >= size).then_some(size)
-    }
-
     /// What `/swarm roll auto` finds of the session the brain is seated in
     /// before a swarm turn, when it moves the epoch on: its last request at
     /// or over the share of the model's context window its operator set,
     /// or one the model server refused for its size. Never without a
-    /// window to measure against (`provider::context::fullness`).
+    /// window to measure against. Where the model that leads has read no
+    /// request of the session, after a start of the brain or a change of
+    /// model, the last one the session's record keeps (`saved`) is
+    /// measured (`provider::context::fullness_before_a_turn`).
     ///
     /// A session the epoch went on in during this run that began at the
     /// share is not moved on by it: a new one would begin as full. That is
@@ -1802,9 +1812,9 @@ impl Runner {
     /// one holds less and the refused turn's row is in this one; once the
     /// works refused in a row are `REFUSED_IN_A_ROW`, only the session
     /// that holds the last of them (`count_reached_in`).
-    fn share_reached(&mut self, place: &Place, seat: &Seat, share: Option<u32>) -> Option<Reached> {
+    fn share_reached(&mut self, place: &Place, seat: &Seat, share: Option<u32>, configured: Option<&str>, saved: Option<LastRequest>) -> Option<Reached> {
         let share = share?;
-        let full = crate::provider::context::fullness(&seat.session, (self.probe)().as_ref())?;
+        let full = fullness_before_a_turn(&seat.session, (self.probe)().as_ref(), configured, saved.as_ref())?;
         let percent = full.percent().filter(|percent| *percent >= u64::from(share))?;
         if full.refused {
             return (self.refused_in_a_row < REFUSED_IN_A_ROW || self.count_reached_in.as_ref() == Some(&seat.session)).then_some(Reached::RefusedLast);
@@ -1819,7 +1829,7 @@ impl Runner {
             }
             return None;
         }
-        Some(Reached::Share { percent, share })
+        Some(Reached::Share { full, percent, share })
     }
 
     /// The block and the row of a turn for `work`, read off what the
@@ -2436,7 +2446,7 @@ impl Runner {
             Rolled::Window => texts::rolled_over(&place.epoch, &seat.session, &next),
             Rolled::Size(size) => texts::rolled_over_at_size(&place.epoch, &seat.session, &next, size),
             Rolled::Asked => texts::rolled_over_as_asked(&place.epoch, &seat.session, &next),
-            Rolled::Share { percent, share } => texts::rolled_over_at_share(&place.epoch, &seat.session, &next, percent, share),
+            Rolled::Share { full, percent, share } => texts::rolled_over_at_share(&place.epoch, &seat.session, &next, &full, percent, share),
             Rolled::Refused(refused) => texts::rolled_over_refused(&place.epoch, &seat.session, &next, refused),
             Rolled::RefusedLast => texts::rolled_over_refused_last(&place.epoch, &seat.session, &next),
         };
@@ -2703,7 +2713,7 @@ mod tests {
             let mut manager = SessionManager::new((*db).clone());
             let store = manager.store();
             store.create("main").await.unwrap();
-            store.append_turn("main", &[Message::user("hello"), Message::assistant("hi")], None, None).await.unwrap();
+            store.append_turn("main", &[Message::user("hello"), Message::assistant("hi")], None, None, None).await.unwrap();
             manager.active_session = Some("main".to_string());
             let sessions = Arc::new(RwLock::new(manager));
             let bus = MirrorBus::new();
@@ -3127,7 +3137,7 @@ mod tests {
         brain.settle().await;
         // The epoch's session holds a turn, and was idle for a day.
         let store = brain.sessions.read().await.store();
-        store.append_turn(SESSION, &[Message::user("[Swarm task 0.4 from atlas] Map the east wing."), Message::assistant("Mapped.")], None, None).await.unwrap();
+        store.append_turn(SESSION, &[Message::user("[Swarm task 0.4 from atlas] Map the east wing."), Message::assistant("Mapped.")], None, None, None).await.unwrap();
         let mut meta = brain.mem.docs(&format!("sessions.{SESSION}.meta")).remove(0);
         meta["last_active"] = serde_json::json!((chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339());
         brain.mem.put(&format!("sessions.{SESSION}.meta"), meta);
@@ -3312,6 +3322,14 @@ mod tests {
 
         async fn scripted(me: u32) -> (Brain, Model) {
             Brain::scripted_with(me, json!({})).await
+        }
+
+        /// The operator has another model of the same server lead from
+        /// here (`/model`).
+        async fn leads(&self, model: &str) {
+            let mut cfg = crate::config::load_config(&self.db).await.unwrap();
+            cfg.openai_compat.lm_studio_model = model.to_string();
+            crate::config::save_config(&self.db, &cfg).await.unwrap();
         }
 
         /// The swarm's runner on this brain, with a stream of its own.
@@ -5163,6 +5181,128 @@ mod tests {
         assert_eq!(brain.active().await.as_deref(), Some(third.as_str()), "the share moves it on: it did not begin there");
     }
 
+    /// The model is changed between two swarm turns (`/model`). The one
+    /// that leads from there has read no request of the session yet, and
+    /// the count the model before it made is held against its window: at
+    /// the share, the epoch goes on in a new session before that model's
+    /// first turn, once, and the consoles are told whose count it was. A
+    /// model with a larger window takes the session over as it is.
+    #[tokio::test]
+    async fn after_a_change_of_model_the_share_is_held_against_the_window_of_the_model_that_leads_now() {
+        const BEFORE: &str = "scripted-before-the-change";
+        const LARGER: &str = "scripted-with-a-larger-window";
+        const SMALLER: &str = "scripted-with-a-smaller-window";
+        let (brain, model) = Brain::scripted_as(1, BEFORE, json!({"swarm": {"roll_auto": 80}})).await;
+        let mut runner = brain.runner();
+        runner.probe = || loaded_with(BEFORE, 1000);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says_counted("The east wing is mapped.", 700));
+        assert_eq!(runner.step().await, Next::Again);
+
+        // 700 tokens are 35 hundredths of the larger window: the session stays.
+        brain.leads(LARGER).await;
+        runner.probe = || loaded_with(LARGER, 2000);
+        brain.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+        model.script.then(says_counted("The west wing is mapped.", 720));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((brain.active().await.as_deref(), brain.saved(SESSION).await.len()), (Some(SESSION), 4), "a larger window holds the session");
+
+        // 720 tokens are 90 hundredths of the smaller one: the epoch goes on first.
+        brain.leads(SMALLER).await;
+        runner.probe = || loaded_with(SMALLER, 800);
+        // `/swarm roll` says where the session stands by the same count.
+        let stands = brain.swarm("roll").await.text;
+        assert!(stands.contains(&format!(" Session '{SESSION}' now: 720 ")) && stands.contains(&format!("the last request as {LARGER} counted it")), "{stands}");
+        let mut console = brain.console();
+        brain.hub.told(delivery(0, 6, "atlas", "task", &[1], None, "Map the cellar."));
+        model.script.then(says_counted("The cellar is mapped.", 120));
+        assert_eq!(runner.step().await, Next::Again);
+        let second = format!("{SESSION}-2");
+        assert_eq!(brain.active().await.as_deref(), Some(second.as_str()), "before the first turn of the model that leads now");
+        assert_eq!(model.asked().await.len(), 2, "no turn was run for the move");
+        let told = console.through("info:").await;
+        assert_eq!(
+            told[3],
+            format!("info:The last request of the session of epoch {EPOCH} was 720 tokens as {LARGER} counted it, 90% of the context window of {SMALLER}, which leads now: at or over the 80% set here (/swarm roll auto), so the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'.")
+        );
+        // The strip's meter goes by the leading model's own count alone, and it made none yet.
+        assert_eq!(crate::provider::context::status_rows(Some(&second), &loaded_with(SMALLER, 800).unwrap()), []);
+
+        // The turn runs there, and the next one too: one move for the change.
+        assert_eq!(runner.step().await, Next::Again);
+        brain.hub.told(delivery(0, 7, "atlas", "task", &[1], None, "Map the attic."));
+        model.script.then(says_counted("The attic is mapped.", 150));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!((brain.active().await.as_deref(), brain.saved(&second).await.len()), (Some(second.as_str()), 4));
+        assert_eq!(model.asked().await.last().unwrap()["model"], json!(SMALLER));
+    }
+
+    /// A brain that starts again holds no count of its own, and goes by the
+    /// one kept with the epoch's session: at the share the epoch goes on in
+    /// a new session before the first swarm turn of that start. Before the
+    /// first probe the window known when the request was made stands in,
+    /// for the model the stored configuration has lead; a window a probe
+    /// has read since is the word on it.
+    #[tokio::test]
+    async fn a_brain_that_starts_again_goes_by_the_request_kept_with_the_epochs_session() {
+        const PROBED: &str = "scripted-restarted-and-probed";
+        const UNPROBED: &str = "scripted-restarted-before-a-probe";
+        const WIDENED: &str = "scripted-restarted-with-more-room";
+        const REPLACED: &str = "scripted-restarted-under-another";
+        const NEXT: &str = "scripted-leads-after-the-restart";
+        // The model the epoch ran on, the one that leads after the start, the probe then, and whether the epoch goes on.
+        let cases: [(&str, &str, Probe, bool); 4] = [
+            (PROBED, PROBED, || loaded_with(PROBED, 1000), true),
+            (UNPROBED, UNPROBED, || None, true),
+            (WIDENED, WIDENED, || loaded_with(WIDENED, 4000), false),
+            // No word on the window of a model that was put in between: the turn runs where the session is.
+            (REPLACED, NEXT, || None, false),
+        ];
+        for (ran, leads, probe, goes_on) in cases {
+            let (brain, model) = Brain::scripted_as(1, ran, json!({"swarm": {"roll_auto": 80}})).await;
+            let mut runner = brain.runner();
+            runner.probe = || None;
+            brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+            model.script.then(says_counted("The east wing is mapped.", 850));
+            assert_eq!(runner.step().await, Next::Again);
+            assert_eq!(brain.saved(SESSION).await.len(), 2, "{ran}");
+            let record = format!("sessions.{SESSION}.meta");
+            let mut meta = brain.mem.docs(&record)[0].clone();
+            assert_eq!(meta["last_request"], json!({"tokens": 850, "model": ran}), "kept with the turn");
+            // With the window its last probe read, where that stands while the model is not loaded.
+            meta["last_request"]["window"] = json!(1000);
+            let id = meta["_id"].as_str().unwrap().to_string();
+            brain.db.update(&record, &id, &meta).await.unwrap();
+
+            brain.leads(leads).await;
+            crate::provider::context::started_again(ran);
+            let (hub, link) = hub_in_epoch(1);
+            let again = brain.started_again(hub, link).await;
+            again.settle().await;
+            let mut runner = again.runner();
+            runner.probe = probe;
+            let mut console = again.console();
+            again.hub.told(delivery(0, 5, "atlas", "task", &[1], None, "Map the west wing."));
+            model.script.then(says_counted("The west wing is mapped.", 300));
+            assert_eq!(runner.step().await, Next::Again);
+            let second = format!("{SESSION}-2");
+            if !goes_on {
+                assert_eq!((again.active().await.as_deref(), again.saved(SESSION).await.len()), (Some(SESSION), 4), "{ran}: the turn ran where the session is");
+                continue;
+            }
+            assert_eq!(again.active().await.as_deref(), Some(second.as_str()), "{ran}: before the first turn after the start");
+            assert_eq!(model.asked().await.len(), 1, "{ran}: no turn was run for the move");
+            let told = console.through("info:").await;
+            assert_eq!(
+                told[3],
+                format!("info:The last request of the session of epoch {EPOCH} was 85% of the model's context window, at or over the 80% set here (/swarm roll auto): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."),
+                "{ran}"
+            );
+            assert_eq!(runner.step().await, Next::Again);
+            assert_eq!(again.saved(&second).await.len(), 2, "{ran}: the turn runs there");
+        }
+    }
+
     /// `/swarm roll auto` and a request the model server refuses for its
     /// size: the same request is not sent again. The epoch goes on in a new
     /// session, the consoles are told with the server's two figures, and
@@ -5360,7 +5500,7 @@ mod tests {
                 // Rows alone, with no call of the model: the session reaches its size.
                 let store = brain.sessions.read().await.store();
                 for n in 0..5 {
-                    store.append_turn(&fourth, &[Message::user(format!("What stands open, asked a {n}th time?")), Message::assistant("Two tasks.")], None, None).await.unwrap();
+                    store.append_turn(&fourth, &[Message::user(format!("What stands open, asked a {n}th time?")), Message::assistant("Two tasks.")], None, None, None).await.unwrap();
                 }
                 assert_eq!(brain.saved(&fourth).await.len(), 12, "{name}");
             }
@@ -5640,7 +5780,7 @@ mod tests {
         let store = brain.sessions.read().await.store();
         store.retag_epoch(SESSION, |tag| tag.led = led).await.unwrap();
         for (asked, answered) in [("What stands open?", "Two tasks."), ("Who maps the west wing?", "boreas does.")] {
-            store.append_turn(SESSION, &[Message::user(asked), Message::assistant(answered)], None, None).await.unwrap();
+            store.append_turn(SESSION, &[Message::user(asked), Message::assistant(answered)], None, None, None).await.unwrap();
         }
         assert_eq!(brain.active().await.as_deref(), Some(SESSION), "the operator's turns moved nothing");
         brain.hub.told(delivery(1, 3, "boreas", "report", &[0], Some((0, 4)), "The west wing is mapped."));

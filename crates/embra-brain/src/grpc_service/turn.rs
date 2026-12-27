@@ -1879,7 +1879,10 @@ async fn run_request(
                 let events_seen_at = if job.is_some() { None } else { first_call_completed.then_some(turn_started) };
                 // The meta write that follows the history write removes the
                 // turn's record: open, or saved, never both.
-                match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref()).await {
+                // The same write keeps the last request the turn's model
+                // read, which the next one's window is measured by.
+                let led_by = leading_model_id(&loaded_config);
+                match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref(), led_by.as_deref()).await {
                     // The consoles shown the turn hold the history with it
                     // now: a page that reconnects later is replayed only
                     // the rows past this count (`send_history_length`).

@@ -2090,6 +2090,8 @@ async fn a_turn_leaves_its_sessions_reading_on_every_wire() {
         })
         .await;
         assert_eq!((reading.tokens, reading.refused, reading.model.as_str()), (tokens, false, model), "{model}");
+        // The turn's save keeps it on the session's record: the model that led is named there as the wire names it.
+        assert_eq!(rig.meta.now()["last_request"], json!({"tokens": tokens, "model": model}), "{model}");
         let lines: Vec<&String> = lines.iter().filter(|line| line.contains(&format!("model={model} "))).collect();
         assert_eq!(lines.len(), 1, "{model}: one line a call: {lines:?}");
         assert!(lines[0].ends_with(&format!(" session={SESSION} {said}")), "{model}: {}", lines[0]);
