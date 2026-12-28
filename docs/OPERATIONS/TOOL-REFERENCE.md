@@ -99,7 +99,7 @@ For the data model, edge taxonomy, density rationale, promotion path, auto-enric
 | **mkdir** | Create a directory and all parent directories (workspace restricted) |
 | **file_symlink** | Create a symbolic link at `link_path` pointing at `target`. Both paths workspace-restricted; refuses to overwrite an existing link; dangling targets allowed (use `file_delete` to remove the link itself) |
 
-**Engineering & Project Management** (GitHub tools authenticate with the token set by `/github-token` — saved to WardSONDB `config.system` and to STATE, which embrad hands to the brain at boot; a `GITHUB_TOKEN` in the brain's environment takes precedence, the development-host path). Every GitHub and GitLab request carries the user agent `embraOS/<version>`, the workspace version, the same string the Guardian tools send.
+**Engineering & Project Management** (GitHub tools authenticate with the token set by `/github-token` — saved to WardSONDB `config.system` and to STATE, from where embrad hands it to the brain at each of its starts; a `GITHUB_TOKEN` in the brain's environment takes precedence, the development-host path). Every GitHub and GitLab request carries the user agent `embraOS/<version>`, the workspace version, the same string the Guardian tools send.
 
 | Tool | Description |
 |---|---|

@@ -550,8 +550,8 @@ pub(crate) fn keeps_reasoning(preset: OpenAiCompatPreset, model_id: &str) -> boo
 }
 
 /// STATE file holding a preset's bearer token (mode 0600; written by the
-/// setup flows, exported by embrad at boot). `None` for a native model: its
-/// server listens on loopback and takes no token.
+/// setup flows, handed over by embrad at each start of the brain). `None`
+/// for a native model: its server listens on loopback and takes no token.
 pub(crate) fn bearer_state_path(preset: OpenAiCompatPreset) -> Option<&'static str> {
     match preset {
         OpenAiCompatPreset::Ollama => Some("/embra/state/bearer_ollama"),

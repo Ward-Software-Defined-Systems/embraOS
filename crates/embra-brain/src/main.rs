@@ -191,7 +191,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     // `main`) > ANTHROPIC_API_KEY (a development host's) > WardSONDB config.
     // OpenAI-compat presets (Ollama / LM Studio) don't use api_key — bearer
     // is plumbed via EMBRA_OLLAMA_BEARER / EMBRA_LM_STUDIO_BEARER env vars
-    // set by the supervisor at boot. Skip the missing-key warning for those.
+    // embrad sets at each start. Skip the missing-key warning for those.
     let mut api_key = boot_key
         .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
         .unwrap_or_default();
