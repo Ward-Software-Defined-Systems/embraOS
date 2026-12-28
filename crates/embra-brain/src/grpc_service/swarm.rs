@@ -2849,7 +2849,7 @@ mod tests {
             let mut words = Vec::new();
             while let Ok(event) = self.events.try_recv() {
                 words.push(match event {
-                    BusEvent::Session(moved) => format!("session:{}", moved.session.as_deref().unwrap_or("-")),
+                    BusEvent::Session(moved, _) => format!("session:{}", moved.session.as_deref().unwrap_or("-")),
                     BusEvent::Notice { text, .. } => format!("notice:{text}"),
                     other => format!("{other:?}"),
                 });

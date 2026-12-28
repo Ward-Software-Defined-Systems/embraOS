@@ -34,9 +34,9 @@ pub(super) fn no_configuration_notice(failed: Option<&str>) -> String {
 /// console's next message would take.
 pub(super) enum Handed<'a> {
     Nothing,
-    /// `/continue`: the turn a failed model call cut, to send its last
-    /// call again.
-    Cut(crate::sessions::CutTurn),
+    /// `/continue`: the last call of the turn a failed model call cut is
+    /// sent again. Which turn that is, the turn finds when it runs.
+    Continue,
     /// A swarm turn (embraOS-Epoch-Swarm, experimental): nobody typed it.
     /// The runner started it under the turn gate, which it holds.
     Swarm(&'a super::swarm::Job),
@@ -104,7 +104,7 @@ fn synthetic_message(content: String) -> ConversationRequest {
     }
 }
 
-/// `handle_request`, with what the turn is handed. With a cut turn the
+/// `handle_request`, with what the turn is handed. With `/continue` the
 /// user message is the row the turn is saved under and the model is sent
 /// the cut call's messages as they were: nothing is built from the
 /// history. With a swarm turn the message is the row, and the model reads
@@ -125,7 +125,18 @@ async fn handle_turn(
     // briefing, a trigger), each of which a debug build copies on its stack
     // as it starts. Inline, a swarm turn's test needed the whole of a test
     // thread's 2 MiB and overflowed it now and then.
-    let result = Box::pin(run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx)).await;
+    let mut entered = Entered::default();
+    let result = Box::pin(run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx, &mut entered)).await;
+    // A console whose turn waited for the gate was shown as busy. A turn
+    // that goes ahead ends with a `Done`, which takes that away; one that is
+    // refused after the wait has none. Said while the gate is still held:
+    // the next turn may be another console's, and shows this one as busy
+    // again.
+    if entered.shown_waiting {
+        let not_busy = ThinkingState { is_thinking: false, name: String::new(), current_tool: String::new() };
+        let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Thinking(not_busy)) })).await;
+    }
+    drop(entered);
     // A /provider switch that was queued while something ran with no
     // session attached is applied once nothing runs: here, on every way
     // out of a request, whether a turn ran to its end or left early, and
@@ -142,7 +153,92 @@ async fn handle_turn(
     result
 }
 
-/// The request itself: [`handle_turn`] is its one caller.
+/// What a request's turn holds and has shown, for [`handle_turn`] to give
+/// back on every way out of it.
+#[derive(Default)]
+struct Entered {
+    /// The gate, from the end of the wait to the end of the request.
+    pass: Option<super::turn_gate::TurnPass>,
+    /// Its console was shown as busy while the turn waited, and the turn has
+    /// not shown itself yet.
+    shown_waiting: bool,
+}
+
+/// Where an attach lands.
+struct Landing {
+    /// The session every console is in before it.
+    before: Option<String>,
+    session: String,
+    /// The epoch this instance works in: its consoles are in its session.
+    seat: Option<crate::swarm::hub::Seat>,
+    /// The session the attach was for, when it lands in the epoch's.
+    turned_from: Option<String>,
+}
+
+impl Landing {
+    /// An attach that names `asked`: an explicit name, then the session the
+    /// consoles are in, then the one used last, then `main`. While this
+    /// instance works in an epoch every attach lands in the epoch's session,
+    /// and one that was for another is told so under the replay.
+    async fn of(asked: &str, session_mgr: &RwLock<SessionManager>, swarm: &crate::swarm::hub::Hub) -> Landing {
+        let (store, before) = {
+            let mgr = session_mgr.read().await;
+            (mgr.store(), mgr.active_session.clone())
+        };
+        let session = match &before {
+            _ if !asked.is_empty() => asked.to_string(),
+            Some(active) => active.clone(),
+            None => store.get_most_recent_active().await.ok().flatten().map_or_else(|| "main".to_string(), |recent| recent.name),
+        };
+        let seat = swarm.seat();
+        let (session, turned_from) = match &seat {
+            Some(seat) if seat.session != session => (seat.session.clone(), Some(session)),
+            _ => (session, None),
+        };
+        Landing { before, session, seat, turned_from }
+    }
+
+    fn changes_the_session(&self) -> bool {
+        self.before.as_deref() != Some(self.session.as_str())
+    }
+
+    /// Whether the session is yet to be made, or why the attach is refused,
+    /// as its console is told.
+    async fn is_new(&self, store: &crate::sessions::SessionStore, db: &Arc<WardsonDbClient>) -> Result<bool, String> {
+        let session = &self.session;
+        if let Some(why) = crate::sessions::only_read(session) {
+            return Err(why.to_string());
+        }
+        // A probe that failed is not an absent session: "new" would skip
+        // the two looks below and attach the wrong thing (#59).
+        let unseen = |e: anyhow::Error| format!("Could not check session '{session}': {e}. Nothing was attached; try again.");
+        if !store.session_exists(session).await.map_err(unseen)? {
+            return store.may_create(session).await.map(|()| true).map_err(|e| not_created(session, &e));
+        }
+        // Soft-deleted sessions are unattachable during their grace period
+        // (the sheet filters them out, but a stale client or an explicit
+        // name can still ask). Restore is the sanctioned path.
+        if store.get_meta(session).await.map_err(unseen)?.is_some_and(|meta| meta.state == SessionState::Deleted) {
+            return Err(format!("Session '{session}' is deleted (grace period) — /sessions restore {session} to recover it, or /new a different session."));
+        }
+        // Cross-provider session-resume hard-block (locked decision #3): a
+        // session whose record names another provider than the active one is
+        // refused rather than corrupted on its first turn.
+        if let Err((of_the_session, active)) = check_session_provider(db, session).await {
+            return Err(cross_provider_block_message(session, &of_the_session, &active, self.before.as_deref()));
+        }
+        Ok(false)
+    }
+}
+
+/// What a console is told when the session its attach was to make is not made.
+fn not_created(session: &str, e: &anyhow::Error) -> String {
+    format!("Could not create session '{session}': {e}")
+}
+
+/// The request itself: [`handle_turn`] is its one caller, and takes back
+/// what is `entered`.
+#[expect(clippy::too_many_arguments, reason = "the request's seven inputs, passed on, and what its caller takes back afterwards")]
 async fn run_request(
     req: ConversationRequest,
     handed: Handed<'_>,
@@ -151,6 +247,7 @@ async fn run_request(
     config_tz: &str,
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
+    entered: &mut Entered,
 ) -> anyhow::Result<()> {
     let ServiceCtx {
         db,
@@ -172,25 +269,20 @@ async fn run_request(
     let self_in_turn = in_turn.clone();
     match req.request_type {
         Some(conversation_request::RequestType::UserMessage(msg)) => {
-            let (resumed, job, briefing, trigger) = match handed {
-                Handed::Nothing => (None, None, None, None),
-                Handed::Cut(cut) => (Some(cut), None, None, None),
-                Handed::Swarm(job) => (None, Some(job), None, None),
-                Handed::Briefing(briefing) => (None, None, Some(briefing), None),
-                Handed::Trigger(trigger) => (None, None, None, Some(trigger)),
+            // A turn of `/continue`'s: its message is the brain's own row,
+            // never an answer to a setup step, a restore's confirmation or
+            // a delete flow's reason.
+            let (continuing, job, briefing, trigger) = match handed {
+                Handed::Nothing => (false, None, None, None),
+                Handed::Continue => (true, None, None, None),
+                Handed::Swarm(job) => (false, Some(job), None, None),
+                Handed::Briefing(briefing) => (false, None, Some(briefing), None),
+                Handed::Trigger(trigger) => (false, None, None, Some(trigger)),
             };
-            // A turn `/continue` hands over: its message is the brain's own
-            // row, never an answer to a setup step, a restore's
-            // confirmation or a delete flow's reason.
-            let continuing = resumed.is_some();
             // And so is a swarm turn's row: a row the brain wrote is no
             // answer to anything a console was asked, and takes no marker
             // that waits for the operator's next message.
             let own = continuing || job.is_some();
-            let (resumed_messages, resumed_system, resumed_iter, resumed_started) = match resumed {
-                Some(cut) => (Some(cut.messages), Some(cut.system), cut.tool_iter, Some(cut.turn_started)),
-                None => (None, None, 0, None),
-            };
             // D2: intercept the user message as a candidate API key
             // when /provider --setup queued a target. Validates,
             // persists per-provider key + STATE file, clears flag.
@@ -250,7 +342,7 @@ async fn run_request(
             }
 
             // One turn at a time (`turn_gate`): the gate is held from here
-            // to the end of this arm, through the save and a delete's
+            // to the end of the request, through the save and a delete's
             // execution, on every way out. An answer to a setup step or to
             // a restore's confirmation, above, is no turn and waits for
             // none. The stop observer is taken after the wait
@@ -259,7 +351,7 @@ async fn run_request(
             //
             // A swarm turn's runner entered the gate before it started the
             // turn, and holds it until the turn's answer is sent.
-            let _pass = match job {
+            entered.pass = match job {
                 Some(_) => None,
                 None => {
                     if let Some(holder) = turns.gate.held_by() {
@@ -268,6 +360,7 @@ async fn run_request(
                         // (Esc, the phone's button) only while it is told that
                         // something runs, and the stop is for the turn that does.
                         // The name is left out; a console keeps the one it has.
+                        entered.shown_waiting = true;
                         let _ = tx
                             .send(Ok(ConversationResponse {
                                 response_type: Some(conversation_response::ResponseType::Thinking(ThinkingState {
@@ -531,13 +624,6 @@ async fn run_request(
             let descriptors: Vec<&'static tools::registry::ToolDescriptor> =
                 tools::registry::all_descriptors().collect();
             let tool_manifest: ToolManifest = provider.build_tool_manifest(&descriptors);
-            let system_bundle = SystemPromptBundle {
-                // `/continue`: the call that failed goes back under the
-                // system prompt it had, not the one built above. The soul
-                // was read for that one all the same, or the turn refused.
-                text: resumed_system.unwrap_or(system_prompt),
-                session_name: session_name.clone(),
-            };
 
             // Set the in-flight flag so /provider commands queue
             // instead of swapping mid-turn. Cleared in a drop guard so
@@ -571,6 +657,36 @@ async fn run_request(
                         return Ok(());
                     }
                 }
+            };
+
+            // `/continue` looked at what it goes on with before it waited
+            // for the gate, and the turn that ran meanwhile can have left
+            // another session or another model, or ended the cut turn. So
+            // it is decided here, on the configuration this turn runs on,
+            // and only now is the cut turn taken out: a continued turn that
+            // ended further up leaves it kept.
+            let resumed = if continuing {
+                let mut sessions = session_mgr.write().await;
+                let model = display_model_for(&loaded_config.api_provider, &loaded_config);
+                if let Some(why) = continue_refusal(&what_continues(&sessions, &loaded_config.api_provider, &model)) {
+                    drop(sessions);
+                    send_system(tx, why, SystemMessageType::Info).await;
+                    return Ok(());
+                }
+                sessions.take_cut_turn(&session_name)
+            } else {
+                None
+            };
+            let (resumed_messages, resumed_system, resumed_iter, resumed_started) = match resumed {
+                Some(cut) => (Some(cut.messages), Some(cut.system), cut.tool_iter, Some(cut.turn_started)),
+                None => (None, None, 0, None),
+            };
+            let system_bundle = SystemPromptBundle {
+                // `/continue`: the call that failed goes back under the
+                // system prompt it had, not the one built above. The soul
+                // was read for that one all the same, or the turn refused.
+                text: resumed_system.unwrap_or(system_prompt),
+                session_name: session_name.clone(),
             };
 
             // Resume-briefing branch: an attach or `/switch` hands its
@@ -1024,7 +1140,9 @@ async fn run_request(
                 store.open_turn(&session_name, &message, history.len()).await
             };
 
-            // Send thinking indicator.
+            // Send thinking indicator. The turn shows itself from here on,
+            // and ends with a `Done`.
+            entered.shown_waiting = false;
             let _ = tx.send(Ok(ConversationResponse {
                 response_type: Some(conversation_response::ResponseType::Thinking(
                     ThinkingState { is_thinking: true, name: config_name.clone(), current_tool: String::new() }
@@ -2153,8 +2271,8 @@ async fn run_request(
                 &cmd.command, &cmd.args, tx, ctx, config_tz, api_key, stop_rx
             ).await {
                 // Slash command requested a synthetic user turn — feed it
-                // through the Brain. `/continue` hands its cut turn over
-                // with it, `/switch` its briefing.
+                // through the Brain. `/continue` says with it that it is
+                // its own, and `/switch` hands over its briefing.
                 let handed = turn.handed();
                 Box::pin(handle_turn(synthetic_message(turn.content), handed, tx, ctx, config_tz, api_key, stop_rx)).await?;
             }
@@ -2167,120 +2285,53 @@ async fn run_request(
             // write-preferring, and a writer parked on a round trip held
             // every reader, the per-turn history load and the activity
             // feed among them. The manager is written for a blink, below.
-            let (store, active) = {
-                let mgr = session_mgr.read().await;
-                (mgr.store(), mgr.active_session.clone())
-            };
-            // The session every console is in before this attach: one that
-            // this attach changes moves the others with it.
-            let before = active.clone();
-
-            // Determine session: explicit name > most recent active > "main"
-            let session_name = if !attach.session_name.is_empty() {
-                attach.session_name.clone()
-            } else if let Some(active) = active {
-                active
-            } else if let Ok(Some(recent)) = store.get_most_recent_active().await {
-                recent.name.clone()
-            } else {
-                "main".to_string()
-            };
-            // While this instance works in an epoch its consoles are in the
-            // epoch's session: an attach that names another one lands
-            // there, and is told so under the replay.
-            let seat = swarm.seat();
-            let (session_name, turned_from) = match &seat {
-                Some(seat) if seat.session != session_name => (seat.session.clone(), Some(session_name)),
-                _ => (session_name, None),
-            };
-
-            // Ensure session exists. A probe that failed is not an absent
-            // session: "new" would skip the deleted-session guard and the
-            // cross-provider check and attach the wrong thing (#59).
-            let new_session = match store.session_exists(&session_name).await {
-                Ok(exists) => !exists,
-                Err(e) => {
-                    send_system(
-                        tx,
-                        format!("Could not check session '{}': {}. Nothing was attached; try again.", session_name, e),
-                        SystemMessageType::Error,
-                    )
-                    .await;
-                    return Ok(());
+            let store = session_mgr.read().await.store();
+            // An attach that changes the session every console is in moves
+            // the others with it, and never under a turn that runs: like
+            // `/switch` it waits for that one. Where it lands, and whether
+            // it may, is looked at before the wait, so that a refusal comes
+            // at once, and again after it. The turn it is given is held
+            // until its own console has the session, as `/switch` holds it:
+            // a web console that takes nothing is let go within a minute. An
+            // attach to the session they are in changes nothing and waits
+            // for nothing; it looks again when another console moved them
+            // all while it looked.
+            let mut pass = None;
+            let (landing, new_session, mut whole, made) = loop {
+                let landing = Landing::of(&attach.session_name, session_mgr, swarm).await;
+                let new_session = match landing.is_new(&store, db).await {
+                    Ok(new_session) => new_session,
+                    Err(why) => {
+                        send_system(tx, why, SystemMessageType::Error).await;
+                        return Ok(());
+                    }
+                };
+                if pass.is_none() && landing.changes_the_session() {
+                    pass = Some(enter_for_a_session_change(turns, tx).await);
+                    continue;
+                }
+                let (whole, made) = mirror.screen().await;
+                if pass.is_some() || session_mgr.read().await.active_session == landing.before {
+                    break (landing, new_session, whole, made);
                 }
             };
+            let changes = landing.changes_the_session();
+            let Landing { before: _, session: session_name, seat, turned_from } = landing;
+
             if new_session && let Err(e) = store.create(&session_name).await {
-                let _ = tx
-                    .send(Ok(ConversationResponse {
-                        response_type: Some(conversation_response::ResponseType::System(SystemMessage {
-                            content: format!("Could not create session '{}': {}", session_name, e),
-                            msg_type: SystemMessageType::Error as i32,
-                        })),
-                    }))
-                    .await;
+                send_system(tx, not_created(&session_name, &e), SystemMessageType::Error).await;
                 return Ok(());
             }
 
-            // Soft-deleted sessions are unattachable during their grace
-            // period (the sheet filters them out, but a stale client or an
-            // explicit name can still ask). Restore is the sanctioned path.
-            if !new_session {
-                let is_deleted = store
-                    .get_meta(&session_name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.state == SessionState::Deleted);
-                if is_deleted {
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!(
-                                        "Session '{}' is deleted (grace period) — /sessions restore {} to recover it, or /new a different session.",
-                                        session_name, session_name
-                                    ),
-                                    msg_type: SystemMessageType::Error as i32,
-                                },
-                            )),
-                        }))
-                        .await;
-                    return Ok(());
-                }
+            // The attach stands: its console is sent this session, and none
+            // that the consoles were in before.
+            *whole = made;
+            // Mark active only after the cross-provider check passes, and
+            // only where it changes: an attach that waited for nothing
+            // writes nothing another console may have changed since.
+            if changes {
+                session_mgr.write().await.active_session = Some(session_name.clone());
             }
-
-            // Cross-provider session-resume hard-block (locked
-            // decision #3). For an existing session whose meta
-            // recorded a different provider than the active
-            // process-level provider, refuse the attach with a
-            // clear error rather than silently corrupting state on
-            // the first turn.
-            if !new_session
-                && let Err((session_provider, active_provider)) =
-                    check_session_provider(db, &session_name).await
-            {
-                let active_session =
-                    session_mgr.read().await.active_session.clone();
-                let _ = tx
-                    .send(Ok(ConversationResponse {
-                        response_type: Some(conversation_response::ResponseType::System(
-                            SystemMessage {
-                                content: cross_provider_block_message(
-                                    &session_name,
-                                    &session_provider,
-                                    &active_provider,
-                                    active_session.as_deref(),
-                                ),
-                                msg_type: SystemMessageType::Error as i32,
-                            },
-                        )),
-                    }))
-                    .await;
-                return Ok(());
-            }
-
-            // Mark active only after the cross-provider check passes.
-            session_mgr.write().await.active_session = Some(session_name.clone());
             // What this console is shown from here on: every turn, or its
             // own alone (`mirror`). An attach that was refused above leaves
             // it as it was.
@@ -2293,41 +2344,41 @@ async fn run_request(
             // down don't need a second load_history round-trip. A history
             // that cannot be read is said as such (#59), never reported as
             // "0 messages restored".
-            let history_len: usize = {
-                match store.load_history(&session_name).await {
-                    Ok(history) => {
-                        replay_history(tx, &session_name, &history).await;
-                        let _ = tx.send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!("Session '{}' attached ({} messages restored)", session_name, history.len()),
-                                    msg_type: SystemMessageType::Reconnection as i32,
-                                }
-                            )),
-                        })).await;
-                        let len = history.len();
-                        // The brain has one active session: an attach that
-                        // changed it (one that names another session, one
-                        // after a `/close`) takes the other consoles along.
-                        if before.as_deref() != Some(session_name.as_str()) {
-                            super::move_the_other_consoles(ctx, config_tz, Some(&session_name), history, format!("Another console attached session '{session_name}'.")).await;
-                        }
-                        len
-                    }
-                    Err(e) => {
-                        send_system(
-                            tx,
-                            format!(
-                                "Session '{}' attached, but its history could not be loaded: {}. Nothing was replayed; the next turn reads it again.",
-                                session_name, e
-                            ),
-                            SystemMessageType::Error,
-                        )
-                        .await;
-                        0
-                    }
+            let (history, unread) = match store.load_history(&session_name).await {
+                Ok(history) => {
+                    replay_history(tx, &session_name, &history).await;
+                    let _ = tx.send(Ok(ConversationResponse {
+                        response_type: Some(conversation_response::ResponseType::System(
+                            SystemMessage {
+                                content: format!("Session '{}' attached ({} messages restored)", session_name, history.len()),
+                                msg_type: SystemMessageType::Reconnection as i32,
+                            }
+                        )),
+                    })).await;
+                    (history, "")
+                }
+                Err(e) => {
+                    send_system(
+                        tx,
+                        format!(
+                            "Session '{}' attached, but its history could not be loaded: {}. Nothing was replayed; the next turn reads it again.",
+                            session_name, e
+                        ),
+                        SystemMessageType::Error,
+                    )
+                    .await;
+                    (Vec::new(), ", whose history could not be loaded")
                 }
             };
+            let history_len = history.len();
+            // The brain has one active session: an attach that changed it
+            // (one that names another session, one after a `/close`) takes
+            // the other consoles along. The gate is let go then: the resume
+            // briefing below is a turn, and enters it for itself.
+            if changes {
+                super::move_the_other_consoles(ctx, config_tz, Some(&session_name), history, format!("Another console attached session '{session_name}'{unread}.")).await;
+            }
+            drop(pass);
 
             // Send ModeTransition so console knows the correct mode, timezone, and name
             let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
@@ -2353,6 +2404,7 @@ async fn run_request(
                     }
                 )),
             })).await;
+            drop(whole);
 
             if let (Some(asked), Some(seat)) = (&turned_from, &seat) {
                 send_system(

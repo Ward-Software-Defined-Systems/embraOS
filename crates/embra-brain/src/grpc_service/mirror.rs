@@ -28,7 +28,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use embra_common::proto::brain::{ConversationResponse, ModeTransition, OperatingMode, SystemMessage, SystemMessageType, conversation_response};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Mutex, MutexGuard, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
@@ -65,8 +65,9 @@ pub(super) enum BusEvent {
     Begin { origin: Origin, row: String },
     Frame { origin: Origin, frame: ConversationResponse },
     End { origin: Origin },
-    /// The brain moved its consoles to another session, or to none.
-    Session(Arc<Moved>),
+    /// The brain moved its consoles to another session, or to none, and the
+    /// number of that move.
+    Session(Arc<Moved>, u64),
     /// One line of the brain's own for every console.
     Notice { kind: SystemMessageType, text: String },
 }
@@ -96,7 +97,7 @@ impl BusEvent {
     fn origin(&self) -> Option<Origin> {
         match self {
             BusEvent::Begin { origin, .. } | BusEvent::Frame { origin, .. } | BusEvent::End { origin } => Some(*origin),
-            BusEvent::Session(_) | BusEvent::Notice { .. } => None,
+            BusEvent::Session(..) | BusEvent::Notice { .. } => None,
         }
     }
 }
@@ -110,6 +111,8 @@ pub(super) struct MirrorBus {
     /// turn run at a time, so there is at most one.
     live: StdMutex<Option<Origin>>,
     next_stream: AtomicU64,
+    /// The moves the brain has made so far.
+    moves: AtomicU64,
 }
 
 impl MirrorBus {
@@ -119,6 +122,7 @@ impl MirrorBus {
             asking: AtomicUsize::new(0),
             live: StdMutex::new(None),
             next_stream: AtomicU64::new(1),
+            moves: AtomicU64::new(0),
         })
     }
 
@@ -129,6 +133,7 @@ impl MirrorBus {
             stream: StreamId(self.next_stream.fetch_add(1, Ordering::SeqCst)),
             asked: AtomicBool::new(false),
             forwarding: StdMutex::new(None),
+            replay: Mutex::new(0),
         }
     }
 
@@ -146,7 +151,8 @@ impl MirrorBus {
 
     /// Every console is replayed the session the brain moved them to.
     pub(super) fn moved(&self, moved: Moved) {
-        self.publish(BusEvent::Session(Arc::new(moved)));
+        let number = self.moves.fetch_add(1, Ordering::SeqCst) + 1;
+        self.publish(BusEvent::Session(Arc::new(moved), number));
     }
 
     /// Every console is told one line.
@@ -172,6 +178,9 @@ pub(super) struct Outlet {
     asked: AtomicBool,
     /// The task that empties this stream's tee, for [`Outlet::drain`].
     forwarding: StdMutex<Option<JoinHandle<()>>>,
+    /// Held while this stream's console is sent a session. In it, the last
+    /// move that was made before its own stream last sent it one.
+    replay: Mutex<u64>,
 }
 
 /// The sink of one turn.
@@ -265,6 +274,25 @@ impl Outlet {
         });
         *self.forwarding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(forwarding);
         Tee::Mirrored(tee)
+    }
+
+    /// Held by a command or an attach of this stream's while it sends its
+    /// console a session. That and a move another console made ([`show`])
+    /// are each whole on the screen, down to the status line that names the
+    /// session, before the next begins; and a move made before this one,
+    /// which the console has yet to be sent, is passed over.
+    pub(super) async fn replaying(&self) -> MutexGuard<'_, u64> {
+        let (mut passed, made) = self.screen().await;
+        *passed = made;
+        passed
+    }
+
+    /// The same for an attach, which may still be refused: the moves made so
+    /// far are counted, and passed over once it writes the count into what
+    /// it holds.
+    pub(super) async fn screen(&self) -> (MutexGuard<'_, u64>, u64) {
+        let passed = self.replay.lock().await;
+        (passed, self.bus.moves.load(Ordering::SeqCst))
     }
 
     /// The consoles but this one follow a move this stream's command made
@@ -393,9 +421,13 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
         let frame = match event {
             // The console whose command made the move was answered on its
             // own stream, in the order of its other frames.
-            BusEvent::Session(moved) if moved.told == Some(outlet.stream) => continue,
-            BusEvent::Session(moved) => {
-                tell_moved(&sink, &moved).await;
+            BusEvent::Session(moved, _) if moved.told == Some(outlet.stream) => continue,
+            BusEvent::Session(moved, number) => {
+                let passed = outlet.replay.lock().await;
+                if number > *passed {
+                    tell_moved(&sink, &moved).await;
+                }
+                drop(passed);
                 if sink.is_closed() {
                     return;
                 }
@@ -410,7 +442,7 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
                     BusEvent::Begin { row, .. } => system(SystemMessageType::MirrorBegin, format!("[user] {row}")),
                     BusEvent::Frame { frame, .. } => frame,
                     BusEvent::End { .. } => system(SystemMessageType::MirrorEnd, String::new()),
-                    BusEvent::Session(_) | BusEvent::Notice { .. } => continue,
+                    BusEvent::Session(..) | BusEvent::Notice { .. } => continue,
                 }
             }
         };
@@ -478,7 +510,7 @@ mod tests {
                 BusEvent::Begin { row, .. } => format!("begin:{row}"),
                 BusEvent::Frame { frame, .. } => word(&frame),
                 BusEvent::End { .. } => "end".to_string(),
-                BusEvent::Session(moved) => format!("session:{}", moved.session.as_deref().unwrap_or("-")),
+                BusEvent::Session(moved, _) => format!("session:{}", moved.session.as_deref().unwrap_or("-")),
                 BusEvent::Notice { text, .. } => format!("notice:{text}"),
             });
         }

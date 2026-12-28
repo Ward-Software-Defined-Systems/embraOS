@@ -811,6 +811,18 @@ impl BrainService for BrainGrpcService {
         if let Some(why) = swarm::held(&self.swarm, "/switch", &name) {
             return Err(Status::failed_precondition(why));
         }
+        if let Some(why) = crate::sessions::only_read(&name) {
+            return Err(Status::failed_precondition(why));
+        }
+        // The round trips run on the store handle, the manager written for
+        // a blink (#59).
+        let store = self.session_manager.read().await.store();
+        let is_there = async || match store.session_exists(&name).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Status::not_found(format!("Session '{name}' does not exist"))),
+            Err(e) => Err(Status::internal(format!("Could not check session '{name}': {e}"))),
+        };
+        is_there().await?;
 
         // Cross-provider guard — same rule as SessionAttach. The check
         // runs before any state mutation so a rejected switch leaves
@@ -830,31 +842,27 @@ impl BrainService for BrainGrpcService {
         // The consoles change session together, never under a turn that
         // runs (`turn_gate`).
         let _pass = self.turn_gate.enter(Holder::Switch).await;
-        // The round trips run on the store handle, the manager written for
-        // a blink (#59).
-        let (store, current) = {
-            let mgr = self.session_manager.read().await;
-            (mgr.store(), mgr.active_session.clone())
-        };
+        let before = self.session_manager.read().await.active_session.clone();
+        // Asked again: the database can have removed a deleted session's
+        // documents while the call waited.
+        is_there().await?;
 
         // A soft-deleted session is refused, as on the other three paths
-        // that make a session active (`/switch`, `/new`, attach). Asked
-        // before the current session is detached, so a refused switch
-        // leaves it in place. `reattach` would refuse as well; from there
-        // the reason would arrive as an internal error.
+        // that make a session active (`/switch`, `/new`, attach).
+        // `reattach` would refuse as well; from there the reason would
+        // arrive as an internal error.
         let meta = store.get_meta(&name).await.ok().flatten();
         if let Some(refusal) = meta.as_ref().and_then(|m| crate::sessions::reattach_refusal(&name, m)) {
             return Err(Status::failed_precondition(refusal));
         }
 
-        // Detach current session if any
-        if let Some(ref current) = current {
-            let _ = store.detach(current).await;
-            self.session_manager.write().await.clear_active(current);
-        }
-
+        // The consoles leave their session once the other one is read: a
+        // switch that fails changes nothing.
         let history = store.reattach(&name).await
             .map_err(|e| Status::internal(format!("{}", e)))?;
+        if let Some(before) = before.filter(|before| *before != name) {
+            let _ = store.detach(&before).await;
+        }
         self.session_manager.write().await.active_session = Some(name.clone());
         // Every console goes into the session the call switched to.
         let turn_count = history.len() as u32;

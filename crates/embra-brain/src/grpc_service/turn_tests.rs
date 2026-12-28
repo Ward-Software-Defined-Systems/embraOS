@@ -1405,7 +1405,7 @@ async fn deleting_the_session_in_use_ends_the_deletion_that_waits_at_another_con
     let mut said = Vec::new();
     while let Ok(event) = events.try_recv() {
         match event {
-            mirror::BusEvent::Session(moved) => said.push(format!("moved:{:?}", moved.session)),
+            mirror::BusEvent::Session(moved, _) => said.push(format!("moved:{:?}", moved.session)),
             mirror::BusEvent::Notice { text, .. } => said.push(text),
             _ => {}
         }
@@ -1806,6 +1806,108 @@ async fn continue_is_refused_on_another_model_and_runs_back_on_its_own() {
     rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!("scripted");
     let frames = rig.command("/continue", "").await;
     assert_eq!(dones(&frames), ["Four."]);
+}
+
+/// `/continue` waits for the turn that runs like any other turn, and that
+/// one may leave another model behind it: the call it would send again is in
+/// the shape of the model it was made for. What it goes on with is looked at
+/// again once the wait is over; the turn stays kept.
+#[tokio::test]
+async fn a_continue_that_waited_looks_again_at_what_it_would_go_on_with() {
+    let rig = Rig::new().await;
+    rig.then(refuses(400, "busy")).then(says("Four."));
+    rig.say("two plus two?").await;
+
+    let running = rig.ctx.turns.gate.enter(Holder::Turn).await;
+    let (refused, ()) = tokio::join!(rig.command("/continue", ""), async {
+        let in_line = async {
+            while rig.ctx.turns.gate.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(120), in_line).await.expect("it waits for the turn that runs");
+        rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!("another");
+        drop(running);
+    });
+    assert_eq!(rig.asked().await.len(), 1, "no model is sent the other one's call");
+    assert!(said(&refused).iter().any(|m| m.contains("ran on LM Studio scripted") && m.contains("LM Studio another")), "{:?}", said(&refused));
+    assert_eq!(rig.saved().len(), 2, "and nothing is saved of it");
+    let busy: Vec<bool> = refused.iter().filter_map(|f| if let ResponseType::Thinking(t) = f { Some(t.is_thinking) } else { None }).collect();
+    assert_eq!(busy, [true, false], "the console was busy while its turn waited, and is not once it was refused");
+
+    rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!("scripted");
+    let frames = rig.command("/continue", "").await;
+    assert_eq!(dones(&frames), ["Four."]);
+}
+
+/// A turn that is refused after its wait has no `Done` that ends the busy
+/// sign its console was shown. That goes away before the next turn gets the
+/// gate: the next may be another console's, which this one is shown as busy
+/// with, and would then be shown idle under it.
+#[tokio::test]
+async fn a_refused_turns_busy_sign_goes_away_before_the_next_turn_runs() {
+    let rig = Rig::new().await;
+    rig.then(refuses(400, "busy"));
+    rig.say("two plus two?").await;
+    // Another console is shown every turn: this one's frames go through a
+    // tee, which is emptied once the turn has ended.
+    let (other, _events) = rig.another_console();
+    other.mirror.set_all(true);
+    let gate = &rig.ctx.turns.gate;
+    let in_line = async |waiting: usize| {
+        while gate.waiting() < waiting {
+            tokio::task::yield_now().await;
+        }
+    };
+    let busy = |name: &str| ConversationResponse { response_type: Some(ResponseType::Thinking(ThinkingState { is_thinking: true, name: name.to_string(), current_tool: String::new() })) };
+
+    let running = gate.enter(Holder::Turn).await;
+    let (tx, mut frames) = mpsc::channel(100);
+    let typed = SlashCommand { command: "/continue".to_string(), args: String::new() };
+    let refused = handle_request(ConversationRequest { request_type: Some(conversation_request::RequestType::SlashCommand(typed)) }, &tx, &rig.ctx, "UTC", "", &rig.stop_rx);
+    let next = async {
+        in_line(1).await;
+        let (_pass, ()) = tokio::join!(gate.enter(Holder::Turn), async {
+            in_line(2).await;
+            rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!("another");
+            drop(running);
+        });
+        tx.send(Ok(busy("the next turn"))).await.unwrap();
+    };
+    let both = async { tokio::join!(refused, next) };
+    let (ended, ()) = tokio::time::timeout(std::time::Duration::from_secs(120), both).await.expect("both have had the gate");
+    ended.expect("the turn returns without an error of its own");
+    drop(tx);
+
+    let mut shown = Vec::new();
+    while let Some(frame) = frames.recv().await {
+        if let Some(ResponseType::Thinking(t)) = frame.unwrap().response_type {
+            shown.push((t.is_thinking, t.name));
+        }
+    }
+    assert_eq!(shown, [(true, String::new()), (false, String::new()), (true, "the next turn".to_string())]);
+}
+
+/// A continued turn that ends before it calls the model has gone on with
+/// nothing: the turn that was cut is there for the next `/continue`.
+#[tokio::test]
+async fn a_continued_turn_that_ends_before_its_call_leaves_the_cut_turn_kept() {
+    let rig = Rig::new().await;
+    rig.then(refuses(400, "busy")).then(says("Four."));
+    rig.say("two plus two?").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/sessions.{SESSION}.history/query")))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+
+    let frames = rig.command("/continue", "").await;
+    assert!(complaints(&frames).iter().any(|m| m.starts_with("Could not load the history of session")), "{:?}", complaints(&frames));
+    assert_eq!(rig.asked().await.len(), 1);
+    let frames = rig.command("/continue", "").await;
+    assert_eq!(dones(&frames), ["Four."], "{:?}", said(&frames));
 }
 
 /// An armed key step takes the operator's next message as an API key. A
@@ -2571,6 +2673,8 @@ async fn two_turns_never_run_at_once_and_the_second_reads_what_the_first_saved()
         matches!(&second[..2], [ResponseType::System(_), ResponseType::Thinking(t)] if t.is_thinking && t.name.is_empty()),
         "and its console shows it as busy while it waits, so that a stop from there is sent: {second:?}"
     );
+    let after = second.iter().skip_while(|frame| !matches!(frame, ResponseType::Done(_)));
+    assert!(!after.into_iter().any(|frame| matches!(frame, ResponseType::Thinking(_))), "its `Done` ends that, and nothing after it: {second:?}");
 
     let asked = rig.asked().await;
     assert_eq!(asked.len(), 2);

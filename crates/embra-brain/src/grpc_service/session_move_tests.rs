@@ -12,6 +12,12 @@ use embra_common::proto::brain::brain_service_server::BrainService;
 use embra_common::proto::brain::{CloseSessionRequest, CreateSessionRequest, SessionAttach, SlashCommand, SwitchSessionRequest};
 use std::time::Duration;
 
+/// A wait of a test's, which ends on code that never comes to it too. No
+/// loaded machine needs that long when it does.
+async fn within<F: Future>(wait: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(120), wait).await.expect("it comes to an end")
+}
+
 /// A brain on a database of its own and in no epoch, its soul not sealed
 /// (so `/switch` starts no briefing): session `main` holds an exchange and
 /// is the active one, and `research` holds another.
@@ -83,6 +89,26 @@ impl Brain {
     async fn active(&self) -> Option<String> {
         self.sessions.read().await.active_session.clone()
     }
+
+    /// How often the database was asked so far.
+    async fn calls(&self) -> usize {
+        self._server.received_requests().await.expect("recorded").len()
+    }
+
+    /// Until a request that came after `before` calls has asked the
+    /// database and asks no more: an attach then waits for its console's
+    /// screen. No test may count on it: one that is slower than that comes
+    /// to the screen later.
+    async fn looked(&self, before: usize) {
+        within(async {
+            let mut seen = before;
+            while seen == before || seen != self.calls().await {
+                seen = self.calls().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    }
 }
 
 fn word(frame: ConversationResponse) -> String {
@@ -109,13 +135,16 @@ fn word(frame: ConversationResponse) -> String {
 async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) -> Vec<String> {
     let (tx, mut frames) = mpsc::channel(256);
     let stop = ctx.turns.stop.subscribe();
-    console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
-    drop(tx);
-    let mut words = Vec::new();
-    while let Some(frame) = frames.recv().await {
-        words.push(word(frame.expect("a frame")));
-    }
-    words
+    within(async {
+        console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
+        drop(tx);
+        let mut words = Vec::new();
+        while let Some(frame) = frames.recv().await {
+            words.push(word(frame.expect("a frame")));
+        }
+        words
+    })
+    .await
 }
 
 fn typed(command: &str, args: &str) -> conversation_request::RequestType {
@@ -133,12 +162,11 @@ fn status_of(session: &str) -> String {
 
 impl Console {
     /// What the bus sends this console up to the first frame that begins
-    /// with `last`. The deadline is one no loaded machine reaches when the
-    /// frame comes.
+    /// with `last`.
     async fn through(&mut self, last: &str) -> Vec<String> {
         let mut words = Vec::new();
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(120), self.shown.recv()).await.expect("the frame comes").expect("the stream is up").expect("a frame");
+            let frame = within(self.shown.recv()).await.expect("the stream is up").expect("a frame");
             words.push(word(frame));
             if words.last().is_some_and(|word| word.starts_with(last)) {
                 return words;
@@ -263,17 +291,16 @@ async fn a_change_of_the_session_waits_for_the_turn_that_runs() {
     let ctx = typed_at.ctx.clone();
     let switch = tokio::spawn(async move { answered(&ctx, typed("/switch", "research")).await });
     // In line for the gate, or ended: a switch that did not wait ends.
-    tokio::time::timeout(Duration::from_secs(120), async {
+    within(async {
         while brain.turns.gate.waiting() == 0 && !switch.is_finished() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .expect("the switch is in line or has ended");
+    .await;
     assert!(!switch.is_finished(), "the switch waits for the turn that runs");
     assert_eq!(brain.active().await.as_deref(), Some("main"), "nothing changes while the turn runs");
     drop(running);
-    let answer = switch.await.expect("the switch ends");
+    let answer = within(switch).await.expect("the switch ends");
 
     assert_eq!(answer[0], "info:A turn is running on this instance. The session changes after it.");
     assert_eq!(answer[1], "reset:research");
@@ -303,6 +330,302 @@ async fn an_attach_that_changes_the_session_moves_the_other_consoles() {
     // Attached again where every console is: nobody moves.
     answered(&third.ctx, attach("")).await;
     assert_eq!(second.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
+}
+
+/// An attach that would change the session waits for the turn that runs, as
+/// a switch does. One to the session the consoles are in changes nothing
+/// and waits for nothing: a phone that comes back while a turn runs is
+/// shown its session at once.
+#[tokio::test]
+async fn an_attach_that_changes_the_session_waits_for_the_turn_that_runs() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let mut other = brain.console();
+    let running = brain.turns.gate.enter(Holder::Turn).await;
+
+    for back in ["", "main"] {
+        let answer = answered(&console.ctx, attach(back)).await;
+        assert_eq!(answer[4], "row:Session 'main' attached (2 messages restored)", "{answer:?}");
+    }
+
+    let ctx = console.ctx.clone();
+    let elsewhere = tokio::spawn(async move { answered(&ctx, attach("research")).await });
+    within(async {
+        while brain.turns.gate.waiting() == 0 && !elsewhere.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(brain.active().await.as_deref(), Some("main"), "nothing changes while the turn runs");
+    assert!(!elsewhere.is_finished(), "the attach waits for the turn that runs");
+    drop(running);
+    let answer = within(elsewhere).await.expect("the attach ends");
+
+    assert_eq!(answer[..2], ["info:A turn is running on this instance. The session changes after it.", "reset:research"]);
+    assert_eq!(brain.active().await.as_deref(), Some("research"));
+    assert_eq!(other.through("info:").await.last().map(String::as_str), Some("info:Another console attached session 'research'."));
+    assert_eq!(brain.turns.gate.held_by(), None, "and the gate is free once the consoles have moved");
+}
+
+/// Learning Mode's own session as `save_learning_history` leaves it: its
+/// record names no provider, which reads as Anthropic, the one that leads
+/// this brain.
+fn learning_was_saved(brain: &Brain) {
+    let at = "2026-10-01T00:00:00Z";
+    brain.mem.put("sessions.learning.history", serde_json::json!({"_id": "learning", "turns": [{"role": "user", "content": "hello"}], "completed_at": at}));
+    brain.mem.put("sessions.learning.meta", serde_json::json!({"_id": "learning", "name": "learning", "state": "Closed", "created_at": at, "last_active": at}));
+}
+
+/// The service the API's calls come to, with this brain's sessions,
+/// consoles and questions.
+fn api(brain: &Brain) -> BrainGrpcService {
+    let mut service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
+    service.session_manager = brain.sessions.clone();
+    service.swarm = crate::swarm::hub::Hub::new();
+    service.asked = brain.asked.clone();
+    service.mirror = brain.bus.clone();
+    service.turn_gate = brain.turns.gate.clone();
+    service
+}
+
+fn to(session: &str) -> tonic::Request<SwitchSessionRequest> {
+    tonic::Request::new(SwitchSessionRequest { name: session.into() })
+}
+
+/// An attach that is refused is refused at once, whatever runs: it waits
+/// for no turn to be told what was known before.
+#[tokio::test]
+async fn an_attach_that_is_refused_waits_for_nothing() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    learning_was_saved(&brain);
+    brain.mem.put("sessions.bare.history", serde_json::json!({"session_name": "bare", "format_version": 2, "turns": [{"role": "user", "content": "hello"}]}));
+    let store = brain.sessions.read().await.store();
+    store.create("gone").await.unwrap();
+    store.soft_delete("gone", "finished").await.unwrap();
+    let mut elsewhere = brain.mem.docs("sessions.research.meta").remove(0);
+    elsewhere["provider"] = serde_json::json!("gemini");
+    brain.mem.put("sessions.research.meta", elsewhere);
+    let running = brain.turns.gate.enter(Holder::Turn).await;
+
+    for (session, why) in [
+        ("gone", "error:Session 'gone' is deleted (grace period)"),
+        ("research", "error:Session 'research' "),
+        ("learning", "error:Learning session is read-only."),
+        // Names of no session there is, which none may be made with.
+        ("epoch-one", "error:Could not create session 'epoch-one'"),
+        ("a.b", "error:Could not create session 'a.b'"),
+        ("bare", "error:Could not create session 'bare': there is a history"),
+    ] {
+        let ctx = console.ctx.clone();
+        let asked = tokio::spawn(async move { answered(&ctx, attach(session)).await });
+        within(async {
+            while brain.turns.gate.waiting() == 0 && !asked.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(asked.is_finished(), "{session}: refused while the turn runs");
+        let answer = asked.await.unwrap();
+        assert!(answer.len() == 1 && answer[0].starts_with(why), "{answer:?}");
+    }
+    drop(running);
+    assert_eq!(brain.active().await.as_deref(), Some("main"));
+}
+
+/// An attach that cannot see whether its session is deleted is refused: one
+/// that went on would make a session active that the database removes, and
+/// no turn asks again.
+#[tokio::test]
+async fn an_attach_that_cannot_see_whether_its_session_is_deleted_is_refused() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let store = brain.sessions.read().await.store();
+    store.create("gone").await.unwrap();
+    store.soft_delete("gone", "finished").await.unwrap();
+    for skip in 0..2 {
+        brain.mem.fail_calls("sessions.gone.meta", skip, 1);
+        let answer = answered(&console.ctx, attach("gone")).await;
+        brain.mem.fail_calls("", 0, 0);
+        assert!(answer.len() == 1 && answer[0].starts_with("error:Could not check session 'gone': "), "call {skip}: {answer:?}");
+        assert_eq!(brain.active().await.as_deref(), Some("main"), "call {skip}");
+    }
+}
+
+/// A console whose own stream and what it is shown of the others' moves
+/// share one sink, as `converse` has it, that takes a frame at a time.
+fn slow_console(brain: &Brain) -> (Console, mpsc::Sender<Result<ConversationResponse, Status>>) {
+    let mut console = brain.console();
+    let (tx, shown) = mpsc::channel(1);
+    console._reads = mirror::Shown::start(console.ctx.mirror.clone(), brain.bus.subscribe(), tx.clone());
+    console.shown = shown;
+    (console, tx)
+}
+
+/// A request of a console's whose answers go into the sink it is shown the
+/// others' moves in.
+fn asks(console: &Console, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, request: conversation_request::RequestType) -> tokio::task::JoinHandle<()> {
+    let (ctx, tx, stop) = (console.ctx.clone(), tx.clone(), console.ctx.turns.stop.subscribe());
+    tokio::spawn(async move { console_request(ConversationRequest { request_type: Some(request) }, &tx, &ctx, "UTC", "", &stop).await })
+}
+
+/// What a console is sent of session `main` by an attach, and of `research`
+/// by another console's switch.
+const OF_MAIN: [&str; 6] = ["reset:main", "row:[user] hello", "row:[assistant] hi", "length:2 main", "row:Session 'main' attached (2 messages restored)", "status:"];
+const OF_RESEARCH: [&str; 6] = ["reset:research", "row:[user] the plan?", "row:[assistant] Three steps.", "length:2 research", "status:", "info:Another console switched to session 'research'."];
+
+fn begin_with(words: &[String], heads: &[&str]) -> bool {
+    words.len() == heads.len() && words.iter().zip(heads).all(|(word, head)| word.starts_with(head))
+}
+
+/// A console that is slow to take its session is sent it whole, down to the
+/// status line, before the move another console makes meanwhile: it ends in
+/// the session every console is in, and no row of the one stands among the
+/// other's.
+#[tokio::test]
+async fn a_console_is_sent_one_session_at_a_time() {
+    let brain = Brain::new().await;
+    let other = brain.console();
+    let (mut slow, tx) = slow_console(&brain);
+
+    let attached = asks(&slow, &tx, attach(""));
+    let mut words = vec![word(within(slow.shown.recv()).await.unwrap().unwrap())];
+    answered(&other.ctx, typed("/switch", "research")).await;
+    words.extend(slow.through("info:").await);
+    assert!(begin_with(&words, &[OF_MAIN, OF_RESEARCH].concat()), "{words:?}");
+    within(attached).await.unwrap();
+
+    // A command of its own waits for the session it is being sent, and
+    // passes over the move after that, which was made before it.
+    for (moves, command, args, now, answer) in [
+        (["main", "research"], "/switch", "main", Some("main"), ["reset:main", "row:[user] hello", "row:[assistant] hi", "length:2 main", "info:Switched to session 'main'"].as_slice()),
+        (["research", "main"], "/new", "notes", Some("notes"), &["reset:notes", "length:0 notes", "info:Created and switched to session 'notes'"]),
+        (["main", "research"], "/close", "", None, &["info:Closed session 'research'"]),
+    ] {
+        for session in moves {
+            answered(&other.ctx, typed("/switch", session)).await;
+        }
+        let own = asks(&slow, &tx, typed(command, args));
+        within(async {
+            while brain.active().await.as_deref() != now {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let words = slow.sent_before_a_mark(&brain.bus, "mark").await;
+        assert_eq!((words[0].as_str(), words[5].as_str()), (format!("reset:{}", moves[0]).as_str(), format!("info:Another console switched to session '{}'.", moves[0]).as_str()), "{words:?}");
+        let status = status_of(now.unwrap_or("<none>"));
+        assert!(begin_with(&words[6..], &[answer, &[status.as_str()]].concat()), "{command}: {words:?}");
+        within(own).await.unwrap();
+    }
+
+    // So does an attach of its own: what it attached to is the last session
+    // it is sent.
+    for session in ["main", "notes"] {
+        answered(&other.ctx, typed("/switch", session)).await;
+    }
+    let before = brain.calls().await;
+    let own = asks(&slow, &tx, attach("research"));
+    brain.looked(before).await;
+    let words = slow.through("row:Session 'research' attached").await;
+    assert_eq!(words[0], "reset:main", "{words:?}");
+    assert_eq!(slow.through("status:").await.len(), 1);
+    assert_eq!(slow.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
+    within(own).await.unwrap();
+}
+
+/// An attach passes over the moves made before it once it sends its console
+/// a session, and not before: a console whose attach is refused on its way
+/// is still shown where the others have gone.
+#[tokio::test]
+async fn a_move_is_shown_to_a_console_whose_attach_is_refused_on_its_way() {
+    let brain = Brain::new().await;
+    let other = brain.console();
+
+    // It has looked at the session the consoles were in, has to look again
+    // since they were moved, and cannot.
+    let mut console = brain.console();
+    let whole = console.ctx.mirror.replaying().await;
+    let before = brain.calls().await;
+    let ctx = console.ctx.clone();
+    let asked = tokio::spawn(async move { answered(&ctx, attach("")).await });
+    brain.looked(before).await;
+    answered(&other.ctx, typed("/switch", "research")).await;
+    brain.mem.fail("sessions.research.meta", true);
+    drop(whole);
+    let answer = within(asked).await.unwrap();
+    assert!(answer.len() == 1 && answer[0].starts_with("error:Could not check session 'research'"), "{answer:?}");
+    let words = console.sent_before_a_mark(&brain.bus, "mark").await;
+    assert!(begin_with(&words, &OF_RESEARCH), "{words:?}");
+    brain.mem.fail("sessions.research.meta", false);
+
+    // The session it was to make cannot be made, while its console is still
+    // being sent the first of two moves.
+    let (mut slow, tx) = slow_console(&brain);
+    brain.mem.fail_writes("sessions.notes.history", true);
+    for session in ["main", "research"] {
+        answered(&other.ctx, typed("/switch", session)).await;
+    }
+    let before = brain.calls().await;
+    let asked = asks(&slow, &tx, attach("notes"));
+    brain.looked(before).await;
+    let mut words = slow.sent_before_a_mark(&brain.bus, "mark").await;
+    let refused = |word: &String| word.starts_with("error:Could not create session 'notes'");
+    if !words.iter().any(refused) {
+        words.extend(slow.through("error:").await);
+    }
+    within(asked).await.unwrap();
+    words.remove(words.iter().position(refused).expect("the attach is refused"));
+    assert_eq!((words.len(), words[0].as_str(), words[6].as_str()), (12, "reset:main", "reset:research"), "{words:?}");
+}
+
+/// An attach to the session the consoles are in waits for nothing, so
+/// another console can move them all between its look and its replay: it
+/// looks again, and never shows a session they have left.
+#[tokio::test]
+async fn an_attach_lands_where_the_consoles_are_when_it_is_answered() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let other = brain.console();
+    let calls = async || brain._server.received_requests().await.expect("recorded").len();
+
+    // Held as another console's move holds it: the attach comes no further
+    // than its looks.
+    let whole = console.ctx.mirror.replaying().await;
+    let before = calls().await;
+    let ctx = console.ctx.clone();
+    let attached = tokio::spawn(async move { answered(&ctx, attach("")).await });
+    within(async {
+        while calls().await == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    answered(&other.ctx, typed("/switch", "research")).await;
+    drop(whole);
+
+    let answer = within(attached).await.unwrap();
+    assert_eq!(answer[0], "reset:research", "{answer:?}");
+    assert_eq!(answer[4], "row:Session 'research' attached (2 messages restored)");
+}
+
+/// The brain has one active session: an attach that changed it takes the
+/// other consoles along also where it could not read the history, with
+/// nothing to replay.
+#[tokio::test]
+async fn an_attach_whose_history_cannot_be_read_takes_the_other_consoles_along() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let mut other = brain.console();
+    brain.mem.fail_calls("sessions.research.history", 0, 1);
+
+    let answer = answered(&console.ctx, attach("research")).await;
+    assert!(answer[0].starts_with("error:Session 'research' attached, but its history could not be loaded"), "{answer:?}");
+    assert_eq!(brain.active().await.as_deref(), Some("research"));
+    let moved = other.through("info:").await;
+    assert_eq!(moved[..2], ["reset:research", "length:0 research"]);
+    assert!(moved[2].starts_with(&status_of("research")), "{moved:?}");
+    assert_eq!(moved[3], "info:Another console attached session 'research', whose history could not be loaded.");
 }
 
 /// A deletion that waits for its reason at another console ends when the
@@ -354,25 +677,91 @@ async fn an_attach_the_setup_passed_by_is_answered_when_the_stream_reaches_the_s
     );
 }
 
+/// Learning Mode's session takes no turn. Whichever way it is asked for,
+/// the consoles stay where they are.
+#[tokio::test]
+async fn nobody_goes_into_learning_modes_session() {
+    let brain = Brain::new().await;
+    learning_was_saved(&brain);
+    let console = brain.console();
+    let mut other = brain.console();
+    for request in [typed("/switch", "learning"), attach("learning")] {
+        let answer = answered(&console.ctx, request).await;
+        assert!(answer.len() == 1 && answer[0].ends_with(":Learning session is read-only. Use /soul to view the sealed soul document."), "{answer:?}");
+    }
+    let refused = api(&brain).switch_session(to("learning")).await.expect_err("refused");
+    assert_eq!((refused.code(), refused.message()), (tonic::Code::FailedPrecondition, "Learning session is read-only. Use /soul to view the sealed soul document."));
+    assert_eq!(brain.active().await.as_deref(), Some("main"));
+    assert_eq!(other.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
+}
+
+/// A call of the API to a session that is not there, or cannot be read,
+/// fails and changes nothing: the consoles stay in the session they are in.
+#[tokio::test]
+async fn a_switch_of_the_api_that_fails_leaves_the_consoles_where_they_are() {
+    let brain = Brain::new().await;
+    let (service, mut console) = (api(&brain), brain.console());
+    let store = brain.sessions.read().await.store();
+    let state = async |name: &str| store.get_meta(name).await.unwrap().unwrap().state;
+    store.create("removed").await.unwrap();
+    // As a deleted session is once the database removed its documents.
+    brain.mem.clear("sessions.removed.meta");
+    let as_it_was = brain.mem.docs("sessions.research.meta");
+
+    for (name, failing, code) in [
+        ("nowhere", None, tonic::Code::NotFound),
+        ("removed", None, tonic::Code::NotFound),
+        ("research", Some("sessions.research.meta"), tonic::Code::Internal),
+        ("research", Some("sessions.research.history"), tonic::Code::Internal),
+    ] {
+        failing.inspect(|collection| brain.mem.fail(collection, true));
+        let refused = service.switch_session(to(name)).await.expect_err("it fails");
+        failing.inspect(|collection| brain.mem.fail(collection, false));
+        assert_eq!(refused.code(), code, "{name}, {failing:?}: {refused}");
+        assert_eq!((brain.active().await.as_deref(), state("main").await), (Some("main"), SessionState::Active), "{name}, {failing:?}");
+        assert_eq!(brain.mem.docs("sessions.research.meta"), as_it_was, "{name}, {failing:?}: nor is the other session changed");
+    }
+    // One whose documents the database removes while the call waits for the
+    // turn that runs is not there either.
+    store.create("ending").await.unwrap();
+    let running = brain.turns.gate.enter(Holder::Turn).await;
+    let waiting = tokio::spawn({
+        let service = api(&brain);
+        async move { service.switch_session(to("ending")).await.map(|_| ()) }
+    });
+    while brain.turns.gate.waiting() == 0 && !waiting.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    // One that is not there now is refused at once, whatever runs.
+    let refused = within(service.switch_session(to("nowhere"))).await.expect_err("there is none");
+    assert_eq!(refused.code(), tonic::Code::NotFound, "{refused}");
+    for of in ["meta", "history"] {
+        brain.mem.clear(&format!("sessions.ending.{of}"));
+    }
+    drop(running);
+    let refused = waiting.await.unwrap().expect_err("it is not there any more");
+    assert_eq!((refused.code(), brain.active().await.as_deref()), (tonic::Code::NotFound, Some("main")), "{refused}");
+    assert_eq!(console.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
+
+    // The one that goes through leaves the former session, and a second
+    // one to the same session does not.
+    for _ in 0..2 {
+        service.switch_session(to("research")).await.expect("switched");
+        assert_eq!((state("main").await, state("research").await), (SessionState::Detached, SessionState::Active));
+    }
+}
+
 /// The API's calls change the session every console is in: each moves every
 /// console, and says it was a call of the API.
 #[tokio::test]
 async fn the_apis_calls_move_every_console() {
     let brain = Brain::new().await;
-    let mut service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
-    service.session_manager = brain.sessions.clone();
-    service.swarm = crate::swarm::hub::Hub::new();
-    service.asked = brain.asked.clone();
-    let (tx, shown) = mpsc::channel(256);
-    let mut console = Console {
-        ctx: brain.console().ctx,
-        shown,
-        _reads: mirror::Shown::start(Arc::new(service.mirror.outlet()), service.mirror.subscribe(), tx),
-    };
+    let service = api(&brain);
+    let mut console = brain.console();
 
     // A deletion that waits at the console ends with the move.
     *console.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
-    service.switch_session(tonic::Request::new(SwitchSessionRequest { name: "research".into() })).await.expect("switched");
+    service.switch_session(to("research")).await.expect("switched");
     let moved = console.through("info:").await;
     assert_eq!(moved[..4], ["reset:research", "row:[user] the plan?", "row:[assistant] Three steps.", "length:2 research"]);
     assert_eq!(moved[5], "info:A call to the API switched to session 'research'.");

@@ -9,8 +9,8 @@
 //! making (a reminder's, a job's, a briefing) could start beside one that a
 //! console had just started on another stream.
 //!
-//! The gate is held from a turn's start to the end of its arm in
-//! `handle_turn`: through the save, and through a delete's execution after
+//! The gate is held from a turn's start to the end of its request
+//! (`handle_turn`): through the save, and through a delete's execution after
 //! it. A turn a console starts waits in line, in the order it came
 //! ([`TurnGate::enter`]). A turn the brain would start by itself between the
 //! operator's never stands in line ([`TurnGate::try_enter_unqueued`]): it

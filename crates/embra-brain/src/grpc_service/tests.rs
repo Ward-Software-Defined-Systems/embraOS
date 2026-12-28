@@ -3093,7 +3093,7 @@ mod key_setup_model_step_tests {
         // A request's way out: after the request, once nothing runs, on every path.
         let turn = code("turn.rs");
         let wrapper = &turn[turn.find("async fn handle_turn(").expect("handle_turn")..turn.find("async fn run_request(").expect("run_request")];
-        let ran = wrapper.find("run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx)").expect("the request");
+        let ran = wrapper.find("run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx, &mut entered)").expect("the request");
         let applied = wrapper.find("apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;").expect("the queue is applied in handle_turn");
         assert!(ran < applied && wrapper[ran..applied].contains("if !ctx.in_turn.load(Ordering::SeqCst) {"), "after the request, once nothing runs");
         assert_eq!(turn.matches("apply_queued_switch(").count(), 1);

@@ -526,6 +526,20 @@ impl SessionManager {
 
 }
 
+/// Why nobody goes into the session `name`: Learning Mode's own takes no
+/// turn.
+pub(crate) fn only_read(name: &str) -> Option<&'static str> {
+    (name == "learning").then_some("Learning session is read-only. Use /soul to view the sealed soul document.")
+}
+
+/// What is left of a session of a name that may be given to a new one.
+struct Left {
+    /// The collection of its record, which holds none.
+    record: bool,
+    /// A history that is begun anew, by its id.
+    history: Option<String>,
+}
+
 impl SessionStore {
     /// The lock every read-modify-write of `name`'s documents is held
     /// under: `append_turn` and `rewrite_meta` take it; a test may hold it
@@ -550,6 +564,18 @@ impl SessionStore {
     /// ([`Self::create_for_epoch`]). So is Learning Mode's name, which no
     /// console can switch to.
     pub async fn create(&self, name: &str) -> Result<SessionMeta> {
+        Self::an_operators_name(name)?;
+        self.create_tagged(name, None).await
+    }
+
+    /// Whether [`Self::create`] would make the session, or why not. Writes
+    /// nothing.
+    pub(crate) async fn may_create(&self, name: &str) -> Result<()> {
+        Self::an_operators_name(name)?;
+        self.left_of(name).await.map(drop)
+    }
+
+    fn an_operators_name(name: &str) -> Result<()> {
         valid_session_name(name).map_err(|e| anyhow::anyhow!(e))?;
         if name == "learning" {
             anyhow::bail!("'learning' is not a name for a session of yours: it is the session of Learning Mode, which is only read");
@@ -557,7 +583,7 @@ impl SessionStore {
         if name.starts_with(crate::swarm::SESSION_PREFIX) {
             anyhow::bail!(reserved_for_an_epoch(name));
         }
-        self.create_tagged(name, None).await
+        Ok(())
     }
 
     /// The session of an epoch: the name `swarm::session_name` gives its
@@ -596,7 +622,9 @@ impl SessionStore {
         Ok(found && tagged)
     }
 
-    async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
+    /// What is left of an earlier session of this name; an error where the
+    /// name is taken, or whether it is cannot be told.
+    async fn left_of(&self, name: &str) -> Result<Left> {
         let meta_collection = format!("sessions.{}.meta", name);
         let history_collection = format!("sessions.{}.history", name);
 
@@ -629,7 +657,13 @@ impl SessionStore {
         {
             anyhow::bail!("there is a history of a session '{name}' without the session's own record, and it is not written over: pick another name");
         }
-        if !meta_coll_exists {
+        Ok(Left { record: meta_coll_exists, history: left.as_ref().and_then(doc_id) })
+    }
+
+    async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
+        let meta_collection = format!("sessions.{}.meta", name);
+        let left = self.left_of(name).await?;
+        if !left.record {
             self.db.create_collection(&meta_collection).await?;
         }
 
@@ -673,7 +707,7 @@ impl SessionStore {
 
         // The history first: the meta document is what makes the session,
         // and a session never stands without a history to take its turns.
-        write_history(&self.db, name, left.as_ref().and_then(doc_id).as_deref(), &history).await?;
+        write_history(&self.db, name, left.history.as_deref(), &history).await?;
         self.db
             .write(&meta_collection, &serde_json::to_value(&meta)?)
             .await?;
@@ -836,8 +870,9 @@ impl SessionStore {
         self.update_state(name, SessionState::Detached).await
     }
 
-    /// Mark an existing session active in the store and load its history.
-    /// The manager's `active_session` is the caller's to set, once this
+    /// Load an existing session's history and mark it active in the store,
+    /// in this order: a session whose history cannot be read stays as it
+    /// was. The manager's `active_session` is the caller's to set, once this
     /// returned the history (#59: no lock on the manager across the round
     /// trips, and nothing to undo when the load fails).
     ///
@@ -850,8 +885,9 @@ impl SessionStore {
         {
             anyhow::bail!(refusal);
         }
+        let history = self.load_history(name).await?;
         self.update_state(name, SessionState::Active).await?;
-        self.load_history(name).await
+        Ok(history)
     }
 
     /// Mark the session closed. The manager's active session is the

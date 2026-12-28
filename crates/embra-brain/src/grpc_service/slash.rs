@@ -3,30 +3,29 @@
 use super::*;
 
 /// A turn a slash command asks the stream to run: the text it is saved
-/// under as the operator's row, and for `/continue` the cut turn whose
-/// call it sends again. The cut turn travels with the request, never
-/// through a "next message" slot of the brain's: another console's message
-/// would take such a slot, and an armed key step would read the row as a
-/// key.
+/// under as the operator's row, and whether it is `/continue`'s. That is
+/// said with the request, never through a "next message" slot of the
+/// brain's: another console's message would take such a slot, and an armed
+/// key step would read the row as a key.
 pub(super) struct SlashTurn {
     pub(super) content: String,
-    pub(super) resumed: Option<crate::sessions::CutTurn>,
+    pub(super) continues: bool,
     /// `/switch`'s resume briefing, handed to the turn that runs it.
     pub(super) briefing: Option<crate::sessions::ResumeBriefing>,
 }
 
 impl SlashTurn {
     fn message(content: String) -> Self {
-        Self { content, resumed: None, briefing: None }
+        Self { content, continues: false, briefing: None }
     }
 
-    /// What the turn is handed: the cut turn `/continue` sends again, or
-    /// the briefing `/switch` asked for.
+    /// What the turn is handed: that it is `/continue`'s, or the briefing
+    /// `/switch` asked for.
     pub(super) fn handed(&mut self) -> Handed<'static> {
-        match (self.resumed.take(), self.briefing.take()) {
-            (Some(cut), _) => Handed::Cut(cut),
-            (None, Some(briefing)) => Handed::Briefing(briefing),
-            (None, None) => Handed::Nothing,
+        match self.briefing.take() {
+            _ if self.continues => Handed::Continue,
+            Some(briefing) => Handed::Briefing(briefing),
+            None => Handed::Nothing,
         }
     }
 }
@@ -49,6 +48,12 @@ pub(super) enum ContinueDecision {
     OtherSession(String),
     /// The cut turn ran on another provider or model than the active one.
     OtherModel { cut: String, active: String },
+}
+
+/// `/continue` on `provider`'s `model`, in the session the consoles are in.
+pub(super) fn what_continues(sessions: &SessionManager, provider: &str, model: &str) -> ContinueDecision {
+    let kept = sessions.cut_turn().map(|cut| (cut.session.as_str(), cut.provider.as_str(), cut.model.as_str()));
+    continue_decision(sessions.active_session.as_deref(), kept, provider, model)
 }
 
 /// `/continue` against what is kept: the active session, the kept turn's
@@ -316,32 +321,19 @@ pub(super) async fn handle_slash_command(
         }
         "/continue" => {
             // The last call of a turn that a failed model call cut, once
-            // more, with everything the turn held. The kept turn is taken
-            // here and handed to the turn with the request.
-            let active = session_mgr.read().await.active_session.clone();
+            // more, with everything the turn held. Looked at here so that a
+            // refusal is said at once, with nothing taken: the turn waits
+            // for the one that runs, and decides again after it.
             let cfg = config::load_config(db).await.ok();
             let provider = cfg.as_ref().map(|c| c.api_provider.clone()).unwrap_or_default();
             let model = cfg.as_ref().map(|c| display_model_for(&provider, c)).unwrap_or_default();
-            let decision = {
+            let refused = {
                 let mgr = session_mgr.read().await;
-                let kept = mgr.cut_turn().map(|cut| (cut.session.as_str(), cut.provider.as_str(), cut.model.as_str()));
-                continue_decision(active.as_deref(), kept, &provider, &model)
+                continue_refusal(&what_continues(&mgr, &provider, &model))
             };
-            if let Some(why) = continue_refusal(&decision) {
-                send_msg(tx, why).await;
-                return None;
-            }
-            // Between the read and the take another console can have
-            // taken it: then there is nothing to continue.
-            let taken = match active.as_deref() {
-                Some(session) => session_mgr.write().await.take_cut_turn(session),
-                None => None,
-            };
-            match taken {
-                Some(cut) => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), resumed: Some(cut), briefing: None }),
-                None => {
-                    send_msg(tx, continue_refusal(&ContinueDecision::NothingCut).unwrap_or_default()).await;
-                }
+            match refused {
+                Some(why) => send_msg(tx, why).await,
+                None => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), continues: true, briefing: None }),
             }
         }
         "/stop" => {
@@ -535,6 +527,7 @@ pub(super) async fn handle_slash_command(
                         // A new session is an empty transcript: the clients
                         // clear what they show before the confirmation, and
                         // hold a history of none.
+                        let _whole = ctx.mirror.replaying().await;
                         replay_history(tx, &name, &[]).await;
                         send_msg(tx, format!("Created and switched to session '{}'", name)).await;
                         send_session_update(tx, &name).await;
@@ -548,8 +541,8 @@ pub(super) async fn handle_slash_command(
         "/switch" => {
             if args.is_empty() {
                 send_msg(tx, "Usage: /switch <session-name>".to_string()).await;
-            } else if args == "learning" {
-                send_msg(tx, "Learning session is read-only. Use /soul to view the sealed soul document.".to_string()).await;
+            } else if let Some(why) = crate::sessions::only_read(args) {
+                send_msg(tx, why.to_string()).await;
             } else {
                 // Every console goes into the session, and none under a
                 // turn that runs: the switch waits for it.
@@ -607,9 +600,11 @@ pub(super) async fn handle_slash_command(
                     // history is in hand. A reattach that fails is said and
                     // leaves the active session as it was (#59): never
                     // "Switched" over a history that could not be read.
+                    let whole;
                     let history_len: usize = match store.reattach(args).await {
                         Ok(history) => {
                             session_mgr.write().await.active_session = Some(args.to_string());
+                            whole = Some(ctx.mirror.replaying().await);
                             replay_history(tx, args, &history).await;
                             send_msg(tx, format!("Switched to session '{}' ({} messages)", args, history.len())).await;
                             let len = history.len();
@@ -632,6 +627,7 @@ pub(super) async fn handle_slash_command(
                         }
                     };
                     send_session_update(tx, args).await;
+                    drop(whole);
 
                     // Resume-briefing trigger — same gate as SessionAttach:
                     // existing session with prior history, Operational mode
@@ -653,7 +649,7 @@ pub(super) async fn handle_slash_command(
                     let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
                     if is_sealed && history_len > 0 {
                         session_mgr.write().await.record_briefing_attempt(args);
-                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), resumed: None, briefing: Some(crate::sessions::ResumeBriefing { away_since }) });
+                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), continues: false, briefing: Some(crate::sessions::ResumeBriefing { away_since }) });
                     }
                 } else {
                     send_msg(tx, format!("Session '{}' does not exist", args)).await;
@@ -671,6 +667,7 @@ pub(super) async fn handle_slash_command(
             if let Some(name) = active {
                 let _ = store.close(&name).await;
                 session_mgr.write().await.clear_active(&name);
+                let _whole = ctx.mirror.replaying().await;
                 send_msg(tx, format!("Closed session '{}'", name)).await;
                 send_session_update(tx, "<none>").await;
                 let why = format!("Another console closed session '{name}'. No session is attached now: /switch <name> or /new <name>.");
