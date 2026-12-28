@@ -283,10 +283,11 @@ fn close_refused(why: &CloseFault, pause: PauseStands, name: impl Fn(usize) -> S
 }
 
 /// The words an epoch ended with, as the watchers are handed them: on one
-/// line, whole up to `END_WORDS_MAX` bytes, a longer note cut at a
-/// character with the cut said.
+/// line, a space for each line's end, whole up to `END_WORDS_MAX` bytes, a
+/// longer note cut at a character with the cut said.
 fn end_words(note: &str) -> String {
-    let words: String = note.chars().filter(|c| !c.is_control()).collect();
+    let spaced = note.chars().map(|c| if c.is_whitespace() { ' ' } else { c });
+    let words: String = spaced.filter(|c| !c.is_control()).collect();
     if words.len() <= END_WORDS_MAX {
         return words;
     }
@@ -2710,7 +2711,7 @@ mod tests {
         let words = "The map is whole; ".repeat(40);
         assert!(words.len() > 400);
         assert_eq!(end_words(&words), words, "whole");
-        assert_eq!(end_words("line one\nline two"), "line oneline two", "one line, as before");
+        assert_eq!(end_words("line one\nline two\u{7}"), "line one line two", "one line, and its words stay apart");
         let long = "\u{fc}".repeat(END_WORDS_MAX);
         let cut = end_words(&long);
         assert!(cut.ends_with(&format!("… [cut: the note is {} bytes]", long.len())), "{}", &cut[cut.len() - 60..]);

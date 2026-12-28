@@ -102,7 +102,7 @@ The display is a boot console: GRUB's menu, the boot log, the banner with the co
 
 The licence's question holds what a console sends (`console_request`, `license::Gate::hold`). A swarm turn is started by the brain for work another instance sent and does not pass that gate. Should an instance whose question is open run it?
 
-**What exists.** No console forms or joins an epoch while the question is open: `/swarm` is not among the commands answered meanwhile (`license::ANSWERED_WHILE_OPEN`). An epoch does not run across an update: its machines all run one build, `/update apply` waits for the epoch, and a member that starts on another release takes no part in it, so its runner starts no swarm turn under a question an update opened. A reminder's or a scheduled job's turn is started as before (`trigger_refusal` reads no licence). `/stop` is answered at the question.
+**What exists.** No console forms or joins an epoch while the question is open: `/swarm` is not among the commands answered meanwhile (`license::ANSWERED_WHILE_OPEN`), and the swarm page's requests wait as it does (`held_by_the_license`). An epoch does not run across an update: its machines all run one build, `/update apply` waits for the epoch, and a member that starts on another release takes no part in it, so its runner starts no swarm turn under a question an update opened. A reminder's or a scheduled job's turn is started as before (`trigger_refusal` reads no licence). `/stop` is answered at the question.
 
 **Still open.** Whether such a turn waits, is declined in the OS's own words, or runs.
 

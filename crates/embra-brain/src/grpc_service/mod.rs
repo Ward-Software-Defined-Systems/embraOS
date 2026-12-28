@@ -660,6 +660,11 @@ impl BrainService for BrainGrpcService {
 
     /// The swarm page's controls: `/swarm` in fields (`swarm.rs`).
     async fn swarm_command(&self, request: Request<SwarmCommandRequest>) -> Result<Response<SwarmCommandResponse>, Status> {
+        // The question that holds a console's `/swarm` (`license::Gate::hold`)
+        // holds the page's: its door asks nobody, and has none to show it on.
+        if let Some(waits) = swarm::held_by_the_license(&crate::license::License::machine()) {
+            return Ok(Response::new(waits));
+        }
         let paths = crate::swarm::act::Paths::in_force();
         let desk = swarm::Desk { hub: &self.swarm, db: &self.db, sessions: &self.session_manager, paths: &paths };
         Ok(Response::new(desk.answer(request.into_inner(), swarm::sealed(&self.db).await).await))

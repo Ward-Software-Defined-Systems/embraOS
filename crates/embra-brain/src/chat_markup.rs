@@ -12,8 +12,9 @@
 //! (`provider::openai_compat::spill`).
 //!
 //! What is recognised is a shape, never a model: a special token
-//! (`<|name|>`, and the same between full-width bars), and a tag by one of
-//! the names such formats use, opening or closing, with one space allowed
+//! (`<|name|>`, the same between full-width bars, with a slash before it
+//! where it closes a tag, and the two halves of a pair, `<|name>` and
+//! `<name|>`), and a tag by one of the names such formats use, opening or closing, with one space allowed
 //! after its `<` and after its `/` (a tag spelt apart is read as the tag
 //! by the model that meets it), under a namespace or not.
 
@@ -27,11 +28,15 @@ const NAMES: &[(&str, bool)] = &[
     ("thinking", true),
     ("think", true),
     ("tool_response", true),
+    ("tool_result", true),
+    ("tool_output", true),
     ("tool_call", true),
     ("function_calls", true),
     ("function", false),
     ("invoke", false),
     ("parameter", false),
+    ("start_of_turn", true),
+    ("end_of_turn", true),
 ];
 
 /// A special token's name, in characters, at most.
@@ -44,11 +49,25 @@ const TAG_REACH: usize = 200;
 /// with any.
 pub(crate) fn at(text: &str) -> Option<usize> {
     let rest = text.strip_prefix('<')?;
-    special_token(rest).or_else(|| tag(rest)).map(|len| len + 1)
+    // Tags that begin with a special token close with a slash before it.
+    let closing = || rest.strip_prefix('/').and_then(special_token).map(|len| len + 1);
+    special_token(rest).or_else(|| closing_half(rest)).or_else(|| tag(rest)).or_else(closing).map(|len| len + 1)
+}
+
+/// `<name|>` after its `<`: the half that closes what `<|name>` opened.
+fn closing_half(rest: &str) -> Option<usize> {
+    let name = rest.find(|c: char| !is_name_char(c))?;
+    (is_token_name(&rest[..name]) && rest[name..].starts_with("|>")).then_some(name + 2)
+}
+
+/// A name as such a token has one: a letter or `_`, then letters, digits,
+/// `_` and `-`.
+fn is_token_name(name: &str) -> bool {
+    name.len() <= TOKEN_NAME_MAX && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(is_name_char)
 }
 
 /// `<|name|>` after its `<`, or the same between full-width bars, whose
-/// `>` some writers leave out.
+/// `>` some writers leave out, or the half `<|name>`.
 fn special_token(rest: &str) -> Option<usize> {
     let (bar, wide) = match rest.chars().next()? {
         '|' => ('|', false),
@@ -68,6 +87,9 @@ fn special_token(rest: &str) -> Option<usize> {
                 _ if wide => Some(len),
                 _ => None,
             };
+        }
+        if c == '>' && !wide {
+            return is_token_name(&rest[bar.len_utf8()..len]).then_some(len + 1);
         }
         if c == '>' || c.is_whitespace() || name == TOKEN_NAME_MAX {
             return None;
@@ -249,8 +271,49 @@ mod tests {
             assert_eq!(at(whole), Some(whole.len()), "{whole}");
         }
         assert_eq!(at("<｜User｜ and"), Some("<｜User｜".len()));
-        for prose in ["<|>", "<||>", "<| x |>", "<|im_end>", "<|a b|>", &format!("<|{}|>", "x".repeat(41))] {
+        for prose in ["<|>", "<||>", "<| x |>", "<|im end>", "<|a b|>", &format!("<|{}|>", "x".repeat(41))] {
             assert_eq!(at(prose), None, "{prose}");
+        }
+    }
+
+    /// Some formats frame a turn, its reasoning and its calls with the two
+    /// halves of a pair, each with one bar. Each half is markup, and so is
+    /// the tag a tool's answer stands in.
+    #[test]
+    fn the_halves_of_a_pair_are_markup_each() {
+        for whole in ["<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|tool>", "<tool|>", "<|tool_response>", "<tool_response|>", "<|im_end>", "<tool_result>", "</tool_result>"] {
+            assert_eq!(at(whole), Some(whole.len()), "{whole}");
+            assert_eq!(at(&format!("{whole}model")), Some(whole.len()), "{whole}");
+        }
+        for prose in ["<|1>", "<string|number>", "<a|b>", "<x |>", "<1|>", "f <| x > y", "<|>|>", "< turn|>", &format!("<|{}>", "x".repeat(41)), &format!("<{}|>", "x".repeat(41))] {
+            assert_eq!(at(prose), None, "{prose}");
+        }
+    }
+
+    /// The marks that frame a turn, its reasoning, a call and a tool's
+    /// answer in the formats of the models the manual names, as llama.cpp's
+    /// own copies of their templates have them (models/templates of the
+    /// build the image pins). None of them reaches an intelligence as such
+    /// in another instance's words.
+    #[test]
+    fn the_marks_of_every_family_the_manual_names_are_markup() {
+        for (family, marks) in [
+            ("Qwen3.6, Qwen3.8, Qwen4 and Bonsai", &["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<function=web_search>", "</function>", "<parameter=query>", "</parameter>", "<tool_response>", "</tool_response>"][..]),
+            ("Gemma 4", &["<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|tool>", "<tool|>", "<|\"|>"]),
+            ("Gemma before it", &["<start_of_turn>", "<end_of_turn>"]),
+            ("Inkling 2", &["<|message_user|>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|content_model_end_sampling|>", "<|end_message|>"]),
+            ("Muse Glimmer", &["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<atem:function_calls>", "</atem:function_calls>", "<atem:invoke name=\"web_search\">", "</atem:invoke>", "<atem:parameter name=\"query\">", "</atem:parameter>", "<tool_output>", "</tool_output>"]),
+            ("Nemotron 3", &["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "<function=web_search>", "<parameter=query>", "<tool_response>"]),
+            ("DeepSeek V4", &["<\u{ff5c}User\u{ff5c}>", "<\u{ff5c}Assistant\u{ff5c}>", "<\u{ff5c}DSML\u{ff5c}", "</\u{ff5c}DSML\u{ff5c}", "<think>", "</think>", "<tool_result>", "</tool_result>"]),
+            ("DeepSeek R1", &["<\u{ff5c}User\u{ff5c}>", "<\u{ff5c}Assistant\u{ff5c}>", "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>", "<\u{ff5c}tool\u{2581}calls\u{2581}begin\u{ff5c}>", "<\u{ff5c}tool\u{2581}outputs\u{2581}end\u{ff5c}>", "<think>", "</think>"]),
+            ("gpt-oss", &["<|start|>", "<|channel|>", "<|message|>", "<|constrain|>", "<|call|>", "<|return|>", "<|end|>"]),
+            ("GLM", &["<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>"]),
+            ("Kimi", &["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>", "<|tool_calls_section_begin|>", "<|tool_call_begin|>"]),
+        ] {
+            for mark in marks {
+                assert_eq!(at(mark), Some(mark.len()), "{family}: {mark}");
+                assert_eq!(runs(&format!("before {mark} after")).as_slice(), std::slice::from_ref(&(7..7 + mark.len())), "{family}: {mark}");
+            }
         }
     }
 
