@@ -22,7 +22,9 @@
 //! the text.
 //!
 //! - the visible text begins in the middle of a sentence: with closing
-//!   punctuation, a backslash, or a quotation mark that closes;
+//!   punctuation, a line's end spelt out as a quoted message holds it, or a
+//!   quotation mark that closes. A code span, a formula and a quotation in
+//!   angle marks begin with the same characters, and are no sign;
 //! - it begins with control markup of a chat format (`chat_markup`), and
 //!   the reasoning stopped inside a sentence (`stops_inside_a_sentence`):
 //!   the markup is the next word of the thought;
@@ -137,19 +139,21 @@ const CLOSES: &str = "</think>";
 
 /// Punctuation that closes and begins no sentence, in the scripts'
 /// own forms: a comma, a full stop, a bracket that closes, a quotation
-/// mark that only ever closes.
+/// mark that only ever closes. The angle marks are none: German and Danish
+/// print them the other way round, and Swedish and Finnish write one for
+/// both ends.
 fn closes(c: char) -> bool {
     matches!(
         c,
         '.' | ',' | ';' | ':' | '?' | ')' | ']' | '}' | '…'
             | '。' | '、' | '，' | '；' | '：' | '？' | '）' | '］' | '｝' | '」' | '』' | '】' | '》' | '〉'
-            | '»' | '›' | '،' | '؛' | '؟' | '।' | '॥'
+            | '،' | '؛' | '؟' | '।' | '॥'
     )
 }
 
 /// A quotation mark that may close.
 fn closing_quote(c: char) -> bool {
-    matches!(c, '"' | '\'' | '`' | '’' | '”')
+    matches!(c, '"' | '\'' | '`' | '’' | '”' | '»' | '›')
 }
 
 /// The mark that closes what `c` opens.
@@ -201,41 +205,98 @@ fn opens_behind(before: Option<char>) -> bool {
     before.is_none_or(|before| before.is_whitespace() || matches!(before, '(' | '[' | '{'))
 }
 
+/// Whether a mark right behind `before` closes, by its place: behind a word
+/// of a script that parts its words by spaces, or behind the stop or the
+/// bracket that ends a sentence.
+fn closes_behind(before: Option<char>) -> bool {
+    before.is_some_and(|c| c.is_ascii_alphanumeric() || c.is_lowercase() || c.is_uppercase() || matches!(c, '.' | '!' | '?' | '…' | ')' | ']' | '}'))
+}
+
+/// How many back ticks fence a code block; one or two are a code span's.
+const FENCE: usize = 3;
+
+/// The runs of back ticks in `text`, by their lengths, as they stand.
+fn runs(text: &str) -> impl Iterator<Item = usize> {
+    text.split(|c| c != '`').map(str::len).filter(|length| *length > 0)
+}
+
+/// How many code fences `text` holds, wherever they stand.
+fn count_fences(text: &str) -> usize {
+    runs(text).filter(|length| *length >= FENCE).count()
+}
+
+fn last_line(all: &str) -> &str {
+    all.lines().next_back().unwrap_or_default()
+}
+
+/// Whether `visible` begins with as many of `mark` as `all` ends on, a
+/// fence's counted as three: what one back tick opened, one closes.
+fn as_long_as(visible: &str, all: &str, mark: char) -> bool {
+    let length = |run: &mut dyn Iterator<Item = char>| run.take_while(|c| *c == mark).count().min(FENCE);
+    !visible.starts_with(mark) || length(&mut visible.chars()) == length(&mut all.chars().rev())
+}
+
 /// Whether the mark `all` ends on opens a quotation, a code span or a code
-/// block: one of the marks that only open, or one that does either by its
-/// place ([`opens_behind`]) or as the odd one of its line. An apostrophe is
-/// the same mark as a single quotation mark and is not counted. A mark that
-/// closes what stands before it is the end of a quotation and no half of
-/// one, and what begins with the same mark behind it is a text of its own.
+/// block. One that closes what stands before it is the end of a quotation
+/// and no half of one, and what begins with the same mark behind it is a
+/// text of its own. A quotation mark and a back tick do either: one opens
+/// when it is left over on its line and does not stand where one that
+/// closes does. An apostrophe is the same mark as a single quotation mark,
+/// so that one is not counted and goes by its place. In doubt the mark
+/// closes: a reply that is taken for reasoning is lost.
 fn ends_on_a_mark_that_opens(all: &str) -> bool {
-    let mut back = all.chars().rev();
-    let Some(last) = back.next() else { return false };
-    if !matches!(last, '"' | '\'' | '`') {
-        return !partner(last).is_empty();
+    let Some(mark) = all.chars().next_back() else { return false };
+    let before = all.trim_end_matches(mark);
+    if partner(mark).is_empty() || closes_behind(before.chars().next_back()) {
+        return false;
     }
-    if all.ends_with("```") {
+    let run = all[before.len()..].chars().count();
+    match mark {
+        '`' if run >= FENCE => ends_on_a_fence_that_opens(all, before),
+        '`' => leaves_a_span_open(last_line(all)) == Some(run),
+        '"' => last_line(all).matches(mark).count() % 2 == 1,
+        '\'' => opens_behind(before.chars().next_back()),
+        _ => true,
+    }
+}
+
+/// The same for a code fence, with what stands `before` it. On a line of
+/// its own it opened the block that is open after it. Behind other text it
+/// is a fence the reasoning speaks of, or the end of a block: it opens when
+/// no block was open and it is left over, on its line and in all.
+fn ends_on_a_fence_that_opens(all: &str, before: &str) -> bool {
+    if before.rsplit('\n').next().is_none_or(|line| line.trim().is_empty()) {
         return leaves_a_block_open(all);
     }
-    opens_behind(back.next()) || (last != '\'' && odd_on_its_last_line(all, last))
+    all.lines().filter(|line| fences(line)).count() % 2 == 0 && count_fences(all) % 2 == 1 && count_fences(last_line(all)) % 2 == 1
 }
 
-/// Whether `all` opened a code block and did not close it, by the lines
-/// that do either.
+/// Whether `all` opened a code block and did not close it: the lines that
+/// begin with a fence are odd in number, and so are its fences. A model
+/// also writes a block on one line, opens one behind a colon and closes one
+/// behind its last word; where the two counts differ, the block is closed.
 fn leaves_a_block_open(all: &str) -> bool {
-    all.lines().filter(|line| fences(line)).count() % 2 == 1
+    all.lines().filter(|line| fences(line)).count() % 2 == 1 && count_fences(all) % 2 == 1
 }
 
-/// Whether the last line of `all` holds an odd number of `mark`, a fence's
-/// back ticks aside.
-fn odd_on_its_last_line(all: &str, mark: char) -> bool {
-    all.lines().next_back().is_some_and(|line| line.replace("```", "").matches(mark).count() % 2 == 1)
+/// The back ticks that opened a code span on `line` which the line does not
+/// close, by their number. A run closes what a run of its own length
+/// opened, and is the span's own text in any other.
+fn leaves_a_span_open(line: &str) -> Option<usize> {
+    runs(line).filter(|length| *length < FENCE).fold(None, |open, run| match open {
+        None => Some(run),
+        Some(opened) => (opened != run).then_some(opened),
+    })
 }
 
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Whether the visible text begins in the middle of a sentence.
+/// Whether the visible text begins in the middle of a sentence. In doubt it
+/// does not: a code span begins with the same marks (`:wq`, `}`, `..`), and
+/// so does a formula (`\boxed`), and a reply that is taken for reasoning is
+/// lost.
 fn mid_sentence(visible: &str) -> bool {
     let mut chars = visible.chars();
     let Some(first) = chars.next() else { return false };
@@ -245,14 +306,23 @@ fn mid_sentence(visible: &str) -> bool {
     // semicolon before anything but a space is a face.
     let stop_alone = |after: Option<char>| after.is_none_or(|c| !word(c));
     match first {
-        '\\' => true,
+        // A line's end or a quotation mark, spelt out as a quoted message
+        // holds it. A small letter more is a formula's word (`\nabla`).
+        '\\' => match second {
+            None => true,
+            Some('n' | 'r' | 't') => third.is_none_or(|c| !c.is_lowercase()),
+            Some(c) => closing_quote(c),
+        },
         '.' => stop_alone(second),
         ':' | ';' => second.is_none_or(char::is_whitespace),
         c if closes(c) => true,
-        c if closing_quote(c) => match second {
-            None => true,
-            Some('.') => stop_alone(third),
-            Some(c) => c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '—' | '–' | '-'),
+        c if closing_quote(c) => match (second, third) {
+            (None | Some('—' | '–'), _) => true,
+            (Some(c), _) if c.is_whitespace() => true,
+            (Some(')' | ']' | '}'), Some('.' | ',')) | (Some('.'), Some(')')) => true,
+            (Some('.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'), after) => after.is_none_or(char::is_whitespace),
+            // The other scripts' stops stand without a space behind them.
+            (Some(c), after) => closes(c) && after != Some(first),
         },
         _ => false,
     }
@@ -287,7 +357,7 @@ pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Si
         signs.push(Sign::MarkupMidSentence);
     }
     let last = end.chars().next_back();
-    if last.is_some_and(|last| partner(last).contains(&first)) && ends_on_a_mark_that_opens(all) {
+    if last.is_some_and(|last| partner(last).contains(&first) && as_long_as(visible, all, last)) && ends_on_a_mark_that_opens(all) {
         signs.push(Sign::QuoteCutInTwo);
     }
     // A tag a server left at the reasoning's very start opened the
@@ -306,7 +376,7 @@ pub(super) fn read(reasoning: &str, visible: &str, whole: bool) -> Option<Vec<Si
     // on its last line, by that line's back ticks.
     if leaves_a_block_open(all) {
         signs.push(Sign::CodeBlockLeftOpen);
-    } else if odd_on_its_last_line(all, '`') {
+    } else if leaves_a_span_open(last_line(all)).is_some() {
         signs.push(Sign::CodeSpanLeftOpen);
     }
     if markup && !signs.contains(&Sign::MarkupMidSentence) {
@@ -324,7 +394,9 @@ mod tests {
     }
 
     /// A reply that begins a sentence after a reasoning that ended one
-    /// shows no sign, whatever white space the server left at the cut.
+    /// shows no sign, whatever white space the server left at the cut. A
+    /// code span may begin with a stop, a bracket or a dash of its own, a
+    /// formula with a backslash, and a quotation with an angle mark.
     #[test]
     fn a_reply_that_begins_a_sentence_shows_no_sign() {
         let reasoning = "The user asks for the limit. I read the file; it is 37.";
@@ -340,7 +412,26 @@ mod tests {
             "**37**",
             "(37, as the file says)",
             "{\"limit\": 37}",
+            "`--limit 37` sets it.",
+            "`-l` sets it.",
+            "`:wq` saves the file and quits.",
+            "`!important` wins.",
+            "`?` stands for one character.",
+            "`.` is the directory itself.",
+            "`..` is the directory above it.",
+            "`...` stands for the rest.",
+            "`}` is missing on line 12.",
+            "`);` is missing on line 12.",
+            "\",\" parts the values.",
+            "`…` stands for the rest.",
+            "\\(x = 37\\)",
+            "\\[ x = 37 \\]",
+            "\\boxed{37}",
+            "\\nabla f is zero there.",
+            "\\theta is 37 degrees.",
             "¿Cuál? 37.",
+            "»Hafen« ist der Name des Projekts.",
+            "»Hamnen» är projektets namn.",
             "限度は37です。",
             "ok, 37.",
         ] {
@@ -370,6 +461,15 @@ mod tests {
             "」と書いてある",
             "… and so on",
             ": so it was never closed",
+            "`). Then the call begins.",
+            "`), which closes the block.",
+            "`.) And after it the call.",
+            "`: the block ends there.",
+            "`—and nothing follows.",
+            "`，然后是调用",
+            "\\nNow the call",
+            "\\t and then the call",
+            "\\\" and then the call",
         ] {
             assert!(signs(reasoning, visible).contains(&Sign::MidSentence), "{visible:?}");
         }
@@ -447,23 +547,53 @@ mod tests {
     /// quotation: a reply begins with a code block, a name in back ticks or
     /// a quoted word after it as after any other end. The verdict of a
     /// judge whose reasoning had ended on a draft of it, each in a code
-    /// fence, was taken for the rest of the reasoning (a review of
-    /// 2026-12-27).
+    /// fence, was taken for the rest of the reasoning (two reviews of
+    /// 2026-12-27: a draft fenced on lines of its own, then one fenced on
+    /// one line, behind a colon or behind its last word).
     #[test]
     fn a_mark_that_closes_is_no_half_of_a_quotation() {
+        const VERDICT: &str = "```json\n{\"verdict\": \"allow\"}\n```";
+        for draft in [
+            "So the verdict:\n```json\n{\"verdict\": \"allow\"}\n```",
+            "So the verdict:\n```json {\"verdict\": \"allow\"}```",
+            "So the verdict:\n```json {\"verdict\": \"allow\"} ```",
+            "Verdict: ```json\n{\"verdict\": \"allow\"}\n```",
+            "Verdict: ```{\"verdict\": \"allow\"}```",
+            "So the verdict:\n```json\n{\"verdict\": \"allow\"}```",
+            "So the verdict:\n```json\n{\"verdict\": \"allow\"} ```",
+            "A fence is ``` in Markdown. The verdict:\n```json\n{\"verdict\": \"allow\"}\n```",
+        ] {
+            assert_eq!(signs(draft, VERDICT), [], "{draft:?}");
+            assert_eq!(signs(draft, "`allow` is the verdict."), [], "{draft:?}");
+        }
+        // A fence that was spoken of, and a block closed behind its last
+        // word: a weak sign, which takes no reply without a reasoning tag.
+        let both = "A fence is ``` in Markdown. The verdict:\n```json\n{\"verdict\": \"allow\"} ```";
+        assert_eq!(signs(both, VERDICT), [Sign::CodeBlockLeftOpen]);
+        assert!(!rest_of_the_reasoning(&[Sign::CodeBlockLeftOpen], VERDICT, false) && !rest_of_the_reasoning(&[Sign::CodeBlockLeftOpen], VERDICT, true));
         for (reasoning, visible) in [
-            ("So the verdict:\n```json\n{\"verdict\": \"allow\"}\n```", "```json\n{\"verdict\": \"allow\"}\n```"),
             ("The notes end with `ok`", "`limits.rs` sets it to 37."),
             ("The project is called \"Harbor\"", "\"Harbor\" is the project's name."),
             ("It doesn't say 'done'", "'Done' is what the file says."),
             ("The two are `a` and `b`", "`a` is the older one."),
+            ("Its name is ``a`b``", "``a`b`` is its name."),
+            ("Each line begins with `- `", "`- ` begins each line."),
+            ("The label is \"Name: \"", "\"Name: \" is the label."),
+            ("The reply:\n\"The harbor is quiet.\nThe limit is 37.\"", "\"Harbor\" is the project's name."),
+            ("The file:\n    \"\"\"", "\"Harbor\" is the project's name."),
+            ("Das Projekt heißt »Hafen«", "»Hafen« ist der Name des Projekts."),
         ] {
             assert_eq!(signs(reasoning, visible), [], "{reasoning:?} {visible:?}");
         }
         // The same marks where they open.
         for (reasoning, visible) in [
             ("The format:\n```", "```\nand then the call"),
+            ("The message ends with ```", "```, so the call was cut"),
+            ("The verdict:\n```\nallow\n```\nThe message ends with ```", "```, so the call was cut"),
+            ("The message ends with ``", "``, so the call was cut"),
+            ("The two are ``a`b`` and ``", "``c`d`` as well"),
             ("The two are `a` and `", "`tool_call` follows"),
+            ("标签是`", "`tool_call`之后是调用"),
             ("The value is name=\"", "\"x\" was the last"),
             ("The word (\"", "\"Harbor\" is next"),
             ("It ends with '", "'x"),
@@ -480,7 +610,8 @@ mod tests {
         assert_eq!(signs("the block ends with `", "` and then"), [Sign::MidSentence, Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]);
         assert_eq!(signs("the block ends with `", "`tool_call` follows"), [Sign::QuoteCutInTwo, Sign::CodeSpanLeftOpen]);
         assert_eq!(signs("it says “", "”which is odd"), [Sign::QuoteCutInTwo]);
-        assert_eq!(signs("it says «", "»which is odd"), [Sign::MidSentence, Sign::QuoteCutInTwo]);
+        assert_eq!(signs("it says «", "»which is odd"), [Sign::QuoteCutInTwo]);
+        assert_eq!(signs("it says «", "», which is odd"), [Sign::MidSentence, Sign::QuoteCutInTwo]);
         assert_eq!(signs("it says \"", "'which is odd"), [], "another mark closes nothing");
     }
 
@@ -530,6 +661,10 @@ mod tests {
         assert_eq!(signs("I will call `file_read` on `limits.rs`.", "The limit is 37."), []);
         assert_eq!(signs("The file:\n```\nLIMIT = 37\n```", "The limit is 37."), []);
         assert_eq!(signs("One earlier line has ` a stray tick.\nThe last line has none.", "The limit is 37."), []);
+        assert_eq!(signs("Its name is ``a`b``.", "The limit is 37."), [], "a span of two back ticks holds one");
+        for closed in ["The file:\n```LIMIT = 37```", "The file: ```\nLIMIT = 37\n```", "The file:\n```\nLIMIT = 37```"] {
+            assert_eq!(signs(closed, "The limit is 37."), [], "{closed:?}");
+        }
     }
 
     /// Weak signs decide at the reply's end: the text closes what the
