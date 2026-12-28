@@ -659,11 +659,12 @@ impl Node {
     /// one this machine takes back (`take_back`), and the charter as it
     /// reads: with its leader's set where it says so, so a member that
     /// hands it with an answer left out hands nothing.
-    /// The lobby hands nothing over while this machine is in an epoch (its
-    /// candidate links are the node's then), and closes a link that shows
-    /// this machine's own key.
+    /// None in an epoch: one that is here is taken back from nobody. Begun
+    /// again it would lose its log, and count its datagrams from the first
+    /// under the keys it had used.
+    /// The lobby closes a link that shows this machine's own key.
     fn taken_back_from(&self, fp: &KeyFp, sealed: &SealedCharter) -> Option<(usize, Sealed)> {
-        if self.named.len() != 6 || self.named == self.let_go {
+        if self.run.is_some() || self.named.len() != 6 || self.named == self.let_go {
             return None;
         }
         let read = Sealed::read(sealed, self.parts.trust.as_ref()).ok()?;
@@ -3291,6 +3292,59 @@ mod tests {
         town.hand(0, 2, None);
         assert!(town.node(2).member().is_some_and(Member::is_recovering), "the charter as its leader sealed it is taken back");
         assert_eq!(sealed_of(&town, 2), sealed);
+    }
+
+    /// A sealed charter is handed to a machine that lost its epoch, and not
+    /// to one that is in it. A link another machine had made before the
+    /// epoch began carried it all the same, and with the epoch's session
+    /// open the machine began its running epoch anew, with no log.
+    #[test]
+    fn a_charter_that_is_handed_over_in_an_epoch_changes_nothing_in_it() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        let ids: Vec<Vec<u8>> = (0..3).map(|machine| town.node(machine).me().0.to_vec()).collect();
+        for machine in [1, 2] {
+            town.control(machine, Control::Open(true)).unwrap();
+        }
+        let invite = ids[1..].iter().map(|id| InviteWhom { whom: Some(invite_whom::Whom::Machine(id.clone())) }).collect();
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        for machine in [1, 2] {
+            town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: ids[machine].clone(), same: true })).unwrap();
+            town.control(machine, Control::Confirm(crate::proto::ConfirmCode { peer: ids[0].clone(), same: true })).unwrap();
+        }
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        for machine in [1, 2, 0] {
+            town.answer(machine, true, allow.clone()).unwrap();
+        }
+        // The third machine's link to the second, from before the epoch.
+        let link = town.next_link;
+        town.next_link += 1;
+        town.links.insert(link, (2, 1, false));
+        let shown = Shown { leaf: fake::leaf(NAMES[2], town.starts[2]), ca_certificate: fake::ca(NAMES[2]), exporter: vec![9; 32], from: reach_of(2) };
+        let (now, wall) = (Time(town.now), town.wall());
+        let mut outs = Vec::new();
+        town.nodes[1].as_mut().unwrap().candidate_link_up(now, wall, link, shown, None, &mut outs);
+        town.act(1, outs);
+
+        town.control(0, Control::Start(true)).unwrap();
+        town.run(5_000);
+        let open = town.epoch_open(1);
+        town.name_epoch(1, &open);
+        let held = town.node(1).member().unwrap().heads().to_vec();
+        assert!(held.iter().all(|head| *head > 0), "{held:?}");
+        let sealed = sealed_of(&town, 2);
+        assert!(!town.links.contains_key(&link), "the links of the forming ended with it");
+        // And were one there still, what it brings is not taken.
+        let from = town.node(2).me();
+        let mut outs = Vec::new();
+        let (now, wall) = (Time(town.now), town.wall());
+        town.nodes[1].as_mut().unwrap().take_back(link, from, sealed, now, wall, &mut outs);
+        assert!(outs.iter().all(|out| !matches!(out, Do::SealAgain { .. })), "nothing is begun again");
+        let member = town.node(1).member().unwrap();
+        assert_eq!((member.heads(), member.is_recovering()), (held.as_slice(), false));
+        town.act(1, outs);
+        town.run(3_000);
+        assert_eq!(town.phase(1), town.phase(0));
     }
 
     /// An epoch the brain names and of which nothing is here can be let go

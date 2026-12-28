@@ -1715,8 +1715,12 @@ impl Lobby {
         match holds {
             Ok(read) => {
                 self.invited = None;
-                self.links.remove(&link);
-                out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
+                // Every link of the forming ends with it, as at the machine
+                // that began the epoch: the members' own links follow, and
+                // nothing is handed to this machine as to one in no epoch.
+                for link in std::mem::take(&mut self.links).into_keys() {
+                    out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
+                }
                 out.push(LobbyOut::Keep(self.pending()));
                 out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed: Vec::new() });
             }
