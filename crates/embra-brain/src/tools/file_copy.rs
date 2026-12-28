@@ -618,15 +618,12 @@ async fn plan_tree(src_root: &Path, dst_root: &Path, opts: &CopyOptions) -> Resu
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     while let Some(rel_dir) = stack.pop() {
         let abs_dir = src_root.join(&rel_dir);
+        let unread = |e: std::io::Error| format!("failed to read {}: {e}", abs_dir.display());
         let mut names: Vec<std::ffi::OsString> = Vec::new();
-        let mut rd = tokio::fs::read_dir(&abs_dir)
-            .await
-            .map_err(|e| format!("failed to read {}: {e}", abs_dir.display()))?;
-        while let Some(entry) = rd
-            .next_entry()
-            .await
-            .map_err(|e| format!("failed to read {}: {e}", abs_dir.display()))?
-        {
+        let dir = tokio::fs::File::open(&abs_dir).await.map_err(unread)?;
+        super::jail::opened(&dir)?;
+        let mut rd = tokio::fs::read_dir(through(&dir)).await.map_err(unread)?;
+        while let Some(entry) = rd.next_entry().await.map_err(unread)? {
             names.push(entry.file_name());
         }
         names.sort();

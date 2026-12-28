@@ -125,8 +125,8 @@ async fn fetch(url: &reqwest::Url) -> Result<Read, String> {
 /// the workspace as written and after every link is followed, a regular
 /// file, under the cap. Nothing of a refused file's content is said.
 async fn file(path: &str, workspace: &Path) -> Result<Read, String> {
-    use crate::media::offer::{resolve_offer_in, OfferError};
-    let offered = resolve_offer_in(workspace, path, MAX_SOURCE_BYTES as u64).await.map_err(|e| match e {
+    use crate::media::offer::{read_offer_in, resolve_offer_in, OfferError};
+    let said = |e: OfferError| match e {
         OfferError::NotFound(shown) => {
             format!("{shown}: no such file in the workspace (an upload lands in uploads/).")
         }
@@ -136,10 +136,10 @@ async fn file(path: &str, workspace: &Path) -> Result<Read, String> {
         OfferError::Denied(why) => format!("{path} is refused: {why}."),
         OfferError::NotAFile(shown) => format!("{shown} is not a regular file."),
         OfferError::Io(why) => format!("{path} could not be read: {why}."),
-    })?;
-    let bytes = tokio::fs::read(&offered.path)
-        .await
-        .map_err(|e| format!("{} could not be read: {e}.", offered.rel))?;
+    };
+    let cap = MAX_SOURCE_BYTES as u64;
+    let offered = resolve_offer_in(workspace, path, cap).await.map_err(said)?;
+    let bytes = read_offer_in(workspace, &offered, cap).await.map_err(said)?;
     Ok(Read { from: offered.rel, how: How::Workspace, bytes })
 }
 

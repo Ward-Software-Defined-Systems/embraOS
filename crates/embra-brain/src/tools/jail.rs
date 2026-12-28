@@ -307,7 +307,8 @@ pub(crate) fn through(file: &impl std::os::fd::AsRawFd) -> PathBuf {
 
 /// The read rule asked of a file that is open: where its handle leads.
 /// Between the look at a path and the open by it another dispatch (a cron
-/// job runs beside a turn) can put a link where a directory stood.
+/// job runs beside a turn) can put a link where a directory stood. So every
+/// reader asks this before it reads.
 pub(crate) fn opened(file: &impl std::os::fd::AsRawFd) -> Result<(), String> {
     let leads_to = std::fs::read_link(through(file))
         .map_err(|e| format!("Denied: where the opened file leads could not be read ({e}); nothing is read"))?;
@@ -315,6 +316,40 @@ pub(crate) fn opened(file: &impl std::os::fd::AsRawFd) -> Result<(), String> {
         Some(reason) => Err(format!("Denied: the file that was opened is {reason}; nothing is read")),
         None => Ok(()),
     }
+}
+
+/// The same question for what an operator takes out of the workspace: the
+/// handle leads under `root`, whose links are resolved.
+pub(crate) fn opened_in(root: &Path, file: &impl std::os::fd::AsRawFd) -> Result<(), String> {
+    match std::fs::read_link(through(file)) {
+        Ok(leads_to) if leads_to.starts_with(root) => Ok(()),
+        Ok(leads_to) => Err(format!("the file that was opened is {}, outside {}; nothing is read", leads_to.display(), root.display())),
+        Err(e) => Err(format!("where the opened file leads could not be read ({e}); nothing is read")),
+    }
+}
+
+/// A whole file of at most `max` bytes, by the path [`readable`] returned.
+/// What it is, how large it is and where it leads are asked of the handle
+/// it is read from. What is not a regular file is refused before it is
+/// opened as well: a pipe's open waits for a writer.
+pub(crate) async fn read_whole(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+    let shown = path.display();
+    let said = |e: std::io::Error| format!("{shown}: {e}");
+    let checked = |md: std::fs::Metadata| match md.len() {
+        _ if !md.is_file() => Err(format!("{shown} is not a file")),
+        bytes if bytes > max as u64 => Err(format!("{shown} is {bytes} bytes; the limit is {max} bytes")),
+        bytes => Ok(bytes as usize),
+    };
+    checked(tokio::fs::metadata(path).await.map_err(said)?)?;
+    let file = tokio::fs::File::open(path).await.map_err(said)?;
+    opened(&file)?;
+    let mut bytes = Vec::with_capacity(checked(file.metadata().await.map_err(said)?)?);
+    file.take(max as u64 + 1).read_to_end(&mut bytes).await.map_err(said)?;
+    if bytes.len() > max {
+        return Err(format!("{shown} is larger than the limit of {max} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// Whether a path is the swarm service's log or the log of its run before
@@ -1138,6 +1173,68 @@ mod read_tests {
         // A readable STATE file that is absent is "not found", as before.
         let err = readable("/embra/state/halt_reason").await.unwrap_err();
         assert!(matches!(&err, ReadRefusal::NotFound(_)), "{err}");
+    }
+
+    /// Between the look at a path and the open by it another dispatch can
+    /// put a link where a directory stood. What is read is held to the rule
+    /// by where its handle leads, and to its size and kind by the handle.
+    #[tokio::test]
+    async fn a_file_is_held_to_the_read_rule_by_where_its_handle_leads() {
+        let dir = std::env::temp_dir().join(format!("embra-read-handle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("notes.txt");
+        std::fs::write(&good, b"words").unwrap();
+        assert_eq!(read_whole(&good, 1024).await.unwrap(), b"words");
+        assert_eq!(read_whole(&good, 5).await.unwrap(), b"words");
+        // This path passed the look, and leads to a refused place by the
+        // time it is opened.
+        let moved = dir.join("moved.txt");
+        std::os::unix::fs::symlink("/proc/self/status", &moved).unwrap();
+        assert!(read_denied(&moved).is_none(), "the path itself says nothing");
+        let why = read_whole(&moved, 1 << 20).await.unwrap_err();
+        assert!(why.starts_with("Denied: ") && why.contains("the process tables") && why.contains("nothing is read"), "{why}");
+        assert!(opened(&std::fs::File::open(&moved).unwrap()).is_err());
+        assert!(opened(&std::fs::File::open(&good).unwrap()).is_ok());
+        let why = read_whole(&dir, 1024).await.unwrap_err();
+        assert!(why.contains("is not a file"), "{why}");
+        let why = read_whole(&good, 4).await.unwrap_err();
+        assert!(why.contains("is 5 bytes; the limit is 4 bytes"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every reader under the read rule asks it of the handle it reads
+    /// from: an open is followed by `opened`, a whole file is read by
+    /// `read_whole`, and a directory is listed through its handle.
+    #[test]
+    fn every_reader_asks_where_its_handle_leads() {
+        for (file, source, opens) in [
+            ("engineering/files.rs", include_str!("engineering/files.rs"), 2),
+            ("document_read.rs", include_str!("document_read.rs"), 1),
+            ("file_copy.rs", include_str!("file_copy.rs"), 3),
+            ("media.rs", include_str!("media.rs"), 0),
+            ("native.rs", include_str!("native.rs"), 0),
+            ("media/store.rs", include_str!("../media/store.rs"), 0),
+            ("media/text.rs", include_str!("../media/text.rs"), 3),
+            ("media/offer.rs", include_str!("../media/offer.rs"), 1),
+            ("ca/fetch.rs", include_str!("../ca/fetch.rs"), 0),
+            ("grpc_service/mod.rs", include_str!("../grpc_service/mod.rs"), 0),
+            ("guardian.rs", include_str!("guardian.rs"), 0),
+            ("file_patch.rs", include_str!("file_patch.rs"), 0),
+        ] {
+            let lines = super::tests::code_of(source);
+            let mut found = 0;
+            for (at, (number, line)) in lines.iter().enumerate() {
+                if line.contains("File::open(") {
+                    found += 1;
+                    let asked = |next: &str| next.contains("opened(&") || next.contains("opened_in(&");
+                    assert!(lines[at..].iter().take(8).any(|(_, next)| asked(next)), "{file}:{number}: {line}");
+                }
+                assert!(!["fs::read(", "fs::read_to_string("].iter().any(|read| line.contains(read)), "{file}:{number}: {line}");
+                let listed = ["engineering/files.rs", "file_copy.rs"].contains(&file) && line.contains("fs::read_dir(");
+                assert!(!listed || line.contains("through(&dir)"), "{file}:{number}: {line}");
+            }
+            assert_eq!(found, opens, "{file}");
+        }
     }
 
     #[tokio::test]

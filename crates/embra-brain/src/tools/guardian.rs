@@ -144,9 +144,8 @@ async fn load_data_file(path: &Path, max: u64) -> Result<String, String> {
             meta.len()
         ));
     }
-    tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| format!("guardian_call: failed reading data_file '{shown}': {e}"))
+    let bytes = crate::tools::jail::read_whole(path, max as usize).await.map_err(|e| format!("guardian_call: data_file: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("guardian_call: data_file '{shown}' is not UTF-8 text"))
 }
 
 /// Inject file content as `input.data`. Omitted input (Null) upgrades to an
@@ -449,6 +448,18 @@ mod tests {
         let content = load_data_file(&path, GUARDIAN_DATA_FILE_MAX).await.unwrap();
         assert_eq!(content, "{\"type\":\"node\"}\n");
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    /// A data file that passed the look and leads to a refused place by the
+    /// time it is opened is not read.
+    #[tokio::test]
+    async fn a_data_file_is_held_to_the_read_rule_by_where_its_handle_leads() {
+        let link = std::env::temp_dir().join(format!("guardian_data_file_moved_{}", std::process::id()));
+        std::os::unix::fs::symlink("/proc/self/status", &link).unwrap();
+        let read = load_data_file(&link, 1 << 20).await;
+        std::fs::remove_file(&link).unwrap();
+        let why = read.unwrap_err();
+        assert!(why.contains("Denied: ") && why.contains("the process tables"), "{why}");
     }
 
     #[tokio::test]

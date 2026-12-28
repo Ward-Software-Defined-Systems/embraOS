@@ -96,6 +96,7 @@ pub(crate) async fn open_document(path: &str, tool: &str) -> Result<Opened, Stri
         .map_err(|e| format!("{tool}: {} — {e}", resolved.display()))?
         .into_std()
         .await;
+    crate::tools::jail::opened(&file).map_err(|e| format!("{tool}: {e}"))?;
     let md = file.metadata().map_err(|e| format!("{tool}: {} — {e}", resolved.display()))?;
     if let Some(refused) = special(&md) {
         return Err(refused);

@@ -30,6 +30,9 @@ use super::{MEDIA_NAME_MAX, MEDIA_UPLOAD_MAX};
 pub const MEDIA_DIR: &str = "/embra/workspace/MEDIA";
 /// Dev/test override for the store directory (exclusive when set).
 pub const MEDIA_DIR_ENV: &str = "EMBRA_MEDIA_DIR";
+/// The most of a record that is read. One the store wrote is well under a
+/// kilobyte.
+const SIDECAR_MAX: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -301,9 +304,7 @@ impl MediaStore {
         if md.len() as usize > MEDIA_UPLOAD_MAX {
             return Err(IngestError::TooLarge(md.len() as usize, MEDIA_UPLOAD_MAX).into());
         }
-        let bytes = tokio::fs::read(&real)
-            .await
-            .map_err(|e| MediaError::Io(format!("{}: {e}", resolved.display())))?;
+        let bytes = crate::tools::jail::read_whole(&real, MEDIA_UPLOAD_MAX).await.map_err(MediaError::Io)?;
         let normalized = ingest::normalize(bytes).await?;
         let name = resolved
             .file_name()
@@ -332,13 +333,7 @@ impl MediaStore {
 
     pub async fn meta(&self, id: &str) -> Result<MediaMeta, MediaError> {
         parse_media_id(id)?;
-        let raw = match tokio::fs::read(self.sidecar_path(id)).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(MediaError::NotFound(id.to_string()));
-            }
-            Err(e) => return Err(MediaError::Io(e.to_string())),
-        };
+        let raw = self.read(id, &self.sidecar_path(id), SIDECAR_MAX).await?;
         let meta: MediaMeta = serde_json::from_slice(&raw)
             .map_err(|e| MediaError::Corrupt(id.to_string(), format!("sidecar: {e}")))?;
         if meta.id != id {
@@ -350,20 +345,21 @@ impl MediaStore {
         Ok(meta)
     }
 
+    /// A file of the store, held to the read rule like every file that is
+    /// read: the directory is one the file tools write in, and a link can
+    /// stand in it.
+    async fn read(&self, id: &str, path: &Path, max: usize) -> Result<Vec<u8>, MediaError> {
+        match tokio::fs::metadata(path).await {
+            Ok(there) if there.len() > max as u64 => Err(MediaError::Corrupt(id.to_string(), "file exceeds the store ceiling".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(MediaError::NotFound(id.to_string())),
+            _ => crate::tools::jail::read_whole(path, max).await.map_err(MediaError::Io),
+        }
+    }
+
     /// Stored bytes, re-sniffed: the on-disk type must match the sidecar.
     pub async fn get(&self, id: &str) -> Result<(MediaMeta, Vec<u8>), MediaError> {
         let meta = self.meta(id).await?;
-        let path = meta.path_in(&self.dir);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(MediaError::NotFound(id.to_string()));
-            }
-            Err(e) => return Err(MediaError::Io(e.to_string())),
-        };
-        if bytes.len() > MEDIA_UPLOAD_MAX {
-            return Err(MediaError::Corrupt(id.to_string(), "file exceeds the store ceiling".into()));
-        }
+        let bytes = self.read(id, &meta.path_in(&self.dir), MEDIA_UPLOAD_MAX).await?;
         match ingest::sniff(&bytes) {
             Some(kind) if Some(kind) == meta.kind() => Ok((meta, bytes)),
             Some(kind) => Err(MediaError::Corrupt(
@@ -627,6 +623,21 @@ mod tests {
         std::fs::write(&side, serde_json::to_vec(&doc).unwrap()).unwrap();
         std::fs::write(dir.path().join(format!("{}.jpg", meta.id)), png_fixture(2, 2)).unwrap();
         assert!(matches!(store.get(&meta.id).await, Err(MediaError::Corrupt(..))));
+        // A link where a file of the store stood is held to the read rule,
+        // and so is what the file holds by now to its limit.
+        let (image, status) = (dir.path().join(format!("{}.png", meta.id)), "/proc/self/status");
+        doc["media_type"] = serde_json::json!("image/png");
+        std::fs::write(&side, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(store.get(&meta.id).await.is_ok());
+        for file in [&image, &side] {
+            std::fs::remove_file(file).unwrap();
+            std::os::unix::fs::symlink(status, file).unwrap();
+            let refused = store.get(&meta.id).await.unwrap_err();
+            assert!(matches!(&refused, MediaError::Io(why) if why.contains("the process tables; nothing is read")), "{}: {refused}", file.display());
+        }
+        std::fs::remove_file(&side).unwrap();
+        std::fs::write(&side, vec![b' '; SIDECAR_MAX + 1]).unwrap();
+        assert!(matches!(store.meta(&meta.id).await, Err(MediaError::Corrupt(_, why)) if why.contains("ceiling")));
         // Unknown id → NotFound; bad id → BadId.
         assert!(matches!(store.get("gen-20260820T000000Z-00000000").await, Err(MediaError::NotFound(_))));
         assert!(matches!(store.get("../x").await, Err(MediaError::BadId(_))));

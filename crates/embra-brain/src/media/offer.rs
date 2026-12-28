@@ -120,6 +120,37 @@ pub async fn resolve_offer_in(root: &Path, path: &str, cap: u64) -> Result<Offer
     })
 }
 
+/// The bytes of a file an operator takes out of the workspace, at most `cap`
+/// of them. Between the look at its path ([`resolve_offer_in`]) and the read
+/// another dispatch can put a link where a directory stood, and the file can
+/// grow: both are asked of the handle that is read.
+pub async fn read_offer_in(root: &Path, offered: &OfferedFile, cap: u64) -> Result<Vec<u8>, OfferError> {
+    use tokio::io::AsyncReadExt;
+    let shown = offered.shown.display().to_string();
+    let unread = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => OfferError::NotFound(shown.clone()),
+        _ => OfferError::Io(format!("{shown}: {e}")),
+    };
+    let root = tokio::fs::canonicalize(root).await.map_err(|e| OfferError::Io(format!("{}: {e}", root.display())))?;
+    let file = tokio::fs::File::open(&offered.path).await.map_err(unread)?;
+    crate::tools::jail::opened_in(&root, &file).map_err(OfferError::Denied)?;
+    let now = file.metadata().await.map_err(unread)?;
+    if !now.is_file() {
+        return Err(OfferError::NotAFile(shown));
+    }
+    let mut data = Vec::with_capacity(now.len().min(cap) as usize);
+    file.take(cap + 1).read_to_end(&mut data).await.map_err(unread)?;
+    match data.len() as u64 {
+        read if read > cap => Err(OfferError::TooLarge(now.len().max(read), cap)),
+        _ => Ok(data),
+    }
+}
+
+/// [`read_offer_in`] for the production workspace and the download's limit.
+pub async fn read_offer(offered: &OfferedFile) -> Result<Vec<u8>, OfferError> {
+    read_offer_in(Path::new(WORKSPACE_ROOT), offered, FILE_DOWNLOAD_MAX).await
+}
+
 /// What a tool hands the loop for an offer it made.
 pub fn to_ref_meta(f: &OfferedFile, caption: &str) -> embra_tools_core::FileRefMeta {
     embra_tools_core::FileRefMeta {
@@ -296,6 +327,40 @@ mod tests {
         let f = resolve_offer_in(&root, "uploads/alias.md", FILE_DOWNLOAD_MAX).await.unwrap();
         assert_eq!(f.rel, "uploads/alias.md");
         assert_eq!(f.path, std::fs::canonicalize(root.join("uploads/notes.md")).unwrap());
+    }
+
+    /// Another dispatch changes what stands at a path between the look and
+    /// the read: what is read is what the handle holds, and no more of it
+    /// than the limit.
+    #[tokio::test]
+    async fn an_offers_bytes_are_held_to_the_workspace_and_the_limit_as_they_are_read() {
+        let (tmp, root) = workspace();
+        let read = |f: OfferedFile, cap| {
+            let root = root.clone();
+            async move { read_offer_in(&root, &f, cap).await }
+        };
+        let f = resolve_offer_in(&root, "uploads/notes.md", 8).await.unwrap();
+        assert_eq!(read(f.clone(), 8).await.unwrap(), b"# notes\n");
+
+        // It has grown.
+        std::fs::write(root.join("uploads/notes.md"), "# notes and more\n").unwrap();
+        assert!(matches!(read(f.clone(), 8).await, Err(OfferError::TooLarge(17, 8))));
+
+        // Its directory has become a link that leaves the workspace.
+        let outside = tmp.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("notes.md"), "secret").unwrap();
+        std::fs::rename(root.join("uploads"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("uploads")).unwrap();
+        let refused = read(f.clone(), 8).await.unwrap_err();
+        assert!(matches!(&refused, OfferError::Denied(why) if why.contains("outside") && why.contains("nothing is read")), "{refused}");
+
+        // It is a directory by now, or gone.
+        std::fs::remove_file(root.join("uploads")).unwrap();
+        std::fs::create_dir_all(root.join("uploads/notes.md")).unwrap();
+        assert!(matches!(read(f.clone(), 8).await, Err(OfferError::NotAFile(_))));
+        std::fs::remove_dir(root.join("uploads/notes.md")).unwrap();
+        assert!(matches!(read(f, 8).await, Err(OfferError::NotFound(_))));
     }
 
     #[tokio::test]

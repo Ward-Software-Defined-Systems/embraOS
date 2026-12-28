@@ -235,9 +235,9 @@ pub async fn image_view(
             Err(e) => return Ok(ToolOutput::text(format!("image_view: {} — {}", resolved.display(), e))),
         }
     } else {
-        let bytes = match tokio::fs::read(&resolved).await {
+        let bytes = match crate::tools::jail::read_whole(&resolved, MEDIA_UPLOAD_MAX).await {
             Ok(b) => b,
-            Err(e) => return Ok(ToolOutput::text(format!("image_view: {} — {}", resolved.display(), e))),
+            Err(e) => return Ok(ToolOutput::text(format!("image_view: {e}"))),
         };
         let name = resolved
             .file_name()
@@ -449,18 +449,7 @@ async fn load_reference(store: &MediaStore, spec: &str) -> Result<(String, Vec<u
         store.get(spec).await.map(|(_, b)| b).map_err(|e| e.to_string())?
     } else {
         let resolved = crate::tools::jail::readable(spec).await.map_err(|e| e.to_string())?;
-        let md = tokio::fs::metadata(&resolved)
-            .await
-            .map_err(|e| format!("{}: {e}", resolved.display()))?;
-        if !md.is_file() {
-            return Err(format!("{} is not a file", resolved.display()));
-        }
-        if md.len() as usize > MEDIA_UPLOAD_MAX {
-            return Err(format!("{} is {} bytes; the limit is {}", resolved.display(), md.len(), MEDIA_UPLOAD_MAX));
-        }
-        tokio::fs::read(&resolved)
-            .await
-            .map_err(|e| format!("{}: {e}", resolved.display()))?
+        crate::tools::jail::read_whole(&resolved, MEDIA_UPLOAD_MAX).await?
     };
     let n = ingest::normalize(bytes).await.map_err(|e| e.to_string())?;
     Ok((n.kind.media_type().to_string(), n.bytes))

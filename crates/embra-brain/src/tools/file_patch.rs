@@ -934,9 +934,9 @@ pub(crate) async fn patch_at(target: &Path, edits: Vec<Edit>, dry_run: bool) -> 
         );
     }
 
-    let buffer = match tokio::fs::read(target).await {
+    let buffer = match super::jail::read_whole(target, FILE_PATCH_MAX_TARGET as usize).await {
         Ok(b) => b,
-        Err(e) => return format!("Error: failed to read {display}: {e}\nFile unchanged."),
+        Err(e) => return format!("Error: {e}\nFile unchanged."),
     };
 
     let plan = match plan_patch(&buffer, &edits) {
@@ -1464,6 +1464,20 @@ mod file_patch_tests {
         let after = std::fs::read(&target).unwrap();
         assert_eq!(after.len(), content.len());
         assert_eq!(&after[pos..pos + marker.len()], b"REPLACED-OK!!!");
+    }
+
+    /// A path that leads to a refused place by the time it is opened is not
+    /// read, and so no error or dry run shows what stands there.
+    #[tokio::test]
+    async fn what_is_patched_is_held_to_the_read_rule_by_where_its_handle_leads() {
+        let dir = TempDir::new("moved");
+        let target = dir.0.join("f.md");
+        std::os::unix::fs::symlink("/proc/self/status", &target).unwrap();
+        for looked_for in ["Name:", "no such words"] {
+            let out = patch_at(&target, vec![Edit::simple(looked_for, "x")], true).await;
+            assert!(out.contains("Denied: ") && out.contains("the process tables") && out.ends_with("File unchanged."), "{out}");
+            assert!(!out.contains("Umask"), "{out}");
+        }
     }
 
     #[tokio::test]

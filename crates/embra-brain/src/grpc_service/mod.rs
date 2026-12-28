@@ -754,15 +754,7 @@ impl BrainService for BrainGrpcService {
     async fn get_file(&self, request: Request<GetFileRequest>) -> Result<Response<GetFileResponse>, Status> {
         let path = request.into_inner().path;
         let offered = media::offer::resolve_offer(&path).await.map_err(offer_status)?;
-        let data = tokio::fs::read(&offered.path)
-            .await
-            .map_err(|e| Status::internal(format!("read {}: {e}", offered.path.display())))?;
-        if data.len() as u64 > media::offer::FILE_DOWNLOAD_MAX {
-            // The file grew between the check and the read.
-            return Err(Status::resource_exhausted(
-                media::offer::OfferError::TooLarge(data.len() as u64, media::offer::FILE_DOWNLOAD_MAX).to_string(),
-            ));
-        }
+        let data = media::offer::read_offer(&offered).await.map_err(offer_status)?;
         info!(target: "media", path = %offered.path.display(), bytes = data.len(), "file served for download");
         Ok(Response::new(GetFileResponse {
             file: Some(media::offer::file_ref_frame(&offered, false, "", "")),

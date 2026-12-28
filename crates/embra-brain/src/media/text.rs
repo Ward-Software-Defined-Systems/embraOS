@@ -227,6 +227,9 @@ pub async fn looks_like_an_image(path: &Path) -> bool {
     let Ok(mut f) = tokio::fs::File::open(real).await else {
         return false;
     };
+    if crate::tools::jail::opened(&f).is_err() {
+        return false;
+    }
     let mut head = [0u8; 64];
     let mut filled = 0;
     while filled < head.len() {
@@ -248,9 +251,7 @@ pub async fn read_text_file(path: &Path) -> Result<(TextUpload, String), TextErr
     if md.len() > TEXT_UPLOAD_MAX as u64 {
         return Err(TextError::TooLarge(md.len() as usize, TEXT_UPLOAD_MAX));
     }
-    let bytes = tokio::fs::read(&real)
-        .await
-        .map_err(|e| TextError::Io(format!("{}: {e}", path.display())))?;
+    let bytes = crate::tools::jail::read_whole(&real, TEXT_UPLOAD_MAX).await.map_err(TextError::Io)?;
     classify_text(&bytes)?;
     let text = String::from_utf8(bytes).map_err(|_| TextError::NotText)?;
     let name = path
@@ -286,6 +287,7 @@ pub async fn read_attached_described(path: &Path) -> Result<(TextUpload, String,
     let head = {
         use tokio::io::AsyncReadExt;
         let mut f = tokio::fs::File::open(&real).await.map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::tools::jail::opened(&f)?;
         let mut head = vec![0u8; HEAD_BYTES];
         let mut filled = 0;
         while filled < head.len() {
@@ -303,6 +305,7 @@ pub async fn read_attached_described(path: &Path) -> Result<(TextUpload, String,
     };
     let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("document").to_string();
     let file = std::fs::File::open(&real).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::tools::jail::opened(&file)?;
     let probed = Readers::system().probe(&name, Input::File(&file), kind).await.map_err(|r| r.to_string())?;
     Ok((
         TextUpload { name, path: path.to_path_buf(), bytes: md.len(), media_type: probed.format.media_type().to_string() },

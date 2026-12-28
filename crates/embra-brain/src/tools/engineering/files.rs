@@ -62,8 +62,16 @@ pub async fn file_read(raw_path: &str, offset: u64, limit: usize) -> String {
     let file_path = std::path::Path::new(&path);
 
     if file_path.is_dir() {
-        // List directory contents instead — offset/limit are meaningless here.
-        match tokio::fs::read_dir(&path).await {
+        // List directory contents instead — offset/limit are meaningless
+        // here. It is listed through the handle that was asked.
+        let dir = match tokio::fs::File::open(&path).await {
+            Ok(dir) => dir,
+            Err(e) => return format!("Failed to read directory: {}", e),
+        };
+        if let Err(refused) = super::jail::opened(&dir) {
+            return refused;
+        }
+        match tokio::fs::read_dir(super::jail::through(&dir)).await {
             Ok(mut entries) => {
                 let mut listing = format!("=== Directory: {} ===\n", path);
                 let mut count = 0u32;
@@ -102,8 +110,11 @@ pub async fn file_read(raw_path: &str, offset: u64, limit: usize) -> String {
         Ok(f) => f,
         Err(e) => return format!("Failed to open file: {}", e),
     };
-    // The record of the file that was opened: what is read is what was
-    // checked, whatever the name leads to by now.
+    // The file that was opened, where it leads and what it is: what is read
+    // is what was checked, whatever the name leads to by now.
+    if let Err(refused) = super::jail::opened(&f) {
+        return refused;
+    }
     let reported = match f.metadata().await {
         Ok(m) if m.is_file() => m.len(),
         Ok(m) => return special_file_refusal(&path, &m.file_type()),

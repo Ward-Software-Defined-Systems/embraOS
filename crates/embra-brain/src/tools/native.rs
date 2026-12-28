@@ -203,14 +203,7 @@ fn no_image_file(model: &NativeModel) -> String {
 async fn image_of(path: &str) -> Result<ImageData, String> {
     let resolved = crate::tools::jail::readable(path).await.map_err(|e| format!("images: {e}"))?;
     let shown = resolved.display().to_string();
-    let meta = tokio::fs::metadata(&resolved).await.map_err(|e| format!("images: {shown}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("images: {shown} is not a file"));
-    }
-    if meta.len() as usize > MEDIA_UPLOAD_MAX {
-        return Err(format!("images: {shown} is {} bytes; the limit is {MEDIA_UPLOAD_MAX} bytes", meta.len()));
-    }
-    let bytes = tokio::fs::read(&resolved).await.map_err(|e| format!("images: {shown}: {e}"))?;
+    let bytes = crate::tools::jail::read_whole(&resolved, MEDIA_UPLOAD_MAX).await.map_err(|e| format!("images: {e}"))?;
     let image = crate::media::ingest::normalize(bytes).await.map_err(|e| format!("images: {shown}: {e}"))?;
     Ok(ImageData {
         media_type: image.kind.media_type().to_string(),
