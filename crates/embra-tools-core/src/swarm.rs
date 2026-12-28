@@ -216,7 +216,8 @@ pub enum PeerStanding {
     Found,
     /// Its operator opened it to an invitation.
     Open,
-    /// It was paired with this machine before: no code is asked again.
+    /// It was paired with this machine before: no code is asked here. It
+    /// asks its own operator where it took this machine off its list.
     Known,
     /// It is in an epoch.
     Busy,
@@ -424,9 +425,9 @@ pub enum VerdictWord {
     /// and the record says so. An operator's decline without a judgment is
     /// recorded as this too, whether or not a model was asked.
     Unjudged,
-    /// No judgment was had (the soul could not be asked, its judge gave no
-    /// verdict, or the judgment was stopped): shown while the operator
-    /// decides, and nothing is joined on it.
+    /// No judgment was had (the soul could not be asked, a judge that is no
+    /// native model gave no verdict, or the judgment was stopped): shown
+    /// while the operator decides, and nothing is joined on it.
     NotHad,
     /// The soul was not asked: it was asked about a charter of that machine
     /// before, and this one is put to it on the operator's word. Nothing is

@@ -1391,13 +1391,14 @@ impl Node {
                 }),
                 None => Err("a machine's id is 32 bytes".to_string()),
             },
-            (Control::Note(clearance), None) => {
-                self.lobby.note(clearance, &mut lobby_outs);
-                Ok((String::new(), None))
-            }
+            (Control::Note(note), None) => self.lobby.is_of(&note.charter_sha256).map(|()| {
+                self.lobby.note(note.clearance.unwrap_or_default(), &mut lobby_outs);
+                (String::new(), None)
+            }),
             (Control::Answer(answer), None) => self
                 .lobby
-                .answer(answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs)
+                .is_of(&answer.charter_sha256)
+                .and_then(|()| self.lobby.answer(answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs))
                 .map(|()| (if answer.accept { "This instance accepted the charter." } else { "This instance declined." }.to_string(), None)),
             (Control::Start(_), None) => self.lobby.start(&mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
             (Control::Void(note), None) => self.lobby.void(wall_ms, &note, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
@@ -1921,7 +1922,7 @@ impl Node {
 mod tests {
     use super::*;
     use crate::chain::fake::{self, FakeLeaf, FakeTrust};
-    use crate::proto::{AnswerCharter, Clearance, ExpelMember, FormEpoch, InviteWhom, Verdict as SoulVerdict};
+    use crate::proto::{AnswerCharter, Clearance, ExpelMember, FormEpoch, InviteWhom, NoteOnCharter, Verdict as SoulVerdict};
     use crate::sim::Rng;
 
     const NAMES: [&str; 4] = ["Embra", "Aspen", "Cerulean", "Dorado"];
@@ -2335,6 +2336,23 @@ mod tests {
             done
         }
 
+        /// The SHA-256 of the charter before the machine.
+        fn before(&self, machine: usize) -> Vec<u8> {
+            self.node(machine).lobby.charter().map(|view| view.sha256.to_vec()).unwrap_or_default()
+        }
+
+        /// Its answer to that charter.
+        fn answer(&mut self, machine: usize, accept: bool, clearance: Clearance) -> Result<(String, Option<EntryRef>), String> {
+            let charter_sha256 = self.before(machine);
+            self.control(machine, Control::Answer(AnswerCharter { accept, clearance: Some(clearance), charter_sha256 }))
+        }
+
+        /// What its soul made of it, while its operator decides.
+        fn note(&mut self, machine: usize, clearance: Clearance) -> Result<(String, Option<EntryRef>), String> {
+            let charter_sha256 = self.before(machine);
+            self.control(machine, Control::Note(NoteOnCharter { clearance: Some(clearance), charter_sha256 }))
+        }
+
         fn send(&mut self, machine: usize, kind: &str, to: &[usize], payload: &[u8]) -> Result<EntryRef, String> {
             let (now, wall) = (Time(self.now), self.wall());
             let mut outs = Vec::new();
@@ -2436,7 +2454,7 @@ mod tests {
             }
             let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
             for machine in 0..members {
-                town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+                town.answer(machine, true, allow.clone()).unwrap();
             }
             assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
             town
@@ -2461,14 +2479,14 @@ mod tests {
         let own = |town: &Town, machine: usize| town.snapshot(machine).this.unwrap().judgment.map(|judgment| *judgment);
         assert_eq!(own(&town, 0), None, "the soul is being asked");
         let not_had = Clearance { verdict: SoulVerdict::NotHad as i32, rationale: "the provider did not answer".into(), ..Clearance::default() };
-        town.control(0, Control::Note(not_had.clone())).unwrap();
+        town.note(0, not_had.clone()).unwrap();
         assert_eq!(own(&town, 0), Some(not_had.clone()));
-        assert!(town.control(0, Control::Answer(AnswerCharter { accept: true, clearance: Some(not_had) })).is_err(), "nothing is accepted on a judgment that could not be had");
+        assert!(town.answer(0, true, not_had).is_err(), "nothing is accepted on a judgment that could not be had");
         let unjudged = Clearance { verdict: SoulVerdict::Unjudged as i32, ..Clearance::default() };
-        town.control(0, Control::Note(unjudged.clone())).unwrap();
+        town.note(0, unjudged.clone()).unwrap();
         assert_eq!(own(&town, 0), Some(unjudged.clone()), "the note while its operator decides");
-        town.control(0, Control::Answer(AnswerCharter { accept: true, clearance: Some(unjudged.clone()) })).unwrap();
-        town.control(0, Control::Note(Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() })).unwrap();
+        town.answer(0, true, unjudged.clone()).unwrap();
+        town.note(0, Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() }).unwrap();
         assert_eq!(own(&town, 0), Some(unjudged), "the judgment its acceptance carries, which a later note does not move");
         assert_eq!(own(&town, 1), None);
 
@@ -2482,8 +2500,51 @@ mod tests {
         town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
         town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
-        town.control(0, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+        town.answer(0, true, allow.clone()).unwrap();
         assert_eq!(own(&town, 0), Some(allow));
+    }
+
+    /// An answer and a note are of the charter they name. The brain read
+    /// one, and until its word is here that invitation can have been taken
+    /// back and another machine's have come in its place. The word was
+    /// taken as one on whatever charter was there: a refusal of the first
+    /// declined the second, and a joining typed for the first joined the
+    /// second with the first one's judgment.
+    #[test]
+    fn an_answer_and_a_note_are_of_the_charter_they_name() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        let invited_by = |town: &mut Town, from: usize| {
+            town.control(1, Control::Open(true)).unwrap();
+            let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+            town.control(from, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+            let (leader, invited) = (town.node(from).me().0.to_vec(), town.node(1).me().0.to_vec());
+            town.control(from, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+            town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+            town.before(1)
+        };
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        let answer = |accept: bool, of: &[u8]| Control::Answer(AnswerCharter { accept, clearance: Some(allow.clone()), charter_sha256: of.to_vec() });
+        let note = |of: &[u8]| Control::Note(NoteOnCharter { clearance: Some(allow.clone()), charter_sha256: of.to_vec() });
+
+        let first = invited_by(&mut town, 0);
+        town.control(0, Control::Void(String::new())).unwrap();
+        for control in [answer(true, &first), answer(false, &first), note(&first)] {
+            assert_eq!(town.control(1, control).unwrap_err(), "no charter is before this instance");
+        }
+        let second = invited_by(&mut town, 2);
+        assert!(first.len() == 32 && second.len() == 32 && first != second);
+        for control in [answer(true, &first), answer(false, &first), note(&first), answer(true, &[])] {
+            assert_eq!(town.control(1, control).unwrap_err(), "another charter is before this instance now");
+        }
+        let row = |town: &Town, machine: usize| town.snapshot(machine).invitations[0].clone();
+        assert_eq!((row(&town, 1).standing(), row(&town, 1).clearance), (InviteStanding::Proposed, None), "the second waits for its answer, and no judgment is shown of it");
+        assert_eq!(row(&town, 2).standing(), InviteStanding::Proposed);
+
+        town.control(1, note(&second)).unwrap();
+        assert_eq!(row(&town, 1).clearance, Some(allow.clone()));
+        town.control(1, answer(true, &second)).unwrap();
+        assert_eq!(row(&town, 2).standing(), InviteStanding::Accepted);
     }
 
     /// While its brain forms an epoch and drafts its frame, the service
@@ -2982,7 +3043,7 @@ mod tests {
         }
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
         for machine in 0..3 {
-            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, true, allow.clone()).unwrap();
         }
         assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
         town.run(5_000);
@@ -3013,7 +3074,7 @@ mod tests {
         }
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
         for (machine, accept) in [(0, true), (1, true), (2, true), (3, false)] {
-            town.control(machine, Control::Answer(AnswerCharter { accept, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, accept, allow.clone()).unwrap();
         }
         assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
         town.run(5_000);
@@ -3042,7 +3103,7 @@ mod tests {
         }
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
         for (machine, accept) in [(0, true), (1, true), (2, false)] {
-            town.control(machine, Control::Answer(AnswerCharter { accept, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, accept, allow.clone()).unwrap();
         }
         assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
         town.run(2_000);
@@ -3503,7 +3564,7 @@ mod tests {
         }
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
         for machine in 0..3 {
-            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, true, allow.clone()).unwrap();
         }
         // The third machine accepted and stops before the epoch begins; then the inviter goes away.
         town.stop(2);
@@ -3541,7 +3602,7 @@ mod tests {
         }
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
         for machine in 0..3 {
-            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, true, allow.clone()).unwrap();
         }
         // The third machine accepted and stops before the epoch begins; its leader's operator then removes it.
         town.stop(2);
@@ -3871,7 +3932,7 @@ mod tests {
         let rows = town.snapshot(1).invitations;
         assert_eq!((rows.len(), InviteStanding::try_from(rows[0].standing)), (1, Ok(InviteStanding::Proposed)));
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
-        town.control(1, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow) })).unwrap();
+        town.answer(1, true, allow).unwrap();
     }
 
     /// The node says each epoch it put away to its lobby: what the store
@@ -4024,7 +4085,7 @@ mod tests {
         assert_eq!((town.node(1).machine.instance.as_str(), &town.node(1).machine.soul_sha256), ("Aspen-2", &vec![42; 32]), "it answers under the name it was invited by");
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
         for machine in 0..2 {
-            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, true, allow.clone()).unwrap();
         }
         town.control(0, Control::Start(true)).unwrap();
         town.run(4_000);
@@ -4138,7 +4199,7 @@ mod tests {
         town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader.clone(), same: true })).unwrap();
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
         for machine in 0..2 {
-            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, true, allow.clone()).unwrap();
         }
         town.control(0, Control::Start(true)).unwrap();
         town.run(4_000);
@@ -4484,7 +4545,7 @@ mod tests {
         town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
         let allow = Clearance { verdict: SoulVerdict::Allow as i32, ..Clearance::default() };
         for machine in 0..2 {
-            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()) })).unwrap();
+            town.answer(machine, true, allow.clone()).unwrap();
         }
         // The invited machine's service stops before the inviter starts.
         assert!(town.disks[1].pending.is_some());

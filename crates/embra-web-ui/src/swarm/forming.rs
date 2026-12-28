@@ -167,7 +167,7 @@ pub fn Forming() -> impl IntoView {
                 {move || epoch.with(Option::is_some).then(|| view! {
                     <section class="sw-card">
                         <h2>"This instance's soul and the charter"</h2>
-                        <p>{move || leader_judgment_line(judgment.get().as_ref())}</p>
+                        <p>{move || leader_judgment_line(&can.get(), judgment.get().as_ref())}</p>
                         {move || judgment.get().as_ref().map(|verdict| verdict_block(verdict, false))}
                         <div class="sw-acts">
                             {move || accept_controls(&can.get(), judgment.get().as_ref(), true).into_iter().map(|control| { let row = control.label; view! { <Act control=control row=row /> } }).collect_view()}

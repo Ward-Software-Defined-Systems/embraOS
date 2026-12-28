@@ -237,6 +237,16 @@ struct Inner {
     shown: Shown,
 }
 
+impl Inner {
+    /// What the service says of what this instance is in and what is before
+    /// it. `None` while it says nothing: its stream is down, or it is
+    /// starting. A service that starts holds what its store does, and says
+    /// so once its node is up.
+    fn said(&self) -> Option<&View> {
+        self.view.as_ref().filter(|view| view.phase != wire::Phase::Starting)
+    }
+}
+
 /// What the blocks of the swarm turns saved in one session of an epoch in
 /// this start of the brain show the model already: the version of the frame
 /// the last of them showed, and the messages they listed or carried. A block
@@ -431,10 +441,11 @@ impl Hub {
         }
         // A judgment is of the charter that is before this instance: once
         // the service says none is, there is nothing to judge or to answer.
-        // A stream that is down says nothing of it, and what came of asking
-        // the soul meanwhile is kept: it can have taken a native model
-        // minutes, and the service is told once it is back.
-        if inner.view.as_ref().is_some_and(|view| !matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited)) {
+        // A stream that is down says nothing of it, and neither does a
+        // service that is starting. What came of asking the soul meanwhile
+        // is kept then: it can have taken a native model minutes, and the
+        // service is told once it is back.
+        if inner.said().is_some_and(|view| !matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited)) {
             inner.to_judge = None;
             inner.clearance = None;
         }
@@ -750,6 +761,12 @@ impl Hub {
         self.lock().view.as_ref().map(read)
     }
 
+    /// Whether the service says nothing of what is before this instance
+    /// ([`Inner::said`]).
+    pub(crate) fn is_silent(&self) -> bool {
+        self.lock().said().is_none()
+    }
+
     pub(crate) fn link(&self) -> Option<Arc<dyn Link>> {
         self.lock().link.clone()
     }
@@ -1021,7 +1038,7 @@ impl Hub {
     // ----- the charter before this instance
 
     /// A charter is before this instance's soul, by the service's word: it
-    /// is judged next. What was made of another charter goes.
+    /// is taken up next. What was made of another charter goes.
     pub(crate) fn judge(&self, before: wire::CharterBefore) {
         let sha256 = sha256_of(&before.charter);
         let mut inner = self.lock();
@@ -1058,29 +1075,32 @@ impl Hub {
     }
 
     /// The charter to judge, taken by whoever judges it. None while the
-    /// service's stream is down: what is before this instance is its word.
+    /// service says nothing: what is before this instance is its word.
     pub(crate) fn take_to_judge(&self) -> Option<ToJudge> {
         let mut inner = self.lock();
-        inner.view.as_ref()?;
+        inner.said()?;
         inner.to_judge.take()
     }
 
-    /// A charter that was taken and not judged, since the stream went down
-    /// first: it is taken again once that is back. One that came meanwhile
-    /// goes before it.
+    /// A charter that was taken and not judged, since the service said
+    /// nothing any more: it is taken again once that does. The same charter
+    /// asked for since takes over the operator's word it was asked on;
+    /// another one that came since takes its place.
     pub(crate) fn put_back(&self, asked: ToJudge) {
         let mut inner = self.lock();
-        if inner.to_judge.is_none() {
-            inner.to_judge = Some(asked);
+        match &mut inner.to_judge {
+            Some(since) => since.on_a_word |= asked.on_a_word && since.before.charter == asked.before.charter,
+            None => inner.to_judge = Some(asked),
         }
     }
 
     /// Whether `charter` is before this instance and waits for its answer,
     /// by the service's word: it lists `accept` among what the operator may
     /// do until the charter is answered. `None` while the service says
-    /// nothing: its stream is down.
+    /// nothing: its stream is down, or it is starting.
     pub(crate) fn is_before(&self, charter: &[u8]) -> Option<bool> {
-        self.with_view(|view| view.charter == charter && matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited) && view.can.iter().any(|can| can == "accept"))
+        let inner = self.lock();
+        inner.said().map(|view| view.charter == charter && matches!(view.phase, wire::Phase::Forming | wire::Phase::Invited) && view.can.iter().any(|can| can == "accept"))
     }
 
     /// Whether the page shows something of what this instance's soul made
@@ -1091,8 +1111,9 @@ impl Hub {
     }
 
     /// Resolves once the service says that `charter` waits for no answer
-    /// here any more: it left, or was answered. A stream that is down says
-    /// nothing of it, and does not resolve this.
+    /// here any more: it left, or was answered. A stream that is down, or a
+    /// service that is starting, says nothing of it and does not resolve
+    /// this.
     pub(crate) async fn no_longer_before(&self, charter: &[u8]) {
         loop {
             let stirred = self.stirred();
@@ -2046,13 +2067,12 @@ mod tests {
     /// away), neither the question nor the answer is kept.
     #[test]
     fn the_hub_drops_a_judgment_with_the_charter_it_was_of() {
-        use sha2::Digest as _;
         let hub = Hub::new();
         hub.up(FakeLink::new(1));
         let invited = |seq: u64, phase: wire::Phase| wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq, phase: phase as i32, ..Default::default() })) };
         hub.told(invited(1, wire::Phase::Invited));
         let before = |charter: &[u8]| wire::CharterBefore { charter: charter.to_vec(), member: 1, leads: false };
-        let sha = |charter: &[u8]| hex::encode(sha2::Sha256::digest(charter));
+        let sha = sha256_of;
         let none = || Checked::NoVerdict { judge: "Native · m".into(), why: "x".into() };
 
         let by_the_service = |charter: &[u8]| Some(ToJudge { before: before(charter), on_a_word: false });
@@ -2080,11 +2100,27 @@ mod tests {
         hub.up(FakeLink::new(1));
         hub.told(invited(1, wire::Phase::Invited));
         assert_eq!((hub.take_to_judge(), hub.clearance(&sha(b"two"))), (by_the_service(b"two"), Some(Checked::Failed("x".into()))));
+        // Nor does a service that is starting: it holds the charter still, and says so once its node is up.
+        hub.judge(before(b"two"));
+        hub.told(invited(2, wire::Phase::Starting));
+        assert_eq!((hub.take_to_judge(), hub.clearance(&sha(b"two"))), (None, Some(Checked::Failed("x".into()))));
+        assert_eq!(hub.is_before(b"two"), None, "it says nothing of what is before this instance");
+        hub.told(invited(3, wire::Phase::Invited));
+        assert_eq!((hub.take_to_judge(), hub.clearance(&sha(b"two"))), (by_the_service(b"two"), Some(Checked::Failed("x".into()))));
         // The operator's word on a charter holds until it is asked about, whatever the service says of it meanwhile.
+        let on_a_word = |charter: &[u8]| Some(ToJudge { before: before(charter), on_a_word: true });
         hub.ask_again(before(b"two"));
         hub.judge(before(b"two"));
-        assert_eq!(hub.take_to_judge(), Some(ToJudge { before: before(b"two"), on_a_word: true }));
-        for (seq, phase) in [(3, wire::Phase::Idle), (4, wire::Phase::Running), (5, wire::Phase::Ended)] {
+        assert_eq!(hub.take_to_judge(), on_a_word(b"two"));
+        // One that was taken and is put back takes its word with it, though the service asked for the charter since.
+        hub.judge(before(b"two"));
+        hub.put_back(on_a_word(b"two").unwrap());
+        assert_eq!(hub.take_to_judge(), on_a_word(b"two"));
+        // Where another charter came since, the one put back is gone, and its word with it.
+        hub.judge(before(b"three"));
+        hub.put_back(on_a_word(b"two").unwrap());
+        assert_eq!(hub.take_to_judge(), by_the_service(b"three"));
+        for (seq, phase) in [(4, wire::Phase::Idle), (5, wire::Phase::Running), (6, wire::Phase::Ended)] {
             hub.set_clearance(sha(b"two"), none());
             hub.judge(before(b"two"));
             hub.told(invited(seq, phase));

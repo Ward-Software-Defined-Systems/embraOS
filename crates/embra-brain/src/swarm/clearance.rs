@@ -204,7 +204,7 @@ pub(crate) fn on_the_operators_word(checked: &Checked, how: Accept) -> Result<()
         }
         (Checked::NoVerdict { .. }, Accept::Unjudged) => Ok(()),
         (Checked::NoVerdict { judge, why }, Accept::Judged | Accept::Confirm) => Err(format!("{} ({}). It is asked again now. {ON_YOUR_WORD_ALONE}", gave_none(judge), shown(why, 400))),
-        (Checked::Failed(why), _) => Err(format!("This instance's soul could not be asked about the charter ({}), and nothing is joined without its judgment. It is asked again now.", shown(why, 400))),
+        (Checked::Failed(why), _) => Err(format!("This instance's soul gave no judgment of the charter ({}), and nothing is joined without one. It is asked again now.", shown(why, 400))),
     }
 }
 
@@ -275,7 +275,7 @@ pub(crate) fn said(checked: &Checked, before: Option<&Checked>, charter: &Charte
     let of = charter_named(charter, leads);
     if let (Checked::Failed(why), Some(Checked::NoVerdict { judge, .. })) = (checked, before) {
         return format!(
-            "This instance's soul could not be asked again about {of}: {} {} was asked before and gave no usable verdict: /swarm accept asks once more, and /swarm accept unjudged still accepts the charter on your word alone.",
+            "This time this instance's soul gave no judgment of {of}: {} {} was asked before and gave no usable verdict: /swarm accept asks once more, and /swarm accept unjudged still accepts the charter on your word alone.",
             super::act::sentence(&shown(why, 400)),
             shown(judge, 80)
         );
@@ -295,7 +295,7 @@ pub(crate) fn said(checked: &Checked, before: Option<&Checked>, charter: &Charte
             }
         }
         Checked::NoVerdict { judge, why } => format!("{} on {of}: {} /swarm accept asks it again. {ON_YOUR_WORD_ALONE}", gave_none(judge), super::act::sentence(&shown(why, 400))),
-        Checked::Failed(why) => format!("This instance's soul could not be asked about {of}: {} Nothing is joined without its judgment; /swarm accept asks it again.", super::act::sentence(&shown(why, 400))),
+        Checked::Failed(why) => format!("This instance's soul gave no judgment of {of}: {} Nothing is joined without one; /swarm accept asks it again.", super::act::sentence(&shown(why, 400))),
     }
 }
 
@@ -387,7 +387,7 @@ mod tests {
         for how in [Accept::Judged, Accept::Confirm, Accept::Unjudged] {
             let refused = on_the_operators_word(&judged(Verdict::Refuse), how).unwrap_err();
             assert!(refused.contains("not the operator's to waive"), "{refused}");
-            assert!(on_the_operators_word(&Checked::Failed("the provider did not answer".into()), how).unwrap_err().contains("nothing is joined without its judgment"));
+            assert!(on_the_operators_word(&Checked::Failed("the provider did not answer".into()), how).unwrap_err().contains("nothing is joined without one"));
         }
         for leads in [true, false] {
             assert_eq!(by_itself(&judged(Verdict::Refuse), leads), ByItself::Decline);

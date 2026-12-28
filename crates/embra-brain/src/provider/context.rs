@@ -362,9 +362,10 @@ fn window_of(model: &str, probe: Option<&ProviderProbe>) -> Option<u64> {
 }
 
 /// What a session's record is given of the turn that is being saved, which
-/// `model` led and which began at `began`: the last request it read of the
-/// session in it. `None` where it made no count in that turn: a model that
-/// leads again, and whose call failed, does not put its count of an earlier
+/// `model` led and whose run began at `began` (a continued turn's own
+/// beginning, not the cut one's): the last request it read of the session
+/// in that run. `None` where it made no count in it: a model that leads
+/// again, and whose call failed, does not put its count of an earlier
 /// turn over another model's later one. A local server says the count after
 /// the reply, so whoever saves the turn asks for it as late as it can.
 pub fn last_request(session: &str, model: &str, began: DateTime<Utc>) -> Option<LastRequest> {

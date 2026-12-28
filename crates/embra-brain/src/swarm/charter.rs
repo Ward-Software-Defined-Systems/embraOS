@@ -6,9 +6,9 @@
 //! sign; the brain reads what a judge and an operator are shown, and never
 //! changes or re-encodes it. Everything in it is another instance's text.
 
-use embra_common::proto::swarm::{Charter, Frame};
+use embra_common::proto::swarm::control_request::Control;
+use embra_common::proto::swarm::{self as wire, Charter, Frame};
 use prost::Message as _;
-use sha2::{Digest, Sha256};
 
 use super::texts::{shown, whole};
 use super::{epoch_id, frame, Role};
@@ -18,7 +18,7 @@ use super::{epoch_id, frame, Role};
 pub(crate) struct CharterView {
     /// The epoch's id as it is shown.
     pub epoch: String,
-    /// The SHA-256 of the charter's bytes, in hex: what a clearance is of.
+    /// The charter's hash, in hex: what a clearance is of.
     pub sha256: String,
     pub name: String,
     pub goal: String,
@@ -80,6 +80,10 @@ impl CharterView {
         &self.machines[self.leader() as usize]
     }
 
+    fn sha256_bytes(&self) -> Vec<u8> {
+        hex::decode(&self.sha256).unwrap_or_default()
+    }
+
     pub(crate) fn name_of(&self, member: u32) -> &str {
         self.members.get(member as usize).map_or("?", String::as_str)
     }
@@ -89,19 +93,34 @@ impl CharterView {
     }
 }
 
-/// The SHA-256 of a charter's bytes, in hex: what a judgment is kept under.
+/// A charter's hash, in hex: what a judgment is kept under. It is the one
+/// every member's answer signs and the epoch's ledger records, so that one
+/// charter has one hash wherever it is read.
 pub(crate) fn sha256_of(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(embra_swarm::charter::charter_hash(bytes))
+}
+
+/// This instance's answer to a charter, as the service is asked to give it.
+/// It names the charter, and the service gives it to no other: the one
+/// that is before this instance can have changed since the brain read it.
+pub(crate) fn answer(charter: &CharterView, accept: bool, record: wire::Clearance) -> Control {
+    Control::Answer(wire::AnswerCharter { accept, clearance: Some(record), charter_sha256: charter.sha256_bytes() })
+}
+
+/// What the page and `/swarm` show of a charter's judgment while the
+/// operator decides. It names its charter as an answer does.
+pub(crate) fn note(charter: &CharterView, clearance: wire::Clearance) -> Control {
+    Control::Note(wire::NoteOnCharter { clearance: Some(clearance), charter_sha256: charter.sha256_bytes() })
 }
 
 /// The charter `bytes` hold, as it is before the machine whose id is
 /// `machine` (the SHA-256 of its CA's public key): which member of it this
 /// machine is, and whether it leads the first term. `None`: the bytes are
 /// no charter, or name no such machine.
-pub(crate) fn before(bytes: &[u8], machine: &[u8]) -> Option<embra_common::proto::swarm::CharterBefore> {
+pub(crate) fn before(bytes: &[u8], machine: &[u8]) -> Option<wire::CharterBefore> {
     let charter = Charter::decode(bytes).ok()?;
     let member = charter.members.iter().position(|member| !machine.is_empty() && member.ca_key_sha256 == machine)? as u32;
-    Some(embra_common::proto::swarm::CharterBefore { charter: bytes.to_vec(), member, leads: charter.order.first() == Some(&member) })
+    Some(wire::CharterBefore { charter: bytes.to_vec(), member, leads: charter.order.first() == Some(&member) })
 }
 
 /// What the judge of a charter is shown beside this instance's soul: the
@@ -216,7 +235,7 @@ mod tests {
         let bytes = charter().encode_to_vec();
         let view = CharterView::read(&bytes).unwrap();
         assert_eq!((view.epoch.as_str(), view.name.as_str(), view.bound), ("3f9a1c2e77b0", "survey", 20));
-        assert_eq!(view.sha256, hex::encode(Sha256::digest(&bytes)));
+        assert_eq!(view.sha256, hex::encode(embra_swarm::charter::charter_hash(&bytes)), "the hash the members' answers sign");
         assert_eq!(view.sha256.len(), 64);
         assert_eq!((view.leader(), view.name_of(0), view.name_of(2), view.name_of(9)), (0, "atlas", "cirrus", "?"));
         assert_eq!((view.role_of(0), view.role_of(1)), (Role::Leader, Role::Member));

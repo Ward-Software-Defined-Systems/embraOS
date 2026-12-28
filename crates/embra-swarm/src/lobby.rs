@@ -134,7 +134,8 @@ fn rank(place: &Endpoint) -> u8 {
     }
 }
 
-/// A machine this one was paired with before: no code is asked again.
+/// A machine this one was paired with before: its operator is asked for no
+/// code again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Known {
     pub name: String,
@@ -511,7 +512,7 @@ fn clearance_of(acceptance: &Acceptance) -> Option<Clearance> {
 const DECLINE_WORDS_MAX: usize = 1024;
 
 /// Whether an answer may be sealed with a clearance: one of the four
-/// verdicts a machine answers on. A note that the soul could not be asked
+/// verdicts a machine answers on. A note that no judgment was had
 /// (`NotHad`) is none: it is what the page shows while the operator
 /// decides, its reason is not the soul's, and it can be words that are not
 /// the OS's either (a model server's error, part of a reply that was no
@@ -572,6 +573,11 @@ pub struct Lobby {
     links: BTreeMap<LinkId, Candidate>,
     draft: Option<Draft>,
     invited: Option<Invited>,
+    /// The last answer that declined an invitation: the machine that sent
+    /// it, the invitation's id and the answer. Nothing says that an answer
+    /// arrived, so it is given again when that machine calls for that
+    /// invitation again: it still waits for one.
+    declined: Option<(KeyFp, Vec<u8>, Acceptance)>,
     next_token: u64,
     /// The epochs this machine held before and put away, by their ids: a
     /// charter that names one of them is refused ([`Self::held_before`]).
@@ -611,6 +617,7 @@ impl Lobby {
             links: BTreeMap::new(),
             draft: None,
             invited: None,
+            declined: None,
             next_token: 1,
             put_away: BTreeSet::new(),
         })
@@ -691,6 +698,17 @@ impl Lobby {
     /// The charter that is proposed, when one is.
     pub fn charter(&self) -> Option<&CharterView> {
         self.draft.as_ref().and_then(|draft| draft.charter.as_ref()).or_else(|| self.invited.as_ref().and_then(|invited| invited.charter.as_ref()))
+    }
+
+    /// Whether the charter before this instance is the one of that hash
+    /// ([`crate::charter::charter_hash`]): the error says why nothing is
+    /// answered or noted on another.
+    pub fn is_of(&self, charter_sha256: &[u8]) -> Result<(), String> {
+        match self.charter() {
+            None => Err("no charter is before this instance".to_string()),
+            Some(view) if view.sha256.as_slice() != charter_sha256 => Err("another charter is before this instance now".to_string()),
+            Some(_) => Ok(()),
+        }
     }
 
     /// Whether this instance answered the charter before it.
@@ -826,7 +844,8 @@ impl Lobby {
     /// Where this instance forms an epoch: its own soul's judgment of the
     /// charter, the note while its operator decides, then the one its
     /// acceptance carries. None before the first judgment and where it forms
-    /// nothing; a clearance without a verdict while the soul is asked again.
+    /// nothing, and after a restart of the service until the brain says it
+    /// again; a clearance without a verdict while the soul is asked again.
     pub fn judgment(&self) -> Option<Clearance> {
         self.draft.as_ref().and_then(|draft| draft.judgment.clone())
     }
@@ -844,11 +863,11 @@ impl Lobby {
             return Err("this instance answered the charter already".to_string());
         }
         // What is sealed here the inviting machine reads, and every member
-        // once the epoch begins. A note that the soul could not be asked is
-        // this machine's own, for its page: no answer is sealed with it,
+        // once the epoch begins. A note that no judgment was had is this
+        // machine's own, for its page: no answer is sealed with it,
         // nor with a clearance that holds no verdict, whoever hands it over.
         if !is_a_judgment(&clearance) {
-            return Err("no judgment of the charter was handed over (a note that this instance's soul could not be asked is none): nothing is answered with it".to_string());
+            return Err("no judgment of the charter was handed over (a note that none was had is not one): nothing is answered with it".to_string());
         }
         let voucher = self.leaf.sign(&voucher_message(&view.epoch, self.start, &self.bus_public_key));
         let key = KeyRecord {
@@ -878,11 +897,13 @@ impl Lobby {
             invited.inviter.clearance = Some(clearance);
             invited.inviter.standing = if accept { Standing::Accepted } else { Standing::Declined };
             if let Some(link) = invited.inviter.link {
-                out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Acceptance(acceptance)) });
+                out.push(LobbyOut::LinkSend { link, frame: frame_of(link_frame::Frame::Acceptance(acceptance.clone())) });
             }
             out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
             if !accept {
-                // The inviter is told; nothing more is kept of it here.
+                // The inviter is told, now or when it calls again; nothing
+                // more is kept of it here.
+                self.declined = invited.inviter.fp.map(|fp| (fp, invited.inviter.invite_id.clone(), acceptance));
                 if let Some(link) = invited.inviter.link {
                     out.push(LobbyOut::LinkClose { link, reason: "declined".to_string() });
                     self.links.remove(&link);
@@ -1319,7 +1340,16 @@ impl Lobby {
             return;
         }
 
-        // An invitation.
+        // An invitation; one that was declined here is answered again.
+        if let Some((_, _, answer)) = self.declined.as_ref().filter(|(machine, invite_id, _)| *machine == fp && *invite_id == hello.invite_id) {
+            let answer = frame_of(link_frame::Frame::Acceptance(answer.clone()));
+            let reply = self.hello(&hello.invite_id, "", false);
+            out.push(LobbyOut::LinkSend { link, frame: reply });
+            out.push(LobbyOut::LinkSend { link, frame: answer });
+            out.push(LobbyOut::LinkClose { link, reason: "declined".to_string() });
+            self.links.remove(&link);
+            return;
+        }
         if self.draft.is_some() {
             bye(link, "this instance forms an epoch of its own", out);
             self.links.remove(&link);
@@ -1783,7 +1813,7 @@ mod tests {
         assert_eq!(declined(None, &long).rationale, format!("Its operator declined: {}….", "x".repeat(DECLINE_WORDS_MAX)), "a cut is marked");
     }
 
-    /// A note that the soul could not be asked, or was not, is the page's,
+    /// A note that no judgment was had, or none was asked for, is the page's,
     /// for while the operator decides. Its reason is not the soul's, and can be words
     /// that are not the OS's either: a model server's error, part of a
     /// reply that was no verdict. An operator's decline was sealed with it,
@@ -1834,7 +1864,7 @@ mod tests {
                         let before = outs.len();
                         (lobby.answer(accept, handed.clone(), outs), outs.len() - before)
                     });
-                    assert!(refused.unwrap_err().contains("could not be asked"), "machine {machine}, verdict {}, accept {accept}", handed.verdict);
+                    assert!(refused.unwrap_err().starts_with("no judgment of the charter was handed over"), "machine {machine}, verdict {}, accept {accept}", handed.verdict);
                     assert_eq!(sent, 0, "nothing was written for a link or the page: machine {machine}, verdict {}, accept {accept}", handed.verdict);
                 }
             }
@@ -2812,6 +2842,42 @@ mod tests {
         assert!(room.sealed[2].is_none());
         let why = format!("the sealed charter it sent does not hold: {}", crate::charter::NOT_THE_SET);
         assert!(room.events[2].iter().any(|event| matches!(event, LobbyEvent::Dropped(said) if *said == why)), "{:?}", room.events[2].last());
+    }
+
+    /// A decline that does not arrive (the link went down while the soul
+    /// judged, the service started again, or the inviter was away as it was
+    /// sent) is given when the inviter calls again. The invitation was
+    /// dropped with the answer, so that call began another one here, whose
+    /// charter was handed to nobody, and the inviter's operator read
+    /// minutes later that the code was not compared in time (a review of
+    /// 2026-12-27).
+    #[test]
+    fn a_decline_that_did_not_arrive_is_given_when_the_inviter_calls_again() {
+        let refused = Clearance { verdict: Verdict::Refuse as i32, rationale: "The goal hands over what I keep.".into(), ..allow() };
+        // With no link to send it on, and on one whose other end is gone.
+        for cut in [true, false] {
+            let mut room = Room::new(3);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            room.form(&[1]).unwrap();
+            room.confirm_both(0, 1);
+            if cut {
+                room.cut(1);
+            }
+            room.down[0] = true;
+            room.with(1, |lobby, _, _, outs| lobby.answer(false, refused.clone(), outs)).unwrap();
+            assert_eq!((room.lobbies[1].phase(), room.row(0, 1).standing), (LobbyPhase::Idle, Standing::Proposed), "the answer did not arrive");
+            let told = room.events[1].len();
+            room.down[0] = false;
+            room.run(RECALL_EVERY_MS + 200);
+            let row = room.row(0, 1);
+            assert_eq!((row.standing, row.clearance), (Standing::Declined, Some(refused.clone())), "{cut}");
+            assert_eq!((room.lobbies[1].phase(), room.events[1].len()), (LobbyPhase::Idle, told), "it is no invitation anew: {cut}");
+            assert!(room.links.is_empty(), "{cut}");
+            // Another epoch of the same machine is another invitation.
+            room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
+            room.form(&[1]).unwrap();
+            assert_eq!(room.lobbies[1].phase(), LobbyPhase::Invited, "{cut}");
+        }
     }
 
     /// A machine that accepted and did not get the sealed charter (its

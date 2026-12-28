@@ -47,7 +47,8 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
 /// How a charter is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accept {
-    /// Ask the soul, and join when it allows.
+    /// Join what the soul allowed; where no judgment is in, have the soul
+    /// asked.
     Judged,
     /// Join after the soul was unsure: the operator's word.
     Confirm,
@@ -491,7 +492,8 @@ pub(crate) enum Step {
     Order(Vec<String>),
     /// An epoch is formed here: the machines named are called.
     Form { name: String, goal: String, bound: u32 },
-    /// The charter before this instance is answered: the soul first.
+    /// The charter before this instance is answered, on what its soul made
+    /// of it.
     Accept(Accept),
     /// The swarm service is asked, and its sentence is the answer.
     Ask(Control),

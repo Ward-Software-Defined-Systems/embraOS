@@ -498,8 +498,9 @@ mod tests {
             machines[0].control(Control::Confirm(ConfirmCode { peer: row.peer.clone(), same: true })).await.unwrap();
         }
         for machine in machines.iter_mut() {
-            machine.until("the charter is before its soul", |s| s.can.iter().any(|can| can == "accept")).await;
-            machine.control(Control::Answer(AnswerCharter { accept: true, clearance: Some(allow()) })).await.unwrap();
+            let before = machine.until("the charter is before its soul", |s| s.can.iter().any(|can| can == "accept")).await;
+            let charter_sha256 = embra_swarm::charter::charter_hash(&before.charter).to_vec();
+            machine.control(Control::Answer(AnswerCharter { accept: true, clearance: Some(allow()), charter_sha256 })).await.unwrap();
         }
         machines[0].until("every machine accepted", |s| s.can.iter().any(|can| can == "start")).await;
         assert_eq!(machines[0].control(Control::Start(true)).await.unwrap(), "The epoch began.");

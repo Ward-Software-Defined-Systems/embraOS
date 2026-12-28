@@ -178,7 +178,8 @@ enum Verdict {
   VERDICT_REFUSE = 3;
   VERDICT_UNJUDGED = 4;         // no model judged: a native one was asked and gave no usable verdict, and the charter is joined on the
                                 // operator's word; or its operator declined with no judgment in, whether or not a model was asked
-  VERDICT_NOT_HAD = 5;          // the soul could not be asked: a note while the operator decides; nothing is joined on it
+  VERDICT_NOT_HAD = 5;          // no judgment was had: the soul could not be asked, its judge gave no verdict, or the judgment was
+                                // stopped; a note while the operator decides, and nothing is joined on it
   VERDICT_NOT_ASKED = 6;        // the soul was not asked: it was asked about a charter of that machine before, and this one waits for the
                                 // operator's word; a note, and nothing is joined on it
 }
@@ -888,9 +889,19 @@ message ConfirmCode {
   bool same = 2;
 }
 
+// An answer and a note name the charter they are of, by the hash its answers
+// sign (AcceptanceBody). The one before this instance can have been taken
+// back, and another come in its place, since the brain read of it: none but
+// the one that was named is answered or noted on.
 message AnswerCharter {
   bool accept = 1;
   Clearance clearance = 2;
+  bytes charter_sha256 = 3;
+}
+
+message NoteOnCharter {
+  Clearance clearance = 1;
+  bytes charter_sha256 = 2;
 }
 
 message ExpelMember {
@@ -908,7 +919,7 @@ message ControlRequest {
     bool open = 1;              // open this instance to an invitation
     FormEpoch form = 2;
     ConfirmCode confirm = 3;
-    Clearance note = 4;         // the soul's judgment, shown while the operator decides
+    NoteOnCharter note = 4;     // the soul's judgment, shown while the operator decides
     AnswerCharter answer = 5;
     bool start = 6;
     string void = 7;            // end what is formed, or the epoch: the note

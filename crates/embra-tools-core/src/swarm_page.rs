@@ -341,16 +341,22 @@ pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
 }
 
 /// What the page of the instance that forms an epoch says of its own
-/// soul's judgment of the charter it forms.
-pub fn leader_judgment_line(verdict: Option<&VerdictView>) -> &'static str {
+/// soul's judgment of the charter it forms. Where the soul allows or
+/// refuses, the answer follows by itself: while the service still lists
+/// `accept` it did not take that answer, and what is left to do is the
+/// operator's.
+pub fn leader_judgment_line(can: &[String], verdict: Option<&VerdictView>) -> &'static str {
+    let answered = !has(can, "accept");
     match verdict.map(|verdict| verdict.word) {
         None => "The charter is before this instance's soul. Its judgment is shown here when it is in.",
-        Some(VerdictWord::Allow) => "This instance's soul allows the charter: it is accepted here.",
+        Some(VerdictWord::Allow) if answered => "This instance's soul allows the charter: it is accepted here.",
+        Some(VerdictWord::Allow) => "This instance's soul allows the charter. It is not accepted yet: accept it here.",
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is accepted only on your word, and the record says so.",
         Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or accept the charter on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
         Some(VerdictWord::NotHad) => "No judgment of the charter came from this instance's soul: its judge could not be asked or gave no verdict, or the judgment was stopped. Nothing is accepted without one: ask it again.",
         Some(VerdictWord::NotAsked) => "This instance's soul was not asked about the charter. Nothing is accepted without its judgment: ask it.",
-        Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: what was being formed is ended.",
+        Some(VerdictWord::Refuse) if answered => "This instance's soul refuses the charter. A refusal is not the operator's to waive: what was being formed is ended.",
+        Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: the charter is not accepted here. Void what is formed.",
     }
 }
 
@@ -367,7 +373,7 @@ pub fn start_waits_for(can: &[String], judgment: Option<&VerdictView>, charter: 
     }
     let own = has(can, "accept").then(|| match judgment.map(|verdict| verdict.word) {
         None => "this instance's soul, which is asked about the charter now",
-        Some(VerdictWord::NotHad) => "this instance's soul, which could not be asked: ask it again above",
+        Some(VerdictWord::NotHad) => "this instance's soul, which gave no judgment: ask it again above",
         Some(VerdictWord::NotAsked) => "this instance's soul, which was not asked: ask it above",
         Some(_) => "your word on the charter, above",
     });
@@ -592,7 +598,7 @@ pub fn peer_word(standing: PeerStanding) -> &'static str {
     match standing {
         PeerStanding::Found => "heard; not open to an invitation",
         PeerStanding::Open => "takes an invitation now",
-        PeerStanding::Known => "paired before: no code is asked",
+        PeerStanding::Known => "paired before: no code is asked here",
         PeerStanding::Busy => "in an epoch",
         PeerStanding::OtherBuild => "runs another build: named for no epoch here",
     }
@@ -625,7 +631,7 @@ pub fn verdict_word(word: VerdictWord) -> &'static str {
         VerdictWord::Escalate => "its soul was unsure; joined on its operator's word",
         VerdictWord::Refuse => "its soul refuses it",
         VerdictWord::Unjudged => "not judged; joined on its operator's word",
-        VerdictWord::NotHad => "its soul could not be asked",
+        VerdictWord::NotHad => "its soul gave no judgment",
         VerdictWord::NotAsked => "its soul was not asked",
     }
 }
@@ -648,7 +654,7 @@ pub fn judgment_word(word: VerdictWord) -> &'static str {
         VerdictWord::Escalate => "The soul is unsure of the charter",
         VerdictWord::Refuse => "The soul refuses the charter",
         VerdictWord::Unjudged => "No model judged the charter",
-        VerdictWord::NotHad => "The soul could not be asked",
+        VerdictWord::NotHad => "The soul gave no judgment",
         VerdictWord::NotAsked => "The soul was not asked",
     }
 }
@@ -1171,11 +1177,15 @@ mod tests {
 
         let lines: Vec<&str> = [None, Some(VerdictWord::Allow), Some(VerdictWord::Escalate), Some(VerdictWord::Unjudged), Some(VerdictWord::NotHad), Some(VerdictWord::Refuse), Some(VerdictWord::NotAsked)]
             .into_iter()
-            .map(|word| leader_judgment_line(word.map(verdict).as_ref()))
+            .map(|word| leader_judgment_line(&can(&["void"]), word.map(verdict).as_ref()))
             .collect();
         assert!(lines[3].contains("not judged") && lines[3].contains("/swarm judge") && lines[3].contains("your word"), "{}", lines[3]);
         assert!(lines[1].contains("accepted here") && lines[4].contains("ask it again") && lines[5].contains("ended") && lines[6].contains("was not asked"));
         assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 7);
+        // The answer that follows by itself is not in while the service lists `accept`: nothing is accepted then, and nothing ended.
+        let open = |word| leader_judgment_line(&may, Some(&verdict(word)));
+        assert!(open(VerdictWord::Allow).ends_with("It is not accepted yet: accept it here."));
+        assert!(open(VerdictWord::Refuse).ends_with("the charter is not accepted here. Void what is formed."));
 
         // What the start waits for, by state.
         assert_eq!(start_waits_for(&can(&["void", "start"]), Some(&verdict(VerdictWord::Allow)), true, true), None);

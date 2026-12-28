@@ -616,8 +616,9 @@ impl SessionStore {
     /// open or as saved and never as both.
     ///
     /// `led_by` names the model that led the turn, as its provider is asked
-    /// for it, and when the turn began: the last request it read of the
-    /// session in the turn goes on the meta with the same write
+    /// for it, and when this run of the turn began (a continued turn's own
+    /// beginning, not the cut one's): the last request it read of the
+    /// session in the run goes on the meta with the same write
     /// (`last_request`). A turn whose model counted none leaves what is
     /// there.
     ///
