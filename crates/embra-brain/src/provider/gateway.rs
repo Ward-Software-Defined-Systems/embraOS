@@ -141,16 +141,46 @@ pub(crate) fn no_higgsfield_route(url: &str, version: &str) -> String {
 
 /// `host[:port]` of a base URL, for the probe's endpoint label:
 /// `api.anthropic.com` direct, `gateway.example.com:4000` through the
-/// gateway. A base that does not parse is returned as it is.
+/// gateway. A base that does not parse is returned as it may be shown.
 pub(crate) fn host_label(base: &str) -> String {
     match reqwest::Url::parse(base) {
         Ok(url) => match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             (Some(host), None) => host.to_string(),
-            (None, _) => base.to_string(),
+            (None, _) => without_credentials(base),
         },
-        Err(_) => base.to_string(),
+        Err(_) => without_credentials(base),
     }
+}
+
+/// Whether a URL carries a user or a password, by the parser the client
+/// reads it with, which sends them as Basic authentication. One that does
+/// not parse is no server's: whatever stands in front of its last `@` is
+/// taken for theirs, since the sign it fails on may be in the password.
+pub(crate) fn carries_credentials(url: &str) -> bool {
+    match reqwest::Url::parse(url) {
+        Ok(url) => !url.username().is_empty() || url.password().is_some(),
+        Err(_) => url.contains('@'),
+    }
+}
+
+/// A base URL as a console, a log or a record shows it: without the user
+/// and the password it may carry. `setup::wizard::normalize_endpoint` takes
+/// none; an endpoint stored before it did may have them.
+pub(crate) fn without_credentials(base: &str) -> String {
+    if !carries_credentials(base) {
+        return base.to_string();
+    }
+    // Setting them fails for a URL that can have none, and this one has.
+    if let Ok(mut url) = reqwest::Url::parse(base)
+        && url.set_username("").is_ok()
+        && url.set_password(None).is_ok()
+    {
+        return url.as_str().trim_end_matches('/').to_string();
+    }
+    let scheme = base.find("://").map_or("", |at| &base[..at + 3]);
+    let rest = base.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}{rest}")
 }
 
 /// The operator's input as the URL that is stored. The scheme defaults to
@@ -696,6 +726,31 @@ mod tests {
         assert!(err.starts_with(&format!("nothing answered at http://{closed}/v1/models: ")), "{err}");
         assert!(err.ends_with('.'), "{err}");
         assert!(!err.contains("ca-certificates") && !err.contains("/ca import") && !err.contains("https://"), "no hint on a refused connection: {err}");
+    }
+
+    /// A URL's user and password are seen however they are written, and an
+    /// `@` that is no part of them is not taken for theirs.
+    #[test]
+    fn a_urls_credentials_are_seen_and_left_out() {
+        for (with, without) in [
+            ("http://user:opensesame@ollama.example:11434", "http://ollama.example:11434"),
+            ("http://user@ollama.example:11434/v2", "http://ollama.example:11434/v2"),
+            ("https://:opensesame@ollama.example", "https://ollama.example"),
+            ("http://a@b:opensesame@ollama.example:11434", "http://ollama.example:11434"),
+            ("http:////user:opensesame@ollama.example:11434", "http://ollama.example:11434"),
+        ] {
+            assert!(carries_credentials(with), "{with}");
+            assert_eq!(without_credentials(with), without, "{with}");
+        }
+        // Not a URL to the client, and still not to be shown.
+        for (with, without) in [("http://user:opensesame@ollama example", "http://ollama example"), ("http://user:open#sesame@ollama.example:11434", "http://ollama.example:11434")] {
+            assert!(carries_credentials(with), "{with}");
+            assert_eq!((without_credentials(with).as_str(), host_label(with).as_str()), (without, without));
+        }
+        for none in ["http://ollama.example:11434", "https://ollama.example/a@b", "http://ollama.example/?q=a:b@c", "http://[::1]:11434", "", "http://:11434"] {
+            assert!(!carries_credentials(none), "{none}");
+            assert_eq!(without_credentials(none), none);
+        }
     }
 
     /// A preset set up through the gateway with no direct endpoint is named

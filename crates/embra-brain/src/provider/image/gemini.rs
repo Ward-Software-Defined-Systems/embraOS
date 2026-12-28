@@ -148,6 +148,10 @@ impl GeminiImageProvider {
     }
 }
 
+/// The most an answer may be: twice a picture as heavy as one that is
+/// stored may be, in the base64 the API sends it in.
+const ANSWER_MAX: usize = 2 * (crate::media::MEDIA_GENERATED_RAW_MAX / 3 * 4);
+
 #[async_trait::async_trait]
 impl ImageProvider for GeminiImageProvider {
     fn kind(&self) -> ImageProviderKind {
@@ -170,10 +174,8 @@ impl ImageProvider for GeminiImageProvider {
             .await
             .map_err(|e| ImageGenError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ImageGenError::Transport(e.to_string()))?;
+        let answer = crate::net::read_capped(resp, ANSWER_MAX).await.map_err(ImageGenError::Transport)?;
+        let text = String::from_utf8_lossy(&answer);
         if !(200..300).contains(&status) {
             // Never echo the key; the body is Google's error envelope.
             let detail = serde_json::from_str::<JsonValue>(&text)

@@ -13,18 +13,52 @@
 /// Read bytes are dropped from the front once this many have piled up.
 const COMPACT_AT: usize = 64 * 1024;
 
+/// The most one line may be. The largest event there is holds a whole
+/// response once more (OpenAI's `response.completed`), far under this.
+const LINE_MAX: usize = 16 * 1024 * 1024;
+
+/// The most one answer may bring in all. A token costs two or three hundred
+/// bytes on the wire, so a reply that fills a window of 262144 tokens is
+/// under a third of it.
+const ANSWER_MAX: usize = 256 * 1024 * 1024;
+
 /// Chunks in, complete lines out.
-#[derive(Default)]
 pub(crate) struct LineBuffer {
     pending: Vec<u8>,
     /// Where the unread part of `pending` starts.
     start: usize,
     /// No newline lies between `start` and here.
     scanned: usize,
+    /// How much of the answer has arrived.
+    arrived: usize,
+    /// [`LINE_MAX`] and [`ANSWER_MAX`]; less in a test.
+    line_max: usize,
+    answer_max: usize,
+}
+
+impl Default for LineBuffer {
+    fn default() -> Self {
+        Self::within(LINE_MAX, ANSWER_MAX)
+    }
 }
 
 impl LineBuffer {
-    pub(crate) fn push(&mut self, chunk: &[u8]) {
+    fn within(line_max: usize, answer_max: usize) -> Self {
+        Self { pending: Vec::new(), start: 0, scanned: 0, arrived: 0, line_max, answer_max }
+    }
+
+    /// Take a chunk. An error once a line has not ended within [`LINE_MAX`]
+    /// or the answer is over [`ANSWER_MAX`]: what a model server sends is
+    /// held in memory until the turn is saved, so one that goes on writing
+    /// is not read on, and the call fails.
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
+        self.arrived = self.arrived.saturating_add(chunk.len());
+        if self.arrived > self.answer_max {
+            anyhow::bail!("the model server's answer is over {} MiB and is not read on", self.answer_max >> 20);
+        }
+        if self.pending.len() - self.start > self.line_max {
+            anyhow::bail!("a line of the model server's answer is over {} MiB and is not read on", self.line_max >> 20);
+        }
         if self.start == self.pending.len() {
             self.pending.clear();
             self.start = 0;
@@ -35,6 +69,7 @@ impl LineBuffer {
             self.start = 0;
         }
         self.pending.extend_from_slice(chunk);
+        Ok(())
     }
 
     /// The next complete line, without its `\n` and without any `\r`
@@ -181,7 +216,7 @@ mod tests {
         let mut buf = LineBuffer::default();
         let mut out = Vec::new();
         for chunk in chunks {
-            buf.push(chunk);
+            buf.push(chunk).unwrap();
             while let Some(line) = buf.next_line() {
                 out.push(line);
             }
@@ -225,15 +260,15 @@ mod tests {
     #[test]
     fn an_unterminated_tail_waits_for_its_newline() {
         let mut buf = LineBuffer::default();
-        buf.push(b"data: par");
+        buf.push(b"data: par").unwrap();
         assert_eq!(buf.next_line(), None);
         assert_eq!(buf.next_line(), None);
-        buf.push(b"tial");
+        buf.push(b"tial").unwrap();
         assert_eq!(buf.next_line(), None);
-        buf.push(b"\ndata: next");
+        buf.push(b"\ndata: next").unwrap();
         assert_eq!(buf.next_line().as_deref(), Some("data: partial"));
         assert_eq!(buf.next_line(), None);
-        buf.push(b"\n");
+        buf.push(b"\n").unwrap();
         assert_eq!(buf.next_line().as_deref(), Some("data: next"));
         assert_eq!(buf.next_line(), None);
     }
@@ -242,6 +277,38 @@ mod tests {
     fn bytes_that_are_not_utf8_stay_in_their_line() {
         let got = lines_of(&[b"data: \xff\xfe bad\ndata: good\n"]);
         assert_eq!(got, ["data: \u{fffd}\u{fffd} bad", "data: good"]);
+    }
+
+    /// A line that does not end and an answer that does not end are given
+    /// up, and what is held meanwhile stays near the most a line may be. A
+    /// line as long as it may be is read.
+    #[test]
+    fn a_line_or_an_answer_that_does_not_end_is_given_up() {
+        let mut buf = LineBuffer::within(100, 1_000);
+        buf.push(&[b'x'; 100]).unwrap();
+        assert_eq!(buf.next_line(), None);
+        buf.push(b"\n").unwrap();
+        assert_eq!(buf.next_line().map(|line| line.len()), Some(100));
+
+        let endless = |buf: &mut LineBuffer, chunk: &[u8]| {
+            (0..1_000).find_map(|_| {
+                let refused = buf.push(chunk).err().map(|e| e.to_string());
+                while buf.next_line().is_some() {}
+                refused
+            })
+        };
+        let mut buf = LineBuffer::within(100, 1_000);
+        let why = endless(&mut buf, &[b'y'; 30]).expect("a line without an end is given up");
+        assert!(why.contains("a line of the model server's answer"), "{why}");
+        assert!(buf.pending.len() <= 100 + 30, "{} bytes are held", buf.pending.len());
+
+        let mut buf = LineBuffer::within(100, 1_000);
+        let why = endless(&mut buf, b"data: one\n").expect("an answer without an end is given up");
+        assert!(why.starts_with("the model server's answer"), "{why}");
+        assert_eq!(buf.arrived, 1_010, "it was read up to its most");
+        // What the parsers use.
+        let used = LineBuffer::default();
+        assert_eq!((used.line_max, used.answer_max), (LINE_MAX, ANSWER_MAX));
     }
 
     #[test]
@@ -255,14 +322,14 @@ mod tests {
             carry.extend_from_slice(format!("data: line {i:06} {}\n", "x".repeat(21)).as_bytes());
             let take = carry.len().min(7 + i % 13);
             let piece: Vec<u8> = carry.drain(..take).collect();
-            buf.push(&piece);
+            buf.push(&piece).unwrap();
             while let Some(line) = buf.next_line() {
                 assert_eq!(line, format!("data: line {got:06} {}", "x".repeat(21)));
                 got += 1;
             }
             assert!(buf.pending.len() < COMPACT_AT + 4096, "buffer grows without bound");
         }
-        buf.push(&carry);
+        buf.push(&carry).unwrap();
         while buf.next_line().is_some() {
             got += 1;
         }

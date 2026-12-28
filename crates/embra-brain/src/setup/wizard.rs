@@ -105,31 +105,39 @@ async fn prompt_endpoint(
             preset.default_base_url(),
         )
     };
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                field_type: SetupFieldType::Text as i32,
-                prompt: prompt_text,
-                options: vec![],
-                default_value: default.to_string(),
-            })),
-        }))
-        .await;
+    loop {
+        let _ = tx
+            .send(Ok(ConversationResponse {
+                response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
+                    field_type: SetupFieldType::Text as i32,
+                    prompt: prompt_text.clone(),
+                    options: vec![],
+                    default_value: default.to_string(),
+                })),
+            }))
+            .await;
 
-    let raw = response_rx
-        .recv()
-        .await
-        .ok_or_else(|| anyhow!("setup channel closed during endpoint step"))?;
-    let trimmed = raw.trim();
-    let endpoint = if gateway.is_some() && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none")) {
-        String::new()
-    } else if trimmed.is_empty() {
-        preset.default_base_url().to_string()
-    } else {
-        normalize_endpoint(trimmed, preset)
-    };
-    info!(target: "setup::openai_compat", preset = %preset.label(), endpoint = %endpoint, "endpoint set");
-    Ok(endpoint)
+        let raw = response_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("setup channel closed during endpoint step"))?;
+        let trimmed = raw.trim();
+        let endpoint = if gateway.is_some() && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none")) {
+            String::new()
+        } else if trimmed.is_empty() {
+            preset.default_base_url().to_string()
+        } else {
+            match normalize_endpoint(trimmed, preset) {
+                Ok(endpoint) => endpoint,
+                Err(why) => {
+                    send_system(tx, format!("{why} Re-entering endpoint step…"), SystemMessageType::Error).await;
+                    continue;
+                }
+            }
+        };
+        info!(target: "setup::openai_compat", preset = %preset.label(), endpoint = %endpoint, "endpoint set");
+        return Ok(endpoint);
+    }
 }
 
 /// Bearer step: a set/skip Selector first ("Bearer token for X? (current: none)")
@@ -721,22 +729,21 @@ async fn send_system(
 /// - `localhost:11434/`      → `http://localhost:11434`
 /// - `https://api.example.com` → `https://api.example.com`
 /// - `https://openrouter.ai/api/` → `https://openrouter.ai/api`
-pub fn normalize_endpoint(input: &str, preset: OpenAiCompatPreset) -> String {
+///
+/// Refused, with the reason: a URL that carries a user or a password. The
+/// client would send them, so such an endpoint would work, and be shown and
+/// logged with them in it; a token has a step of its own. They end with an
+/// `@`, and a password may hold a sign that ends the host to every parser,
+/// so an `@` anywhere is theirs: no server's base URL needs one.
+pub fn normalize_endpoint(input: &str, preset: OpenAiCompatPreset) -> Result<String, &'static str> {
     let trimmed = input.trim().trim_end_matches('/');
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{}", trimmed)
-    };
+    if trimmed.contains('@') {
+        return Err("A user or a password in the endpoint's URL is refused (whatever stands in front of an @): the server's token is asked for in the next step.");
+    }
 
-    // Split scheme from host portion.
-    let (scheme, after) = if let Some(rest) = with_scheme.strip_prefix("http://") {
-        ("http://", rest)
-    } else if let Some(rest) = with_scheme.strip_prefix("https://") {
-        ("https://", rest)
-    } else {
-        return with_scheme; // unreachable given the above
-    };
+    // Split scheme from host portion. A scheme is written in either case.
+    let schemed = ["http://", "https://"].into_iter().find(|scheme| trimmed.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
+    let (scheme, after) = schemed.map_or(("http://", trimmed), |scheme| (scheme, &trimmed[scheme.len()..]));
     // Host portion is everything before the first `/`.
     let (host_part, path_part) = match after.find('/') {
         Some(idx) => (&after[..idx], &after[idx..]),
@@ -757,11 +764,11 @@ pub fn normalize_endpoint(input: &str, preset: OpenAiCompatPreset) -> String {
     } else {
         host_part.contains(':')
     };
-    if has_port || scheme == "https://" {
+    Ok(if has_port || scheme == "https://" {
         format!("{scheme}{host_part}{path_part}")
     } else {
         format!("{scheme}{host_part}:{default_port}{path_part}")
-    }
+    })
 }
 
 /// Test support shared with the wizard's tests: a mock server on the
@@ -792,31 +799,31 @@ mod tests {
 
     #[test]
     fn normalize_bare_host_adds_scheme_and_port() {
-        let out = normalize_endpoint("localhost", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("localhost", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "http://localhost:11434");
     }
 
     #[test]
     fn normalize_preserves_explicit_port() {
-        let out = normalize_endpoint("http://localhost:8080", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("http://localhost:8080", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "http://localhost:8080");
     }
 
     #[test]
     fn normalize_strips_trailing_slash() {
-        let out = normalize_endpoint("http://localhost:11434/", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("http://localhost:11434/", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "http://localhost:11434");
     }
 
     #[test]
     fn normalize_adds_scheme_with_explicit_port() {
-        let out = normalize_endpoint("localhost:1234", OpenAiCompatPreset::LmStudio);
+        let out = normalize_endpoint("localhost:1234", OpenAiCompatPreset::LmStudio).unwrap();
         assert_eq!(out, "http://localhost:1234");
     }
 
     #[test]
     fn normalize_lm_studio_default_port_when_missing() {
-        let out = normalize_endpoint("http://localhost", OpenAiCompatPreset::LmStudio);
+        let out = normalize_endpoint("http://localhost", OpenAiCompatPreset::LmStudio).unwrap();
         assert_eq!(out, "http://localhost:1234");
     }
 
@@ -825,35 +832,100 @@ mod tests {
         // Cloud OpenAI-compatible endpoints are https without a port;
         // injecting the preset's local default port broke them
         // (`https://openrouter.ai:1234/api`). 2026-09-17.
-        let out = normalize_endpoint("https://api.example.com", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("https://api.example.com", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "https://api.example.com");
-        let out = normalize_endpoint("https://openrouter.ai/api/", OpenAiCompatPreset::LmStudio);
+        let out = normalize_endpoint("https://openrouter.ai/api/", OpenAiCompatPreset::LmStudio).unwrap();
         assert_eq!(out, "https://openrouter.ai/api");
     }
 
     #[test]
     fn normalize_https_explicit_port_kept() {
-        let out = normalize_endpoint("https://api.example.com:8443/inference", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("https://api.example.com:8443/inference", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "https://api.example.com:8443/inference");
     }
 
     #[test]
     fn normalize_multiple_trailing_slashes_only_strips_one() {
         // trim_end_matches('/') strips ALL trailing — that's fine for URLs.
-        let out = normalize_endpoint("localhost///", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("localhost///", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "http://localhost:11434");
     }
 
     #[test]
     fn normalize_preserves_path() {
-        let out = normalize_endpoint("http://api.example.com/proxy", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("http://api.example.com/proxy", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "http://api.example.com:11434/proxy");
     }
 
     #[test]
     fn normalize_ipv6_bracketed_host_no_port() {
-        let out = normalize_endpoint("http://[::1]", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("http://[::1]", OpenAiCompatPreset::Ollama).unwrap();
         assert_eq!(out, "http://[::1]:11434");
+    }
+
+    /// A user or a password in the URL is refused: they would be stored,
+    /// shown and logged with it.
+    #[test]
+    fn a_user_or_a_password_in_an_endpoint_is_refused() {
+        for typed in [
+            "http://user:opensesame@ollama.example:11434",
+            "user:opensesame@ollama.example",
+            "https://user@ollama.example/api",
+            "http://user:opensesame@ollama example",
+            // A sign that ends the host for a parser, inside the password.
+            "http://user:open#sesame@ollama.example:11434",
+            "http://user:open/sesame@ollama.example:11434",
+            "user:12/sesame@ollama.example",
+            "http://user:open?sesame@ollama.example:11434",
+            "Http://user:opensesame@ollama.example:11434",
+        ] {
+            let why = normalize_endpoint(typed, OpenAiCompatPreset::Ollama).expect_err(typed);
+            assert!(why.contains("is refused") && !why.contains("sesame"), "{why}");
+        }
+    }
+
+    /// A scheme is one in either case, and no host's name.
+    #[test]
+    fn a_scheme_is_read_in_either_case() {
+        for (typed, stored) in [
+            ("HTTP://ollama.example", "http://ollama.example:11434"),
+            ("Https://ollama.example/api", "https://ollama.example/api"),
+            ("http", "http://http:11434"),
+        ] {
+            assert_eq!(normalize_endpoint(typed, OpenAiCompatPreset::Ollama).as_deref(), Ok(stored));
+        }
+    }
+
+    /// The sub-flow says why and asks for the endpoint again; nothing is
+    /// sent to the server that was named.
+    #[tokio::test]
+    async fn subflow_refuses_a_password_in_the_endpoint_and_asks_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"object": "list", "data": [{"id": "m"}]})))
+            .mount(&server)
+            .await;
+        let (resp_tx, mut resp_rx) = mpsc::channel(32);
+        let (user_tx, mut user_rx) = mpsc::channel(32);
+        for answer in [server.uri().replace("http://", "http://user:opensesame@"), server.uri(), "Skip".to_string(), "m".to_string()] {
+            user_tx.send(answer).await.unwrap();
+        }
+        // A flow that takes the first answer reads the second for the token's
+        // question and waits for a fifth: the channel's end stops it.
+        drop(user_tx);
+        let out = run_openai_compat_subflow(OpenAiCompatPreset::Ollama, None, &resp_tx, &mut user_rx).await.expect("the endpoint is asked again");
+        assert_eq!((out.endpoint, out.model_id.as_str()), (server.uri(), "m"));
+        let frames = drain(&mut resp_rx).await;
+        let said = system_texts(&frames);
+        assert!(said.iter().any(|t| t.contains("is refused") && t.ends_with("Re-entering endpoint step…")), "{said:?}");
+        assert!(said.iter().all(|t| !t.contains("opensesame")), "{said:?}");
+        assert_eq!(prompts(&frames).iter().filter(|p| p.prompt.contains("endpoint URL")).count(), 2);
+        for request in server.received_requests().await.unwrap() {
+            assert!(!request.headers.contains_key("authorization"), "{request:?}");
+        }
     }
 
     #[tokio::test]
@@ -1126,7 +1198,7 @@ mod tests {
         // by checking normalize_endpoint behavior plus the input_placeholder
         // contract — the actual default-fallback is exercised in the probe
         // path under operator control.
-        let out = normalize_endpoint("", OpenAiCompatPreset::Ollama);
+        let out = normalize_endpoint("", OpenAiCompatPreset::Ollama).unwrap();
         // Edge: empty input normalizes to "http://:11434" — caller of
         // prompt_endpoint must intercept empty string and use default.
         // This test asserts the subflow's "if raw.trim().is_empty()

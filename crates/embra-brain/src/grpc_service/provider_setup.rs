@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::provider::Wire;
+use crate::provider::gateway::{carries_credentials, without_credentials};
 
 /// Sprint 5 follow-up: post-wizard reconfigure for OpenAI-compat
 /// presets. Set by `/provider --setup <ollama|lm_studio>`; advanced
@@ -882,7 +883,8 @@ pub(super) async fn enter_openai_compat_setup(
 /// current endpoint, else the preset's.
 pub(super) fn endpoint_prompt(state: &OpenAiCompatSetupState, re_enter: bool) -> SetupPrompt {
     let label = state.preset.label();
-    let current = state.current_endpoint.as_deref();
+    let current = state.current_endpoint.as_deref().map(without_credentials);
+    let current = current.as_deref();
     let (prompt, default_value) = if state.gateway.is_some() {
         (
             if re_enter {
@@ -963,17 +965,43 @@ pub(super) async fn handle_pending_openai_compat_step(
                     }))
                     .await;
                 return reset_to_endpoint_step(state, tx).await;
-            } else if trimmed.is_empty() {
+            } else if trimmed.is_empty() || state.current_endpoint.as_deref().map(without_credentials).as_deref() == Some(trimmed) {
+                // Nothing, or what the prompt filled in: the current one is
+                // kept, with the user and the password it may carry.
                 state
                     .current_endpoint
                     .clone()
                     .unwrap_or_else(|| state.preset.default_base_url().to_string())
             } else {
-                crate::setup::wizard::normalize_endpoint(trimmed, state.preset)
+                match crate::setup::wizard::normalize_endpoint(trimmed, state.preset) {
+                    Ok(endpoint) => endpoint,
+                    Err(why) => {
+                        let _ = tx
+                            .send(Ok(ConversationResponse {
+                                response_type: Some(conversation_response::ResponseType::System(
+                                    SystemMessage {
+                                        content: why.to_string(),
+                                        msg_type: SystemMessageType::Error as i32,
+                                    },
+                                )),
+                            }))
+                            .await;
+                        return reset_to_endpoint_step(state, tx).await;
+                    }
+                }
             };
-            // Build bearer-choice prompt — 3-way if current bearer exists,
-            // 2-way otherwise.
-            let (options, default_value) = if state.current_bearer.is_some() {
+            // An endpoint stored by an earlier release may carry a user and a
+            // password, which the client sends as the token would be sent:
+            // they are kept, removed or replaced here too.
+            let current = match (state.current_bearer.is_some(), carries_credentials(&endpoint_input)) {
+                (false, false) => None,
+                (true, false) => Some("set"),
+                (false, true) => Some("a user and a password in the endpoint's URL"),
+                (true, true) => Some("set, and a user and a password in the endpoint's URL"),
+            };
+            // Build bearer-choice prompt — 3-way if there is one, 2-way
+            // otherwise.
+            let (options, default_value) = if current.is_some() {
                 (
                     vec![
                         BEARER_KEEP.to_string(),
@@ -995,11 +1023,7 @@ pub(super) async fn handle_pending_openai_compat_step(
                         prompt: format!(
                             "Bearer token for {}? (current: {})",
                             state.preset.label(),
-                            if state.current_bearer.is_some() {
-                                "set"
-                            } else {
-                                "none"
-                            }
+                            current.unwrap_or("none"),
                         ),
                         options,
                         default_value,
@@ -1034,11 +1058,11 @@ pub(super) async fn handle_pending_openai_compat_step(
                             )),
                         }))
                         .await;
-                    state.step = OpenAiCompatSetupStep::AwaitingBearerToken { endpoint };
+                    state.step = OpenAiCompatSetupStep::AwaitingBearerToken { endpoint: without_credentials(&endpoint) };
                     SetupStepOutcome::Advance
                 }
                 BEARER_REMOVE | BEARER_SKIP => {
-                    advance_to_probe(state, endpoint, None, tx, pending).await
+                    advance_to_probe(state, without_credentials(&endpoint), None, tx, pending).await
                 }
                 other => {
                     // Unrecognized choice — re-emit the Selector at the
@@ -1199,14 +1223,15 @@ pub(super) async fn advance_to_probe(
         state.preset.as_kind(),
         &endpoint,
     );
+    let shown = without_credentials(&probe_base);
     let routed = state.gateway.is_some();
     let _ = tx
         .send(Ok(ConversationResponse {
             response_type: Some(conversation_response::ResponseType::System(SystemMessage {
                 content: if routed {
-                    format!("Probing {probe_base} for the models the gateway's upstream lists…")
+                    format!("Probing {shown} for the models the gateway's upstream lists…")
                 } else {
-                    format!("Probing {probe_base} for available models…")
+                    format!("Probing {shown} for available models…")
                 },
                 msg_type: SystemMessageType::Info as i32,
             })),
@@ -1226,7 +1251,7 @@ pub(super) async fn advance_to_probe(
                     response_type: Some(conversation_response::ResponseType::System(
                         SystemMessage {
                             content: format!(
-                                "No models found at {probe_base}. Pull or load a model on the server, then try again."
+                                "No models found at {shown}. Pull or load a model on the server, then try again."
                             ),
                             msg_type: SystemMessageType::Error as i32,
                         },
@@ -1243,7 +1268,7 @@ pub(super) async fn advance_to_probe(
                         SystemMessage {
                             content: if routed {
                                 format!(
-                                    "Probe through the gateway at {probe_base} failed: {e}. Its \
+                                    "Probe through the gateway at {shown} failed: {e}. Its \
                                      [backends.{}] upstream must answer, or /local-ai-gateway off sets \
                                      the preset up directly. Re-entering endpoint step.",
                                     crate::provider::gateway::prefix(state.preset.as_kind()).unwrap_or_default()
@@ -1369,6 +1394,7 @@ pub(super) async fn complete_openai_compat_setup(
         (Some(prev), Some(new)) if prev == new => "kept",
         (_, Some(_)) => "set",
         (Some(_), None) => "removed",
+        (None, None) if carries_credentials(&endpoint) => "in the endpoint's URL",
         (None, None) => "none",
     };
     // Every preset this flow sets up has a bearer's file and variable; a
@@ -1419,9 +1445,9 @@ pub(super) async fn complete_openai_compat_setup(
                      Switch to it with /provider {} when ready.",
                     state.preset.label(),
                     if endpoint.is_empty() {
-                        "none (through the gateway only)"
+                        "none (through the gateway only)".to_string()
                     } else {
-                        endpoint.as_str()
+                        without_credentials(&endpoint)
                     },
                     state.preset.as_kind().as_str(),
                 ),
@@ -2399,6 +2425,7 @@ pub(super) async fn handle_local_model_command(
         .await;
         return;
     };
+    let shown = without_credentials(&probe_base);
 
     let models = match crate::provider::openai_compat::OpenAICompatProvider::probe_models(
         preset,
@@ -2410,7 +2437,7 @@ pub(super) async fn handle_local_model_command(
         Ok(models) if !models.is_empty() => models,
         Ok(_) => {
             send(
-                format!("No models found at {probe_base}. Pull or load a model on the server, then run /model again."),
+                format!("No models found at {shown}. Pull or load a model on the server, then run /model again."),
                 SystemMessageType::Error,
             )
             .await;
@@ -2419,7 +2446,7 @@ pub(super) async fn handle_local_model_command(
         Err(e) => {
             send(
                 format!(
-                    "Could not list the models at {probe_base}: {e}. /provider --setup {} reconfigures the endpoint.",
+                    "Could not list the models at {shown}: {e}. /provider --setup {} reconfigures the endpoint.",
                     preset.as_kind().as_str()
                 ),
                 SystemMessageType::Error,

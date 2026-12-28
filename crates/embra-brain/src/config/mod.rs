@@ -655,7 +655,8 @@ impl SystemConfig {
 }
 
 /// The configuration document as the `get` tool shows it: the fields that
-/// hold a credential replaced by `"[redacted]"`, every other field as
+/// hold a credential replaced by `"[redacted]"`, a preset's endpoint
+/// without the user and the password it may carry, every other field as
 /// stored. Guard `redact_replaces_the_credential_fields_and_keeps_the_rest`.
 pub(crate) fn redact(mut doc: serde_json::Value) -> serde_json::Value {
     const REDACTED: &str = "[redacted]";
@@ -670,6 +671,15 @@ pub(crate) fn redact(mut doc: serde_json::Value) -> serde_json::Value {
         if let Some(tokens) = obj.get_mut("git_tokens").and_then(|v| v.as_object_mut()) {
             for v in tokens.values_mut() {
                 *v = REDACTED.into();
+            }
+        }
+        if let Some(presets) = obj.get_mut("openai_compat").and_then(|v| v.as_object_mut()) {
+            for field in ["ollama_endpoint", "lm_studio_endpoint"] {
+                if let Some(v) = presets.get_mut(field)
+                    && let Some(endpoint) = v.as_str().map(crate::provider::gateway::without_credentials)
+                {
+                    *v = endpoint.into();
+                }
             }
         }
         if let Some(hosts) = obj.get_mut("guardian_secrets").and_then(|v| v.as_object_mut()) {
@@ -2526,8 +2536,11 @@ mod redact_tests {
             "git_tokens": {"a.example": "glpat-1", "b.example": "glpat-2"},
             "guardian_secrets": {"h.example": {"Authorization": "Bearer t", "X-Key": "k"}},
             "kg_temporal_window_secs": 1800,
+            "openai_compat": {"ollama_endpoint": "http://user:opensesame@ollama.example:11434", "lm_studio_endpoint": "http://studio.example:1234", "ollama_model": "m"},
         });
         let out = redact(doc);
+        // An endpoint stays, less the user and the password it may carry.
+        assert_eq!(out["openai_compat"], serde_json::json!({"ollama_endpoint": "http://ollama.example:11434", "lm_studio_endpoint": "http://studio.example:1234", "ollama_model": "m"}));
         assert_eq!(out["name"], "Embra");
         assert_eq!(out["api_provider"], "gemini");
         assert_eq!(out["kg_temporal_window_secs"], 1800);

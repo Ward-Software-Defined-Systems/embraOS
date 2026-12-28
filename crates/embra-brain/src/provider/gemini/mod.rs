@@ -374,7 +374,7 @@ async fn send_with_retry(
                 // present by deferring this iteration's body read.
                 let retryable = code == 429 || (500..=599).contains(&code);
                 if !retryable {
-                    let body_text = resp.text().await.unwrap_or_default();
+                    let body_text = crate::net::error_body(resp).await;
                     return Err(ProviderError::Http {
                         status: code,
                         body: body_text,
@@ -385,7 +385,7 @@ async fn send_with_retry(
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
-                last = Some(SendOutcome::Http { status: code, body: resp.text().await.unwrap_or_default() });
+                last = Some(SendOutcome::Http { status: code, body: crate::net::error_body(resp).await });
                 warn!(
                     target: "gemini::http",
                     attempt = attempt + 1,

@@ -332,7 +332,7 @@ async fn send_with_retry(
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok());
-                let text = resp.text().await.unwrap_or_default();
+                let text = crate::net::error_body(resp).await;
                 if code == 429
                     && let Some(said) = billing_refusal(&text)
                 {

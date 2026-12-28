@@ -635,7 +635,7 @@ async fn send_with_retry(
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_retry_after_secs);
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text = crate::net::error_body(resp).await;
                 if !is_retryable_status(code) {
                     return Err(SendError::Http {
                         status: code,

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::{Mutex, Once};
 
 /// The targets whose lines are kept.
-const KEPT: &str = "kg::sweep=info,anthropic::usage=info,gemini::usage=info,openai::usage=info,openai_compat::usage=info";
+const KEPT: &str = "kg::sweep=info,anthropic::usage=info,gemini::usage=info,openai::usage=info,openai_compat::usage=info,provider::openai_compat::streaming=warn";
 
 #[derive(Clone)]
 struct Sink(&'static Mutex<Vec<u8>>);

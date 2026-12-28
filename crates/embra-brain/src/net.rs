@@ -555,6 +555,29 @@ pub(crate) async fn read_capped(mut response: reqwest::Response, cap: usize) -> 
     Ok(bytes)
 }
 
+/// The most a provider's answer that is read whole may be: a server's list
+/// of its models, its entry of one, what it says of itself. A host that
+/// offers several hundred models sends a text with each of them, close to a
+/// megabyte.
+pub(crate) const WHOLE_ANSWER_MAX: usize = 8 * 1024 * 1024;
+
+/// What is kept of an error's body.
+const ERROR_BODY_MAX: usize = 64 * 1024;
+
+/// The body of an answer that is an error, as text: the first
+/// [`ERROR_BODY_MAX`] bytes of it, and what had arrived of one that broke
+/// off. An error's words stand at its beginning.
+pub(crate) async fn error_body(mut response: reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < ERROR_BODY_MAX
+        && let Ok(Some(chunk)) = response.chunk().await
+    {
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes.truncate(ERROR_BODY_MAX);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// A URL an API handed back for the brain to fetch or to send to (a
 /// generated picture, an upload slot), with the one client that may reach
 /// it ([`public_url_client`]).
@@ -1230,6 +1253,56 @@ mod tests {
         assert_eq!(read_capped(response, 1200).await.unwrap().len(), 1200);
         let err = read_capped(chunked().await.unwrap(), 1000).await.unwrap_err();
         assert_eq!(err, "the answer is more than the 1000 bytes taken");
+    }
+
+    /// An error's body is read up to its bound, and what had arrived of one
+    /// that broke off is kept.
+    #[tokio::test]
+    async fn an_errors_body_is_read_up_to_its_bound() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/long"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("e".repeat(3 * ERROR_BODY_MAX)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/short"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("the prompt is too long \u{2014} 9 tokens"))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let long = client.get(format!("{}/long", server.uri())).send().await.unwrap();
+        assert_eq!(error_body(long).await, "e".repeat(ERROR_BODY_MAX));
+        let short = client.get(format!("{}/short", server.uri())).send().await.unwrap();
+        assert_eq!(error_body(short).await, "the prompt is too long \u{2014} 9 tokens");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(b"HTTP/1.1 500 no\r\nContent-Length: 4000\r\n\r\nout of memory").await.unwrap();
+        });
+        let broken = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(error_body(broken).await, "out of memory");
+    }
+
+    /// Nothing a provider answers is read whole without a bound: a list of
+    /// models, a probe's answer and an error's body come from a server the
+    /// operator pointed at. The sources are read, tests left out.
+    #[test]
+    fn no_answer_of_a_provider_is_read_whole_without_a_bound() {
+        let mut files = Vec::new();
+        rust_sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider"), &mut files);
+        assert!(files.len() > 10, "{files:?}");
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            let code: String = source.split("#[cfg(test)]\nmod ").next().unwrap().split_whitespace().collect();
+            for whole in [".text().await", ".text_with_charset(", ".json().await", ".json::<", ".bytes().await", ".chunk().await"] {
+                assert!(!code.contains(whole), "{}: {whole} reads a body without a bound; net::read_capped and net::error_body have one", file.display());
+            }
+        }
     }
 
     /// What a URL handed back must be before it is reached, each refused

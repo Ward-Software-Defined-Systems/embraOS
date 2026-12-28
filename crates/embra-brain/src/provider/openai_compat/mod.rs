@@ -284,6 +284,7 @@ impl OpenAICompatProvider {
     ) -> Result<Vec<String>, ProviderError> {
         let _ = preset; // reserved for preset-specific behavior
         let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+        let shown = crate::provider::gateway::without_credentials(&url);
         let client = crate::net::builder()
             .timeout(PROBE_TIMEOUT)
             .build()
@@ -294,25 +295,26 @@ impl OpenAICompatProvider {
         }
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
-                ProviderError::Network(format!("timeout connecting to {url}"))
+                ProviderError::Network(format!("timeout connecting to {shown}"))
             } else if e.is_connect() {
-                ProviderError::Network(format!("connection refused: {url}"))
+                ProviderError::Network(format!("connection refused: {shown}"))
             } else {
-                ProviderError::Network(e.to_string())
+                ProviderError::Network(crate::net::error_chain(&e.without_url()))
             }
         })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::net::error_body(resp).await;
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
             });
         }
-        let parsed: ModelsResponse = resp
-            .json()
+        let list = crate::net::read_capped(resp, crate::net::WHOLE_ANSWER_MAX)
             .await
             .map_err(|e| ProviderError::Decode(format!("/v1/models response: {e}")))?;
+        let parsed: ModelsResponse =
+            serde_json::from_slice(&list).map_err(|e| ProviderError::Decode(format!("/v1/models response: {e}")))?;
         let mut ids: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
         ids.sort();
         Ok(ids)
@@ -395,7 +397,7 @@ impl OpenAICompatProvider {
                         return Ok(resp);
                     }
                     let status = resp.status().as_u16();
-                    let body_text = resp.text().await.unwrap_or_default();
+                    let body_text = crate::net::error_body(resp).await;
                     Err(ProviderError::Http {
                         status,
                         body: body_text,

@@ -199,7 +199,7 @@ where
                 return Ok(state.cost());
             }
         };
-        lines.push(chunk.as_ref());
+        lines.push(chunk.as_ref())?;
         consume_sse_lines(&mut lines, &mut state, &tx).await?;
         if state.completed {
             // The reply is whole and was sent on. A finish reason ended it,
@@ -266,7 +266,11 @@ where
             }
         }
         match tokio::time::timeout_at(until, stream.next()).await {
-            Ok(Some(Ok(chunk))) => lines.push(chunk.as_ref()),
+            Ok(Some(Ok(chunk))) => {
+                if lines.push(chunk.as_ref()).is_err() {
+                    return;
+                }
+            }
             Ok(Some(Err(_)) | None) | Err(_) => return,
         }
     }
@@ -295,7 +299,7 @@ async fn consume_sse_lines(
             // occasionally emit keep-alive comments or junk; tolerate.
             tracing::warn!(
                 target: "provider::openai_compat::streaming",
-                data = %data,
+                data = %crate::tools::sessions::truncate_str(data, 512),
                 "could not parse SSE chunk; skipping"
             );
             continue;
@@ -315,7 +319,7 @@ async fn consume_sse_lines(
             // JSON, but not a chunk (no `choices`): skipped like junk.
             tracing::warn!(
                 target: "provider::openai_compat::streaming",
-                data = %data,
+                data = %crate::tools::sessions::truncate_str(data, 512),
                 "could not parse SSE chunk; skipping"
             );
             continue;
@@ -721,8 +725,8 @@ fn map_finish_reason(reason: Option<&str>, content: &[Block], saw_done: bool) ->
 
 /// Parse the accumulated `arguments` string into a JsonValue. On
 /// parse failure (malformed JSON from the model), returns `{}` and
-/// logs a warning; downstream tool dispatch will surface the bad-args
-/// path naturally.
+/// logs a warning with their length and none of their text; downstream
+/// tool dispatch will surface the bad-args path naturally.
 fn parse_tool_args(raw: &str) -> JsonValue {
     if raw.is_empty() {
         return JsonValue::Object(serde_json::Map::new());
@@ -733,7 +737,7 @@ fn parse_tool_args(raw: &str) -> JsonValue {
             tracing::warn!(
                 target: "provider::openai_compat::streaming",
                 error = %e,
-                raw = %raw,
+                bytes = raw.len(),
                 "accumulated tool args are not valid JSON; using empty object"
             );
             JsonValue::Object(serde_json::Map::new())
@@ -781,6 +785,56 @@ mod tests {
         }
         parser.await.expect("parser task").expect("parser result");
         events
+    }
+
+    /// A line that never ends fails the call, in words of the brain's own.
+    /// Behind a whole reply it ends the reading and nothing else: the reply
+    /// stands.
+    #[tokio::test]
+    async fn a_line_without_an_end_fails_the_call_and_not_a_reply_that_is_whole() {
+        let run = |chunks: Vec<Vec<u8>>| async move {
+            let (tx, mut rx) = mpsc::channel(64);
+            let stream = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::convert::Infallible>));
+            let parser = tokio::spawn(pump(stream, tx, "m".to_string(), false, LONG));
+            let mut events = Vec::new();
+            while let Some(e) = rx.recv().await {
+                events.push(e);
+            }
+            (parser.await.expect("the parser's task").map(|_| ()).map_err(|e| e.to_string()), events)
+        };
+        let endless = vec![vec![b'x'; 1024 * 1024]; 20];
+        let (ended, events) = run(endless.clone()).await;
+        let why = ended.expect_err("the call fails");
+        assert_eq!(why, "a line of the model server's answer is over 16 MiB and is not read on");
+        assert!(events.is_empty(), "{events:?}");
+
+        let mut whole = vec![data_frame(assistant_chunk_with_text("Hello.", Some("stop"))).into_bytes()];
+        whole.extend(endless);
+        let (ended, events) = run(whole).await;
+        assert_eq!(ended, Ok(()));
+        assert!(matches!(&complete_event(&events).content[..], [Block::Text(text)] if text == "Hello."), "{events:?}");
+    }
+
+    /// A chunk that cannot be read is logged cut, as on the other wires, and
+    /// a tool call's arguments that cannot be read by their length alone:
+    /// they are what the model wrote, and the log is read by it and copied
+    /// out of the machine.
+    #[tokio::test]
+    async fn what_cannot_be_read_is_not_logged_whole() {
+        let broken = format!("data: {{\"junk\": \"{}\n\n", "j".repeat(5_000));
+        let no_chunk = format!("data: {{\"other\": \"{}\"}}\n\n", "o".repeat(5_000));
+        let arguments = format!("{{\"text\": \"{}", "written-by-the-model ".repeat(100));
+        let call = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "remember", "arguments": arguments}}]}}]});
+        let (events, lines) = crate::test_log::logged(run_chunks(vec![broken.into_bytes(), no_chunk.into_bytes(), data_frame(call).into_bytes()], "m", false)).await;
+        assert!(matches!(&complete_event(&events).content[..], [Block::ToolCall { args, .. }] if args == &json!({})), "{events:?}");
+        let said: Vec<&String> = lines.iter().filter(|line| line.contains("could not parse") || line.contains("not valid JSON")).collect();
+        assert_eq!(said.len(), 3, "{lines:?}");
+        for line in &said {
+            assert!(line.len() < 1_000, "{} characters: {}…", line.len(), &line[..200]);
+            assert!(!line.contains("written-by-the-model"), "{line}");
+        }
+        assert!(said[2].contains(&format!("bytes={}", arguments.len())), "{}", said[2]);
     }
 
     fn data_frame(payload: JsonValue) -> String {

@@ -62,6 +62,16 @@ fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_serve
         for token in cfg.git_tokens.iter().flat_map(|hosts| hosts.values()) {
             set.add("a git host token", token);
         }
+        // An endpoint stored by an earlier release may carry a password, or
+        // a token in the user's place: as the URL writes it, and as the
+        // client sends it.
+        for endpoint in [&cfg.openai_compat.ollama_endpoint, &cfg.openai_compat.lm_studio_endpoint] {
+            if let Ok(url) = reqwest::Url::parse(endpoint) {
+                let written = url.password().unwrap_or(url.username());
+                set.add("a provider bearer", written);
+                set.add("a provider bearer", &embra_tools_core::percent_decode(written));
+            }
+        }
         for value in cfg
             .guardian_secrets
             .iter()
@@ -185,6 +195,23 @@ mod tests {
         let code = include_str!("secrets.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(code.contains("service_tokens(std::path::Path::new(embra_common::tls::TOKENS_DIR)))"), "the boot's tokens are collected");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The password of an endpoint that carries one, as a release that took
+    /// it stored it: as it stands in the URL and as the client sends it. A
+    /// user without a password is a token in the user's place.
+    #[test]
+    fn a_password_in_a_stored_endpoint_is_a_secret() {
+        let mut cfg = config();
+        cfg.openai_compat.ollama_endpoint = "http://a-user-name:open!%40sesame-0123@ollama.example:11434".into();
+        cfg.openai_compat.lm_studio_endpoint = "http://token-in-the-users-place@studio.example:1234".into();
+        let set = collect(Some(&cfg));
+        for leak in ["password=open!%40sesame-0123", "the password is open!@sesame-0123", "Authorization: Basic YS11c2VyLW5hbWU6b3BlbiFAc2VzYW1lLTAxMjM=", "token-in-the-users-place"] {
+            assert_eq!(set.found_in(leak), Some("a provider bearer"), "{leak}");
+        }
+        for harmless in ["http://ollama.example:11434", "http://studio.example:1234", "a-user-name"] {
+            assert_eq!(set.found_in(harmless), None, "{harmless}");
+        }
     }
 
     /// The image keys are in the set whichever provider is selected, and a

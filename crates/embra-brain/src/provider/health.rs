@@ -443,7 +443,7 @@ async fn probe_model_url(t: &ProbeTarget, url: &str, endpoint_label: &str) -> Pr
             // The model's entry says its window on two of the three
             // providers; an entry that could not be read says nothing.
             if status.is_success()
-                && let Ok(body) = resp.bytes().await
+                && let Ok(body) = crate::net::read_capped(resp, crate::net::WHOLE_ANSWER_MAX).await
             {
                 out.context_window = models_own_window(t.kind, &body, Utc::now());
             }
@@ -516,7 +516,7 @@ fn network_error_text(e: &reqwest::Error) -> String {
 /// that does not answer on its port: they say whether one is coming, and
 /// why not when none is.
 async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native: &crate::native_model::Env) -> ProviderProbe {
-    let mut out = ProviderProbe::base(t, t.endpoint.clone());
+    let mut out = ProviderProbe::base(t, crate::provider::gateway::without_credentials(&t.endpoint));
     let started = Instant::now();
     match OpenAICompatProvider::probe_models(preset, &t.endpoint, Some(&t.key)).await {
         Ok(models) => {
@@ -626,7 +626,7 @@ async fn read_lm_studio_window(t: &ProbeTarget) -> Option<ContextWindow> {
     if !resp.status().is_success() {
         return None;
     }
-    lm_studio_window_of(&resp.bytes().await.ok()?, &t.model, Utc::now())
+    lm_studio_window_of(&crate::net::read_capped(resp, crate::net::WHOLE_ANSWER_MAX).await.ok()?, &t.model, Utc::now())
 }
 
 /// LM Studio's list of models → the window `model` is loaded with.
@@ -666,7 +666,7 @@ async fn read_native_window(t: &ProbeTarget) -> Option<ContextWindow> {
     if !status.is_success() {
         return None;
     }
-    let body = resp.bytes().await.ok()?;
+    let body = crate::net::read_capped(resp, crate::net::WHOLE_ANSWER_MAX).await.ok()?;
     let tokens = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.pointer("/default_generation_settings/n_ctx").and_then(serde_json::Value::as_u64))
@@ -739,7 +739,7 @@ async fn read_context_window(t: &ProbeTarget) -> Option<ContextWindow> {
     if !status.is_success() {
         return None;
     }
-    let body = resp.bytes().await.ok()?;
+    let body = crate::net::read_capped(resp, crate::net::WHOLE_ANSWER_MAX).await.ok()?;
     let Ok(answer) = serde_json::from_slice::<PsAnswer>(&body) else {
         return Some(ContextWindow::Unavailable {
             reason: "the answer from /api/ps is not a list of models".into(),
@@ -808,7 +808,7 @@ async fn read_models_maximum(t: &ProbeTarget) -> Option<u64> {
     if !resp.status().is_success() {
         return None;
     }
-    let body = resp.bytes().await.ok()?;
+    let body = crate::net::read_capped(resp, crate::net::WHOLE_ANSWER_MAX).await.ok()?;
     models_maximum(&serde_json::from_slice::<ShowAnswer>(&body).ok()?.model_info)
 }
 
@@ -1570,6 +1570,17 @@ mod tests {
         let p = probe(Some(&target(ProviderKind::LmStudio, "m", &studio.uri()))).await;
         assert_eq!((p.model_present, &p.context_window), (Some(true), &None));
         assert_eq!(props_requests(&studio).await, 0);
+    }
+
+    /// The probe of an endpoint that was stored with a user and a password
+    /// names neither: its result is in `/status`, in a notice and in what a
+    /// tool returns.
+    #[tokio::test]
+    async fn a_stored_password_is_in_no_word_of_the_probe() {
+        let t = target(ProviderKind::Ollama, "m", "http://user:opensesame@127.0.0.1:1");
+        let p = probe_openai_compat(&t, OpenAiCompatPreset::Ollama, &crate::native_model::Env::in_force()).await;
+        assert_eq!(p.endpoint, "http://127.0.0.1:1");
+        assert_eq!(p.error.as_deref(), Some("network: connection refused: http://127.0.0.1:1/v1/models"));
     }
 
     /// A native model's server that does not answer on its port. The two

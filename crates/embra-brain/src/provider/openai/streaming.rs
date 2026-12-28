@@ -73,7 +73,7 @@ where
                 return Ok(state.usage.take());
             }
         };
-        lines.push(chunk.as_ref());
+        lines.push(chunk.as_ref())?;
 
         while let Some(line) = lines.next_line() {
             if line.is_empty() || line.starts_with(':') {

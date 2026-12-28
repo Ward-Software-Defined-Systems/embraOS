@@ -530,6 +530,9 @@ mod secret_set_tests {
         assert_eq!(percent_encode("AZaz09-._~"), "AZaz09-._~");
         assert_eq!(percent_encode("a b/c?d=e&f+g"), "a%20b%2Fc%3Fd%3De%26f%2Bg");
         assert_eq!(percent_encode("é"), "%C3%A9");
+        for (written, meant) in [("caf%C3%A9.png", "café.png"), ("caf%c3%a9", "café"), ("plain.png", "plain.png"), ("bad%zz", "bad%zz"), ("trail%", "trail%"), ("%4", "%4"), ("%é+%+5", "%é+%+5")] {
+            assert_eq!(percent_decode(written), meant);
+        }
     }
 
     #[test]

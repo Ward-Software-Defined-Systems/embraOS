@@ -1225,6 +1225,104 @@ mod setup_reconfigure_tests {
         assert_eq!(endpoint, "http://localhost:1234");
     }
 
+    /// A URL with a password in it is refused with the reason, and the
+    /// endpoint asked again.
+    #[tokio::test]
+    async fn an_endpoint_with_a_password_in_it_is_refused_and_asked_again() {
+        let mut state = make_state(OpenAiCompatPreset::Ollama, None, None, None, OpenAiCompatSetupStep::AwaitingEndpoint);
+        let (events, outcome) = run_step(&mut state, "http://user:opensesame@ollama.example:11434").await;
+        assert!(matches!(outcome, SetupStepOutcome::Advance));
+        assert!(matches!(state.step, OpenAiCompatSetupStep::AwaitingEndpoint));
+        let said = system_texts(&events);
+        assert!(said.iter().any(|t| t.contains("is refused")) && said.iter().all(|t| !t.contains("opensesame")), "{said:?}");
+        assert_eq!(last_setup_prompt(&events).expect("the endpoint asked again").prompt, "Re-enter the Ollama endpoint URL:");
+    }
+
+    /// An endpoint stored with a user and a password in it, as an earlier
+    /// release took it, is shown without them and stays whole when it is
+    /// kept: with nothing sent, or with what the prompt filled in. The
+    /// token's step is where they are kept, removed or replaced.
+    #[tokio::test]
+    async fn an_endpoint_stored_with_a_password_is_kept_whole_and_shown_without_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": "m"}]})))
+            .mount(&server)
+            .await;
+        let shown = server.uri();
+        let stored = shown.replace("http://", "http://user:opensesame@");
+        let fresh = || make_state(OpenAiCompatPreset::LmStudio, Some(&stored), None, Some("m"), OpenAiCompatSetupStep::AwaitingEndpoint);
+        let prompt = endpoint_prompt(&fresh(), false);
+        assert_eq!((prompt.prompt, prompt.default_value), (format!("Enter the LM Studio endpoint URL (current: {shown}):"), shown.clone()));
+
+        for (answer, choice, kept, sent) in [
+            ("", BEARER_KEEP, &stored, Some("Basic dXNlcjpvcGVuc2VzYW1l")),
+            (shown.as_str(), BEARER_KEEP, &stored, Some("Basic dXNlcjpvcGVuc2VzYW1l")),
+            ("", BEARER_REMOVE, &shown, None),
+        ] {
+            let mut state = fresh();
+            let (events, _) = run_step(&mut state, answer).await;
+            let asked = last_setup_prompt(&events).expect("the token's step");
+            assert_eq!(asked.prompt, "Bearer token for LM Studio? (current: a user and a password in the endpoint's URL)");
+            assert_eq!(asked.options, [BEARER_KEEP, BEARER_CHANGE, BEARER_REMOVE]);
+            let (events, _) = run_step(&mut state, choice).await;
+            let said = system_texts(&events);
+            assert_eq!(said, [format!("Probing {shown} for available models…")]);
+            assert!(matches!(&state.step, OpenAiCompatSetupStep::AwaitingModelSelection { endpoint, bearer: None, .. } if endpoint == kept), "{choice} after '{answer}'");
+            let asked = server.received_requests().await.unwrap().pop().expect("the list was asked for");
+            assert_eq!(asked.headers.get("authorization").map(|sent| sent.to_str().unwrap()), sent, "{choice} after '{answer}'");
+        }
+
+        // A token takes their place, and another endpoint is stored as typed.
+        let mut state = fresh();
+        run_step(&mut state, "").await;
+        run_step(&mut state, BEARER_CHANGE).await;
+        assert!(matches!(&state.step, OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } if *endpoint == shown));
+        let mut state = fresh();
+        let (events, _) = run_step(&mut state, "http://studio.example:1234").await;
+        assert_eq!(last_setup_prompt(&events).expect("the token's step").options, [BEARER_SET, BEARER_SKIP]);
+
+        // The pick stores the endpoint whole and names it without them.
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("config.system", json!({
+            "_id": "config", "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1", "created_at": "", "version": "test",
+            "openai_compat": {"lm_studio_endpoint": stored, "lm_studio_model": "m"},
+        }));
+        let step = OpenAiCompatSetupStep::AwaitingModelSelection { endpoint: stored.clone(), bearer: None, models: names(&["m"]) };
+        let mut state = make_state(OpenAiCompatPreset::LmStudio, Some(&stored), None, Some("m"), step);
+        let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+        let outcome = handle_pending_openai_compat_step(&mut state, "m", &tx, &Arc::new(db), &Arc::new(Mutex::new(None))).await;
+        assert!(matches!(outcome, SetupStepOutcome::Complete));
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(Ok(event)) = rx.recv().await {
+            events.push(event);
+        }
+        assert_eq!(system_texts(&events), [format!("LM Studio reconfigured: endpoint={shown}, bearer=in the endpoint's URL, model=m. Switch to it with /provider lm_studio when ready.")]);
+        assert_eq!(mem.docs("config.system")[0]["openai_compat"]["lm_studio_endpoint"], stored);
+    }
+
+    /// `/model` names a server whose list it could not have without the user
+    /// and the password that its stored endpoint carries.
+    #[tokio::test]
+    async fn a_server_that_lists_no_models_is_named_without_its_password() {
+        for (answer, said) in [
+            (ResponseTemplate::new(500), "Could not list the models at "),
+            (ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": []})), "No models found at "),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/v1/models")).respond_with(answer).mount(&server).await;
+            let mut cfg = crate::config::tests_support::minimal_cfg();
+            cfg.openai_compat.set_endpoint(OpenAiCompatPreset::Ollama, &server.uri().replace("http://", "http://user:opensesame@"));
+            let session_mgr = Arc::new(RwLock::new(SessionManager::new(WardsonDbClient::from_url("http://127.0.0.1:1"))));
+            let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+            handle_local_model_command(OpenAiCompatPreset::Ollama, "", cfg, &tx, &fake_db(), &session_mgr, &Arc::new(Mutex::new(None))).await;
+            let words = system_texts(&[rx.recv().await.expect("an answer").expect("a frame")]).remove(0);
+            assert!(words.starts_with(&format!("{said}{}", server.uri())) && !words.contains("opensesame"), "{words}");
+        }
+    }
+
     #[tokio::test]
     async fn endpoint_normalizes_bare_host() {
         let mut state = make_state(

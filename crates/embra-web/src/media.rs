@@ -81,27 +81,6 @@ pub fn valid_media_id(id: &str) -> bool {
     }
 }
 
-/// Minimal percent-decoding for the `X-Embra-Name` header (UTF-8 names
-/// can't ride a header raw). Invalid sequences pass through as-is.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers
         .get(name)
@@ -171,7 +150,8 @@ pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body:
             format!("the upload is {} bytes; the limit is {} bytes", body.len(), MEDIA_UPLOAD_MAX),
         );
     }
-    let name: String = percent_decode(header_str(&headers, "x-embra-name"))
+    // Percent-encoded: a header cannot carry a UTF-8 name as it is.
+    let name: String = embra_tools_core::percent_decode(header_str(&headers, "x-embra-name"))
         .chars()
         .filter(|c| !c.is_control())
         .take(NAME_MAX)
@@ -383,14 +363,6 @@ mod tests {
         svg.media_type = "image/svg+xml".into();
         let resp = media_response(&svg, vec![]);
         assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
-    }
-
-    #[test]
-    fn percent_decode_handles_utf8_and_passthrough() {
-        assert_eq!(percent_decode("caf%C3%A9.png"), "café.png");
-        assert_eq!(percent_decode("plain.png"), "plain.png");
-        assert_eq!(percent_decode("bad%zz"), "bad%zz");
-        assert_eq!(percent_decode("trail%"), "trail%");
     }
 
     #[test]
