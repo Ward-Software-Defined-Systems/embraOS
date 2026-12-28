@@ -68,6 +68,10 @@ pub(crate) const KEEPER_TICK: Duration = Duration::from_secs(2);
 const SHORT_BREAK: Duration = Duration::from_secs(10);
 /// A client that exited is not started again sooner than this.
 const RESTART_PAUSE: Duration = Duration::from_secs(5);
+/// The operator's address on a card that could not be given it, or not
+/// whole, is tried again this often: a neighbour may hold the address for a
+/// moment, and one that answers for good is said in the card's status.
+const STATIC_AGAIN: Duration = Duration::from_secs(60);
 /// The machine's name when nobody gave it one, which a DHCP request then
 /// carries; the certificate authority admits it by the same constant.
 pub(crate) use embra_boot::names::DEFAULT_HOSTNAME;
@@ -133,8 +137,10 @@ pub(crate) trait Host: crate::wifi::Radio {
     fn settings(&mut self) -> Option<Settings>;
     /// Whether the address already answers on the card's network.
     fn in_use(&mut self, card: &str, ip: Ipv4Addr) -> bool;
-    /// The address, the route and the record of a card the operator gave an
-    /// address. The error is a sentence for the card's status.
+    /// The address, the record and the route of a card the operator gave an
+    /// address, whatever of them is there already. The error is a sentence
+    /// for the card's status; a card whose route alone could not be set has
+    /// its address and its record.
     fn apply_static(&mut self, card: &Card, setting: &StaticCard) -> Result<(), String>;
     /// The machine's name: the kernel's and the files that carry it.
     fn set_hostname(&mut self, name: &str);
@@ -171,9 +177,15 @@ struct Slot {
     lease: Option<Lease>,
     /// Since when this card has been asking (for the log's "after").
     asking_since: Instant,
-    /// The address the operator gave this card, once it was acted on: such
-    /// a card has no client.
+    /// The address the operator gave this card: such a card has no client.
     fixed: Option<StaticCard>,
+    /// When it was last tried on the card.
+    tried: Option<Instant>,
+    /// Whether its network was asked, over a link, and nobody answered for
+    /// it: from then on it is this card's.
+    asked: bool,
+    /// Whether the last try gave the card all of it, the route included.
+    stands: bool,
     /// What went wrong the last time this card was set up.
     note: Option<String>,
 }
@@ -192,6 +204,62 @@ pub(crate) struct Net {
     events: u64,
     /// The wireless drivers and the supplicants (`wifi.rs`).
     wifi: crate::wifi::Keeper,
+}
+
+impl Slot {
+    /// The operator's address on this card, whose link is `link` now.
+    ///
+    /// It is tried when the setting is new, each time the card's link comes
+    /// up (a card that was down has lost its route), when the operator
+    /// stores the same setting again (`stored`), and every [`STATIC_AGAIN`]
+    /// until the card has all of it. The first try waits for the link: a
+    /// Wi-Fi card is brought up by its supplicant and has no network to ask
+    /// before it has joined one, and a cable's negotiation takes a second or
+    /// two, [`LINK_GRACE`] at most, after which a wired card gets its address
+    /// without a link.
+    fn keep_address(&mut self, setting: &StaticCard, link: Option<bool>, stored: bool, host: &mut dyn Host, now: Instant) {
+        let up = link == Some(true);
+        if self.card.kind == Kind::Wifi && !up {
+            return;
+        }
+        let due = match self.tried {
+            None => up || now.saturating_duration_since(self.asking_since) >= LINK_GRACE,
+            Some(at) => (up && self.link != Some(true)) || (!self.stands && (stored || now.saturating_duration_since(at) >= STATIC_AGAIN)),
+        };
+        if !due {
+            return;
+        }
+        self.tried = Some(now);
+        let name = &self.card.name;
+        // A link that was away for longer than a moment can be another
+        // network's: the cable in another switch, the radio at another
+        // router. The address can be another machine's there.
+        if up && self.link != Some(true) && self.down_since.is_some_and(|down| now.saturating_duration_since(down) >= SHORT_BREAK) {
+            self.asked = false;
+        }
+        // Whether another machine has the address is asked over a link, and
+        // while this machine does not hold it: another card of its own on
+        // the same network would answer for it.
+        if up && !(self.asked && self.lease.is_some()) {
+            if self.lease.is_some() {
+                host.forget(name);
+            }
+            self.asked = !host.in_use(name, setting.ip);
+        }
+        let outcome = if up && !self.asked {
+            Err(format!("{} already answers on this network; the address is not taken, and is asked for again every minute", setting.ip))
+        } else {
+            host.apply_static(&self.card, setting)
+        };
+        let stood = std::mem::replace(&mut self.stands, outcome.is_ok());
+        let note = outcome.err();
+        match &note {
+            Some(reason) if self.note != note => warn!("{name}: {reason}"),
+            None if !stood => info!("{name}: the address {}/{} the operator set", setting.ip, setting.prefix),
+            _ => {}
+        }
+        self.note = note;
+    }
 }
 
 fn same_card(a: &Card, b: &Card) -> bool {
@@ -231,7 +299,9 @@ impl Net {
     /// address or client and its link, the records, the resolver file, the
     /// machine's name, the status.
     pub(crate) fn tick(&mut self, host: &mut dyn Host, now: Instant) -> Summary {
-        if let Some(settings) = host.settings() {
+        let changed = host.settings();
+        let stored = changed.is_some();
+        if let Some(settings) = changed {
             // Other time servers: the clock is checked against them now,
             // not at the next hour.
             if settings.time != self.settings.time {
@@ -274,12 +344,13 @@ impl Net {
             if card.kind != Kind::Wifi && !host.raise(&card.name) {
                 warn!("{}: the interface could not be brought up", card.name);
             }
-            self.slots.push(Slot { card: card.clone(), client: None, started: None, link: None, down_since: None, lease: None, asking_since: now, fixed: None, note: None });
+            self.slots.push(Slot { card: card.clone(), client: None, started: None, link: None, down_since: None, lease: None, asking_since: now, fixed: None, tried: None, asked: false, stands: false, note: None });
         }
 
         // Each card: its address or its client, and its link.
         let request_name = self.request_name();
         for slot in self.slots.iter_mut() {
+            let link = host.carrier(&slot.card.name);
             let wanted = self.settings.static_for(&slot.card.mac).cloned();
             if wanted != slot.fixed {
                 // The setting changed: whatever the card had goes first. A
@@ -291,28 +362,18 @@ impl Net {
                 if slot.fixed.is_some() || slot.lease.is_some() {
                     host.forget(&slot.card.name);
                 }
-                slot.note = None;
-                if let Some(setting) = &wanted {
-                    if host.in_use(&slot.card.name, setting.ip) {
-                        warn!("{}: {} already answers on this network; the address is not taken", slot.card.name, setting.ip);
-                        slot.note = Some(format!("{} already answers on this network; the address was not taken", setting.ip));
-                    } else {
-                        match host.apply_static(&slot.card, setting) {
-                            Ok(()) => info!("{}: the address {}/{} the operator set", slot.card.name, setting.ip, setting.prefix),
-                            Err(reason) => {
-                                warn!("{}: {reason}", slot.card.name);
-                                slot.note = Some(reason);
-                            }
-                        }
-                    }
-                } else if slot.fixed.is_some() {
+                if wanted.is_none() {
                     info!("{}: back to DHCP", slot.card.name);
                 }
+                (slot.note, slot.lease) = (None, None);
+                (slot.tried, slot.asked, slot.stands) = (None, false, false);
                 slot.fixed = wanted;
                 slot.started = None;
                 slot.asking_since = now;
             }
-            if slot.fixed.is_none() {
+            if let Some(setting) = slot.fixed.clone() {
+                slot.keep_address(&setting, link, stored, &mut *host, now);
+            } else {
                 if let Some(pid) = slot.client
                     && host.client_gone(pid)
                 {
@@ -328,7 +389,6 @@ impl Net {
                     slot.started = Some(now);
                 }
             }
-            let link = host.carrier(&slot.card.name);
             let was_up = slot.link == Some(true);
             let is_up = link == Some(true);
             if was_up && !is_up {
@@ -355,6 +415,11 @@ impl Net {
                     host.stop_client(pid);
                     slot.client = host.start_client(&slot.card, &request_name);
                     slot.started = Some(now);
+                } else if slot.fixed.is_some() && slot.lease.is_some() {
+                    // An address that was there before its link, or that
+                    // stayed while the link was away: the network is back.
+                    info!("{}: the link is up", slot.card.name);
+                    self.events += 1;
                 }
                 slot.down_since = None;
             }
@@ -392,10 +457,11 @@ impl Net {
         // wired cards go first, with their links and records as this look
         // found them. No supplicant is started while a wired card without
         // an address is in its first seconds: [`WIRED_FIRST`] with a link,
-        // [`LINK_GRACE`] while its link may still be coming up.
+        // [`LINK_GRACE`] while its link may still be coming up. The
+        // operator's address is waited for until it was tried once.
         let wired_first = self.slots.iter().any(|s| {
             let asking = now.saturating_duration_since(s.asking_since);
-            s.card.kind != Kind::Wifi && s.fixed.is_none() && s.lease.is_none() && asking < if s.link == Some(true) { WIRED_FIRST } else { LINK_GRACE }
+            s.card.kind != Kind::Wifi && s.tried.is_none() && s.lease.is_none() && asking < if s.link == Some(true) { WIRED_FIRST } else { LINK_GRACE }
         });
         let radios: Vec<&str> = self.slots.iter().filter(|s| s.card.kind == Kind::Wifi).map(|s| s.card.name.as_str()).collect();
         self.wifi.keep_supplicants(&mut *host, &radios, now, wired_first);
@@ -486,9 +552,9 @@ pub(crate) fn boot(net: &mut Net, host: &mut dyn Host, pace: &mut dyn Pace) -> S
             if summary.cards == 0 {
                 warn!("no network card was found; one that appears later is brought up then");
             } else if for_wifi {
-                warn!("no address after {} s; the Wi-Fi network is still being joined and DHCP asked on {}", limit.as_secs(), net.asking().join(", "));
+                warn!("no address after {} s; the Wi-Fi network is still being joined and an address asked for on {}", limit.as_secs(), net.asking().join(", "));
             } else {
-                warn!("no address after {} s; DHCP is still being asked on {}", limit.as_secs(), net.asking().join(", "));
+                warn!("no address after {} s; one is still being asked for on {}", limit.as_secs(), net.asking().join(", "));
             }
             return summary;
         }
@@ -942,15 +1008,11 @@ mod this_machine {
 
         fn apply_static(&mut self, card: &Card, setting: &StaticCard) -> Result<(), String> {
             let address = format!("{}/{}", setting.ip, setting.prefix);
-            if self.run(IP, &["addr", "add", &address, "dev", &card.name]) != Some(0) {
-                return Err(format!("the address {address} could not be set"));
+            // `replace`, not `add`: the card may hold it already.
+            if self.run(IP, &["addr", "replace", &address, "dev", &card.name]) != Some(0) {
+                return Err(format!("the address {address} could not be set; it is tried again every minute"));
             }
             let metric = cards::route_metric(card);
-            if let Some(gateway) = setting.gateway
-                && self.run(IP, &["route", "replace", "default", "via", &gateway.to_string(), "dev", &card.name, "metric", &metric.to_string()]) != Some(0)
-            {
-                return Err(format!("the address {address} is set, the route through {gateway} could not be"));
-            }
             let record = Lease {
                 interface: card.name.clone(),
                 ip: setting.ip.to_string(),
@@ -964,6 +1026,11 @@ mod this_machine {
                 source: net_lease::Source::Static,
             };
             write_whole(&net_lease::lease_path(Path::new(net_lease::NET_DIR), &card.name), &record.to_text());
+            if let Some(gateway) = setting.gateway
+                && self.run(IP, &["route", "replace", "default", "via", &gateway.to_string(), "dev", &card.name, "metric", &metric.to_string()]) != Some(0)
+            {
+                return Err(format!("the address {address} is set, the route through {gateway} could not be; it is tried again every minute"));
+            }
             Ok(())
         }
 
@@ -1029,7 +1096,11 @@ mod tests {
         supplicants: Vec<String>,
         /// Addresses that answer on the network already.
         answering: Vec<Ipv4Addr>,
+        /// The addresses the network was asked for.
+        asked: Vec<Ipv4Addr>,
         applied: Vec<(String, StaticCard)>,
+        /// How many routes the kernel refuses before it takes one.
+        routes_refused: usize,
         names: Vec<String>,
     }
 
@@ -1106,11 +1177,15 @@ mod tests {
         fn settings(&mut self) -> Option<Settings> {
             self.new_settings.take()
         }
-        fn in_use(&mut self, _card: &str, ip: Ipv4Addr) -> bool {
+        fn in_use(&mut self, card: &str, ip: Ipv4Addr) -> bool {
+            assert_eq!(self.carrier(card), Some(true), "a network is asked over a link");
+            assert!(!self.leases.iter().any(|l| l.interface == card), "and not while the card holds an address: another card of this machine would answer");
+            self.asked.push(ip);
             self.answering.contains(&ip)
         }
         fn apply_static(&mut self, card: &Card, setting: &StaticCard) -> Result<(), String> {
             self.applied.push((card.name.clone(), setting.clone()));
+            self.leases.retain(|l| l.interface != card.name);
             self.leases.push(
                 net_lease::parse(&format!(
                     "interface={}\nip={}\nmask={}\nrouter={}\ndns={}\nmetric={}\nsource=static\n",
@@ -1123,6 +1198,10 @@ mod tests {
                 ))
                 .unwrap(),
             );
+            if self.routes_refused > 0 {
+                self.routes_refused -= 1;
+                return Err("the route could not be set".into());
+            }
             Ok(())
         }
         fn set_hostname(&mut self, name: &str) {
@@ -1379,6 +1458,19 @@ mod tests {
         let mut net = Net::new("embraos");
         assert_eq!(supplicants_at(&mut host, &mut net, t), 1);
         assert_eq!(host.applied.len(), 1);
+        // Its link is still coming up: the address is tried first, in the
+        // look that finds the link or once the link had its seconds.
+        for (comes_up, tried_at) in [(true, Duration::from_secs(2)), (false, LINK_GRACE)] {
+            let mut host = Fake { cards: vec![card("eth0", 2), radio("wlan0", 3)], new_wifi: Some(stored_network()), new_settings: Some(with_an_address(2)), ..Fake::default() };
+            host.link("eth0", Some(false));
+            let mut net = Net::new("embraos");
+            assert_eq!(supplicants_at(&mut host, &mut net, t), 0);
+            assert_eq!(supplicants_at(&mut host, &mut net, t + tried_at - Duration::from_millis(100)), 0);
+            assert!(host.applied.is_empty());
+            host.link("eth0", Some(comes_up));
+            assert_eq!(supplicants_at(&mut host, &mut net, t + tried_at), 1);
+            assert_eq!(host.applied.len(), 1);
+        }
         // The operator's address could not be taken (it answers already):
         // the cable asks for nothing, and nothing is waited for.
         let mut host = Fake { cards: vec![card("eth0", 2), radio("wlan0", 3)], new_wifi: Some(stored_network()), ..Fake::default() };
@@ -1533,6 +1625,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.set_static(fixed("52:54:00:00:00:02", "192.168.1.50/24", Some("192.168.1.1"), &["192.168.1.1"]));
         let mut host = Fake { cards: vec![card("eth0", 2), card("eth1", 3)], new_settings: Some(settings), ..Fake::default() };
+        host.link("eth0", Some(true));
         let mut net = Net::new("embraos");
         let mut pace = Stepped::new();
         let summary = boot(&mut net, &mut host, &mut pace);
@@ -1550,6 +1643,7 @@ mod tests {
     #[test]
     fn a_setting_made_later_replaces_the_client_and_one_taken_away_brings_it_back() {
         let mut host = Fake { cards: vec![card("eth0", 2)], leases: vec![lease("eth0", "192.168.1.42", "192.168.1.1", 102)], new_settings: Some(Settings::default()), ..Fake::default() };
+        host.link("eth0", Some(true));
         let mut net = Net::new("embraos");
         let t = Instant::now();
         net.tick(&mut host, t);
@@ -1579,23 +1673,143 @@ mod tests {
         assert_eq!(host.started.len(), 2);
     }
 
-    #[test]
-    fn an_address_that_answers_already_is_not_taken_and_the_status_says_so() {
+    /// What a card's line of the status says besides its state.
+    fn note(host: &Fake, card: &str) -> Option<String> {
+        net_lease::parse_status(host.status.last().unwrap()).into_iter().find(|s| s.name == card).unwrap().note
+    }
+
+    /// The settings of an operator who gave the card at `index` an address.
+    fn with_an_address(index: u32) -> Settings {
         let mut settings = Settings::default();
-        settings.set_static(fixed("52:54:00:00:00:02", "192.168.1.50/24", None, &[]));
-        let mut host = Fake { cards: vec![card("eth0", 2)], new_settings: Some(settings), answering: vec!["192.168.1.50".parse().unwrap()], ..Fake::default() };
+        settings.set_static(fixed(&card("", index).mac, "10.0.2.50/24", Some("10.0.2.1"), &["10.0.2.1"]));
+        settings
+    }
+
+    #[test]
+    fn an_address_that_answers_already_is_asked_for_again_until_it_is_free() {
+        let settings = with_an_address(2);
+        let mut host = Fake { cards: vec![card("eth0", 2)], new_settings: Some(settings.clone()), answering: vec!["10.0.2.50".parse().unwrap()], ..Fake::default() };
+        host.link("eth0", Some(true));
         let mut net = Net::new("embraos");
         let t = Instant::now();
-        let summary = net.tick(&mut host, t);
-        assert!(summary.leases.is_empty());
+        assert!(net.tick(&mut host, t).leases.is_empty());
         assert!(host.applied.is_empty());
         assert!(host.started.is_empty(), "nor is DHCP asked on a card the operator configured");
-        let status = net_lease::parse_status(host.status.last().unwrap());
-        assert_eq!(status[0].note.as_deref(), Some("192.168.1.50 already answers on this network; the address was not taken"));
-        // It is not tried again at every look.
-        host.answering.clear();
+        assert_eq!(note(&host, "eth0").as_deref(), Some("10.0.2.50 already answers on this network; the address is not taken, and is asked for again every minute"));
+        // Not at every look, and still in use a minute later.
         net.tick(&mut host, t + KEEPER_TICK);
-        assert!(host.applied.is_empty());
+        assert_eq!(host.asked.len(), 1);
+        net.tick(&mut host, t + STATIC_AGAIN);
+        assert_eq!((host.asked.len(), host.applied.len()), (2, 0));
+        // The other machine is gone.
+        host.answering.clear();
+        net.tick(&mut host, t + STATIC_AGAIN + KEEPER_TICK);
+        assert_eq!(host.asked.len(), 2);
+        let summary = net.tick(&mut host, t + STATIC_AGAIN * 2);
+        assert_eq!(summary.leases.iter().map(|l| l.ip.as_str()).collect::<Vec<_>>(), ["10.0.2.50"]);
+        assert_eq!(note(&host, "eth0"), None);
+        // It is the card's: nothing is asked or done again.
+        net.tick(&mut host, t + STATIC_AGAIN * 4);
+        assert_eq!((host.asked.len(), host.applied.len()), (3, 1));
+
+        // The operator types the same setting again and does not wait for
+        // the minute.
+        let mut host = Fake { cards: vec![card("eth0", 2)], new_settings: Some(settings.clone()), answering: vec!["10.0.2.50".parse().unwrap()], ..Fake::default() };
+        host.link("eth0", Some(true));
+        let mut net = Net::new("embraos");
+        net.tick(&mut host, t);
+        host.answering.clear();
+        host.new_settings = Some(settings.clone());
+        assert_eq!(net.tick(&mut host, t + KEEPER_TICK).leases.len(), 1);
+        host.new_settings = Some(settings);
+        net.tick(&mut host, t + KEEPER_TICK * 2);
+        assert_eq!((host.asked.len(), host.applied.len()), (2, 1), "an address that stands is left alone");
+    }
+
+    #[test]
+    fn a_wifi_card_gets_the_operators_address_once_it_has_joined() {
+        // Its supplicant brings the card up; before that it has no network
+        // to ask and takes no route.
+        let mut host = Fake { cards: vec![radio("wlan0", 3)], new_settings: Some(with_an_address(3)), new_wifi: Some(stored_network()), ..Fake::default() };
+        host.link("wlan0", Some(false));
+        let mut net = Net::new("embraos");
+        let t = Instant::now();
+        for look in 0..40 {
+            assert!(net.tick(&mut host, t + KEEPER_TICK * look).leases.is_empty());
+        }
+        assert_eq!(host.supplicants, ["wlan0"]);
+        assert!(host.asked.is_empty() && host.applied.is_empty() && host.started.is_empty());
+        host.link("wlan0", Some(true));
+        let t = t + KEEPER_TICK * 40;
+        assert_eq!(net.tick(&mut host, t).leases.len(), 1);
+        assert_eq!((host.asked.len(), host.applied.len(), net.events()), (1, 1, 1));
+        // Out of range and back: a card that went down has lost its route,
+        // and keeps its address.
+        host.link("wlan0", Some(false));
+        net.tick(&mut host, t + KEEPER_TICK);
+        host.link("wlan0", Some(true));
+        assert_eq!(net.tick(&mut host, t + KEEPER_TICK * 2).leases.len(), 1);
+        assert_eq!((host.asked.len(), host.applied.len()), (1, 2), "set again, and not asked for: it is this card's");
+        assert_eq!(net.events(), 2, "and the clock is told that the network is back");
+        assert!(host.forgotten.is_empty());
+        // Away for longer: the card may have joined another network, where
+        // the address is another machine's.
+        let t = t + KEEPER_TICK * 3;
+        host.link("wlan0", Some(false));
+        net.tick(&mut host, t);
+        host.link("wlan0", Some(true));
+        host.answering = vec!["10.0.2.50".parse().unwrap()];
+        assert!(net.tick(&mut host, t + SHORT_BREAK).leases.is_empty());
+        assert_eq!((host.asked.len(), host.applied.len(), host.forgotten.len()), (2, 2, 1), "asked for, with the address off the card");
+        assert!(note(&host, "wlan0").unwrap().starts_with("10.0.2.50 already answers on this network"));
+    }
+
+    #[test]
+    fn a_route_that_could_not_be_added_is_tried_again() {
+        let mut host = Fake { cards: vec![card("eth0", 2)], new_settings: Some(with_an_address(2)), routes_refused: 2, ..Fake::default() };
+        host.link("eth0", Some(true));
+        let mut net = Net::new("embraos");
+        let t = Instant::now();
+        assert_eq!(net.tick(&mut host, t).leases.len(), 1, "the card has its address meanwhile");
+        assert_eq!(note(&host, "eth0").as_deref(), Some("the route could not be set"));
+        net.tick(&mut host, t + KEEPER_TICK);
+        assert_eq!(host.applied.len(), 1);
+        net.tick(&mut host, t + STATIC_AGAIN);
+        assert_eq!((host.applied.len(), note(&host, "eth0").is_some()), (2, true));
+        net.tick(&mut host, t + STATIC_AGAIN * 2);
+        assert_eq!((host.applied.len(), note(&host, "eth0")), (3, None));
+        net.tick(&mut host, t + STATIC_AGAIN * 3);
+        assert_eq!((host.applied.len(), host.asked.len()), (3, 1));
+    }
+
+    #[test]
+    fn a_wired_card_without_a_link_gets_its_address_and_its_network_is_asked_later() {
+        // The link comes up within its seconds: the network is asked first.
+        let new = || {
+            let mut host = Fake { cards: vec![card("eth0", 2)], new_settings: Some(with_an_address(2)), ..Fake::default() };
+            host.link("eth0", Some(false));
+            (host, Net::new("embraos"), Instant::now())
+        };
+        let (mut host, mut net, t) = new();
+        assert!(net.tick(&mut host, t).leases.is_empty());
+        host.link("eth0", Some(true));
+        assert_eq!(net.tick(&mut host, t + Duration::from_secs(2)).leases.len(), 1);
+        assert_eq!((host.asked.len(), host.applied.len()), (1, 1));
+        // No cable: the card has its address all the same, and the boot goes on.
+        let (mut host, mut net, t) = new();
+        net.tick(&mut host, t);
+        assert!(net.tick(&mut host, t + LINK_GRACE - Duration::from_millis(100)).leases.is_empty());
+        assert_eq!(net.tick(&mut host, t + LINK_GRACE).leases.len(), 1);
+        assert_eq!((host.asked.len(), host.applied.len(), net.events()), (0, 1, 1));
+        // The cable is plugged in, and another machine has the address.
+        host.answering.push("10.0.2.50".parse().unwrap());
+        host.link("eth0", Some(true));
+        assert!(net.tick(&mut host, t + Duration::from_secs(20)).leases.is_empty(), "it is given back");
+        assert_eq!((host.asked.len(), host.applied.len()), (1, 1));
+        assert!(note(&host, "eth0").unwrap().contains("already answers"));
+        host.answering.clear();
+        assert_eq!(net.tick(&mut host, t + Duration::from_secs(20) + STATIC_AGAIN).leases.len(), 1);
+        assert_eq!((host.asked.len(), host.applied.len()), (2, 2));
     }
 
     #[test]
