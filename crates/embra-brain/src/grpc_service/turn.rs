@@ -1899,7 +1899,7 @@ async fn run_request(
                     // The consoles shown the turn hold the history with it
                     // now: a page that reconnects later is replayed only
                     // the rows past this count (`send_history_length`).
-                    Ok(held) => {
+                    Ok(len) => {
                         on_the_hub.saved();
                         // What the block of a swarm turn showed is in the
                         // model's view from now on: the next block shows
@@ -1908,9 +1908,7 @@ async fn run_request(
                         if let Some(shows) = job.and_then(|job| job.shows.as_ref()).filter(|shows| shows.session == session_name) {
                             swarm.note_shown(shows);
                         }
-                        if let Some(len) = held {
-                            send_history_length(tx, &session_name, len).await;
-                        }
+                        send_history_length(tx, &session_name, len).await;
                     }
                     Err(crate::sessions::SessionError::LegacyReadOnly(sess)) => {
                         if let Some(id) = open_turn.as_deref() {

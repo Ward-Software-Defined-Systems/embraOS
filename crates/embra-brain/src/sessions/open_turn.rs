@@ -31,7 +31,7 @@ use crate::brain::Message;
 use crate::db::WardsonDbClient;
 
 use super::model_view::{RESTART_MARKER, RESTART_SUFFIX};
-use super::{CURRENT_SESSION_FORMAT, SessionHistory, SessionMeta, history_query_body};
+use super::{CURRENT_SESSION_FORMAT, SessionHistory, SessionMeta, history_query_body, read_history, write_history};
 
 /// One turn that has started and is not yet saved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,24 +170,15 @@ async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMet
         info!(session = %name, dropped = records.len(), "a deleted session's open turns were dropped");
         return 0;
     }
-    let history_collection = format!("sessions.{name}.history");
-    let doc = match db.query(&history_collection, &history_query_body()).await {
-        Ok(docs) => docs.into_iter().next(),
+    let (mut history_id, mut history) = match read_history(db, name).await {
+        Ok(Some((id, history))) => (Some(id), history),
+        // A session whose making was cut: its open turns begin the history.
+        Ok(None) => (None, SessionHistory::begun(name)),
         Err(e) => {
             warn!(session = %name, "the history could not be read; its open turns wait for the next boot: {e}");
             meta.open_turns = records;
             return 0;
         }
-    };
-    let Some(doc) = doc else {
-        info!(session = %name, dropped = records.len(), "a session without a history: its open turns were dropped");
-        return 0;
-    };
-    let history_id = doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()).map(str::to_string);
-    let (Some(history_id), Ok(mut history)) = (history_id, serde_json::from_value::<SessionHistory>(doc)) else {
-        warn!(session = %name, "the history could not be parsed; its open turns wait for the next boot");
-        meta.open_turns = records;
-        return 0;
     };
     if history.format_version < CURRENT_SESSION_FORMAT {
         info!(session = %name, dropped = records.len(), "a legacy session is read-only: its open turns were dropped");
@@ -205,12 +196,11 @@ async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMet
         // One write a turn: a session that is full for one may take the next.
         let before = history.turns.len();
         history.turns.extend(*turn);
-        let written = match serde_json::to_value(&history) {
-            Ok(value) => db.update(&history_collection, &history_id, &value).await.map(|_| ()),
-            Err(e) => Err(e.into()),
-        };
-        match written {
-            Ok(()) => saved += 1,
+        match write_history(db, name, history_id.as_deref(), &history).await {
+            Ok(id) => {
+                history_id = Some(id);
+                saved += 1;
+            }
             // No later boot finds more room in it.
             Err(e) if crate::db::error::is_too_large(&e) => {
                 history.turns.truncate(before);
@@ -495,6 +485,35 @@ mod tests {
         assert_eq!(paths, ["/sessions.gone.meta/docs/m1", "/sessions.old.meta/docs/m1"], "no history is written");
         assert!(writes.iter().all(|w| w.1.get("open_turns").is_none()), "{writes:?}");
         assert_eq!(writes[0].1["deleted_at"], json!("2026-11-18T00:00:00Z"), "the deletion's stamp stands");
+    }
+
+    /// A session whose making was cut has a record and no history: the turns
+    /// a restart cut begin it.
+    #[tokio::test]
+    async fn the_cut_turns_of_a_session_without_a_history_begin_one() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for (name, made) in [("emptied", true), ("cut", false)] {
+            let mut later = open("and the date?", 0, "", 0);
+            later["id"] = json!("2");
+            later["started_at"] = json!("2026-11-19T10:06:00Z");
+            mem.put(&format!("sessions.{name}.meta"), meta(name, json!({"open_turns": [open("read the files", 0, "Two are read.", 2), later]})));
+            if made {
+                mem.make(&format!("sessions.{name}.history"));
+            }
+        }
+
+        recover(&db).await;
+
+        for name in ["emptied", "cut"] {
+            let held = mem.docs(&format!("sessions.{name}.history"));
+            assert_eq!(held.len(), 1, "{name}: one document for both turns");
+            let turns: Vec<&str> = held[0]["turns"].as_array().unwrap().iter().map(|t| t["content"].as_str().unwrap()).collect();
+            assert_eq!(turns, ["read the files", "Two are read.\n\n(response interrupted by an embraOS restart)", "and the date?", "(turn interrupted by an embraOS restart)"], "{name}");
+            assert_eq!(held[0]["format_version"], json!(CURRENT_SESSION_FORMAT));
+            let meta = &mem.docs(&format!("sessions.{name}.meta"))[0];
+            assert!(meta.get("open_turns").is_none(), "{name}: {meta}");
+            assert_eq!(meta["turn_count"], json!(4), "{name}");
+        }
     }
 
     /// A cut turn its session has no room for is not saved, and no waiting

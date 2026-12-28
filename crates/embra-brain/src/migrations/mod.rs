@@ -297,9 +297,11 @@ fn session_is_reaped(meta_doc_present: bool, history_doc_present: bool) -> bool 
     !meta_doc_present && !history_doc_present
 }
 
-/// Drop the collection residue of TTL-reaped soft-deleted sessions. Runs
+/// Drop the collection residue of TTL-reaped soft-deleted sessions, and go
+/// through the steps of every deletion whose session is still there once
+/// more, wherever it was cut (`SessionStore::schedule_reaping`). Runs
 /// on every boot beside `ensure_hot_path_indexes`; warn-don't-fail. Costs
-/// one single-doc query per session (only reaped ones pay more). Drop
+/// one single-doc query per session (only deleted ones pay more). Drop
 /// order is summary → history → meta LAST: the loop keys on `.meta`
 /// collections, so a crash mid-sweep leaves the meta collection behind
 /// and the next boot retries (meta-first would strand the siblings).
@@ -325,13 +327,23 @@ async fn sweep_reaped_sessions(db: &WardsonDbClient) {
         else {
             continue;
         };
+        let history_coll = format!("sessions.{}.history", name);
+        let mark = deletion_mark(db, &coll).await;
+        if let Some(Mark::Deleted(stamp)) = &mark {
+            let store = crate::sessions::SessionManager::new(db.clone()).store();
+            // A release up to v0.38.0 scheduled the record's removal whether
+            // its history was marked or not.
+            if let Err(e) = store.keep_record(name).await {
+                warn!("Reaped-session sweep: the retention of {} could not be taken off: {}", coll, e);
+            }
+            store.schedule_reaping(name, stamp).await;
+        }
         // A query error reads as "present" — conservative: never drop on
         // uncertainty.
-        let meta_present = doc_present(db, &coll).await;
+        let meta_present = mark != Some(Mark::Gone);
         if meta_present {
             continue;
         }
-        let history_coll = format!("sessions.{}.history", name);
         let history_present = doc_present(db, &history_coll).await;
         if !session_is_reaped(meta_present, history_present) {
             continue;
@@ -357,6 +369,26 @@ async fn sweep_reaped_sessions(db: &WardsonDbClient) {
             info!("Reaped-session sweep: dropped collections of TTL-reaped session '{}'", name);
         }
     }
+}
+
+/// What a session's record says of a deletion.
+#[derive(Debug, PartialEq, Eq)]
+enum Mark {
+    /// There is no such document.
+    Gone,
+    /// It is there, and no deletion's.
+    Unmarked,
+    /// Deleted at this time.
+    Deleted(String),
+}
+
+/// `None` where the document cannot be read.
+async fn deletion_mark(db: &WardsonDbClient, collection: &str) -> Option<Mark> {
+    let docs = db.query(collection, &crate::sessions::deletion_mark_query()).await.ok()?;
+    Some(match docs.first() {
+        None => Mark::Gone,
+        Some(doc) => doc["deleted_at"].as_str().map_or(Mark::Unmarked, |stamp| Mark::Deleted(stamp.to_string())),
+    })
 }
 
 /// True when the collection's canonical single doc exists. Errors read as
@@ -915,6 +947,82 @@ mod reaped_sweep_tests {
             .collect();
         assert_eq!(asked.len(), 2);
         assert!(asked.iter().all(|body| body["fields"] == json!(["_id"]) && body["limit"] == json!(10)), "{asked:?}");
+    }
+
+    /// A deletion that is cut anywhere behind the session's record (a call
+    /// that failed, a reboot in between) schedules nothing further, or the
+    /// database would remove the record and leave a history whose name no
+    /// session could take again. The next boot goes through its steps; a
+    /// session that was restored it leaves alone.
+    #[tokio::test]
+    async fn a_boot_finishes_a_deletion_wherever_it_was_cut() {
+        let (server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        // The calls that change something, as "METHOD /path".
+        let changes = async |from: usize| -> Vec<String> {
+            let all = server.received_requests().await.unwrap_or_default();
+            all[from..].iter().filter(|r| ["PUT", "PATCH", "DELETE"].contains(&r.method.as_str())).map(|r| format!("{} {}", r.method, r.url.path())).collect()
+        };
+        let calls = async || server.received_requests().await.unwrap_or_default().len();
+        for name in ["unmarked", "unscheduled", "back"] {
+            store.create(name).await.unwrap();
+        }
+        store.soft_delete("back", "done with it").await.unwrap();
+        store.restore("back").await.unwrap();
+
+        let before = calls().await;
+        mem.fail_writes("sessions.unmarked.history", true);
+        // Its history is found and marked, and gets no retention.
+        mem.fail_calls("sessions.unscheduled.history", 2, 1);
+        for name in ["unmarked", "unscheduled"] {
+            store.soft_delete(name, "done with it").await.expect("its record says so, and it is hidden");
+        }
+        mem.fail_writes("sessions.unmarked.history", false);
+        assert_eq!(mem.refused(), 2, "one call of each failed");
+        let cut = changes(before).await;
+        assert!(!cut.iter().any(|call| call.starts_with("PUT ") && call.ends_with(".meta/ttl")), "no record is removed before its history can be: {cut:?}");
+
+        // Each boot until the documents are gone.
+        for _ in 0..2 {
+            let before = calls().await;
+            sweep_reaped_sessions(&db).await;
+            let steps = changes(before).await;
+            for name in ["unmarked", "unscheduled"] {
+                let marks = ["meta", "history"].map(|of| mem.docs(&format!("sessions.{name}.{of}"))[0]["deleted_at"].clone());
+                assert!(marks[0].is_string() && marks[0] == marks[1], "{name}: marked as its record is: {marks:?}");
+                let its: Vec<String> = steps.iter().filter(|call| call.contains(&format!("/sessions.{name}."))).cloned().collect();
+                assert_eq!(its[0], format!("DELETE /sessions.{name}.meta/ttl"), "its record waits for the others");
+                assert!(its[1].starts_with(&format!("PATCH /sessions.{name}.history/docs/")), "{steps:?}");
+                // The record's last; a summary there never was is no failure.
+                assert_eq!(its[2..], ["history", "summary", "meta"].map(|of| format!("PUT /sessions.{name}.{of}/ttl")));
+            }
+            assert_eq!(steps.len(), 10, "a restored session is left alone: {steps:?}");
+        }
+    }
+
+    /// A release up to v0.38.0 scheduled the record's removal whether the
+    /// history was marked or not. A boot takes that back before it goes
+    /// through the deletion's steps, so a mark that fails once more leaves
+    /// a record that waits for the next boot, and none that goes alone.
+    #[tokio::test]
+    async fn a_boot_takes_back_a_removal_that_would_take_the_record_alone() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        store.create("x").await.unwrap();
+        let mut record = mem.docs("sessions.x.meta").remove(0);
+        record["state"] = json!("Deleted");
+        record["deleted_at"] = json!("2026-10-02T00:00:00Z");
+        mem.put("sessions.x.meta", record);
+        db.set_ttl("sessions.x.meta", 7, "deleted_at").await.unwrap();
+        let due = || ["meta", "history"].map(|of| mem.is_due(&format!("sessions.x.{of}")));
+        assert_eq!(due(), [true, false], "as it was left");
+
+        mem.fail_writes("sessions.x.history", true);
+        sweep_reaped_sessions(&db).await;
+        assert_eq!(due(), [false, false], "the mark failed: nothing is removed");
+        mem.fail_writes("sessions.x.history", false);
+        sweep_reaped_sessions(&db).await;
+        assert_eq!(due(), [true, true], "the next boot: both");
     }
 
     /// Every collection's policy goes before the collection, summary first

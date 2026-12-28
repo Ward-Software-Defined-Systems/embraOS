@@ -178,6 +178,46 @@ pub struct SessionHistory {
     pub turns: Vec<Message>,
 }
 
+impl SessionHistory {
+    /// The history of a session that has taken no turn yet.
+    fn begun(name: &str) -> Self {
+        Self { session_name: name.to_string(), format_version: CURRENT_SESSION_FORMAT, turns: Vec::new() }
+    }
+}
+
+/// A document's id in the database, as a read returned it.
+fn doc_id(doc: &serde_json::Value) -> Option<String> {
+    doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// A session's history document, read: its id and what it holds. `None`
+/// where the collection or the document is not there.
+async fn read_history(db: &WardsonDbClient, name: &str) -> Result<Option<(String, SessionHistory)>> {
+    let doc = match db.query(&format!("sessions.{name}.history"), &history_query_body()).await {
+        Ok(docs) => docs.into_iter().next(),
+        Err(e) if crate::db::error::is_not_found(&e) => None,
+        Err(e) => return Err(e),
+    };
+    let Some(doc) = doc else { return Ok(None) };
+    let id = doc_id(&doc).ok_or_else(|| anyhow::anyhow!("the history document has no id"))?;
+    Ok(Some((id, serde_json::from_value(doc)?)))
+}
+
+/// Writes a session's history whole: over its document, or as its one
+/// document where it has none. Returns the document's id.
+async fn write_history(db: &WardsonDbClient, name: &str, id: Option<&str>, history: &SessionHistory) -> Result<String> {
+    let collection = format!("sessions.{name}.history");
+    let doc = serde_json::to_value(history)?;
+    if let Some(id) = id {
+        db.update(&collection, id, &doc).await?;
+        return Ok(id.to_string());
+    }
+    if !db.collection_exists(&collection).await? {
+        db.create_collection(&collection).await?;
+    }
+    db.write(&collection, &doc).await
+}
+
 fn default_legacy_format_version() -> u32 {
     // Pre-v7 session docs lack this field; serde fills with 1 (legacy)
     // so the read-only guard in append_turn correctly rejects them.
@@ -201,11 +241,31 @@ pub(crate) fn doc_ids_query() -> serde_json::Value {
     body
 }
 
+/// [`history_query_body`] for a deletion's mark alone, on a session's
+/// record.
+pub(crate) fn deletion_mark_query() -> serde_json::Value {
+    let mut body = history_query_body();
+    body["fields"] = serde_json::json!(["deleted_at"]);
+    body
+}
+
 /// Operator-facing listing order: most recently active first. Stable
 /// sort, so sessions with identical timestamps keep the incoming
 /// collection-name (alphabetical) order as the deterministic tie-break.
 pub(crate) fn sort_by_last_active_desc(sessions: &mut [SessionMeta]) {
     sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active));
+}
+
+/// A session's record as it is stored. One with a deletion's stamp is a
+/// deleted session's whatever its state says: the database removes it by the
+/// stamp, and a release up to v0.38.0 closed the sessions of an epoch that
+/// ended, one that the operator had deleted among them.
+fn record_of(doc: serde_json::Value) -> serde_json::Result<SessionMeta> {
+    let mut meta: SessionMeta = serde_json::from_value(doc)?;
+    if meta.deleted_at.is_some() {
+        meta.state = SessionState::Deleted;
+    }
+    Ok(meta)
 }
 
 /// Pure soft-delete transition on a meta doc (unit-tested; the async
@@ -256,6 +316,9 @@ pub struct SessionStore {
     write_locks: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     >,
+    /// Held by a deletion and by a restore from the first of their steps to
+    /// the last: each goes over all of a session's collections.
+    removals: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 pub struct SessionManager {
@@ -351,6 +414,7 @@ impl SessionManager {
             store: SessionStore {
                 db,
                 write_locks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                removals: std::sync::Arc::default(),
             },
             active_session: None,
             briefing_attempts: std::collections::HashMap::new(),
@@ -471,18 +535,25 @@ impl SessionStore {
         locks.entry(name.to_string()).or_default().clone()
     }
 
+    /// Whether a session of this name is on record. That its collection is
+    /// there is no answer: the database removes the documents of a deleted
+    /// session once its time is over, and the empty collections stay until
+    /// the next boot.
     pub async fn session_exists(&self, name: &str) -> Result<bool> {
-        let meta = format!("sessions.{}.meta", name);
-        self.db.collection_exists(&meta).await
+        Ok(self.first_doc_id(&format!("sessions.{name}.meta")).await?.is_some())
     }
 
     /// Create the session's two documents. Runtime state is the caller's:
     /// a session is made active on the manager. A name that begins as an
     /// epoch's session does is refused here, for every way an operator
     /// makes a session: that prefix is the brain's own
-    /// ([`Self::create_for_epoch`]).
+    /// ([`Self::create_for_epoch`]). So is Learning Mode's name, which no
+    /// console can switch to.
     pub async fn create(&self, name: &str) -> Result<SessionMeta> {
         valid_session_name(name).map_err(|e| anyhow::anyhow!(e))?;
+        if name == "learning" {
+            anyhow::bail!("'learning' is not a name for a session of yours: it is the session of Learning Mode, which is only read");
+        }
         if name.starts_with(crate::swarm::SESSION_PREFIX) {
             anyhow::bail!(reserved_for_an_epoch(name));
         }
@@ -536,20 +607,30 @@ impl SessionStore {
         // docs that only ever surface as listing ghosts and soft-delete
         // survivors. TTL-reaped residue collections (docs gone, awaiting
         // the boot sweep) are legitimately reusable, so an existing but
-        // empty meta collection passes. Best-effort read: a query error
-        // here must not block creation — a genuinely down DB fails the
-        // writes below anyway.
+        // empty meta collection passes. A document there is a session,
+        // whether or not it can be read as one, and a look that fails is no
+        // absence: the history below is written over.
         let meta_coll_exists = self.db.collection_exists(&meta_collection).await?;
-        if meta_coll_exists && self.get_meta(name).await.ok().flatten().is_some() {
+        if meta_coll_exists && self.first_doc_id(&meta_collection).await?.is_some() {
             anyhow::bail!("session '{}' already exists", name);
         }
 
-        // Create collections
+        // What is left of a making that got no further has no turns, and of
+        // a deleted session it is marked so: either is begun anew. Turns
+        // that nothing says are deleted are not written over.
+        let left = if self.db.collection_exists(&history_collection).await? {
+            self.db.query(&history_collection, &history_query_body()).await?.into_iter().next()
+        } else {
+            None
+        };
+        if let Some(doc) = &left
+            && doc.get("deleted_at").is_none_or(serde_json::Value::is_null)
+            && doc["turns"].as_array().is_none_or(|turns| !turns.is_empty())
+        {
+            anyhow::bail!("there is a history of a session '{name}' without the session's own record, and it is not written over: pick another name");
+        }
         if !meta_coll_exists {
             self.db.create_collection(&meta_collection).await?;
-        }
-        if !self.db.collection_exists(&history_collection).await? {
-            self.db.create_collection(&history_collection).await?;
         }
 
         // Stamp the active provider on the new session so cross-provider
@@ -588,17 +669,13 @@ impl SessionStore {
             last_request: None,
         };
 
-        let history = SessionHistory {
-            session_name: name.to_string(),
-            format_version: CURRENT_SESSION_FORMAT,
-            turns: Vec::new(),
-        };
+        let history = SessionHistory::begun(name);
 
+        // The history first: the meta document is what makes the session,
+        // and a session never stands without a history to take its turns.
+        write_history(&self.db, name, left.as_ref().and_then(doc_id).as_deref(), &history).await?;
         self.db
             .write(&meta_collection, &serde_json::to_value(&meta)?)
-            .await?;
-        self.db
-            .write(&history_collection, &serde_json::to_value(&history)?)
             .await?;
         Ok(meta)
     }
@@ -636,9 +713,11 @@ impl SessionStore {
     /// (`last_request`). A turn whose model counted none leaves what is
     /// there.
     ///
+    /// A session that has no history document (its making was cut in
+    /// between) has one begun with the turn.
+    ///
     /// Returns how many messages the history holds with the turn, which
-    /// the consoles are told (`send_history_length`); `None` when no
-    /// history document was there to take it.
+    /// the consoles are told (`send_history_length`).
     pub async fn append_turn(
         &self,
         name: &str,
@@ -646,56 +725,42 @@ impl SessionStore {
         events_seen_at: Option<DateTime<Utc>>,
         closes: Option<&str>,
         led_by: Option<(&str, DateTime<Utc>)>,
-    ) -> Result<Option<usize>, SessionError> {
+    ) -> Result<usize, SessionError> {
         let lock = self.write_lock(name);
         let _held = lock.lock().await;
 
-        let collection = format!("sessions.{}.history", name);
-        let results = self
-            .db
-            .query(&collection, &history_query_body())
-            .await
-            .map_err(SessionError::Io)?;
-
-        // Stamped after a successful push so the meta write below can
-        // mirror the history length; stays None when no history doc
-        // exists (the meta write still runs for last_active).
-        let mut appended_turn_count: Option<u32> = None;
-
-        if let Some(doc) = results.into_iter().next() {
-            let history: SessionHistory = serde_json::from_value(doc.clone())
-                .map_err(|e| SessionError::Io(e.into()))?;
-
-            // Legacy session freeze (NATIVE-TOOLS-01 Stage 8). Sessions
-            // created before v7 migration have format_version = 1 (either
-            // stamped by run_v7_native_tools or defaulted via serde).
-            // Their content may contain [TOOL:...] strings from the
-            // legacy dispatcher; appending new turns would interleave
-            // incompatible formats. Read-only is the locked policy.
-            if history.format_version < CURRENT_SESSION_FORMAT {
-                return Err(SessionError::LegacyReadOnly(name.to_string()));
+        let (id, mut history) = match read_history(&self.db, name).await.map_err(SessionError::Io)? {
+            Some((id, history)) => (Some(id), history),
+            None => {
+                if self.first_doc_id(&format!("sessions.{name}.meta")).await.map_err(SessionError::Io)?.is_none() {
+                    return Err(SessionError::Io(anyhow::anyhow!("there is no session '{name}'")));
+                }
+                tracing::warn!(target: "sessions", session = %name, "the session has no history document: this turn begins one");
+                (None, SessionHistory::begun(name))
             }
+        };
 
-            let mut history = history;
-            history.turns.extend(messages.iter().cloned());
-            appended_turn_count = Some(history.turns.len() as u32);
-
-            if let Some(id) = doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()) {
-                self.db
-                    .update(&collection, id, &serde_json::to_value(&history)
-                        .map_err(|e| SessionError::Io(e.into()))?)
-                    .await
-                    .map_err(|e| if crate::db::error::is_too_large(&e) { SessionError::Full(name.to_string()) } else { SessionError::Io(e) })?;
-            }
+        // Legacy session freeze (NATIVE-TOOLS-01 Stage 8). Sessions
+        // created before v7 migration have format_version = 1 (either
+        // stamped by run_v7_native_tools or defaulted via serde).
+        // Their content may contain [TOOL:...] strings from the
+        // legacy dispatcher; appending new turns would interleave
+        // incompatible formats. Read-only is the locked policy.
+        if history.format_version < CURRENT_SESSION_FORMAT {
+            return Err(SessionError::LegacyReadOnly(name.to_string()));
         }
+
+        history.turns.extend(messages.iter().cloned());
+        let held = history.turns.len();
+        write_history(&self.db, name, id.as_deref(), &history)
+            .await
+            .map_err(|e| if crate::db::error::is_too_large(&e) { SessionError::Full(name.to_string()) } else { SessionError::Io(e) })?;
 
         // last_active, the turn-count mirror and the watermark, in one
         // write. The history write is the source of truth for the turn.
         self.rewrite_meta_locked(name, |meta| {
             meta.last_active = Utc::now();
-            if let Some(n) = appended_turn_count {
-                meta.turn_count = Some(n);
-            }
+            meta.turn_count = Some(held as u32);
             if let Some(at) = events_seen_at {
                 meta.events_seen_at = Some(at);
             }
@@ -711,7 +776,7 @@ impl SessionStore {
 
         // The turn is saved once a power cut cannot take it (`durable`).
         crate::durable::sync_data().await;
-        Ok(appended_turn_count.map(|n| n as usize))
+        Ok(held)
     }
 
     /// Put a turn on record before its first model call: the operator's
@@ -804,7 +869,14 @@ impl SessionStore {
     /// afterwards (TTL reaps docs, never collections).
     /// The manager's runtime state of the session is the caller's to drop
     /// (`SessionManager::forget`).
+    ///
+    /// A record that has its retention already (a release up to v0.38.0
+    /// left it there when it restored a session) would be due from its stamp
+    /// on, whatever becomes of the steps behind it: the retention is taken
+    /// off first, and [`Self::schedule_reaping`] sets it last.
     pub async fn soft_delete(&self, name: &str, reason: &str) -> Result<()> {
+        let _alone = self.removals.lock().await;
+        self.keep_record(name).await.map_err(|e| anyhow::anyhow!("nothing was deleted: {e}"))?;
         let stamp = Utc::now().to_rfc3339();
         let found = self
             .rewrite_meta(name, |m| apply_soft_delete(m, reason, &stamp))
@@ -812,82 +884,119 @@ impl SessionStore {
         if !found {
             anyhow::bail!("session '{}' has no meta doc to delete", name);
         }
+        self.schedule_reaping(name, &stamp).await;
+        Ok(())
+    }
 
-        // Best-effort per step from here (warn, don't fail): the meta
-        // rewrite above is the authoritative Deleted marker — a partially
-        // stamped session still hides correctly and reaps whatever was
-        // stamped; the ghost sweep only drops collections whose meta AND
-        // history docs are both gone.
+    /// Takes the retention off the session's record: from the database's
+    /// next look on it is not removed, whatever it says.
+    pub(crate) async fn keep_record(&self, name: &str) -> Result<()> {
+        self.db.delete_ttl(&format!("sessions.{name}.meta")).await
+    }
+
+    /// The rest of a deletion once the session's record says that it is
+    /// deleted, which hides it: its history and its summary are marked as
+    /// the record is, and each collection gets its retention, the record's
+    /// the last. It ends at the first step that fails: a record that is
+    /// removed before its history can be would leave the history, and with
+    /// it the session's name, for good. Every step can be repeated, and a
+    /// boot goes through them for each deleted session that is left
+    /// (`migrations::sweep_reaped_sessions`).
+    pub(crate) async fn schedule_reaping(&self, name: &str, stamp: &str) {
         let meta_coll = format!("sessions.{}.meta", name);
         let history_coll = format!("sessions.{}.history", name);
         let summary_coll = format!("sessions.{}.summary", name);
 
-        self.patch_deleted_at(&history_coll, Some(&stamp)).await;
-        let mut ttl_colls = vec![meta_coll, history_coll];
-        if self.db.collection_exists(&summary_coll).await.unwrap_or(false) {
-            self.patch_deleted_at(&summary_coll, Some(&stamp)).await;
-            ttl_colls.push(summary_coll);
-        }
-        for coll in &ttl_colls {
-            if let Err(e) = self
-                .db
-                .set_ttl(coll, SESSION_DELETE_RETENTION_DAYS, "deleted_at")
-                .await
-            {
-                tracing::warn!(target: "sessions", collection = %coll, error = %e,
-                    "TTL scheduling failed — session stays hidden but won't auto-reap");
+        for coll in [&history_coll, &summary_coll] {
+            if !self.patch_deleted_at(coll, Some(stamp)).await {
+                tracing::warn!(target: "sessions", collection = %coll, "what is left of the deleted session was not marked: the next boot marks it, and the session stays hidden until then");
+                return;
             }
         }
-        Ok(())
+        for coll in [&history_coll, &summary_coll, &meta_coll] {
+            match self.db.set_ttl(coll, SESSION_DELETE_RETENTION_DAYS, "deleted_at").await {
+                // A collection that is not there holds nothing to remove.
+                Err(e) if !crate::db::error::is_not_found(&e) => {
+                    tracing::warn!(target: "sessions", collection = %coll, error = %e, "the deleted session's removal is not scheduled: the next boot schedules it, and the session stays hidden until then");
+                    return;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Undo a soft delete during the grace period: clear the stamps and
-    /// return the session `Detached`. Errors if the meta doc is already
-    /// gone (TTL-reaped — nothing left to restore). The TTL config is
-    /// deliberately left in place: docs without a `deleted_at` stamp never
-    /// match the reaper's cutoff, and a future delete of the same name
-    /// reuses it.
+    /// return the session `Detached`. Errors if the meta doc or the
+    /// history doc is already gone (TTL-reaped, one collection at a time:
+    /// nothing left to restore). The history and the summary keep their
+    /// retention: a doc without a `deleted_at` stamp never matches the
+    /// reaper's cutoff.
+    ///
+    /// Where there is one to go back to, the record's retention goes first,
+    /// then the history and the summary are released, and the record is
+    /// written last. A restore that gets no further leaves a deleted session,
+    /// whose record stays until a boot has marked the rest again, and which
+    /// can be asked for once more. With the record first, a session that is
+    /// in use would lose its history to the database days later.
     pub async fn restore(&self, name: &str) -> Result<()> {
-        let found = self.rewrite_meta(name, apply_restore).await?;
-        if !found {
-            anyhow::bail!(
-                "session '{}' has no meta doc — already reaped, nothing to restore",
-                name
-            );
-        }
+        let _alone = self.removals.lock().await;
         let history_coll = format!("sessions.{}.history", name);
         let summary_coll = format!("sessions.{}.summary", name);
-        self.patch_deleted_at(&history_coll, None).await;
-        if self.db.collection_exists(&summary_coll).await.unwrap_or(false) {
-            self.patch_deleted_at(&summary_coll, None).await;
+        let reaped = || anyhow::anyhow!("session '{name}' has no meta doc — already reaped, nothing to restore");
+        if !self.session_exists(name).await? {
+            return Err(reaped());
+        }
+        if self.first_doc_id(&history_coll).await?.is_none() {
+            anyhow::bail!("session '{name}' cannot be restored: its history is gone");
+        }
+        self.keep_record(name).await?;
+        for (coll, what) in [(&history_coll, "history"), (&summary_coll, "summary")] {
+            if !self.patch_deleted_at(coll, None).await {
+                anyhow::bail!("the {what} of session '{name}' could not be taken back from its removal. Nothing was restored; try again");
+            }
+        }
+        if !self.rewrite_meta(name, apply_restore).await? {
+            // The database removed the record since the look: the history
+            // is marked again, and goes after it.
+            self.patch_deleted_at(&history_coll, Some(&Utc::now().to_rfc3339())).await;
+            return Err(reaped());
         }
         Ok(())
     }
 
     /// Stamp (or clear, with `None`) `deleted_at` on a collection's
-    /// canonical single doc. Best-effort: an absent collection/doc is fine
-    /// (a session may have no summary), and the meta doc remains the
-    /// authoritative deletion marker either way.
-    async fn patch_deleted_at(&self, collection: &str, stamp: Option<&str>) {
-        let doc = match self.db.query(collection, &history_query_body()).await {
-            Ok(docs) => docs.into_iter().next(),
+    /// canonical single doc. An absent collection/doc is fine (a session may
+    /// have no summary), and the meta doc remains the authoritative deletion
+    /// marker either way. `false`: a document may stand there as it was.
+    async fn patch_deleted_at(&self, collection: &str, stamp: Option<&str>) -> bool {
+        let id = match self.first_doc_id(collection).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return true,
             Err(e) => {
                 tracing::debug!(target: "sessions", collection = %collection, error = %e,
                     "deleted_at patch skipped (query failed)");
-                return;
+                return false;
             }
-        };
-        let Some(doc) = doc else { return };
-        let Some(id) = doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()) else {
-            return;
         };
         if let Err(e) = self
             .db
-            .patch_document(collection, id, &deleted_at_patch(stamp))
+            .patch_document(collection, &id, &deleted_at_patch(stamp))
             .await
         {
             tracing::warn!(target: "sessions", collection = %collection, error = %e,
                 "deleted_at patch failed");
+            return false;
+        }
+        true
+    }
+
+    /// The id of a collection's canonical single doc, read without the doc:
+    /// `None` where the collection or the doc is not there.
+    async fn first_doc_id(&self, collection: &str) -> Result<Option<String>> {
+        match self.db.query(collection, &doc_ids_query()).await {
+            Ok(docs) => Ok(docs.first().and_then(doc_id)),
+            Err(e) if crate::db::error::is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -917,7 +1026,7 @@ impl SessionStore {
                         .or(doc.get("id"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    if let Ok(meta) = serde_json::from_value::<SessionMeta>(doc) {
+                    if let Ok(meta) = record_of(doc) {
                         sessions.push((col.clone(), doc_id, meta));
                     }
                 }
@@ -1007,7 +1116,7 @@ impl SessionStore {
         Ok(results
             .into_iter()
             .next()
-            .and_then(|doc| serde_json::from_value::<SessionMeta>(doc).ok()))
+            .and_then(|doc| record_of(doc).ok()))
     }
 
     pub async fn get_most_recent_active(&self) -> Result<Option<SessionMeta>> {
@@ -1019,10 +1128,14 @@ impl SessionStore {
             .max_by_key(|s| s.last_active))
     }
 
+    /// A deleted session stays one: the end of an epoch closes each of its
+    /// sessions, one that the operator has deleted meanwhile too.
     async fn update_state(&self, name: &str, state: SessionState) -> Result<()> {
         self.rewrite_meta(name, |meta| {
-            meta.state = state;
-            meta.last_active = Utc::now();
+            if meta.state != SessionState::Deleted {
+                meta.state = state;
+                meta.last_active = Utc::now();
+            }
         })
         .await?;
         Ok(())
@@ -1061,7 +1174,7 @@ impl SessionStore {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             if let Some(id) = id {
-                let mut meta: SessionMeta = serde_json::from_value(doc)?;
+                let mut meta = record_of(doc)?;
                 f(&mut meta);
                 self.db
                     .update(&meta_collection, &id, &serde_json::to_value(&meta)?)
@@ -1147,7 +1260,7 @@ mod append_turn_tests {
             .append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(at), None, None)
             .await
             .expect("saved");
-        assert_eq!(held, Some(3), "the history's length with the turn: the earlier message and the two");
+        assert_eq!(held, 3, "the history's length with the turn: the earlier message and the two");
 
         let writes = puts(&server).await;
         let paths: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
@@ -1161,6 +1274,307 @@ mod append_turn_tests {
         assert_eq!(writes[1].1["turn_count"], json!(3));
         assert_eq!(writes[1].1["events_seen_at"], json!("2026-10-29T10:00:00Z"));
         assert_eq!(writes[1].1["state"], json!("Active"));
+    }
+
+    fn meta_of(name: &str) -> serde_json::Value {
+        json!({"id": "m1", "name": name, "state": "Active", "created_at": "2026-10-01T00:00:00Z", "last_active": "2026-10-01T00:00:00Z"})
+    }
+
+    /// A session is two documents, written one after the other, and one
+    /// whose making was cut in between has no history to take its turns:
+    /// the turn begins it, and is saved like any other. Nothing was written
+    /// of such a turn before and nothing was said, and its record was gone
+    /// too. A session that is not there at all takes no turn, and says so.
+    #[tokio::test]
+    async fn a_turn_begins_the_history_of_a_session_that_has_none() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        let turn = [Message::user("q"), Message::assistant("a")];
+        for (name, made) in [("emptied", true), ("cut", false)] {
+            let (meta, history) = (format!("sessions.{name}.meta"), format!("sessions.{name}.history"));
+            mem.put(&meta, meta_of(name));
+            if made {
+                mem.make(&history);
+            }
+            let open = store.open_turn(name, &turn[0], 0).await.expect("on record");
+
+            store.append_turn(name, &turn, None, Some(&open), None).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(store.load_history(name).await.unwrap().len(), 2, "{name}");
+            let recorded = store.get_meta(name).await.unwrap().expect("its record");
+            assert_eq!((recorded.turn_count, recorded.open_turns.len()), (Some(2), 0), "{name}");
+            // The next one goes on in the same document.
+            store.append_turn(name, &turn, None, None, None).await.unwrap();
+            let held = mem.docs(&history);
+            assert_eq!((held.len(), held[0]["turns"].as_array().unwrap().len()), (1, 4), "{name}");
+            assert_eq!((&held[0]["format_version"], &held[0]["session_name"]), (&json!(CURRENT_SESSION_FORMAT), &json!(name)));
+        }
+
+        let err = store.append_turn("nowhere", &turn, None, None, None).await.expect_err("no such session");
+        assert!(matches!(err, SessionError::Io(_)) && err.to_string().contains("nowhere"), "{err}");
+        assert!(!mem.has("sessions.nowhere.history"), "and none is begun for it");
+    }
+
+    /// The history is written before the document that makes the session:
+    /// where either write fails there is no session, and making it once
+    /// more leaves it one history.
+    #[tokio::test]
+    async fn a_session_is_made_with_its_history_or_not_at_all() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        for failing in ["sessions.notes.history", "sessions.notes.meta"] {
+            for name in ["sessions.notes.meta", "sessions.notes.history"] {
+                mem.make(name);
+            }
+            // The looks before the writes are answered: the write fails.
+            mem.fail_writes(failing, true);
+            store.create("notes").await.expect_err("a write failed");
+            assert!(store.get_meta("notes").await.unwrap().is_none(), "{failing}: no session is left behind");
+            mem.fail_writes(failing, false);
+        }
+        store.create("notes").await.expect("made once the database takes it");
+        assert_eq!((mem.docs("sessions.notes.meta").len(), mem.docs("sessions.notes.history").len()), (1, 1));
+    }
+
+    /// A session that is there is not made again, whatever its record says:
+    /// Learning Mode's own is no session's, another build may have written
+    /// one this build cannot read, and a look can fail. Making such a name
+    /// anew would leave its history empty. A name is free again once what
+    /// is left of its session is marked as deleted.
+    #[tokio::test]
+    async fn a_session_that_is_there_is_never_made_again() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        let turns = json!([{"role": "user", "content": "hello"}]);
+        // As Learning Mode leaves its own (`save_learning_history`).
+        mem.put("sessions.learning.history", json!({"_id": "learning", "turns": turns, "completed_at": "2026-10-01T00:00:00Z"}));
+        mem.put("sessions.learning.meta", json!({"_id": "learning", "name": "learning", "state": "Closed", "created_at": "2026-10-01T00:00:00Z", "last_active": "2026-10-01T00:00:00Z"}));
+        for name in ["odd", "far", "bare"] {
+            mem.put(&format!("sessions.{name}.history"), json!({"session_name": name, "format_version": CURRENT_SESSION_FORMAT, "turns": turns}));
+        }
+        mem.put("sessions.odd.meta", json!({"name": "odd"}));
+        mem.put("sessions.far.meta", meta_of("far"));
+
+        for (name, why) in [("learning", "Learning Mode"), ("odd", "already exists"), ("far", ""), ("bare", "a history")] {
+            let held = || (mem.docs(&format!("sessions.{name}.meta")), mem.docs(&format!("sessions.{name}.history")));
+            let before = held();
+            if name == "far" {
+                // Whether its collection is there is answered; its record is not.
+                mem.fail_calls("sessions.far.meta", 1, 1);
+            }
+            let err = store.create(name).await.expect_err(name).to_string();
+            assert!(err.contains(why), "{name}: {err}");
+            assert_eq!(held(), before, "{name}: nothing is written");
+        }
+        assert_eq!(mem.refused(), 1, "one look failed");
+        assert!(!mem.has("sessions.bare.meta"), "and no session of that name is begun");
+
+        // The database removes a deleted session's documents one collection
+        // at a time: its record is gone, and its history is not yet.
+        mem.put("sessions.gone.history", json!({"session_name": "gone", "format_version": CURRENT_SESSION_FORMAT, "turns": turns, "deleted_at": "2026-10-02T00:00:00Z"}));
+        mem.make("sessions.gone.meta");
+        store.create("gone").await.expect("the name is free again");
+        let held = mem.docs("sessions.gone.history");
+        assert_eq!((held.len(), &held[0]["turns"], held[0].get("deleted_at")), (1, &json!([]), None), "one history, begun anew and marked as deleted no more");
+    }
+
+    /// The database removes a deleted session's documents one collection at
+    /// a time. Once its history is gone there is nothing to come back to: a
+    /// restore says so, and leaves the rest to be removed.
+    #[tokio::test]
+    async fn a_session_whose_history_is_gone_is_not_restored() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create("kept").await.unwrap();
+        store.soft_delete("kept", "done with it").await.unwrap();
+        store.restore("kept").await.expect("its history is there");
+        assert_eq!(store.get_meta("kept").await.unwrap().unwrap().state, SessionState::Detached);
+
+        for (name, made) in [("emptied", true), ("dropped", false)] {
+            let mut meta = meta_of(name);
+            meta["state"] = json!("Deleted");
+            meta["deleted_at"] = json!("2026-10-02T00:00:00Z");
+            mem.put(&format!("sessions.{name}.meta"), meta);
+            if made {
+                mem.make(&format!("sessions.{name}.history"));
+            }
+            let why = store.restore(name).await.expect_err("nothing is left to restore").to_string();
+            assert!(why.contains("its history is gone"), "{name}: {why}");
+            let left = store.get_meta(name).await.unwrap().unwrap();
+            assert_eq!((left.state, left.deleted_at.is_some()), (SessionState::Deleted, true), "{name}");
+            store.db.set_ttl(&format!("sessions.{name}.meta"), SESSION_DELETE_RETENTION_DAYS, "deleted_at").await.unwrap();
+            store.restore(name).await.expect_err("nor when it is asked for again");
+            assert!(mem.is_due(&format!("sessions.{name}.meta")), "{name}: its record goes when it was to go");
+        }
+    }
+
+    /// The end of an epoch closes each of its sessions, one that the
+    /// operator has deleted meanwhile too. That one stays deleted: the
+    /// database removes it by its stamp, and until then it would be listed
+    /// and taken for one to go on in. A record an earlier release closed so
+    /// is read as a deleted session's.
+    #[tokio::test]
+    async fn a_session_that_is_closed_after_its_deletion_stays_deleted() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create("kept").await.unwrap();
+        store.soft_delete("kept", "done with it").await.unwrap();
+        store.close("kept").await.unwrap();
+        let mut record = mem.docs("sessions.kept.meta").remove(0);
+        assert_eq!((&record["state"], record["deleted_at"].is_string()), (&json!("Deleted"), true));
+
+        // As a release up to v0.38.0 left it.
+        record["state"] = json!("Closed");
+        mem.put("sessions.kept.meta", record);
+        assert_eq!(store.get_meta("kept").await.unwrap().unwrap().state, SessionState::Deleted);
+        assert_eq!(store.list().await.unwrap().iter().map(|meta| meta.state.clone()).collect::<Vec<_>>(), [SessionState::Deleted]);
+        store.reattach("kept").await.expect_err("nobody goes into it");
+        store.restore("kept").await.expect("and it can be restored");
+        let back = store.get_meta("kept").await.unwrap().unwrap();
+        assert_eq!((back.state, back.deleted_at), (SessionState::Detached, None));
+    }
+
+    /// A restore that fails at any write leaves a deleted session, which is
+    /// restored by asking once more. A record that came back before its
+    /// history would be a session in use whose history the database removes
+    /// days later.
+    #[tokio::test]
+    async fn a_restore_that_fails_leaves_a_deleted_session_that_can_be_restored() {
+        let (server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create("kept").await.unwrap();
+        store.soft_delete("kept", "done with it").await.unwrap();
+        for failing in ["sessions.kept.history", "sessions.kept.meta"] {
+            mem.fail_writes(failing, true);
+            store.restore("kept").await.expect_err(failing);
+            mem.fail_writes(failing, false);
+            let left = store.get_meta("kept").await.unwrap().unwrap();
+            assert_eq!((left.state, left.deleted_at.is_some()), (SessionState::Deleted, true), "{failing}");
+        }
+        store.restore("kept").await.expect("asked for once more");
+        let back = store.get_meta("kept").await.unwrap().unwrap();
+        assert_eq!((back.state, back.deleted_at), (SessionState::Detached, None));
+        assert!(mem.docs("sessions.kept.history")[0]["deleted_at"].is_null(), "its history is nothing the database removes");
+
+        // The database removes the record between the restore's look at it
+        // and the write: the history goes after it, and the name is free.
+        store.soft_delete("kept", "done with it").await.unwrap();
+        let record = json!({"ok": true, "meta": {}, "data": mem.docs("sessions.kept.meta")});
+        Mock::given(method("POST")).and(path("/sessions.kept.meta/query")).respond_with(ResponseTemplate::new(200).set_body_json(record)).up_to_n_times(1).with_priority(1).mount(&server).await;
+        mem.clear("sessions.kept.meta");
+        let why = store.restore("kept").await.expect_err("its record is gone").to_string();
+        assert!(why.contains("already reaped"), "{why}");
+        assert!(mem.docs("sessions.kept.history")[0]["deleted_at"].is_string(), "marked as before");
+        store.create("kept").await.expect("the name is free");
+    }
+
+    /// The database removes what is marked as deleted once its time is
+    /// over, one collection at a time. A deletion or a restore whose calls
+    /// fail anywhere, one of them or all from there on, leaves nothing to it
+    /// that would do harm: no session in use loses a document, and the
+    /// record of a deleted one goes with the others and never without them,
+    /// or its history would stay and keep the name for good. That holds for
+    /// a session that was deleted and restored before too, whose collections
+    /// have their retention. The next boot, or asking once more, finishes
+    /// what was begun.
+    #[tokio::test]
+    async fn a_deletion_or_a_restore_cut_anywhere_leaves_no_half_of_a_session_to_be_removed() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        let part = |of: &str| format!("sessions.x.{of}");
+        const PARTS: [&str; 3] = ["meta", "history", "summary"];
+        let due = || PARTS.map(|of| mem.is_due(&part(of)));
+        let live = async || store.get_meta("x").await.unwrap().unwrap().state != SessionState::Deleted;
+        let mut cuts = 0;
+        for (deleted_before, restoring) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (failing, count) in [("meta", 1), ("history", 1), ("summary", 1), ("", u64::MAX)] {
+                for skip in 0.. {
+                    for of in PARTS {
+                        mem.drop_collection(&part(of));
+                    }
+                    store.create("x").await.unwrap();
+                    mem.put(&part("summary"), json!({"summary": "words"}));
+                    if deleted_before {
+                        store.soft_delete("x", "done with it").await.unwrap();
+                        store.restore("x").await.unwrap();
+                        // As a release up to v0.38.0 restored it: the record
+                        // kept its retention.
+                        store.db.set_ttl(&part("meta"), SESSION_DELETE_RETENTION_DAYS, "deleted_at").await.unwrap();
+                    }
+                    if restoring {
+                        store.soft_delete("x", "done with it").await.unwrap();
+                        assert_eq!(due(), [true; 3]);
+                    }
+
+                    let failing = if failing.is_empty() { String::new() } else { part(failing) };
+                    let refused = mem.refused();
+                    mem.fail_calls(&failing, skip, count);
+                    let said = if restoring { store.restore("x").await } else { store.soft_delete("x", "done with it").await };
+                    mem.fail_calls(&failing, 0, 0);
+                    let at = format!("deleted before: {deleted_before}, a restore: {restoring}, call {skip} of '{failing}' and {count} in all, said {said:?}");
+
+                    let left = due();
+                    match live().await {
+                        true => assert_eq!(left, [false; 3], "a session in use: {at}"),
+                        false => assert!(!left[0] || left == [true; 3], "the record would go alone: {left:?}, {at}"),
+                    }
+                    assert_eq!(live().await, said.is_ok() == restoring, "what is said is what is: {at}");
+                    if restoring {
+                        store.restore("x").await.unwrap_or_else(|e| panic!("asked for once more: {e}, {at}"));
+                        assert_eq!((live().await, due()), (true, [false; 3]), "{at}");
+                    } else if said.is_ok() {
+                        let stamp = store.get_meta("x").await.unwrap().unwrap().deleted_at.unwrap();
+                        store.schedule_reaping("x", &stamp).await;
+                        assert_eq!(due(), [true; 3], "the next boot: {at}");
+                    }
+                    if mem.refused() == refused {
+                        break; // no call was left to fail
+                    }
+                    cuts += 1;
+                }
+            }
+        }
+        assert!(cuts > 60, "{cuts} cuts");
+    }
+
+    /// A restore that is asked for while the session is being deleted, from
+    /// another console, waits for the deletion's last step, and a deletion
+    /// for a restore's: between two of them it would bring back a session
+    /// whose history is marked after it.
+    #[tokio::test]
+    async fn a_restore_and_a_deletion_wait_for_each_other() {
+        let (server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create("x").await.unwrap();
+        let asked = async || server.received_requests().await.unwrap_or_default().len();
+        for restoring in [false, true] {
+            let before = asked().await;
+            let running = store.removals.lock().await;
+            let waiting = tokio::spawn({
+                let store = store.clone();
+                async move { if restoring { store.restore("x").await } else { store.soft_delete("x", "done with it").await } }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(asked().await, before, "it reads nothing before its turn");
+            drop(running);
+            waiting.await.unwrap().expect("done");
+            assert_eq!(mem.is_due("sessions.x.history"), !restoring);
+        }
+    }
+
+    /// The database removes a deleted session's documents and leaves their
+    /// collections, which only a boot drops: a machine that runs on has no
+    /// session there, and a turn that went into one would be saved nowhere.
+    #[tokio::test]
+    async fn a_session_whose_record_the_database_removed_is_not_there() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = SessionManager::new(db).store();
+        store.create("kept").await.unwrap();
+        assert!(store.session_exists("kept").await.unwrap());
+        mem.clear("sessions.kept.meta");
+        assert!(!store.session_exists("kept").await.unwrap(), "an empty collection is no session");
+        assert!(!store.session_exists("never").await.unwrap());
+        mem.fail("sessions.kept.meta", true);
+        store.session_exists("kept").await.expect_err("a look that failed is no absence");
     }
 
     /// A saved turn leaves the last request its model read on the session's

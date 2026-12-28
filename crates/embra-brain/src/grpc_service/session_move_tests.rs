@@ -17,6 +17,7 @@ use std::time::Duration;
 /// is the active one, and `research` holds another.
 struct Brain {
     _server: wiremock::MockServer,
+    mem: MemDb,
     db: Arc<WardsonDbClient>,
     sessions: Arc<RwLock<SessionManager>>,
     bus: Arc<MirrorBus>,
@@ -50,7 +51,7 @@ impl Brain {
         store.create("research").await.unwrap();
         store.append_turn("research", &[Message::user("the plan?"), Message::assistant("Three steps.")], None, None, None).await.unwrap();
         manager.active_session = Some("main".to_string());
-        Brain { _server: server, db, sessions: Arc::new(RwLock::new(manager)), bus: MirrorBus::new(), turns: Turns::for_a_test(), asked: questions::Asked::default() }
+        Brain { _server: server, mem, db, sessions: Arc::new(RwLock::new(manager)), bus: MirrorBus::new(), turns: Turns::for_a_test(), asked: questions::Asked::default() }
     }
 
     /// A console attached to this brain: its stream reads the bus from its
@@ -190,6 +191,36 @@ async fn a_switch_to_the_session_the_consoles_are_in_moves_nobody() {
 
     assert_eq!(answer[4], "info:Switched to session 'main' (2 messages)", "{answer:?}");
     assert_eq!(other.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
+}
+
+/// `/sessions restore` and `/sessions delete` say of a session that it is
+/// not there when the database says so, and of a look that failed that it
+/// failed: an operator who is told that nothing is left gives up a session
+/// that can be restored.
+#[tokio::test]
+async fn a_look_that_failed_is_not_told_as_a_session_that_is_not_there() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let store = brain.sessions.read().await.store();
+    store.create("gone").await.unwrap();
+    store.soft_delete("gone", "finished").await.unwrap();
+    brain.mem.put("sessions.odd.meta", serde_json::json!({"name": "odd"}));
+    for (what, there) in [("restore", "gone"), ("delete", "research")] {
+        for skip in 0..2 {
+            brain.mem.fail_calls(&format!("sessions.{there}.meta"), skip, 1);
+            let answer = answered(&console.ctx, typed("/sessions", &format!("{what} {there}"))).await;
+            brain.mem.fail_calls("", 0, 0);
+            assert!(answer.len() == 1 && answer[0].starts_with(&format!("info:Could not check session '{there}': ")), "{what}, call {skip}: {answer:?}");
+            assert!(answer[0].ends_with(" Nothing was changed; try again."), "{answer:?}");
+        }
+        let answer = answered(&console.ctx, typed("/sessions", &format!("{what} odd"))).await;
+        assert_eq!(answer, ["info:The record of session 'odd' cannot be read. Nothing was changed."], "{what}");
+        let answer = answered(&console.ctx, typed("/sessions", &format!("{what} nowhere"))).await;
+        assert!(answer.len() == 1 && answer[0].starts_with("info:Session 'nowhere' does not exist"), "{what}: {answer:?}");
+    }
+    assert_eq!(store.get_meta("gone").await.unwrap().unwrap().state, SessionState::Deleted, "nothing was restored");
+    let answer = answered(&console.ctx, typed("/sessions", "restore gone")).await;
+    assert!(answer[0].starts_with("info:Session 'gone' restored"), "{answer:?}");
 }
 
 /// `/new` takes the other consoles into the new session, and `/close` into

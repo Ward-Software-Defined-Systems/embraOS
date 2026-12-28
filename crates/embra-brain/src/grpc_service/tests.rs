@@ -4924,7 +4924,7 @@ mod main_session_tests {
 
         // A database that answers the probe with an error: not an absence.
         let failing = MockServer::start().await;
-        Mock::given(method("GET")).and(path("/sessions.main.meta")).respond_with(ResponseTemplate::new(500)).mount(&failing).await;
+        Mock::given(method("POST")).and(path("/sessions.main.meta/query")).respond_with(ResponseTemplate::new(500)).mount(&failing).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&failing.uri())).store();
         assert!(matches!(ensure_main_session(&store).await, MainSession::Unchecked(e) if e.contains("500")));
 

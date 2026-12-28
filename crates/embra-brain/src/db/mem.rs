@@ -4,7 +4,8 @@
 //! It answers what a test of sessions and settings needs: whether a
 //! collection is there, making one, writing (a document whose `_id` is
 //! taken is a conflict, as it is to the database), reading, replacing and
-//! patching a document by its id, and a query, whose filter is on
+//! patching a document by its id, a collection's retention, which it keeps
+//! and never acts on, and a query, whose filter is on
 //! top-level fields (equal, or `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, with
 //! two timestamps compared as the times they are) and whose answer is in
 //! the order of writing. It sorts nothing and pages nothing: a test that
@@ -29,6 +30,11 @@ pub(crate) struct MemDb {
     /// Collections whose calls are let through and then answered 500, by
     /// count: how many more are let through, how many after them fail.
     failing_some: Arc<Mutex<Vec<(String, u64, u64)>>>,
+    /// Collections whose documents cannot be written, and are read all the
+    /// same.
+    full: Arc<Mutex<Vec<String>>>,
+    /// The collections with a retention, and the field it goes by.
+    retentions: Arc<Mutex<BTreeMap<String, String>>>,
     written: Arc<Mutex<u64>>,
 }
 
@@ -101,6 +107,12 @@ impl MemDb {
         self.collections.lock().unwrap().entry(collection.to_string()).or_default();
     }
 
+    /// Removes the documents of `collection` and leaves it there, as the
+    /// database does with those whose time is over.
+    pub(crate) fn clear(&self, collection: &str) {
+        self.collections.lock().unwrap().insert(collection.to_string(), Vec::new());
+    }
+
     /// The documents of `collection`, in the order they were written; none
     /// when there is no such collection.
     pub(crate) fn docs(&self, collection: &str) -> Vec<Value> {
@@ -109,6 +121,20 @@ impl MemDb {
 
     pub(crate) fn has(&self, collection: &str) -> bool {
         self.collections.lock().unwrap().contains_key(collection)
+    }
+
+    /// Whether the database removes what stands in `collection` once its
+    /// time is over: it has a retention, and a document of it carries the
+    /// field the retention goes by.
+    pub(crate) fn is_due(&self, collection: &str) -> bool {
+        let Some(field) = self.retentions.lock().unwrap().get(collection).cloned() else { return false };
+        self.docs(collection).iter().any(|doc| doc[&field].is_string())
+    }
+
+    /// `collection` was never there: its documents and its retention go.
+    pub(crate) fn drop_collection(&self, collection: &str) {
+        self.collections.lock().unwrap().remove(collection);
+        self.retentions.lock().unwrap().remove(collection);
     }
 
     /// From now on every call that names `collection` is answered 500, or
@@ -121,9 +147,20 @@ impl MemDb {
         }
     }
 
+    /// From now on no document is written into `collection`, or is again;
+    /// what is asked of it is answered.
+    pub(crate) fn fail_writes(&self, collection: &str, failing: bool) {
+        let mut held = self.full.lock().unwrap();
+        held.retain(|name| name != collection);
+        if failing {
+            held.push(collection.to_string());
+        }
+    }
+
     /// The next `skip` calls that name `collection` are answered, the
     /// `count` after them are answered 500, and those after that again: a
-    /// read that fails once, at one place of several.
+    /// read that fails once, at one place of several. An empty name stands
+    /// for every collection together.
     pub(crate) fn fail_calls(&self, collection: &str, skip: u64, count: u64) {
         let mut held = self.failing_some.lock().unwrap();
         held.retain(|(name, _, _)| name != collection);
@@ -148,7 +185,7 @@ impl Respond for MemDb {
             return ResponseTemplate::new(500).set_body_string("the stand-in was told to fail this collection");
         }
         if let Some(collection) = parts.first()
-            && let Some((_, skip, count)) = self.failing_some.lock().unwrap().iter_mut().find(|(name, _, count)| name == collection && *count > 0)
+            && let Some((_, skip, count)) = self.failing_some.lock().unwrap().iter_mut().find(|(name, _, count)| (name.is_empty() || name == collection) && *count > 0)
         {
             if *skip > 0 {
                 *skip -= 1;
@@ -157,6 +194,10 @@ impl Respond for MemDb {
                 *self.refused.lock().unwrap() += 1;
                 return ResponseTemplate::new(500).set_body_string("the stand-in was told to fail this call");
             }
+        }
+        if matches!((request.method.as_str(), parts.as_slice()), ("POST", [_, "docs"]) | ("PUT" | "PATCH", [_, "docs", _])) && self.full.lock().unwrap().iter().any(|name| name == parts[0]) {
+            *self.refused.lock().unwrap() += 1;
+            return ResponseTemplate::new(500).set_body_string("the stand-in was told to write nothing into this collection");
         }
         let mut collections = self.collections.lock().unwrap();
         match (request.method.as_str(), parts.as_slice()) {
@@ -203,6 +244,14 @@ impl Respond for MemDb {
                     }
                     data(json!({}))
                 }
+                None => absent(),
+            },
+            ("PUT", [collection, "ttl"]) if collections.contains_key(*collection) => {
+                self.retentions.lock().unwrap().insert(collection.to_string(), body["field"].as_str().unwrap_or_default().to_string());
+                data(json!({}))
+            }
+            ("DELETE", [collection, "ttl"]) => match self.retentions.lock().unwrap().remove(*collection) {
+                Some(_) => data(json!({})),
                 None => absent(),
             },
             ("POST", [collection, "query"]) => match collections.get(*collection) {
@@ -260,6 +309,16 @@ mod tests {
             assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"fired_at": {"$gt": since}}})).await.unwrap().len(), fired, "{since}");
         }
         assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"message": {"$ne": "tea"}}})).await.unwrap().len(), 1);
+
+        // What has a retention goes once it carries the field it goes by.
+        assert!(crate::db::error::is_not_found(&db.set_ttl("nowhere", 7, "deleted_at").await.unwrap_err()));
+        db.set_ttl("reminders", 7, "deleted_at").await.unwrap();
+        assert!(!mem.is_due("reminders"));
+        mem.put("reminders", json!({"message": "tea", "deleted_at": "2026-12-10T20:00:00Z"}));
+        assert!(mem.is_due("reminders"));
+        db.delete_ttl("reminders").await.unwrap();
+        assert!(!mem.is_due("reminders"));
+        db.delete_ttl("reminders").await.expect("there is none any more, which is no failure");
 
         mem.fail("sessions.main.meta", true);
         assert!(db.collection_exists("sessions.main.meta").await.is_err(), "a failing server is no absence");

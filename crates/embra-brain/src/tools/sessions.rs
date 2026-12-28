@@ -65,8 +65,12 @@ async fn session_names(db: &WardsonDbClient) -> Vec<String> {
 use crate::sessions::history_query_body;
 
 /// Whether a session's meta document says the operator deleted it. The state
-/// is compared as the session manager writes it.
+/// is compared as the session manager writes it; a deletion's stamp says it
+/// as well, as the session manager reads a record.
 fn meta_says_deleted(meta: &serde_json::Value) -> bool {
+    if meta["deleted_at"].is_string() {
+        return true;
+    }
     match (
         meta.get("state"),
         serde_json::to_value(crate::sessions::SessionState::Deleted),
@@ -91,13 +95,40 @@ async fn meta_doc(db: &WardsonDbClient, name: &str) -> Option<serde_json::Value>
     db.query(&format!("sessions.{}.meta", name), &history_query_body()).await.ok()?.into_iter().next()
 }
 
-/// The sessions the operator has not deleted, by name.
+/// Whether nothing is left of a deleted session but its collections. The
+/// database removes its documents once its time is over, one collection at
+/// a time, and the next boot drops what is empty then: the record is gone,
+/// and the history is gone or still marked. A look that fails says nothing.
+async fn session_was_removed(db: &WardsonDbClient, name: &str) -> bool {
+    let first = |of: &str| {
+        let collection = format!("sessions.{name}.{of}");
+        async move {
+            match db.query(&collection, &crate::sessions::deletion_mark_query()).await {
+                Ok(docs) => Some(docs.into_iter().next()),
+                Err(e) if crate::db::error::is_not_found(&e) => Some(None),
+                Err(_) => None,
+            }
+        }
+    };
+    matches!(first("meta").await, Some(None)) && first("history").await.is_some_and(|doc| doc.is_none_or(|doc| doc["deleted_at"].is_string()))
+}
+
+/// The sessions there are for the intelligence, by name: none the operator
+/// has deleted.
 pub(crate) async fn live_session_names(db: &WardsonDbClient) -> Vec<String> {
     let names = session_names(db).await;
     // The futures are built first and the closure is gone before anything
     // is awaited: a closure that returns a borrowing future, held inside a
     // future that must be `Send`, trips the compiler (rust-lang/rust#64552).
-    let reads: Vec<_> = names.iter().map(|name| async move { session_is_deleted(db, name).await }).collect();
+    let reads: Vec<_> = names
+        .iter()
+        .map(|name| async move {
+            match meta_doc(db, name).await {
+                Some(meta) => meta_says_deleted(&meta),
+                None => session_was_removed(db, name).await,
+            }
+        })
+        .collect();
     let deleted: Vec<bool> = futures::stream::iter(reads).buffered(SESSION_READ_FANOUT).collect().await;
     names.into_iter().zip(deleted).filter(|(_, gone)| !gone).map(|(name, _)| name).collect()
 }
@@ -108,6 +139,42 @@ fn deleted_session_notice(name: &str) -> String {
         "Session '{name}' was deleted by the operator and is not available. \
          The operator can restore it during its grace period with /sessions restore {name}."
     )
+}
+
+#[cfg(test)]
+mod removed_session_tests {
+    use super::{live_session_names, session_list};
+    use serde_json::json;
+
+    /// The database removes a deleted session's documents once its time is
+    /// over, one collection at a time, and the empty collections stay until
+    /// the next boot. To the intelligence that session is gone as it was
+    /// before. One whose record is missing for another reason, or cannot be
+    /// read, is still named.
+    #[tokio::test]
+    async fn a_deleted_session_does_not_come_back_once_its_time_is_over() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        for name in ["deleted", "kept", "half", "over", "unread"] {
+            store.create(name).await.unwrap();
+        }
+        for name in ["deleted", "half", "over"] {
+            store.soft_delete(name, "done with it").await.unwrap();
+        }
+        mem.clear("sessions.half.meta");
+        for of in ["meta", "history"] {
+            mem.clear(&format!("sessions.over.{of}"));
+        }
+        mem.put("sessions.bare.history", json!({"session_name": "bare", "turns": [{"role": "user", "content": "hello"}]}));
+        mem.make("sessions.bare.meta");
+        mem.fail("sessions.unread.meta", true);
+
+        assert_eq!(live_session_names(&db).await, ["bare", "kept", "unread"]);
+        let list = session_list(&db).await;
+        let mut rows: Vec<&str> = list.lines().skip(3).filter_map(|row| row.split_whitespace().next()).collect();
+        rows.sort();
+        assert_eq!(rows, ["bare", "kept", "unread"], "{list}");
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +191,10 @@ mod deleted_session_tests {
         // A document without a state is not a deleted session.
         assert!(!meta_says_deleted(&json!({"name": "old"})));
         assert!(!meta_says_deleted(&json!({})));
+        // A restored session's stamp is null. One with a stamp is deleted,
+        // though an earlier release closed it since.
+        assert!(!meta_says_deleted(&json!({"state": "Detached", "deleted_at": null})));
+        assert!(meta_says_deleted(&json!({"state": "Closed", "deleted_at": "2026-07-16T12:00:00Z"})));
     }
 
     #[test]
@@ -598,7 +669,11 @@ pub async fn session_list(db: &WardsonDbClient) -> String {
         .iter()
         .map(|name| async move {
             let meta = meta_doc(db, name).await;
-            if meta.as_ref().is_some_and(meta_says_deleted) {
+            let gone = match &meta {
+                Some(meta) => meta_says_deleted(meta),
+                None => session_was_removed(db, name).await,
+            };
+            if gone {
                 return None;
             }
             let (status, provider, last_active, created_at) = match &meta {

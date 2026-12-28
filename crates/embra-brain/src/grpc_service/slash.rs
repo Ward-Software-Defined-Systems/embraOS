@@ -428,27 +428,28 @@ pub(super) async fn handle_slash_command(
                         send_msg(tx, "The learning session is the sealed identity record and cannot be deleted.".to_string()).await;
                         return None;
                     }
-                    let mgr = session_mgr.read().await;
-                    let meta = mgr.get_meta(rest).await.ok().flatten();
-                    let Some(meta) = meta else {
-                        drop(mgr);
-                        send_msg(tx, format!("Session '{}' does not exist", rest)).await;
-                        return None;
+                    let (store, attached) = {
+                        let mgr = session_mgr.read().await;
+                        (mgr.store(), mgr.active_session.is_some())
+                    };
+                    let meta = match record_to_change(&store, rest, "").await {
+                        Ok(meta) => meta,
+                        Err(why) => {
+                            send_msg(tx, why).await;
+                            return None;
+                        }
                     };
                     if meta.state == SessionState::Deleted {
-                        drop(mgr);
                         send_msg(tx, format!(
                             "Session '{}' is already deleted (grace period) — /sessions restore {} to recover it.",
                             rest, rest
                         )).await;
                         return None;
                     }
-                    if mgr.active_session.is_none() {
-                        drop(mgr);
+                    if !attached {
                         send_msg(tx, "The delete flow runs as a conversation — attach a session first (/switch <name> or /new <name>).".to_string()).await;
                         return None;
                     }
-                    drop(mgr);
                     // Arm the flow, announce, and dispatch the kickoff
                     // synthetic turn via the Some(prompt) convention. The
                     // UserMessage intercept advances AwaitingKickoff →
@@ -470,18 +471,12 @@ pub(super) async fn handle_slash_command(
                         return None;
                     }
                     let store = session_mgr.read().await.store();
-                    let meta = store.get_meta(rest).await.ok().flatten();
-                    match meta {
-                        None => {
-                            send_msg(tx, format!(
-                                "Session '{}' does not exist (or its grace period already expired).",
-                                rest
-                            )).await;
-                        }
-                        Some(m) if m.state != SessionState::Deleted => {
+                    match record_to_change(&store, rest, " (or its grace period already expired).").await {
+                        Err(why) => send_msg(tx, why).await,
+                        Ok(m) if m.state != SessionState::Deleted => {
                             send_msg(tx, format!("Session '{}' isn't deleted.", rest)).await;
                         }
-                        Some(_) => match store.restore(rest).await {
+                        Ok(_) => match store.restore(rest).await {
                             Ok(()) => {
                                 send_msg(tx, format!(
                                     "Session '{}' restored (Detached) — /switch {} to attach.",
@@ -1010,6 +1005,17 @@ pub(super) async fn handle_slash_command(
         }
     }
     None
+}
+
+/// The record that `/sessions delete` and `/sessions restore` go by, or what
+/// the operator is told instead: `gone` ends the sentence of a session that
+/// is not there, and a look that failed is no absence.
+async fn record_to_change(store: &crate::sessions::SessionStore, name: &str, gone: &str) -> Result<crate::sessions::SessionMeta, String> {
+    let unseen = |e: anyhow::Error| format!("Could not check session '{name}': {e}. Nothing was changed; try again.");
+    if !store.session_exists(name).await.map_err(unseen)? {
+        return Err(format!("Session '{name}' does not exist{gone}"));
+    }
+    store.get_meta(name).await.map_err(unseen)?.ok_or_else(|| format!("The record of session '{name}' cannot be read. Nothing was changed."))
 }
 
 /// `/iter-cap [<N> | reset]` — show, set, or reset the per-turn tool
